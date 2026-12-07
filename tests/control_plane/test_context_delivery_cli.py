@@ -823,9 +823,17 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
         assert printed[0]["captured_decision"]["sha256"] == sha256(saved.read_bytes()).hexdigest()
     elif native_failure == "reader_reference":
         assert reference_attempts == [tmp_path / "delivery.json"]
-        assert len(printed) == 1 and "reference_file" not in printed[0]
-        page = quota_context_reader.read_context_capture(_native_reader_args(printed[0]["command"]))
-        assert page["ok"] and page["eof"]
+        [fallback] = printed
+        assert fallback["ok"] and "reference_file" not in fallback
+        assert fallback["sha256"] == sha256((tmp_path / "delivery.json").read_bytes()).hexdigest()
+        reader = (
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", fallback["command"]]
+            if os.name == "nt" else shlex.split(fallback["command"])
+        )
+        page = json.loads(subprocess.run(
+            reader, capture_output=True, check=True, timeout=15,
+        ).stdout)
+        assert page["ok"] and page["eof"] and page["sha256"] == fallback["sha256"]
         assert json.loads(page["content"]) == {"native_projection": original}
     else:
         assert len(printed) == 1 and "content" not in printed[0]

@@ -32,6 +32,7 @@ const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const STARTUP_WAIT_MS = 15_000;
 const STARTUP_LOCK_WAIT_MS = 20_000;
 const HEALTH_PING_TIMEOUT_MS = 2_000;
+const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_STARTUP_STDERR_BYTES = 8 * 1024;
 const PRIVATE_HOST_ENV_KEYS = new Set([
@@ -390,7 +391,8 @@ function sanitizedDaemonEnv(
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(hostEnv)) {
     if (value === undefined) continue;
-    if (PRIVATE_HOST_ENV_KEYS.has(key) || PRIVATE_HOST_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) continue;
+    const upper = key.toUpperCase();
+    if (PRIVATE_HOST_ENV_KEYS.has(upper) || PRIVATE_HOST_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))) continue;
     env[key] = value;
   }
   env.LOOPX_OAR_HOST_TOKEN = extras.authNonce;
@@ -741,6 +743,24 @@ export class OarHostClient {
         handleDisconnect('OAR Session Host rejected authentication');
         return false;
       }
+      // Fatal uncorrelated server errors (request_id: null, e.g. request_too_large)
+      // disable server reads (closingAfterDrain); tear down this socket immediately
+      // so sibling requests never hang indefinitely on a dead write half.
+      if (record.stream !== true && record.ok !== true && !requestId && rawErr) {
+        const fatalMessage = String(rawErr.message ?? 'OAR Session Host rejected frame');
+        const fatalError = new OarHostError(errCode, fatalMessage);
+        if (this.socket === socket) {
+          this.socket = null;
+          this.endpoint = null;
+          this.connectionToken = null;
+          this.buffer = '';
+          this.bufferBytes = 0;
+        }
+        socket.destroy();
+        this.failAllPending(fatalError);
+        this.notifyConnectionLost(token);
+        return false;
+      }
       if (!pending) return true;
       if (record.stream === true) {
         if (!pending.timedOut && record.event && typeof record.event === 'object' && !Array.isArray(record.event)) {
@@ -882,13 +902,16 @@ export class OarHostClient {
     }
 
     const requestId = randomUUID();
-    const wire = JSON.stringify({
+    const frame = JSON.stringify({
       request_id: requestId,
       token: endpoint.token,
       method,
       params,
       keep_alive: options.keepAlive ?? method !== 'oar.shutdown',
-    }) + '\n';
+    });
+    if (Buffer.byteLength(frame, 'utf8') > MAX_REQUEST_BYTES) {
+      throw new OarHostError('request_too_large', `OAR request exceeded ${MAX_REQUEST_BYTES}-byte frame limit`);
+    }
 
     options.beforeSend?.();
 
@@ -917,7 +940,7 @@ export class OarHostClient {
         if (socket.destroyed || !socket.writable) {
           throw new OarHostError('transport_lost', 'OAR Session Host socket is not writable');
         }
-        socket.write(wire);
+        socket.write(frame + '\n');
       } catch (error) {
         this.pending.delete(requestId);
         clearTimeout(entry.timer);

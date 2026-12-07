@@ -68,6 +68,12 @@ uses the [exact codec](../../loopx/control_plane/quota/context_delivery.ts), and
 leaves native files, locking and lifecycle IO to the
 [Codex adapter](../../loopx/control_plane/turn_driver/codex_context.py).
 
+A staged Codex replan can include `/scheduler_hint/app_automation/host_action`
+in its first read. An explicit `none` from the current capture means the Host
+can proceed to the original replan review without a separate scheduler read.
+If the field is absent, read the scheduler details from the same capture and
+follow any acknowledgement, update or failure action they specify.
+
 ### Keep three meanings of reuse separate
 
 | Mechanism | What it reuses | What it does not prove |
@@ -166,6 +172,16 @@ Use the path, digest and command returned by the current response. A native
 response's `recovery` identifies its complete current required view;
 `context_details` can identify the original capture containing deferred evidence.
 Do not substitute one file's hash for another's.
+
+For native task-lease recovery, run the returned `readiness_command`, then use
+its digest in `ready_context_command_template`. Keep the template's native
+context directory. The readiness capture's staging directory holds the source
+file. Before claiming, the native session records the path, device, and inode
+of its journal directory. The publisher checks that reservation with the
+original claim, Turn, and capture, including when another directory contains
+a complete copy of the session or replaces the directory at the same path.
+An older reservation without the directory binding still supports receipt
+readback by the original digest.
 
 - Use known JSON Pointers directly; repeat `--select` for related fields.
 - For an unknown pointer, list the nearest known parent with

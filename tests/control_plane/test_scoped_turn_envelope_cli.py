@@ -1083,7 +1083,13 @@ def test_unscoped_prereqs_recovery_and_first_read_keep_file_and_sqlite_lean_with
     # even under longer xdist/macOS temp paths.
     assert page_count <= 5
     first_content = json.loads("".join(first_chunks))
-    first_ptrs = [row["pointer"] for row in first_content["selections"]]
+    first_prefixes = first_content.get("pointer_prefixes") or []
+    first_ptrs = [
+        f"{first_prefixes[row[0]]}{row[1]}"
+        if isinstance(row, list) and len(row) >= 2 and isinstance(row[0], int)
+        else row["pointer"]
+        for row in first_content["selections"]
+    ]
     ga_idx, ga_src = next(
         (idx, src)
         for idx, src in enumerate(claimed_required["interaction_contract"]["agent_channel"]["work_context"]["sources"])

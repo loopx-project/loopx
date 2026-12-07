@@ -2,9 +2,10 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread, Todo } from '../api';
 import { formatDateTime, t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
-import { fetchLarkBridgeSnapshot, isBridgeListenerLive, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
+import { fetchLarkBridgeSnapshot, isBridgeListenerLive, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
-import { needsYouGoalIds, countHostTurnStates, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
+import { needsYouGoalIds, countHostTurnStates, resolveStewardMonitorGoal, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
+import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, type Task } from '../loopx/tasks';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
 import { MatterSignals } from './MatterSignals';
@@ -55,6 +56,8 @@ export function StewardOverview({
   onBrowseFiles,
   focusedGoal,
   ledger,
+  bridgeSnap: parentBridgeSnap,
+  stewardMonitorGoal: parentStewardMonitorGoal,
   onPeekSession,
   onOpenLarkBridge,
 }: {
@@ -75,24 +78,39 @@ export function StewardOverview({
   onBrowseFiles?: (threadId: string) => void;
   focusedGoal?: GoalRequest;
   ledger?: StewardLedgerSnapshot | null;
+  bridgeSnap?: LarkBridgeSnapshot | null;
+  stewardMonitorGoal?: LoopxGoal | null;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   onOpenLarkBridge?: () => void;
 }) {
   const [expandedGoalId, setExpandedGoalId] = useState(focusedGoal?.goalId ?? null);
   const [tierFilter, setTierFilter] = useState<LedgerFilter>('all');
   const [promotedMap, setPromotedMap] = useState<Record<string, { goalId: string; goalTitle: string }>>({});
-  const [bridgeSnap, setBridgeSnap] = useState<LarkBridgeSnapshot | null>(null);
+  const hasParentBridge = parentBridgeSnap !== undefined;
+  const hasParentMonitorGoal = parentStewardMonitorGoal !== undefined;
+  const [localBridge, setLocalBridge] = useState<{ token: string | undefined; settled: boolean; snap: LarkBridgeSnapshot | null }>({
+    token: undefined,
+    settled: false,
+    snap: null,
+  });
   useEffect(() => { setExpandedGoalId(focusedGoal?.goalId ?? null); }, [focusedGoal]);
+  const shouldFetchLocalBridge = !hasParentBridge && !failure && Boolean(api) && Boolean(onOpenLarkBridge);
   useEffect(() => {
-    if (failure || !api || !onOpenLarkBridge) { setBridgeSnap(null); return; }
+    if (!shouldFetchLocalBridge) {
+      setLocalBridge({ token: '', settled: true, snap: null });
+      return;
+    }
     let active = true;
     const controller = new AbortController();
+    setLocalBridge((prev) => (prev.token === token ? prev : { token, settled: false, snap: null }));
     void fetchLarkBridgeSnapshot(token, controller.signal).then(
-      snap => { if (active) setBridgeSnap(snap); },
-      () => { if (active) setBridgeSnap(null); },
+      snap => { if (active) setLocalBridge({ token, settled: true, snap }); },
+      () => { if (active) setLocalBridge({ token, settled: true, snap: null }); },
     );
     return () => { active = false; controller.abort(); };
-  }, [token, failure, api, onOpenLarkBridge, goals.length]);
+  }, [shouldFetchLocalBridge, token, goals.length]);
+  const bridgeSnap = hasParentBridge ? parentBridgeSnap : localBridge.snap;
+  const localBridgePending = shouldFetchLocalBridge && (localBridge.token !== token || !localBridge.settled);
 
   const needsYou = needsYouGoalIds(attention);
   const stopped = goals.filter(goal => goal.activationState === 'stopped');
@@ -167,6 +185,9 @@ export function StewardOverview({
   const cannotJoin = !defaultAgent && [...needs, ...active].some(goal => !goalConversation(goal.goalId, threads));
   const canOpenBoard = !failure && hasGoalConversations(goals, threads);
   const attachableGoals = goals.filter(g => !g.activationState || g.activationState === 'active');
+  const stewardMonitorGoal = hasParentMonitorGoal
+    ? parentStewardMonitorGoal
+    : (localBridgePending ? null : resolveStewardMonitorGoal(goals, resolveBoundStewardGoalId(bridgeSnap)));
 
   const row = (goal: LoopxGoal, waiting = false) => <GoalRow key={goal.goalId} token={token} goal={goal} waiting={waiting}
     attention={attention.find(item => item.goalId === goal.goalId)} onChanged={onChanged} threads={threads}
@@ -231,6 +252,15 @@ export function StewardOverview({
 
       {bridgeSnap && (bridgeSnap.connections.length > 0 || bridgeSnap.goalConnections.length > 0 || bridgeSnap.stopRecoveries.length > 0) && (
         <StewardBridgeStrip snap={bridgeSnap} onManage={onOpenLarkBridge} />
+      )}
+
+      {showGoals && !failure && stewardMonitorGoal && (
+        <StewardMonitorGroup
+          token={token}
+          goal={stewardMonitorGoal}
+          onChanged={onChanged}
+          onExpandGoal={() => setExpandedGoalId(stewardMonitorGoal.goalId)}
+        />
       )}
 
       {!failure && cannotJoin && showGoals && <p className="overview-empty" role="status">{t('loopx.overview.noAgent')}</p>}
@@ -612,6 +642,142 @@ function SupervisedTaskRow({
         </div>
       )}
     </div>
+  );
+}
+
+function StewardMonitorGroup({
+  token,
+  goal,
+  onChanged,
+  onExpandGoal,
+}: {
+  token: string | undefined;
+  goal: LoopxGoal;
+  onChanged: () => void;
+  onExpandGoal: () => void;
+}) {
+  const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [rev, setRev] = useState(0);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [rowError, setRowError] = useState<Record<string, string>>({});
+  const [triggered, setTriggered] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    setMonitorState((prev) => (prev && prev.goalId === goal.goalId ? prev : null));
+    setError(null);
+    setRowError({});
+    setTriggered({});
+  }, [token, goal.goalId]);
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    const targetGoalId = goal.goalId;
+    void fetchGoalTasks(token, targetGoalId, controller.signal).then(
+      (data) => {
+        if (!active) return;
+        setMonitorState({ goalId: targetGoalId, items: monitorTasks(data) });
+        setError(null);
+      },
+      (err) => {
+        if (!active || controller.signal.aborted) return;
+        setMonitorState((prev) => (prev && prev.goalId === targetGoalId ? prev : { goalId: targetGoalId, items: [] }));
+        setError(err instanceof Error ? err.message : String(err));
+      },
+    );
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token, goal.goalId, rev]);
+  const monitors = monitorState && monitorState.goalId === goal.goalId ? monitorState.items : null;
+  const boundGoalId = monitorState && monitorState.goalId === goal.goalId ? monitorState.goalId : null;
+
+  const runNow = async (task: Task) => {
+    if (!boundGoalId || boundGoalId !== goal.goalId) return;
+    setBusyId(task.id);
+    setRowError((prev) => {
+      const next = { ...prev };
+      delete next[task.id];
+      return next;
+    });
+    try {
+      const res = await executeTodoMutationOneClick(token, {
+        goalId: boundGoalId,
+        todoId: task.id,
+        role: task.role,
+        taskClass: task.taskClass,
+        kind: 'run_now',
+        summary: `${t('loopx.monitors.runNow')}: ${task.text}`,
+        ...(task.owner ? { agentId: task.owner } : {}),
+      });
+      if (res.error || res.status === 'failed' || res.status === 'gated') {
+        throw new Error(res.error ?? t('loopx.coreAction.gatedNotice'));
+      }
+      setTriggered((prev) => ({ ...prev, [task.id]: true }));
+      setRev((v) => v + 1);
+      onChanged();
+    } catch (err) {
+      setRowError((prev) => ({
+        ...prev,
+        [task.id]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setBusyId((cur) => (cur === task.id ? null : cur));
+    }
+  };
+
+  if (monitors !== null && monitors.length === 0 && !error) return null;
+
+  return (
+    <GoalGroup
+      label={t('loopx.stewardMonitors.title')}
+      count={monitors?.length ?? 0}
+      icon={<IconRefresh size={14} />}
+      initiallyOpen
+    >
+      <div className="steward-monitor-group" data-steward-monitors-goal={goal.goalId}>
+        {error && <p className="overview-empty overview-attention" role="alert">{error}</p>}
+        {monitors === null ? (
+          <p className="overview-empty" role="status">{t('common.loading')}</p>
+        ) : (
+          monitors.map((task) => {
+            const nextText = task.nextDueAt && Number.isFinite(Date.parse(task.nextDueAt))
+              ? (Date.parse(task.nextDueAt) <= Date.now()
+                  ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(task.nextDueAt)}`
+                  : formatDateTime(task.nextDueAt))
+              : t('loopx.monitors.unscheduled');
+            return (
+              <div key={task.id} className="overview-goal" data-steward-monitor-row={task.id}>
+                <div className="overview-goal-heading">
+                  <span className="overview-goal-title" title={task.text}>{task.text}</span>
+                </div>
+                <div className="overview-goal-vitals">
+                  {task.cadence && <span>{task.cadence}</span>}
+                  <span>{nextText}</span>
+                  {triggered[task.id] && <span>{t('loopx.stewardMonitors.triggered')}</span>}
+                </div>
+                <div className="overview-goal-actions">
+                  <button
+                    type="button"
+                    className="overview-more"
+                    data-monitor-run-now={task.id}
+                    disabled={busyId === task.id}
+                    aria-busy={busyId === task.id}
+                    onClick={() => void runNow(task)}
+                  >
+                    {t('loopx.monitors.runNow')}
+                  </button>
+                  <button type="button" className="overview-more" onClick={onExpandGoal}>
+                    {t('loopx.stewardMonitors.openGoal')}
+                  </button>
+                </div>
+                {rowError[task.id] && <p className="overview-empty overview-attention" role="alert">{rowError[task.id]}</p>}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </GoalGroup>
   );
 }
 

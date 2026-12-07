@@ -148,9 +148,9 @@ def print_payload(
 	if fmt == "json":
 		# JSON is the machine contract; retain every value and remove only
 		# presentation whitespace. Human-readable output remains Markdown.
-		print(report_json_text(payload))
+		print(report_json_text(payload), flush=True)
 	else:
-		print(markdown_renderer(payload))
+		print(markdown_renderer(payload), flush=True)
 
 
 def add_subcommand_format(arg_parser: argparse.ArgumentParser) -> None:
@@ -816,20 +816,18 @@ def _dispatch_common_command(
 				args, registry_path=registry_path, print_payload=print_payload,
 				output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
 			)
-		from .capabilities.periodic_report.post_writeback_hook import (
-			build_periodic_report_post_writeback_projection,
-			periodic_report_post_writeback_hooks_for_goal,
-		)
+		from .capabilities.periodic_report.runtime_hooks import periodic_report_post_writeback_for_goal
 		from .paths import effective_runtime_root
 
+		post_writeback_hooks, post_writeback_projection_builder = periodic_report_post_writeback_for_goal(
+			registry_path=registry_path, goal_id=args.goal_id,
+			runtime_root=effective_runtime_root(registry_path, args.runtime_root),
+		)
 		return handle_project_lifecycle_command(
 			args, registry_path=registry_path, print_payload=print_payload,
 			output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
-			post_writeback_hooks=periodic_report_post_writeback_hooks_for_goal(
-				registry_path=registry_path, goal_id=args.goal_id,
-				runtime_root=effective_runtime_root(registry_path, args.runtime_root),
-			),
-			post_writeback_projection_builder=build_periodic_report_post_writeback_projection,
+			post_writeback_hooks=post_writeback_hooks,
+			post_writeback_projection_builder=post_writeback_projection_builder,
 		)
 	if args.command == "manager-inbox":
 		from .cli_commands.manager_inbox import handle_manager_inbox
@@ -1018,21 +1016,13 @@ def _dispatch_common_command(
 		from .cli_commands.todo import handle_todo_command
 		from .cli_rollout import append_cli_rollout_event
 		if args.todo_command == "complete":
-			from .capabilities.periodic_report.post_writeback_hook import (
-				build_periodic_report_post_writeback_projection,
-				periodic_report_post_writeback_hooks_for_goal,
-			)
+			from .capabilities.periodic_report.runtime_hooks import periodic_report_post_writeback_for_goal
 			from .paths import effective_runtime_root
 
-			post_writeback_hooks = periodic_report_post_writeback_hooks_for_goal(
-				registry_path=registry_path,
-				goal_id=args.goal_id,
-				runtime_root=effective_runtime_root(
-					registry_path,
-					args.runtime_root,
-				),
+			post_writeback_hooks, post_writeback_projection_builder = periodic_report_post_writeback_for_goal(
+				registry_path=registry_path, goal_id=args.goal_id,
+				runtime_root=effective_runtime_root(registry_path, args.runtime_root),
 			)
-			post_writeback_projection_builder = build_periodic_report_post_writeback_projection
 		else:
 			post_writeback_hooks = ()
 			post_writeback_projection_builder = None
@@ -1167,6 +1157,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 			registry_was_supplied=user_supplied_registry(raw_argv),
 			output_format=output_format, print_payload=print_payload,
 		)
+	elif args.command == "machine-config":
+		from .capabilities.machine_configuration.cli import handle_machine_configuration_command
+
+		result = handle_machine_configuration_command(
+			args, runtime_root_arg=args.runtime_root, registry_path=registry_path,
+			output_format=output_format, print_payload=print_payload,
+		)
 	elif args.command == "history":
 		from .cli_commands.history import handle_history_command
 
@@ -1221,6 +1218,12 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 		result = handle_promotion_control_command(
 			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 		)
+	elif args.command == "worker-bridge":
+		from .cli_commands.worker_bridge import handle_worker_bridge_command
+
+		result = handle_worker_bridge_command(
+			args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,
+		)
 	elif args.command in _WORKSPACE_COMMANDS:
 		from .cli_commands.support_control import handle_support_control_command
 
@@ -1269,7 +1272,7 @@ def _available_selected_commands() -> frozenset[str]:
 	from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
 	from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
 
-	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS)
+	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS | {"machine-config"})
 	if benchmark_toolkit_installed(builtin_cli_present=False):
 		commands.add("benchmark")
 	if agent_turn_recall_installed(builtin_cli_present=False):
@@ -1344,6 +1347,21 @@ def _workspace_installed() -> bool:
 	return bool(inspect_workspace_distribution(builtin_cli_present=False)["ready"])
 
 
+def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
+	from .worker_bridge import ATTACHED_SESSION_BRIDGE_COMMANDS
+
+	subcommand = _command_argv(raw_argv)[1:2]
+	if subcommand and subcommand[0] in ATTACHED_SESSION_BRIDGE_COMMANDS:
+		return True
+	if subcommand not in ([], ["-h"], ["--help"]):
+		return False
+
+	# A complete CLI keeps its full Worker Bridge help and legacy commands.
+	from importlib.util import find_spec
+
+	return find_spec("loopx.cli") is None
+
+
 def _run_full_cli(raw_argv: list[str]) -> int:
 	try:
 		from .cli import main as cli_main
@@ -1405,6 +1423,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_command(command: str | None, raw_argv: list[str]) -> int:
+	if command == "machine-config" and _standalone_core():
+		from .capabilities.machine_configuration.cli import register_machine_configuration_commands
+
+		parser, subparsers = build_cli_parser()
+		register_machine_configuration_commands(subparsers, add_subcommand_format)
+		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "benchmark" and _standalone_core():
 		from .capabilities.benchmark_toolkit.catalog_entry import (
 			BENCHMARK_TOOLKIT_INSTALL_HINT, benchmark_toolkit_installed,
@@ -1474,14 +1498,21 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 
 			register_external_evidence_commands(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
-	if command in _WORKSPACE_COMMANDS and _standalone_core():
+	attached_worker_bridge = (
+		command == "worker-bridge" and _standalone_core() and _wants_attached_worker_bridge(raw_argv)
+	)
+	if attached_worker_bridge or (command in _WORKSPACE_COMMANDS and _standalone_core()):
 		parser, subparsers = build_cli_parser()
 		if not _workspace_installed():
 			parser.error(
 				"this command is unavailable in the standalone core; "
 				"install the matching loopx-workspace wheel in this environment"
 			)
-		if command == "serve-status":
+		if attached_worker_bridge:
+			from .cli_commands.worker_bridge import register_worker_bridge_commands
+
+			register_worker_bridge_commands(subparsers, add_subcommand_format, attached_only=True)
+		elif command == "serve-status":
 			from .cli_commands.support_control import register_serve_status_command
 
 			register_serve_status_command(subparsers)

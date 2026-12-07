@@ -1,8 +1,10 @@
 """The real stdio bridge binds identity and rechecks revocation per call."""
 
 import asyncio
+import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -20,6 +22,71 @@ def test_serving_mcp_still_requires_an_explicit_workspace(tmp_path):
     ], capture_output=True, text=True, timeout=10)
     assert result.returncode == 2
     assert "--workspace is required when serving MCP" in result.stderr
+
+
+def test_mailbox_lock_timeout_reports_recovery_and_preserves_the_operation_key(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.inbox import _root
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    registry = tmp_path / "registry.json"
+    goal_id = "delivery"
+    with source_session_registry_transaction(registry, operation="create_mailbox_lock_fixture", create=lambda: {
+        "profile_id": "source_session_v1", "goals": [{"id": goal_id, "repo": str(tmp_path),
+        "status": "active", "goal_instance_id": "ginst_" + "a" * 32,
+        "coordination": {"registered_agents": ["source", "receiver"]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review the local result",
+        "context": "Synthetic peer request", "constraints": [], "inputs": [],
+        "acceptance": ["Return the finding"], "return_requirement": "Return evidence"}
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    operation = {"peer_agent_id": "receiver", "operation_id": "same-mailbox-operation", "brief": brief}
+    shared = ["--runtime-root", str(tmp_path), "--registry", str(registry)]
+    cli = [sys.executable, "-m", "loopx.entrypoint", "--format", "json", *shared,
+        "manager-inbox", "request", "--goal-id", goal_id, "--agent-id", "source", "--peer-agent-id", "receiver",
+        "--operation-id", operation["operation_id"], "--brief-file", str(brief_path)]
+    params = StdioServerParameters(command=sys.executable, args=["-m", "loopx.collaboration_mcp", *shared,
+        "--goal-id", goal_id, "--agent-id", "source", "--workspace", str(tmp_path)], env=os.environ.copy())
+
+    async def exercise():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            with exclusive_cross_runtime_file_lock(guard_path(registry, goal_id)):
+                process = await asyncio.create_subprocess_exec(*cli, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE)
+                fault, (output, _) = await asyncio.gather(
+                    session.call_tool("request_peer", operation), process.communicate(),
+                )
+                assert fault.isError and process.returncode == 1
+                cli_error = json.loads(output)
+                mcp_error = json.loads(fault.content[0].text.split(": ", 1)[1])
+                assert mcp_error["error_code"] == cli_error["error_code"] == "lock_acquire_timeout"
+                assert cli_error["lock_timeout"]["waiter"]["operation"] == "collaboration_goal_lifetime"
+                assert mcp_error["operator_action"] == {
+                    key: cli_error["operator_action"][key] for key in ("action", "required", "retry_mode")
+                }
+                assert str(tmp_path) not in fault.content[0].text
+                assert not (_root(tmp_path) / "peer-mailbox-v1/messages.sqlite3").exists()
+            posted = await session.call_tool("request_peer", operation)
+            repeated = await session.call_tool("request_peer", operation)
+            assert not posted.isError and not repeated.isError
+            request = json.loads(posted.content[0].text)
+            replay = json.loads(repeated.content[0].text)
+            assert request["replayed"] is False and replay["replayed"] is True
+            assert request["request_id"] == replay["request_id"]
+            return request["request_id"]
+
+    request_id = asyncio.run(asyncio.wait_for(exercise(), timeout=25))
+    database = _root(tmp_path) / "peer-mailbox-v1/messages.sqlite3"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT request_id FROM requests").fetchall() == [(request_id,)]
 
 
 def test_stdio_lost_read_response_preserves_original_page_and_result_receipts(tmp_path, monkeypatch):
@@ -541,10 +608,22 @@ def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(
                    "--text", f"Existing work for {owner}", "--claimed-by", owner)["todo_id"]
 
     own, foreign = add("agent-a"), add("agent-b")
+    original_input = b'{"minimum_checks": 2}'
+    artifact = Path(config["goals"][0]["repo"]) / "review-input.json"
+    artifact.write_bytes(original_input)
+    artifact_digest = hashlib.sha256(original_input).hexdigest()
+    large = artifact.with_name("original-large-input.bin")
+    large_input = b"x" * (4 * 1024 * 1024 + 1)
+    large.write_bytes(large_input)
+    large_digest = hashlib.sha256(large_input).hexdigest()
     brief = {
         "schema_version": "collaboration_brief_v0", "purpose": "Finish the existing work",
         "context": "The receiver is also reviewing unrelated work.", "constraints": [],
-        "inputs": [], "acceptance": ["Return the verified outcome"], "return_requirement": "Result",
+        "inputs": [
+            {"ref": artifact.name, "description": "Acceptance input", "sha256": artifact_digest},
+            {"ref": large.name, "description": "Existing large input", "sha256": large_digest},
+        ],
+        "acceptance": ["Return the verified outcome"], "return_requirement": "Result",
     }
     rid = request(root, registry, "goal-a", "agent-b", "agent-a", "existing-work", brief)["request_id"]
     conclusion = "Existing work needs its verification; not complete.\n\n" + (
@@ -584,6 +663,37 @@ def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(
             assert linked["todo_ids"] == [own]
             await call("link_work", {"request_id": rid, "todo_ids": [own]})
             assert path.read_bytes() == original
+            artifact.write_bytes(b'{"minimum_checks": 999}')
+            read_args = ("manager-inbox", "read", "--goal-id", "goal-a", "--agent-id", "agent-a")
+            interrupted = cli(*read_args)["items"][0]
+            assert interrupted["request_id"] == rid
+            assert interrupted["input_readiness"][0]["status"] == "changed"
+            recovery = interrupted["receiver_followthrough"]
+            assert recovery["step"] == "recover_evidence" and recovery["answer_owed"]
+            assert "Recover the original input version" in interrupted["next_action"]
+            assert recovery["recorded_decision"] == "adopt"
+            assert [item["todo_id"] for item in recovery["linked_todos"]] == [own]
+            assert path.read_bytes() == original
+
+            artifact.unlink()
+            missing = cli(*read_args)["items"][0]
+            assert missing["input_readiness"][0]["status"] == "unavailable"
+            assert missing["receiver_followthrough"]["step"] == "recover_evidence"
+            artifact.write_bytes(original_input)
+            restored = cli(*read_args)["items"][0]
+            assert restored["input_readiness"][0]["observed_sha256"] == artifact_digest
+            unchecked = restored["input_readiness"][1]
+            assert unchecked["status"] == "too_large" and unchecked["observed_sha256"] is None
+            assert unchecked["expected_sha256"] == large_digest
+            assert restored["receiver_followthrough"]["step"] == "review_request_work"
+            async with stdio_client(params) as (new_read, new_write), ClientSession(new_read, new_write) as restarted:
+                await restarted.initialize()
+                reread = await restarted.call_tool("read_context", {})
+                assert not reread.isError, reread
+                recovered, = json.loads(reread.content[0].text)["items"]
+                assert recovered["input_readiness"][1] == unchecked
+                assert recovered["receiver_followthrough"] == restored["receiver_followthrough"]
+            assert restored["receiver_followthrough"]["recorded_decision"] == "adopt"
             cli("todo", "update", "--goal-id", "goal-a", "--todo-id", own,
                 "--agent-id", "agent-a", "--text", "Current accepted work")
             resumed = (await call("read_context", {}))["items"][0]["receiver_followthrough"]

@@ -5,9 +5,9 @@
 - **Delivery maturity:** Partial implementation; bounded Turn settlement recovery is implemented, while full M2 cross-domain composition and Verify Tree runtime gating remain staged proposals
 - **Authors / owners:** Control-plane domain maintainers and testing maintainers
 - **Created:** 2026-10-01
-- **Last normative revision:** 2026-12-03
+- **Last normative revision:** 2026-12-07
 - **Implementation baseline:** `82edec25e82fbf50781721f9334918117e578a99`
-- **Related contracts:** [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [Verifier Hook](verifier-hook-co-design-v0.md), [History Working Set](history-working-set-context-policy-v0.md), [Mechanism Convergence](mechanism-convergence-and-learning-loop-v0.md), [TS migration](typescript-control-plane-migration-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [quality layers](../../development/testing-and-quality.md), [overall roadmap](loopx-overall-roadmap-v0.md)
+- **Related contracts:** [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [Verifier Hook](verifier-hook-co-design-v0.md), [History Working Set](history-working-set-context-policy-v0.md), [Mechanism Convergence](mechanism-convergence-and-learning-loop-v0.md), [Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.md), [Long-Horizon Benchmark Program](long-horizon-harness-benchmark-research-program-v0.md), [TS migration](typescript-control-plane-migration-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [quality layers](../../development/testing-and-quality.md), [overall roadmap](loopx-overall-roadmap-v0.md)
 - **Language mirror:** [中文版](verify-tree-v0.zh-CN.md)
 
 ## Document map and maintenance contract
@@ -171,6 +171,135 @@ complete coverage require positive completeness evidence rather than the mere
 lack of observed errors. Record confirmed failure, unavailable evidence and
 explicitly inapplicable requirements as distinct states. Optional diagnostics or
 favorable speedups never offset a violated required behavior.
+
+### Unified tree spine and shared invariant Ref-DAG
+
+Verify Tree unifies product journeys, kernel state-machine invariants, and
+long-horizon Recursive Self-Improvement (RSI) benchmarks into one top-down
+**Tree Spine + Shared Invariant Ref-DAG** (`L0 -> L1 -> L2 -> L3 -> L4`),
+tagging every node's delivery maturity explicitly as `qualified_on_main`,
+`candidate_in_review`, or `planned_gap` (unmerged PRs and target packages are
+never claimed as shipped `main` defaults):
+
+- **`L0` Root North-Star Outcome & Global Meta-Invariants:** Deliver
+  independently verified outcomes within bounded budgets and minimal human
+  attention, governed by three global meta-invariants: **(M1)** deterministic
+  behavior and recovery gates strictly precede efficiency/cost attribution
+  (`<5%` control-plane tax target; if any mandatory behavior leaf fails on Base
+  or Head, efficiency metrics degrade to `diagnostic_only`); **(M2)**
+  zero-ceremony progressive entry and Bitter-Lesson subtraction discipline; and
+  **(M3)** hard write-boundary isolation between solver agents and adjudicating
+  verifiers, held-out sets, and public/private boundary scans.
+- **`L1` Product Domains -> `L2` Human-Defined Top-10 Canonical Journeys (`J01`–`J10`) & Benchmarks:**
+  1. *Workbench Chat:* `J01` zero-config startup, existing `:8767` Core reuse &
+     zero-copy local session import; `J02` multi-host streaming chat, in-flight
+     `Stop/Steer/Queue` & 1-click `0-Token Fork`.
+  2. *Workbench Loop:* `J03` 1-click `promote_attach` to Goal-backed `loop`,
+     supervision bar & 15 inline typed approval cards; `J04` same `(Goal, Agent)`
+     original conversation fast-lane chat + slow-lane `native_turn` +
+     unobstructed `/stop`; `J05` isolated-Origin CSP sandbox HTML report review
+     with zero read-side mutation + 6-tuple `Explore` multi-arm comparison.
+  3. *Lark / Feishu Collaboration:* `J06` repo-external `lark-bridge` loopback
+     connect & dual-surface confirmed `listening` vs. unconfirmed state parity;
+     `J07` 3-tier group binding, flat main-group 3-point low-noise discipline &
+     dual-`@` active-worker deduplication; `J08` in-flight steering, one-time
+     claim card gate & post-archive exact-audience original-route return.
+  4. *Global Steward (`DOM-D`):* `J09` cross-Goal truthful triage distinguishing
+     `user_gate` / `user_action` / `agent_work` / unverified dependencies + up
+     to 32 independent `(goal_id, agent_id)` `context_handoff` dispatches; `J10`
+     zero-spend quiet `continuous_monitor`, `[window_start, window_end)`
+     periodic report reconciliation & multi-account entitlement / cross-bot loop
+     circuit breakers—composed with the Steward context-continuity subsystem
+     branches (`S1` lossless multi-section capture, `S2` commit-after-completion
+     delta & rollover re-framing, `S3` `manager_input_matches` source binding,
+     `S4` `not_read` honesty, `S5` primed boilerplate preservation, and `S6`
+     behavior-gated token-efficiency ratchets,
+     [PR #10290](https://github.com/loopx-project/loopx/pull/10290)).
+  5. *Long-Horizon RSI & Effectiveness×Efficiency Benchmarks (`DOM-E`):* `B01`
+     Tier-0/1 `M1`–`M3` dual-model microbenchmarks and `B02` Tier-2/3
+     `FrontierCS-2 / SForge / EdgeBench` long-horizon meta-reasoning evaluations.
+- **`L3` Product Invariants × Shared System Invariants (`SYS-1`–`SYS-8` Ref-DAG) -> `L4` Counterexamples & Multi-Modal Leaf Verifiers:**
+  Journeys declare local product invariants alongside typed DAG references
+  (`systemInvariantRefs`, zero copy-paste duplication) into eight shared kernel
+  invariants: **`SYS-1`** single pure-TS decision owner & File/SQLite/PG CAS
+  authority; **`SYS-2`** exclusive lease & `lease_epoch` generation fencing;
+  **`SYS-3`** once-only idempotent settlement & `prepared`/ambiguous commit
+  preservation; **`SYS-4`** 5-state semantic orthogonality (`Todo != Turn != Goal != Fold != Delivery`)
+  & same-generation `VerifiedBasis` (`candidate_sha`, `acceptance_digest`,
+  `verifier_version`) aggregation; **`SYS-5`** byte-exact parent-prefix KV-cache
+  preservation & `VerifiedClose` fold guard (`KeepRaw` fallback); **`SYS-6`**
+  default-deny public/private, audience, source-lineage (64-op/16-depth/15s
+  fail-closed) & BYOC zero-egress isolation; **`SYS-7`** claimant-fair
+  multi-agent replan liveness without spin; and **`SYS-8`** execution service
+  readiness stricter than process liveness (`free` plan 0%-used still
+  `plan_ineligible`) + spend/loop circuit breakers.
+
+### Industrialized TypeScript representation and pluggable domain packs
+
+Rather than scattering tree semantics across flat Python `pytest` functions that
+cannot type-check cross-journey `SYS-*` references or project non-test surfaces,
+Verify Tree anchors its canonical declarative spine in TypeScript
+(`loopx/control_plane/verify_tree/` — `qualified_on_main`, converging toward a
+standalone `@loopx/verify-tree` workspace package as `planned_gap`):
+
+- **Typed node, verdict & anti-drift contract (`loopx/control_plane/verify_tree/`):**
+  Discriminated-union nodes (`OutcomeNode`, `DomainNode`, `JourneyNode`,
+  `BenchmarkNode`, `SubsystemBranchNode`, `SystemInvariantNode`) and
+  `VerifierLeafBinding` (`active` vs. `pending_pr_reservation`) enforce
+  compile-time and load-time Ref-DAG integrity, `M1` `EfficiencyGateSpec`
+  prerequisite floors, `M3` write-boundary isolation, 4-valued verdicts
+  (`passed | failed | evidence_unavailable | not_applicable`), and
+  language-neutral leaf runners (`tsc`, `lean4`, `tla`, `cli_blackbox` via
+  `LOOPX_VERIFY_BIN`, `pytest_release_invariant`, `workbench_e2e`,
+  `paired_microbench`, `out_of_tree_oracle`). `drift_guard.ts` fails closed on
+  any orphan `tests/verify_tree/*.py` or `ledger/verify-tree-v0/*.md` file,
+  unallowlisted flat Python bridges, conflicting shared-leaf lifecycles
+  (always preserving `active` obligations regardless of traversal order), or
+  bilingual RFC node-ID drift while auto-promoting pre-registered
+  `pending_pr_reservation` leaves upon merge.
+- **Four single-source projections (`planned_gap` beyond the anti-drift smoke):**
+  One declarative registry drives (1) the CLI and two-tier CI runner (fast PR
+  gate vs. Nightly full qualification), (2) auto-generated Onboarding & Use-Case
+  documentation, (3) the `apps/workbench` interactive VerifyTree view, and (4)
+  the Loop 3 subtraction gate. The 7 public L0/L1 black-box suites in
+  `tests/verify_tree/*.py` (`test_nextgen_portable_contract_tree.py`,
+  `test_nextgen_cli_entrypoint_tree.py`, `test_nextgen_quota_settlement_tree.py`,
+  `test_nextgen_turn_driver_executor_tree.py`,
+  `test_nextgen_context_delivery_tree.py`,
+  `test_nextgen_coordination_hooks_tree.py`,
+  `test_nextgen_projection_output_budget_tree.py`) and
+  `tests/control_plane/test_verify_tree_release_invariants.py` are bound as
+  explicit `active` leaf probes in `pack_loopx.ts` rather than forming a second
+  Python tree DSL.
+- **3-tier public/private pack split via `externalPackBindings` (no Git Submodule):**
+  - *Public L0/L1 (`loopx-project/loopx` — `loopx-self-host`, `pack_loopx.ts`):*
+    registers LoopX's Top-10 journeys (`J01`–`J10`), `SYS-1`–`SYS-8`, `S1`–`S6`,
+    `B01`–`B02`, and the 7 public L0/L1 suites so any open-source contributor can
+    clone and verify `loopx` without private credentials or submodules.
+  - *Private L2/L3 (`loopx-project/loopx-verify-trees` — `loopx-core-deep` at tier `L2_private_deep`, optional `L3_private_eval`):*
+    holds the 11 migrated high-density L2 black-box/cross-state-machine suites
+    and private held-out evaluations, bound from `pack_loopx.ts` via
+    `externalPackBindings` (`pack_id`, `repository`, `pinned_revision`,
+    `manifest_sha256`, `tier`, `mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR"`).
+    When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is unset or empty (unmounted
+    contributor mode), `drift_guard.ts` emits explicit status
+    `skipped_unmounted_public_contributor` and public verification passes
+    `ok: true` without faking `passed` for the unmounted private pack. When
+    `LOOPX_PRIVATE_VERIFY_TREES_DIR` points to a checkout (mounted mode),
+    `drift_guard.ts` verifies `git rev-parse HEAD == pinned_revision` and
+    `sha256(manifest) == manifest_sha256` (plus manifest suite checksums) and
+    fails closed on any mismatch. Never bind private VerifyTree repositories as
+    Git submodules.
+  - *Vertical RSI Customer Domain Packs (out-of-tree / BYOC isolated via
+    [PR #9570](https://github.com/loopx-project/loopx/pull/9570)
+    `LOOPX_BYOC_ZERO_EGRESS=1`):* allow vertical RSI deployments (quantitative
+    research, systems/kernel optimization, EDA/hardware verification, enterprise
+    digital-worker workflows) to register domain outcomes, hard
+    domain/compliance invariants, solver-isolated out-of-tree authoritative
+    Oracles, and calibrated fast proxy Yardsticks while reusing LoopX's
+    two-layer RSI loop, `VerifiedClose` context compaction, and Workbench
+    VerifyTree inspection without embedding vertical business rules into
+    `loopx-core`.
 
 ### Ownership and authority
 
@@ -457,6 +586,35 @@ models and budgets—using same-version A/B for runtime switches, fixed-setting
 `base`/`head` for code changes and repeated A/A runs to bound noise—while keeping
 historical measurements tied to their original conditions.
 
+Verify Tree fuses both **Tier-0 / Tier-1 microbenchmarks** and **Tier-2 / Tier-3
+academic long-horizon effectiveness × efficiency benchmarks** into its leaf
+acceptance hierarchy:
+
+- **`B01` — Tier-0 / Tier-1 Dual-Model Microbenchmarks (`benchmark/microbench` M1–M3,
+  [PR #9508](https://github.com/loopx-project/loopx/pull/9508),
+  [PR #10292](https://github.com/loopx-project/loopx/pull/10292)):** **M1**
+  verifies scoped demand-read (`context-read --select`, preserving runnable
+  selection, blocked `P0` visibility, and pointer recovery); **M2** verifies
+  `VerifiedClose` + `Stage-then-Swap` (`FoldToReceipt` / `EpochReset` preserving
+  verbatim `failure_facts` & `open_obligations` and net-positive token savings,
+  otherwise falling back to `KeepRaw`); and **M3** verifies
+  claim/gate/once-only idempotent settlement plus a matched Stop-Hook
+  counterfactual. If any mandatory behavior leaf fails on Base or Head,
+  efficiency metrics degrade strictly to `diagnostic_only`.
+- **`B02` — Tier-2 / Tier-3 Long-Horizon RSI & Meta-Reasoning Benchmarks
+  (`FrontierCS-2 / SForge / EdgeBench` &
+  [Target/Yardstick/Stride decisions](target-yardstick-stride-decisions-v0.md)):**
+  maps the four recurring long-horizon autonomous failure modes directly into
+  verifiable branches: (1) denominator / control-tax (`<5%` target) and
+  uncached-token churn elimination; (2) myopic local hill-climbing plateau
+  escape via explicit `Target / Yardstick / Stride` (`grow / switch / verify`)
+  meta-decisions; (3) non-scalar proxy Yardstick local-neighborhood fidelity
+  calibration against solver-isolated authoritative Oracles on held-out sets
+  (preventing top-rank inversion); and (4) confirmation-deadline accounting plus
+  same-state counterfactual sandbox branching $\tau_B(s; a, a_0, \pi)$
+  protecting incumbent verified artifacts—requiring paired causal uplift
+  ($\Delta J > 0$).
+
 ### Self-hosting branches and transfer
 
 LoopX bootstraps the Verify Tree across three self-hosting branches before
@@ -599,6 +757,7 @@ quality and intervention retain their dedicated RFC owners.
 - **Cross-machine release invariant consolidation:** Executable release checks across File and SQLite backends (`tests/control_plane/test_verify_tree_release_invariants.py`) are consolidated alongside existing Lean 4 proofs (`regression/`) and bounded host-lease/turn-recovery models (`tests/models/`); see [the VerifyTree consolidation checkpoint ledger](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.md) for exact baselines and retained M2/M3 open items.
 - **Multi-agent replan liveness and execution readiness:** Presentation-budget-independent deferred-resume fairness, peer-lane isolation for unclaimed cross-peer blocked successors, the Vision ACK anti-spin vs. liveness rewrite contract, and executor plan-entitlement readiness are pinned in [the multi-agent replan liveness VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-multi-agent-replan-liveness-verify-tree.md) and enforced on real File + SQLite backends in `tests/control_plane/test_verify_tree_release_invariants.py`.
 - **Steward token efficiency and context continuity (`S1`–`S6`):** Lossless multi-section private-capture offload (`agents[*].todos`, `deliveries`, `goal_lifecycle`, `bound_steward.managed_steward.monitors`, `current_todos`, `attention`, `recent_delivery_history`), commit-after-completion semantic delta delivery with cascade-rollover re-framing, source binding (`manager_input_matches`), `not_read` authority honesty, primed boilerplate elimination without Turn-1 clause loss, and behavior-gated token-efficiency ratchets are pinned in [the Steward token efficiency VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-steward-token-efficiency-verify-tree.md) and enforced in `tests/verify_tree/test_steward_token_efficiency_verify_tree.py`.
+- **Unified TypeScript VerifyTree spine, anti-drift guard, and `externalPackBindings` public/private split:** The executable TypeScript spine and mechanical anti-drift guard (`loopx/control_plane/verify_tree/`, `examples/control_plane/verify-tree-drift-smoke.py`) encoding `J01`–`J10`, `B01`–`B02`, `SYS-1`–`SYS-8`, `S1`–`S6`, the 7 public L0/L1 suites, BYOC vertical RSI `DomainVerifyTreePack` schemas, `externalPackBindings` (`loopx-core-deep` in `loopx-project/loopx-verify-trees` with `LOOPX_PRIVATE_VERIFY_TREES_DIR` unmounted `skipped_unmounted_public_contributor` vs. mounted pinned-revision/SHA-256 verification and zero Git submodules), and `qualified_on_main` vs. `candidate_in_review` vs. `planned_gap` boundaries are recorded in [the unified TypeScript tree and domain-pack checkpoint](ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.md).
 
 ## 12. Open decisions
 
@@ -613,6 +772,11 @@ quality and intervention retain their dedicated RFC owners.
 3. **External-domain proxy calibration:** Define the minimum held-out sample
    size and rank-agreement floor for keeping cheap proxy verifiers active in
    non-LoopX domains.
+4. **`@loopx/verify-tree` package & projection cutover:** Sequence the landing
+   of the declarative TypeScript `@loopx/verify-tree` registry and
+   `DomainVerifyTreePack` loader so transitional `tests/verify_tree/*.py`
+   black-box probes are absorbed cleanly via `LOOPX_VERIFY_BIN` without
+   creating duplicate CI maintenance.
 
 ## Appendix A: Execution ledger
 

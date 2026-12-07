@@ -79,7 +79,7 @@ import {
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
-  resolveExploreGuidance, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
+  resolveExploreGuidance, projectCapturedWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
 } from "./turn_envelope_references.ts";
 
 export { TURN_ENVELOPE_BUDGET_BYTES } from "./turn_envelope_budget.ts";
@@ -534,6 +534,8 @@ function actionProjection(payload: JsonObject, deferSettlement = true, precision
   }
   const orchestration = object(payload.task_orchestration_contract);
   if (Object.keys(orchestration).length > 0) projection.task_orchestration_contract = orchestration;
+  const peerDigest = object(payload.peer_coordination_digest);
+  if (Object.keys(peerDigest).length > 0) projection.peer_coordination_digest = peerDigest;
   const plan = responsePlan(interaction);
   if (plan) projection.response_plan = plan;
   return projection;
@@ -759,6 +761,7 @@ export function turnEnvelopeActionSignatureDocument(value: unknown): JsonObject 
   }
   if (Object.keys(object(envelope.agent_context)).length > 0) signature.agent_context = object(envelope.agent_context);
   if (Object.keys(object(envelope.work_context)).length > 0) signature.work_context = object(envelope.work_context);
+  if (Object.keys(object(envelope.peer_coordination_digest)).length > 0) signature.peer_coordination_digest = object(envelope.peer_coordination_digest);
   if (Object.keys(object(responsePlanValue)).length > 0) signature.response_plan = { ...object(responsePlanValue) };
   return signature;
 }
@@ -912,7 +915,7 @@ function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
     writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
 }
 
-function hostModelContextChanges(decision: JsonObject): JsonObject {
+function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean): JsonObject {
   const context = {...decision};
   // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
@@ -968,8 +971,11 @@ function hostModelContextChanges(decision: JsonObject): JsonObject {
   }
   // The complete source may share task authoring/evidence with its effect
   // owner. Resolve those existing references before omitting that owner.
-  if (Object.hasOwn(agent, "work_context")) interaction.agent_channel = {...agent,
-    work_context: resolveExploreGuidance(decision, object(agent.work_context))};
+  if (Object.hasOwn(agent, "work_context")) {
+    const work = resolveExploreGuidance(decision, object(agent.work_context));
+    interaction.agent_channel = {...agent,
+      work_context: canReadOriginal ? projectCapturedWorkYardstick(decision, work) : work};
+  }
   const packet = object(decision.replan_action_packet);
   if (Object.hasOwn(object(packet.writeback_contract), "vision_authoring_ref"))
     context.replan_action_packet = {...packet, writeback_contract: replanAuthoringContract(decision)};
@@ -1616,6 +1622,8 @@ function readyWorkOpening(context: JsonObject): JsonObject | undefined {
     work_lane_contract: context.work_lane_contract, goal_boundary: context.goal_boundary,
     goal_acceptance: context.goal_acceptance, task_scope: context.task_scope,
     latest_run_recommended_action: context.latest_run_recommended_action,
+    ...(context.peer_coordination_digest !== undefined
+      ? { peer_coordination_digest: context.peer_coordination_digest } : {}),
   });
 }
 
@@ -1886,7 +1894,7 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
       ...(request.include_model_context === true
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(decision)} : {}),
+          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null)} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
   }

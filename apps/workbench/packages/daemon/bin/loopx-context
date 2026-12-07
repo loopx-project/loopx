@@ -1,4 +1,13 @@
-#!/usr/bin/env node
+#!/bin/sh
+':' //; case "${LOOPX_NODE_BIN:-}" in *[![:blank:]]*) node=$LOOPX_NODE_BIN ;; *) node=node ;; esac
+':' //; breaks=$(printf '\r\n.'); breaks=${breaks%.}
+':' //; case "$node" in -*/*) node="./$node" ;; esac
+':' //; case "$node" in -*|*["$breaks"]*) echo "Invalid LOOPX_NODE_BIN" >&2; exit 127 ;; esac
+':' //; found=""; nonexec=0
+':' //; case "$node" in */*) if [ -f "$node" ] && [ -x "$node" ]; then found=$node; elif [ -e "$node" ]; then nonexec=1; fi ;; *) if [ -n "${PATH:-}" ]; then p=$PATH; while :; do d=${p%%:*}; [ -n "$d" ] || d=.; [ "$d" = / ] && c="/$node" || c="$d/$node"; if [ -f "$c" ] && [ -x "$c" ]; then found=$c; break; fi; [ -e "$c" ] && nonexec=1; case "$p" in *:*) p=${p#*:} ;; *) break ;; esac; done; fi ;; esac
+':' //; [ -n "$found" ] || { if [ "$nonexec" -eq 1 ]; then echo "Node executable is not executable" >&2; exit 126; fi; echo "Node executable not found" >&2; exit 127; }
+':' //; exec "$found" "$0" "$@"
+// The shell selects Node when an agent runs this command on PATH. Node also accepts this file directly.
 import './legacy-env.mjs';
 import { personalMain, personalHelp } from './loopx-context-personal.mjs';
 import { readFileSync } from 'node:fs';
@@ -43,7 +52,7 @@ Team commands use LOOPX_WORKBENCH_URL (or LOOPX_WORKBENCH_HOST and LOOPX_WORKBEN
 loopx-context ask --text-file FILE|- [--timeout SECONDS]
   Says the text to the personal assistant (Router) and waits for its reply, default 300 seconds.
   Prints {threadId, reply}; reply is null when the assistant has not answered in time. Same credentials as team.
-loopx-context main-dispatch [--agent ID] [--model ID] [--title TITLE] (--message-file FILE|- | --message TEXT) [--permission MODE] [--cwd DIR] [--request-id KEY] [--readonly]
+loopx-context main-dispatch [--agent ID] [--model ID] [--effort LEVEL] [--title TITLE] (--message-file FILE|- | --message TEXT) [--permission MODE] [--cwd DIR] [--request-id KEY] [--readonly]
 loopx-context main-tasks
 loopx-context main-surface
   Scoped to the current LoopX Goal main conversation via LOOPX_WORKBENCH_MAIN_SOCKET / LOOPX_WORKBENCH_MAIN_TOKEN (no chat collaboration required; omit --agent to use the machine's default available coding agent).
@@ -122,13 +131,14 @@ try {
       if (value === undefined) throw new Error(`Missing value: ${flag}`);
       if (flag === '--agent') params.agent = value;
       else if (flag === '--model') params.model = value;
+      else if (flag === '--effort') params.effort = value;
       else if (flag === '--title') params.title = value;
       else if (flag === '--message') params.objective = value;
       else if (flag === '--message-file') messageFile = value;
       else if (flag === '--cwd') params.cwd = value;
       else if (flag === '--permission') params.permissionMode = value;
       else if (flag === '--request-id') params.clientRequestId = value;
-      else throw new Error(`Invalid argument for main-dispatch: ${flag}. Supported flags: --agent, --model, --title, --message, --message-file, --cwd, --permission, --request-id, --readonly.`);
+      else throw new Error(`Invalid argument for main-dispatch: ${flag}. Supported flags: --agent, --model, --effort, --title, --message, --message-file, --cwd, --permission, --request-id, --readonly.`);
     }
     if (messageFile) params.objective = readFileSync(messageFile === '-' ? 0 : messageFile, 'utf8');
     if (!params.objective || !params.objective.trim()) throw new Error('Give --message TEXT or --message-file FILE.');
@@ -199,7 +209,7 @@ try {
     if (!socket || !key) {
       if (readonly) throw new Error('Run this command inside a LoopX thread with read credentials.');
       if (process.env.LOOPX_WORKBENCH_MAIN_SOCKET && process.env.LOOPX_WORKBENCH_MAIN_TOKEN) {
-        throw new Error('This is a LoopX Goal main conversation; no chat collaboration toggle is needed. Use "loopx-context main-dispatch [--agent ID] [--model ID] [--title TITLE] --message TEXT" to dispatch a child task or "loopx-context main-tasks" to check status.');
+        throw new Error('This is a LoopX Goal main conversation; no chat collaboration toggle is needed. Use "loopx-context main-dispatch [--agent ID] [--model ID] [--effort LEVEL] [--title TITLE] --message TEXT" to dispatch a child task or "loopx-context main-tasks" to check status.');
       }
       throw new Error('This command requires an active team session; inside a LoopX Goal main conversation use "loopx-context main-dispatch" instead.');
     }

@@ -3,6 +3,7 @@
 .idea
 node_modules/
 apps/presentation/dashboard/public/*.local.json
+deprecated/dashboard/public/*.local.json
 __pycache__/
 *.pyc
 *.tsbuildinfo
@@ -23,6 +24,7 @@ output/playwright/
 /examples/personal-workspace-browser/evidence/
 /examples/personal-workspace-browser/screenshots/
 apps/desktop/loopx-control-plane/runtime/
+apps/desktop/loopx-control-plane/src-tauri/binaries/
 
 # Local/private operator skills. Generic, reusable contracts belong in docs or
 # product code; account-specific creator/operator skills stay outside git.

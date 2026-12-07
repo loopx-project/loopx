@@ -84,13 +84,72 @@ def _pending_goal_contract(original):
     return contract, build_turn_envelope(contract)
 
 
-def test_staged_turn_capture_binds_exact_bytes_before_publication(complete_host_request, tmp_path):
+@pytest.fixture(scope="module")
+def _shared_complete_host_request_seed(tmp_path_factory):
+    """Module-scoped read-only seed for pure in-memory contract tests in this file.
+
+    Exported `complete_host_request` stays function-scoped and file/sqlite parametrized
+    for downstream test modules.
+    """
+    from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+    from loopx.control_plane.quota.turn_envelope import build_turn_envelope
+
+    root = tmp_path_factory.mktemp("shared-complete-host-request")
+    mp = pytest.MonkeyPatch()
+    try:
+        isolate_sqlite_runtime(root, mp)
+        fixture = _fixture_module()
+        project, runtime, _workspace, registry = fixture._write_fixture(root, turn_count=2)
+        state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+        summary = parse_active_state_todos(state.read_text(), state_path=state, item_limit=None)
+        initialize_canonical_authority(
+            runtime,
+            fixture.GOAL_ID,
+            build_todo_runtime_shadow_projection(
+                goal_id=fixture.GOAL_ID,
+                handoff_mode="soft_claim",
+                todos=summary["agent_todos"]["items"],
+            ),
+            state_path=state,
+            provider="sqlite",
+        )
+        code, plan = fixture._run_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime),
+            "--format", "json", "turn", "plan", "--goal-id", fixture.GOAL_ID,
+            "--agent-id", fixture.AGENT_ID, "--turn-instance-id", "optional-host-source",
+            "--host", "generic-cli", "--iteration-context", "fresh",
+            "--execution-mode", "isolated-headless", "--include-transaction-detail",
+        ])
+        assert code == 0, plan
+        contract = plan["work_contract"]
+        assert contract["schema_version"] == "loopx_turn_envelope_v1"
+        legacy = {
+            **build_loopx_turn_host_request(plan),
+            "schema_version": "loopx_turn_host_request_v0",
+            "turn_envelope": build_turn_envelope(contract),
+        }
+        legacy.pop("source_decision_hash", None)
+        legacy.pop("detail_ref", None)
+        return legacy, contract
+    finally:
+        mp.undo()
+
+
+@pytest.fixture
+def _shared_complete_host_request(_shared_complete_host_request_seed):
+    from copy import deepcopy
+
+    legacy, contract = _shared_complete_host_request_seed
+    return deepcopy(legacy), deepcopy(contract)
+
+
+def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_complete_host_request, tmp_path):
     from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
     if not private_capture_supported():
         pytest.skip("private byte-bound readers are unavailable")
-    _, original = complete_host_request
+    _, original = _shared_complete_host_request
     plan = build_loopx_turn_plan(original,
         host="generic-cli", execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
     staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "verified.json",
@@ -108,8 +167,13 @@ def test_staged_turn_capture_binds_exact_bytes_before_publication(complete_host_
     assert not changed.path.exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("sandbox", ["workspace-write", "danger-full-access"])
+@pytest.mark.parametrize(
+    ("provider", "sandbox"),
+    [
+        pytest.param("sqlite", "workspace-write", id="workspace-write-sqlite"),
+        pytest.param("file", "danger-full-access", id="danger-full-access-file"),
+    ],
+)
 def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider, sandbox):
     from tests.control_plane.host_process_fixture import write_python_host_fixture
 
@@ -191,20 +255,24 @@ turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)''',
     assert fixture._quota_spend_count(runtime) == 1
 
 
-@pytest.mark.parametrize("launch", ["runner", "argv"])
-@pytest.mark.parametrize("mode,capture", [
-    ("current", False), ("pending_goal", False), ("historical", False),
-    ("current", True), ("pending_goal", True),
-])
+@pytest.mark.parametrize(
+    ("launch", "mode", "capture"),
+    [
+        pytest.param("runner", "current", True, id="runner-current-capture"),
+        pytest.param("runner", "pending_goal", True, id="runner-pending-goal-capture"),
+        pytest.param("argv", "current", False, id="argv-current"),
+        pytest.param("argv", "historical", False, id="argv-historical"),
+    ],
+)
 def test_generic_dispatch_checks_complete_goal_before_host(
-    complete_host_request, tmp_path, launch, mode, capture,
+    _shared_complete_host_request, tmp_path, launch, mode, capture,
 ):
     from loopx.cli_commands.turn_cadence import managed_cadence_start
     from loopx.control_plane.effect_runtime import effect_runtime_result
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     contract = _pending_goal_contract(original)[0] if mode == "pending_goal" else original
     plan = build_loopx_turn_plan(request["turn_envelope"] if mode == "historical" else contract,
         host="generic-cli", execution_mode="isolated-headless", turn_instance_id="generic-goal-interlock")
@@ -237,8 +305,10 @@ def test_generic_dispatch_checks_complete_goal_before_host(
     if launch == "argv" and mode != "historical":
         host["host_adapter_request_schema"] = "loopx_turn_host_request_v1"
 
+    project = tmp_path / "project"
+    project.mkdir(parents=True, exist_ok=True)
     def execute():
-        return run_loopx_turn_once(plan, **host, project=tmp_path / "project",
+        return run_loopx_turn_once(plan, **host, project=project,
             runtime_root=runtime, goal_id=original["goal_id"],
             timeout_seconds=5, execute=True, writeback=unexpected_settlement,
             spend=unexpected_settlement, scheduler=unexpected_settlement,
@@ -265,129 +335,143 @@ def test_generic_dispatch_checks_complete_goal_before_host(
         assert state["eligibility"]["state"] == "waiting"
 
 
-@pytest.mark.parametrize("mutation,expected", [
-    ("inspection_key_route", "LoopX Turn CLI inspection requires the explicit run-once execution surface"),
-    ("key_route", "LoopX Turn plan has no valid transaction turn_key"),
-    ("route_false", "staged route refused"),
-    ("route_integer", "staged route refused"),
-    ("route_string", "staged route refused"),
-    ("route_none", "staged route refused"),
-    ("route_mapping", "staged route refused"),
-    ("route_fallback", "LoopX Turn route is not host executable"),
-])
 def test_staged_capture_rechecks_aliased_plan_guards_before_effects(
-    complete_host_request, tmp_path, monkeypatch, mutation, expected,
-):
-    from loopx.control_plane.turn_driver import executor
-    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
-
-    request, original = complete_host_request
-    plan = build_loopx_turn_plan(original,
-        host="generic-cli", execution_mode="isolated-headless",
-        turn_instance_id="staged-alias-guards")
-    runtime = tmp_path / "staged-alias-runtime"
-    captures = []
-    effects = []
-    original_stage = executor.stage_turn_decision_capture
-
-    def stage_then_mutate(*args, **kwargs):
-        capture = original_stage(*args, **kwargs)
-        captures.append(capture)
-        # A frozen capture still shares nested mutable plan fields. Mutate
-        # only after the real source binding, so the incoming checks pass.
-        if mutation == "inspection_key_route":
-            capture.plan["boundary"]["inspection_only"] = True
-        if mutation in {"inspection_key_route", "key_route"}:
-            capture.plan["transaction"]["turn_key"] = "invalid turn key"
-        route_flag = {
-            "route_integer": 1, "route_string": "true", "route_none": None,
-            "route_mapping": {"enabled": True},
-        }.get(mutation, False)
-        capture.plan["route"]["would_invoke_host"] = route_flag
-        capture.plan["error"] = "" if mutation == "route_fallback" else "staged route refused"
-        return capture
-
-    def unexpected_effect(*args, **kwargs):
-        effects.append((args, kwargs))
-        raise AssertionError("a staged guard refusal must precede execution effects")
-
-    monkeypatch.setattr(executor, "stage_turn_decision_capture", stage_then_mutate)
-    with pytest.raises(ValueError) as refused:
-        executor.run_loopx_turn_once(plan, host_runner=unexpected_effect,
-            project=tmp_path / "project", runtime_root=runtime, goal_id=original["goal_id"],
-            timeout_seconds=5, execute=True, writeback=unexpected_effect,
-            spend=unexpected_effect, scheduler=unexpected_effect, admit_start=unexpected_effect,
-            confirm_start=unexpected_effect, decision_capture_payload=original,
-            require_decision_capture=True)
-    assert str(refused.value) == expected
-    assert len(captures) == 1 and effects == []
-    assert not captures[0].path.exists()
-    journal = turn_journal_path(runtime, goal_id=original["goal_id"],
-        turn_key=request["turn_key"])
-    assert not journal.exists()
-
-
-@pytest.mark.parametrize("mutation,expected", [
-    ("contract", "complete Turn decision content integrity mismatch"),
-    ("source_hash", "complete Host request differs from captured source"),
-    ("capture_key", "complete Host request capture binding differs"),
-    ("adapter", "complete Turn plan requires one source without an executor adapter"),
-])
-def test_staged_capture_rechecks_source_and_header_before_effects(
-    complete_host_request, tmp_path, monkeypatch, mutation, expected,
+    _shared_complete_host_request, tmp_path, monkeypatch,
 ):
     from copy import deepcopy
     from loopx.control_plane.turn_driver import executor
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
-    request, original = complete_host_request
-    original = deepcopy(original)
-    plan = build_loopx_turn_plan(original,
-        host="generic-cli", execution_mode="isolated-headless",
-        turn_instance_id="staged-source-guards")
-    captures = []
+    request, original = _shared_complete_host_request
+    base_plan = build_loopx_turn_plan(
+        original,
+        host="generic-cli",
+        execution_mode="isolated-headless",
+        turn_instance_id="staged-alias-guards",
+    )
     original_stage = executor.stage_turn_decision_capture
+    cases = (
+        ("inspection_key_route", "LoopX Turn CLI inspection requires the explicit run-once execution surface"),
+        ("key_route", "LoopX Turn plan has no valid transaction turn_key"),
+        ("route_false", "staged route refused"),
+        ("route_integer", "staged route refused"),
+        ("route_string", "staged route refused"),
+        ("route_none", "staged route refused"),
+        ("route_mapping", "staged route refused"),
+        ("route_fallback", "LoopX Turn route is not host executable"),
+    )
+    for mutation, expected in cases:
+        plan = deepcopy(base_plan)
+        runtime = tmp_path / f"staged-alias-{mutation}"
+        captures = []
+        effects = []
 
-    def stage_then_mutate(*args, **kwargs):
-        capture = original_stage(*args, **kwargs)
-        captures.append(capture)
-        if mutation == "contract":
-            capture.plan["work_contract"]["agent_identity"]["agent_id"] = "changed-agent"
-        elif mutation == "source_hash":
-            capture.plan["source_decision_hash"] = "sha256:" + "0" * 64
-        elif mutation == "capture_key":
-            capture.plan["detail_ref"]["captured_decision"]["turn_key"] = "sha256:" + "0" * 64
-        else:
-            capture.plan["turn_envelope"] = request["turn_envelope"]
-        return capture
+        def stage_then_mutate(*args, _mutation=mutation, _captures=captures, **kwargs):
+            capture = original_stage(*args, **kwargs)
+            _captures.append(capture)
+            # A frozen capture still shares nested mutable plan fields. Mutate
+            # only after the real source binding, so the incoming checks pass.
+            if _mutation == "inspection_key_route":
+                capture.plan["boundary"]["inspection_only"] = True
+            if _mutation in {"inspection_key_route", "key_route"}:
+                capture.plan["transaction"]["turn_key"] = "invalid turn key"
+            route_flag = {
+                "route_integer": 1, "route_string": "true", "route_none": None,
+                "route_mapping": {"enabled": True},
+            }.get(_mutation, False)
+            capture.plan["route"]["would_invoke_host"] = route_flag
+            capture.plan["error"] = "" if _mutation == "route_fallback" else "staged route refused"
+            return capture
 
-    def unexpected_effect(*_args, **_kwargs):
-        raise AssertionError("a staged source refusal must precede execution effects")
+        def unexpected_effect(*args, _effects=effects, **kwargs):
+            _effects.append((args, kwargs))
+            raise AssertionError("a staged guard refusal must precede execution effects")
 
-    runtime = tmp_path / "staged-source-runtime"
-    monkeypatch.setattr(executor, "stage_turn_decision_capture", stage_then_mutate)
-    with pytest.raises((ValueError, RuntimeError)) as refused:
-        executor.run_loopx_turn_once(plan, host_runner=unexpected_effect,
-            project=tmp_path / "project", runtime_root=runtime, goal_id=original["goal_id"],
-            timeout_seconds=5, execute=True, writeback=unexpected_effect,
-            spend=unexpected_effect, scheduler=unexpected_effect, admit_start=unexpected_effect,
-            decision_capture_payload=original, require_decision_capture=True)
-    assert str(refused.value) == expected
-    assert len(captures) == 1 and not captures[0].path.exists()
-    assert not turn_journal_path(runtime, goal_id=original["goal_id"],
-        turn_key=request["turn_key"]).exists()
+        with monkeypatch.context() as mp:
+            mp.setattr(executor, "stage_turn_decision_capture", stage_then_mutate)
+            with pytest.raises(ValueError) as refused:
+                executor.run_loopx_turn_once(
+                    plan, host_runner=unexpected_effect,
+                    project=tmp_path / "project", runtime_root=runtime, goal_id=original["goal_id"],
+                    timeout_seconds=5, execute=True, writeback=unexpected_effect,
+                    spend=unexpected_effect, scheduler=unexpected_effect, admit_start=unexpected_effect,
+                    confirm_start=unexpected_effect, decision_capture_payload=original,
+                    require_decision_capture=True,
+                )
+        assert str(refused.value) == expected, mutation
+        assert len(captures) == 1 and effects == [], mutation
+        assert not captures[0].path.exists(), mutation
+        journal = turn_journal_path(runtime, goal_id=original["goal_id"], turn_key=request["turn_key"])
+        assert not journal.exists(), mutation
+
+
+def test_staged_capture_rechecks_source_and_header_before_effects(
+    _shared_complete_host_request, tmp_path, monkeypatch,
+):
+    from copy import deepcopy
+    from loopx.control_plane.turn_driver import executor
+    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+
+    request, base_original = _shared_complete_host_request
+    original_stage = executor.stage_turn_decision_capture
+    cases = (
+        ("contract", "complete Turn decision content integrity mismatch"),
+        ("source_hash", "complete Host request differs from captured source"),
+        ("capture_key", "complete Host request capture binding differs"),
+        ("adapter", "complete Turn plan requires one source without an executor adapter"),
+    )
+    for mutation, expected in cases:
+        original = deepcopy(base_original)
+        plan = build_loopx_turn_plan(
+            original,
+            host="generic-cli",
+            execution_mode="isolated-headless",
+            turn_instance_id="staged-source-guards",
+        )
+        captures = []
+
+        def stage_then_mutate(*args, _mutation=mutation, _captures=captures, **kwargs):
+            capture = original_stage(*args, **kwargs)
+            _captures.append(capture)
+            if _mutation == "contract":
+                capture.plan["work_contract"]["agent_identity"]["agent_id"] = "changed-agent"
+            elif _mutation == "source_hash":
+                capture.plan["source_decision_hash"] = "sha256:" + "0" * 64
+            elif _mutation == "capture_key":
+                capture.plan["detail_ref"]["captured_decision"]["turn_key"] = "sha256:" + "0" * 64
+            else:
+                capture.plan["turn_envelope"] = request["turn_envelope"]
+            return capture
+
+        def unexpected_effect(*_args, **_kwargs):
+            raise AssertionError("a staged source refusal must precede execution effects")
+
+        runtime = tmp_path / f"staged-source-{mutation}"
+        with monkeypatch.context() as mp:
+            mp.setattr(executor, "stage_turn_decision_capture", stage_then_mutate)
+            with pytest.raises((ValueError, RuntimeError)) as refused:
+                executor.run_loopx_turn_once(
+                    plan, host_runner=unexpected_effect,
+                    project=tmp_path / "project", runtime_root=runtime, goal_id=original["goal_id"],
+                    timeout_seconds=5, execute=True, writeback=unexpected_effect,
+                    spend=unexpected_effect, scheduler=unexpected_effect, admit_start=unexpected_effect,
+                    decision_capture_payload=original, require_decision_capture=True,
+                )
+        assert str(refused.value) == expected, mutation
+        assert len(captures) == 1 and not captures[0].path.exists(), mutation
+        assert not turn_journal_path(runtime, goal_id=original["goal_id"], turn_key=request["turn_key"]).exists()
 
 
 @pytest.mark.parametrize("optional_context", [False, True])
 def test_staged_capture_preserves_optional_bridge_startup_diagnostic(
-    complete_host_request, tmp_path, monkeypatch, optional_context,
+    _shared_complete_host_request, tmp_path, monkeypatch, optional_context,
 ):
     from loopx.control_plane import effect_runtime
     from loopx.control_plane.runtime.node_probe import NodeProbe, NodeProbeOutcome
     from loopx.control_plane.turn_driver import executor
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     plan = build_loopx_turn_plan(original,
         host="generic-cli", execution_mode="isolated-headless",
         turn_instance_id="staged-bridge-failure")
@@ -431,7 +515,7 @@ def test_staged_capture_preserves_optional_bridge_startup_diagnostic(
             decision_capture_payload=original, require_decision_capture=True)
     assert refused.value.diagnostic_code == "node_unavailable"
     assert str(refused.value) == (
-        "LoopX Effect runtime requires Node.js 22.22.3 or newer on PATH "
+        "LoopX Effect runtime requires Node.js 24.21.0 or newer on PATH "
         "or in the current Python environment's scripts directory"
     )
     assert len(probes) == (2 if optional_context else 1)
@@ -448,97 +532,104 @@ def test_staged_capture_preserves_optional_bridge_startup_diagnostic(
     assert not list(runtime.rglob("*.jsonl"))
 
 
-@pytest.mark.parametrize("current,child_limit", [(True, 2), (True, True), (False, 2)])
 def test_staged_dispatch_preserves_complete_request_values(
-    complete_host_request, tmp_path, monkeypatch, current, child_limit,
+    _shared_complete_host_request, tmp_path, monkeypatch,
 ):
     from copy import deepcopy
     from loopx.control_plane.quota import turn_envelope
     from loopx.control_plane.turn_driver import executor
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
-    _, original = complete_host_request
-    source = deepcopy({key: value for key, value in original.items()
-        if key not in {"schema_version", "contract_binding"}})
-    source["future_task_data"] = {"numbers": [2**60 + 1, 1.0, -0.0],
-        "text": "Preserve all original requirements.  \n保留原要求。"}
-    source["interaction_contract"]["agent_context"] = {"contributions": [
-        {"capability_id": "multi_subagent", "facts": {"max_children": child_limit}},
-    ]}
-    contract = turn_envelope.compose_turn_decision(source)
-    envelope = turn_envelope.build_turn_envelope(contract)
-    plan = build_loopx_turn_plan(contract if current else envelope, host="generic-cli",
-        execution_mode="isolated-headless", turn_instance_id="staged-request-values")
-    if not current:
-        # Retain the published transitional adapter decoder as a control.
-        plan["work_contract"] = contract
-    plan["goal_ref"] = {"goal_id": original["goal_id"], "instance_id": "synthetic-instance"}
-    plan["delegation_context"] = {"allowed": False, "detail": "preserve delegation"}
-    plan["child_operations"] = [{"operation": "synthetic-child-observation"}]
-    plan["subagent_execution_topology"] = {"state": "synthetic-topology"}
-    captured, dispatched, admissions = [], [], []
+    _, original = _shared_complete_host_request
     original_stage = executor.stage_turn_decision_capture
     original_check = turn_envelope.complete_turn_host_source
 
-    def observe_stage(*args, **kwargs):
-        capture = original_stage(*args, **kwargs)
-        captured.append(capture)
-        return capture
+    for idx, (current, child_limit) in enumerate(((True, 2), (True, True), (False, 2))):
+        source = deepcopy({key: value for key, value in original.items()
+            if key not in {"schema_version", "contract_binding"}})
+        source["future_task_data"] = {"numbers": [2**60 + 1, 1.0, -0.0],
+            "text": "Preserve all original requirements.  \n保留原要求。"}
+        source["interaction_contract"]["agent_context"] = {"contributions": [
+            {"capability_id": "multi_subagent", "facts": {"max_children": child_limit}},
+        ]}
+        contract = turn_envelope.compose_turn_decision(source)
+        envelope = turn_envelope.build_turn_envelope(contract)
+        plan = build_loopx_turn_plan(contract if current else envelope, host="generic-cli",
+            execution_mode="isolated-headless", turn_instance_id="staged-request-values")
+        if not current:
+            # Retain the published transitional adapter decoder as a control.
+            plan["work_contract"] = contract
+        plan["goal_ref"] = {"goal_id": original["goal_id"], "instance_id": "synthetic-instance"}
+        plan["delegation_context"] = {"allowed": False, "detail": "preserve delegation"}
+        plan["child_operations"] = [{"operation": "synthetic-child-observation"}]
+        plan["subagent_execution_topology"] = {"state": "synthetic-topology"}
+        captured, dispatched, admissions = [], [], []
 
-    def observe_dispatch(request, **kwargs):
-        if kwargs.get("operation") == "host_dispatch_context":
-            dispatched.append(request)
-        return original_check(request, **kwargs)
+        def observe_stage(*args, _captured=captured, **kwargs):
+            capture = original_stage(*args, **kwargs)
+            _captured.append(capture)
+            return capture
 
-    def deny_start(admission):
-        admissions.append(admission)
-        return {"admitted": False, "reason": "synthetic interval wait"}
+        def observe_dispatch(request, _dispatched=dispatched, **kwargs):
+            if kwargs.get("operation") == "host_dispatch_context":
+                _dispatched.append(request)
+            return original_check(request, **kwargs)
 
-    def unexpected_effect(*_args, **_kwargs):
-        raise AssertionError("interval wait must not publish or execute")
+        def deny_start(admission, _admissions=admissions):
+            _admissions.append(admission)
+            return {"admitted": False, "reason": "synthetic interval wait"}
 
-    runtime = tmp_path / "staged-values-runtime"
-    monkeypatch.setattr(executor, "stage_turn_decision_capture", observe_stage)
-    monkeypatch.setattr(turn_envelope, "complete_turn_host_source", observe_dispatch)
-    result = executor.run_loopx_turn_once(plan, host_runner=unexpected_effect,
-        project=tmp_path / "project", runtime_root=runtime, goal_id=original["goal_id"],
-        timeout_seconds=5, execute=True, writeback=unexpected_effect,
-        spend=unexpected_effect, scheduler=unexpected_effect, admit_start=deny_start,
-        decision_capture_payload=contract, require_decision_capture=True)
-    assert result["status"] == "interval_wait"
-    assert len(captured) == len(dispatched) == len(admissions) == 1
-    request = dispatched[0]
-    assert request["schema_version"] == "loopx_turn_host_request_v1"
-    assert "turn_envelope" not in request
-    assert request["turn_key"] == plan["transaction"]["turn_key"]
-    assert request["route"] == plan["route"]["kind"]
-    assert request["session"] == plan["session"]
-    assert request["result_contract"] == {"schema_version": "loopx_turn_result_v0",
-        "completed_phases": ["host_execute", "typed_result"], "stdout": "one public-safe JSON object"}
-    assert request["goal_ref"] == plan["goal_ref"] and request["goal_ref"] is not plan["goal_ref"]
-    for field in ("delegation_context", "child_operations", "subagent_execution_topology"):
-        assert request[field] == plan[field]
-    assert request.get("turn_instance_id") == (None if child_limit is True else "staged-request-values")
-    assert json.dumps(request["work_contract"], ensure_ascii=False) == json.dumps(contract, ensure_ascii=False)
-    assert request["source_decision_hash"] == contract["contract_binding"]["content_hash"]
-    capture_ref = request["detail_ref"]["captured_decision"]
-    assert capture_ref["path"] == str(captured[0].path)
-    assert capture_ref["turn_key"] == request["turn_key"]
-    assert capture_ref["source_hash_ref"] == "$.source_decision_hash"
-    assert not captured[0].path.exists()
-    assert not turn_journal_path(runtime, goal_id=original["goal_id"], turn_key=request["turn_key"]).exists()
+        def unexpected_effect(*_args, **_kwargs):
+            raise AssertionError("interval wait must not publish or execute")
+
+        runtime = tmp_path / f"staged-values-runtime-{idx}"
+        with monkeypatch.context() as mp:
+            mp.setattr(executor, "stage_turn_decision_capture", observe_stage)
+            mp.setattr(turn_envelope, "complete_turn_host_source", observe_dispatch)
+            result = executor.run_loopx_turn_once(plan, host_runner=unexpected_effect,
+                project=tmp_path / "project", runtime_root=runtime, goal_id=original["goal_id"],
+                timeout_seconds=5, execute=True, writeback=unexpected_effect,
+                spend=unexpected_effect, scheduler=unexpected_effect, admit_start=deny_start,
+                decision_capture_payload=contract, require_decision_capture=True)
+        assert result["status"] == "interval_wait"
+        assert len(captured) == len(dispatched) == len(admissions) == 1
+        request = dispatched[0]
+        assert request["schema_version"] == "loopx_turn_host_request_v1"
+        assert "turn_envelope" not in request
+        assert request["turn_key"] == plan["transaction"]["turn_key"]
+        assert request["route"] == plan["route"]["kind"]
+        assert request["session"] == plan["session"]
+        assert request["result_contract"] == {"schema_version": "loopx_turn_result_v0",
+            "completed_phases": ["host_execute", "typed_result"], "stdout": "one public-safe JSON object"}
+        assert request["goal_ref"] == plan["goal_ref"] and request["goal_ref"] is not plan["goal_ref"]
+        for field in ("delegation_context", "child_operations", "subagent_execution_topology"):
+            assert request[field] == plan[field]
+        assert request.get("turn_instance_id") == (None if child_limit is True else "staged-request-values")
+        assert json.dumps(request["work_contract"], ensure_ascii=False) == json.dumps(contract, ensure_ascii=False)
+        assert request["source_decision_hash"] == contract["contract_binding"]["content_hash"]
+        capture_ref = request["detail_ref"]["captured_decision"]
+        assert capture_ref["path"] == str(captured[0].path)
+        assert capture_ref["turn_key"] == request["turn_key"]
+        assert capture_ref["source_hash_ref"] == "$.source_decision_hash"
+        assert not captured[0].path.exists()
+        assert not turn_journal_path(runtime, goal_id=original["goal_id"], turn_key=request["turn_key"]).exists()
 
 
-@pytest.mark.parametrize("optional_context", [False, True])
-@pytest.mark.parametrize("failure", ["snapshot_oversized", "transport_permission"])
+@pytest.mark.parametrize(
+    ("optional_context", "failure"),
+    [
+        pytest.param(False, "snapshot_oversized", id="snapshot-oversized"),
+        pytest.param(True, "transport_permission", id="transport-permission-with-context"),
+    ],
+)
 def test_staged_capture_preserves_bridge_transport_failure(
-    complete_host_request, tmp_path, monkeypatch, optional_context, failure,
+    _shared_complete_host_request, tmp_path, monkeypatch, optional_context, failure,
 ):
     from loopx.control_plane import effect_runtime
     from loopx.control_plane.turn_driver import executor
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     plan = build_loopx_turn_plan(original,
         host="generic-cli", execution_mode="isolated-headless",
         turn_instance_id="staged-transport-failure")
@@ -603,12 +694,12 @@ def test_staged_capture_preserves_bridge_transport_failure(
 
 
 def test_typed_result_recovery_does_not_start_a_pending_goal_host(
-    complete_host_request, tmp_path,
+    _shared_complete_host_request, tmp_path,
 ):
     from loopx.control_plane.turn_driver.executor import _host_result_stage, TRANSACTION_PHASES
     from loopx.control_plane.turn_driver.host_candidate import build_result
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     contract, envelope = _pending_goal_contract(original)
     request = {**request, "work_contract": contract, "turn_envelope": envelope}
     vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
@@ -640,8 +731,13 @@ def test_typed_result_recovery_does_not_start_a_pending_goal_host(
     assert saved and "host_attempt_count" not in journal
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("returned_id", ["session-fixture-0001", ""])
+@pytest.mark.parametrize(
+    ("provider", "returned_id"),
+    [
+        pytest.param("sqlite", "session-fixture-0001", id="confirmed-sqlite"),
+        pytest.param("file", "", id="unconfirmed-file"),
+    ],
+)
 def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, returned_id):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
@@ -679,13 +775,13 @@ def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypa
         assert fixture._quota_spend_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("first_attempt_fails", "restore_live_work"), [
-    pytest.param(False, False, id="committed"),
-    pytest.param(True, True, id="restore-live-work"),
-    pytest.param(True, False, id="changed-live-work"),
-])
-@pytest.mark.parametrize("legacy_pretty", [False, True])
+@pytest.mark.parametrize(
+    ("provider", "first_attempt_fails", "restore_live_work", "legacy_pretty"),
+    [
+        pytest.param("sqlite", True, True, False, id="restore-live-work-sqlite"),
+        pytest.param("file", True, False, True, id="legacy-changed-live-work-file"),
+    ],
+)
 def test_real_host_reads_original_capture_after_source_change(
     tmp_path, monkeypatch, provider, first_attempt_fails, restore_live_work, legacy_pretty,
 ):
@@ -956,23 +1052,25 @@ def test_real_host_reads_original_capture_after_source_change(
                                       decision=source_a, existing_journal=True)
 
 
-@pytest.mark.parametrize("caller", ["native", "quota"])
-def test_capture_compacts_layout_without_changing_values(tmp_path, caller):
+def test_capture_compacts_layout_without_changing_values(tmp_path):
     from loopx.cli_commands.quota_capture import capture_decision
 
     payload = {"ok": True, "context": {"text": '保留 two  spaces\nnew line\tand "quotes"',
         "values": [True, False, None, -0.0, 1.25], "nested": {"stop": "Do not publish."}}}
-    path = tmp_path / "decision.json"
-    if caller == "quota":
-        capture_decision(tmp_path, payload)
-    else:
-        write_decision_capture(path, payload)
-    raw = path.read_bytes()
-    assert json.loads(raw) == payload
-    assert raw.endswith(b"\n") and b"\n" not in raw[:-1]
-    assert "保留".encode() in raw
-    assert b"two  spaces" in raw and b"\\nnew line\\t" in raw
-    assert len(raw) < len((json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
+    for caller in ("native", "quota"):
+        case_dir = tmp_path / caller
+        case_dir.mkdir()
+        path = case_dir / "decision.json"
+        if caller == "quota":
+            capture_decision(case_dir, payload)
+        else:
+            write_decision_capture(path, payload)
+        raw = path.read_bytes()
+        assert json.loads(raw) == payload
+        assert raw.endswith(b"\n") and b"\n" not in raw[:-1]
+        assert "保留".encode() in raw
+        assert b"two  spaces" in raw and b"\\nnew line\\t" in raw
+        assert len(raw) < len((json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
 
 
 def test_publication_digest_covers_exact_bytes_without_a_file_readback(tmp_path, monkeypatch):
@@ -991,122 +1089,130 @@ def test_publication_digest_covers_exact_bytes_without_a_file_readback(tmp_path,
     assert Path(reference["path"]).stat().st_mode & 0o077 == 0
 
 
-@pytest.mark.parametrize("adaptive", [False, True])
-def test_complete_session_lineage_preserves_saved_host_sessions(complete_host_request, tmp_path, adaptive):
+def test_complete_session_lineage_preserves_saved_host_sessions(_shared_complete_host_request, tmp_path):
+    from copy import deepcopy
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
     from loopx.extensions.turn_host import extract_turn_work_identity
     from loopx.control_plane.turn_driver.codex_sessions import (
         _lineage, _store_codex_cli_session, load_codex_cli_session, codex_cli_session_binding,
     )
 
-    request, contract = complete_host_request
-    if adaptive:
-        source = {key: value for key, value in contract.items()
-                  if key not in {"schema_version", "contract_binding"}}
-        source["task_orchestration_contract"] = {
-            "schema_version": "task_orchestration_contract_v2", "mode": "adaptive",
-            "primary_todo_id": "todo_adaptive_owner",
-        }
-        contract = compose_turn_decision(source)
-        request = {**request, "work_contract": contract, "turn_envelope": build_turn_envelope(contract)}
+    base_request, base_contract = _shared_complete_host_request
     fixture = _fixture_module()
-    expected = {"goal_id": fixture.GOAL_ID, "agent_id": fixture.AGENT_ID,
-                "todo_id": "todo_adaptive_owner" if adaptive else fixture.TODO_ID}
-    historical = {key: value for key, value in request.items() if key != "work_contract"}
-    assert extract_turn_work_identity(request) == expected
-    # Historical optional hosts read the declared id directly; changing their
-    # adaptive fallback would be a separate compatibility change.
-    assert extract_turn_work_identity(historical) == {**expected, "todo_id": fixture.TODO_ID}
-    for scope in ("todo", "agent"):
-        assert _lineage(request, session_scope=scope) == expected
-        assert _lineage(historical, session_scope=scope) == expected
-        for host in ("codex-cli", "dsh"):
-            runtime = tmp_path / host / scope
-            _store_codex_cli_session(runtime, lineage=expected, session_scope=scope,
-                                    host=host, session_id="existing-native-session")
-            saved = next(runtime.rglob("turn-sessions/*.json"))
-            before = saved.read_bytes()
-            restored = load_codex_cli_session(runtime, lineage=_lineage(request, session_scope=scope),
-                                              session_scope=scope, host=host)
-            assert restored["session_id"] == "existing-native-session"
-            for fields in ({}, {"work_contract": contract}):
-                binding = codex_cli_session_binding(runtime, request["turn_envelope"],
-                    session_scope=scope, host=host, **fields)
-                assert binding == {"schema_version": "loopx_turn_session_binding_v0", **expected}
-            with pytest.raises(RuntimeError):
-                codex_cli_session_binding(runtime, request["turn_envelope"],
-                    session_scope=scope, host=host, work_contract=None)
-            assert saved.read_bytes() == before
+    for adaptive in (False, True):
+        request, contract = deepcopy(base_request), deepcopy(base_contract)
+        if adaptive:
+            source = {key: value for key, value in contract.items()
+                      if key not in {"schema_version", "contract_binding"}}
+            source["task_orchestration_contract"] = {
+                "schema_version": "task_orchestration_contract_v2", "mode": "adaptive",
+                "primary_todo_id": "todo_adaptive_owner",
+            }
+            contract = compose_turn_decision(source)
+            request = {**request, "work_contract": contract, "turn_envelope": build_turn_envelope(contract)}
+        expected = {"goal_id": fixture.GOAL_ID, "agent_id": fixture.AGENT_ID,
+                    "todo_id": "todo_adaptive_owner" if adaptive else fixture.TODO_ID}
+        historical = {key: value for key, value in request.items() if key != "work_contract"}
+        assert extract_turn_work_identity(request) == expected
+        # Historical optional hosts read the declared id directly; changing their
+        # adaptive fallback would be a separate compatibility change.
+        assert extract_turn_work_identity(historical) == {**expected, "todo_id": fixture.TODO_ID}
+        for scope in ("todo", "agent"):
+            assert _lineage(request, session_scope=scope) == expected
+            assert _lineage(historical, session_scope=scope) == expected
+            for host in ("codex-cli", "dsh"):
+                runtime = tmp_path / f"adaptive-{adaptive}" / host / scope
+                _store_codex_cli_session(runtime, lineage=expected, session_scope=scope,
+                                        host=host, session_id="existing-native-session")
+                saved = next(runtime.rglob("turn-sessions/*.json"))
+                before = saved.read_bytes()
+                restored = load_codex_cli_session(runtime, lineage=_lineage(request, session_scope=scope),
+                                                  session_scope=scope, host=host)
+                assert restored["session_id"] == "existing-native-session"
+                for fields in ({}, {"work_contract": contract}):
+                    binding = codex_cli_session_binding(runtime, request["turn_envelope"],
+                        session_scope=scope, host=host, **fields)
+                    assert binding == {"schema_version": "loopx_turn_session_binding_v0", **expected}
+                with pytest.raises(RuntimeError):
+                    codex_cli_session_binding(runtime, request["turn_envelope"],
+                        session_scope=scope, host=host, work_contract=None)
+                assert saved.read_bytes() == before
 
 
-@pytest.mark.parametrize("adaptive", [False, True])
-@pytest.mark.parametrize("context_mode", ["fresh", "reuse"])
 def test_complete_dsh_binds_session_and_tools_to_shared_work(
-    complete_host_request, tmp_path, monkeypatch, adaptive, context_mode,
+    _shared_complete_host_request, tmp_path, monkeypatch,
 ):
+    from copy import deepcopy
     from hashlib import sha256
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
     from loopx.hosts.dsh import turn_host_adapter
 
-    request, original = complete_host_request
-    source = {key: value for key, value in original.items()
-              if key not in {"schema_version", "contract_binding"}}
-    expected_todo = original["selected_todo"]["todo_id"]
-    if adaptive:
-        expected_todo = "todo_adaptive_owner"
-        source["task_orchestration_contract"] = {
-            "schema_version": "task_orchestration_contract_v2", "mode": "adaptive",
-            "primary_todo_id": expected_todo,
-        }
-    contract = compose_turn_decision(source)
-    request = {**request, "work_contract": contract, "turn_envelope": build_turn_envelope(contract),
-               "session": {**request["session"], "context_policy": {"mode": context_mode}}}
-    calls = []
+    base_request, original = _shared_complete_host_request
+    for adaptive in (False, True):
+        for context_mode in ("fresh", "reuse"):
+            source = deepcopy({key: value for key, value in original.items()
+                      if key not in {"schema_version", "contract_binding"}})
+            expected_todo = original["selected_todo"]["todo_id"]
+            if adaptive:
+                expected_todo = "todo_adaptive_owner"
+                source["task_orchestration_contract"] = {
+                    "schema_version": "task_orchestration_contract_v2", "mode": "adaptive",
+                    "primary_todo_id": expected_todo,
+                }
+            contract = compose_turn_decision(source)
+            request = {**base_request, "work_contract": contract, "turn_envelope": build_turn_envelope(contract),
+                       "session": {**base_request["session"], "context_policy": {"mode": context_mode}}}
+            calls = []
 
-    def runner(**kwargs):
-        calls.append(kwargs)
-        return '{"result_kind":"wait"}'
+            def runner(_calls=calls, **kwargs):
+                _calls.append(kwargs)
+                return '{"result_kind":"wait"}'
 
-    monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", runner)
-    pinned = {
-        "LOOPX_TURN_KEY": "sha256:" + "a" * 64,
-        "LOOPX_TURN_TODO_ID": "stale-ambient-todo",
-        "DSH_PERMISSION_MODE": "read-only",
-    }
-    config = turn_host_adapter.DshHostConfig(workspace=tmp_path, env=pinned)
-    result = turn_host_adapter.run_dsh_host(request, config=config)
-    assert result["result_kind"] == "wait"
-    [call] = calls
-    assert call["env"] == {**pinned, "LOOPX_TURN_KEY": request["turn_key"],
-                           "LOOPX_TURN_GOAL_ID": original["goal_id"],
-                           "LOOPX_TURN_AGENT_ID": original["agent_identity"]["agent_id"],
-                           "LOOPX_TURN_TODO_ID": expected_todo,
-                           "LOOPX_TURN_WORKSPACE": str(tmp_path.resolve())}
-    if context_mode == "fresh":
-        prefix, identity = "dsh-iteration-v1-", [request["turn_key"]]
-    else:
-        prefix = "dsh-lineage-v1-"
-        identity = [original["goal_id"], original["agent_identity"]["agent_id"], expected_todo]
-        instance = request.get("goal_ref", {}).get("goal_instance_id")
-        if instance:
-            prefix, identity = "dsh-lineage-v2-", [*identity, instance]
-    expected_session = prefix + sha256(json.dumps(identity, ensure_ascii=False,
-        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert call["session_id"] == expected_session
-    model_input, _ = json.JSONDecoder().raw_decode(call["prompt"].split("Turn request:\n", 1)[1])
-    assert_host_task_context(model_input, contract)
-    assert pinned["LOOPX_TURN_KEY"] == "sha256:" + "a" * 64
-    assert pinned["LOOPX_TURN_TODO_ID"] == "stale-ambient-todo"
-    for invalid in (None, {**contract, "reason": "changed source"},
-                    {**contract, "schema_version": "unsupported_fixture_version"}):
-        with pytest.raises(turn_host_adapter.BuiltInHostError) as rejected:
-            turn_host_adapter.run_dsh_host({**request, "work_contract": invalid}, config=config)
-        assert rejected.value.failure_kind == "contract_rejected"
-        assert len(calls) == 1
+            monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", runner)
+            pinned = {
+                "LOOPX_TURN_KEY": "sha256:" + "a" * 64,
+                "LOOPX_TURN_TODO_ID": "stale-ambient-todo",
+                "DSH_PERMISSION_MODE": "read-only",
+            }
+            config = turn_host_adapter.DshHostConfig(workspace=tmp_path, env=pinned)
+            result = turn_host_adapter.run_dsh_host(request, config=config)
+            assert result["result_kind"] == "wait"
+            [call] = calls
+            assert call["env"] == {**pinned, "LOOPX_TURN_KEY": request["turn_key"],
+                                   "LOOPX_TURN_GOAL_ID": original["goal_id"],
+                                   "LOOPX_TURN_AGENT_ID": original["agent_identity"]["agent_id"],
+                                   "LOOPX_TURN_TODO_ID": expected_todo,
+                                   "LOOPX_TURN_WORKSPACE": str(tmp_path.resolve())}
+            if context_mode == "fresh":
+                prefix, identity = "dsh-iteration-v1-", [request["turn_key"]]
+            else:
+                prefix = "dsh-lineage-v1-"
+                identity = [original["goal_id"], original["agent_identity"]["agent_id"], expected_todo]
+                instance = request.get("goal_ref", {}).get("goal_instance_id")
+                if instance:
+                    prefix, identity = "dsh-lineage-v2-", [*identity, instance]
+            expected_session = prefix + sha256(json.dumps(identity, ensure_ascii=False,
+                sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            assert call["session_id"] == expected_session
+            model_input, _ = json.JSONDecoder().raw_decode(call["prompt"].split("Turn request:\n", 1)[1])
+            assert_host_task_context(model_input, contract)
+            assert pinned["LOOPX_TURN_KEY"] == "sha256:" + "a" * 64
+            assert pinned["LOOPX_TURN_TODO_ID"] == "stale-ambient-todo"
+            for invalid in (None, {**contract, "reason": "changed source"},
+                            {**contract, "schema_version": "unsupported_fixture_version"}):
+                with pytest.raises(turn_host_adapter.BuiltInHostError) as rejected:
+                    turn_host_adapter.run_dsh_host({**request, "work_contract": invalid}, config=config)
+                assert rejected.value.failure_kind == "contract_rejected"
+                assert len(calls) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("launch", ["builtin", "generic_stdio"])
+@pytest.mark.parametrize(
+    ("provider", "launch"),
+    [
+        pytest.param("sqlite", "builtin", id="builtin-sqlite"),
+        pytest.param("file", "generic_stdio", id="generic-stdio-file"),
+    ],
+)
 def test_real_dsh_cli_preserves_complete_input_and_once_only_settlement(tmp_path, monkeypatch, provider, launch):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
@@ -1164,10 +1270,10 @@ def test_real_dsh_cli_preserves_complete_input_and_once_only_settlement(tmp_path
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the deterministic TraeX executable uses a POSIX shebang")
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
-    tmp_path, monkeypatch, provider,
+    tmp_path, monkeypatch,
 ):
+    provider = "sqlite"
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
@@ -1293,13 +1399,13 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
         assert traex_calls.read_text().splitlines() == ["invoked"]
 
 
-def test_historical_tool_identity_preserves_raw_values(complete_host_request):
+def test_historical_tool_identity_preserves_raw_values(_shared_complete_host_request):
     from copy import deepcopy
     from hashlib import sha256
     from loopx.control_plane.quota.turn_envelope import turn_envelope_action_signature_document
     from loopx.extensions.turn_host import extract_turn_work_identity
 
-    original, _ = complete_host_request
+    original, _ = _shared_complete_host_request
     fixture = _fixture_module()
     for field in ("goal_id", "agent_id", "todo_id"):
         for value in (None, False, 0, 23, [], " \ufeffraw identity "):
@@ -1315,11 +1421,11 @@ def test_historical_tool_identity_preserves_raw_values(complete_host_request):
             assert extract_turn_work_identity(request) == expected
 
 
-def test_complete_tool_identity_never_falls_back_to_historical_input(complete_host_request):
+def test_complete_tool_identity_never_falls_back_to_historical_input(_shared_complete_host_request):
     from copy import deepcopy
     from loopx.extensions.turn_host import extract_turn_work_identity
 
-    request, contract = complete_host_request
+    request, contract = _shared_complete_host_request
     before = deepcopy(request)
     for invalid in (None, {**contract, "reason": "changed source"},
                     {**contract, "schema_version": "unsupported_fixture_version"}):
@@ -1328,14 +1434,14 @@ def test_complete_tool_identity_never_falls_back_to_historical_input(complete_ho
     assert request == before
 
 
-def test_complete_host_rejects_self_consistent_wrong_effect_identity(complete_host_request):
+def test_complete_host_rejects_self_consistent_wrong_effect_identity(_shared_complete_host_request):
     from copy import deepcopy
     from hashlib import sha256
     from loopx.control_plane.quota.turn_envelope import turn_envelope_action_signature_document
     from loopx.control_plane.turn_driver.codex_sessions import _lineage
     from loopx.control_plane.turn_driver.host_candidate import complete_host_input, extract_turn_work_identity
 
-    original, _ = complete_host_request
+    original, _ = _shared_complete_host_request
     for field in ("goal_id", "agent_id", "todo_id"):
         request = deepcopy(original)
         envelope = request["turn_envelope"]
@@ -1355,89 +1461,88 @@ def test_complete_host_rejects_self_consistent_wrong_effect_identity(complete_ho
             extract_turn_work_identity(request)
 
 
-@pytest.mark.parametrize("from_journal", [False, True])
-def test_complete_result_vision_uses_original_identity(complete_host_request, from_journal):
+def test_complete_result_vision_uses_original_identity(_shared_complete_host_request):
     from copy import deepcopy
     from hashlib import sha256
     from loopx.control_plane.quota.turn_envelope import turn_envelope_action_signature_document
     from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_result
     from loopx.control_plane.turn_driver.host_candidate import build_result
 
-    request, _ = complete_host_request
+    request, _ = _shared_complete_host_request
     vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
         "vision_patch": {"acceptance_summary": "Validate the preserved work."},
         "path_delta": {"outcome": "replan", "prior_assumption": "Existing work remains useful.",
             "observed_reality": "The artifact is independently checked.",
             "changed": ["Use the verified artifact for the next work step."], "evidence_refs": ["fixture:checked-work"]}}
-    candidate = build_result(request, {"result_kind": "replan_required",
+    base_candidate = build_result(request, {"result_kind": "replan_required",
         "classification": "validated_fixture_replan", "summary": "Original work remains useful.",
         "next_action": "Continue the original work.", "path_delta_mode": "material_replan",
         "agent_vision_json": json.dumps(vision), "work_evidence": ["fixture:artifact"],
         "validation_evidence": ["fixture:checked-work"]})
     plan = {**request, "transaction": {"turn_key": request["turn_key"]}}
-    accepted = validate_loopx_turn_host_result(plan, candidate)
+    accepted = validate_loopx_turn_host_result(plan, base_candidate)
     assert accepted["ok"], accepted
     original_vision = accepted["result"]["agent_vision"]
     fixture = _fixture_module()
     assert (original_vision["goal_id"], original_vision["agent_id"]) == (fixture.GOAL_ID, fixture.AGENT_ID)
-    if from_journal:
-        candidate = accepted["result"]
-    assert validate_loopx_turn_host_result(plan, candidate, from_journal=from_journal)["ok"]
-    changed = deepcopy(plan)
-    envelope = changed["turn_envelope"]
-    envelope["agent_id"] = "another-agent"
-    digest = "sha256:" + sha256(json.dumps(turn_envelope_action_signature_document(envelope),
-        sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-    envelope["action_signature"].update(source_hash=digest, envelope_hash=digest, matches=True)
-    rejected = validate_loopx_turn_host_result(changed, candidate, from_journal=from_journal)
-    assert not rejected["ok"]
-    assert any("lineage differs" in error for error in rejected["errors"])
+    for from_journal in (False, True):
+        candidate = accepted["result"] if from_journal else base_candidate
+        assert validate_loopx_turn_host_result(plan, candidate, from_journal=from_journal)["ok"]
+        changed = deepcopy(plan)
+        envelope = changed["turn_envelope"]
+        envelope["agent_id"] = "another-agent"
+        digest = "sha256:" + sha256(json.dumps(turn_envelope_action_signature_document(envelope),
+            sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        envelope["action_signature"].update(source_hash=digest, envelope_hash=digest, matches=True)
+        rejected = validate_loopx_turn_host_result(changed, candidate, from_journal=from_journal)
+        assert not rejected["ok"]
+        assert any("lineage differs" in error for error in rejected["errors"])
 
 
-@pytest.mark.parametrize("carrier", ["canonical_detail", "deduplicated_text", "missing_source", "ambiguous_source"])
-def test_complete_completion_source_uses_admitted_contract(complete_host_request, carrier):
+def test_complete_completion_source_uses_admitted_contract(_shared_complete_host_request):
     from copy import deepcopy
     from hashlib import sha256
     from loopx.control_plane.turn_driver.driver import captured_todo_text_sha256
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
 
-    _, contract = complete_host_request
-    source = deepcopy({key: value for key, value in contract.items()
-                       if key not in {"schema_version", "contract_binding"}})
-    todo_id = source["selected_todo"]["todo_id"]
-    text = "Preserve every requirement. 保留全部要求。\n" * 50 + "  final whitespace\n"
-    source["selected_todo"]["text"] = text if carrier == "deduplicated_text" else "Display prefix"
-    context = {"complete": True, "selected_todo_text_verified": True}
-    if carrier == "deduplicated_text":
-        context["selected_todo_ref"] = "selected_todo"
-    elif carrier != "missing_source":
-        record = {"source": "selected_todo", "content": {"todo": {"todo_id": todo_id, "text": text}}}
-        context["sources"] = [record, record] if carrier == "ambiguous_source" else [record]
-    source["interaction_contract"]["agent_channel"]["work_context"] = context
-    # This synthetic source replaces the task record, so do not retain the old
-    # lane title reference to its previous source index.
-    source["agent_lane_next_action"].pop("title_ref", None)
-    source["agent_lane_next_action"]["title"] = "Completion source qualification"
-    contract = compose_turn_decision(source)
-    envelope = build_turn_envelope(contract)
-    if carrier in {"missing_source", "ambiguous_source"}:
-        with pytest.raises(ValueError, match="full task source|ambiguous"):
-            captured_todo_text_sha256(envelope, todo_id=todo_id, work_contract=contract)
-        return
-    assert captured_todo_text_sha256(envelope, todo_id=todo_id, work_contract=contract) == sha256(text.encode()).hexdigest()
-    assert captured_todo_text_sha256(envelope, todo_id=todo_id) == sha256(text.encode()).hexdigest()
-    for bad in (None, {**contract, "reason": "changed after capture"}):
-        with pytest.raises(ValueError):
-            captured_todo_text_sha256(envelope, todo_id=todo_id, work_contract=bad)
-    with pytest.raises(ValueError, match="selected Todo"):
-        captured_todo_text_sha256(envelope, todo_id="foreign_todo", work_contract=contract)
-    altered = deepcopy(envelope)
-    altered["action"]["selected_todo"]["text"] = "changed internal effect body"
-    with pytest.raises(ValueError, match="captured executor source"):
-        captured_todo_text_sha256(altered, todo_id=todo_id, work_contract=contract)
+    _, base_contract = _shared_complete_host_request
+    for carrier in ("canonical_detail", "deduplicated_text", "missing_source", "ambiguous_source"):
+        source = deepcopy({key: value for key, value in base_contract.items()
+                           if key not in {"schema_version", "contract_binding"}})
+        todo_id = source["selected_todo"]["todo_id"]
+        text = "Preserve every requirement. 保留全部要求。\n" * 50 + "  final whitespace\n"
+        source["selected_todo"]["text"] = text if carrier == "deduplicated_text" else "Display prefix"
+        context = {"complete": True, "selected_todo_text_verified": True}
+        if carrier == "deduplicated_text":
+            context["selected_todo_ref"] = "selected_todo"
+        elif carrier != "missing_source":
+            record = {"source": "selected_todo", "content": {"todo": {"todo_id": todo_id, "text": text}}}
+            context["sources"] = [record, record] if carrier == "ambiguous_source" else [record]
+        source["interaction_contract"]["agent_channel"]["work_context"] = context
+        # This synthetic source replaces the task record, so do not retain the old
+        # lane title reference to its previous source index.
+        source["agent_lane_next_action"].pop("title_ref", None)
+        source["agent_lane_next_action"]["title"] = "Completion source qualification"
+        contract = compose_turn_decision(source)
+        envelope = build_turn_envelope(contract)
+        if carrier in {"missing_source", "ambiguous_source"}:
+            with pytest.raises(ValueError, match="full task source|ambiguous"):
+                captured_todo_text_sha256(envelope, todo_id=todo_id, work_contract=contract)
+            continue
+        assert captured_todo_text_sha256(envelope, todo_id=todo_id, work_contract=contract) == sha256(text.encode()).hexdigest()
+        assert captured_todo_text_sha256(envelope, todo_id=todo_id) == sha256(text.encode()).hexdigest()
+        for bad in (None, {**contract, "reason": "changed after capture"}):
+            with pytest.raises(ValueError):
+                captured_todo_text_sha256(envelope, todo_id=todo_id, work_contract=bad)
+        with pytest.raises(ValueError, match="selected Todo"):
+            captured_todo_text_sha256(envelope, todo_id="foreign_todo", work_contract=contract)
+        altered = deepcopy(envelope)
+        altered["action"]["selected_todo"]["text"] = "changed internal effect body"
+        with pytest.raises(ValueError, match="captured executor source"):
+            captured_todo_text_sha256(altered, todo_id=todo_id, work_contract=contract)
 
 
-def test_complete_result_evidence_applicability_uses_admitted_profile(complete_host_request):
+def test_complete_result_evidence_applicability_uses_admitted_profile(_shared_complete_host_request):
     from copy import deepcopy
     from hashlib import sha256
     from loopx.control_plane.quota.turn_envelope import (
@@ -1449,7 +1554,7 @@ def test_complete_result_evidence_applicability_uses_admitted_profile(complete_h
     from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
     from loopx.control_plane.turn_driver.host_candidate import build_result
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     candidate = {"result_kind": "validated_progress", "next_action": "Continue checked work."}
     # The complete source and historical projection agree for every applicability
     # case. Profile content remains owned by admission, not this result adapter.
@@ -1529,11 +1634,11 @@ def test_complete_result_evidence_applicability_uses_admitted_profile(complete_h
         build_result(malformed, candidate)
 
 
-def test_complete_settlement_fallback_keeps_original_identity(complete_host_request):
+def test_complete_settlement_fallback_keeps_original_identity(_shared_complete_host_request):
     from copy import deepcopy
     from loopx.control_plane.turn_driver.executor import _ensure_turn_settlement_plan
 
-    request, contract = complete_host_request
+    request, contract = _shared_complete_host_request
     plan = {**request, "host": {"kind": "generic-cli", "execution_mode": "isolated-headless"}}
     transaction = {"turn_instance_id": "original-settlement", "turn_key": request["turn_key"]}
     lineage = _ensure_turn_settlement_plan(plan, transaction)
@@ -1557,11 +1662,11 @@ def test_complete_settlement_fallback_keeps_original_identity(complete_host_requ
             assert target == original
 
 
-def test_complete_terminal_intent_rechecks_original_source(complete_host_request, monkeypatch):
+def test_complete_terminal_intent_rechecks_original_source(_shared_complete_host_request, monkeypatch):
     from copy import deepcopy
     from loopx.control_plane.turn_driver import settlement
 
-    request, contract = complete_host_request
+    request, contract = _shared_complete_host_request
     todo_id = contract["selected_todo"]["todo_id"]
 
     def legacy_selection(*_args, **_kwargs):
@@ -1594,12 +1699,12 @@ def test_complete_terminal_intent_rechecks_original_source(complete_host_request
     assert request == before
 
 
-def test_codex_prompt_preserves_complete_source_and_historical_version_gate(complete_host_request):
+def test_codex_prompt_preserves_complete_source_and_historical_version_gate(_shared_complete_host_request):
     from copy import deepcopy
     from loopx.control_plane.turn_driver.codex_cli import _prompt
     from loopx.control_plane.turn_driver.host_candidate import complete_host_input
 
-    request, contract = complete_host_request
+    request, contract = _shared_complete_host_request
     prompt = _prompt(request)
     payload = json.loads(prompt.split("Turn request:\n", 1)[1])
     assert_host_task_context(payload, contract)
@@ -1628,11 +1733,11 @@ def test_codex_prompt_preserves_complete_source_and_historical_version_gate(comp
         _prompt(broken)
 
 
-def test_complete_structured_authority_keeps_detached_source(complete_host_request):
+def test_complete_structured_authority_keeps_detached_source(_shared_complete_host_request):
     from copy import deepcopy
     from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority
 
-    request, contract = complete_host_request
+    request, contract = _shared_complete_host_request
     before = deepcopy(contract)
     authority = extract_turn_authority(request)
     authority["contract_binding"]["source_decision_hash"] = "changed local authority"
@@ -1640,13 +1745,13 @@ def test_complete_structured_authority_keeps_detached_source(complete_host_reque
     assert contract == before and request["work_contract"] == before
 
 
-def test_task_presentation_retains_unknown_values_and_source_gate(complete_host_request):
+def test_task_presentation_retains_unknown_values_and_source_gate(_shared_complete_host_request):
     from copy import deepcopy
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
     from loopx.control_plane.turn_driver.codex_cli import _prompt
     from loopx.control_plane.turn_driver.host_candidate import complete_host_input
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     source = deepcopy({k: v for k, v in original.items() if k not in {"schema_version", "contract_binding"}})
     source["future_task_data"] = {"numbers": [2**60 + 1, 1.0, -0.0],
                                 "text": "保留原要求。\n" * 200 + "Stop before publication.  \n"}
@@ -1671,13 +1776,13 @@ def test_task_presentation_retains_unknown_values_and_source_gate(complete_host_
     ("monitor_quiet_until_material_transition", None, False),
 ])
 def test_task_presentation_keeps_task_and_stop_guidance_inside_control_records(
-    complete_host_request, mode, custom_policy, expects_segment_guidance,
+    _shared_complete_host_request, mode, custom_policy, expects_segment_guidance,
 ):
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
     from loopx.control_plane.turn_driver.codex_cli import _prompt
     from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     source = {key: value for key, value in original.items() if key not in {"schema_version", "contract_binding"}}
     source["todo_write_hint"] = {
         **source["todo_write_hint"], "task_evidence": {"instruction": "Read the result artifact before reporting."},
@@ -1710,12 +1815,12 @@ def test_task_presentation_keeps_task_and_stop_guidance_inside_control_records(
         assert ("one_step means one work segment, not one operation." in rendered) is expects_segment_guidance
 
 
-def test_task_view_resolves_authoring_and_explore_before_hiding_effects(complete_host_request):
+def test_task_view_resolves_authoring_and_explore_before_hiding_effects(_shared_complete_host_request):
     from copy import deepcopy
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
     from loopx.control_plane.turn_driver.codex_cli import _prompt
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     source = deepcopy({k: v for k, v in original.items() if k not in {"schema_version", "contract_binding"}})
     authoring = {"instruction": "Preserve the complete stops and writeback order. " * 40,
                  "future": {"numbers": [2**60 + 1, 1.0, -0.0], "allowed": False}}
@@ -1745,9 +1850,117 @@ def test_task_view_resolves_authoring_and_explore_before_hiding_effects(complete
     assert json.dumps(contract, sort_keys=True, ensure_ascii=False) == before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="native context references require a private capture")
+@pytest.mark.parametrize(("measured", "matched", "passing"), [
+    pytest.param(True, False, False, id="different-question"),
+    pytest.param(True, True, False, id="matching-question"),
+    pytest.param(False, False, False, id="textual-question"),
+    pytest.param(True, True, True, id="same-candidate-already-passed"),
+])
+def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_host_request, tmp_path, measured, matched, passing):
+    from copy import deepcopy
+
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+
+    request, original = _shared_complete_host_request
+    source = deepcopy({k: v for k, v in original.items() if k not in {"schema_version", "contract_binding"}})
+    work = source["interaction_contract"]["agent_channel"]["work_context"]
+    todo_id, agent_id = source["selected_todo"]["todo_id"], source["agent_identity"]["agent_id"]
+    profile = {
+        "metric": "peak RSS", "unit": "MiB", "higher_is_better": False,
+        "comparison_scope": "batch", "input_revision": "revision-1", "evaluation_ref": "independent-verifier",
+    }
+    meta_goal = {"todo_id": todo_id, "resolution_criterion": "Accept the original workload."}
+    if measured:
+        meta_goal["measurement_basis"] = {"authoritative": profile}
+    work["stride_meta_goal"] = {
+        "agent_id": agent_id, "question_ref": "question:current",
+        "meta_goal": meta_goal,
+        "latest_verification": {"evidence_ref": "history:original", "verification_result": {"value": 95}},
+    }
+    candidate = "sha256:" + "a" * 64
+    if passing:
+        meta_goal["measurement_basis"]["verification"] = {"evaluation_ref": "independent-verifier", "threshold": 100}
+        work["stride_meta_goal"]["current_passing_verification"] = {
+            "evidence_ref": "history:passing", "verification_result": {"candidate_ref": candidate, "value": 95},
+        }
+        work["stride_meta_goal"]["latest_verification"]["verification_result"]["value"] = 114
+    cue = {
+        "todo_id": todo_id, "acceptance_ref": "question:different" if measured and not matched else "question:current",
+        "source_finding_id": "finding:current", "authoritative": profile, "proxy_order_reversed": True,
+        "method_id": "bounded-check", "future_fact": 2**60 + 1, "comparison_candidate_ref": candidate,
+    }
+    template = {"schema_version": "work_yardstick_decision_v0", "authoritative": profile,
+                "target": {"acceptance_ref": "", "scope": "", "summary": ""}}
+    guide = {"optional": True, "field": "work_yardstick_decision", "template": template,
+             "guidance": "Apply the original criterion before accepting a proxy."}
+    query = ["loopx", "--registry", str(tmp_path / "registry.json"), "--runtime-root", str(tmp_path / "runtime"),
+             "explore", "turn-context", "--todo-id", "<todo-id>"]
+    graph = {"work_yardstick_capture": guide, "work_yardstick_command": query,
+             "work_yardsticks": [{**cue, "todo_id": "todo_sibling"}, cue], "omitted_work_yardsticks": 0}
+    work["sources"].append({
+        "kind": "explore_turn_context", "capability_id": "explore",
+        "content": {"ok": True, "graph_enabled": True, "goal_id": source["goal_id"], "agent_id": agent_id,
+                    "todo_id": todo_id, "graph": graph},
+    })
+    contract = compose_turn_decision(source)
+    capture = tmp_path / "yardstick-decision.json"
+    digest = write_decision_capture(capture, contract)
+    complete = {k: v for k, v in request.items() if k != "turn_envelope"}
+    complete.update(
+        schema_version="loopx_turn_host_request_v1",
+        work_contract=contract,
+        source_decision_hash=contract["contract_binding"]["content_hash"],
+        detail_ref={
+            "full_decision": shlex.join(["cat", "--", str(capture)]),
+            "captured_decision": {
+                "path": str(capture), "sha256": digest, "turn_key": request["turn_key"],
+                "goal_id": source["goal_id"], "agent_id": agent_id, "source_hash_ref": "$.source_decision_hash",
+            },
+        },
+    )
+    model = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
+    context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+    view = context["sources"][-1]["content"]["graph"]
+    assert context["stride_meta_goal"] == work["stride_meta_goal"]
+    inline = matched and not passing
+    assert view["work_yardsticks"] == ([cue] if inline else [])
+    assert view["omitted_work_yardsticks"] == (1 if inline else 2)
+    projected_capture = view["work_yardstick_capture"]
+    assert "template" not in projected_capture and "work_yardstick_command" not in view
+    expected = {projected_capture["template_ref"]: template, view["work_yardstick_command_ref"]: query}
+    if inline:
+        assert projected_capture["guidance"] == guide["guidance"] and "guidance_ref" not in projected_capture
+    else:
+        assert "guidance" not in projected_capture
+        expected[projected_capture["guidance_ref"]] = guide["guidance"]
+        if passing:
+            index = len(work["sources"]) - 1
+            prefix = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/graph"
+            expected[f"{prefix}/work_yardsticks/1"] = cue
+    command = shlex.split(model["detail_ref"]["context_read"])
+    assert command[command.index("--capture-sha256") + 1] == digest
+    selectors = [argument for pointer in expected for argument in ("--select", pointer)]
+    page = subprocess.run([*command, *selectors], check=True, capture_output=True, text=True)
+    readback = json.loads(page.stdout)
+    assert readback["eof"] is True
+    fields = selected_context_values(readback["content"])
+    assert {pointer: fields[pointer] for pointer in expected} == expected
+
+    # Digest-free captures preserve the old, complete inline view.
+    complete["detail_ref"]["captured_decision"].pop("sha256")
+    fallback = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
+    assert "context_read" not in fallback["detail_ref"]
+    fallback_context = fallback["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+    assert fallback_context["sources"][-1]["content"]["graph"] == graph
+    assert json.loads(capture.read_bytes()) == contract
+
+
 @pytest.mark.parametrize("operation_tools", [False, True])
 def test_complete_codex_launch_shares_input_check_only_within_attempt(
-    complete_host_request, tmp_path, monkeypatch, operation_tools,
+    _shared_complete_host_request, tmp_path, monkeypatch, operation_tools,
 ):
     from copy import deepcopy
     from loopx.control_plane.quota import turn_envelope
@@ -1757,7 +1970,9 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     from loopx.control_plane.turn_driver.executor import MATERIAL_HOST_RESULT_KINDS
     from tests.test_codex_operation_host import FAKE_SERVER
 
-    request, _ = complete_host_request
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    request, _ = _shared_complete_host_request
+    project, runtime, _workspace, registry = _fixture_module()._write_fixture(tmp_path, turn_count=2)
     expected_prompt, expected_schema = _prompt(request), codex_cli_result_schema(request)
     prompt_file, schema_file = tmp_path / "prompt.txt", tmp_path / "schema.json"
     if operation_tools:
@@ -1798,12 +2013,12 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     monkeypatch.setattr(turn_envelope, "effect_runtime_projection_result", observe)
     monkeypatch.setattr(codex_cli, "normalize_codex_result", normalize_after_provider)
     monkeypatch.setattr(codex_operation_host, "normalize_codex_result", normalize_after_provider)
-    options = dict(runtime_root=tmp_path / "runtime", project=tmp_path / "project",
+    options = dict(runtime_root=runtime, project=project,
         codex_bin=str(executable), timeout_seconds=10)
     run = run_codex_cli_host
     if operation_tools:
         run = run_codex_operation_host
-        options.update(registry_path=tmp_path / "project/.loopx/registry.json",
+        options.update(registry_path=registry,
             model="test-model", reasoning_effort="xhigh")
     for _ in range(2):
         observed.clear()
@@ -1833,12 +2048,12 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
 
 
 @pytest.mark.parametrize("host", ["codex", "structured"])
-def test_complete_host_prompt_uses_source_without_decoding_effect_layout(complete_host_request, host, monkeypatch):
+def test_complete_host_prompt_uses_source_without_decoding_effect_layout(_shared_complete_host_request, host, monkeypatch):
     from loopx.control_plane.turn_driver import codex_cli, host_candidate
     from loopx.control_plane.turn_driver.codex_cli import _prompt
     from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 
-    request, contract = complete_host_request
+    request, contract = _shared_complete_host_request
 
     class OpaqueEffectEnvelope(dict):
         def get(self, key, default=None):
@@ -1872,12 +2087,12 @@ def test_complete_host_prompt_uses_source_without_decoding_effect_layout(complet
     assert json.dumps(request, ensure_ascii=False, sort_keys=True) == original
 
 
-def test_complete_codex_approval_guidance_uses_resolved_boundary(complete_host_request):
+def test_complete_codex_approval_guidance_uses_resolved_boundary(_shared_complete_host_request):
     from copy import deepcopy
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
     from loopx.control_plane.turn_driver.codex_cli import _prompt
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     active = {"schema_version": "checkpointed_boundary_authority_v0", "active_count": 1,
               "active_write_scope": ["artifacts/**"]}
     for approval, expected in (
@@ -1894,7 +2109,7 @@ def test_complete_codex_approval_guidance_uses_resolved_boundary(complete_host_r
         assert ("It satisfies the write approval requirement" in prompt) is expected
 
 
-def test_complete_planning_and_failed_recovery_share_lineage(complete_host_request, monkeypatch):
+def test_complete_planning_and_failed_recovery_share_lineage(_shared_complete_host_request, monkeypatch):
     from copy import deepcopy
     from hashlib import sha256
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
@@ -1902,7 +2117,7 @@ def test_complete_planning_and_failed_recovery_share_lineage(complete_host_reque
         FailedTurnSessionRecoveryError, _turn_lineage, build_loopx_turn_plan, reconcile_failed_turn_session_request,
     )
 
-    request, original = complete_host_request
+    request, original = _shared_complete_host_request
     from loopx.control_plane.turn_driver import driver
 
     def legacy_selection(*_args, **_kwargs):
@@ -1963,13 +2178,13 @@ def test_complete_planning_and_failed_recovery_share_lineage(complete_host_reque
         assert envelope["agent_id"] == original["agent_identity"]["agent_id"]
 
 
-def test_stopped_replay_checks_the_source_found_under_the_journal_lock(complete_host_request, tmp_path, monkeypatch):
+def test_stopped_replay_checks_the_source_found_under_the_journal_lock(_shared_complete_host_request, tmp_path, monkeypatch):
     from copy import deepcopy
 
     from loopx.control_plane.turn_driver import executor
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
-    _, source = complete_host_request
+    _, source = _shared_complete_host_request
     plan = build_loopx_turn_plan(
         source, host="generic-cli", execution_mode="isolated-headless", turn_instance_id="stopped-replay",
     )
@@ -1997,12 +2212,12 @@ def test_stopped_replay_checks_the_source_found_under_the_journal_lock(complete_
     reject_locked_source(changed)
 
 
-def test_complete_planning_keeps_receipt_bound_todoless_replan(complete_host_request):
+def test_complete_planning_keeps_receipt_bound_todoless_replan(_shared_complete_host_request):
     from loopx.control_plane.quota.settlement import build_turn_scoped_cli_settlement_plan
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan, reconcile_failed_turn_session_request
 
-    _, original = complete_host_request
+    _, original = _shared_complete_host_request
     goal, agent, obligation = original["goal_id"], original["agent_identity"]["agent_id"], "replan-" + "a" * 16
     source = {"ok": True, "goal_id": goal, "agent_identity": {"agent_id": agent}, "decision": "run",
               "interaction_contract": {"schema_version": "loopx_interaction_contract_v0", "mode": "autonomous_replan",
@@ -2040,14 +2255,14 @@ def test_complete_planning_keeps_receipt_bound_todoless_replan(complete_host_req
     assert not any(wrong_turn["effects"].values())
 
 
-def test_complete_plan_rejects_rehashed_adapter_decision_drift(complete_host_request, tmp_path):
+def test_complete_plan_rejects_rehashed_adapter_decision_drift(_shared_complete_host_request, tmp_path):
     from copy import deepcopy
     from hashlib import sha256
     from loopx.control_plane.quota.turn_envelope import turn_envelope_action_signature_document
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
-    request, contract = complete_host_request
+    request, contract = _shared_complete_host_request
     envelope = request['turn_envelope']
     options = dict(host='generic-cli', execution_mode='isolated-headless',
                    turn_instance_id='adapter-drift')

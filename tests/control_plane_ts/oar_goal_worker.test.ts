@@ -1766,3 +1766,146 @@ test("createGoalQuotaProbe matrix aligns LOOPX_BIN trimming with Python bridge a
   const logged = (await readFile(invocationLog, "utf8")).trim().split("\n");
   assert.deepEqual(logged, invocations);
 });
+
+test("runOarGoalWorker handles external termination signal by closing session and releasing lease cleanly", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "oar-goal-signal-"));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+  const stateDir = path.join(dir, "state");
+  const runtime = scriptedRuntime({
+    id: "scripted",
+    turn: async (turn) => {
+      await new Promise<void>((resolve) => {
+        turn.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+  });
+  const hub = new OarSessionHub({ runtimeResolver: async () => runtime });
+  t.after(() => hub.disposeAll());
+  const controller = new AbortController();
+  const workerPromise = runOarGoalWorker({
+    hub,
+    runtimeId: "scripted",
+    goalId: "goal-sigterm-cleanup",
+    directory: dir,
+    taskBody: "Wait for signal",
+    stateDir,
+    signal: controller.signal,
+    quotaProbe: async (_state, { signal }) => {
+      setTimeout(() => controller.abort(new Error("Received SIGTERM")), 30);
+      await new Promise<never>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+      throw new Error("unreachable");
+    },
+  });
+  const res = await workerPromise;
+  assert.equal(res.kind, "paused");
+  assert.equal(res.reason, "worker_terminated");
+  assert.equal(hub.activeSessionCount, 0);
+  // Lease must be released so a second owner can acquire immediately.
+  const store = createGoalWorkerStateStore({ root: stateDir });
+  const acquired = await store.acquireLease("goal-sigterm-cleanup", "other-owner");
+  assert.equal(acquired.acquired, true, "external termination must release the goal worker lease");
+  await store.releaseLease("goal-sigterm-cleanup", "other-owner");
+
+  // Signal arriving while hub.openSession() is in flight must close the newly opened session
+  // and return paused/worker_terminated WITHOUT calling hub.sendPrompt().
+  let sendPromptCalls = 0;
+  let openCalls = 0;
+  const openAbortController = new AbortController();
+  const baseHub = new OarSessionHub({ runtimeResolver: async () => runtime });
+  t.after(() => baseHub.disposeAll());
+  const openGateHub = new Proxy(baseHub, {
+    get(target, prop) {
+      if (prop === "openSession") {
+        return async (...args: Parameters<OarSessionHub["openSession"]>) => {
+          openCalls += 1;
+          const opened = await target.openSession(...args);
+          openAbortController.abort(new Error("Received SIGTERM during openSession"));
+          return opened;
+        };
+      }
+      if (prop === "sendPrompt") {
+        return async (...args: Parameters<OarSessionHub["sendPrompt"]>) => {
+          sendPromptCalls += 1;
+          return target.sendPrompt(...args);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const openRes = await runOarGoalWorker({
+    hub: openGateHub,
+    runtimeId: "scripted",
+    goalId: "goal-sigterm-during-open",
+    directory: dir,
+    taskBody: "Must not dispatch after SIGTERM during open",
+    stateDir,
+    signal: openAbortController.signal,
+    quotaProbe: async () => runNowDecision(),
+  });
+  assert.equal(openCalls, 1);
+  assert.equal(sendPromptCalls, 0, "worker must not dispatch sendPrompt when terminated during openSession");
+  assert.equal(openRes.kind, "paused");
+  assert.equal(openRes.reason, "worker_terminated");
+  assert.equal(baseHub.activeSessionCount, 0, "newly opened session must be closed on termination");
+
+  // Signal arriving while sleeping between wait cycles must return paused/worker_terminated (NOT lease_held).
+  const sleepAbortController = new AbortController();
+  const notices: Array<{ kind: string; message: string }> = [];
+  const sleepRes = await runOarGoalWorker({
+    hub: baseHub,
+    runtimeId: "scripted",
+    goalId: "goal-sigterm-during-sleep",
+    directory: dir,
+    taskBody: "Sleep then terminate",
+    stateDir,
+    signal: sleepAbortController.signal,
+    onNotice: (n) => notices.push(n),
+    quotaProbe: async () => {
+      setTimeout(() => sleepAbortController.abort(new Error("Received SIGTERM during sleep")), 20);
+      return waitDecision();
+    },
+  });
+  assert.equal(sleepRes.kind, "paused");
+  assert.equal(sleepRes.reason, "worker_terminated");
+  assert.equal(notices.some((n) => n.kind === "lease_lost"), false, "termination during sleep must not emit lease_lost");
+
+  // Signal arriving during in-cycle lease refresh (2nd refreshLease call) must prevent starting
+  // an uncancelled quotaProbe, return paused/worker_terminated, and immediately release the lease.
+  const refreshAbortController = new AbortController();
+  const realRefreshStore = createGoalWorkerStateStore({ root: stateDir });
+  let refreshCount = 0;
+  let refreshProbeCalls = 0;
+  const wrappedRefreshStore = {
+    ...realRefreshStore,
+    async refreshLease(goalId: string, ownerId?: string): Promise<void> {
+      refreshCount += 1;
+      await realRefreshStore.refreshLease(goalId, ownerId);
+      if (refreshCount === 2) {
+        refreshAbortController.abort(new Error("Received SIGTERM during in-cycle lease refresh"));
+      }
+    },
+  };
+  const refreshRes = await runOarGoalWorker({
+    hub: baseHub,
+    runtimeId: "scripted",
+    goalId: "goal-sigterm-during-lease-refresh",
+    directory: dir,
+    taskBody: "Must not start quotaProbe after SIGTERM during lease refresh",
+    stateStore: wrappedRefreshStore,
+    signal: refreshAbortController.signal,
+    quotaProbe: async () => {
+      refreshProbeCalls += 1;
+      return runNowDecision();
+    },
+  });
+  assert.equal(refreshCount, 2, "test must exercise the in-cycle (2nd) lease refresh");
+  assert.equal(refreshProbeCalls, 0, "stop during in-cycle lease refresh must not start a new quota probe");
+  assert.equal(refreshRes.kind, "paused");
+  assert.equal(refreshRes.reason, "worker_terminated");
+  const takeover = await realRefreshStore.acquireLease("goal-sigterm-during-lease-refresh", "takeover-owner");
+  assert.equal(takeover.acquired, true, "lease must be released immediately after stop during lease refresh");
+  await realRefreshStore.releaseLease("goal-sigterm-during-lease-refresh", "takeover-owner");
+});

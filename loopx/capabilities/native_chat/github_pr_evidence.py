@@ -1083,6 +1083,7 @@ def observe_github_repository_prs(
         return {"status": "unavailable", "repository": repo_slug}
     owner, name = normalized.split("/", 1)
     raw_nodes_by_number: dict[int, Mapping[str, Any]] = {}
+    seen_cursors: set[str] = set()
     cursor: str | None = None
     truncated = False
     size_index = 0
@@ -1149,25 +1150,25 @@ def observe_github_repository_prs(
             nodes = pull_requests.get("nodes") if isinstance(pull_requests, Mapping) else None
             if not isinstance(nodes, list):
                 return {"status": "unavailable", "repository": repo_slug}
-            for node in nodes:
-                if not isinstance(node, Mapping):
-                    continue
-                number = int(node.get("number") or 0)
-                if number > 0:
-                    raw_nodes_by_number[number] = node
-            pages_fetched += 1
             page_info = pull_requests.get("pageInfo")
-            if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not True:
-                break
-            next_cursor = str(page_info.get("endCursor") or "").strip()
-            if not next_cursor or next_cursor == cursor:
-                if pages_fetched < effective_max_pages:
+            has_next_page = page_info.get("hasNextPage") if isinstance(page_info, Mapping) else None
+            if not isinstance(has_next_page, bool):
+                return {"status": "unavailable", "repository": repo_slug}
+            for node in nodes:
+                number = node.get("number") if isinstance(node, Mapping) else None
+                if type(number) is not int or number <= 0:
                     return {"status": "unavailable", "repository": repo_slug}
-                truncated = True
+                raw_nodes_by_number[number] = node
+            pages_fetched += 1
+            if not has_next_page:
                 break
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor in seen_cursors:
+                return {"status": "unavailable", "repository": repo_slug}
             if pages_fetched >= effective_max_pages:
                 truncated = True
                 break
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
         items: list[dict[str, Any]] = []
         for number in sorted(raw_nodes_by_number):

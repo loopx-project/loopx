@@ -1,10 +1,10 @@
 import { createHash, type Hash } from "node:crypto";
 
 import type { JsonObject } from "../effect_program.ts";
+import { AuthorityStoreProtocolError } from "../effect_runtime_errors.ts";
 import type { AuthorityStoreCommit } from "./authority_store.ts";
 
-/** Provider-neutral validation failure at the authority-store boundary. */
-export class AuthorityStoreProtocolError extends Error {}
+export { AuthorityStoreProtocolError };
 
 export function isAuthorityJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);

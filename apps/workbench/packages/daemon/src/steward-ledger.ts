@@ -200,6 +200,7 @@ export interface StewardLedgerDeps {
   loopx?: LoopxService;
   coreUrl?: URL | null;
   dataDir: string;
+  wakeDebounceMs?: number;
   supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
 }
 
@@ -211,7 +212,7 @@ export interface StewardLedgerReadOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_CORE_GOALS_TIMEOUT_MS = 2000;
+const DEFAULT_CORE_GOALS_TIMEOUT_MS = 10_000;
 
 interface CoreGoalEntry {
   goalId: string;
@@ -436,6 +437,7 @@ export class StewardLedgerService {
       manager: deps.manager,
       adapters: deps.adapters,
       loopx: deps.loopx,
+      wakeDebounceMs: deps.wakeDebounceMs,
     });
     this.supervision = new StewardSupervisionService({
       store: deps.store,
@@ -445,6 +447,7 @@ export class StewardLedgerService {
       ...deps.supervision,
     });
     this.dispatch.setProjectMemoryProvider((projectRoot) => this.supervision.memory.formatPromptContext(projectRoot));
+    this.dispatch.setSupervisionWakePolicy(this.supervision);
     this.dispatch.setTaskDispatchedHook((task) => {
       this.supervision.autoGrantLoopTaskIfEligible(task);
     });
@@ -1806,6 +1809,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           }
         }
 
+        const rawRequireApproval = params.requireApproval ?? params.require_approval;
         result = await service.dispatch.sessionHandoff({
           mode: params.mode as 'spawn' | 'continue',
           title: typeof params.title === 'string' ? params.title : undefined,
@@ -1821,7 +1825,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           permissionMode: effectivePermissionMode,
           workspace: effectiveWorkspace,
           ownerStep: (params.ownerStep ?? params.owner_step) as StewardOwnerStep | null | undefined,
-          requireApproval: (params.requireApproval ?? params.require_approval) === true,
+          requireApproval: typeof rawRequireApproval === 'boolean' ? rawRequireApproval : undefined,
           targetKind: rawTargetKind === 'workbench_thread' || rawTargetKind === 'local_session' ? rawTargetKind : undefined,
           targetId: typeof rawTargetId === 'string' ? rawTargetId : undefined,
           expectedLastTurnId: rawExpected === undefined ? undefined : rawExpected === null ? null : String(rawExpected),

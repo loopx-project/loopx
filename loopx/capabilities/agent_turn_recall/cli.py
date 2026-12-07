@@ -214,11 +214,13 @@ def _deduplicated_payload(
     *,
     goal_id: str,
     agent_id: str,
+    situation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     return deduplicated_agent_turn_recall_payload(
         receipt,
         goal_id=goal_id,
         agent_id=agent_id,
+        situation=situation,
     )
 
 
@@ -284,6 +286,7 @@ def handle_agent_turn_recall_command(
                     previous,
                     goal_id=args.goal_id,
                     agent_id=args.agent_id,
+                    situation=situation,
                 )
                 if previous
                 and previous.get("turn_recall_id") == situation["turn_recall_id"]
