@@ -726,6 +726,12 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     # Simulate a Host losing the successful Hook output and presenting its
     # original pre-claim capture again in the same session.
     assert _present_saved_guard(tmp_path, native, capture, scenario, "preparation-turn") == digest
+    journal_path = native / "session.json"
+    journal = json.loads(journal_path.read_bytes())
+    # Older journals can retain an observation which the current authority
+    # does not confirm. It must never suppress recovery of an unsettled Turn.
+    journal["host_execution_preparation"]["settlement_observed"] = True
+    journal_path.write_text(json.dumps(journal), encoding="utf-8")
     lost_output = subprocess.run(hook, input=json.dumps(hook_event), env=hook_env, cwd=tmp_path,
         capture_output=True, text=True, timeout=30)
     assert lost_output.returncode == 0, lost_output.stderr
@@ -753,6 +759,7 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
             env=hook_env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
         assert shown.returncode == 0, shown.stderr
         assert ("host_execution_preparation_readback_required" in shown.stdout) is should_repeat, shown.stdout
+    assert "settlement_observed" not in json.loads(journal_path.read_bytes())["host_execution_preparation"]
     assert log.read_bytes() == events
 
     source = Path(source)
