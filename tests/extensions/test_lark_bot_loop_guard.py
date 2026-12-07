@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1438,6 +1439,69 @@ def test_maintenance_pruning_runs_outside_event_lock_with_constant_amortized_io(
     assert all(not target.exists() for target in stale_targets)
     # Recent files remain untouched.
     assert created_paths[1].is_file()
+
+
+def test_pruning_reaches_dense_bucket_tails_and_preserves_live_records(tmp_path: Path) -> None:
+    from loopx.extensions.lark import bot_loop_guard as guard
+
+    now = datetime.now(UTC).timestamp()
+    state_root = tmp_path / "state"
+    (state_root / "00").mkdir(parents=True)
+    (state_root / "01").mkdir()
+    active = state_root / "00" / "active.json"
+    active.write_text("{}", encoding="utf-8")
+    stale = []
+    fresh = []
+    for directory in (state_root / "00", state_root / "01", state_root):
+        for index in range(64):
+            (directory / f"{index:032x}.json").write_text("{}", encoding="utf-8")
+        # Use the real filesystem order. Keep a full sweep budget of fresh
+        # entries ahead of the stale record on each platform.
+        with os.scandir(directory) as entries:
+            records = [Path(entry.path) for entry in entries
+                       if entry.name.endswith(".json") and Path(entry.path) != active]
+        fresh.append(records[0])
+        stale.append(records[-1])
+    for path in [active, *stale]:
+        os.utime(path, (now - 9 * 86400, now - 9 * 86400))
+
+    for _ in range(100):
+        guard._prune_stale_state_files(state_root, current_path=active, now_epoch=now,
+                                       budget=16, interval_seconds=0)
+        if not any(path.exists() for path in stale):
+            break
+    assert not any(path.exists() for path in stale)
+    assert all(path.exists() for path in [active, *fresh])
+
+
+def test_prune_cursor_eviction_closes_the_iterator_and_retains_next_bucket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.extensions.lark import bot_loop_guard as guard
+
+    monkeypatch.setattr(guard, "_MAX_PRUNE_CURSORS", 1)
+    # The real registry may still hold cursors for earlier test roots.
+    monkeypatch.setattr(guard, "_prune_cursors", OrderedDict())
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root in (first, second):
+        bucket = root / "00"
+        bucket.mkdir(parents=True)
+        for index in range(8):
+            (bucket / f"{index}.json").write_text("{}", encoding="utf-8")
+    now = datetime.now(UTC).timestamp()
+
+    def sweep(root: Path) -> None:
+        guard._prune_stale_state_files(root, current_path=root / "live.json", now_epoch=now,
+                                       budget=2, interval_seconds=0)
+
+    sweep(first)
+    opened = guard._prune_cursors[first].entries
+    sweep(second)
+    assert next(opened, None) is None
+    assert list(guard._prune_cursors) == [second]
+    assert json.loads((first / guard._PRUNE_META_FILENAME).read_text())["bucket"] == 1
+    sweep(first)
+    assert json.loads((first / guard._PRUNE_META_FILENAME).read_text())["bucket"] > 1
 
 
 def test_due_sweep_bounds_directory_iteration_at_4096_records_without_prefix_walk(
