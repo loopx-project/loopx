@@ -2012,11 +2012,11 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     normalizer = codex_cli.normalize_codex_result
     expected_source = request["work_contract"]
 
-    def normalize_after_provider(request, result):
+    def normalize_after_provider(request, result, **kwargs):
         nonlocal phase
         assert phase == "prepare"
         phase = "result"
-        return normalizer(request, result)
+        return normalizer(request, result, **kwargs)
 
     def observe(method, arguments, **kwargs):
         if arguments.get("operation") in {"host_context", "host_dispatch_context", "validate_complete"}:
