@@ -458,6 +458,73 @@ def test_completed_request_correction_survives_queue_loss_restart_and_retry(proj
         restarted.close()
 
 
+@pytest.mark.parametrize("complete_during", ["queue_read", "return_validation"])
+def test_management_read_keeps_committed_revision_results(project_peer, monkeypatch, complete_during):
+    from loopx.control_plane.collaboration import inbox
+
+    f = project_peer
+    service = f["service"]
+    session_id = f["session"]["session_id"]
+    management_path = f"/api/chat/sessions/{session_id}/collaboration"
+    allow(f)
+    first = service.publish(f["body"])
+    assert f["runtime"].wait_for_turn(
+        session_id=session_id, turn_id=first["turn_id"], timeout_sec=15,
+    )["status"] == "completed"
+    request_id = first["request_id"]
+    recipient = f["body"]["recipient"]
+
+    def complete_correction(revision):
+        current = service._view(service._entry(request_id, recipient))
+        assert current["revision"] == revision
+        service.control({
+            "requester": f["body"]["requester"], "recipient": recipient,
+            "request_id": request_id, "control": "revise",
+            "parameters": {
+                "operation_id": f"correct-revision-{revision}",
+                "expected_revision": revision, "expected_digest": current["revision_digest"],
+                "brief": _brief(f"Verify the evidence for revision {revision + 1}"),
+                "reason": "The source added evidence during management readback",
+            },
+        })
+        next_turn = service.publish(f["body"])
+        done = f["runtime"].wait_for_turn(
+            session_id=session_id, turn_id=next_turn["turn_id"], timeout_sec=15,
+        )
+        assert done["status"] == "completed", done
+        assert done["collaboration_answer"]["request_revision"] == revision + 1
+
+    if complete_during == "return_validation":
+        complete_correction(1)
+    with monkeypatch.context() as patch:
+        if complete_during == "queue_read":
+            turn_for_client = f["store"].turn_for_client
+
+            def read_queue_with_correction(*args, **kwargs):
+                patch.setattr(f["store"], "turn_for_client", turn_for_client)
+                complete_correction(1)
+                return turn_for_client(*args, **kwargs)
+
+            patch.setattr(f["store"], "turn_for_client", read_queue_with_correction)
+        else:
+            inspect_result = inbox.inspect_result_identity
+
+            def inspect_with_correction(reply, entry, path, **kwargs):
+                if reply.get("phase") == "conclusion" and reply.get("request_revision") == 2:
+                    complete_correction(2)
+                return inspect_result(reply, entry, path, **kwargs)
+
+            patch.setattr(inbox, "inspect_result_identity", inspect_with_correction)
+        status, view = f["http"](management_path)
+
+    assert status == 200, view
+    assert [reply["request_revision"] for reply in view["requests"][0]["returns"]] == [1, 2]
+    status, view = f["http"](management_path)
+    assert status == 200, view
+    expected = [1, 2, 3] if complete_during == "return_validation" else [1, 2]
+    assert [reply["request_revision"] for reply in view["requests"][0]["returns"]] == expected
+
+
 def test_correction_at_native_write_does_not_execute_twice(project_peer, monkeypatch):
     f = project_peer
     allow(f)
