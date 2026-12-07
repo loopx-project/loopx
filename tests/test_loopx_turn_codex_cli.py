@@ -2213,3 +2213,6 @@ def test_turn_prompt_prohibits_absolute_local_paths_and_renders_retry_remediatio
     )
     assert "Verified ordinary public URLs required by the task" in generic_prompt
     assert request["retry_remediation"] in generic_prompt
+    for material_prompt in (prompt, generic_prompt):
+        assert "nonempty prior_assumption and observed_reality" in material_prompt
+        assert "at least one nonempty item in retained, changed or stopped" in material_prompt
