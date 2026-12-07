@@ -103,3 +103,33 @@ test('the core event URL becomes the proxy path', () => {
   assert.equal(proxyPathOfCorePath('/api/chat/sessions/x/turns/t/events'), '/api/loopx/api/chat/sessions/x/turns/t/events');
   assert.equal(proxyPathOfCorePath('/status.json'), '/status.json');
 });
+
+test('live Core steps retain details, update by identity and reject malformed details', () => {
+  const step = { id: 'read-1', kind: 'command', state: 'running', title: 'Read fixture', detail: 'Synthetic details' };
+  const event = (value: unknown, label = '') => ({ id: '1', kind: 'agent.phase', payload: { label, step: value } });
+  let turn = applyManagerEvent(idle, event(step, 'Reading'));
+  assert.deepEqual(turn.workSteps, [step]);
+  turn = applyManagerEvent(turn, event({ ...step, state: 'failed', detail: '', exit_code: 1 }, 'Reading'));
+  assert.equal(turn.workSteps?.length, 1);
+  assert.equal(turn.workSteps?.[0].detail, step.detail);
+  assert.equal(turn.workSteps?.[0].exit_code, 1);
+  const before = JSON.stringify(turn);
+  for (const invalid of [step, { ...step, kind: 'reasoning', reasoning_summary: true },
+    { ...step, id: 'new', detail: 'x'.repeat(4201) }, { ...step, kind: 'unknown' }, { ...step, kind: ['command'] },
+    { ...step, id: '' }, { ...step, state: 'unknown' }, { ...step, title: 'x'.repeat(201) }]) {
+    assert.equal(JSON.stringify(applyManagerEvent(turn, event(invalid))), before);
+  }
+  assert.deepEqual(idle.steps, [], 'folding cannot mutate the previous turn');
+});
+
+test('live details are bounded and terminal events hand back to stored history', () => {
+  let turn = idle;
+  for (let n = 0; n < 90; n++) turn = applyManagerEvent(turn, { id: String(n), kind: 'agent.phase',
+    payload: { step: { id: String(n), kind: 'tool', state: 'completed', title: 'Tool', detail: 'Public synthetic result' } } });
+  assert.equal(turn.workSteps?.length, 80);
+  assert.equal(turn.workSteps?.[0].id, '10');
+  for (const kind of ['turn.completed', 'turn.failed', 'turn.interrupted']) {
+    assert.deepEqual(applyManagerEvent(turn, { id: 'end', kind, payload: {} }).workSteps, []);
+  }
+  assert.equal('workSteps' in parseManagerHistory([{ role: 'agent', text: 'Stored answer' }])[0], false);
+});
