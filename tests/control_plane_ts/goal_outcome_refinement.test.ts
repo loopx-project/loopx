@@ -8,7 +8,7 @@ import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_au
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {readCanonicalSnapshotFromStore, CANONICAL_SNAPSHOT_PAGE_REQUEST} from "../../loopx/control_plane/coordination/canonical_snapshot_page.ts";
 import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
-import {refineGoalOutcome, projectGoalOutcomes} from "../../loopx/control_plane/goals/outcome_requirements.ts";
+import {refineGoalOutcome, projectGoalOutcomes, observeOutcomePrWaits} from "../../loopx/control_plane/goals/outcome_requirements.ts";
 import {refineGoalAcceptanceOutcome, inspectGoalAcceptance, configureGoalAcceptance, transitionGoalAcceptanceLifecycle} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {observeAcceptanceOracles} from "../../loopx/control_plane/goals/acceptance_oracle.ts";
 import {projectGoalAcceptance} from "../../loopx/control_plane/goals/acceptance_contract.ts";
@@ -27,6 +27,23 @@ function outcomeGaps(head: JsonObject, acceptance: JsonObject = {}): JsonObject[
   return projectGoalOutcomes(head, goal, acceptance)!.acceptance_gaps as JsonObject[];
 }
 
+test("an outcome records missing registration only against the observed roster of its own lifetime", () => {
+  const base = fixture();
+  const head = {...base, goal_outcomes: refineGoalOutcome(base, goal, null, "author", patch())};
+  const registered = projectGoalOutcomes(head, goal, {}, ["author", "peer"])!;
+  const unknown = projectGoalOutcomes(head, goal, {})!;
+  assert.deepEqual(unknown, registered);
+  for (const roster of [[], ["peer"]]) {
+    const projected = projectGoalOutcomes(head, goal, {}, roster)!;
+    const [observed] = projected.outcomes as JsonObject[];
+    const {owner_registration_missing, ...retained} = observed;
+    assert.equal(owner_registration_missing, true);
+    assert.deepEqual(retained, (registered.outcomes as JsonObject[])[0]);
+    assert.deepEqual(projected.acceptance_gaps, registered.acceptance_gaps);
+  }
+  assert.deepEqual(projectGoalOutcomes(head, goal, {}, ["author"]), unknown);
+});
+
 function outcomeAck(gaps: JsonObject[]): JsonObject {
   return {recorded: true, agent_id: "author", generated_at: "2026-08-01T00:00:00Z",
     semantic_delta: {accepted: true, obligation_id: "replan-1111111111111111",
@@ -34,6 +51,91 @@ function outcomeAck(gaps: JsonObject[]): JsonObject {
       trigger_kinds: [...new Set(gaps.map(gap => gap.kind))],
       trigger_checkpoints: gaps.slice(0, 3).map(({kind, frontier_revision}) => ({kind, frontier_revision}))}};
 }
+
+test("a PR-gated successor covers the outcome only when its own resume condition is ready", () => {
+  const task = {todo_id: "todo_tour", role: "agent", status: "open", task_class: "advancement_task",
+    done: false, archive_state: "active", text: "Prepare the tour", claimed_by: "author"};
+  const base = authorityProjectionFixture(goal, [task]);
+  const contract = projectGoalAcceptance({...base, goal_outcomes: refineGoalOutcome(base, goal, null, "author", patch())}, goal);
+  const parent = {...task, successor_todo_ids: ["todo_next"], resume_when: "pr_merged:example/project#1",
+    resume_condition: {kind: "pr_merged"}, resume_ready: false};
+  const successor = {...parent, todo_id: "todo_next", successor_todo_ids: [], resume_when: "pr_merged:example/project#2"};
+  const gaps = (items: JsonObject[]) => (observeOutcomePrWaits(contract, items).outcome_requirements as JsonObject).acceptance_gaps as JsonObject[];
+  assert.equal(gaps([parent, successor]).length, 1);
+  const reviewed = {...parent, evidence: "dependency:initial"};
+  const revision = gaps([reviewed, successor])[0].frontier_revision;
+  assert.equal(gaps([{...reviewed, updated_at: "later"}, successor])[0].frontier_revision, revision);
+  assert.notEqual(gaps([{...reviewed, evidence: "dependency:revised"}, successor])[0].frontier_revision, revision);
+  assert.equal(gaps([parent, {...successor, resume_ready: true}]).length, 0);
+  assert.equal(gaps([parent, {...successor, task_class: "continuous_monitor", resume_ready: true}]).length, 1);
+  assert.equal(gaps([{...parent, resume_when: "todo_done:todo_dependency", resume_condition: {kind: "todo_done"}}, successor]).length, 1);
+  assert.equal(gaps([{...parent, resume_ready: true}, successor]).length, 0);
+  assert.deepEqual((contract.outcome_requirements as JsonObject).acceptance_gaps, []);
+});
+
+test("held linked work calls for a scoped review without reopening the Todo", () => {
+  const todo = {todo_id: "todo_tour", role: "agent", text: "Produce the presentation",
+    task_class: "advancement_task", claimed_by: "author", archive_state: "active"};
+  const linked = [todo, {...todo, todo_id: "todo_recovery"}];
+  const base = authorityProjectionFixture(goal, linked.map(row => ({...row, status: "open", done: false})));
+  const outcomes = refineGoalOutcome(base, goal, null, "author", patch({todo_ids: linked.map(row => row.todo_id)}));
+  const gaps = (first: string, second: string) => outcomeGaps(authorityProjectionFixture(goal,
+    linked.map((row, index) => {
+      const status = [first, second][index];
+      return {...row, status, done: status === "done" || status === "deferred"};
+    }),
+    [], "native", {goal_outcomes: outcomes}));
+  assert.deepEqual(gaps("blocked", "open"), []);
+  const held = gaps("deferred", "blocked");
+  assert.equal(held.length, 1);
+  assert.deepEqual(held[0].requirement_ids, ["opening"]);
+  assert.equal(held[0].kind, "goal_outcome_uncovered");
+  const ack = outcomeAck(held);
+  const recognized = (current: JsonObject[]) => projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: current}).acknowledged;
+  assert.equal(recognized(gaps("deferred", "blocked")), true);
+  assert.equal(recognized(gaps("deferred", "done")), false);
+  assert.ok(gaps("done", "blocked").length);
+});
+
+test("a linked Todo reclassified as a monitor keeps its identity without covering an unmet outcome", () => {
+  const first = {todo_id: "todo_tour", role: "agent", task_class: "advancement_task", status: "open", done: false,
+    archive_state: "active", text: "Prepare the tour"};
+  const second = {...first, todo_id: "todo_recovery"};
+  const base = authorityProjectionFixture(goal, [first, second]);
+  const declaration = refineGoalOutcome(base, goal, null, "author", patch({todo_ids: [first.todo_id, second.todo_id]}));
+  const project = (firstClass: string, secondStatus: string) => projectGoalOutcomes(
+    authorityProjectionFixture(goal, [{...first, task_class: firstClass}, {...second, status: secondStatus, done: secondStatus !== "open"}],
+      [], "native", {goal_outcomes: declaration}), goal, {})!;
+  assert.deepEqual(project("advancement_task", "done").acceptance_gaps, []);
+  assert.deepEqual(project("continuous_monitor", "open").acceptance_gaps, []);
+  const reclassified = project("continuous_monitor", "done");
+  const [gap] = reclassified.acceptance_gaps as JsonObject[];
+  assert.equal(gap?.kind, "goal_outcome_uncovered");
+  assert.deepEqual(gap.requirement_ids, ["opening"]);
+  const [outcome] = reclassified.outcomes as JsonObject[];
+  assert.deepEqual((outcome.work as JsonObject[]).find(row => row.todo_id === first.todo_id),
+    {todo_id: first.todo_id, status: "open", task_class: "continuous_monitor"});
+  assert.equal((project("continuous_monitor", "deferred").acceptance_gaps as JsonObject[]).length, 1);
+});
+
+test("an open dependency wait outlives its independent successor only on fresh review", () => {
+  const task = {todo_id: "todo_tour", role: "agent", task_class: "advancement_task", status: "open",
+    done: false, archive_state: "active", claimed_by: "author", text: "Prepare the tour"};
+  const monitor = {...task, todo_id: "todo_monitor", task_class: "continuous_monitor", material_change_generation: 1};
+  const other = {...task, todo_id: "todo_sample"};
+  const parent = {...task, resume_when: "monitor_changed:todo_monitor", resume_monitor_generation: 1, successor_todo_ids: [other.todo_id]};
+  const declaration = refineGoalOutcome(authorityProjectionFixture(goal, [task]), goal, null, "author", patch());
+  const gaps = (linked: JsonObject, successor: JsonObject, source = monitor) =>
+    outcomeGaps(authorityProjectionFixture(goal, [linked, successor, source], [], "native", {goal_outcomes: declaration}));
+  const done = {...other, status: "done", done: true};
+  assert.deepEqual(gaps(parent, other), []);
+  assert.deepEqual(gaps(parent, done)[0]?.requirement_ids, ["opening"]);
+  assert.deepEqual(gaps(parent, done, {...monitor, material_change_generation: 2}), []);
+  assert.equal(gaps({...parent, resume_when: "todo_done:todo_sample", successor_todo_ids: []}, other).length, 1);
+  assert.deepEqual(gaps({...parent, resume_when: "todo_done:todo_sample", successor_todo_ids: []}, done), []);
+  assert.equal(gaps(parent, {...other, resume_when: "todo_done:todo_tour"}).length, 1);
+});
 
 test("refinement retains original intent, accumulates requirements and cannot invent success", () => {
   const original = fixture();
@@ -49,10 +151,6 @@ test("refinement retains original intent, accumulates requirements and cannot in
   const projection = projectGoalAcceptance({...original, goal_outcomes: next}, goal);
   const outcomes = (projection.outcome_requirements as JsonObject).outcomes as JsonObject[];
   assert.equal(((projection.outcome_requirements as JsonObject).acceptance_gaps as JsonObject[])[0].agent_id, "author");
-  for (const status of ["open", "blocked", "deferred"]) {
-    const waiting = authorityProjectionFixture(goal, [{todo_id: "todo_tour", role: "agent", text: "Produce the presentation", task_class: "advancement_task", claimed_by: "author", archive_state: "active", status, done: status === "deferred"}], [], "native", {goal_outcomes: next});
-    assert.deepEqual(projectGoalOutcomes(waiting, goal, {})!.acceptance_gaps, [], "real waits remain with their Todo owner");
-  }
   assert.ok((outcomes[0].requirements as JsonObject[]).every(r => r.status === "unverified"), "a done Todo is not accepted requirements");
   for (const bad of [patch({objective: "Replace the original intent"}), patch({owner_agent_id: "other"}),
     patch({requirements: [{id: "opening", description: "Remove the opening"}]}), patch({todo_ids: ["todo_missing"]}),
@@ -198,7 +296,10 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: recreated
   const successor = {...goalRef, goal_instance_id: "ginst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"};
   assert.equal((await transitionGoalAcceptanceLifecycle(store, {goal_id: goal, actor_agent_id: null,
     operation_id: "retire", transition: {kind: "retire", goal_ref: goalRef}})).status, "applied");
-  const retiring = await inspectGoalAcceptance(store, goal, undefined, goalRef);
+  const retiring = await inspectGoalAcceptance(store, goal, undefined, goalRef, true, undefined, ["peer"]);
+  const historical = (retiring.goal_acceptance_contract as JsonObject).outcome_requirements as JsonObject;
+  assert.equal(historical.current_lifetime, false);
+  assert.equal((historical.outcomes as JsonObject[])[0].owner_registration_missing, undefined);
   assert.equal((await refineGoalAcceptanceOutcome(store, {...first, operation_id: "during-retirement",
     expected_provider_revision: retiring.provider_revision})).reason_code, "goal_acceptance_goal_retiring");
   assert.equal((await transitionGoalAcceptanceLifecycle(store, {goal_id: goal, actor_agent_id: null,
@@ -521,4 +622,50 @@ for (const checksConfigured of [false, true]) test(`upgrade: every Goal receives
       review: [{id: "opening", conclusion: "unmet", evidence_refs: ["tour.txt"], note: "Introduction still missing"}]}});
   assert.equal(((review.goal_acceptance_contract as JsonObject).outcome_requirements as JsonObject).goal_completion_assessed, false);
   assert.equal((((review.goal_acceptance_contract as JsonObject).outcome_requirements as JsonObject).acceptance_gaps as JsonObject[]).length, 1);
+});
+
+test("outcome validation errors report exact limits, missing keys and opaque-id rules without echoing inputs", () => {
+  const head = fixture();
+  assert.throws(
+    () => refineGoalOutcome(head, goal, null, "author", patch({source: {ref: "/tmp/SECRET_PATH/" + "x".repeat(130), summary: "ok"}})),
+    error => {
+      assert.match(String(error), /source ref must be bounded nonempty text \(got 147 UTF-16 code units, max 128\)/);
+      assert.match(String(error), /must also be an opaque identifier/);
+      assert.doesNotMatch(String(error), /SECRET_PATH/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => refineGoalOutcome(head, goal, null, "author", patch({requirements: [{id: "r1", SECRET_EXTRA: "SECRET_VAL"}] as unknown as JsonObject[]})),
+    error => {
+      assert.equal(
+        (error as Error).message,
+        "outcome fields are missing or unsupported (missing: description; unsupported field count: 1; allowed: id, description)",
+      );
+      assert.doesNotMatch((error as Error).message, /SECRET_EXTRA|SECRET_VAL/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => refineGoalOutcome(head, goal, null, "author", patch({
+      requirements: Array.from({length: 33}, (_, i) => ({id: `r${i}`, description: `Keep ${i}`})),
+    })),
+    /requirements exceeds its supported capacity \(got 33 items, max 32\)/,
+  );
+  const emoji = "\u{1F600}";
+  const accepted = refineGoalOutcome(head, goal, null, "author", patch({
+    objective: emoji.repeat(512),
+    requirements: [{id: "opening", description: emoji.repeat(1000)}],
+    source: {ref: "message:emoji-boundary", summary: emoji.repeat(256)},
+  }));
+  assert.equal(accepted.outcomes[0].objective.length, 1024);
+  assert.equal(accepted.outcomes[0].requirements[0].description.length, 2000);
+  assert.equal(accepted.outcomes[0].sources[0].summary.length, 512);
+  for (const [overflow, expected] of [
+    [{objective: emoji.repeat(513)}, /outcome objective must be bounded nonempty text \(got 1026 UTF-16 code units, max 1024\)/],
+    [{requirements: [{id: "opening", description: emoji.repeat(1001)}]}, /requirement description must be bounded nonempty text \(got 2002 UTF-16 code units, max 2000\)/],
+    [{source: {ref: "message:emoji-over", summary: emoji.repeat(257)}}, /source summary must be bounded nonempty text \(got 514 UTF-16 code units, max 512\)/],
+  ] as const) {
+    assert.throws(() => refineGoalOutcome(head, goal, null, "author", patch(overflow)), expected);
+  }
 });

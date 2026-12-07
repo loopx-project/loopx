@@ -103,9 +103,9 @@ def register_quota_command(
         help=(
             "Include one command-specific cold-path detail section. Status/plan default "
             "to bounded Todo summaries; use agent-todos or user-todos for full lists. For `quota "
-            "should-run`: scheduler, agent-todos, user-todos, goal-boundary, or "
-            "vision. For `quota monitor-poll`: decisions. Repeat for multiple "
-            "sections or use `all`."
+            "should-run`: scheduler, agent-todos, user-todos, goal-boundary, "
+            "goal_acceptance (expands current live Goal acceptance at invocation time, not historical capture replay; use quota context-read on the original capture for admission-time readback), or vision. "
+            "For `quota monitor-poll`: decisions. Repeat for multiple sections or use `all`."
         ),
     )
     quota_parser.add_argument(
@@ -216,18 +216,6 @@ def register_quota_command(
         choices=["interactive", "isolated_headless", "hosted_automation"],
         help="Execution mode paired with --host-surface and --scheduler-owner.",
     )
-    turn_view = quota_parser.add_mutually_exclusive_group()
-    turn_view.add_argument(
-        "--turn-envelope",
-        action="store_true",
-        help=(
-            "For `quota should-run`, return the additive bounded TurnEnvelope view. "
-            "The default full decision remains unchanged."
-        ),
-    )
-    turn_view.add_argument("--complete-turn", action="store_true",
-        help="For JSON quota should-run, explicitly consume the complete v1 Turn contract and its shared exact-Turn settlement. "
-             "The legacy --turn-envelope and unselected output keep their existing versions. Context/Delta delivery remain independent.")
     capture_group = quota_parser.add_mutually_exclusive_group()
     capture_group.add_argument(
         "--decision-output-dir",
@@ -253,6 +241,7 @@ def register_quota_command(
     # immutable view after the model's lifecycle hooks establish continuity.
     quota_parser.add_argument("--defer-context-presentation", action="store_true", help=argparse.SUPPRESS)
     quota_parser.add_argument("--prepared-capture-reference", action="store_true", help=argparse.SUPPRESS)
+    quota_parser.add_argument("--prepared-claim-operation-id", help=argparse.SUPPRESS)
     from ..control_plane.turn_driver.codex_context import CONTEXT_DELIVERY_SETTINGS, DELTA_DELIVERY_SETTINGS
 
     quota_parser.add_argument("--context-delivery", choices=CONTEXT_DELIVERY_SETTINGS,
@@ -453,5 +442,10 @@ def register_quota_command(
         type=int,
         default=120,
         help="Freshness window for --use-projection-cache. Defaults to 120 seconds.",
+    )
+    quota_parser.add_argument(
+        "--include-settlement",
+        action="store_true",
+        help="For `quota receipt`, also verify committed Todo completion settlement readback (default-off).",
     )
     quota_parser.add_argument("--limit", type=int, default=5)

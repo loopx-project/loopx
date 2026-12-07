@@ -13,6 +13,11 @@ from typing import Any, cast
 
 from ...boundary_authority import normalize_checkpointed_boundary_authority_entries
 from ...file_lock import exclusive_file_lock
+from ...hosts.capabilities import (
+    DEFAULT_NATIVE_SESSION_FILE,
+    NativeSessionFile,
+    builtin_native_session_file,
+)
 from ..runtime.private_permissions import protect_private_path
 from ...runtime import validate_goal_id_path_segment
 from ..content_digest import BARE_SHA256_PATTERN
@@ -22,6 +27,7 @@ from ..projects.registry_codec import (
 )
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .driver import session_identity_fields, turn_host_lineage
+from .session_recovery import native_session_digest
 
 CODEX_CLI_SESSION_SCHEMA_VERSION = "loopx_codex_cli_session_v1"
 MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
@@ -31,10 +37,14 @@ _ABSENT_WORK_CONTRACT = object()
 _ABSENT_EXECUTOR_ADAPTER = object()
 
 
+class _SessionBindingChanged(ValueError):
+    """The selected native binding was superseded by another writer."""
+
+
 def _host_session_schema(host: str) -> str:
     if host == "codex-cli":
         return CODEX_CLI_SESSION_SCHEMA_VERSION
-    if host == "dsh":
+    if host in {"dsh", "oar"}:
         return MANAGED_CLI_SESSION_SCHEMA_VERSION
     raise ValueError("unsupported managed session host")
 
@@ -65,6 +75,8 @@ def _session_path(
     runtime_root: Path,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    *,
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
 ) -> Path:
     fields = session_identity_fields(session_scope)
     identity = (
@@ -84,7 +96,7 @@ def _session_path(
         ).encode("utf-8")
     ).hexdigest()
     goal_id: str = validate_goal_id_path_segment(lineage["goal_id"])
-    return runtime_root / "goals" / goal_id / "turn-sessions" / f"{digest}.json"
+    return runtime_root / "goals" / goal_id / "turn-sessions" / f"{digest}{session_file.suffix}"
 
 
 def _valid_session_id(value: Any) -> str | None:
@@ -161,8 +173,9 @@ def _read_codex_cli_session_document(
     *,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
 ) -> dict[str, Any] | None:
-    path = _session_path(runtime_root, lineage, session_scope)
+    path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
     if not path.exists():
         return None
     try:
@@ -180,6 +193,10 @@ def codex_cli_session_binding(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     session_scope: str = "todo",
     host: str = "codex-cli",
+    ordinary_dsh: bool = False,
+    session_file: NativeSessionFile | None = None,
+    include_native_session_digest: bool = False,
+    read_only: bool = False,
 ) -> dict[str, str] | None:
     """Read the original native session from one complete source.
 
@@ -200,18 +217,27 @@ def codex_cli_session_binding(
         if work_contract is not _ABSENT_WORK_CONTRACT:
             request["work_contract"] = work_contract
         lineage = _lineage(request, session_scope=session_scope)
+    if ordinary_dsh:
+        # Compatibility for Python callers predating the adapter-selected file.
+        legacy_file = builtin_native_session_file("dsh")
+        if session_file is not None and session_file != legacy_file:
+            raise ValueError("ordinary_dsh conflicts with the selected native session file")
+        session_file = legacy_file
     session = select_codex_cli_session(
         runtime_root,
         lineage=lineage,
         session_scope=session_scope,
         goal_admission=goal_admission,
         host=host,
+        session_file=session_file or DEFAULT_NATIVE_SESSION_FILE,
+        read_only=read_only,
     )
     if session is None:
         return None
     return {
         "schema_version": "loopx_turn_session_binding_v0",
         **lineage,
+        **({"native_session_sha256": native_session_digest(session["session_id"])} if include_native_session_digest else {}),
     }
 
 
@@ -225,28 +251,39 @@ def _store_codex_cli_session(
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
     operation_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     require_absent: bool = False,
     checkpoint_artifact_sha256: str | None = None,
     checkpoint_artifact_root: str | None = None,
+    checkpoint_context_refresh: dict[str, Any] | None = None,
     checkpoint_model_transition: Mapping[str, str] | None = None,
     expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
-) -> None:
+) -> dict[str, Any]:
+    session_file.require_host(host)
+    if session_file.profile_host is not None and (
+        operation_profile_digest is not None
+        or not BARE_SHA256_PATTERN.fullmatch(session_profile_digest or "")
+    ):
+        raise ValueError("native binding requires its own session profile")
     if checkpoint_artifact_sha256 is not None and not BARE_SHA256_PATTERN.fullmatch(checkpoint_artifact_sha256):
         raise ValueError("checkpoint session source digest is invalid")
     if checkpoint_artifact_root is not None and (
             checkpoint_artifact_sha256 is None or not Path(checkpoint_artifact_root).is_absolute() or
             str(Path(checkpoint_artifact_root).resolve()) != checkpoint_artifact_root):
         raise ValueError("checkpoint session source root must be physical and digest-bound")
-    path = _session_path(runtime_root, lineage, session_scope)
+    path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
     with exclusive_file_lock(path):
         if require_absent and (path.exists() or path.is_symlink()):
             raise ValueError("session binding already exists; read back the original admission")
         _host_session_schema(host)
-        current = _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope=session_scope)
+        current = _read_codex_cli_session_document(
+            runtime_root, lineage=lineage, session_scope=session_scope, session_file=session_file,
+        )
         if expected_document is not _UNCHECKED_SESSION_DOCUMENT and current != expected_document:
-            raise ValueError("managed session binding changed during native initialization")
+            raise _SessionBindingChanged("session binding changed during native execution")
         # Provenance survives ordinary observations of this exact conversation,
         # but cannot migrate to a replacement session, profile or Goal lifetime.
         prior = _session_document_value(current, lineage=lineage, session_scope=session_scope, host=host)
@@ -274,7 +311,12 @@ def _store_codex_cli_session(
             if retained_transition is not None and checkpoint_model_transition not in (None, retained_transition):
                 raise ValueError("checkpoint model transition cannot change")
         transition = checkpoint_model_transition if checkpoint_model_transition is not None else retained_transition
-        _write_codex_cli_session(
+        refresh_value = (
+            dict(checkpoint_context_refresh)
+            if checkpoint_context_refresh is not None
+            else retained_refresh
+        )
+        return _write_codex_cli_session(
             runtime_root,
             lineage=lineage,
             session_scope=session_scope,
@@ -283,18 +325,103 @@ def _store_codex_cli_session(
             session_id=session_id,
             goal_ref=goal_ref,
             operation_profile_digest=operation_profile_digest,
+            operation_transport=operation_transport,
             operation_model=operation_model,
             operation_reasoning_effort=operation_reasoning_effort,
+            session_file=session_file,
             checkpoint_artifact_sha256=checkpoint_artifact_sha256 or retained_source,
             checkpoint_artifact_root=checkpoint_artifact_root or retained_root,
-            checkpoint_context_refresh=retained_refresh,
+            checkpoint_context_refresh=refresh_value,
             checkpoint_model_transition=transition,
         )
 
 
+def adopt_native_session_candidate(
+    runtime_root: Path,
+    candidate: Mapping[str, Any],
+    goal_admission: FirstPartyHostGoalAdmission | None,
+    *,
+    host: str = "codex-cli",
+) -> bool:
+    """Adopt a validated candidate if the original binding is still current."""
+    lineage = candidate["lineage"]
+    scope = candidate["session_scope"]
+    session_file = builtin_native_session_file(host)
+    previous = candidate["previous_binding"]
+    identity = (
+        candidate["session_id"],
+        candidate["goal_ref"],
+        candidate["session_profile_digest"],
+    )
+
+    def commit() -> bool:
+        try:
+            _store_codex_cli_session(
+                runtime_root, lineage=lineage, session_scope=scope, session_file=session_file,
+                host=host, session_id=identity[0], goal_ref=identity[1],
+                session_profile_digest=identity[2], expected_document=previous,
+            )
+        except _SessionBindingChanged:
+            current = _read_codex_cli_session_document(
+                runtime_root, lineage=lineage, session_scope=scope, session_file=session_file,
+            )
+            # A lost reply after successful adoption is safe to read back.
+            # A different writer wins without letting this Turn overwrite it.
+            binding = _session_document_value(current, lineage=lineage, session_scope=scope, host=host)
+            return binding is not None and (
+                binding["session_id"], binding.get("goal_ref"), binding.get("session_profile_digest"),
+            ) == identity
+        return True
+
+    return goal_admission.accept_result(commit) if goal_admission is not None else commit()
+
+
+def restore_codex_cli_session_if_current(
+    runtime_root: Path,
+    *,
+    lineage: Mapping[str, str],
+    session_scope: str = "todo",
+    host: str = "codex-cli",
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
+    restored_document: Mapping[str, Any],
+    expected_current_document: Mapping[str, Any],
+) -> bool:
+    """Restore ``restored_document`` under the native session lock iff current still equals ``expected_current_document``."""
+    _host_session_schema(host)
+    checked_lineage = _checked_session_lineage(dict(lineage), session_scope)
+    valid_prior = _session_document_value(
+        dict(restored_document), lineage=checked_lineage, session_scope=session_scope, host=host,
+    )
+    if valid_prior is None:
+        return False
+    try:
+        _store_codex_cli_session(
+            runtime_root,
+            lineage=checked_lineage,
+            session_scope=session_scope,
+            host=host,
+            session_id=valid_prior["session_id"],
+            goal_ref=valid_prior.get("goal_ref"),
+            session_profile_digest=valid_prior.get("session_profile_digest"),
+            operation_transport=valid_prior.get("operation_transport"),
+            operation_profile_digest=valid_prior.get("operation_profile_digest"),
+            operation_model=valid_prior.get("operation_model"),
+            operation_reasoning_effort=valid_prior.get("operation_reasoning_effort"),
+            session_file=session_file,
+            checkpoint_artifact_sha256=valid_prior.get("checkpoint_artifact_sha256"),
+            checkpoint_artifact_root=valid_prior.get("checkpoint_artifact_root"),
+            checkpoint_context_refresh=valid_prior.get("checkpoint_context_refresh"),
+            checkpoint_model_transition=valid_prior.get("checkpoint_model_transition"),
+            expected_document=dict(expected_current_document),
+        )
+        return True
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True)
 class ManagedOperationSession:
-    """Selected file snapshot and its initialization commit, not an authority.
+    """Selected file snapshot and its initialization commit.
 
     Both transports retain the existing session file/schema. The Goal admission
     owner checks selection and acceptance; the file lock fences replacement
@@ -308,6 +435,7 @@ class ManagedOperationSession:
     binding: dict[str, Any] | None
     original: dict[str, Any] | None
     goal_ref: Mapping[str, Any] | None
+    transport: str
     profile_digest: str
     model: str
     reasoning_effort: str
@@ -317,7 +445,8 @@ class ManagedOperationSession:
         def commit() -> None:
             values: dict[str, Any] = dict(
                 lineage=self.lineage, host=self.host, session_id=session_id,
-                goal_ref=self.goal_ref, operation_profile_digest=self.profile_digest,
+                goal_ref=self.goal_ref, operation_transport=self.transport,
+                operation_profile_digest=self.profile_digest,
                 operation_model=self.model, operation_reasoning_effort=self.reasoning_effort,
             )
             if self.host == "dsh":
@@ -340,9 +469,7 @@ def select_managed_operation_session(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
 ) -> ManagedOperationSession:
     _host_session_schema(host)
-    # Read Codex's selected document once, through admission when present. The
-    # same snapshot is normalized for legacy loading and compared at commit.
-    # DSH retains its pre-selection snapshot to preserve its initialization fence.
+    # Compare the document selected for initialization when committing its result.
     if host == "codex-cli":
         if goal_admission is None:
             original = _read_codex_cli_session_document(runtime_root, lineage=lineage)
@@ -354,8 +481,7 @@ def select_managed_operation_session(
             )
             binding = dict(original) if original is not None else None
     else:
-        original = _read_codex_cli_session_document(runtime_root, lineage=lineage)
-        binding = select_codex_cli_session(
+        original, binding = _select_codex_cli_session_snapshot(
             runtime_root, lineage=lineage, host=host, goal_admission=goal_admission,
         )
     session_plan = request.get("session") or {}
@@ -377,7 +503,7 @@ def select_managed_operation_session(
         )
     return ManagedOperationSession(
         runtime_root, dict(lineage), host, binding, original, request.get("goal_ref"),
-        profile_digest, model, reasoning_effort, goal_admission,
+        transport, profile_digest, model, reasoning_effort, goal_admission,
     )
 
 
@@ -417,13 +543,15 @@ def _write_codex_cli_session(
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
     operation_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     checkpoint_artifact_sha256: str | None = None,
     checkpoint_artifact_root: str | None = None,
     checkpoint_context_refresh: dict[str, Any] | None = None,
     checkpoint_model_transition: Mapping[str, str] | None = None,
-) -> None:
+) -> dict[str, Any]:
     schema = _host_session_schema(host)
     if checkpoint_model_transition is not None:
         validate_checkpoint_model_transition(checkpoint_model_transition)
@@ -433,7 +561,7 @@ def _write_codex_cli_session(
     normalized_session_id = _valid_session_id(session_id)
     if not normalized_session_id:
         raise ValueError("Codex CLI returned an invalid session id")
-    path = _session_path(runtime_root, lineage, session_scope)
+    path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
     path.parent.mkdir(parents=True, exist_ok=True)
     protect_private_path(path.parent, directory=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -466,7 +594,8 @@ def _write_codex_cli_session(
             if checkpoint_model_transition is not None:
                 payload["checkpoint_model_transition"] = dict(checkpoint_model_transition)
             if operation_profile_digest is not None:
-                payload["operation_transport"] = (
+                # Historical direct writers supplied only a native operation profile.
+                payload["operation_transport"] = operation_transport if operation_transport is not None else (
                     "dsh-native-operation-tools-v0" if host == "dsh"
                     else "app-server-operation-tools-v0"
                 )
@@ -485,6 +614,7 @@ def _write_codex_cli_session(
                 handle.flush()
                 os.fsync(handle.fileno())
         os.replace(temporary, path)
+        return payload
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -496,9 +626,14 @@ def _discard_codex_cli_session(
     *,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
 ) -> None:
     path = _session_path(runtime_root, lineage, session_scope)
     with exclusive_file_lock(path):
+        if expected_document is not _UNCHECKED_SESSION_DOCUMENT:
+            current = _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope=session_scope)
+            if current != expected_document:
+                return
         path.unlink(missing_ok=True)
 
 
@@ -509,21 +644,55 @@ def select_codex_cli_session(
     session_scope: str = "todo",
     host: str = "codex-cli",
     goal_admission: FirstPartyHostGoalAdmission | None = None,
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
+    read_only: bool = False,
 ) -> dict[str, Any] | None:
     """Select through the existing Goal lifetime fence, then validate identity.
 
     A present but invalid agent-scoped record is an error, never permission to
     silently create a replacement conversation.
     """
+    _, binding = _select_codex_cli_session_snapshot(
+        runtime_root, lineage=lineage, session_scope=session_scope, host=host,
+        goal_admission=goal_admission, session_file=session_file, read_only=read_only,
+    )
+    return binding
+
+
+def _select_codex_cli_session_snapshot(
+    runtime_root: Path,
+    *,
+    lineage: Mapping[str, str],
+    session_scope: str = "todo",
+    host: str = "codex-cli",
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
+    fresh: bool = False,
+    read_only: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return the document read at selection and the binding qualified for reuse."""
     session_identity_fields(session_scope)
     _host_session_schema(host)
+    session_file.require_host(host)
 
     def read() -> dict[str, Any] | None:
-        return _read_codex_cli_session_document(
+        value = _read_codex_cli_session_document(
             runtime_root,
             lineage=lineage,
             session_scope=session_scope,
+            session_file=session_file,
         )
+        if session_file.profile_host is not None and value is not None:
+            digest = value.get("session_profile_digest")
+            if (not isinstance(digest, str) or not BARE_SHA256_PATTERN.fullmatch(digest)
+                    or "operation_transport" in value):
+                return {"malformed": True}
+        return value
+
+    if fresh:
+        if goal_admission is not None:
+            goal_admission.require_current()
+        return read(), None
 
     value = (
         goal_admission.select_state(
@@ -534,12 +703,13 @@ def select_codex_cli_session(
                 session_scope=session_scope,
                 host=host,
             ),
+            read_only=read_only,
         )
         if goal_admission is not None
         else read()
     )
     if value is None:
-        return None
+        return None, None
     if _codex_session_goal_ref(value, lineage=lineage, session_scope=session_scope, host=host) == {
         "malformed": True
     }:
@@ -547,8 +717,8 @@ def select_codex_cli_session(
             raise ValueError(
                 "invalid agent session binding; explicitly select fresh to replace it"
             )
-        return None
-    return dict(value)
+        return value, None
+    return value, dict(value)
 
 
 def validate_checkpoint_model_transition(value: Mapping[str, str]) -> None:

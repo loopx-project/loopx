@@ -12,7 +12,9 @@ import time
 from urllib.parse import quote
 import webbrowser
 
-from .kiro_cli_goal_mode import KIRO_CLI_BIN
+from .chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
+from .cli_commands.support_control_agent_runtime import ensure_agent_runtime_path
+from .hosts.kiro_cli import KIRO_CLI_BIN
 from .release_manifest import release_runtime_identity
 
 
@@ -210,8 +212,8 @@ def launch_dashboard(
     runtime_root_override: Path | None = None,
     scan_roots: list[Path] | None = None,
     limit: int = 20,
-    host: str = "127.0.0.1",
-    port: int = 8767,
+    host: str = DEFAULT_CHAT_HOST,
+    port: int = DEFAULT_CHAT_PORT,
     goal_id: str | None = None,
     codex_bin: str = "codex",
     claude_bin: str = "claude",
@@ -223,6 +225,7 @@ def launch_dashboard(
     prefer_dev: bool = False,
     enable_goal_subagent_configuration: bool = False,
 ) -> int:
+    ensure_agent_runtime_path()
     release_root = dashboard_release_root()
     dev_launcher = release_root / "scripts" / "dashboard-dev.sh"
     if (prefer_dev or os.environ.get("LOOPX_DASHBOARD_DEV") == "1") and dev_launcher.is_file():
@@ -236,8 +239,11 @@ def launch_dashboard(
         )
 
     if assets_dir is None:
-        from .presentation.chat_bundle import validate_bundle
-        validate_bundle(default_packaged_assets_dir(), source_root=Path(__file__).resolve().parents[1])
+        from .presentation.chat_bundle import runtime_source_root, validate_bundle
+        validate_bundle(
+            default_packaged_assets_dir(),
+            source_root=runtime_source_root(Path(__file__).resolve().parents[1]),
+        )
 
     existing_chat = _probe_existing_chat(
         host,

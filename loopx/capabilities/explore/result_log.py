@@ -18,7 +18,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Sequence, TypedDict
+from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypedDict
 
 from ...file_lock import exclusive_file_lock
 from ...control_plane.runtime.time import chronology_key
@@ -682,26 +682,25 @@ def _append_validated_explore_result_events(
     }
 
 
-def _iter_jsonl_rows(log_path: Path, *, strict: bool) -> list[tuple[int, Payload]]:
+def _iter_jsonl_rows(log_path: Path, *, strict: bool) -> Iterator[tuple[int, Payload]]:
     if not log_path.exists():
-        return []
-    rows: list[tuple[int, Payload]] = []
-    for line_number, line in enumerate(log_path.read_text(encoding="utf-8").split("\n"), start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            payload = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            if strict:
-                raise ValueError(f"invalid Explore result JSON at line {line_number}") from exc
-            continue
-        if not isinstance(payload, dict):
-            if strict:
-                raise ValueError(f"Explore result row {line_number} is not an object")
-            continue
-        rows.append((line_number, {str(key): value for key, value in payload.items()}))
-    return rows
+        return
+    with log_path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                payload = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                if strict:
+                    raise ValueError(f"invalid Explore result JSON at line {line_number}") from exc
+                continue
+            if not isinstance(payload, dict):
+                if strict:
+                    raise ValueError(f"Explore result row {line_number} is not an object")
+                continue
+            yield line_number, {str(key): value for key, value in payload.items()}
 
 
 def load_explore_result_events(
@@ -740,26 +739,72 @@ def explore_history_rows(events: Sequence[PayloadView], *, goal_id: str | None =
     )
     from ...control_plane.work_items.yardstick_decision import project_work_yardstick_presentations
 
-    rows = [{key: event[key] for key in fields if key in event} for event in events]
-    return [{str(k): v for k, v in row.items()} for row in project_work_yardstick_presentations(rows, goal_id=goal_id)]
+    rows: list[Payload] = [{key: event[key] for key in fields if key in event} for event in events]
+    projected = project_work_yardstick_presentations(
+        rows, goal_id=goal_id, history_sources=_history_verification_sources(events),
+    )
+    return [{str(k): v for k, v in row.items()} for row in projected]
+
+
+def _history_verification_sources(events: Sequence[PayloadView]) -> Payload | None:
+    """Send each canonical finding revision once for typed prefix replay."""
+    questions: set[str] = set()
+    for order, event in enumerate(events):
+        capture = event.get("work_yardstick")
+        snapshot = capture.get("source_snapshot") if isinstance(capture, Mapping) else None
+        observation = event.get("execution_observation")
+        verification = observation.get("verification_evidence") if isinstance(observation, Mapping) else None
+        event_count = snapshot.get("event_count") if isinstance(snapshot, Mapping) else None
+        node_id = event.get("node_id")
+        if (
+            isinstance(event_count, int)
+            and event_count <= order
+            and isinstance(verification, Mapping)
+            and verification.get("baseline")
+            and isinstance(node_id, str)
+            and node_id
+        ):
+            questions.add(node_id)
+    if not questions:
+        return None
+    source_events: list[Payload] = []
+    for order, event in enumerate(events):
+        source: Payload = {"goal_id": event["goal_id"], "event_id": event["event_id"]}
+        if event["event_kind"] == EVENT_KIND_FINDING:
+            # Keep revisions without measurements so they can replace older
+            # measured rows, including revisions that changed question.
+            finding: Payload = {"finding_id": event["result_id"]}
+            if event.get("node_id") in questions:
+                view = _finding_view({**event, "_recorded_order": order})
+                fields = ("node_id", "status", "agent_id", "evidence_refs", "measurements",
+                          "work_binding", "work_yardstick", "execution_observation")
+                finding.update({key: view[key] for key in fields if key in view})
+            source["finding"] = finding
+        source_events.append(source)
+    return {"source_events": source_events}
+
+
+def _record_result_revision(
+    folded: dict[str, Payload], event: PayloadView, recorded_order: int,
+) -> None:
+    result_id = _text(event, "result_id")
+    if not result_id:
+        return
+    prior = folded.get(result_id)
+    recorded_at = _text(event, "recorded_at")
+    view: Payload = dict(event)
+    view["_recorded_order"] = recorded_order
+    view["first_recorded_at"] = prior["first_recorded_at"] if prior else recorded_at
+    view["last_updated_at"] = recorded_at
+    view["update_count"] = (_as_int(prior.get("update_count"), 0) + 1) if prior else 1
+    folded[result_id] = view
 
 
 def _fold_by_result_id(events: Sequence[PayloadView], *, event_kind: str) -> list[Payload]:
     folded: dict[str, Payload] = {}
     for recorded_order, event in enumerate(events):
-        if event.get("event_kind") != event_kind:
-            continue
-        result_id = _text(event, "result_id")
-        if not result_id:
-            continue
-        prior = folded.get(result_id)
-        recorded_at = _text(event, "recorded_at")
-        view = dict(event)
-        view["_recorded_order"] = recorded_order
-        view["first_recorded_at"] = prior["first_recorded_at"] if prior else recorded_at
-        view["last_updated_at"] = recorded_at
-        view["update_count"] = (_as_int(prior.get("update_count"), 0) + 1) if prior else 1
-        folded[result_id] = view
+        if event.get("event_kind") == event_kind:
+            _record_result_revision(folded, event, recorded_order)
     return list(folded.values())
 
 

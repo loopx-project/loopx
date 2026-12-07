@@ -152,10 +152,9 @@ def test_cli_configuration_collection_reports_host_fault_without_review_executio
     assert registry.read_text() == "{}"
 
 
-@pytest.mark.parametrize("turn_envelope", [False, True])
 @pytest.mark.parametrize("output_format", ["json", "markdown"])
 def test_failed_guard_keeps_host_recovery_without_runtime_presentation(
-    tmp_path: Path, monkeypatch, capsys, turn_envelope, output_format,
+    tmp_path: Path, monkeypatch, capsys, output_format,
 ) -> None:
     from loopx.cli_commands import quota as command
     from loopx.cli_runtime import print_payload
@@ -164,7 +163,6 @@ def test_failed_guard_keeps_host_recovery_without_runtime_presentation(
     registry.write_text("{}")
     args = build_parser().parse_args([
         "--format", output_format, "quota", "should-run", "--goal-id", "fixture-goal",
-        *(["--turn-envelope"] if turn_envelope else []),
     ])
 
     def denied(*_args, **_kwargs):
@@ -179,16 +177,24 @@ def test_failed_guard_keeps_host_recovery_without_runtime_presentation(
     ) == 1
     output = capsys.readouterr().out
     assert "host-approved" in output
-    if output_format == "json":
-        payload = json.loads(output)
-        assert payload["ok"] is False and payload["should_run"] is False
-        assert payload["error_code"] == "quota_runtime_permission_denied"
-    else:
+    if output_format == "markdown":
+        assert output.startswith("# LoopX Quota Should Run\n")
         assert "- ok: `False`" in output
+        output = output.split("```json\n", 1)[1].rsplit("\n```", 1)[0]
+    payload = json.loads(output)
+    assert payload["ok"] is False and payload["should_run"] is False
+    assert payload["error_code"] == "quota_runtime_permission_denied"
+    assert "schema_version" not in payload and "interaction_contract" not in payload
     assert registry.read_text() == "{}"
 
 
-def test_permission_error_after_send_remains_ambiguous(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(("method", "guidance"), [
+    ("todo.complete", "Read its exact durable receipt"),
+    ("capabilities.pr_review.configuration", "this configuration calculation writes no durable receipt"),
+    ("explore.configuration.plan", "this configuration calculation writes no durable receipt"),
+    ("capabilities.pr_review.future", "Read its exact durable receipt"),
+])
+def test_permission_error_after_send_remains_ambiguous(tmp_path: Path, monkeypatch, method, guidance) -> None:
     _locator(tmp_path, monkeypatch)
     sends: list[bytes] = []
 
@@ -208,7 +214,8 @@ def test_permission_error_after_send_remains_ambiguous(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(effect_runtime.socket, "create_connection", lambda *_a, **_k: Connection())
     with pytest.raises(effect_runtime.EffectRuntimeResponseAmbiguous) as raised:
-        effect_runtime.effect_runtime_request("todo.complete", {})
+        effect_runtime.effect_runtime_request(method, {})
+    assert guidance in str(raised.value)
     assert raised.value.diagnostic_code == "runtime_response_ambiguous"
     assert len(sends) == 1
 
@@ -318,7 +325,7 @@ def test_readiness_preserves_locator_permission_diagnostic_and_recovery(
     tmp_path: Path, monkeypatch, deep: bool,
 ) -> None:
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path)
-    monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: NodeProbe(NodeProbeOutcome.READY, "node", "24.0.0"))
+    monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: NodeProbe(NodeProbeOutcome.READY, "node", "24.21.0"))
     locator = effect_runtime._runtime_info_path(effect_runtime._runtime_fingerprint())
     original = Path.read_text
 
@@ -402,7 +409,7 @@ def test_deep_readiness_connection_denial_keeps_host_recovery(
     tmp_path: Path, monkeypatch,
 ) -> None:
     _locator(tmp_path, monkeypatch)
-    monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: NodeProbe(NodeProbeOutcome.READY, "node", "24.0.0"))
+    monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: NodeProbe(NodeProbeOutcome.READY, "node", "24.21.0"))
 
     def denied(*_args, **_kwargs):
         raise PermissionError(errno.EPERM, "private connection details")

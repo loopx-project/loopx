@@ -26,6 +26,12 @@ from types import ModuleType
 
 import pytest
 
+from tests.architecture._repo_ast_cache import (
+    iter_python_sources,
+    parse_python_cached,
+    read_text_cached,
+)
+
 from loopx import public_safe_text
 from loopx.capabilities.issue_fix import periodic_report as issue_fix_report
 from loopx.capabilities.periodic_report import (
@@ -90,9 +96,9 @@ REGEX_METHODS = {
 FOLD_DEPTH_LIMIT = 4
 
 
-def fold_string(node: ast.AST, constants: dict[str, str], depth: int = 0) -> str | None:
+def fold_pattern(node: ast.AST, constants: dict[str, str | bytes], depth: int = 0) -> str | bytes | None:
     if isinstance(node, ast.Constant):
-        return node.value if isinstance(node.value, str) else None
+        return node.value if isinstance(node.value, (str, bytes)) else None
     if isinstance(node, ast.JoinedStr):
         parts: list[str] = []
         for value in node.values:
@@ -102,9 +108,13 @@ def fold_string(node: ast.AST, constants: dict[str, str], depth: int = 0) -> str
             return None
         return "".join(parts)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = fold_string(node.left, constants, depth)
-        right = fold_string(node.right, constants, depth)
-        return None if left is None or right is None else left + right
+        left = fold_pattern(node.left, constants, depth)
+        right = fold_pattern(node.right, constants, depth)
+        if isinstance(left, str) and isinstance(right, str):
+            return left + right
+        if isinstance(left, bytes) and isinstance(right, bytes):
+            return left + right
+        return None
     if isinstance(node, ast.Name) and depth < FOLD_DEPTH_LIMIT:
         return constants.get(node.id)
     return None
@@ -133,10 +143,10 @@ def untrusted_names(tree: ast.Module) -> set[str]:
     return untrusted
 
 
-def module_level_string_constants(tree: ast.Module) -> dict[str, str]:
+def module_level_pattern_constants(tree: ast.Module) -> dict[str, str | bytes]:
     trusted = untrusted_names(tree)
     pending: list[tuple[str, ast.AST]] = []
-    constants: dict[str, str] = {}
+    constants: dict[str, str | bytes] = {}
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
@@ -146,7 +156,7 @@ def module_level_string_constants(tree: ast.Module) -> dict[str, str]:
         unresolved: list[tuple[str, ast.AST]] = []
         for name, value in pending:
             scope = {k: v for k, v in constants.items() if k != name}
-            folded = fold_string(value, scope)
+            folded = fold_pattern(value, scope)
             if folded is None:
                 unresolved.append((name, value))
             else:
@@ -174,16 +184,16 @@ def regex_calls(tree: ast.Module) -> list[ast.Call]:
     return calls
 
 
-def shape_rows(source: str, name: str) -> list[dict[str, object]]:
-    if not any(token in source for token in PRESCREEN_TOKENS):
-        return []
-    tree = ast.parse(source)
-    constants = module_level_string_constants(tree)
+def _shape_rows_tree(tree: ast.Module, name: str) -> list[dict[str, object]]:
+    constants = module_level_pattern_constants(tree)
     rows: list[dict[str, object]] = []
     for node in regex_calls(tree):
-        folded = fold_string(node.args[0], constants)
+        folded = fold_pattern(node.args[0], constants)
         if folded is None:
             continue
+        if isinstance(folded, bytes):
+            # Preserve every byte while comparing against the ASCII slug shape.
+            folded = folded.decode("latin-1")
         # Anchors are normalized away: under fullmatch they are redundant, so a
         # half-anchored restatement is the same decision, not a new one.
         if folded.removeprefix("^").removesuffix("$") == SLUG_INNER:
@@ -191,32 +201,39 @@ def shape_rows(source: str, name: str) -> list[dict[str, object]]:
     return rows
 
 
-def unfoldable_rows(source: str, name: str) -> list[dict[str, object]]:
+def shape_rows(source: str, name: str) -> list[dict[str, object]]:
     if not any(token in source for token in PRESCREEN_TOKENS):
         return []
-    if "[a-z" not in source:
-        return []
-    tree = ast.parse(source)
-    constants = module_level_string_constants(tree)
+    return _shape_rows_tree(ast.parse(source), name)
+
+
+def _unfoldable_rows_tree(tree: ast.Module, name: str) -> list[dict[str, object]]:
+    constants = module_level_pattern_constants(tree)
     return [
         {"file": name, "line": node.lineno, "kind": "unfoldable_regex"}
         for node in regex_calls(tree)
-        if fold_string(node.args[0], constants) is None
+        if fold_pattern(node.args[0], constants) is None
         and "[a-z" in ast.unparse(node.args[0])
     ]
 
 
+def unfoldable_rows(source: str, name: str) -> list[dict[str, object]]:
+    if not any(token in source for token in PRESCREEN_TOKENS):
+        return []
+    return _unfoldable_rows_tree(ast.parse(source), name)
+
+
 def collect(root: pathlib.Path) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    for path in sorted((root / "loopx").rglob("*.py")):
-        if "__pycache__" in path.parts:
-            continue
+    for path in iter_python_sources(root / "loopx"):
         try:
-            source = path.read_text(encoding="utf-8")
+            source = read_text_cached(path)
         except (OSError, UnicodeDecodeError):
             continue
+        if not any(token in source for token in PRESCREEN_TOKENS):
+            continue
         relative = path.relative_to(root).as_posix()
-        rows.extend(shape_rows(source, relative))
+        rows.extend(_shape_rows_tree(parse_python_cached(path), relative))
     return rows
 
 
@@ -290,7 +307,7 @@ def referenced(tree: ast.Module, name: str) -> bool:
 
 def parse(module: ModuleType) -> ast.Module:
     path = pathlib.Path(str(module.__file__)).resolve()
-    return ast.parse(path.read_text(encoding="utf-8"))
+    return parse_python_cached(path)
 
 
 # --------------------------------------------------------------------------
@@ -304,9 +321,12 @@ def test_no_other_module_compiles_the_slug_shape() -> None:
 
 def modules_importing_the_owner() -> set[str]:
     importing: set[str] = set()
-    for path in sorted((REPO_ROOT / "loopx").rglob("*.py")):
+    for path in iter_python_sources(REPO_ROOT / "loopx"):
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            source = read_text_cached(path)
+            if source.isascii() and "PUBLIC_SAFE_SLUG_PATTERN" not in source:
+                continue
+            tree = parse_python_cached(path)
         except (OSError, UnicodeDecodeError, SyntaxError):
             continue
         for node in ast.walk(tree):
@@ -339,14 +359,14 @@ def test_owner_states_the_shape_as_the_recorded_literal() -> None:
 
 def test_no_module_hides_an_unfoldable_slug_construction() -> None:
     rows: list[dict[str, object]] = []
-    for path in sorted((REPO_ROOT / "loopx").rglob("*.py")):
-        if "__pycache__" in path.parts:
-            continue
+    for path in iter_python_sources(REPO_ROOT / "loopx"):
         try:
-            source = path.read_text(encoding="utf-8")
+            source = read_text_cached(path)
         except (OSError, UnicodeDecodeError):
             continue
-        rows.extend(unfoldable_rows(source, path.relative_to(REPO_ROOT).as_posix()))
+        if not any(token in source for token in PRESCREEN_TOKENS) or "[a-z" not in source:
+            continue
+        rows.extend(_unfoldable_rows_tree(parse_python_cached(path), path.relative_to(REPO_ROOT).as_posix()))
     assert unfoldable_offender_rows(rows) == []
 
 
@@ -438,6 +458,11 @@ OFFENDING: tuple[tuple[str, str], ...] = (
         "TOKEN_RE = re.compile(HEAD + TAIL)\n",
     ),
     (
+        "byte pattern concatenated from same-file constants",
+        'import re\n\nHEAD = b"^[a-z]"\nTAIL = b"[a-z0-9_.-]{0,127}$"\n'
+        "TOKEN_RE = re.compile(HEAD + TAIL)\n",
+    ),
+    (
         "regex function imported from re",
         'from re import compile\n\nX = compile(r"^[a-z][a-z0-9_.-]{0,127}$")\n',
     ),
@@ -461,6 +486,10 @@ NON_OFFENDING: tuple[tuple[str, str], ...] = (
         'import re\n\nMESSAGE = "expected ^[a-z][a-z0-9_.-]{0,127}$"\n'
         "OK = re.compile(r\"^x$\")\n",
     ),
+    (
+        "a byte-pattern JSON prefix",
+        'import re\n\nHEADER_RE = re.compile(rb\'^{"client_turn_id": "([^"\\\\]*)"\')\n',
+    ),
 )
 
 
@@ -476,6 +505,7 @@ def test_the_scan_reports_a_restated_slug(label: str, source: str) -> None:
 )
 def test_the_scan_leaves_a_different_decision_alone(label: str, source: str) -> None:
     assert shape_rows(source, "loopx/capabilities/probe.py") == [], label
+    assert unfoldable_rows(source, "loopx/capabilities/probe.py") == [], label
 
 
 def test_unfoldable_probe_is_forced_into_the_open() -> None:

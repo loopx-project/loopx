@@ -1,4 +1,5 @@
 """Actual native Turn events drive mutable, source-bound Bot presentation."""
+from contextlib import closing
 import json
 import threading
 import time
@@ -9,7 +10,7 @@ from test_lark_private_conversations import Provider, connect
 from test_lark_private_feedback import active
 from test_native_steward_private import steward  # noqa: F401
 
-from loopx.chat_codex_goal import CodexGoalDriver
+from loopx.chat.codex_goal import CodexGoalDriver
 from loopx.chat_store import _atomic_write_json, _read_json
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations, PROGRESS_EDIT_BUDGET
 from loopx.extensions.lark.private_progress import ANSWER_WINDOW, project_progress
@@ -154,7 +155,7 @@ def test_original_private_post_shows_native_public_summary_before_final_answer(o
     assert anchor in source
     fake.write_text(source.replace(anchor, injection + anchor))
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         draft = provider.writes[0][1]
         assert "思考摘要" in draft and "先核对原始请求与已保存结果" in draft
         assert "source.txt" not in draft and "synthetic private reasoning" not in draft
@@ -166,8 +167,6 @@ def test_original_private_post_shows_native_public_summary_before_final_answer(o
         transport.reconcile()
         assert provider.edits[-1][2] == "Steered response."
         assert len(provider.writes) == 1
-    finally:
-        runtime.close()
 
 
 def test_observed_tool_progress_changes_the_view_without_exposing_output_or_inventing_activity():
@@ -194,7 +193,7 @@ def test_observed_tool_progress_changes_the_view_without_exposing_output_or_inve
 
 def test_output_activity_updates_the_original_post_then_preserves_terminal_answer(ordinary):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         sid, tid = row["session_id"], row["turn_id"]
         for duration in (10000, 20000):
             store.append_event(sid, tid, kind="agent.phase", payload={
@@ -217,8 +216,6 @@ def test_output_activity_updates_the_original_post_then_preserves_terminal_answe
         assert len(provider.writes) == 1 and {ref for _, ref, _ in provider.edits} == {"om_out_0"}
         transport.reconcile()
         assert len(provider.edits) == count + 1
-    finally:
-        runtime.close()
 
 
 def test_native_preparation_updates_original_post_before_model_output(ordinary):  # noqa: F811
@@ -228,7 +225,7 @@ def test_native_preparation_updates_original_post_before_model_output(ordinary):
     fake.write_text(fake.read_text().replace(
         '            print(json.dumps({"method": "item/started",',
         '            continue\n            print(json.dumps({"method": "item/started",', 1))
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "early-progress", "wait for interrupt"))
         row = transport.core.pending()[0]
         active(store, row)
@@ -254,8 +251,6 @@ def test_native_preparation_updates_original_post_before_model_output(ordinary):
         requests = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(r["method"] == "thread/start" for r in requests) == 1
         assert sum(r["method"] == "turn/start" for r in requests) == 1
-    finally:
-        runtime.close()
 
 
 def test_context_compaction_shows_only_observed_fixed_phase():
@@ -325,7 +320,7 @@ def test_native_compaction_updates_original_post_without_restart(ordinary):  # n
 
 def test_native_stream_visible_before_terminal_coalesces_and_replays_without_new_message(ordinary):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         assert len(provider.writes) == 1
         draft = provider.writes[0][1]
         assert "第一段回答" in draft and "内容仍在生成" in draft
@@ -358,13 +353,11 @@ def test_native_stream_visible_before_terminal_coalesces_and_replays_without_new
         requests = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(r["method"] == "thread/start" for r in requests) == 1
         assert sum(r["method"] == "turn/start" for r in requests) == 1
-    finally:
-        runtime.close()
 
 
 def test_lost_edit_ack_recovered_by_readback_then_exact_stop_closes_draft(ordinary):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         store.append_event(row["session_id"], row["turn_id"], kind="answer.delta", payload={"text": "新片段。"})
         allow_update(transport, row)
         provider.hide_next_edit_readback = True
@@ -386,8 +379,6 @@ def test_lost_edit_ack_recovered_by_readback_then_exact_stop_closes_draft(ordina
         assert len(provider.edits) == count
         assert _read_json(replay.root / f"{row['request_ref']}.json")["status"] == "delivered"
         assert "第一段回答" not in json.loads(provider.messages["om_out_0"]["body"]["content"])["zh_cn"]["content"][0][0]["text"]
-    finally:
-        runtime.close()
 
 
 def test_literal_mentions_use_exact_wire_proof_through_update_replay_and_final(ordinary):  # noqa: F811
@@ -395,7 +386,7 @@ def test_literal_mentions_use_exact_wire_proof_through_update_replay_and_final(o
     final = "完整结果：@Fixture 与 @Later 都是普通文字。"
     fake.write_text(fake.read_text().replace('"message": "Steered response.",', f'"message": {ascii(final)},'))
     store, runtime, provider, transport, row = start(ordinary, first_text="阅读 @Fixture。\n")
-    try:
+    with closing(runtime):
         sid, tid = row["session_id"], row["turn_id"]
         path = transport.root / f"{row['request_ref']}.json"
         record = _read_json(path)
@@ -420,8 +411,6 @@ def test_literal_mentions_use_exact_wire_proof_through_update_replay_and_final(o
         assert _read_json(path)["status"] == "delivered"
         replay.reconcile()
         assert len(provider.writes) == 1
-    finally:
-        runtime.close()
 
 
 def test_full_canonical_final_replaces_bounded_draft_without_truncation(ordinary):  # noqa: F811
@@ -429,7 +418,7 @@ def test_full_canonical_final_replaces_bounded_draft_without_truncation(ordinary
     fake = ordinary[-2]
     fake.write_text(fake.read_text().replace('"message": "Steered response.",', f'"message": {ascii(final)},'))
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         sid, tid = row["session_id"], row["turn_id"]
         runtime.adapters[sid].steer_turn("finish", store.load_turn(sid, tid)["upstream_turn_id"])
         runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
@@ -437,13 +426,11 @@ def test_full_canonical_final_replaces_bounded_draft_without_truncation(ordinary
         assert provider.edits[-1][2] == final.strip()
         assert len(provider.edits[-1][2]) > ANSWER_WINDOW
         assert len(provider.writes) == 1
-    finally:
-        runtime.close()
 
 
 def test_two_app_streams_and_stop_are_isolated(ordinary):  # noqa: F811
     store, runtime, provider, transport, first = start(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event("steward-app", "other-stream", "wait for interrupt")
         transport.admit("steward-app", event)
         other = next(row for row in transport.core.pending() if row["request_ref"] != first["request_ref"])
@@ -461,8 +448,6 @@ def test_two_app_streams_and_stop_are_isolated(ordinary):  # noqa: F811
         assert store.load_turn(other["session_id"], other["turn_id"])["status"] == "running"
         assert any(profile == "steward-app" and emoji == "OnIt" for profile, _, emoji in provider.reactions.values())
         assert first["session_id"] != other["session_id"]
-    finally:
-        runtime.close()
 
 
 def test_steward_commission_progress_uses_exact_first_turn_and_original_app(steward, monkeypatch):  # noqa: F811
@@ -506,7 +491,7 @@ def test_steward_commission_progress_uses_exact_first_turn_and_original_app(stew
 @pytest.mark.parametrize("rollover", [False, True])
 def test_stream_rechecks_current_app_and_target_audience_before_edit(ordinary, change, rollover):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         store.append_event(row["session_id"], row["turn_id"], kind="answer.delta", payload={"text": "private next chunk"})
         allow_update(transport, row)
         if rollover:
@@ -522,8 +507,6 @@ def test_stream_rechecks_current_app_and_target_audience_before_edit(ordinary, c
         assert provider.edits == []
         assert len(provider.writes) == 1
         assert store.load_turn(row["session_id"], row["turn_id"])["status"] == "running"
-    finally:
-        runtime.close()
 
 
 def test_progress_is_bounded_and_does_not_invent_activity_or_show_reasoning():
@@ -541,7 +524,7 @@ def test_progress_is_bounded_and_does_not_invent_activity_or_show_reasoning():
 
 def test_activity_churn_is_coalesced_without_delaying_new_answer_chunks(ordinary, monkeypatch):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         path = transport.root / f"{row['request_ref']}.json"
         now = _read_json(path)["stream"]["last_attempt_at"]
         monkeypatch.setattr("loopx.extensions.lark.private_conversations.time.time", lambda: now)
@@ -561,13 +544,11 @@ def test_activity_churn_is_coalesced_without_delaying_new_answer_chunks(ordinary
         transport.reconcile()
         assert len(provider.edits) == 2 and "及时的新回答。" in provider.edits[-1][2]
         assert len(provider.writes) == 1
-    finally:
-        runtime.close()
 
 
 def test_progress_continues_after_edit_budget_across_restart_and_reserves_final(ordinary):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         sid, tid = row["session_id"], row["turn_id"]
         for index in range(PROGRESS_EDIT_BUDGET + 3):
             store.append_event(sid, tid, kind="answer.delta", payload={"text": f"片段 {index}。"})
@@ -594,14 +575,12 @@ def test_progress_continues_after_edit_budget_across_restart_and_reserves_final(
         assert len(provider.writes) == 2
         requests = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(r["method"] == "turn/start" for r in requests) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("interruption", ["close", "create", "quota"])
 def test_continuation_recovers_exact_draft_without_resend_or_rerun(ordinary, interruption):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         sid, tid = row["session_id"], row["turn_id"]
         path = transport.root / f"{row['request_ref']}.json"
         record = _read_json(path)
@@ -644,15 +623,13 @@ def test_continuation_recovers_exact_draft_without_resend_or_rerun(ordinary, int
         assert len(provider.writes) == 2
         requests = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(r["method"] == "turn/start" for r in requests) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("code,unavailable,applied", [(230072, False, False), (230020, False, False),
                                                     (230072, True, False), (230072, False, True)])
 def test_terminal_quota_fallback_requires_definite_rejection_and_fresh_readback(ordinary, code, unavailable, applied):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         sid, tid = row["session_id"], row["turn_id"]
         runtime.adapters[sid].steer_turn("finish", store.load_turn(sid, tid)["upstream_turn_id"])
         runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
@@ -674,13 +651,11 @@ def test_terminal_quota_fallback_requires_definite_rejection_and_fresh_readback(
         assert len(provider.writes) == (2 if fallback or unavailable else 1)
         requests = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(r["method"] == "turn/start" for r in requests) == 1
-    finally:
-        runtime.close()
 
 
 def test_upgrade_recovers_old_failed_terminal_edit_and_final_cleanup_without_resend(ordinary):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         sid, tid = row["session_id"], row["turn_id"]
         runtime.adapters[sid].steer_turn("finish", store.load_turn(sid, tid)["upstream_turn_id"])
         runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
@@ -701,13 +676,11 @@ def test_upgrade_recovers_old_failed_terminal_edit_and_final_cleanup_without_res
         assert replay.reconcile() == 1
         assert len(provider.writes) == 2
         assert _read_json(path)["status"] == "delivered"
-    finally:
-        runtime.close()
 
 
 def test_ambiguous_progress_edit_counts_against_budget_before_provider_write(ordinary):  # noqa: F811
     store, runtime, provider, transport, row = start(ordinary)
-    try:
+    with closing(runtime):
         store.append_event(row["session_id"], row["turn_id"], kind="answer.delta", payload={"text": "下一段。"})
         allow_update(transport, row)
         provider.hide_next_edit_readback = True
@@ -720,14 +693,12 @@ def test_ambiguous_progress_edit_counts_against_budget_before_provider_write(ord
         record = _read_json(transport.root / f"{row['request_ref']}.json")
         assert record["stream"]["edit_attempts"] == 1  # Readback recovery spends no edit.
         assert len(provider.edits) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("rollover", ["terminal", "progress"])
 def test_split_draft_retires_only_after_readback_and_keeps_the_full_next_reply(ordinary, rollover):  # noqa: F811
     store, runtime, provider, transport = streaming(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "split-draft", "wait for interrupt")
         transport.admit("notes-app", event)
         row = transport.core.pending()[0]
@@ -772,5 +743,3 @@ def test_split_draft_retires_only_after_readback_and_keeps_the_full_next_reply(o
                            for ref in concrete]
             assert "".join(final_parts) == draft + "Final."
         assert all(message["msg_type"] == "post" for ref, message in provider.messages.items() if ref.startswith("om_out_"))
-    finally:
-        runtime.close()

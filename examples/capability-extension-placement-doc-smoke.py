@@ -9,10 +9,10 @@ AGENTS = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
 GUIDE = (ROOT / "docs" / "reference" / "extensions.md").read_text(encoding="utf-8")
 
 for anchor in (
-    "## Capability And Extension Placement",
+    "## Task-Triggered Owner Routing",
     "docs/reference/extensions.md#placement-decision-for-agents",
-    "capability id, provider id",
-    "Name public capabilities after caller outcomes",
+    "record capability/provider/origin and owner gap first",
+    "Name capabilities after caller outcomes",
 ):
     assert anchor in AGENTS, anchor
 

@@ -19,11 +19,11 @@ export function AttentionActions({ item, readOnly, callbacks, fallbackAgentId }:
   const reportReview = item.details?.reportReview === true;
   const [preview, setPreview] = useState<PreviewState>({ status: "idle" });
   const scope = JSON.stringify([item.sourceId ?? "", item.goalId, item.todoId]);
-  const pendingRequest = useRef<{scope: string; token: object | null}>({scope, token: null});
-  if (pendingRequest.current.scope !== scope) pendingRequest.current = {scope, token: null};
+  const pendingRequest = useRef<{scope: string; requestMarker: object | null}>({scope, requestMarker: null});
+  if (pendingRequest.current.scope !== scope) pendingRequest.current = {scope, requestMarker: null};
   useEffect(() => {
     setPreview({ status: "idle" });
-    return () => { pendingRequest.current.token = null; };
+    return () => { pendingRequest.current.requestMarker = null; };
   }, [scope]);
   // User actions bind their actor through bound_agent; gates use blocks_agent.
   // The native owner still validates registration and the exact Todo binding.
@@ -35,17 +35,17 @@ export function AttentionActions({ item, readOnly, callbacks, fallbackAgentId }:
   async function requestPreview(request: WorkspaceActionPreviewRequest) {
     // Fence synchronous repeat clicks before React commits disabled controls,
     // and ignore a response after switching to a different source/request.
-    if (pendingRequest.current.token || !callbacks.onPreviewAction) return;
-    const token = {};
-    pendingRequest.current = {scope, token};
+    if (pendingRequest.current.requestMarker || !callbacks.onPreviewAction) return;
+    const requestMarker = {};
+    pendingRequest.current = {scope, requestMarker};
     setPreview({ status: "pending" });
     try {
       await callbacks.onPreviewAction(request);
-      if (pendingRequest.current.token === token) setPreview({ status: "idle" });
+      if (pendingRequest.current.requestMarker === requestMarker) setPreview({ status: "idle" });
     } catch (error) {
-      if (pendingRequest.current.token === token) setPreview({ status: "error", message: error instanceof Error ? error.message : String(error) });
+      if (pendingRequest.current.requestMarker === requestMarker) setPreview({ status: "error", message: error instanceof Error ? error.message : String(error) });
     } finally {
-      if (pendingRequest.current.token === token) pendingRequest.current.token = null;
+      if (pendingRequest.current.requestMarker === requestMarker) pendingRequest.current.requestMarker = null;
     }
   }
 

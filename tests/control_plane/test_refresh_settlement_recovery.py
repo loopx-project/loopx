@@ -63,20 +63,33 @@ def test_unadmitted_explicit_turn_does_not_report_settlement_debt(tmp_path, monk
     assert _spend_run_count(runtime) == 0
 
 
+@pytest.mark.parametrize("handoff_mode", ["soft_claim", "hard_lease"])
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("profile,spend_source", [("codex_app_heartbeat", "heartbeat"), ("codex_app_ssh_goal", "visible-goal")])
-def test_rejected_write_and_upgrade_state_recover_original_turn_once(tmp_path, monkeypatch, provider, profile, spend_source):
+def test_rejected_write_and_upgrade_state_recover_original_turn_once(
+    tmp_path, monkeypatch, provider, profile, spend_source, handoff_mode,
+):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
-    _initialize_fixture_authority(project, runtime, provider=provider)
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode=handoff_mode, leases=[])
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID]
     refresh = ["refresh-state", *binding, "--no-global-sync", "--suppress-external-sinks"]
     maintenance = [*refresh, "--classification", "local_upgrade_status_updated", "--delivery-outcome", "surface_only"]
     rc, setup = _run_cli(registry, runtime, *maintenance, cwd=project)
     assert rc == 0 and setup["ok"] and "settlement_recovery" not in setup, setup
-    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--runtime-profile", profile, *binding,
-        "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID, cwd=project)
+    guard_args = ["quota", "should-run", "--runtime-profile", profile, *binding,
+        "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID]
+    rc, guard = _run_cli(registry, runtime, *guard_args, cwd=project)
+    if handoff_mode == "hard_lease":
+        assert rc == 0 and guard["execution_preparation"]["state"] == "claim_required", guard
+        prepared_identity = guard["heartbeat_receipt"]["settlement_identity"]
+        rc, claim = _run_cli(registry, runtime, "todo", "claim", *binding,
+            "--claimed-by", AGENT_ID, "--todo-id", TODO_ID, cwd=project)
+        assert rc == 0 and claim["execution_managed"], claim
+        rc, guard = _run_cli(registry, runtime, *guard_args, cwd=project)
+        assert guard["heartbeat_receipt"]["settlement_identity"] == prepared_identity
     assert rc == 0 and guard["normal_delivery_allowed"], guard
+    assert guard["interaction_contract"]["cli_channel"]["quota_spend_source"] == spend_source
     identity = guard["heartbeat_receipt"]["settlement_identity"]
     receipts = _heartbeat_receipt_count(runtime, TURN_ID)
 
@@ -109,6 +122,7 @@ def test_rejected_write_and_upgrade_state_recover_original_turn_once(tmp_path, m
     assert "settlement_recovery" not in other_agent
 
     # Execute the emitted recovery, not a hand-constructed replacement identity.
+    assert "--complete-turn" not in shlex.split(recovery["next_cli_actions"][0])
     rc, recovered = _run_generated_cli(recovery["next_cli_actions"][0], registry_path=registry, cwd=project)
     assert rc == 0 and recovered["normal_delivery_allowed"], recovered
     assert recovered["heartbeat_receipt"]["settlement_identity"] == identity
@@ -150,6 +164,37 @@ def test_rejected_write_and_upgrade_state_recover_original_turn_once(tmp_path, m
         assert _spend_run_count(runtime) == 1
     rc, after_settlement = _run_cli(registry, runtime, *maintenance, cwd=project)
     assert rc == 0 and "settlement_recovery" not in after_settlement, after_settlement
+
+
+def test_busy_run_index_returns_recorded_incident_and_original_turn_recovery(tmp_path, monkeypatch):
+    from loopx.file_lock import exclusive_run_index_lock, lock_incident_path
+    from loopx.state_refresh import render_state_refresh_markdown
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime)
+    binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
+               "--turn-instance-id", TURN_ID]
+    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    assert rc == 0 and guard["normal_delivery_allowed"]
+    index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with exclusive_run_index_lock(index, operation="test_busy_index"):
+        rc, refused = _run_cli(registry, runtime, "refresh-state", *binding,
+            "--classification", "verified_delivery", "--delivery-outcome", "outcome_progress",
+            "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks", cwd=project)
+
+    assert rc != 0 and refused["error_code"] == "lock_acquire_timeout" and not refused["appended"]
+    recovery = refused["settlement_recovery"]
+    assert recovery["settlement_identity"] == guard["heartbeat_receipt"]["settlement_identity"]
+    assert recovery["settlement_progress"]["state"] == "writeback_required"
+    assert _spend_run_count(runtime) == 0
+    journal = lock_incident_path(index)
+    incident = json.loads(journal.read_text().splitlines()[-1])
+    assert refused["lock_timeout"] == incident and refused["incident_recorded"]
+    assert refused["incident_channel"] == journal.name
+    assert refused["operator_action"] == incident["operator_action"]
+    markdown = render_state_refresh_markdown(refused)
+    assert journal.name in markdown and incident["operator_action"]["retry_mode"] in markdown
 
 
 def test_unavailable_recovery_read_preserves_committed_state_result(tmp_path, monkeypatch):

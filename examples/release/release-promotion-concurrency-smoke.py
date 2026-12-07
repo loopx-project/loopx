@@ -26,7 +26,7 @@ from loopx.release_manifest import build_release_manifest  # noqa: E402
 
 def install_env(root: Path) -> dict[str, str]:
     home = root / "home"
-    return {
+    env = {
         **os.environ,
         "HOME": str(home),
         "CODEX_HOME": str(home / ".codex"),
@@ -41,6 +41,11 @@ def install_env(root: Path) -> dict[str, str]:
         "PATH": os.environ.get("PATH", ""),
         "SHELL": "/bin/zsh",
     }
+    if not env.get("npm_config_cache") and not env.get("NPM_CONFIG_CACHE"):
+        host_npm_cache = Path.home() / ".npm"
+        if host_npm_cache.is_dir():
+            env["npm_config_cache"] = str(host_npm_cache)
+    return env
 
 
 def release_path(stdout: str) -> Path:
@@ -308,7 +313,7 @@ def assert_incomplete_candidate_does_not_replace_default(root: Path) -> None:
     broken_root = root / "broken-source"
     shutil.copytree(REPO_ROOT / "loopx", broken_root / "loopx")
     shutil.copytree(REPO_ROOT / "scripts", broken_root / "scripts")
-    for filename in ("LICENSE", "README.md", "pyproject.toml"):
+    for filename in ("LICENSE", "README.md", "pyproject.toml", "package.json", "package-lock.json"):
         shutil.copy2(REPO_ROOT / filename, broken_root / filename)
     (broken_root / "loopx" / "quota.py").unlink()
 

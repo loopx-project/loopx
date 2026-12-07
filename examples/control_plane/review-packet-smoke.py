@@ -9,11 +9,16 @@ available as an advanced/debug path, not as the default copied packet.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ACTION_PACKET = REPO_ROOT / "apps/presentation/dashboard/src/data/action-packet.ts"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from examples.legacy_dashboard_paths import legacy_dashboard_dir
+
+ACTION_PACKET = legacy_dashboard_dir(REPO_ROOT) / "src/data/action-packet.ts"
 STATUS_CONTRACT = REPO_ROOT / "docs/status-data-contract.md"
 
 

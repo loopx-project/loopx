@@ -241,7 +241,7 @@ LoopX's public [Ark Managed Agent host contract](../../../loopx/ark_managed_agen
 currently specifies one-shot Goal activation, native continuation and no outer
 Turn driver. A cloud governed-Turn adapter is a **separate, unqualified opt-in
 candidate**, not a reinterpretation of that profile. DSH's
-[bounded Turn adapter](../../../loopx/dsh_goal_mode/README.md) and
+[bounded Turn adapter](../../../loopx/hosts/dsh/README.md) and
 [same-session plugin](../../../packages/dsh-loopx-plugin/README.md) likewise have
 different continuation contracts; qualification cannot be borrowed between them.
 
@@ -531,7 +531,7 @@ explicitly does not promise cross-turn DSH session continuity.
 
 Option A shipped, so this section now records the transport rather than a plan.
 The steward channel holds the managed host through
-`loopx/chat_dsh.py`: each Chat turn starts **one bounded dsh segment** on the
+`loopx/chat/dsh.py`: each Chat turn starts **one bounded dsh segment** on the
 resolved execution profile, hands it the channel's bounded visible history plus
 the current message, and returns the final assistant message. The snapshot the
 segment sees is composed by LoopX and the segment's sandbox is pinned read-only

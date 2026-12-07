@@ -28,16 +28,20 @@ authorized: a diff read, green CI, or pull-request metadata is not a substitute.
    surface.
 2. Apply `completion_gate` literally, and re-read the remote head immediately
    before the decision.
-3. For this repository, run `python3 scripts/check_rfc_bilingual.py --base
-   origin/main --head HEAD` from the exact reviewed checkout before merge;
-   substitute the PR's actual target branch and verify local HEAD matches the
-   remote reviewed head. The source-checkout `loopx canary premerge` includes
-   the same direct blocking check. A failed check holds merge regardless of CI
-   waiting or authorized admin bypass. Working-tree changes cannot satisfy it.
+3. For this repository, resolve and verify `PR_BASE_REF` against the current
+   PR's actual target branch, verify local `HEAD` matches the remote reviewed
+   head, and run
+   `PR_BASE_REF=$(reviewed_pr_base "${PR_URL:?set the reviewed PR URL}") && uv run --extra test python scripts/check_rfc_bilingual.py --base "$PR_BASE_REF" --head HEAD`
+   from that exact reviewed checkout before merge. The source-checkout
+   `loopx canary premerge` includes the same direct blocking check. A failed
+   check holds merge regardless of CI waiting or authorized admin bypass.
+   Working-tree changes cannot satisfy it.
 4. Record the readiness result immediately before merge: run `loopx --format
    json pr-review --repo OWNER/REPO --check-merge-readiness NUMBER@HEAD_OID`.
-   `ready=true` permits the normal merge path. With explicit maintainer
-   authorization, admin bypass may override a readiness or GitHub policy hold.
+   Normal merge requires `ready=true` and `admin_bypass_required=false`.
+   If the packet requires bypass, resolve the repository hold for a normal
+   merge. With explicit maintainer authorization, admin bypass may override
+   a readiness or GitHub policy hold.
    The bypass does not replace valid exact-head review,
    required validation, complete review threads without unresolved findings, an
    open unchanged mergeable head, or the separately granted merge authority.
@@ -47,12 +51,41 @@ authorized: a diff read, green CI, or pull-request metadata is not a substitute.
 
 A rebase or head update restarts review and readiness qualification.
 
+Use this Bash helper for both base-dependent commands. Set `PR_URL` to the PR
+under review and fetch its head and target if the local checkout lacks either
+commit. Each invocation reads both object IDs together.
+
+```bash
+reviewed_pr_base() (
+  refs=$(gh pr view "$1" --json headRefOid,baseRefOid --jq '[.headRefOid, .baseRefOid] | @tsv') || exit 1
+  read -r reviewed_head base_oid <<< "$refs"
+  checkout_head=$(git rev-parse --verify HEAD) || exit 1
+  if [[ "$reviewed_head" != "$checkout_head" || -z "$base_oid" ]]; then
+    echo "PR head or base does not match the reviewed checkout" >&2
+    exit 1
+  fi
+  git rev-parse --verify "$base_oid^{commit}"
+)
+```
+
 ## Configured CI Waiting
 
-Pass `--goal-id GOAL` for managed merges and follow resolved `wait_for_ci`.
-The default is true. When false, do not query, poll, or wait for CI; complete
-required local validation and exact-head review/thread checks. GitHub `BLOCKED`
-then reports separately authorized admin bypass, never permission to merge.
+Pass `--registry` (when running outside the primary repo root, such as a
+worktree) and `--goal-id GOAL` for managed merges and follow resolved
+`wait_for_ci`. Omitting `--registry` or `--goal-id` silently falls back to the
+unconfigured default (`wait_for_ci=true`) and reports false CI waits. When
+`wait_for_ci=false` (`ci_policy=not_consulted`), do not query, poll, or wait on
+remote CI during review/readiness or when an eligible or explicitly authorized
+merge/self-merge is executed: complete required local validation (`canary
+premerge`, targeted tests, `check_rfc_bilingual.py` when RFCs change) and
+exact-head review/thread checks, then leave the PR open for maintainer handoff
+by default, or run `--match-head-commit HEAD_OID --admin` only when owner or
+maintainer merge/self-merge authorization is separately held and branch
+protection blocks solely on author-owned `COMMENTED` approvals or unconsulted
+status checks. `wait_for_ci=false`, `ready=true`, and GitHub `BLOCKED` never
+grant merge authority or turn ordinary/low-risk PRs into automatic self-merges
+without owner/maintainer authorization; `BLOCKED` only documents why admin
+bypass applies once readiness and authorization both hold.
 
 ## Decision Workflow
 
@@ -92,15 +125,18 @@ authorization rule; without it, leave the merge to the maintainer. Bypass never
 replaces exact-head review, validation, thread/finding resolution or merge
 authority.
 
-Maintainers may self-merge single-purpose, low-risk public-doc, contributor
-metadata, test, example or narrow-cleanup PRs when all these conditions hold:
+With owner/maintainer authorization, maintainers may self-merge single-purpose,
+low-risk public-doc, contributor metadata, test, example or narrow-cleanup PRs
+when all these conditions hold:
 
 - none of the protected behavior surfaces above is changed;
 - the diff is easy to review and required checks/focused smokes passed;
 - its exact head has the published review, and
   `uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID`
-  returned ready for that unchanged head (add `--goal-id GOAL` for already
-  Goal-managed work; standalone delivery requires no Goal);
+  returned `ready=true` and `admin_bypass_required=false` for that unchanged
+  head. For Goal-managed work, pass `--registry` and `--goal-id GOAL` so
+  `wait_for_ci=false` is honored without waiting on remote CI. Standalone
+  delivery requires no Goal. Owner or maintainer authorization remains required.
 - no private state, raw benchmark evidence, credentials, local paths or
   generated logs are included;
 - no runtime behavior, benchmark adapter, permission, destructive Git or public
@@ -118,8 +154,9 @@ The existing benchmark exceptions retain these boundaries:
   scoring, task semantics, leaderboard/submission behavior, permission boundaries
   or launch jobs.
 
-Before any non-trivial self-merge, run
-`uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`
+Before any non-trivial self-merge, resolve and verify `PR_BASE_REF` against the
+current PR's actual target branch and run
+`PR_BASE_REF=$(reviewed_pr_base "${PR_URL:?set the reviewed PR URL}") && uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`
 or equivalent risk-based validation. The PR comment names changed surfaces,
 checks, failures/skips, manual holds and why coverage is sufficient. One
 hand-picked smoke is insufficient for runtime, quota/status, scheduler, todo,
@@ -138,6 +175,13 @@ continue the next safe project batch.
   boundary, permission, benchmark validity, or installed-user risk.
 - **Design judgment:** reusable contract or ad hoc patch, and the cleaner
   general alternative when one exists.
+- **Bounded future-facing refactoring & adversarial check:** report `applied`,
+  `deferred`, or `unnecessary` with the concrete boundary considered —
+  explicitly checking (a) what duplicate authority or redundant layer can be
+  deleted without breaking callers or contracts ("delete half without breaking
+  anything" lens), (b) whether the diff's implicit invariants were
+  boundary-proven or tested for counterexamples, and (c) whether repaired bugs
+  have a regression check that exercises the relevant boundary. Prefer property/mutation tests for reusable rules.
 
 Findings still lead. This layer decides whether a broad change should be split,
 held, self-merged with owner authorization, or followed by a focused cleanup.
@@ -148,6 +192,10 @@ Use the narrowest meaningful validation, but do not skip it:
 
 - a syntax or compile check for each changed language;
 - the capability-owned smoke or test suite for each changed surface;
+- for bug fixes or contract hardening, check that reverting the fix breaks a
+  relevant regression test. For reusable rules, prefer property, parameterized
+  boundary, or mutation coverage with a minimal counterexample; an existing
+  decisive test can supply the evidence;
 - a CLI or schema smoke when a command, packet, or schema changed;
 - diff hygiene: `git diff --check <base>...HEAD` or the local equivalent;
 - a public and private boundary scan when public docs, fixtures, evidence, or

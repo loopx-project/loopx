@@ -1,22 +1,22 @@
 import {compileActionReviewPlan} from "../../loopx/control_plane/presentation/action_review_plan.ts";
 import assert from "node:assert/strict";
-import {randomUUID} from "node:crypto";
 import {mkdtemp, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test, {type TestContext} from "node:test";
-import {Pool} from "pg";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import type {HandoffMode} from "../../loopx/control_plane/coordination/handoff_mode_vocabulary.ts";
 import type {AuthorityStore} from "../../loopx/control_plane/coordination/authority_store.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
-import {PostgreSqlAuthorityStore, installPostgreSqlAuthorityStoreSchema} from "../../loopx/control_plane/coordination/postgresql_authority_store.ts";
+import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import {sqliteRuntimeIdentity} from "../../loopx/control_plane/coordination/sqlite_runtime.ts";
 import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
 import {coordinationTodoReadModel} from "../../loopx/control_plane/coordination/coordination_projection.ts";
 import {configureGoalAcceptance} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {acceptanceWorkGuard, goalAcceptanceTodoDigest, goalAcceptanceWorkDigest, normalizeGoalAcceptanceDocument, projectGoalAcceptance,
   projectGoalAcceptanceWorkGuards} from "../../loopx/control_plane/goals/acceptance_contract.ts";
 import {reviseGoalObjective} from "../../loopx/control_plane/goals/goal_objective.ts";
+import {acceptanceOracleBasis} from "../../loopx/control_plane/goals/acceptance_oracle.ts";
 import {executeCoordinationTodoClaim} from "../../loopx/control_plane/coordination/todo_claim.ts";
 import {executeCoordinationTodoUpdate} from "../../loopx/control_plane/coordination/todo_update.ts";
 import {executeCanonicalTaskLeaseAcquire} from "../../loopx/control_plane/coordination/task_lease_acquire.ts";
@@ -68,21 +68,12 @@ async function replace(store: AuthorityStore, head: JsonObject, operation_id: st
   assert.equal((await store.commitAuthority({operation_id, expected_provider_revision: current.provider_revision,
     next_projection: head, events: [], receipts: []})).status, "applied");
 }
-async function seeded(t: TestContext, provider: string, state: "bound" | "unbound" | "off", extra: JsonObject = {}, mode: HandoffMode = "soft_claim") {
+async function seeded(t: TestContext, provider: "file" | "sqlite", state: "bound" | "unbound" | "off", extra: JsonObject = {}, mode: HandoffMode = "soft_claim") {
   const root = await mkdtemp(join(tmpdir(), "loopx-acceptance-runtime-"));
   t.after(() => rm(root, {recursive: true, force: true}));
-  let store: AuthorityStore;
-  if (provider === "postgresql") {
-    const pool = new Pool({connectionString: process.env.LOOPX_TEST_POSTGRES_URL, max: 2});
-    t.after(() => pool.end());
-    const database = {connect: async () => {
-      const client = await pool.connect();
-      return {query: async (sql: string, values?: readonly unknown[]) => client.query(sql, values ? [...values] : undefined),
-        release: () => client.release()};
-    }};
-    await installPostgreSqlAuthorityStoreSchema(database, `postgresql:${"b".repeat(32)}`);
-    store = new PostgreSqlAuthorityStore(database, {tenant_id: `acceptance-${randomUUID()}`, goal_id: "goal-a"});
-  } else store = new FileAuthorityStore(join(root, "authority", "file-v0"), "goal-a");
+  const store: AuthorityStore = provider === "sqlite"
+    ? new SqliteAuthorityStore(join(root, "authority", "sqlite-v0"), "goal-a")
+    : new FileAuthorityStore(join(root, "authority", "file-v0"), "goal-a");
   const records = [todo(extra)];
   const head = {...projection(records, state === "off" ? undefined : acceptance(records, state === "bound")),
     handoff_mode: mode};
@@ -91,7 +82,8 @@ async function seeded(t: TestContext, provider: string, state: "bound" | "unboun
   return {store, root, head};
 }
 
-for (const provider of ["file", ...(process.env.LOOPX_TEST_POSTGRES_URL ? ["postgresql"] : [])]) {
+const sqliteQualified = sqliteRuntimeIdentity().sqlite_authority_qualified === true;
+for (const provider of (sqliteQualified ? ["file", "sqlite"] : ["file"]) as ("file" | "sqlite")[]) {
   test(`${provider}: scoped probe permits an independent claim/lease but preserves ordinary completion validation`, async t => {
     const {store, head} = await seeded(t, provider, "unbound");
     const declaration = {validation_command: null, validation_command_argv: ["true"],
@@ -229,6 +221,58 @@ for (const provider of ["file", ...(process.env.LOOPX_TEST_POSTGRES_URL ? ["post
     assert.match(JSON.stringify(retained), /goal_acceptance_completion/);
     assert.doesNotMatch(JSON.stringify(retained), /validation_argv/);
     assert.equal((await executeCoordinationTodoTerminalLifecycle(store, terminal)).status, "replayed");
+  });
+
+  test(`${provider}: selected work readback reuses a completed Task's complete pinned checks`, async t => {
+    for (const variant of ["selected", "broader", "unversioned"] as const) {
+      const {store, head} = await seeded(t, provider, "bound");
+      const previous = head.goal_acceptance as JsonObject;
+      const original = previous.document as JsonObject;
+      const document = normalizeGoalAcceptanceDocument({
+        ...original,
+        scope: variant === "broader" ? {kind: "all_advancement"} : {kind: "selected_work", todo_ids: ["todo_work"]},
+        criteria: [{...(original.criteria as JsonObject[])[0]!,
+          validation_argv: ["loopx:python", "checks.py"], validation_files: [{path: "checks.py", sha256: "a".repeat(64)}],
+          oracle: {kind: "owner_pinned_oracle", source_id: "checks-v1", input_refs: [], output_refs: ["result.txt"]}}],
+      });
+      const oldVerification = {operation_id: "previous-check", contract_revision: 1,
+        contract_digest: canonicalAuthoritySha256(document), todo_id: null,
+        work_digest: goalAcceptanceWorkDigest(head, "goal-a", document.scope),
+        results: [{criterion_id: "criterion-a", passed: false, exit_code: 1}]};
+      await replace(store, {...head, goal_acceptance: {...previous, document,
+        digest: oldVerification.contract_digest, verification: oldVerification}}, "adopt-check");
+      const plan = await executeCoordinationTodoTerminalLifecycle(store, terminal);
+      assert.equal(plan.status, "execute_validation");
+      const evidence = {source_id: "checks-v1", source_digest: acceptanceOracleBasis(document.criteria[0]!),
+        checked_at: now.toISOString(), input_versions: [], output_versions: [{ref: "result.txt", sha256: "b".repeat(64)}]};
+      const attempt = {...terminal, goal_acceptance_source_binding: plan.goal_acceptance_source_binding as JsonObject};
+      if (variant === "selected") {
+        const rejected = await executeCoordinationTodoTerminalLifecycle(store, {...attempt,
+          goal_acceptance_validation_receipts: [{criterion_id: "criterion-a", receipt: {
+            ...runnerReceipt(), oracle_evidence: {...evidence, output_versions: [{ref: "unrelated.txt", sha256: "b".repeat(64)}]},
+          }}]});
+        assert.equal(rejected.reason_code, "goal_acceptance_validation_rejected");
+        assert.equal(((await loaded(store)).head.todos as JsonObject[])[0]!.done, false);
+        assert.equal(projectGoalAcceptance((await loaded(store)).head, "goal-a").status, "failed");
+      }
+      const result = await executeCoordinationTodoTerminalLifecycle(store, {...attempt,
+        goal_acceptance_validation_receipts: [{criterion_id: "criterion-a", receipt: {
+          ...runnerReceipt(), ...(variant === "unversioned" ? {} : {oracle_evidence: evidence}),
+        }}]});
+      assert.equal(result.status, "applied");
+      const settled = await loaded(store);
+      assert.equal((settled.head.todos as JsonObject[])[0]!.done, true);
+      const read = projectGoalAcceptance(settled.head, "goal-a");
+      assert.equal(read.status, variant === "selected" ? "accepted" : "failed");
+      const check = read.verification as JsonObject;
+      assert.equal(check.operation_id, variant === "selected" ? "complete" : "previous-check");
+      if (variant === "selected") {
+        assert.deepEqual(check.results, [{criterion_id: "criterion-a", passed: true, exit_code: 0, oracle_evidence: evidence}]);
+        assert.deepEqual((result.goal_acceptance_completion as JsonObject).results, check.results);
+      }
+      assert.equal((await executeCoordinationTodoTerminalLifecycle(store, terminal)).status, "replayed");
+      assert.deepEqual(await loaded(store), settled);
+    }
   });
 
   test(`${provider}: accepted result binds to the same Todo transaction and producer`, async t => {

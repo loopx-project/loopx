@@ -7,7 +7,6 @@ import pytest
 
 from canonical_authority_fixture import initialize_canonical_source_fixture
 from loopx.cli_runtime import report_json_text
-from loopx.paths import display_report_text
 from loopx.contract import check_contract, display_report_value
 from loopx.control_plane.goals.contract_health import (
     contract_error_diagnostic,
@@ -257,6 +256,9 @@ def test_selected_goal_health_matches_raw_id_before_display_projection(
         def read(self, **_kwargs: object) -> dict[str, list[object]]:
             return {"todo_contract_rows": []}
 
+        def read_contract_rows(self, **_kwargs: object) -> dict[str, list[object]]:
+            return {"todo_contract_rows": []}
+
     contract = check_contract(
         registry_path=registry_path,
         runtime_root_override=str(runtime_root),
@@ -416,6 +418,25 @@ def test_known_multi_goal_error_blocks_only_affected_goals() -> None:
     )
 
 
+def _open_todo_summary():
+    return {
+        "schema_version": "todo_summary_v0",
+        "total_count": 1,
+        "open_count": 1,
+        "done_count": 0,
+        "first_open_items": [
+            {
+                "todo_id": "todo_goal_a",
+                "index": 1,
+                "text": "[P1] Advance goal A.",
+                "role": "agent",
+                "status": "open",
+                "task_class": "advancement_task",
+            }
+        ],
+    }
+
+
 def test_quota_uses_selected_goal_health_in_an_all_goal_status() -> None:
     views = contract_error_views(
         [
@@ -435,22 +456,7 @@ def test_quota_uses_selected_goal_health_in_an_all_goal_status() -> None:
         "state": "eligible",
         "reason": "eligible fixture",
     }
-    agent_todos = {
-        "schema_version": "todo_summary_v0",
-        "total_count": 1,
-        "open_count": 1,
-        "done_count": 0,
-        "first_open_items": [
-            {
-                "todo_id": "todo_goal_a",
-                "index": 1,
-                "text": "[P1] Advance goal A.",
-                "role": "agent",
-                "status": "open",
-                "task_class": "advancement_task",
-            }
-        ],
-    }
+    agent_todos = _open_todo_summary()
     status = {
         "ok": False,
         "contract": {
@@ -532,22 +538,7 @@ def test_quota_does_not_authorize_a_goal_whose_declared_state_is_missing() -> No
         "state": "eligible",
         "reason": "eligible fixture",
     }
-    agent_todos = {
-        "schema_version": "todo_summary_v0",
-        "total_count": 1,
-        "open_count": 1,
-        "done_count": 0,
-        "first_open_items": [
-            {
-                "todo_id": "todo_goal_a",
-                "index": 1,
-                "text": "[P1] Advance goal A.",
-                "role": "agent",
-                "status": "open",
-                "task_class": "advancement_task",
-            }
-        ],
-    }
+    agent_todos = _open_todo_summary()
     status = {
         "ok": True,
         "contract": {

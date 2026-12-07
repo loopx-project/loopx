@@ -20,6 +20,8 @@ export interface ExploreMeasurementFeedback {
   latest: {finding_id: string; measurement: ExploreMeasurement};
   best: ExploreMeasurementPoint | null; previous_best: ExploreMeasurementPoint | null;
   improvement: number | null; measured_count: number; unknown_count: number;
+  /** Requested by the history reader for the loaded records only. */
+  candidate_leaders?: {measured_candidates: number; leaders: ExploreMeasurementPoint[]};
 }
 
 export function normalizeExploreMeasurements(value: unknown, context?: unknown, executionObservation?: unknown): ExploreMeasurement[] {
@@ -99,6 +101,33 @@ function comparisonKey(node: string, metric: ExploreMeasurement): string {
     metric.comparison_scope, metric.input_revision, metric.evaluation_ref]);
 }
 
+/** Read only measurements attributable to the executed candidate and its recorded result. */
+export function executedCandidateMeasurements(attachment: JsonObject) {
+  const execution = normalizeExploreExecutionObservation({observation: attachment.execution_observation});
+  const resultRef = execution.result_ref;
+  if (!resultRef || !Array.isArray(attachment.evidence_refs) || !attachment.evidence_refs.includes(resultRef)) return undefined;
+  const candidateRef = `sha256:${execution.candidate_sha256}`;
+  const points = normalizeExploreMeasurements(attachment.measurements, attachment.measurement_context, execution)
+    .filter(row => row.candidate_ref === candidateRef && row.evidence_ref === resultRef);
+  return {execution, resultRef, candidateRef, points};
+}
+
+/** Keep every candidate observation together with its exact measurement profile. */
+export function groupExploreMeasurements(measurements: readonly ExploreMeasurement[]) {
+  type Observation = Pick<ExploreMeasurement, "candidate_ref" | "evidence_ref" | "value">;
+  type Comparison = Omit<ExploreMeasurement, keyof Observation> & {observations: Observation[]};
+  const groups = new Map<string, Comparison>();
+  for (const measurement of measurements) {
+    const {candidate_ref, evidence_ref, value, ...profile} = measurement;
+    const key = comparisonKey("", measurement);
+    const observation = {candidate_ref, evidence_ref, value};
+    const current = groups.get(key);
+    if (current) current.observations.push(observation);
+    else groups.set(key, {...profile, observations: [observation]});
+  }
+  return [...groups.values()];
+}
+
 /** Latest means the last declared observation in the latest appended finding,
  * not execution chronology or the current/retained candidate. Within a batch,
  * previous best includes earlier declared observations; order is not inferred.
@@ -107,9 +136,11 @@ function comparisonKey(node: string, metric: ExploreMeasurement): string {
 export function projectExploreMeasurementFeedback(
   findings: readonly JsonObject[],
   includeMeasurement?: (finding: JsonObject, measurement: ExploreMeasurement) => boolean,
+  options: {includeCandidateLeaders?: boolean} = {},
 ): ExploreMeasurementFeedback[] {
   const groups = new Map<string, ExploreMeasurementFeedback>();
   const measuredEvidence = new Set<string>();
+  const candidatesByGroup = new Map<string, {measured: Set<string>; leaders: Map<string, ExploreMeasurementPoint>}>();
   const ordered = findings.filter(finding => finding.measurements !== undefined);
   // Canonical readers derive this ordinal from append order; it is not stored
   // or inferred from source timestamps, which can tie or arrive out of order.
@@ -144,6 +175,15 @@ export function projectExploreMeasurementFeedback(
         candidate_ref: measurement.candidate_ref, evidence_ref: measurement.evidence_ref, value: measurement.value};
       const difference = point && previous ? (measurement.higher_is_better
         ? point.value - previous.value : previous.value - point.value) : null;
+      if (options.includeCandidateLeaders && point) {
+        const candidates = candidatesByGroup.get(key) ?? {measured: new Set<string>(), leaders: new Map<string, ExploreMeasurementPoint>()};
+        candidates.measured.add(point.candidate_ref);
+        if (difference !== null && difference > 0) candidates.leaders.clear();
+        if ((difference === null || difference >= 0) && !candidates.leaders.has(point.candidate_ref)) {
+          candidates.leaders.set(point.candidate_ref, point);
+        }
+        candidatesByGroup.set(key, candidates);
+      }
       groups.set(key, {node_id: node, metric: measurement.metric, unit: measurement.unit,
         higher_is_better: measurement.higher_is_better, comparison_scope: measurement.comparison_scope,
         input_revision: measurement.input_revision, evaluation_ref: measurement.evaluation_ref,
@@ -153,6 +193,9 @@ export function projectExploreMeasurementFeedback(
         measured_count: (prior?.measured_count ?? 0) + (point ? 1 : 0),
         unknown_count: (prior?.unknown_count ?? 0) + (point ? 0 : 1)});
     }
+  }
+  for (const [key, candidates] of candidatesByGroup) {
+    groups.get(key)!.candidate_leaders = {measured_candidates: candidates.measured.size, leaders: [...candidates.leaders.values()]};
   }
   const recency = new Map(ordered.map((finding, index) => [String(finding.finding_id), index]));
   return [...groups.values()].sort((a, b) => recency.get(b.latest.finding_id)! - recency.get(a.latest.finding_id)!);

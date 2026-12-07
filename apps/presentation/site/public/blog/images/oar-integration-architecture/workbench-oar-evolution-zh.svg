@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 690" width="1440" height="690" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <style>
+    .bg { fill: #FFFFFF; }
+    .rule { stroke: #E5E7EB; stroke-width: 1; }
+    .rule-soft { stroke: #F3F4F6; stroke-width: 1; }
+    .panel { fill: #FFFFFF; stroke: #D1D5DB; stroke-width: 1.25; }
+    .sec-hdr { fill: #374151; font-size: 13.5px; font-weight: 700; }
+
+    .title { fill: #111827; font-size: 21px; font-weight: 800; }
+    .subtitle { fill: #6B7280; font-size: 13px; }
+    .pill-muted { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1; }
+    .pill-muted-t { fill: #374151; font-size: 12px; font-weight: 600; }
+
+    .p-title { fill: #111827; font-size: 14.5px; font-weight: 800; }
+    .p-sub { fill: #6B7280; font-size: 12px; }
+
+    .box { fill: #FFFFFF; stroke: #374151; stroke-width: 1.3; }
+    .box-i { fill: #F5F7FF; stroke: #4F46E5; stroke-width: 1.45; }
+    .box-b { fill: #F5F9FF; stroke: #2563EB; stroke-width: 1.45; }
+    .box-t { fill: #F0FDFA; stroke: #0F766E; stroke-width: 1.45; }
+    .box-g { fill: #F2FDF7; stroke: #059669; stroke-width: 1.45; }
+    .box-a { fill: #FFFDF5; stroke: #D97706; stroke-width: 1.45; }
+    .box-p { fill: #F7F5FF; stroke: #7C3AED; stroke-width: 1.45; }
+    .box-n { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.2; }
+    .box-r { fill: #FEF2F2; stroke: #FCA5A5; stroke-width: 1.25; stroke-dasharray: 4 3; }
+
+    .bt { fill: #111827; font-size: 13px; font-weight: 700; }
+    .bs { fill: #4B5563; font-size: 11.8px; }
+    .bt-i { fill: #4338CA; font-size: 13px; font-weight: 700; }
+    .bt-b { fill: #1D4ED8; font-size: 13px; font-weight: 700; }
+    .bt-t { fill: #0F766E; font-size: 13px; font-weight: 700; }
+    .bt-g { fill: #047857; font-size: 13px; font-weight: 700; }
+    .bt-a { fill: #B45309; font-size: 13px; font-weight: 700; }
+    .bt-p { fill: #6D28D9; font-size: 13px; font-weight: 700; }
+    .bt-r { fill: #B91C1C; font-size: 13px; font-weight: 700; }
+    .bs-r { fill: #991B1B; font-size: 11.8px; }
+
+    .tag-i { fill: #EEF2FF; stroke: #C7D2FE; stroke-width: 1; }
+    .tag-b { fill: #EFF6FF; stroke: #BFDBFE; stroke-width: 1; }
+    .tag-t { fill: #F0FDFA; stroke: #99F6E4; stroke-width: 1; }
+    .tag-g { fill: #ECFDF5; stroke: #A7F3D0; stroke-width: 1; }
+    .tag-a { fill: #FFFBEB; stroke: #FDE68A; stroke-width: 1; }
+    .tag-p { fill: #F5F3FF; stroke: #DDD6FE; stroke-width: 1; }
+    .tag-r { fill: #FEF2F2; stroke: #FECACA; stroke-width: 1; }
+    .tag-t-s { font-size: 11.8px; font-weight: 700; }
+
+    .wire-k { fill: none; stroke: #4B5563; stroke-width: 1.45; }
+    .wire-i { fill: none; stroke: #4F46E5; stroke-width: 1.5; }
+    .wire-b { fill: none; stroke: #2563EB; stroke-width: 1.5; }
+    .wire-t { fill: none; stroke: #0F766E; stroke-width: 1.5; }
+    .wire-g { fill: none; stroke: #059669; stroke-width: 1.5; }
+    .wire-a { fill: none; stroke: #D97706; stroke-width: 1.5; }
+    .wire-p { fill: none; stroke: #7C3AED; stroke-width: 1.5; }
+    .wire-r { fill: none; stroke: #DC2626; stroke-width: 1.4; stroke-dasharray: 4 3; }
+    .wire-t-d { fill: none; stroke: #0F766E; stroke-width: 1.4; stroke-dasharray: 4 3; }
+
+    .lbl { font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: #FFFFFF; stroke-width: 5px; stroke-linejoin: round; }
+    .lbl-i { fill: #4338CA; }
+    .lbl-b { fill: #1D4ED8; }
+    .lbl-t { fill: #0F766E; }
+    .lbl-g { fill: #047857; }
+    .lbl-a { fill: #B45309; }
+    .lbl-p { fill: #6D28D9; }
+    .lbl-r { fill: #B91C1C; }
+
+    .step-n { fill: #FFFFFF; font-size: 11.5px; font-weight: 800; }
+    .water-line { stroke: #94A3B8; stroke-width: 1.25; stroke-dasharray: 6 4; }
+    .water-pill { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1.1; }
+    .water-t { fill: #334155; font-size: 12.5px; font-weight: 700; }
+    .foot-bar { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1.2; }
+    .foot-t { fill: #374151; font-size: 12.5px; font-weight: 600; }
+  </style>
+  <defs>
+    <marker id="ak" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4B5563" /></marker>
+    <marker id="ai" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4F46E5" /></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#2563EB" /></marker>
+    <marker id="at" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#0F766E" /></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#059669" /></marker>
+    <marker id="aa" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#D97706" /></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#7C3AED" /></marker>
+    <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#DC2626" /></marker>
+    <marker id="aa-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#D97706" /></marker>
+  </defs>
+  <rect x="0" y="0" width="1440" height="690" class="bg" />
+  <text x="24" y="34" class="title">Workbench 对接 OAR：三阶段演进、双模架构与 9+7 收口路线</text>
+  <text x="24" y="57" class="subtitle">已落地 main@6eddb0700（2026-12-07）· 阶段一 Python 桥接已由 #10241 退役，纯 Node 直连、能力对齐与生产加固均已合入。</text>
+  <rect x="1136" y="17" width="280" height="28" rx="6" class="pill-muted" />
+  <text x="1276.0" y="35.5" text-anchor="middle" class="pill-muted-t">已合入 · 纯 Node 直连</text>
+  <line x1="24" y1="71" x2="1416" y2="71" class="rule" />
+  <text x="24" y="95" class="sec-hdr">一、已退役的三跳桥接 vs 已合入的纯 Node 多路复用直连</text>
+  <rect x="24" y="106" width="460" height="286" rx="10" class="panel" />
+  <rect x="24" y="106" width="4" height="40" rx="2" fill="#DC2626" />
+  <text x="40" y="132" class="p-title">阶段一 · #9854 Python 桥接</text>
+  <rect x="348" y="115" width="122" height="24" rx="5" class="tag-r" />
+  <text x="409.0" y="131" text-anchor="middle" class="tag-t-s" fill="#B91C1C">已退役 (#10241)</text>
+  <line x1="24" y1="148" x2="484" y2="148" class="rule-soft" />
+  <rect x="44" y="160" width="420" height="38" rx="8" class="box-n" />
+  <text x="58" y="184" class="bt">Workbench Daemon (Node)</text>
+  <line x1="176" y1="198" x2="176" y2="218" class="wire-r" marker-end="url(#ar)" />
+  <text x="188" y="212" class="lbl lbl-r">Hop 1 · 每线程起 1 个 Python</text>
+  <rect x="44" y="220" width="420" height="38" rx="8" class="box-r" />
+  <text x="58" y="244" class="bt-r">python -I workbench_oar.py</text>
+  <line x1="176" y1="258" x2="176" y2="278" class="wire-r" marker-end="url(#ar)" />
+  <text x="188" y="272" class="lbl lbl-r">Hop 2 · ≤4 条 TCP (HOL 阻塞)</text>
+  <rect x="44" y="280" width="420" height="38" rx="8" class="box-n" />
+  <text x="58" y="304" class="bt">Session Host (Node) → Hop 3 → Agent</text>
+  <rect x="44" y="332" width="420" height="44" rx="8" class="box-r" />
+  <text x="58" y="359" class="bt-r">每个托管 OAR 线程启动一个桥接进程</text>
+  <rect x="508" y="106" width="908" height="286" rx="10" class="panel" />
+  <rect x="508" y="106" width="4" height="40" rx="2" fill="#4F46E5" />
+  <text x="524" y="132" class="p-title">阶段二/三：#10241 Node 直连 + #10242 能力对齐 + #10334 加固</text>
+  <rect x="1318" y="115" width="84" height="24" rx="5" class="tag-g" />
+  <text x="1360.0" y="131" text-anchor="middle" class="tag-t-s" fill="#047857">已合入 main</text>
+  <line x1="508" y1="148" x2="1416" y2="148" class="rule-soft" />
+  <rect x="528" y="168" width="240" height="124" rx="8" class="box-p" />
+  <circle cx="550" cy="191" r="10" fill="#7C3AED" /><text x="550" y="195" text-anchor="middle" class="step-n">1</text>
+  <text x="568" y="195" class="bt-p">OarAdapter + Driver</text>
+  <text x="542" y="216" class="bs">统一 9 家运行时入口</text>
+  <text x="542" y="235" class="bs">共享回合锁与事件投影</text>
+  <text x="542" y="254" class="bs">断连 onClosed 精确摘除</text>
+  <line x1="768" y1="230" x2="804" y2="230" class="wire-i" marker-end="url(#ai)" />
+  <rect x="806" y="168" width="214" height="124" rx="8" class="box-i" />
+  <circle cx="828" cy="191" r="10" fill="#4F46E5" /><text x="828" y="195" text-anchor="middle" class="step-n">2</text>
+  <text x="846" y="195" class="bt-i">OarSessionBackend</text>
+  <text x="820" y="216" class="bs">自动判 core / standalone</text>
+  <text x="820" y="235" class="bs">LOOPX_WORKBENCH_OAR_*</text>
+  <text x="820" y="254" class="bs">残缺/旧版 env 拒启 (Fail-Closed)</text>
+  <path d="M 1020 202 L 1058 202" class="wire-b" marker-end="url(#ab)" />
+  <path d="M 1020 264 L 1040 264 L 1040 290 L 1058 290" class="wire-t" marker-end="url(#at)" />
+  <rect x="1060" y="164" width="336" height="74" rx="8" class="box-b" />
+  <text x="1074" y="191" class="bt-b">托管：CoreOarHostBackend</text>
+  <text x="1074" y="212" class="bs">OarHostClient · 单条多路复用 TCP 直连 Core</text>
+  <rect x="1060" y="250" width="336" height="74" rx="8" class="box-t" />
+  <text x="1074" y="277" class="bt-t">独立：LocalOarBackend</text>
+  <text x="1074" y="298" class="bs">无 Core env · 本地 @botiverse/oar 零依赖</text>
+  <rect x="528" y="336" width="868" height="40" rx="8" class="box-n" />
+  <text x="542" y="361" class="bt">0 Python 进程 · 8 MiB 写前帧校验 · 30s/3s 合并探测缓存 · O(1) 增量解析（升级须重 build）</text>
+  <text x="24" y="418" class="sec-hdr">二、Workbench 能力、9+7 收口与已合入 PR 栈</text>
+  <rect x="24" y="428" width="456" height="200" rx="10" class="panel" />
+  <rect x="24" y="428" width="4" height="40" rx="2" fill="#7C3AED" />
+  <text x="40" y="454" class="p-title">会话状态与只读运行时清单</text>
+  <rect x="362" y="437" width="104" height="24" rx="5" class="tag-p" />
+  <text x="414.0" y="453" text-anchor="middle" class="tag-t-s" fill="#6D28D9">Daemon → Web</text>
+  <line x1="24" y1="470" x2="480" y2="470" class="rule-soft" />
+  <rect x="40" y="482" width="424" height="62" rx="8" class="box-p" />
+  <text x="54" y="509" class="bt-p">流式投影 + 状态观测 + 只读清点</text>
+  <text x="54" y="530" class="bs">oar-events · /oar-status (5s/200 null) · Skills/Mcp 只读</text>
+  <rect x="40" y="554" width="424" height="60" rx="8" class="box-r" />
+  <text x="54" y="581" class="bt-r">中期补全：SSE · 高级控制 · 探活收敛</text>
+  <text x="54" y="602" class="bs-r">补 SSE 推送 · 暴露 steer/compact · 消双份 OAR 漂移</text>
+  <rect x="500" y="428" width="456" height="200" rx="10" class="panel" />
+  <rect x="500" y="428" width="4" height="40" rx="2" fill="#0F766E" />
+  <text x="516" y="454" class="p-title">9 + 7 家 Agent 渐进收敛</text>
+  <rect x="834" y="437" width="108" height="24" rx="5" class="tag-t" />
+  <text x="888.0" y="453" text-anchor="middle" class="tag-t-s" fill="#0F766E">9 家 OAR / 7 家原生</text>
+  <line x1="500" y1="470" x2="956" y2="470" class="rule-soft" />
+  <rect x="516" y="482" width="424" height="62" rx="8" class="box-b" />
+  <text x="530" y="509" class="bt-b">9 家 OAR 组：cursor · kimi · grok · opencode 等</text>
+  <text x="530" y="530" class="bs">已接入命令、只读技能/MCP、配额与 fork（#10242）</text>
+  <rect x="516" y="554" width="424" height="60" rx="8" class="box-a" />
+  <text x="530" y="581" class="bt-a">7 家原生组：dsh → claude → agy → pi → codex</text>
+  <text x="530" y="602" class="bs">等上游补审批与历史后迁传输 · zcode/traex 留原生</text>
+  <rect x="976" y="428" width="440" height="200" rx="10" class="panel" />
+  <rect x="976" y="428" width="4" height="40" rx="2" fill="#4F46E5" />
+  <text x="992" y="454" class="p-title">已合入 main 交付栈</text>
+  <rect x="1312" y="437" width="90" height="24" rx="5" class="tag-g" />
+  <text x="1357.0" y="453" text-anchor="middle" class="tag-t-s" fill="#047857">2026-12-07</text>
+  <line x1="976" y1="470" x2="1416" y2="470" class="rule-soft" />
+  <rect x="992" y="482" width="408" height="38" rx="7" class="box-n" />
+  <circle cx="1012" cy="501" r="4" fill="#059669" />
+  <text x="1030" y="505.5" class="bt">Core 与 WB · #9854、#10241、#10242、#10251</text>
+  <rect x="992" y="528" width="408" height="38" rx="7" class="box-n" />
+  <circle cx="1012" cy="547" r="4" fill="#2563EB" />
+  <text x="1030" y="551.5" class="bt">对抗与性能加固 · #10275、#10277、#10325–#10366</text>
+  <rect x="992" y="574" width="408" height="38" rx="7" class="box-n" />
+  <circle cx="1012" cy="593" r="4" fill="#4F46E5" />
+  <text x="1030" y="597.5" class="bt">Node 24 与 Sidecar · #10244、#10328、#10368</text>
+  <rect x="24" y="642" width="1392" height="32" rx="7" class="foot-bar" />
+  <text x="720" y="662.5" text-anchor="middle" class="foot-t">main@6eddb0700 · Node 多路复用与 #10334 加固已上线；后续推进 SSE 推送、steer/compact 与原生迁移。</text>
+</svg>

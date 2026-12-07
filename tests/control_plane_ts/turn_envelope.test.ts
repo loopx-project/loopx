@@ -3,6 +3,7 @@ import { AGENT_SCOPE_FRONTIER_ACTIONS } from "../../loopx/control_plane/agents/a
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import { deflateSync } from "node:zlib";
 
 import {
   TURN_ACTION_ROUTES,
@@ -10,6 +11,7 @@ import {
   ACTION_SIGNATURE_COVERAGE_V0,
   ACTION_SIGNATURE_COVERAGE_V3,
   buildTurnEnvelope,
+  decodeTurnSource,
   assertTurnEnvelopeConsumerVersion,
   evaluateTurnEnvelope,
   quotaActionSignatureDocument,
@@ -25,6 +27,41 @@ import {projectQuotaDiagnostics, referenceQuotaSummaryLanes, resolveQuotaSummary
   from "../../loopx/control_plane/quota/diagnostic_projection.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
 import {turnScopedCliSettlementPlan} from "../../loopx/control_plane/quota/settlement_plan.ts";
+import {referenceVisionContinuation, requireVisionAuditReferences}
+  from "../../loopx/control_plane/quota/turn_envelope_references.ts";
+import {EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION, projectExecutionPreparation}
+  from "../../loopx/control_plane/work_items/execution_preparation.ts";
+
+test("normal-work initial navigation stays scoped while other reads keep discovery", () => {
+  const source = payload();
+  source.normal_delivery_allowed = true;
+  const request = {operation: "context_select", select: [""], list_fields: true, include_initial_read_plan: true};
+  for (const change of [null, "action", "delivery", "channel", "missing_channel"]) {
+    const context = structuredClone(source);
+    if (change === "action") context.effective_action = "wait";
+    if (change === "delivery") context.normal_delivery_allowed = false;
+    const interaction = context.interaction_contract as JsonObject;
+    if (change === "channel") (interaction.agent_channel as JsonObject).delivery_allowed = false;
+    if (change === "missing_channel") delete interaction.agent_channel;
+    const before = structuredClone(context);
+    const scoped = evaluateTurnEnvelope({...request, context, normal_work_initial_read: true});
+    if (change === null) assert.ok(scoped.initial_read_plan);
+    else {
+      assert.equal(scoped.initial_read_plan, undefined);
+      assert.equal((scoped.selections as JsonObject[])[0].pointer, "");
+      assert.ok(Array.isArray(scoped.initial_read_pointers));
+    }
+    assert.ok(evaluateTurnEnvelope({...request, context}).initial_read_plan);
+    assert.deepEqual(evaluateTurnEnvelope({...request, context, normal_work_initial_read: false}),
+      evaluateTurnEnvelope({...request, context}));
+    assert.deepEqual(context, before);
+  }
+  assert.throws(() => evaluateTurnEnvelope({...request, context: source, normal_work_initial_read: "true"}),
+    /normal_work_initial_read must be a boolean/);
+  for (const scope of [{}, {normal_work_initial_read: false}])
+    assert.throws(() => evaluateTurnEnvelope({operation: "context_select", context: null,
+      select: ["/goal_id"], recover_selection_errors: "true", ...scope}), /recover-selection-errors must be boolean/);
+});
 
 test("complete captures reuse progressive presentation only after source validation", () => {
   const source = payload();
@@ -212,10 +249,61 @@ test("operation preflight optionally shares the existing normalized session line
   assert.deepEqual(complete, before);
 });
 
+test("a native write directory agrees with both captured work scopes", () => {
+  const scope = "reports/**";
+  const source = payload();
+  (source.goal_boundary as JsonObject).write_scope = [scope];
+  (source.selected_todo as JsonObject).required_write_scopes = [scope];
+  const request = {operation: "host_dispatch_context",
+    complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"a".repeat(64)}`}};
+  const capture = () => evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const complete = capture();
+  assert.deepEqual(evaluateTurnEnvelope({...request, payload: complete, required_write_scope: scope}),
+    evaluateTurnEnvelope({...request, payload: complete}));
+  assert.throws(() => evaluateTurnEnvelope({...request, payload: complete, required_write_scope: "src/**"}),
+    /write directory must match the admitted task and goal scope/);
+  (source.selected_todo as JsonObject).required_write_scopes = [];
+  assert.throws(() => evaluateTurnEnvelope({...request, payload: capture(), required_write_scope: scope}),
+    /write directory must match the admitted task and goal scope/);
+
+  const selected = source.selected_todo as JsonObject;
+  const agent = (source.interaction_contract as JsonObject).agent_channel as JsonObject;
+  const sourceTodo = {todo_id: selected.todo_id, required_write_scopes: [scope]};
+  agent.work_context = {
+    complete: true,
+    selected_todo_ref: "selected_todo",
+    instruction: "Read full task requirements.",
+    selected_todo_text_verified: true,
+    sources: [{source: "selected_todo", content: {todo: sourceTodo}}],
+  };
+  delete selected.required_write_scopes;
+  const compact = capture();
+  assert.deepEqual(evaluateTurnEnvelope({...request, payload: compact, required_write_scope: scope}),
+    evaluateTurnEnvelope({...request, payload: compact}));
+
+  sourceTodo.required_write_scopes = ["src/**"];
+  selected.required_write_scopes = [scope];
+  assert.throws(() => evaluateTurnEnvelope({...request, payload: capture(), required_write_scope: scope}),
+    /write directory must match the admitted task and goal scope/);
+});
+
 test("Host task presentation is source-checked and keeps task and backlog facts", () => {
   const source = payload();
+  source.normal_delivery_allowed = true;
   source.future_task_data = {instructions: "Preserve the final stop. ".repeat(200), value: -0};
-  source.agent_todo_summary = {backlog_items: [{todo_id: "later", text: "Required dependency."}]};
+  source.agent_todo_summary = {
+    schema_version: "todo_summary_v0", monitor_due_items: [],
+    backlog_items: [{todo_id: "later", text: "Required dependency."}], future_attention: [],
+  };
+  source.user_todo_summary = {
+    schema_version: "todo_summary_v0", gate_open_items: [],
+    first_open_items: [{todo_id: "review", text: "Review the unpublished artifact."}],
+    payload_compaction: {schema_version: "quota_todo_summary_payload_compaction_v0",
+      compacted_lanes: {gate_open_items: {shown: 0, total: 3}}},
+  };
+  source.heartbeat_recommendation = {recommended_mode: "steering_audit_then_one_step",
+    spend_policy: "append exactly one heartbeat spend only after scope-bounded work " +
+      "is validated and written back; one_step: mode, not an operation limit; stop after the readback"};
   const complete = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
   const envelope = buildTurnEnvelope({payload: complete, scheduler_execution_args: ""});
   const before = structuredClone(complete);
@@ -225,6 +313,8 @@ test("Host task presentation is source-checked and keeps task and backlog facts"
     assert.deepEqual(evaluateTurnEnvelope({...request, include_model_context: false}), plain);
     const checked = evaluateTurnEnvelope({...request, include_model_context: true});
     assert.equal(checked.model_context_schema_version, "loopx_turn_model_context_v0");
+    assert.equal(checked.ordinary_work_segment_guidance, false);
+    assert.equal(checked.owner_blocker_guidance, false);
     const view = structuredClone(complete);
     const at = (root: unknown, path: (string | number)[]) => path.reduce<unknown>((row, key) =>
       (row as Record<string | number, unknown>)[key], root);
@@ -235,7 +325,12 @@ test("Host task presentation is source-checked and keeps task and backlog facts"
       else parent[key] = edit.from ? at(complete, edit.from as (string | number)[]) : edit.value;
     }
     assert.deepEqual(view.future_task_data, complete.future_task_data);
-    assert.deepEqual(view.agent_todo_summary, complete.agent_todo_summary);
+    assert.deepEqual(view.agent_todo_summary, {
+      schema_version: "todo_summary_v0",
+      backlog_items: [{todo_id: "later", text: "Required dependency."}], future_attention: [],
+    });
+    assert.deepEqual(view.user_todo_summary, complete.user_todo_summary);
+    assert.deepEqual(view.heartbeat_recommendation, source.heartbeat_recommendation);
     assert.deepEqual(view.goal_boundary, complete.goal_boundary);
     assert.deepEqual((view.interaction_contract as JsonObject).agent_channel,
       (complete.interaction_contract as JsonObject).agent_channel);
@@ -248,7 +343,113 @@ test("Host task presentation is source-checked and keeps task and backlog facts"
     assert.throws(() => evaluateTurnEnvelope({...request, payload: {...complete, reason: "tampered"},
       include_model_context: true}), /integrity mismatch/);
   }
+  for (const variant of [
+    {...source, normal_delivery_allowed: false},
+    {...source, agent_todo_summary: {...source.agent_todo_summary as JsonObject, schema_version: "future_summary"}},
+    {...source, agent_todo_summary: {...source.agent_todo_summary as JsonObject,
+      payload_compaction: {schema_version: "future_compaction", compacted_lanes: {}}}},
+  ]) {
+    const captured = evaluateTurnEnvelope({operation: "compose_complete", payload: variant, scheduler_execution_args: ""});
+    const checked = evaluateTurnEnvelope({operation: "host_context", payload: captured, include_model_context: true,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"b".repeat(64)}`}});
+    const edits = (checked.model_context_changes as JsonObject).changes as JsonObject[];
+    assert.equal(edits.some(edit => (edit.path as string[])[0] === "agent_todo_summary"), false);
+  }
+  const standardSource = {...source, heartbeat_recommendation: {recommended_mode: "steering_audit_then_one_step",
+    spend_policy: "append exactly one heartbeat spend only after scope-bounded work " +
+      "is validated and written back; one_step: mode, not an operation limit"}};
+  for (const allowed of [true, false]) {
+    const captured = evaluateTurnEnvelope({operation: "compose_complete",
+      payload: {...standardSource, normal_delivery_allowed: allowed}, scheduler_execution_args: ""});
+    const checked = evaluateTurnEnvelope({operation: "host_dispatch_context", payload: captured, include_model_context: true,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"c".repeat(64)}`}});
+    assert.equal(checked.ordinary_work_segment_guidance, allowed);
+    const edits = (checked.model_context_changes as JsonObject).changes as JsonObject[];
+    assert.equal(edits.some(edit =>
+      (edit.path as string[]).join(".") === "heartbeat_recommendation.spend_policy" && edit.remove === true), allowed);
+  }
+  const standardHint = {
+    rule: "Verified owner-only blocker: add or reuse a user_gate this turn, even if noted " +
+      "in Next Action. Split mixed work; link the smallest blocked Todo. Give the owner " +
+      "the action and verification check. Before yielding, reuse a runnable independent " +
+      "Todo or check Goal acceptance for a useful independent successor to record. " +
+      "Settle any bound Turn, then rerun admission. Non-blocking requests use user_action.",
+    section: "User Todo / Owner Review Reading Queue",
+    agent_todo_command_template: "loopx todo add --role agent --priority P1 --text '<x>'",
+    user_action_command_template: "loopx todo add --role user --task-class user_action --text '<x>'",
+    user_gate_command_template: "loopx todo add --role user --task-class user_gate --text '<x>'",
+    task_evidence: {instruction: "Preserve extra task hint metadata."},
+  };
+  for (const [modeName, delivered, action, ruleText, expectsStandard] of [
+    ["normal", true, "normal_run", standardHint.rule, true],
+    ["custom", true, "normal_run", "Custom owner-blocker policy: keep this verbatim.", false],
+    ["non_ordinary_delivery", false, "normal_run", standardHint.rule, false],
+    ["non_ordinary_action", true, "control_plane_repair", standardHint.rule, false],
+  ] as const) {
+    const captured = evaluateTurnEnvelope({operation: "compose_complete", payload: {
+      ...source, normal_delivery_allowed: delivered, effective_action: action,
+      todo_write_hint: {...standardHint, rule: ruleText},
+    }, scheduler_execution_args: ""});
+    const checked = evaluateTurnEnvelope({operation: "host_dispatch_context", payload: captured, include_model_context: true,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"d".repeat(64)}`}});
+    assert.equal(checked.owner_blocker_guidance, expectsStandard, modeName);
+    const view = structuredClone(captured);
+    const at = (root: unknown, path: (string | number)[]) => path.reduce<unknown>((row, key) =>
+      (row as Record<string | number, unknown>)[key], root);
+    for (const edit of (checked.model_context_changes as JsonObject).changes as JsonObject[]) {
+      const path = edit.path as (string | number)[], key = path.at(-1)!;
+      const parent = at(view, path.slice(0, -1)) as Record<string | number, unknown>;
+      if (edit.remove) delete parent[key];
+      else parent[key] = edit.from ? at(captured, edit.from as (string | number)[]) : edit.value;
+    }
+    assert.deepEqual(view.todo_write_hint, expectsStandard
+      ? {task_evidence: standardHint.task_evidence}
+      : {rule: ruleText, task_evidence: standardHint.task_evidence}, modeName);
+    assert.equal((captured.todo_write_hint as JsonObject).user_gate_command_template,
+      standardHint.user_gate_command_template, modeName);
+  }
   assert.deepEqual(complete, before);
+});
+
+test("Worker omits a matching ready launch record and keeps unresolved or unfamiliar preparation", () => {
+  const ready = projectExecutionPreparation({
+    schema_version: EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION,
+    goal_id: "goal-turn-envelope", agent_id: "agent-ts", handoff_mode: "hard_lease",
+    authority_available: true, selected_todo: {todo_id: "todo-1", status: "open", claimed_by: "agent-ts"},
+    leases: [{status: "active", active: true, owner: "agent-ts",
+      lease_proof: {idempotency_key: "bound-to-turn", expected_version: 2}}],
+  });
+  for (const [name, preparation, cliPreparation, completeWork] of [
+    ["current", ready, ready, true],
+    ["future field", {...ready, repair_instruction: "Wait for the verifier."},
+      {...ready, repair_instruction: "Wait for the verifier."}, true],
+    ["other task", {...ready, todo_id: "todo-other"}, {...ready, todo_id: "todo-other"}, true],
+    ["different receipts", ready, {...ready, lease_proof: {idempotency_key: "new", expected_version: 3}}, true],
+    ["unresolved", {...ready, state: "claim_required"}, {...ready, state: "claim_required"}, true],
+    ["incomplete work", ready, ready, false],
+  ] as const) {
+    const source = payload();
+    source.normal_delivery_allowed = true;
+    source.execution_preparation = preparation;
+    const interaction = source.interaction_contract as JsonObject;
+    const agent = interaction.agent_channel as JsonObject;
+    agent.execution_preparation = structuredClone(preparation);
+    agent.work_context = {complete: completeWork, sources: [], instruction: "Use the original task scope."};
+    (interaction.cli_channel as JsonObject).execution_preparation = cliPreparation;
+    (source.goal_boundary as JsonObject).handoff_mode = "hard_lease";
+    const captured = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+    const before = structuredClone(captured);
+    const model = evaluateTurnEnvelope({operation: "host_dispatch_context", payload: captured,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"a".repeat(64)}`},
+      include_model_context: true});
+    const changes = (model.model_context_changes as JsonObject).changes as JsonObject[];
+    for (const path of [["execution_preparation"], ["interaction_contract", "agent_channel", "execution_preparation"]]) {
+      const removal = changes.some(change => change.remove === true &&
+        JSON.stringify(change.path) === JSON.stringify(path));
+      assert.equal(removal, name === "current", name);
+    }
+    assert.deepEqual(captured, before);
+  }
 });
 
 test("complete Host recovery preserves the existing driver route and hash preimage", () => {
@@ -337,6 +538,38 @@ test("complete recovery keeps request and replan identity qualification with the
       assert.throws(() => evaluateTurnEnvelope({operation: "driver_lineage", payload: contract, complete_host_request: header}));
     }
   }
+});
+
+test("a blocked prior replan keeps its settlement readback without binding the new Turn", () => {
+  const source = payload();
+  source.selected_todo = null;
+  source.effective_action = "unsettled_host_turn_recovery";
+  const interaction = source.interaction_contract as JsonObject;
+  const agent = interaction.agent_channel as JsonObject;
+  agent.delivery_allowed = false;
+  const identity = settlementIdentityPayload({
+    goal_id: "goal-turn-envelope", agent_id: "agent-ts",
+    replan_obligation_id: "replan-original", turn_instance_id: "original-turn",
+  });
+  const settlement = {schema_version: "quota_settlement_plan_v1", identity, ordered_steps: []};
+  (interaction.cli_channel as JsonObject).settlement_plan = settlement;
+  const compose = () => evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const plan = (payload: JsonObject) => evaluateTurnEnvelope({
+    operation: "planning_facts", payload, turn_instance_id: "fresh-turn",
+  });
+  const contract = compose();
+  const facts = plan(contract);
+  assert.equal(facts.route, "blocked");
+  assert.equal(facts.scoped_settlement_identity, null);
+  assert.equal(facts.scoped_identity_error, null);
+  assert.deepEqual(((facts.work as JsonObject).writeback as JsonObject).settlement_plan, settlement);
+
+  assert.throws(() => evaluateTurnEnvelope({
+    operation: "planning_facts", payload: contract, turn_instance_id: "fresh-turn",
+    envelope: buildTurnEnvelope({payload: contract, scheduler_execution_args: ""}),
+  }), /requires one source without an executor adapter/);
+  agent.delivery_allowed = true;
+  assert.throws(() => plan(compose()), /settlement identity does not match/);
 });
 
 test("complete validation and replan reads preserve the original shared source", () => {
@@ -451,6 +684,42 @@ test("both replan readers surface an opted-in reversal for the bound task only",
         Object.keys(explore.work_yardstick_reversal as JsonObject).map(field => prefix + field));
       const detail = evaluateTurnEnvelope({operation: "replan_view", payload: captured, source_hash, stage: "explore"});
       assert.deepEqual((detail.explore_basis as JsonObject).work_yardsticks, cues);
+      const nativeInput: JsonObject = {
+        operation: "context_delivery",
+        surface: "complete_turn",
+        scope: {goal_id: String(source.goal_id), agent_id: String(source.agent_id),
+          session_id: "session", context_epoch: "epoch"},
+        capture_id: "c".repeat(64),
+        context: {...captured, replan_read_path: "/capture/original.json"},
+        native_projection: {
+          path: "/capture/recovery.json",
+          sha256: "a".repeat(64),
+          source_path: "/capture/recovery.json",
+          command_template: "loopx --format json quota context-read --select '<pointer>'",
+          captured_decision: {path: "/capture/original.json", sha256: "c".repeat(64)},
+        },
+        consumed_pointers: {},
+        include_initial_read_plan: true,
+        observe_first_read: true,
+      };
+      const nativeResult = structuredClone(nativeInput);
+      const resolvePath = (root: unknown, path: (string | number)[]) => path.reduce<unknown>(
+        (row, key) => (row as Record<string | number, unknown>)[key], root);
+      for (const change of evaluateTurnEnvelope(nativeInput).changes as JsonObject[]) {
+        const path = change.path as (string | number)[], key = path.at(-1)!;
+        const parent = resolvePath(nativeResult, path.slice(0, -1)) as Record<string | number, unknown>;
+        if (change.remove) delete parent[key];
+        else parent[key] = structuredClone(
+          change.from ? resolvePath(nativeInput, change.from as (string | number)[]) : change.value);
+      }
+      const planSelections = (((nativeResult.initial_read_plan as JsonObject)
+        .plan as JsonObject).selections as {pointer: string}[]);
+      assert.ok(planSelections.some(row => row.pointer === `${prefix}proxy_order_reversed`));
+      assert.equal(
+        ((nativeResult.context as JsonObject).replan_action_packet as JsonObject).review,
+        undefined,
+      );
+      assert.equal(nativeResult.projected, false);
     } else {
       assert.ok(!Object.hasOwn(explore, "work_yardstick_reversal"));
       assert.equal(cuesInOpening.length, 0);
@@ -832,6 +1101,31 @@ test("vision closeout obligations survive projection and signature mutation", ()
   assert.deepEqual(source, before);
 });
 
+test("only an exact complete CLI Vision view shares its required audit", () => {
+  const clauses = ["Read and verify the registered original Vision source.".repeat(12)];
+  const view = {required: true, required_before_closeout: clauses, recommended_action: "Continue."};
+  const root = {schema_version: "vision_continuation_audit_v0", ...view, acceptance_gaps: ["open"]};
+  const source = (audit: JsonObject) => ({vision_continuation_audit: root, interaction_contract: {
+    agent_channel: {vision_continuation_audit: root}, cli_channel: {vision_continuation_audit: audit},
+  }});
+  const getCli = (result: JsonObject) =>
+    ((result.interaction_contract as JsonObject).cli_channel as JsonObject).vision_continuation_audit;
+  const exact = source(view);
+  const shared = referenceVisionContinuation(exact, undefined, true);
+  const reference = {projection_ref: "$.vision_continuation_audit", projection_view: "cli_channel", required: true};
+  assert.deepEqual(getCli(shared), reference);
+  assert.deepEqual(shared.vision_continuation_audit, root);
+  assert.deepEqual(referenceVisionContinuation(shared, undefined, true), shared);
+  assert.deepEqual(getCli(referenceVisionContinuation(exact)), view);
+  for (const changed of [{...view, required_before_closeout: ["Shorter."]},
+    {...view, new_channel_obligation: "Read the omitted evidence."}]) {
+    assert.deepEqual(getCli(referenceVisionContinuation(source(changed), undefined, true)), changed);
+  }
+  assert.throws(() => requireVisionAuditReferences(source({...reference, required: false})), /complete inline root owner/);
+  assert.throws(() => requireVisionAuditReferences({...shared, vision_continuation_audit: reference}),
+    /complete inline root owner/);
+});
+
 test("absent vision audit retains the existing envelope shape", () => {
   const source = payload();
   const envelope = buildTurnEnvelope({payload: source,
@@ -938,23 +1232,24 @@ test("a projected successor preserves its original closeout guard in the compact
   assert.deepEqual(quotaActionSignatureDocument(source), turnEnvelopeActionSignatureDocument(envelope));
 });
 
-test("receipt-bound settlement recovery transports the original executable command intact", () => {
-  const source = payload();
-  const command = "loopx --runtime-root /" + "long-path/".repeat(50) +
-    " quota spend-slot --goal-id goal-turn-envelope --agent-id agent-ts --todo-id todo-1" +
-    " --turn-instance-id turn-original --execute";
-  const interaction = source.interaction_contract as JsonObject;
-  Object.assign(interaction.agent_channel as JsonObject, {delivery_allowed: false});
-  Object.assign(interaction.cli_channel as JsonObject, {next_cli_actions: [command], spend_allowed_now: true});
-  source.unsettled_host_turn_recovery = {schema_version: "unsettled_host_turn_recovery_v0",
-    scope: "current_turn", repair: "quota_spend", binding_kind: "todo", binding_id: "todo-1",
-    turn_instance_id: "turn-original"};
-  const envelope = buildTurnEnvelope({payload: source,
-    scheduler_execution_args: ""});
-  assert.equal((envelope.action as JsonObject).delivery_allowed, false);
-  assert.deepEqual((envelope.writeback as JsonObject).next_cli_actions, [command]);
-  assert.deepEqual(quotaActionSignatureDocument(source), turnEnvelopeActionSignatureDocument(envelope));
-});
+for (const [repair, subcommand] of [["quota_spend", "quota spend-slot"], ["durable_writeback", "checkpoint-context"]]) {
+  test(`receipt-bound ${repair} transports the original executable command intact`, () => {
+    const source = payload();
+    const spend = repair === "quota_spend";
+    const command = "loopx --runtime-root /" + "long-path/".repeat(50) +
+      ` ${subcommand} --goal-id goal-turn-envelope --agent-id agent-ts --todo-id todo-1` +
+      " --turn-instance-id turn-original" + (spend ? " --execute" : "");
+    const interaction = source.interaction_contract as JsonObject;
+    Object.assign(interaction.agent_channel as JsonObject, {delivery_allowed: false});
+    Object.assign(interaction.cli_channel as JsonObject, {next_cli_actions: [command], spend_allowed_now: spend});
+    source.unsettled_host_turn_recovery = {schema_version: "unsettled_host_turn_recovery_v0",
+      scope: "current_turn", repair, binding_kind: "todo", binding_id: "todo-1", turn_instance_id: "turn-original"};
+    const envelope = buildTurnEnvelope({payload: source, scheduler_execution_args: ""});
+    assert.equal((envelope.action as JsonObject).delivery_allowed, false);
+    assert.deepEqual((envelope.writeback as JsonObject).next_cli_actions, [command]);
+    assert.deepEqual(quotaActionSignatureDocument(source), turnEnvelopeActionSignatureDocument(envelope));
+  });
+}
 
 test("large peer inventories retain scoped gates and signed detail without hiding tasks", () => {
   const source = payload();
@@ -1854,6 +2149,10 @@ test("complete execution reads one original selection, task commitment and effec
     complete: true, selected_todo_ref: "selected_todo", selected_todo_text_verified: true};
   (interaction.cli_channel as JsonObject).delivery_workspace_causality = {
     requirement: "required", future: {empty: [], approved: false}};
+  const proof = {idempotency_key: "managed-fixture-lease", expected_version: 7};
+  source.execution_preparation = {schema_version: "execution_preparation_v0", state: "ready",
+    delivery_allowed: true, handoff_mode: "hard_lease", goal_id: source.goal_id, agent_id: source.agent_id,
+    todo_id: selected.todo_id, lease_proof: proof, lease_epoch: 3};
   const contract = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
   const envelope = buildTurnEnvelope({payload: contract, scheduler_execution_args: ""});
   const before = structuredClone({contract, envelope});
@@ -1863,6 +2162,8 @@ test("complete execution reads one original selection, task commitment and effec
   assert.equal((result.selected_todo as JsonObject).text, selected.text);
   assert.equal(result.sha256, createHash("sha256").update(String(selected.text), "utf8").digest("hex"));
   assert.equal(result.effective_action, "normal_run");
+  assert.deepEqual(result.task_lease_proof, proof);
+  assert.equal(result.task_lease_epoch, 3);
   assert.deepEqual((result.writeback as JsonObject).delivery_workspace_causality,
     (interaction.cli_channel as JsonObject).delivery_workspace_causality);
   assert.equal(result.replan_guard_scoped, true);
@@ -1897,4 +2198,488 @@ test("complete execution keeps the adaptive primary and unbound selection distin
       ? {todo_id: "primary", source: "task_orchestration_contract.primary_todo_id"} : {});
     assert.equal(result.sha256, null);
   }
+});
+
+test("attachCompleteTurnContext preserves tokenless identity and avoids rounding additions on source_edits", () => {
+  const source = payload();
+  const complete = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: source,
+    scheduler_execution_args: "",
+  });
+  const tokenlessAttached = evaluateTurnEnvelope({
+    operation: "attach_complete_turn_context",
+    payload: complete,
+    context_additions: {reward_memory_recall: {status: "empty", guidance: []}},
+  });
+  assert.deepEqual(
+    evaluateTurnEnvelope({operation: "complete_consumer", payload: tokenlessAttached}),
+    {ok: true},
+  );
+  const editResult = evaluateTurnEnvelope({
+    operation: "attach_complete_turn_context",
+    payload: complete,
+    context_additions: {post_attach_recall: {val: 1, big: 2 ** 80}},
+    context_addition_tokens: [
+      [["post_attach_recall", "val"], "1.0"],
+      [["post_attach_recall", "big"], "1208925819614629174706176"],
+    ],
+    source_edits: true,
+  });
+  const changes = editResult.changes as {path: (string | number)[]}[];
+  assert.ok(changes.length > 0);
+  assert.ok(changes.every(change => change.path[0] === "contract_binding"));
+  assert.throws(
+    () => evaluateTurnEnvelope({
+      operation: "attach_complete_turn_context",
+      payload: complete,
+      context_additions: {contract_binding: {}},
+    }),
+    EffectRuntimeRequestError,
+  );
+  assert.throws(
+    () => evaluateTurnEnvelope({
+      operation: "attach_complete_turn_context",
+      payload: complete,
+      context_additions: {goal_id: "overwrite"},
+    }),
+    EffectRuntimeRequestError,
+  );
+});
+
+test("selectedWorkLaunchBasis detects required_write_scopes changes from work_context.sources without selected_todo exposure", () => {
+  const withScopes = (scopes: string[]) => {
+    const source = payload();
+    const interaction = source.interaction_contract as JsonObject;
+    const agent = interaction.agent_channel as JsonObject;
+    agent.work_context = {
+      complete: true,
+      selected_todo_ref: "selected_todo",
+      instruction: "Read full task requirements.",
+      selected_todo_text_verified: true,
+      sources: [
+        {
+          source: "selected_todo",
+          content: {
+            todo: {
+              required_write_scopes: scopes,
+            },
+          },
+        },
+      ],
+    };
+    const contract = evaluateTurnEnvelope({
+      operation: "compose_complete",
+      payload: source,
+      scheduler_execution_args: "",
+    });
+    return evaluateTurnEnvelope({
+      operation: "planning_facts",
+      payload: contract,
+      include_selected_work_basis: true,
+    }).selected_work_basis;
+  };
+  const emptyBasis = withScopes([]);
+  const docsBasis = withScopes(["docs/evidence/**"]);
+  const srcBasis = withScopes(["src/**"]);
+  assert.equal(typeof emptyBasis, "string");
+  assert.notEqual(emptyBasis, docsBasis);
+  assert.notEqual(docsBasis, srcBasis);
+  assert.equal(withScopes(["docs/evidence/**"]), docsBasis);
+});
+
+function applyTestChanges(source: JsonObject, changes: unknown): JsonObject {
+  const out = structuredClone(source);
+  for (const raw of Array.isArray(changes) ? changes : []) {
+    const entry = raw as {path: (string | number)[]; op: string; value?: unknown};
+    let cursor: Record<string | number, unknown> = out;
+    for (let i = 0; i < entry.path.length - 1; i++) {
+      const key = entry.path[i]!;
+      if (cursor[key] === undefined) {
+        cursor[key] = typeof entry.path[i + 1] === "number" ? [] : {};
+      }
+      cursor = cursor[key] as Record<string | number, unknown>;
+    }
+    const leaf = entry.path[entry.path.length - 1]!;
+    if ((entry as {remove?: boolean}).remove === true || entry.op === "delete") delete cursor[leaf];
+    else cursor[leaf] = entry.value;
+  }
+  return out;
+}
+
+function richOutcomeRequirements() {
+  return {
+    schema_version: "loopx_goal_outcomes_v0",
+    revision: 7,
+    current_lifetime: true,
+    outcomes: Array.from({length: 10}, (_, idx) => ({
+      id: `out-${idx}`,
+      owner_agent_id: "a1",
+      objective: `Verify outcome ${idx} end-to-end across control-plane and worker hosts without duplicating context.`,
+      revision: 3,
+      todo_ids: [`t-${idx}`],
+      sources: [{ref: `docs/evidence-${idx}.md`, summary: `Authoritative evidence summary for outcome ${idx} ` + "x".repeat(900)}],
+      requirements: [{
+        id: `req-${idx}`,
+        description: `Independent postcondition check ${idx} with full verification detail ` + "y".repeat(260),
+        status: "unverified",
+        planning_satisfied: false,
+      }],
+      basis_digest: "sha256:" + String(idx).repeat(64),
+      work: "complete",
+    })),
+  };
+}
+
+test("C1 compose_complete deduplicates outcome_requirements across differing goal_objective carriers and preserves progressive/model/envelope parity", () => {
+  const source = payload();
+  const requirements = richOutcomeRequirements();
+  const interaction = source.interaction_contract as JsonObject;
+  const agent = interaction.agent_channel as JsonObject;
+  agent.work_context = {
+    complete: true,
+    selected_todo_ref: "selected_todo",
+    instruction: "Read full task requirements.",
+    selected_todo_text_verified: true,
+    sources: [{
+      source: "goal_acceptance",
+      content: {
+        ok: true,
+        status: "loaded",
+        goal_acceptance_contract: {
+          checks: ["pytest"],
+          goal_objective: {schema_version: "goal_objective_revision_v0", objective: "Deliver X", agent_adoption: {adopted: true}},
+          outcome_requirements: structuredClone(requirements),
+        },
+      },
+    }],
+  };
+  source.planning_horizon = {
+    ...(source.planning_horizon as JsonObject ?? {}),
+    core_goal: {
+      goal_id: "g1",
+      objective: "Deliver X",
+      acceptance_contract: {
+        checks: ["pytest"],
+        goal_objective: {schema_version: "goal_objective_revision_v0", objective: "Deliver X", adoptions: []},
+        outcome_requirements: structuredClone(requirements),
+      },
+    },
+  };
+  source.agent_todo_summary = {
+    schema_version: "todo_summary_v0",
+    open_count: 1,
+    all_open_count: 1,
+    open: [],
+    goal_acceptance_contract: {
+      checks: ["pytest"],
+      goal_objective: {schema_version: "goal_objective_revision_v0", objective: "Deliver X", agent_adoption: {adopted: false}},
+      outcome_requirements: structuredClone(requirements),
+    },
+  };
+
+  const composed = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const composedWc = ((composed.interaction_contract as JsonObject).agent_channel as JsonObject).work_context as JsonObject;
+  const composedWcContract = ((composedWc.sources as JsonObject[])[0]!.content as JsonObject).goal_acceptance_contract as JsonObject;
+  const composedHorizonContract = ((composed.planning_horizon as JsonObject).core_goal as JsonObject).acceptance_contract as JsonObject;
+  const composedSummaryContract = (composed.agent_todo_summary as JsonObject).goal_acceptance_contract as JsonObject;
+
+  const expectedRef = "$.interaction_contract.agent_channel.work_context.sources[0].content.goal_acceptance_contract.outcome_requirements";
+  assert.deepEqual(composedWcContract.outcome_requirements, requirements);
+  assert.equal(composedHorizonContract.outcome_requirements_ref, expectedRef);
+  assert.equal("outcome_requirements" in composedHorizonContract, false);
+  assert.deepEqual((composedHorizonContract.goal_objective as JsonObject).adoptions, []);
+  assert.equal(composedSummaryContract.outcome_requirements_ref, expectedRef);
+  assert.equal("outcome_requirements" in composedSummaryContract, false);
+  assert.deepEqual((composedSummaryContract.goal_objective as JsonObject).agent_adoption, {adopted: false});
+
+  assert.deepEqual(evaluateTurnEnvelope({operation: "complete_consumer", payload: composed}), {ok: true});
+
+  // Envelope relocates outcome_requirements_ref onto $.work_context.sources[0]... when work_context keeps inline sources.
+  const envelope = evaluateTurnEnvelope({operation: "build", payload: composed, scheduler_execution_args: ""});
+  assert.equal((envelope.action_signature as JsonObject).matches, true);
+  const envAcceptance = (((envelope.action as JsonObject).planning_horizon as JsonObject).core_goal as JsonObject).acceptance_contract as JsonObject;
+  assert.equal(envAcceptance.outcome_requirements_ref, "$.work_context.sources[0].content.goal_acceptance_contract.outcome_requirements");
+  assert.equal("outcome_requirements" in envAcceptance, false);
+
+  const modelView = evaluateTurnEnvelope({
+    operation: "host_context",
+    payload: composed,
+    complete_host_request: {
+      schema_version: "loopx_turn_host_request_v1",
+      turn_key: "sha256:" + "a".repeat(64),
+      source_decision_hash: (envelope.action_signature as JsonObject).source_decision_hash,
+    },
+    include_model_context: true,
+  });
+  assert.equal(modelView.model_context_schema_version, "loopx_turn_model_context_v0");
+  const taskContext = applyTestChanges(composed, (modelView.model_context_changes as JsonObject).changes);
+  assert.equal((((taskContext.agent_todo_summary as JsonObject).goal_acceptance_contract as JsonObject).outcome_requirements_ref), expectedRef);
+
+  // When donor is a carrier omitted from envelope work_context (e.g. deferred replan / CLI owner), build inlines safely instead of leaving a dangling ref.
+  const nonWcSource = structuredClone(source);
+  (((((nonWcSource.interaction_contract as JsonObject).agent_channel as JsonObject).work_context as JsonObject).sources as JsonObject[])[0]!.content as JsonObject).status = "deferred";
+  delete (((((nonWcSource.interaction_contract as JsonObject).agent_channel as JsonObject).work_context as JsonObject).sources as JsonObject[])[0]!.content as JsonObject).goal_acceptance_contract;
+  const nonWcComposed = evaluateTurnEnvelope({operation: "compose_complete", payload: nonWcSource, scheduler_execution_args: ""});
+  const nonWcSummary = (nonWcComposed.agent_todo_summary as JsonObject).goal_acceptance_contract as JsonObject;
+  assert.equal(nonWcSummary.outcome_requirements_ref, "$.planning_horizon.core_goal.acceptance_contract.outcome_requirements");
+  const nonWcEnvelope = evaluateTurnEnvelope({operation: "build", payload: nonWcComposed, scheduler_execution_args: ""});
+  assert.equal((nonWcEnvelope.action_signature as JsonObject).matches, true);
+
+  // Progressive context delivery: halved unread outcome pointers & lossless Turn-2 delta recovery.
+  const progReq1: JsonObject = {
+    operation: "context_delivery",
+    surface: "complete_turn",
+    context: composed,
+    capture_id: "c1".repeat(32),
+    scope: {goal_id: "g1", agent_id: "a1", session_id: "s1", context_epoch: "ep-1"},
+    recovery: {path: "/tmp/c1/decision.json", sha256: "b".repeat(64)},
+    native_projection: {
+      path: "/tmp/c1/decision.json",
+      sha256: "b".repeat(64),
+      command_template: "loopx quota context-read --select <pointer>",
+      progressive_enabled: true,
+      initial_read_output_bytes: 24000,
+    },
+    include_initial_read_plan: true,
+  };
+  const turn1 = applyTestChanges(progReq1, evaluateTurnEnvelope(progReq1).changes);
+  const unreadPointers = (((turn1.context as JsonObject).context_details as JsonObject).unread_context_index as JsonObject).pointers as string[];
+  assert.ok(unreadPointers.some((p) => p.includes("/work_context/sources/0/")));
+  assert.equal(unreadPointers.some((p) => p.startsWith("/planning_horizon/") || p.startsWith("/agent_todo_summary/")), false);
+
+  const turn1Delivery = turn1.delivery as JsonObject;
+  const editedRaw = structuredClone(source);
+  editedRaw.reason = "Next C1 iteration after reading first result";
+  const editedComposed = evaluateTurnEnvelope({operation: "compose_complete", payload: editedRaw, scheduler_execution_args: ""});
+  const progReq2Base: JsonObject = {
+    operation: "context_delivery",
+    surface: "complete_turn",
+    context: editedComposed,
+    capture_id: "c2".repeat(32),
+    scope: {goal_id: "g1", agent_id: "a1", session_id: "s1", context_epoch: "ep-1"},
+    recovery: {path: "/tmp/c2/decision.json", sha256: "d".repeat(64)},
+    native_projection: {
+      path: "/tmp/c2/decision.json",
+      sha256: "d".repeat(64),
+      command_template: "loopx quota context-read --select <pointer>",
+      progressive_enabled: true,
+      initial_read_output_bytes: 24000,
+    },
+    include_initial_read_plan: true,
+  };
+  const turn2Full = applyTestChanges(progReq2Base, evaluateTurnEnvelope(progReq2Base).changes);
+  const turn2FullDelivery = turn2Full.delivery as JsonObject;
+  const progReq2Delta: JsonObject = {
+    ...progReq2Base,
+    baseline: turn1Delivery,
+    continuity: {basis: "captured_file", capture_bytes_verified: true, target: turn1Delivery.target},
+  };
+  const turn2Delta = applyTestChanges(progReq2Delta, evaluateTurnEnvelope(progReq2Delta).changes);
+  const turn2DeltaDelivery = turn2Delta.delivery as JsonObject;
+  assert.equal(turn2DeltaDelivery.mode, "delta");
+  const restored = evaluateTurnEnvelope({
+    operation: "context_recovery",
+    delivery: turn2DeltaDelivery,
+    baseline: turn1Delivery,
+    current: turn2FullDelivery,
+  });
+  assert.deepEqual(restored.context, turn2Full.context);
+});
+
+test("C1 replanGoalContext and replanCliView resolve outcome_requirements_ref with intact distinct goal_objective", () => {
+  const source = payload();
+  const requirements = richOutcomeRequirements();
+  const interaction = source.interaction_contract as JsonObject;
+  const agent = interaction.agent_channel as JsonObject;
+  source.effective_action = "autonomous_replan_required";
+  const inapplicableSources = [
+    {source: "turn_start_capability_hook", hook_id: "other.turn_context", content: {
+      goal_acceptance_contract: {outcome_requirements_ref: "capability-local-ref"},
+    }},
+    {source: "goal_acceptance", content: {status: "unavailable",
+      goal_acceptance_contract: {outcome_requirements_ref: "unavailable-source-ref"},
+    }},
+  ];
+  agent.work_context = {
+    complete: true,
+    selected_todo_ref: "selected_todo",
+    instruction: "Read replan acceptance context.",
+    sources: [{
+      source: "goal_acceptance",
+      reason: "Full goal acceptance.",
+      content: {
+        ok: true,
+        status: "loaded",
+        goal_acceptance_contract: {
+          checks: ["pytest"],
+          goal_objective: {schema_version: "goal_objective_revision_v0", objective: "Deliver Y", agent_adoption: {adopted: true}},
+          outcome_requirements: structuredClone(requirements),
+        },
+      },
+    }, ...inapplicableSources],
+  };
+  source.replan_read_path = "/tmp/replan/decision.json";
+  source.replan_read_argv = ["loopx"];
+  source.replan_action_packet = {
+    schema_version: "replan_action_packet_v0",
+    decision: "replan_required",
+    obligation_id: "ob-1",
+    writeback_contract: {
+      schema_version: "replan_writeback_contract_v0",
+      rule: "Write one successor outcome",
+      successor_command: "loopx todos add --goal-id g1 --text next",
+    },
+  };
+  source.autonomous_replan_obligation = {
+    schema_version: "autonomous_replan_obligation_v0",
+    obligation_id: "ob-1",
+    required: true,
+    stop_condition: "Resolve gap",
+    replan_context: {
+      schema_version: "replan_context_v0",
+      obligation_id: "ob-1",
+      context_id: "ctx-1",
+      core_goal: {
+        goal_id: "g1",
+        objective: "Deliver Y",
+        acceptance_contract: {
+          checks: ["pytest"],
+          goal_objective: {schema_version: "goal_objective_revision_v0", objective: "Deliver Y", adoptions: []},
+          outcome_requirements: structuredClone(requirements),
+        },
+      },
+    },
+  };
+
+  const composed = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const replanAcceptance = (((composed.autonomous_replan_obligation as JsonObject).replan_context as JsonObject).core_goal as JsonObject).acceptance_contract as JsonObject;
+  assert.equal(
+    replanAcceptance.outcome_requirements_ref,
+    "$.interaction_contract.agent_channel.work_context.sources[0].content.goal_acceptance_contract.outcome_requirements",
+  );
+  assert.equal("outcome_requirements" in replanAcceptance, false);
+
+  const envelope = evaluateTurnEnvelope({operation: "build", payload: composed, scheduler_execution_args: ""});
+  assert.equal((envelope.action_signature as JsonObject).matches, true);
+  const envContext = envelope.work_context as JsonObject;
+  assert.deepEqual((envContext.sources as unknown[]).slice(1), inapplicableSources);
+  const envCoreGoal = (envelope.action as JsonObject).core_goal as JsonObject;
+  const envCoreAcceptance = envCoreGoal.acceptance_contract as JsonObject;
+  assert.equal("outcome_requirements_ref" in envCoreAcceptance, false);
+  assert.deepEqual((envCoreAcceptance.goal_objective as JsonObject).adoptions, []);
+  const envOutcomeIndex = envCoreGoal.outcome_requirements_index as JsonObject;
+  assert.equal(envOutcomeIndex.schema_version, "loopx_goal_outcomes_v0");
+  assert.equal(envOutcomeIndex.revision, 7);
+  assert.equal((envOutcomeIndex.outcome_refs as string[]).length, 10);
+
+  const cliView = applyTestChanges(
+    composed,
+    evaluateTurnEnvelope({operation: "replan_cli_view", payload: composed, source_edits: true}).changes,
+  );
+  const cliContext = ((cliView.interaction_contract as JsonObject).agent_channel as JsonObject).work_context as JsonObject;
+  assert.deepEqual((cliContext.sources as unknown[]).slice(1), inapplicableSources);
+  const cliObligation = cliView.autonomous_replan_obligation as JsonObject;
+  assert.equal("replan_context" in cliObligation, false);
+  assert.equal(typeof cliObligation.context_read, "string");
+  assert.equal(typeof (cliView.replan_action_packet as JsonObject).review, "string");
+});
+
+test("C1 compose_complete keeps the original fallback mirror in the saved source", () => {
+  const base = payload();
+  const fallback = {
+    schema_version: "blocked_priority_fallback_v0",
+    kind: "blocked_priority_fallback",
+    notify_user: false,
+    reason: "Queue contains blocked priority dependency details " + "z".repeat(120),
+    blocked_items: [{todo_id: "t-blocked", reason: "waiting on prerequisite"}],
+  };
+  base.blocked_priority_fallback = structuredClone(fallback);
+  base.heartbeat_recommendation = {
+    recommended_mode: "run_first_read_only_map",
+    notify: "DONT_NOTIFY",
+    spend_policy: "spend_after_validation",
+    blocked_priority_fallback: structuredClone(fallback),
+  };
+
+  const composed = evaluateTurnEnvelope({operation: "compose_complete", payload: base, scheduler_execution_args: ""});
+  const hr = composed.heartbeat_recommendation as JsonObject;
+  assert.deepEqual(hr.blocked_priority_fallback, fallback);
+  assert.deepEqual(composed.blocked_priority_fallback, fallback);
+  assert.equal("blocked_priority_fallback_ref" in hr, false);
+  assert.deepEqual(evaluateTurnEnvelope({operation: "complete_consumer", payload: composed}), {ok: true});
+});
+
+test("C1 rejects dangling, chained, unsupported and conflicting outcome requirements references", () => {
+  const reqs = richOutcomeRequirements();
+  const danglingReqs = payload();
+  danglingReqs.planning_horizon = {
+    core_goal: {
+      goal_id: "g1",
+      acceptance_contract: {
+        checks: ["pytest"],
+        outcome_requirements_ref: "$.agent_todo_summary.goal_acceptance_contract.outcome_requirements",
+      },
+    },
+  };
+  danglingReqs.agent_todo_summary = {
+    schema_version: "todo_summary_v0",
+    open_count: 1,
+    all_open_count: 1,
+    open: [],
+    goal_acceptance_contract: {checks: ["pytest"]},
+  };
+  assert.throws(() => evaluateTurnEnvelope({operation: "compose_complete", payload: danglingReqs, scheduler_execution_args: ""}), EffectRuntimeRequestError);
+
+  const chainedReqs = structuredClone(danglingReqs);
+  (chainedReqs.agent_todo_summary as JsonObject).goal_acceptance_contract = {
+    checks: ["pytest"],
+    outcome_requirements_ref: "$.planning_horizon.core_goal.acceptance_contract.outcome_requirements",
+  };
+  assert.throws(() => evaluateTurnEnvelope({operation: "compose_complete", payload: chainedReqs, scheduler_execution_args: ""}), EffectRuntimeRequestError);
+
+  const unsupportedReqs = structuredClone(danglingReqs);
+  ((unsupportedReqs.planning_horizon as JsonObject).core_goal as JsonObject).acceptance_contract = {
+    checks: ["pytest"],
+    outcome_requirements_ref: "$.arbitrary.path.outcome_requirements",
+  };
+  assert.throws(() => evaluateTurnEnvelope({operation: "compose_complete", payload: unsupportedReqs, scheduler_execution_args: ""}), EffectRuntimeRequestError);
+
+  const dualReqs = structuredClone(danglingReqs);
+  ((dualReqs.planning_horizon as JsonObject).core_goal as JsonObject).acceptance_contract = {
+    checks: ["pytest"],
+    outcome_requirements: structuredClone(reqs),
+    outcome_requirements_ref: "$.interaction_contract.agent_channel.work_context.sources[0].content.goal_acceptance_contract.outcome_requirements",
+  };
+  assert.throws(() => evaluateTurnEnvelope({operation: "build", payload: dualReqs, scheduler_execution_args: ""}), EffectRuntimeRequestError);
+});
+
+test("decodeTurnSource and compose_complete round-trip >1 MiB compressible sources and reject oversized transport", () => {
+  const source = payload();
+  source.large_context_notes = Array.from({length: 16000}, (_, index) =>
+    `Item ${index}: preserve complete compressed source parity across >1 MiB turn envelopes. `,
+  );
+  const rawJson = Buffer.from(JSON.stringify(source), "utf8");
+  assert.ok(rawJson.length > 1024 * 1024, `expected >1 MiB test source, got ${rawJson.length}`);
+  const encoded = deflateSync(rawJson, {level: 1}).toString("base64");
+  assert.ok(encoded.length < 2 * 1024 * 1024);
+  const transport = {encoding: "deflate-base64-json-v0", data: encoded};
+
+  assert.deepEqual(decodeTurnSource({source_transport: transport}, "payload"), source);
+  const inline = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const transported = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    source_transport: transport,
+    scheduler_execution_args: "",
+  });
+  assert.deepEqual(transported, inline);
+
+  assert.throws(
+    () => decodeTurnSource({source_transport: {encoding: "deflate-base64-json-v0", data: "A".repeat(2 * 1024 * 1024 + 4)}}, "payload"),
+    /invalid Turn composition source transport/,
+  );
+  assert.throws(
+    () => decodeTurnSource({source_transport: {encoding: "deflate-base64-json-v0", data: deflateSync(Buffer.from("{not-json", "utf8")).toString("base64")}}, "payload"),
+    /Turn composition source must be valid compressed JSON within 64 MiB/,
+  );
 });

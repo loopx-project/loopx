@@ -34,8 +34,7 @@
 
 - **测试覆盖的是你想到的消费者。** 单元测试断言的是被改模块的行为，它不会替你发现另一个模块正在用不同方式读同一个字段。
 - **消费关系跨语言、跨层。** 同一个字段可能被 schema 校验、被 parser 归一化、被 projection 重命名、被 renderer 格式化。这四处会分别演进，彼此并不引用。
-- **缺失字段有默认值，而默认值会做出决定。** 缺失被回退成空集合、`None` 或空串时，系统不会报错，它会继续用这个默认值参与判定。这是坏结局最隐蔽的来源。
-- **成功返回值不是证据。** 每一层都成功，合起来仍可能是错的。
+- **缺失字段有默认值，而默认值会做出决定。** 缺失被回退成空集合、`None` 或空串时，系统不会报错，它会继续用这个默认值参与判定。这是坏结局最隐蔽的来源。 每一层都成功，合起来仍可能是错的。
 
 所以调试的问题要换掉。不要问“最终 JSON 为什么不对”，要问“**第一处违反不变量的边界在哪里**”。
 
@@ -100,7 +99,7 @@ typed Todo / Gate facts
 
 ## 第 1 站：Source facts 是否足够表达意图
 
-先检查 Todo 与 Gate 的 typed facts。下面是**为解释而简化**的形状，不是可直接导入的配置：
+先检查 Todo 与 Gate 的 typed facts。下面是**为解释而简化**的形状：
 
 ```json
 {
@@ -129,7 +128,7 @@ typed Todo / Gate facts
 }
 ```
 
-这里由 [`decision_scope_v0`](https://github.com/huangruiteng/loopx/blob/main/docs/reference/protocols/decision-scope-v0.md)
+这里由 [`decision_scope_v0`](https://github.com/loopx-project/loopx/blob/main/docs/reference/protocols/decision-scope-v0.md)
 拥有 scope coverage 语义。最重要的在于：
 
 - Gate 明确声明 kind、granularity 与 scope key；
@@ -160,7 +159,7 @@ Todo 和 Gate 会进入多个只读表面：
 - attention queue；
 - quota input。
 
-[`task_graph_projection_v0`](https://github.com/huangruiteng/loopx/blob/main/docs/reference/protocols/task-graph-projection-v0.md)
+[`task_graph_projection_v0`](https://github.com/loopx-project/loopx/blob/main/docs/reference/protocols/task-graph-projection-v0.md)
 可以展示 `blocks`、`requires_decision`、`validates` 或 handoff relation，但它不创建 authority。
 
 在本场景中，projection 至少要保留：
@@ -221,7 +220,7 @@ open work
 - `repair-link-checker` 不依赖该 Gate，仍在 frontier；
 - Gate 本身继续进入 user channel。
 
-这不是“安全绕过 Gate”。安全路径没有执行被 Gate 覆盖的 action。
+安全路径没有执行被 Gate 覆盖的 action。
 
 ### Ordered policy，而非零散布尔值
 
@@ -251,8 +250,8 @@ if open_gate_count > 0, should_run = false?
 
 ### Policy 阅读断点
 
-以 [State Machines](https://github.com/huangruiteng/loopx/blob/main/docs/product/core-control-plane/state-machine.md)
-和 [Control-Plane Rule Seam Map](https://github.com/huangruiteng/loopx/blob/main/docs/product/core-control-plane/rule-seam-map.md)
+以 [State Machines](https://github.com/loopx-project/loopx/blob/main/docs/product/core-control-plane/state-machine.md)
+和 [Control-Plane Rule Seam Map](https://github.com/loopx-project/loopx/blob/main/docs/product/core-control-plane/rule-seam-map.md)
 为地图，确认：
 
 1. 输入 facts 是否已经 normalized；
@@ -297,7 +296,7 @@ agent still has independent T2
 
 ## 第 5 站：TurnEnvelope 只承载已决定的下一轮
 
-[`turn_envelope_v0`](https://github.com/huangruiteng/loopx/blob/main/docs/reference/protocols/turn-envelope-v0.md)
+[`turn_envelope_v0`](https://github.com/loopx-project/loopx/blob/main/docs/reference/protocols/turn-envelope-v0.md)
 是 quota decision 上的 bounded read model。它应携带足够信息，让执行者知道：
 
 - Goal、Agent 与 selected Todo；
@@ -317,7 +316,7 @@ agent still has independent T2
 
 ## 第 6 站：LoopX Turn 形成 bounded effect
 
-[`loopx_turn_v0`](https://github.com/huangruiteng/loopx/blob/main/docs/reference/protocols/loopx-turn-v0.md)
+[`loopx_turn_v0`](https://github.com/loopx-project/loopx/blob/main/docs/reference/protocols/loopx-turn-v0.md)
 把一轮执行约束为：
 
 ```text

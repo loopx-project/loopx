@@ -565,6 +565,16 @@ def test_malformed_delivery_workspace_receipt_returns_typed_failure_without_runn
     assert _agent_todo(state, str(todo["todo_id"]))["status"] == "open"
 
 
+def _complete_with_claim(registry, todo):
+    return complete_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        todo_id=str(todo["todo_id"]),
+        agent_id=AGENT,
+        evidence="claim of completion",
+    )
+
+
 def test_missing_validation_executable_returns_typed_receipt(
     tmp_path: Path,
 ) -> None:
@@ -574,13 +584,7 @@ def test_missing_validation_executable_returns_typed_receipt(
         registry,
         validation_command_json=json.dumps([str(missing_executable)]),
     )
-    result = complete_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=str(todo["todo_id"]),
-        agent_id=AGENT,
-        evidence="claim of completion",
-    )
+    result = _complete_with_claim(registry, todo)
     assert result["ok"] is False
     assert result["validation_blocked_completion"] is True
     receipt = _validation_receipt(result)
@@ -597,13 +601,7 @@ def test_malformed_validation_command_returns_typed_receipt(
     registry, state = _write_fixture(tmp_path)
     # Unbalanced quote -> shlex.split raises ValueError -> typed receipt.
     todo = _add_todo(registry, validation_command="echo 'unbalanced")
-    result = complete_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=str(todo["todo_id"]),
-        agent_id=AGENT,
-        evidence="claim of completion",
-    )
+    result = _complete_with_claim(registry, todo)
     assert result["ok"] is False
     assert result["validation_blocked_completion"] is True
     receipt = _validation_receipt(result)
@@ -621,13 +619,7 @@ def test_validation_command_declared_and_failing_blocks_completion(
         validation_command=_FAIL_COMMAND,
         validation_label="caller-declared smoke",
     )
-    result = complete_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=str(todo["todo_id"]),
-        agent_id=AGENT,
-        evidence="claim of completion",
-    )
+    result = _complete_with_claim(registry, todo)
     # Completion is blocked: nothing committed, evidence stays only a claim.
     assert result["ok"] is False
     assert result["completed"] is False
@@ -759,13 +751,7 @@ def test_per_todo_validation_timeout_overrides_default(tmp_path: Path) -> None:
         validation_command=_SLEEP_COMMAND,
         validation_timeout_seconds=1,
     )
-    result = complete_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=str(todo["todo_id"]),
-        agent_id=AGENT,
-        evidence="claim of completion",
-    )
+    result = _complete_with_claim(registry, todo)
     assert result["ok"] is False
     assert result["validation_blocked_completion"] is True
     receipt = _validation_receipt(result)
@@ -819,13 +805,7 @@ def test_validation_command_json_failing_blocks_completion(
     registry, state = _write_fixture(tmp_path)
     fail_argv = json.dumps([sys.executable, "-c", "raise SystemExit(1)"])
     todo = _add_todo(registry, validation_command_json=fail_argv)
-    result = complete_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=str(todo["todo_id"]),
-        agent_id=AGENT,
-        evidence="claim of completion",
-    )
+    result = _complete_with_claim(registry, todo)
     assert result["ok"] is False
     assert result["validation_blocked_completion"] is True
     receipt = _validation_receipt(result)

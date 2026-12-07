@@ -14,6 +14,35 @@ from loopx.extensions.lark.steward_reports import LarkStewardReports
 steward = steward_fixture
 
 
+def admit_historical_threaded_lobby(steward, monkeypatch, text):
+    from loopx.extensions.lark import private_conversations, private_topic_lanes
+    from loopx.extensions.lark.conversation_identity import identity_ref
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    parent = provider.event("steward-app", "earlier-question", "An unrelated earlier question")
+    event = provider.event("steward-app", "original", text)
+    thread = dict(root_id=parent["message_id"], parent_id=parent["message_id"], thread_id="omt_earlier")
+    event.update(thread)
+    provider.messages[event["message_id"]].update(thread)
+    # Keep the provider thread in the original record and restore the Lobby
+    # as its saved Session, as it was before topic lanes were introduced.
+    resolve_lane = private_conversations.resolve_private_steward_lane
+
+    def resolve_historical_lane(**kwargs):
+        lane_event = {key: value for key, value in kwargs["event"].items() if key not in thread}
+        return resolve_lane(**{**kwargs, "event": lane_event})
+
+    with monkeypatch.context() as historical:
+        historical.setattr(private_conversations, "resolve_private_steward_lane", resolve_historical_lane)
+        historical.setattr(private_topic_lanes, "resolve_private_steward_lane", resolve_historical_lane)
+        transport.admit("steward-app", event)
+    row = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
+    assert finish(runtime, row)["status"] == "completed"
+    session = store.load_session(row["session_id"])
+    assert not session["steward_context"].get("topic_ref")
+    return row["session_id"], transport.managed_steward
+
+
 @pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
 @pytest.mark.parametrize("legacy", [False, True], ids=["new-report", "retained-attempt"])
 def test_periodic_result_has_its_own_private_message_without_retargeting_history(
@@ -22,18 +51,7 @@ def test_periodic_result_has_its_own_private_message_without_retargeting_history
     _, _, provider, transport, _, capture, _ = steward
 
     def threaded_original(fixture):
-        from loopx.extensions.lark.conversation_identity import identity_ref
-        _, runtime, source, adapter, binding, _, _ = fixture
-        parent = source.event("steward-app", "earlier-question", "An unrelated earlier question")
-        event = source.event("steward-app", "original", "Retain the original private conversation")
-        thread = dict(root_id=parent["message_id"], parent_id=parent["message_id"], thread_id="omt_earlier")
-        event.update(thread)
-        source.messages[event["message_id"]].update(thread)
-        adapter.admit("steward-app", event)
-        # Referenced-source context changes the admitted text, not its identity.
-        row = adapter.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
-        assert finish(runtime, row)["status"] == "completed"
-        return row["session_id"], adapter.managed_steward
+        return admit_historical_threaded_lobby(fixture, monkeypatch, "Retain the original private conversation")
 
     monkeypatch.setattr("test_native_steward_reports.original", threaded_original)
     actor, reports, window, folder, _ = generated(steward, tmp_path, monkeypatch, provider_kind)
@@ -83,6 +101,87 @@ def generated(steward, tmp_path, monkeypatch, provider="sqlite"):
     assert done["status"] == "completed" and done["response"]["native_loopx"]["status"] == "committed", done
     window = read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"])["window"]
     return actor, reports, window, attempt_directory(reports.root, window), binding
+
+
+@pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
+def test_original_audience_delivery_requires_a_qualified_native_receipt(
+    steward, tmp_path, monkeypatch, provider_kind,
+):
+    from copy import deepcopy
+    from loopx.capabilities.native_chat.steward_turn import report_turn
+    from loopx.control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
+    from loopx.control_plane.turn_driver.transaction import build_loopx_turn_transaction_plan
+
+    store, _, provider, transport, _, capture, _ = steward
+    actor, reports, window, folder, _ = generated(steward, tmp_path, monkeypatch, provider_kind)
+    original = report_turn(store, actor, window)
+    assert original is not None
+    turn_id = original["turn_id"]
+    native = original["response"]["native_loopx"]
+    assert native["ok"] is True and native["status"] == "committed"
+    wrong_actor = deepcopy(native)
+    wrong_actor["receipt"]["lineage"]["agent_id"] = "another-agent"
+    other_plan = build_loopx_turn_transaction_plan(
+        planned=True, lineage=native["receipt"]["lineage"], host="codex-app-server",
+        execution_mode="execute", session_action="resume", turn_instance_id="report.other-instance",
+    )
+    other_effect = other_plan["settlement_plan"]["identity"]["effect_id"]
+    other_turn = deepcopy(native)
+    other_turn["resume_turn_key"] = other_plan["turn_key"]
+    other_turn["receipt"].update(turn_key=other_plan["turn_key"], settlement_effect_id=other_effect)
+    for step in other_turn["settlement_result"]["receipts"]:
+        step["effect_id"] = other_effect
+    assert ValidatedTurnReceipt.from_execution(other_turn).settlement_effect_id == other_effect
+    without_settlement = {key: value for key, value in native.items() if key != "settlement_result"}
+    invalid = {
+        "unknown schema": {**native, "schema_version": "unknown-execution-version"},
+        "unknown receipt schema": {**native, "receipt": {**native["receipt"], "schema_version": "unknown-receipt-version"}},
+        "unqualified settlement": without_settlement,
+        "different actor": wrong_actor,
+        "different Turn key": {**native, "resume_turn_key": "sha256:" + "0" * 64},
+        "qualified receipt from another Turn": other_turn,
+    }
+
+    read_turn, read_events = store.turn_for_client, store.events_after
+    writes, calls = list(provider.writes), capture.read_bytes()
+    for source in ("response", "event"):
+        for case, value in invalid.items():
+            def projected_turn(*args):
+                row = read_turn(*args)
+                if row is None or row["turn_id"] != turn_id:
+                    return row
+                response = {**row["response"], "native_loopx": value if source == "response" else None}
+                return {**row, "response": response}
+
+            def projected_events(session_id, requested_turn_id, event_id):
+                rows = read_events(session_id, requested_turn_id, event_id)
+                if requested_turn_id != turn_id:
+                    return rows
+                return [
+                    row if row["kind"] != "native_loopx.result" else {**row, "payload": value}
+                    for row in rows if source == "event" or row["kind"] != "native_loopx.result"
+                ]
+
+            with monkeypatch.context() as projection:
+                projection.setattr(store, "turn_for_client", projected_turn)
+                projection.setattr(store, "events_after", projected_events)
+                assert transport.steward_reports.reconcile() == 0, (source, case)
+            assert provider.writes == writes and capture.read_bytes() == calls
+            assert not (folder / "private-delivery.json").exists()
+
+    # The original event can prove the same result after a lost response.
+    def without_response(*args):
+        row = read_turn(*args)
+        return {**row, "response": None} if row and row["turn_id"] == turn_id else row
+
+    with monkeypatch.context() as projection:
+        projection.setattr(store, "turn_for_client", without_response)
+        assert transport.steward_reports.reconcile() == 1
+    assert capture.read_bytes() == calls
+    assert (folder / "private-delivery.json").exists()
+    assert read_periodic_report_publication_cursor(
+        runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+    )["covered_until"] == window["due_at"]
 
 
 @pytest.mark.parametrize("fault", [None, "missing-chat", "foreign-chat", "thread", "group"])
@@ -307,7 +406,7 @@ def test_unknown_send_without_locator_is_retained_without_second_create_or_model
 def test_original_production_wake_and_outbound_loops_complete_the_report_without_manual_submit(steward, tmp_path, monkeypatch):
     import threading
     import time
-    from loopx.chat_loopx_mode import DelegationWakeService
+    from loopx.chat.loopx_mode import DelegationWakeService
     from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
 
     _, runtime, _, transport, _, _, _ = steward
@@ -383,3 +482,126 @@ def test_schedule_change_cannot_strand_a_frozen_original_report(steward, tmp_pat
     result = reports.configure(binding["binding_id"], operation="enable", schedule=changed,
         execute=True, expected_plan_id=preview["plan_id"])
     assert result["applied"] and result["report"]["schedule"] == changed
+
+
+def test_monitor_report_reconciles_to_chat_root_without_periodic_subscription(steward, tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import loopx.capabilities.native_chat.steward_monitor as monitor_mod
+    from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, steward_monitor_delivery_dir
+    from loopx.capabilities.native_chat.steward_reports import StewardReports
+    from test_native_steward_managed_mode import storage
+    from test_native_steward_monitor import edit_local_watch
+    from test_steward_generic_monitor_todo import _configure_codex_response
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, runtime, provider, transport, binding, _, _ = steward
+    storage(runtime, "sqlite")
+
+    sid, _ = admit_historical_threaded_lobby(steward, monkeypatch, "Keep steward monitor reports on chat root")
+
+    plan = transport.managed_steward.prepare(binding["binding_id"], session_id=sid)["plan"]
+    actor = transport.managed_steward.prepare(
+        binding["binding_id"],
+        session_id=sid,
+        execute=True,
+        expected_plan_id=plan["plan_id"],
+    )["actor"]
+    transport.reconcile()
+    assert StewardReports(runtime).subscription(binding["binding_id"]) is None
+    assert not transport.steward_reports.pending()
+
+    monitor = StewardMonitor(runtime)
+    enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
+    monitor.configure(binding["binding_id"], operation="enable", execute=True, expected_plan_id=enable_plan["plan_id"])
+    default_watch = monitor.current(actor)
+    edit_local_watch(
+        runtime,
+        actor,
+        default_watch["todo_id"],
+        "--next-due-at",
+        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+    )
+
+    actions = transport.core.actions
+    preview = actions.preview({
+        "action_kind": "monitor.create",
+        "summary": "Scoped PR monitor for chat_root delivery",
+        "normalized_parameters": {
+            "goal_id": actor["goal_id"],
+            "agent_id": actor["agent_id"],
+            "target": "Report matching PRs directly to chat_root.",
+            "target_key": "steward-chat-root-pr-monitor",
+            "task_repository": "acme/widgets",
+            "cadence": "every_hour",
+            "timezone": "UTC",
+            "stop_condition": "watch_only",
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": False,
+                "include_inbox": False,
+                "pr_filter": {"exclude_drafts": True},
+            },
+        },
+        "context": {"kind": "goal", "goal_id": actor["goal_id"]},
+        "idempotency_key": "create-chat-root-pr-monitor",
+    })
+    created_todo_id = actions.apply(preview["proposal_id"])["proposal"]["receipt"]["resource_ids"]["todo_id"]
+    edit_local_watch(
+        runtime,
+        actor,
+        created_todo_id,
+        "--next-due-at",
+        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+    )
+
+    monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
+        "status": "ok",
+        "repository": repo,
+        "items": [{"number": 42, "title": "Ready PR", "isDraft": False, "updatedAt": "2026-11-20T00:00:00Z"}],
+    })
+    poll_turns = pump_steward_monitors(runtime)
+    assert len(poll_turns) == 1
+    assert finish(runtime, poll_turns[0])["status"] == "completed"
+
+    report_md = "## 合并候选\n- PR #42 Ready PR"
+    _configure_codex_response(runtime, sid, {
+        "result_kind": "validated_completion",
+        "classification": "steward_scoped_pr_report",
+        "summary": "Delivered aggregated report.",
+        "next_action": "Wait for next poll.",
+        "evidence": ["PR #42 ready"],
+        "delivery_batch_scale": "implementation",
+        "delivery_outcome": "outcome_progress",
+        "work_evidence": ["Aggregated PR #42"],
+        "validation_evidence": ["Scoped snapshot confirmed"],
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Monitor report delivery.",
+        "steward_owner_report": report_md,
+    })
+
+    runtime._steward_monitor_next_check.clear()
+    adv_turns = pump_steward_monitors(runtime)
+    assert len(adv_turns) == 1
+    adv_done = finish(runtime, adv_turns[0])
+    assert adv_done["status"] == "completed", adv_done
+    assert adv_done["response"]["steward_owner_report_queued"] is True
+
+    assert transport.steward_reports.pending() is True
+    before_writes = len(provider.writes)
+    before_topic = len(provider.topic_writes)
+    assert transport.steward_reports.reconcile() == 1
+    assert len(provider.writes) == before_writes + 1
+    assert len(provider.topic_writes) == before_topic
+    sent_message = provider.messages[f"om_out_{before_writes}"]
+    assert sent_message["chat_id"] == "oc_steward_app"
+    assert not sent_message.get("parent_id")
+    assert report_md in json.loads(sent_message["body"]["content"])["zh_cn"]["content"][0][0]["text"]
+
+    delivery_path = steward_monitor_delivery_dir(runtime.coordination_runtime_root, actor["goal_id"]) / f"{adv_turns[0]['turn_id']}.json"
+    record = json.loads(delivery_path.read_text(encoding="utf-8"))
+    assert record["delivery_status"] == "delivered"
+    assert transport.steward_reports.pending() is False
+    writes_snapshot = list(provider.writes)
+    assert LarkStewardReports(transport).reconcile() == 0
+    assert provider.writes == writes_snapshot

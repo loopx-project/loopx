@@ -1,18 +1,23 @@
 """Disposable pytest namespaces must not retain managed runtime processes."""
 from __future__ import annotations
 
-import json
+import ast
 import errno
+import hashlib
+import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 
-from managed_effect_runtime_fixture import capture_disposable_effect_runtimes, stop_disposable_effect_runtimes
 from loopx.control_plane import effect_runtime
 
 
@@ -63,6 +68,192 @@ def nested_pytest_environment(tmp_path):
     return {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "PYTHONPATH": os.pathsep.join([
         str(repository / "tests"), str(repository),
     ])}
+
+
+def test_pytest_reclaims_finished_cases_and_keeps_failed_phases(tmp_path, nested_pytest_environment):
+    probe = tmp_path / "test_artifacts.py"
+    evidence_file = tmp_path / "artifacts.json"
+    probe.write_text(textwrap.dedent(f'''
+        import json
+        import os
+        from pathlib import Path
+
+        import pytest
+
+        artifacts = {{}}
+
+        @pytest.fixture
+        def evidence(request, tmp_path, case_mktemp):
+            paths = [tmp_path, case_mktemp("short"), Path(os.environ["HOME"])]
+            for path in paths:
+                (path / "witness").write_text(request.node.name)
+            artifacts[request.node.name] = paths
+            yield
+            # Finalizers must run before per-case cleanup.
+            assert all((path / "witness").exists() for path in paths)
+
+        @pytest.fixture
+        def broken_setup(evidence):
+            pytest.fail("setup failed")
+
+        @pytest.fixture
+        def broken_teardown(evidence):
+            yield
+            pytest.fail("teardown failed")
+
+        def test_success(evidence):
+            pass
+
+        def test_failed_setup(broken_setup):
+            pass
+
+        def test_failed_call(evidence):
+            pytest.fail("call failed")
+
+        def test_failed_teardown(broken_teardown):
+            pass
+
+        def test_observe():
+            assert all(not path.exists() for path in artifacts.pop("test_success"))
+            assert len(artifacts) == 3
+            for name, paths in artifacts.items():
+                assert all((path / "witness").read_text() == name for path in paths)
+            Path({str(evidence_file)!r}).write_text(json.dumps({{
+                name: [str(path) for path in paths] for name, paths in artifacts.items()
+            }}))
+    '''), encoding="utf-8")
+    result = subprocess.run([
+        sys.executable, "-m", "pytest", "-q", "-p", "conftest",
+        "--basetemp", str(tmp_path / "cases"), str(probe),
+    ], cwd=tmp_path, env=nested_pytest_environment, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 failed, 3 passed, 2 errors" in result.stdout, result.stdout
+    artifacts = json.loads(evidence_file.read_text(encoding="utf-8"))
+    assert set(artifacts) == {"test_failed_setup", "test_failed_call", "test_failed_teardown"}
+    for name, paths in artifacts.items():
+        assert all((Path(path) / "witness").read_text() == name for path in paths)
+
+
+def test_pytest_reclaims_read_only_trees_without_warning_errors(tmp_path, nested_pytest_environment):
+    probe = tmp_path / "test_read_only_tree.py"
+    evidence_file = tmp_path / "read-only.json"
+    probe.write_text(textwrap.dedent(f'''
+        import json
+        import os
+        from pathlib import Path
+
+        import pytest
+
+        @pytest.mark.filterwarnings("error")
+        def test_read_only(tmp_path):
+            read_only = tmp_path / "read-only"
+            read_only.mkdir()
+            target = read_only / "git-object"
+            target.write_text("synthetic")
+            os.chmod(target, 0o444)
+            os.chmod(read_only, 0o555)
+            Path({str(evidence_file)!r}).write_text(json.dumps({{
+                "root": str(tmp_path), "target": str(target)
+            }}))
+    '''), encoding="utf-8")
+    result = subprocess.run([
+        sys.executable, "-m", "pytest", "-q", "-W", "error", "-p", "conftest",
+        "--basetemp", str(tmp_path / "cases"), str(probe),
+    ], cwd=tmp_path, env=nested_pytest_environment, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
+    assert not Path(evidence["root"]).exists()
+    assert not Path(evidence["target"]).exists()
+
+
+@pytest.mark.parametrize("workers", [0, 2], ids=["serial", "xdist"])
+def test_pytest_stops_before_fixtures_on_low_disk(tmp_path, nested_pytest_environment, workers):
+    probe = tmp_path / "test_disk_guard.py"
+    probe.write_text(textwrap.dedent("""
+        def test_first():
+            raise AssertionError("case must not start")
+
+        def test_second():
+            raise AssertionError("case must not start")
+    """), encoding="utf-8")
+    base = tmp_path / "low-space"
+    parallel = []
+    if workers:
+        pytest.importorskip("xdist")
+        parallel = ["-n", str(workers)]
+    result = subprocess.run([
+        sys.executable, "-m", "pytest", "-q", "-p", "conftest",
+        "--basetemp", str(base), "--loopx-min-free-tmp-mib=1099511627776", *parallel, str(probe),
+    ], cwd=tmp_path, env=nested_pytest_environment, capture_output=True, text=True, timeout=60)
+    assert result.returncode == pytest.ExitCode.INTERRUPTED, result.stdout + result.stderr
+    assert "LoopX pytest temporary storage is low" in result.stdout
+    assert "case must not start" not in result.stdout
+    assert not list(base.glob("**/effect-runtime*"))
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["warm", "cold-read-only"])
+def test_pytest_preserves_the_callers_tokenizer_cache(tmp_path, nested_pytest_environment, warm):
+    pytest.importorskip("xdist")
+    caller_temp = tmp_path / "caller-temp"
+    caller_cache = caller_temp / "data-gym-cache"
+    caller_cache.mkdir(parents=True)
+    blob = "https://example.invalid/vocabulary"
+    vocabulary = b"YQ== 0"
+    if warm:
+        # Some Windows users cannot create directory symlinks.
+        try:
+            (tmp_path / "cache-link-probe").symlink_to(caller_cache, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"Directory symlinks unavailable: {exc}")
+        (caller_cache / hashlib.sha1(blob.encode()).hexdigest()).write_bytes(vocabulary)
+    env = {**nested_pytest_environment, "TMPDIR": str(caller_temp)}
+    env.pop("TIKTOKEN_CACHE_DIR", None)
+    env.pop("DATA_GYM_CACHE_DIR", None)
+    probe = tmp_path / "test_tokenizer_cache.py"
+    probe.write_text(textwrap.dedent(f"""
+        import os
+        from pathlib import Path
+        import tempfile
+
+        from tiktoken import load
+
+        def test_cache_and_runtime_roots(monkeypatch, tmp_path_factory):
+            runtime_root = Path(tempfile.gettempdir())
+            assert runtime_root.parent == tmp_path_factory.getbasetemp()
+            blob = {blob!r}
+            vocabulary = {vocabulary!r}
+
+            source_reads = []
+            def read_source(path):
+                source_reads.append(path)
+                return vocabulary
+            monkeypatch.setattr(load, "read_file", read_source)
+
+            cache_writes = []
+            makedirs = os.makedirs
+            def read_only_cache(path, *args, **kwargs):
+                if Path(path).name == "data-gym-cache":
+                    cache_writes.append(path)
+                    raise PermissionError("cache is read-only")
+                return makedirs(path, *args, **kwargs)
+            monkeypatch.setattr(os, "makedirs", read_only_cache)
+
+            ranks = load.load_tiktoken_bpe(blob, expected_hash={hashlib.sha256(vocabulary).hexdigest()!r})
+            assert ranks == {{b"a": 0}}
+            if {warm!r}:
+                assert source_reads == cache_writes == []
+            else:
+                assert source_reads == [blob]
+                assert len(cache_writes) == 1
+            assert "TIKTOKEN_CACHE_DIR" not in os.environ
+            assert "DATA_GYM_CACHE_DIR" not in os.environ
+    """), encoding="utf-8")
+    result = subprocess.run([
+        sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-n", "2", "--dist", "each",
+        "--basetemp", str(tmp_path / "runtime-temp"), str(probe),
+    ], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
 
 
 def _has_exited(pid):
@@ -243,3 +434,158 @@ def test_regular_locator_copy_cannot_authorize_foreign_runtime_shutdown(tmp_path
             assert response["result"]["pid"] == info["pid"]
         finally:
             effect_runtime._stop_effect_runtime(locator, info, timeout=5, wait_for_process_exit=True)
+
+
+_DEFAULT_ROUTE_ATTRS = frozenset({"DEFAULT_RUNTIME_ROOT", "LEGACY_RUNTIME_ROOT"})
+
+
+def _rebound_default_route_attrs(node: ast.AST) -> set[str]:
+    rebound: set[str] = set()
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Call):
+            continue
+        func = child.func
+        func_name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        if func_name not in {"setattr", "object", "patch"}:
+            continue
+        for arg in child.args[:2]:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                tail = arg.value.rsplit(".", 1)[-1]
+                if tail in _DEFAULT_ROUTE_ATTRS:
+                    rebound.add(tail)
+    return rebound
+
+
+def _referenced_default_route_attrs(node: ast.AST) -> set[str]:
+    referenced: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and child.attr in _DEFAULT_ROUTE_ATTRS:
+            referenced.add(child.attr)
+        elif isinstance(child, ast.Name) and child.id in _DEFAULT_ROUTE_ATTRS:
+            referenced.add(child.id)
+    return referenced
+
+
+def _is_pytest_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for decorator in node.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = target.attr if isinstance(target, ast.Attribute) else target.id if isinstance(target, ast.Name) else ""
+        if name == "fixture":
+            return True
+    return False
+
+
+def _unisolated_default_runtime_root_functions(source: str, *, filename: str) -> list[str]:
+    """Find test/fixture functions referencing default runtime roots without isolating both."""
+    tree = ast.parse(source, filename=filename)
+    functions = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    isolated_fixtures = {
+        node.name for node in functions
+        if _is_pytest_fixture(node) and _rebound_default_route_attrs(node) == _DEFAULT_ROUTE_ATTRS
+    }
+    violations: list[str] = []
+    for node in sorted(functions, key=lambda item: item.lineno):
+        if not _referenced_default_route_attrs(node):
+            continue
+        rebound = _rebound_default_route_attrs(node)
+        param_names = {arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        if rebound == _DEFAULT_ROUTE_ATTRS or (param_names & isolated_fixtures):
+            continue
+        violations.append(f"{filename}:{node.lineno}:{node.name}")
+    return violations
+
+
+def test_tests_referencing_default_runtime_roots_self_isolate():
+    """Tests referencing default runtime roots must rebind both roots rather than relying on conftest."""
+    synthetic_leak = textwrap.dedent('''
+        from loopx import paths
+
+        def test_unisolated_conflict_writer():
+            for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+                paths.global_registry_path(root).write_text('{"goals": []}')
+    ''')
+    assert _unisolated_default_runtime_root_functions(
+        synthetic_leak, filename="synthetic_leak.py",
+    ) == ["synthetic_leak.py:4:test_unisolated_conflict_writer"]
+
+    synthetic_isolated = textwrap.dedent('''
+        from loopx import paths
+
+        def test_isolated_conflict_writer(tmp_path, monkeypatch):
+            fake_home = tmp_path / "isolated-home"
+            monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+            monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
+            for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+                paths.global_registry_path(root).write_text('{"goals": []}')
+    ''')
+    assert _unisolated_default_runtime_root_functions(
+        synthetic_isolated, filename="synthetic_isolated.py",
+    ) == []
+
+    tests_root = Path(__file__).resolve().parent
+    violations: list[str] = []
+    for path in sorted(tests_root.rglob("*.py")):
+        if path.name == "conftest.py":
+            continue
+        rel = path.relative_to(tests_root.parent).as_posix()
+        violations.extend(
+            _unisolated_default_runtime_root_functions(
+                path.read_text(encoding="utf-8"), filename=rel,
+            )
+        )
+    assert violations == []
+
+
+def test_default_route_conflict_tests_preserve_live_home_without_conftest(tmp_path):
+    """Default-route conflict tests must stay hermetic even when run with --noconftest."""
+    repository = Path(__file__).resolve().parents[1]
+    canary_home = tmp_path / "canary-home"
+    canary_tmp = tmp_path / "canary-tmp"
+    canary_tmp.mkdir()
+    live_registry = canary_home / ".loopx" / "registry.global.json"
+    live_registry.parent.mkdir(parents=True)
+    live_registry.write_text(
+        json.dumps({"goals": [{"id": "live-operator-goal"}, {"id": "managed-agent-goal"}]}) + "\n",
+        encoding="utf-8",
+    )
+    before_bytes = live_registry.read_bytes()
+
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"LOOPX_REGISTRY", "LOOPX_RUNTIME_ROOT", "CODEX_HOME", "ANTIGRAVITY_CONVERSATION_ID"}
+    }
+    env.update({
+        "HOME": str(canary_home),
+        "USERPROFILE": str(canary_home),
+        "TMPDIR": str(canary_tmp),
+        "TEMP": str(canary_tmp),
+        "TMP": str(canary_tmp),
+        "LOOPX_USAGE_PING": "0",
+        "PYTHONPATH": os.pathsep.join([
+            str(repository),
+            str(repository / "tests"),
+            str(repository / "tests" / "control_plane"),
+        ]),
+    })
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "--noconftest",
+            "--basetemp", str(tmp_path / "pytest-basetemp"),
+            str(repository / "tests/test_host_loop_activation.py::test_standalone_project_previews_use_their_declared_runtime_when_defaults_conflict"),
+            str(repository / "tests/test_bootstrap_command_pack_platform.py::test_activation_uses_explicit_runtime_for_linked_project_discovery[bootstrap-command-pack---host-surface-antigravity-app]"),
+            str(repository / "tests/control_plane/test_context_capture_registry_independence.py::test_explicit_capture_and_selected_details_ignore_conflicting_defaults[loopx.cli]"),
+            str(repository / "tests/control_plane/test_progressive_context_entrypoints.py::test_antigravity_goal_reads_and_reuses_a_capture_without_hooks"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert live_registry.read_bytes() == before_bytes
+    assert not (canary_home / ".codex" / "loopx").exists()

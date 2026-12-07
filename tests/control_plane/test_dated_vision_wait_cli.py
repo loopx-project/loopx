@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 from math import ceil
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -86,6 +87,183 @@ def cli(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
         capture_output=True, text=True, check=False, timeout=90,
     )
     return result.returncode, read_cli_policy_payload(result.stdout, returncode=result.returncode)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_mixed_replan_settles_after_return_removes_delegation(tmp_path, isolated_effect, provider):
+    from loopx.control_plane.collaboration.peers import request
+
+    registry, runtime, state = fixture(tmp_path)
+    sender = "agent-reviewer"
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["coordination"]["registered_agents"].append(sender)
+    registry.write_text(json.dumps(configuration))
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+    run_path = runtime / f"goals/{GOAL}/runs/vision.json"
+    initial_run = json.loads(run_path.read_text())
+    initial_run["agent_vision"]["todo_delta"] = []
+    run_path.write_text(json.dumps(initial_run))
+    (run_path.parent / "index.jsonl").write_text(
+        json.dumps({**initial_run, "json_path": str(run_path)}) + "\n"
+    )
+
+    def call(*argv, expected_code=0):
+        code, data = cli(registry, runtime, *argv)
+        assert code == expected_code, {key: data.get(key) for key in ("error_code", "error", "reason", "appended")}
+        return data
+
+    brief = {
+        "schema_version": "collaboration_brief_v0",
+        "purpose": "Return an existing, independently verified result.",
+        "context": "The fixture source already has the result.",
+        "constraints": [], "inputs": [], "acceptance": ["Return the verification."],
+        "return_requirement": "Return the verified result to the requester.",
+    }
+    incoming = request(runtime, registry, GOAL, sender, AGENT, "fixture-return", brief)
+    assert incoming["ok"]
+    scope = ("--goal-id", GOAL, "--agent-id", AGENT)
+    subject = (*scope, "--request-id", incoming["request_id"])
+    turn = "mixed-review-original-turn"
+    admitted = call("quota", "should-run", "--codex-app", "--context-delivery", "off",
+                    *scope, "--turn-instance-id", turn)
+    obligation = admitted["autonomous_replan_obligation"]
+    kinds = {trigger["kind"] for trigger in obligation["triggers"]}
+    assert {"vision_acceptance_gap", "unlinked_incoming_delegation"} <= kinds, kinds
+    identity = admitted["heartbeat_receipt"]["settlement_identity"]
+    assert identity["replan_obligation_id"] == obligation["obligation_id"]
+
+    call("manager-inbox", "read", *subject)
+    call("manager-inbox", "acknowledge", *subject, "--decision", "adopt", "--reason", "Return verified fixture.")
+    report = ("manager-inbox", "report", *subject, "--phase", "conclusion", "--reply-text", "The verified artifact exists.", "--execute")
+    first = call(*report)
+    assert first["ok"]
+    repeated = call(*report)
+    assert repeated["ok"]
+    recipient_inbox = call("manager-inbox", "read", *subject)
+    assert recipient_inbox["items"][0]["receiver_followthrough"]["answer_owed"] is False
+    late = request(runtime, registry, GOAL, sender, AGENT, "later-fixture-return", brief)
+    assert late["ok"] and late["request_id"] != incoming["request_id"]
+
+    vision = tmp_path / "return-vision.json"
+    stride = admitted["replan_action_packet"]["stride_control"]["minimal_example"]
+    vision.write_text(json.dumps({
+        "schema_version": "goal_vision_replan_contract_v0",
+        "state": "vision_patch_proposed",
+        "stride_decision": stride,
+        "vision_patch": {"acceptance_summary": "The verified fixture result was returned to its source."},
+        "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan",
+                       "prior_assumption": "The caller still needs the result.",
+                       "observed_reality": "The original request accepted the result.",
+                       "retained": ["Original acceptance and release constraints."],
+                       "evidence_refs": ["evidence:verified-fixture-return"]},
+    }))
+    settle = ("refresh-state", *scope, "--turn-instance-id", turn,
+              "--replan-obligation-id", identity["replan_obligation_id"],
+              "--classification", "verified_mixed_replan_return", "--delivery-batch-scale", "single_surface",
+              "--delivery-boundary", "semantic_closeout", "--delivery-outcome", "outcome_progress",
+              "--agent-vision-json", str(vision), "--progress-result-class", "advanced",
+              "--progress-evidence-id", "evidence:verified-fixture-return",
+              "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks")
+    wrong = ["unrelated-turn" if value == turn else value for value in settle]
+    assert call(*wrong, expected_code=1).get("appended") is not True
+    result = call(*settle)
+    assert result["settlement_identity"] == identity
+    assert result["settlement_progress"]["state"] == "settled"
+    delta = result["autonomous_replan_ack"]["semantic_delta"]
+    assert "vision_acceptance_gap" in delta["trigger_kinds"]
+    assert delta["trigger_checkpoints"] == [
+        {"kind": "unlinked_incoming_delegation", "frontier_revision": incoming["request_id"] + ":1"},
+    ]
+    spend = ("quota", "spend-slot", *scope, "--turn-instance-id", turn,
+             "--replan-obligation-id", identity["replan_obligation_id"], "--slots", "1",
+             "--source", "heartbeat", "--execute")
+    replay = call(*spend)
+    assert replay["settlement_identity"] == identity
+    assert replay["idempotent_replay"] and not replay["appended"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_delegation_only_review_settles_original_revision_after_link(tmp_path, isolated_effect, provider):
+    from loopx.control_plane.collaboration.peers import request
+
+    registry, runtime, state = fixture(tmp_path, with_vision=False)
+    sender = "agent-peer"
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["coordination"]["registered_agents"].append(sender)
+    registry.write_text(json.dumps(configuration))
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    def call(*args, expected_code=0):
+        code, payload = cli(registry, runtime, *args)
+        assert code == expected_code, payload
+        return payload
+
+    scope = ("--goal-id", GOAL, "--agent-id", AGENT)
+    guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope, "--turn-instance-id")
+    original_wait = call(*guard, "before-incoming-request")
+    assert not original_wait["heartbeat_receipt"].get("settlement_identity")
+    returned = request(runtime, registry, GOAL, sender, AGENT, "verify-published-artifact", {
+        "schema_version": "collaboration_brief_v0",
+        "purpose": "Independently verify a published artifact.",
+        "context": "A previously unavailable source now supplies the artifact.",
+        "constraints": [], "inputs": [], "acceptance": ["Verify the artifact."],
+        "return_requirement": "Return the verification result to the requester.",
+    })
+    assert returned["ok"]
+    subject = (*scope, "--request-id", returned["request_id"])
+    turn = "incoming-delegation-review"
+    admitted = call(*guard, turn)
+    identity = admitted["heartbeat_receipt"]["settlement_identity"]
+    assert identity["binding_kind"] == "autonomous_replan"
+    trigger = admitted["autonomous_replan_obligation"]["triggers"]
+    assert [row["kind"] for row in trigger] == ["unlinked_incoming_delegation"]
+    exact_revision = returned["request_id"] + ":1"
+    assert trigger[0]["frontier_revision"] == exact_revision
+    call("manager-inbox", "read", *subject)
+    call("manager-inbox", "acknowledge", *subject, "--decision", "adopt", "--reason", "Verify this source.")
+    todo = call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+                "--text", "Verify the published artifact", "--task-class", "advancement_task",
+                "--action-kind", "validate", "--target-key", "published-artifact")
+    call("manager-inbox", "link", *subject, "--related-todo-id", todo["todo_id"])
+
+    actions = admitted["interaction_contract"]["cli_channel"]["next_cli_actions"]
+    def projected(operation):
+        argv = shlex.split(next(action for action in actions if operation in action))
+        return argv[argv.index("--format") + 2:]
+
+    replacements = {
+        "<advanced|blocked|exploration_exhausted|no_followup>": "advanced",
+        "<surface-id>": "published-artifact",
+        "<hypothesis-id>": "artifact-ready",
+        "<probe-kind>": "inspection",
+        "<evidence-id>": "evidence:published-artifact",
+    }
+    writeback = [replacements.get(arg, arg) for arg in projected("refresh-state")]
+    writeback += ["--no-global-sync", "--suppress-external-sinks"]
+    different_turn = ["not-admitted" if arg == turn else arg for arg in writeback]
+    denied = call(*different_turn, expected_code=1)
+    assert denied.get("appended") is not True
+    result = call(*writeback)
+    assert result["settlement_identity"] == identity
+    assert result["settlement_progress"]["state"] == "spend_required"
+    delta = result["autonomous_replan_ack"]["semantic_delta"]
+    assert delta["obligation_id"] == identity["replan_obligation_id"]
+    assert delta["trigger_checkpoints"] == [
+        {"kind": "unlinked_incoming_delegation", "frontier_revision": exact_revision},
+    ]
+    blocked = call(*guard, "successor-work")
+    assert blocked["effective_action"] == "unsettled_host_turn_recovery"
+    assert blocked.get("selected_todo") is None and not blocked["normal_delivery_allowed"]
+    spend = projected("spend-slot")
+    applied = call(*spend)
+    replayed = call(*spend)
+    assert applied["settlement_identity"] == identity == replayed["settlement_identity"]
+    assert applied["appended"] is True and replayed["appended"] is False and replayed["idempotent_replay"]
+    successor = call(*guard, "successor-work")
+    assert successor["effective_action"] == "normal_run"
+    assert successor["selected_todo"]["todo_id"] == todo["todo_id"]
+    deferred = call("todo", "list", "--goal-id", GOAL, "--todo-id", TODO)
+    assert deferred["todo"]["status"] == "deferred" and deferred["todo"]["resume_when"] == FUTURE
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -231,7 +409,8 @@ def test_watch_only_monitor_preserves_dated_successor_wait(
     args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
             "--available-capability", "network", "--available-capability", "external_evidence_poll",
             "--turn-instance-id")
-    rc, first = cli(registry, runtime, *args, "watch-first")
+    details = ("--include-detail", "agent-todos") if scenario == "unproven" else ()
+    rc, first = cli(registry, runtime, *args, "watch-first", *details)
     assert rc == 0, first
     if scenario == "successor_due":
         assert first["effective_action"] == "successor_replan_required"
@@ -257,13 +436,87 @@ def test_watch_only_monitor_preserves_dated_successor_wait(
             assert guard["vision_wait_state"]["resume_when"] == FUTURE
     else:
         assert first["heartbeat_receipt"]["stall_observation"] == "appended"
-        rc, replay = cli(registry, runtime, *args, "watch-first")
+        rc, replay = cli(registry, runtime, *args, "watch-first", *details)
         assert rc == 0, replay
         assert replay["heartbeat_receipt"]["status"] == "replayed"
+        assert first["heartbeat_receipt"]["event_id"] == replay["heartbeat_receipt"]["event_id"]
+        for guard in (first, replay):
+            assert guard["effective_action"] == "monitor_quiet_skip"
+            assert guard["vision_wait_state"]["resume_when"] == resume
+            assert "settlement_identity" not in guard["heartbeat_receipt"]
     assert state.read_bytes() == original
     runs = [json.loads(line) for line in index.read_text().splitlines()]
     assert not any(run.get("classification") == "quota_slot_spent" for run in runs)
     assert sum(run.get("classification") == "quota_monitor_poll" for run in runs) == (scenario == "unproven")
+
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_heartbeat_observes_blocked_successor_once_per_turn(
+    tmp_path, isolated_effect, monkeypatch, provider,
+):
+    wait = "capacity_available:external_runner"
+    registry, runtime, state = fixture(tmp_path, wait)
+    peer, peer_todo = "agent-peer", "todo_peer_wait"
+    config = json.loads(registry.read_text())
+    config["goals"][0]["coordination"]["registered_agents"].append(peer)
+    registry.write_text(json.dumps(config), encoding="utf-8")
+    with state.open("a", encoding="utf-8") as output:
+        output.write(
+            "\n- [ ] [P1] Retain independent peer work.\n"
+            f"  <!-- loopx:todo todo_id={peer_todo} status=deferred claimed_by={peer} "
+            f"task_class=advancement_task action_kind=validate resume_when={wait} -->\n"
+        )
+    index = runtime / f"goals/{GOAL}/runs/index.jsonl"
+    peer_vision = json.loads((index.parent / "vision.json").read_text())
+    peer_vision["agent_id"] = peer
+    peer_vision["agent_vision"].update(agent_id=peer, todo_delta=[f"retain:{peer_todo}"])
+    peer_path = index.parent / "peer-vision.json"
+    peer_path.write_text(json.dumps(peer_vision), encoding="utf-8")
+    with index.open("a", encoding="utf-8") as output:
+        output.write(json.dumps({**peer_vision, "json_path": str(peer_path)}) + "\n")
+    if provider == "sqlite":
+        monkeypatch.setenv("NODE_OPTIONS", os.environ.get("NODE_OPTIONS", "") + " --experimental-sqlite")
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+    args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
+            "--turn-instance-id")
+    rc, first = cli(registry, runtime, *args, "blocked-wait-first")
+    assert rc == 0, first
+    assert first["effective_action"] == "agent_scope_wait"
+    assert first["heartbeat_receipt"]["stall_observation"] == "appended"
+    assert "settlement_identity" not in first["heartbeat_receipt"]
+    rc, replay = cli(registry, runtime, *args, "blocked-wait-first")
+    assert rc == 0, replay
+    assert replay["effective_action"] == "agent_scope_wait"
+    assert replay["heartbeat_receipt"]["event_id"] == first["heartbeat_receipt"]["event_id"]
+    for guard in (first, replay):
+        contract = guard["interaction_contract"]
+        assert contract["agent_channel"]["quiet_noop_allowed"] is True
+        assert contract["agent_channel"]["must_attempt"] is False
+        assert not any("monitor-poll" in action for action in contract["cli_channel"]["next_cli_actions"])
+
+    peer_args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", peer,
+                 "--turn-instance-id")
+    rc, independent = cli(registry, runtime, *peer_args, "blocked-wait-first")
+    assert rc == 0, independent
+    assert independent["effective_action"] == "agent_scope_wait"
+    assert independent["heartbeat_receipt"]["stall_observation"] == "appended"
+    assert independent["heartbeat_receipt"]["event_id"] != first["heartbeat_receipt"]["event_id"]
+
+    rc, second = cli(registry, runtime, *args, "blocked-wait-second")
+    assert rc == 0, second
+    assert second["effective_action"] == "autonomous_replan_required"
+    trigger, = second["autonomous_replan_obligation"]["triggers"]
+    assert trigger["kind"] == "blocked_successor_no_progress_repeat"
+    assert trigger["run_count"] == 2
+    runs = [json.loads(line) for line in index.read_text().splitlines()]
+    observations = [run for run in runs if run.get("classification") == "quota_monitor_poll"]
+    assert [(run["agent_id"], run["turn_instance_id"]) for run in observations] == [
+        (AGENT, "blocked-wait-first"), (peer, "blocked-wait-first"), (AGENT, "blocked-wait-second"),
+    ]
+    assert observations[0]["monitor_target"]["frontier_identity"] == trigger["frontier_identity"]
+    assert observations[1]["monitor_target"]["frontier_identity"] != trigger["frontier_identity"]
+    assert not any(run.get("classification") == "quota_slot_spent" for run in runs)
 
 
 def test_due_vision_wait_restores_explicit_resume(tmp_path, isolated_effect):
@@ -679,3 +932,110 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     assert rc == 0, independent
     assert independent["selected_todo"]["todo_id"] == added["todo_id"]
     assert independent["interaction_contract"]["agent_channel"]["must_attempt"] is True
+
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("recovery", ["composed_closeout", "invalidated_successor"])
+def test_exact_delegation_review_authorizes_successor_and_uses_current_proof(
+    tmp_path, isolated_effect, provider, recovery,
+):
+    from loopx.control_plane.collaboration.peers import request
+    from loopx.control_plane.quota.settlement import read_heartbeat_settlement
+
+    registry, runtime, state = fixture(tmp_path, with_vision=False)
+    peer = "agent-peer"
+    config = json.loads(registry.read_text())
+    config["goals"][0]["coordination"]["registered_agents"].append(peer)
+    registry.write_text(json.dumps(config))
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    def call(*args, expected_code=0):
+        code, payload = cli(registry, runtime, *args)
+        assert code == expected_code, payload
+        return payload
+
+    scope = ("--goal-id", GOAL, "--agent-id", AGENT)
+    guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope, "--turn-instance-id")
+    incoming = request(runtime, registry, GOAL, peer, AGENT, "verify-incoming-artifact", {
+        "schema_version": "collaboration_brief_v0",
+        "purpose": "Verify a newly available artifact.",
+        "context": "One scoped source is available for independent verification.",
+        "constraints": [], "inputs": [], "acceptance": ["Check the artifact."],
+        "return_requirement": "Return the independent result.",
+    })
+    assert incoming["ok"]
+    subject = (*scope, "--request-id", incoming["request_id"])
+    turn = "exact-incoming-review"
+    original = call(*guard, turn)
+    original_head = original["heartbeat_receipt"]
+    identity = original_head["settlement_identity"]
+    witness = incoming["request_id"] + ":1"
+    assert original["autonomous_replan_obligation"]["triggers"][0]["frontier_revision"] == witness
+    receipt = read_heartbeat_settlement(
+        runtime, goal_id=GOAL, agent_id=AGENT, todo_id=None, turn_instance_id=turn,
+        resolve_original_binding=True, registry_path=registry,
+    )
+    assert receipt is not None
+    source = (receipt.semantic_replan_guard or {})["selected_review_source"]
+
+    call("manager-inbox", "read", *subject)
+    call("manager-inbox", "acknowledge", *subject, "--decision", "adopt", "--reason", "Evidence is available.")
+    create = ("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+              "--text", "Verify an incoming artifact", "--task-class", "advancement_task",
+              "--action-kind", "validate", "--target-key", "incoming-artifact",
+              "--operation-id", "verify-guarded-incoming-artifact",
+              "--replan-obligation-id", identity["replan_obligation_id"])
+    refused = call(*create, "--turn-instance-id", "unadmitted-turn", expected_code=1)
+    assert refused.get("todo_id") is None
+    if "frontier_revision" not in source:
+        # A pre-revision receipt remains readable and cannot create a
+        # delegation-bound Todo without the original source witness.
+        denied = call(*create, "--turn-instance-id", turn, expected_code=1)
+        assert denied.get("todo_id") is None
+        return
+
+    assert source["frontier_revision"] == witness
+    successor = call(*create, "--turn-instance-id", turn)
+    assert successor["settlement_identity"] == identity
+    assert successor["replan_transition"]["outcome"] == "new_runnable_successor"
+    call("manager-inbox", "link", *subject, "--related-todo-id", successor["todo_id"])
+    repeated = call(*create, "--turn-instance-id", turn, expected_code=1)
+    assert repeated.get("todo_id") is None
+    resumed = call(*guard, turn)
+    assert resumed["heartbeat_receipt"]["settlement_identity"] == identity
+    packet = resumed["replan_action_packet"]
+    assert packet["settlement_only"] and packet["successor_todo_id"] == successor["todo_id"]
+    assert packet["semantic_delta"]["trigger_checkpoints"] == [
+        {"kind": "unlinked_incoming_delegation", "frontier_revision": witness},
+    ]
+    plan = successor["settlement_plan"]
+    assert plan["identity"] == identity
+    step = next(row for row in plan["ordered_steps"] if row["kind"] == "durable_writeback")
+    template = shlex.split(step["command_template"])
+    args = template[template.index("refresh-state"):]
+    replacements = {"<validated_progress>": "incoming-delegation-successor",
+                    "<scale>": "single_surface", "<outcome>": "outcome_progress"}
+    write = [replacements.get(arg, arg) for arg in args] + ["--no-global-sync", "--suppress-external-sinks"]
+    if recovery == "invalidated_successor":
+        call("todo", "update", *scope, "--todo-id", successor["todo_id"],
+             "--status", "deferred", "--resume-when", "resume_at:2099-02-01T00:00:00Z")
+        refused = call(*write, expected_code=1)
+        assert refused.get("appended") is not True
+        fresh = call(*guard, turn)
+        assert fresh["heartbeat_receipt"]["settlement_identity"] == identity
+        assert not fresh["replan_action_packet"].get("settlement_only")
+    else:
+        settled = call(*write)
+        assert settled["settlement_identity"] == identity
+        assert settled["settlement_progress"]["state"] == "settled"
+        assert settled["autonomous_replan_ack"]["semantic_delta"]["successor_todo_id"] == successor["todo_id"]
+        next_work = call(*guard, "execute-incoming-artifact")
+        assert next_work["effective_action"] == "normal_run"
+        assert next_work["selected_todo"]["todo_id"] == successor["todo_id"]
+        deferred = call("todo", "list", "--goal-id", GOAL, "--todo-id", TODO)
+        assert deferred["todo"]["status"] == "deferred" and deferred["todo"]["resume_when"] == FUTURE
+    rows = (runtime / "goals" / GOAL / "rollout-event-log.jsonl").read_text().splitlines()
+    assert sum(json.loads(row)["event_kind"] == "quota_spend" for row in rows) == (
+        0 if recovery == "invalidated_successor" else 1
+    )

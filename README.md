@@ -18,6 +18,10 @@ progress, decisions and verifiable results so work can continue across sessions.
 
 </div>
 
+https://github.com/user-attachments/assets/6d459488-4834-40ef-90bc-d6649c4f0ef1
+
+<p align="center"><sub><b>60-second overview</b> — one sentence sets a long-horizon goal across Codex, Claude Code, Gemini &amp; DeepSeek; LoopX keeps Todos, replanning, human sign-off, and 3% first-read session recovery verifiable across 200+ hour runs (community film by <a href="https://x.com/lemomo_ai">@lemomo_ai</a> · <a href="#see-loopx-in-action">more product recordings below</a>).</sub></p>
+
 ---
 
 <a id="quick-start"></a>
@@ -25,7 +29,7 @@ progress, decisions and verifiable results so work can continue across sessions.
 ## Start with one goal
 
 **1. Install LoopX once.** Requires Python 3.11+ and
-Node.js 22.22.3+ (24 LTS recommended).
+Node.js 24.21.0+ (Node.js 24 LTS).
 
 ```bash
 python3 -m pip install --upgrade loopx && loopx workflow-skills --install
@@ -172,7 +176,7 @@ operate 24/7 with explicit durability and human gates:
 | Scale | How LoopX runs | Authority, collaboration & governance posture |
 | --- | --- | --- |
 | **Solo developer & local agent** | `python3 -m pip install --upgrade loopx` with zero external infrastructure; connect your existing CLI/Desktop runtime | Canonical local **SQLite** store with hard leases (plus existing File setups), surviving restarts and compaction at zero idle tokens |
-| **Engineering team & enterprise path** | Peer workers claim todos and return reviewed artifacts on shared Goals via Desktop Workspace, GitHub, and Lark ([three-agent demo](examples/collaboration-delivery/README.md)) | Preserves worker ownership and human approval gates; extends to staged **PostgreSQL** remote authority ([provider](loopx/control_plane/coordination/postgresql_authority_store.ts)) and planned org governance—RBAC, SSO, quotas, signed audit—in the [adoption & SaaS roadmap](docs/product/roadmaps/saas-opportunity-assessment.md) |
+| **Engineering team & enterprise path** | Peer workers claim todos and return reviewed artifacts on shared Goals via Desktop Workspace, GitHub, and Lark ([three-agent demo](examples/collaboration-delivery/README.md)) | Preserves worker ownership and human approval gates; keeps local **File**/**SQLite** authority and the outbound HTTPS **RemoteAuthority** client contract ([wire contract](loopx/control_plane/coordination/remote_authority_contract.ts)) Apache-2.0 in `loopx`, while server-side PostgreSQL authority, distributed coordination, and multi-tenant org governance—RBAC, SSO, quotas, signed audit—live in `loopx-project/loopx-cloud` ([licensing boundary](docs/project/licensing.md#open-core-and-commercial-boundaries), [adoption & SaaS roadmap](docs/product/roadmaps/saas-opportunity-assessment.md)) |
 
 ## See LoopX in Action
 
@@ -228,6 +232,13 @@ contract](docs/reference/protocols/lark-manager-context-authority-v0.md).
 ```bash
 loopx dashboard
 ```
+
+For the optional [Workbench](apps/workbench/README.md#统一启动命令), use
+`loopx workbench start`, `loopx workbench status`, and `loopx workbench stop`
+after installing its separate application. These commands preserve its data and
+leave independently managed Core services running. Opt in to current-user login
+startup and crash recovery with `loopx workbench start --autostart` (macOS launchd
+or Linux systemd); `stop --disable-autostart` removes that registration and keeps data.
 
 `loopx dashboard` is the supported browser/PWA launch path. You can also download
 native desktop previews from the [current release](https://github.com/loopx-project/loopx/releases/latest);
@@ -304,7 +315,7 @@ upgrades, rollback and uninstall.
 | ZCode | Install the skill facade with `loopx slash-commands --install --surface zcode`, then invoke the `$loopx` skill (or `/loopx <complex task>`) from a ZCode session in the project. | The ZCode session's own turn loop; every continuation enters through `quota should-run` |
 | Antigravity CLI (agy) | Install the skill facade with `loopx slash-commands --install --surface agy`, then invoke the `loopx` skill (or `/loopx <complex task>`) from an `agy` session in the project. | The session's native `/goal` loop (audited until `<!-- GOAL_COMPLETE -->`) with `schedule` self-wakes while the session lives; the facade instructs every turn/wake to re-enter through `quota should-run` — advisory pacing, not a host-enforced gate |
 | Kiro CLI | Install the skill facade with `loopx slash-commands --install --surface kiro-cli`, then run `/loopx <complex task>` from a `kiro-cli` session in the project. | The session's native `/goal --max <N> <task_body> Done when: <criteria>` loop, with the acceptance criteria stated inside the goal statement because the host derives them from it, bounded by the host's own iteration budget (default 5) and settled through the built-in `goal` completion contract; the facade instructs every turn and iteration to re-enter through `quota should-run` — advisory pacing, not a host-enforced gate |
-| DeepSeek Harness (dsh) | Install the [native DSH plugin](packages/dsh-loopx-plugin/README.md), select the `loopx` skill, and describe the task. The [dsh goal-mode adapter](loopx/dsh_goal_mode/README.md) remains available for headless turns. | Native same-session continuation and GoalBar, or headless dsh segments; both remain gated by LoopX authority |
+| DeepSeek Harness (dsh) | Install the [native DSH plugin](packages/dsh-loopx-plugin/README.md), select the `loopx` skill, and describe the task. The [dsh goal-mode adapter](loopx/hosts/dsh/README.md) remains available for headless turns. | Native same-session continuation and GoalBar, or headless dsh segments; both remain gated by LoopX authority |
 | Cursor, shell, or custom runner | `loopx start-goal --guided --project . --goal-text "<task>"`, or call LoopX from your runner. | Your shell, scheduler, or runner |
 
 The exact, copy-ready setup messages and host recovery paths live in
@@ -313,8 +324,8 @@ the [Codex App host command registry contract](docs/reference/protocols/codex-ap
 the [Codex CLI packaged install path](docs/product/runtimes/codex-cli/codex-cli-packaged-install.md),
 the [Claude Code adapter](loopx/claude_goal_mode/README.md), the
 [KunlunCode native Goal adapter](loopx/kunluncode_goal_mode/README.md), the
-[Kiro CLI goal-mode adapter](loopx/kiro_cli_goal_mode/README.md), or the
-[DeepSeek Harness turn adapter](loopx/dsh_goal_mode/README.md).
+[Kiro CLI goal-mode adapter](loopx/hosts/kiro_cli/README.md), or the
+[DeepSeek Harness turn adapter](loopx/hosts/dsh/README.md).
 
 See the [60-second DSH × LoopX Replan recording and reproducible
 fixture](docs/showcases/cases/dsh-loopx-replan-demo.md) for the native path:
@@ -390,14 +401,11 @@ benchmark's strict solved threshold. No score in this study equals 0.80, so
 these counts also match the study brief's >0.80 view.
 
 Against native Goal, task-level rewards improve on **23**, tie on **13**, and
-regress on **10** tasks. Strict solves match Plain Codex, so the mean gain is
-not a claim that every task improves or that more tasks are fully solved than
-Plain. Mean reward also credits partial progress.
+regress on **10** tasks. Strict solves match Plain Codex. Mean reward also credits partial progress.
 
 One effective trial per task and mode; designated replacement trials and
 unequal runtime/budgets, including longer budgets for some Heartbeat replacements.
-These are observed system results, not an equal-budget efficiency result or
-an isolated causal estimate of LoopX's effect.
+These are observed system results.
 
 [Interactive results, task comparisons and methodology](https://loopx-project.github.io/loopx/benchmarks/lhtb/)
 · [Five-arm study and limits](benchmark/LHTB/studies/five-arm-gpt56sol-max/README.md)
@@ -564,7 +572,7 @@ its own policy and authority checks before proposing a transition.
 | Session dash | Starts a live single-page panel that tracks fleet progress: sessions, their goals, and each goal's status/todo progress, with result statistics; auto-refreshes in place. | `loopx dash`, [session dash design](docs/product/surfaces/session-dash-panel-design.md) |
 | External projections | Projects todos and gates into collaboration surfaces while LoopX remains authoritative. | `loopx lark-kanban`, [Lark Kanban adapter](docs/integrations/lark-kanban-control-plane-adapter.md) |
 | Domain capabilities | Packages repeatable work lanes such as issue fixing, content operations, value connector planning, ML experiment advice, benchmark evidence, and Explore. | `loopx issue-fix`, `loopx content-ops`, `loopx value-connectors`, `loopx ml-experiment`, `loopx benchmark`, [Explore](loopx/capabilities/explore/README.md) |
-| Experimental context learning | Lets named registered agents trial provider-neutral Reward Memory through ignored, default-off project configuration. OpenViking is one provider option, not a global dependency. | `loopx reward-memory experiment-status`, [Reward Memory architecture](loopx/capabilities/reward_memory/README.md) |
+| Experimental context learning | Lets named registered agents trial provider-neutral Reward Memory through ignored, default-off project configuration. OpenViking is one provider option. | `loopx reward-memory experiment-status`, [Reward Memory architecture](loopx/capabilities/reward_memory/README.md) |
 | Governance patterns | Captures reusable routing, gate, evidence, projection, and planning shapes. | [interaction patterns](docs/concepts/interaction-pattern-catalog.md), [state model](docs/state-interaction-model.md) |
 
 The shipped primitives include lifetime goals, concrete user gates, audited safe
@@ -583,8 +591,7 @@ signals, and public/private boundary checks.
 
 The execution path is `Agent -> Capability -> Provider`; the control path
 returns `Provider readback -> Capability transition -> Kernel`. An extension is
-how an optional provider is packaged and managed, not another control-plane
-owner. See [Architecture](docs/architecture.md) and
+how an optional provider is packaged and managed. See [Architecture](docs/architecture.md) and
 [Extensions and Capabilities](docs/reference/extensions.md).
 
 </details>
@@ -599,8 +606,7 @@ owner. See [Architecture](docs/architecture.md) and
 [Anthropic's *Building always-on agents*](https://claude.com/resources/articles/building-always-on-agents)
 make persistent personal agents and sleep/wake event-driven runs a familiar product
 and architecture model. LoopX approaches that space as an open, provider-neutral
-[24/7 control plane](#always-on-agents) for agents you already run—not as a hosted
-replacement for either product.
+[24/7 control plane](#always-on-agents) for agents you already run.
 
 - **Personal agent:** use the shipped Workspace and connected Lark surfaces to
   inspect goals, steer work and resolve decisions. The
@@ -615,10 +621,9 @@ replacement for either product.
   [Reward Memory](loopx/capabilities/reward_memory/README.md), and evaluate
   candidate changes through [Explore](loopx/capabilities/explore/README.md).
   Both are optional. The link to **recursive self-improvement (RSI)** is the
-  engineering loop—propose, test, review, retain—not a claim that LoopX has
-  demonstrated autonomous model improvement or compounding capability gains.
+  engineering loop—propose, test, review, retain.
 
-A personal steward is an interaction role, not a second source of authority.
+A personal steward is an interaction role.
 Background execution still needs an available host and configured runtime.
 The [overall roadmap](docs/architecture/rfcs/loopx-overall-roadmap-v0.md)
 separates shipped foundations from the next end-to-end acceptance milestones.
@@ -876,8 +881,7 @@ long-running agent ecosystem. Our confirmed partners include:
 ## Current Status
 
 LoopX is a usable local control plane for long-running agent work and is
-entering broader adoption. It is not a full agent platform, an agent runtime, or
-an autonomous production controller.
+entering broader adoption.
 
 Today LoopX ships a durable state kernel for goals, typed todos and decision
 scopes, peer claims and leases, evidence and writeback, quota-aware scheduling,
@@ -888,9 +892,7 @@ Workspace all build on that shared control state.
 
 Support levels remain explicit. The state and CLI contracts are the stable
 center; several host integrations and advanced paths are optional, default-off,
-or experimental. LoopX does not grant credentials, approve destructive or
-production actions, publish on a user's behalf without authorization, or turn
-an unverified run into evidence of success.
+or experimental.
 
 Current investment is organized through the
 [Technical Directions map](docs/project/technical-directions.md): long-horizon

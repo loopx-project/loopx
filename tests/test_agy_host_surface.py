@@ -42,7 +42,7 @@ from loopx.control_plane.scheduler.execution_context import (
     resolve_scheduler_execution_context,
     scheduler_execution_context_for_runtime_profile,
 )
-from loopx.agy_goal_mode import (
+from loopx.hosts.agy import (
     AGY_GOAL_CANCELLED_TOKEN,
     AGY_GOAL_COMMAND,
     AGY_GOAL_COMMAND_DESCRIPTION,
@@ -386,7 +386,7 @@ def test_antigravity_app_first_class_host_surface_and_schedule_sidecar_contract(
         "runtime_profile": "antigravity_app"
     }
 
-    from loopx.agy_goal_mode import cron_for_interval_minutes
+    from loopx.hosts.agy import cron_for_interval_minutes
     from loopx.cli import build_parser
     from loopx.cli_commands.quota_context import validate_quota_command_context_request
     from loopx.control_plane.scheduler.state import (
@@ -689,3 +689,366 @@ def test_antigravity_app_real_cli_ack_and_stateful_backoff_identity(
         )
         is None
     )
+
+
+def test_antigravity_ambient_conversation_id_facade_and_bound_hooks_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Antigravity fixed sessions resolve ANTIGRAVITY_CONVERSATION_ID, bind hooks.json
+    atomically, and receive in-place schedule(DurationSeconds>=180) + .worktrees/ guidance."""
+    project = connected_project(tmp_path / "proj", goal_id="resident-goal")
+    registry_path = project / ".loopx" / "registry.json"
+    runtime_root = tmp_path / "runtime"
+    state_path = project / ".loopx" / "goals" / "resident-goal" / "ACTIVE_GOAL_STATE.md"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text("# Goal\n\n## Agent Todo\n", encoding="utf-8")
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry["common_runtime_root"] = str(runtime_root)
+    registry["goals"][0].update(
+        state_file=".loopx/goals/resident-goal/ACTIVE_GOAL_STATE.md",
+        coordination={"registered_agents": ["antigravity"], "agent_model": "peer_v1"},
+    )
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    from loopx.global_registry import sync_project_registry_to_global
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+    )
+
+    initialize_canonical_source_fixture(
+        runtime_root,
+        "resident-goal",
+        state_path=state_path,
+    )
+    sync_project_registry_to_global(
+        registry_path=registry_path,
+        runtime_root_override=str(runtime_root),
+        goal_id="resident-goal",
+        dry_run=False,
+    )
+
+    custom_agy_home = tmp_path / "agy-cfg"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AGY_HOME", str(custom_agy_home))
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+
+    # Preview and execute bind-agent-thread --with-agy-hooks
+    conv_id = "conv-fixed-1234"
+    preview = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "bind-agent-thread",
+        "--goal-id", "resident-goal",
+        "--thread-id", conv_id,
+        "--host-surface", "agy",
+        "--agent-id", "antigravity",
+        "--with-agy-hooks",
+        "--agy-home", str(custom_agy_home),
+        cwd=project,
+    )
+    assert preview.returncode == 0, preview.stderr
+    preview_payload = json.loads(preview.stdout)
+    assert preview_payload["antigravity_hooks"]["status"] == "would_write"
+    assert not (custom_agy_home / "hooks.json").exists()
+
+    bound_res = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "bind-agent-thread",
+        "--goal-id", "resident-goal",
+        "--thread-id", conv_id,
+        "--host-surface", "agy",
+        "--agent-id", "antigravity",
+        "--with-agy-hooks",
+        "--agy-home", str(custom_agy_home),
+        "--execute",
+        cwd=project,
+    )
+    assert bound_res.returncode == 0, bound_res.stderr
+    bound_payload = json.loads(bound_res.stdout)
+    assert bound_payload["ok"] is True
+    assert bound_payload["antigravity_hooks"]["status"] == "written"
+    hooks_data = json.loads((custom_agy_home / "hooks.json").read_text(encoding="utf-8"))
+    assert hooks_data["loopx"]["enabled"] is True
+    stop_cmd = hooks_data["loopx"]["Stop"][0]["command"]
+    assert f"--conversation-id {conv_id}" in stop_cmd
+    assert "--goal-id resident-goal" in stop_cmd
+    assert "--agent-id antigravity" in stop_cmd
+
+    # Non-Antigravity host surfaces reject --with-agy-hooks cleanly
+    bad_surface = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "bind-agent-thread",
+        "--goal-id", "resident-goal",
+        "--thread-id", "codex-t",
+        "--host-surface", "codex-app",
+        "--agent-id", "antigravity",
+        "--with-agy-hooks",
+        cwd=project,
+    )
+    assert bad_surface.returncode == 1
+    assert "--with-agy-hooks requires" in json.loads(bad_surface.stdout)["error"]
+
+    # Ambient ANTIGRAVITY_CONVERSATION_ID resolves the agy binding when invoking antigravity-app
+    env = {**os.environ, "ANTIGRAVITY_CONVERSATION_ID": conv_id, "LOOPX_RUNTIME_ROOT": str(runtime_root)}
+    for surface in ("agy", "antigravity-app"):
+        start_res = run_cli(
+            "--registry", str(registry_path),
+            "--runtime-root", str(runtime_root),
+            "start-goal", "--guided",
+            "--project", str(project),
+            "--goal-id", "resident-goal",
+            "--host-surface", surface,
+            "--goal-text", "继续原地巡检",
+            cwd=project,
+            env=env,
+        )
+        assert start_res.returncode == 0, start_res.stderr
+        start_payload = json.loads(start_res.stdout)
+        assert start_payload["thread_id"] == conv_id
+        assert start_payload["agent_id"] == "antigravity"
+        assert start_payload["thread_agent_binding"]["status"] == "bound"
+
+    # slash-commands --install --surface antigravity-app --with-agy-hooks supports bound flags & /loopx guidance
+    sc_dir = tmp_path / "sc-agy"
+    sc_res = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "slash-commands", "--install",
+        "--surface", "antigravity-app",
+        "--agy-home", str(sc_dir),
+        "--with-agy-hooks",
+        "--goal-id", "resident-goal",
+        "--agent-id", "antigravity",
+        "--conversation-id", conv_id,
+        cwd=project,
+    )
+    assert sc_res.returncode == 0, sc_res.stderr
+    sc_hooks = json.loads((sc_dir / "hooks.json").read_text(encoding="utf-8"))
+    assert sc_hooks["loopx"]["enabled"] is True
+    assert f"--conversation-id {conv_id}" in sc_hooks["loopx"]["Stop"][0]["command"]
+    loopx_skill = (sc_dir / "skills" / "loopx" / "SKILL.md").read_text(encoding="utf-8")
+    for phrase in (
+        "antigravity-app",
+        "Conversation ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "--with-agy-hooks",
+        ".worktrees/",
+        "DurationSeconds",
+        "3 -> 6 -> 10",
+    ):
+        assert phrase in loopx_skill, phrase
+
+    activation = build_host_loop_activation_packet(
+        agent_type=ANTIGRAVITY_APP_AGENT_TYPE,
+        goal_id="resident-goal",
+        agent_id="antigravity",
+        registered_agents=["antigravity"],
+    )
+    patrol_contract = activation["host_mutation"]["fixed_session_patrol_contract"]
+    assert patrol_contract["min_duration_seconds"] == 180
+    assert patrol_contract["backoff_progression_minutes"] == [3, 6, 10]
+    assert patrol_contract["detached_sidecar_required"] is False
+
+    # CLI unbind-agent-thread reads back with exact_surface=True even when a sibling surface shares (thread_id, agent_id)
+    bind_app = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "bind-agent-thread",
+        "--goal-id", "resident-goal",
+        "--thread-id", conv_id,
+        "--host-surface", "antigravity-app",
+        "--agent-id", "antigravity",
+        "--execute",
+        cwd=project,
+    )
+    assert bind_app.returncode == 0, bind_app.stderr
+    assert json.loads(bind_app.stdout)["ok"] is True
+
+    unbind_app = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "unbind-agent-thread",
+        "--goal-id", "resident-goal",
+        "--thread-id", conv_id,
+        "--host-surface", "antigravity-app",
+        "--agent-id", "antigravity",
+        "--execute",
+        cwd=project,
+    )
+    assert unbind_app.returncode == 0, unbind_app.stderr
+    unbind_payload = json.loads(unbind_app.stdout)
+    assert unbind_payload["ok"] is True
+    assert unbind_payload["registration_readback"] == {"verified": True}
+
+    # Sibling agy binding remains intact after unbinding antigravity-app
+    resolve_agy = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "resolve-agent-thread",
+        "--thread-id", conv_id,
+        "--host-surface", "agy",
+        cwd=project,
+    )
+    assert resolve_agy.returncode == 0, resolve_agy.stderr
+    assert json.loads(resolve_agy.stdout)["status"] == "bound"
+
+    # slash-commands --with-agy-hooks run from an empty directory without --registry omits nonexistent CWD .loopx/registry.json
+    empty_cwd = tmp_path / "empty-cwd"
+    empty_cwd.mkdir()
+    sc_no_reg_dir = tmp_path / "sc-agy-no-reg"
+    env_no_reg = {k: v for k, v in os.environ.items() if k != "LOOPX_REGISTRY"}
+    sc_no_reg = run_cli(
+        "--runtime-root", str(runtime_root),
+        "slash-commands", "--install",
+        "--surface", "antigravity-app",
+        "--agy-home", str(sc_no_reg_dir),
+        "--with-agy-hooks",
+        "--goal-id", "resident-goal",
+        "--agent-id", "antigravity",
+        "--conversation-id", conv_id,
+        cwd=empty_cwd,
+        env=env_no_reg,
+    )
+    assert sc_no_reg.returncode == 0, sc_no_reg.stderr
+    no_reg_hooks = json.loads((sc_no_reg_dir / "hooks.json").read_text(encoding="utf-8"))
+    no_reg_stop = no_reg_hooks["loopx"]["Stop"][0]["command"]
+    assert f"--conversation-id {conv_id}" in no_reg_stop
+    assert "--registry" not in no_reg_stop
+    assert str(empty_cwd) not in no_reg_stop
+
+    # Antigravity installed skill facades match doctor readback when scoped to antigravity-app
+    from loopx.slash_command_install import inspect_skill_facades
+
+    agy_facades = inspect_skill_facades(
+        sc_no_reg_dir / "skills",
+        host_surface="antigravity-app",
+    )
+    assert agy_facades["loopx"]["readback_status"] == "ready"
+    monkeypatch.setenv("AGY_HOME", str(sc_no_reg_dir))
+    assert collect_doctor(agent_type="antigravity-app")["antigravity"]["command_facades_ready"] is True
+
+    # Multi-session --with-agy-hooks --with-agy-watchdog preview/bind/unbind preserves sibling sessions
+    multi_agy_home = tmp_path / "multi-agy-cfg"
+    multi_agents_dir = tmp_path / "LaunchAgents"
+    multi_state_dir = tmp_path / "watchdog-state"
+    fake_cli = tmp_path / "fake-venv" / ("Scripts" if os.name == "nt" else "bin") / ("loopx.exe" if os.name == "nt" else "loopx")
+    fake_cli.parent.mkdir(parents=True, exist_ok=True)
+    fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_cli.chmod(0o755)
+    for agent_name in ("worker-alpha", "worker-beta"):
+        reg_agent = run_cli(
+            "--registry", str(registry_path),
+            "--runtime-root", str(runtime_root),
+            "register-agent",
+            "--goal-id", "resident-goal",
+            "--agent-id", agent_name,
+            "--execute",
+            cwd=project,
+        )
+        assert reg_agent.returncode == 0, reg_agent.stderr
+
+    # Preview writes neither hooks.json nor plist
+    wd_preview = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "bind-agent-thread",
+        "--goal-id", "resident-goal",
+        "--thread-id", "conv-sibling-a",
+        "--host-surface", "agy",
+        "--agent-id", "worker-alpha",
+        "--with-agy-hooks",
+        "--with-agy-watchdog",
+        "--agy-home", str(multi_agy_home),
+        "--launch-agents-dir", str(multi_agents_dir),
+        "--watchdog-state-dir", str(multi_state_dir),
+        "--cli-bin", str(fake_cli),
+        "--no-load",
+        cwd=project,
+    )
+    assert wd_preview.returncode == 0, wd_preview.stderr
+    wd_preview_payload = json.loads(wd_preview.stdout)
+    assert wd_preview_payload["antigravity_hooks"]["status"] == "would_write"
+    assert wd_preview_payload["antigravity_watchdog"]["dry_run"] is True
+    assert not (multi_agy_home / "hooks.json").exists()
+    assert not multi_agents_dir.exists()
+
+    # Bind two sessions with hooks + launchd watchdogs (--no-load keeps CI OS-neutral)
+    plist_paths: dict[str, Path] = {}
+    for thread_name, agent_name in (("conv-sibling-a", "worker-alpha"), ("conv-sibling-b", "worker-beta")):
+        wd_bind = run_cli(
+            "--registry", str(registry_path),
+            "--runtime-root", str(runtime_root),
+            "bind-agent-thread",
+            "--goal-id", "resident-goal",
+            "--thread-id", thread_name,
+            "--host-surface", "agy",
+            "--agent-id", agent_name,
+            "--with-agy-hooks",
+            "--with-agy-watchdog",
+            "--agy-home", str(multi_agy_home),
+            "--launch-agents-dir", str(multi_agents_dir),
+            "--watchdog-state-dir", str(multi_state_dir),
+            "--watchdog-interval-seconds", "180",
+            "--cli-bin", str(fake_cli),
+            "--no-load",
+            "--execute",
+            cwd=project,
+        )
+        assert wd_bind.returncode == 0, wd_bind.stderr
+        wd_payload = json.loads(wd_bind.stdout)
+        assert wd_payload["ok"] is True
+        assert wd_payload["antigravity_hooks"]["status"] == "written"
+        assert wd_payload["antigravity_watchdog"]["written"] is True
+        plist_paths[thread_name] = Path(str(wd_payload["antigravity_watchdog"]["plist_path"]))
+        assert plist_paths[thread_name].is_file()
+
+    coexisting_hooks = json.loads((multi_agy_home / "hooks.json").read_text(encoding="utf-8"))
+    assert len(coexisting_hooks["loopx"]["Stop"]) == 2
+    assert "--conversation-id conv-sibling-a" in coexisting_hooks["loopx"]["Stop"][0]["command"]
+    assert "--conversation-id conv-sibling-b" in coexisting_hooks["loopx"]["Stop"][1]["command"]
+
+    # Non-Antigravity host surfaces reject --with-agy-watchdog cleanly
+    bad_wd_surface = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "bind-agent-thread",
+        "--goal-id", "resident-goal",
+        "--thread-id", "codex-wd-t",
+        "--host-surface", "codex-app",
+        "--agent-id", "worker-alpha",
+        "--with-agy-watchdog",
+        cwd=project,
+    )
+    assert bad_wd_surface.returncode == 1
+    assert "--with-agy-watchdog requires" in json.loads(bad_wd_surface.stdout)["error"]
+
+    # Unbind conv-sibling-a with --with-agy-hooks --with-agy-watchdog -> removes only A's hook & plist
+    wd_unbind = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "unbind-agent-thread",
+        "--goal-id", "resident-goal",
+        "--thread-id", "conv-sibling-a",
+        "--host-surface", "agy",
+        "--agent-id", "worker-alpha",
+        "--with-agy-hooks",
+        "--with-agy-watchdog",
+        "--agy-home", str(multi_agy_home),
+        "--launch-agents-dir", str(multi_agents_dir),
+        "--cli-bin", str(fake_cli),
+        "--no-load",
+        "--execute",
+        cwd=project,
+    )
+    assert wd_unbind.returncode == 0, wd_unbind.stderr
+    wd_unbind_payload = json.loads(wd_unbind.stdout)
+    assert wd_unbind_payload["ok"] is True
+    assert wd_unbind_payload["antigravity_hooks"]["status"] == "retired"
+    assert wd_unbind_payload["antigravity_watchdog"]["uninstalled"] is True
+    assert not plist_paths["conv-sibling-a"].exists()
+    assert plist_paths["conv-sibling-b"].is_file()
+    remaining_hooks = json.loads((multi_agy_home / "hooks.json").read_text(encoding="utf-8"))
+    assert len(remaining_hooks["loopx"]["Stop"]) == 1
+    assert "--conversation-id conv-sibling-b" in remaining_hooks["loopx"]["Stop"][0]["command"]

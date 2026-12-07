@@ -109,6 +109,17 @@ def test_real_canonical_cli_handoff_is_read_only_and_recovers_original_source(tm
     assert indexed["handoff_note"]["handoff_id"] == "handoff_" + original.removeprefix("todo_")
     again = cli("todo", "list", "--goal-id", "goal-a", "--todo-id", original)
     assert again["todo"] == record and again["authority_read"]["provider_revision"] == revision
+    update = ["todo", "update", "--goal-id", "goal-a", "--todo-id", original, "--agent-id", "agent-a",
+              "--note", "Recheck the updated requirement", "--update-operation-id", "handoff-revised",
+              "--update-expected-provider-revision"]
+    assert cli(*update, first["authority_read"]["provider_revision"], succeeds=False)["ok"] is False
+    cli(*update, revision)
+    cli(*update, revision)  # Lost reply to an accepted update.
+    revised = cli("todo", "list", "--goal-id", "goal-a", "--todo-id", original)
+    record, revision = revised["todo"], revised["authority_read"]["provider_revision"]
+    indexed = next(row for row in cli("status", "--goal-id", "goal-a")["todo_index"]["items"] if row["todo_id"] == original)
+    assert indexed["handoff_note"]["summary"] == record["note"] == "Recheck the updated requirement"
+    assert indexed["handoff_note"]["successor_todo_ids"] == [successor]
     display = state.read_bytes()
     backend = runtime / "authority" / f"{provider}-v0"
     offline = backend.with_name(backend.name + "-offline")
@@ -198,7 +209,8 @@ def test_python_sequence_and_scalar_facts_cross_the_retained_facade():
     result = compact_todo_summary_items([row], strip_text=True)[0]
     assert result["text"] == "('Check', True)"
     assert result["continuation_hint"] == "1.0"
-    assert result["required_write_scopes"] == ["True", "1.0", "docs/**"]
+    assert "required_write_scopes" not in result
+    assert row["required_write_scopes"] == (True, 1.0, "docs/**", "../bad")
     assert result["excluded_agents"] == ["agent-b"]
     assert result["decision_scope"]["scope_key"] == "1.0"
     assert result["handoff_note"]["successor_todo_ids"] == ["todo_next"]
@@ -213,3 +225,41 @@ def test_explicit_null_text_override_preserves_raw_text_even_with_strip_requeste
     assert compact_todo_summary_items([row], texts=[None], strip_text=True)[0]["text"] == "  Work  "
     with pytest.raises(ValueError, match="cardinality"):
         compact_todo_summary_items([row], texts=[])
+
+
+def test_project_handoff_context_reuses_request_runtime_revision_across_batches(monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos.handoff_note import project_handoff_context, todo_read_source
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint():
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method, params, **kwargs):
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "MAX_REQUEST_BYTES", 4300)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    sources = [
+        todo_read_source({"todo_id": f"todo_batch_{index}", "text": "Work " + ("x" * 120), "status": "open"})
+        for index in range(2)
+    ]
+
+    first = project_handoff_context(sources)
+    assert len(first) == 2
+    assert rpc_methods == ["todo.context.page", "todo.context.page"]
+    assert fingerprint_calls == 1
+
+    second = project_handoff_context(sources)
+    assert len(second) == 2
+    assert rpc_methods == ["todo.context.page"] * 4
+    assert fingerprint_calls == 2

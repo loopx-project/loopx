@@ -37,6 +37,19 @@ PROJECT_SKILL_DELIVERY_CATALOG_ENTRY: dict[str, Any] = {
     "commands": [
         {
             "command": (
+                "loopx project-skill install --project . --skill <skill-id> "
+                "--surface <surface> --all-worktrees --execute --format json"
+            ),
+            "purpose": "Opt in to sharing one verified copy across Git worktrees.",
+            "write_boundary": "Git-common skill storage and verified worktree links",
+        },
+        {
+            "command": "loopx project-skill sync --project . --execute --format json",
+            "purpose": "Reconcile existing shared skills into newly created worktrees.",
+            "write_boundary": "verified links for this Git repository only; no Goal registration or activation",
+        },
+        {
+            "command": (
                 "loopx project-skill status --project . --skill "
                 "<skill-id> --surface <surface> --format json"
             ),

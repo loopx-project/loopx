@@ -19,6 +19,61 @@ _PROCESS_TERMINATE_GRACE_SECONDS = 1.0
 _PROCESS_GROUP_STOP_TIMEOUT_SECONDS = 1.0
 
 
+def _console_attached(kernel32: Any) -> bool:
+    """Report whether the calling process owns a Win32 console.
+
+    Either query succeeding means a console is attached. A process without one
+    fails both, and treating any success as attached keeps the answer on the
+    safe side: the only cost of a wrong "attached" is an unsuppressed window.
+    """
+    return bool(kernel32.GetConsoleCP()) or bool(kernel32.GetConsoleWindow())
+
+
+def _parent_has_console() -> bool:
+    """Report whether this process owns a console; an unanswerable query is yes."""
+    # typeshed declares ctypes.WinDLL only for Windows, and it narrows on
+    # sys.platform, not os.name: the check keeps the type-check honest and the
+    # hosts that never reach this function on their default behavior.
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetConsoleCP.restype = ctypes.c_uint
+        kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+    except (ImportError, OSError):
+        # The console query only refines the spawn options, so a host that
+        # cannot answer it keeps the child's behavior exactly as it was.
+        return True
+    return _console_attached(kernel32)
+
+
+def no_console_creationflags() -> int:
+    """Creation flags that stop a console-subsystem child from opening a console.
+
+    Windows allocates a visible console host window for every console-subsystem
+    child of a parent that has no console, so short-lived helpers such as node,
+    python or git flash a black window on console-less hosts. CREATE_NO_WINDOW
+    suppresses that allocation without touching handle inheritance or stdio.
+
+    The flag is returned only when this process has no console, because that is
+    the only case in which Windows would allocate a new one. A child of a
+    process attached to a console inherits that console and never opens a
+    window; passing the flag there would instead detach the child from the
+    console its output is being read from, and the child's writes to an
+    inherited stdout would vanish without an error.
+
+    Every other platform reports 0, which is subprocess's default and leaves
+    behavior unchanged.
+    """
+    if os.name != "nt":
+        return 0
+    if _parent_has_console():
+        return 0
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
 def write_process_stdin_before_deadline(
     process: subprocess.Popen[str], text: str, *, deadline: float,
     cancel_and_reap: Callable[[], None],
@@ -89,6 +144,7 @@ class CappedProcessResult:
     returncode: int
     stdout: bytes
     failure_kind: str | None = None
+    stderr: bytes = b""
 
 
 def _wait_for_process(process: subprocess.Popen[bytes] | subprocess.Popen[str], timeout: float) -> bool:
@@ -168,7 +224,7 @@ def _darwin_owned_group_has_exited(
     bounded_reap: bool = False,
 ) -> bool:
     # Darwin can report EPERM rather than ESRCH for a now-empty process group.
-    # A reaped leader alone does not prove its descendants have exited.
+
     if sys.platform != "darwin" or process.poll() is None or timeout <= 0:
         return False
     try:
@@ -713,4 +769,5 @@ def run_capped_process(
         returncode=returncode,
         stdout=bytes(stdout),
         failure_kind="timeout" if timed_out else limit_kind,
+        stderr=bytes(stderr),
     )

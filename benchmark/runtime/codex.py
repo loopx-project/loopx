@@ -6,18 +6,682 @@ import hashlib
 import json
 import math
 import os
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 
 # New benchmark runs and the product both default to six settled work Turns.
 DEFAULT_REPLAN_AFTER_TURNS = 6
+LOOPX_BENCHMARK_CLAIM_TTL_ENV = "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS"
+LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV = "LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_JSON"
+LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV = "LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE"
+CONTEXT_STRATEGY_MODES = ("off", "auto")
+_MAX_CLAIM_TTL_SECONDS = 86400
+
+
+def normalize_semantic_unit_fold_json(value: str | None) -> str | None:
+    """Validate optional opt-in semantic-unit fold JSON object string."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("semantic_unit_fold_json must be a JSON object string")
+    text = value.strip()
+    if not text:
+        raise ValueError("semantic_unit_fold_json must be a JSON object string")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("semantic_unit_fold_json must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("semantic_unit_fold_json must be a JSON object")
+    if "enabled" in parsed and type(parsed["enabled"]) is not bool:
+        raise ValueError("semantic_unit_fold_json 'enabled' must be a boolean")
+    return text
+
+
+def normalize_claim_ttl_seconds(value: int | None) -> int | None:
+    """Validate optional benchmark Todo claim TTL in 1..86400 seconds."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_CLAIM_TTL_SECONDS:
+        raise ValueError("claim_ttl_seconds must be an integer between 1 and 86400")
+    return value
+
+
+def claim_ttl_seconds_from_env(env: Mapping[str, str] | None = None) -> int | None:
+    """Parse optional LOOPX_BENCHMARK_CLAIM_TTL_SECONDS when explicitly opted in."""
+    source = os.environ if env is None else env
+    raw = source.get(LOOPX_BENCHMARK_CLAIM_TTL_ENV)
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    if not text.isdigit():
+        raise ValueError(f"{LOOPX_BENCHMARK_CLAIM_TTL_ENV} must be an integer between 1 and 86400")
+    return normalize_claim_ttl_seconds(int(text))
 
 
 MODES = ("plain", "native-goal", "heartbeat", "turn", "loopx-goal")
 CONTEXTS = ("fresh", "resume")
 TASK_ENTRIES = ("seeded-todo", "loopx-planned")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+OFFICIAL_STOP_HOOK_MODES = ("simple", "todo_checklist")
+
+
+def _finite_nonneg(value: Any) -> float | None:
+    if (
+        isinstance(value, (int, float))
+        and type(value) is not bool
+        and math.isfinite(value)
+        and value >= 0.0
+    ):
+        return float(value)
+    return None
+
+
+def summarize_control_telemetry(
+    *,
+    hook_prepare_seconds: float,
+    control_overhead_seconds: float,
+    work_wall_seconds: float,
+) -> dict[str, float]:
+    """Summarize monotonic hook, control-plane overhead, and work timings."""
+    hook_s = max(0.0, float(hook_prepare_seconds))
+    work_s = max(0.0, float(work_wall_seconds))
+    control_s = max(hook_s, float(control_overhead_seconds))
+    total_s = control_s + work_s
+    tax_ratio = (control_s / total_s) if total_s > 0.0 else 0.0
+    return {
+        "hook_prepare_seconds": round(hook_s, 6),
+        "control_overhead_seconds": round(control_s, 6),
+        "work_wall_seconds": round(work_s, 6),
+        "control_tax_ratio": round(tax_ratio, 6),
+    }
+
+
+def aggregate_control_telemetry(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    extra_control_seconds: float = 0.0,
+    missing_receipts: int = 0,
+) -> dict[str, float | bool | str | None]:
+    """Aggregate worker telemetry; preserve unknown work/ratio when timing coverage is incomplete."""
+    record_list = list(records)
+    missing_count = (
+        missing_receipts
+        if isinstance(missing_receipts, int)
+        and not isinstance(missing_receipts, bool)
+        and missing_receipts > 0
+        else 0
+    )
+    extra_s = _finite_nonneg(extra_control_seconds) or 0.0
+    hook_s = 0.0
+    control_s = extra_s
+    work_s = 0.0
+    for record in record_list:
+        hook_val = _finite_nonneg(record.get("hook_prepare_seconds"))
+        control_val = _finite_nonneg(record.get("control_overhead_seconds"))
+        work_val = _finite_nonneg(record.get("work_wall_seconds"))
+        if hook_val is not None:
+            hook_s += hook_val
+        if control_val is not None:
+            control_s += control_val
+        if work_val is not None:
+            work_s += work_val
+    all_wakes_timed = bool(record_list) and missing_count == 0 and all(
+        _finite_nonneg(record.get("work_wall_seconds")) is not None
+        and _finite_nonneg(record.get("control_overhead_seconds")) is not None
+        for record in record_list
+    )
+    if not all_wakes_timed:
+        normalized_control = max(hook_s, control_s)
+        return {
+            "hook_prepare_seconds": round(hook_s, 6),
+            "control_overhead_seconds": round(normalized_control, 6),
+            "work_wall_seconds": None,
+            "control_tax_ratio": None,
+            "control_telemetry_verified": False,
+            "control_telemetry_status": (
+                "missing_receipt"
+                if (not record_list or missing_count > 0)
+                else "untimed_receipt"
+            ),
+        }
+    summary = summarize_control_telemetry(
+        hook_prepare_seconds=hook_s,
+        control_overhead_seconds=control_s,
+        work_wall_seconds=work_s,
+    )
+    return {
+        **summary,
+        "control_telemetry_verified": True,
+        "control_telemetry_status": "verified",
+    }
+
+
+def _nonneg_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def wake_directories(wakes_dir: Path) -> set[Path]:
+    """Return resolved non-symlink wake subdirectories under a physical wakes root."""
+    wakes_path = Path(wakes_dir)
+    if wakes_path.is_symlink() or not wakes_path.is_dir():
+        return set()
+    try:
+        entries = list(wakes_path.iterdir())
+    except OSError:
+        return set()
+    return {
+        entry.resolve()
+        for entry in entries
+        if not entry.is_symlink() and entry.is_dir()
+    }
+
+
+def read_wake_receipts(
+    wakes_dir: Path,
+    *,
+    exclude: Iterable[Path] = (),
+) -> tuple[list[dict[str, Any]], int]:
+    """Collect wake receipt dicts alongside missing/corrupt wake count."""
+    wake_dirs = sorted(wake_directories(wakes_dir))
+    if not wake_dirs:
+        return ([], 0)
+    seen = {Path(path).resolve() for path in exclude}
+    receipts: list[dict[str, Any]] = []
+    missing_count = 0
+    for wake_dir in wake_dirs:
+        if wake_dir in seen:
+            continue
+        path = wake_dir / "receipt.json"
+        if path.is_symlink() or not path.is_file():
+            missing_count += 1
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            missing_count += 1
+            continue
+        if not isinstance(payload, dict):
+            missing_count += 1
+            continue
+        receipts.append(payload)
+    return receipts, missing_count
+
+
+def _discover_rollout_files(session_roots: Iterable[Path]) -> list[Path]:
+    discovered: set[Path] = set()
+    for raw_root in session_roots:
+        root = Path(raw_root)
+        if root.is_symlink():
+            continue
+        if root.is_file():
+            if root.suffix == ".jsonl":
+                discovered.add(root.resolve())
+            continue
+        if not root.is_dir():
+            continue
+        sessions_child = root / "sessions"
+        if sessions_child.is_symlink():
+            continue
+        if sessions_child.is_dir():
+            scan_root = sessions_child
+            skip_wakes = False
+        else:
+            scan_root = root
+            skip_wakes = root.name != "sessions"
+        for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if not (base / name).is_symlink()
+                and not (skip_wakes and base == root and name == "wakes")
+            )
+            for filename in filenames:
+                if not filename.endswith(".jsonl"):
+                    continue
+                candidate = base / filename
+                if not candidate.is_symlink() and candidate.is_file():
+                    discovered.add(candidate.resolve())
+    return sorted(discovered)
+
+
+def _parse_strict_iso_timestamp(value: Any) -> tuple[bool, datetime | None]:
+    if value is None or value == "":
+        return True, None
+    if not isinstance(value, str):
+        return False, None
+    text = value.strip()
+    if not text:
+        return True, None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return True, datetime.fromisoformat(text)
+    except ValueError:
+        return False, None
+
+
+def _is_offset_aware(dt: datetime) -> bool:
+    return dt.tzinfo is not None and dt.tzinfo.utcoffset(dt) is not None
+
+
+def _extract_explicit_cached_tokens(totals: Mapping[str, Any]) -> tuple[bool, bool, int | None]:
+    """Return `(valid_field_types, explicitly_present, cached_tokens)`."""
+    for details_key in ("input_tokens_details", "prompt_tokens_details"):
+        if details_key in totals and totals[details_key] is not None:
+            if not isinstance(totals[details_key], Mapping):
+                return False, False, None
+    for direct_key in ("cached_input_tokens", "cached_tokens"):
+        if direct_key in totals and totals[direct_key] is not None:
+            parsed = _nonneg_int(totals[direct_key])
+            if parsed is None:
+                return False, True, None
+            return True, True, parsed
+    for details_key in ("input_tokens_details", "prompt_tokens_details"):
+        details = totals.get(details_key)
+        if isinstance(details, Mapping) and "cached_tokens" in details and details["cached_tokens"] is not None:
+            parsed = _nonneg_int(details["cached_tokens"])
+            if parsed is None:
+                return False, True, None
+            return True, True, parsed
+    return True, False, None
+
+
+def _unverified_rollout_usage(session_count: int) -> dict[str, Any]:
+    return {
+        "session_count": session_count,
+        "cli_round_trips": None,
+        "prompt_tokens": None,
+        "cached_tokens": None,
+        "cached_prompt_tokens": None,
+        "uncached_prompt_tokens": None,
+        "completion_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "usage_verified": False,
+        "usage_status": "unverified_rollout",
+        "cache_breakdown_verified": False,
+        "cache_accounting_status": "unverified_rollout",
+    }
+
+
+def _estimate_rollout_session_count(rollout_files: list[Path], _rollout_records: Any, error_cls: type[Exception]) -> int:
+    seen_ids: set[str] = set()
+    anonymous_count = 0
+    for path in rollout_files:
+        found_id = ""
+        try:
+            for item in _rollout_records(path):
+                if str(item.get("type") or "") == "session_meta":
+                    payload = item.get("payload")
+                    if isinstance(payload, Mapping):
+                        sid = str(payload.get("session_id") or payload.get("id") or "").strip()
+                        if sid:
+                            found_id = sid
+                            break
+        except (error_cls, OSError, TypeError, ValueError):
+            found_id = ""
+        if found_id:
+            seen_ids.add(found_id)
+        else:
+            anonymous_count += 1
+    return max(1, len(seen_ids) + anonymous_count)
+
+
+def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, Any]:
+    """Summarize verified Codex session rollout token and cache counters across roots."""
+    from loopx.control_plane.quota.codex_session_usage import (
+        CodexSessionUsageError,
+        _rollout_records,
+        read_codex_session_usage,
+    )
+
+    rollout_files = _discover_rollout_files(session_roots)
+    if not rollout_files:
+        return {
+            "session_count": 0,
+            "cli_round_trips": 0,
+            "prompt_tokens": None,
+            "cached_tokens": None,
+            "cached_prompt_tokens": None,
+            "uncached_prompt_tokens": None,
+            "completion_tokens": None,
+            "reasoning_tokens": None,
+            "total_tokens": None,
+            "usage_verified": False,
+            "usage_status": "missing_rollout",
+            "cache_breakdown_verified": False,
+            "cache_accounting_status": "missing_rollout",
+        }
+
+    def _fail_closed() -> dict[str, Any]:
+        return _unverified_rollout_usage(
+            _estimate_rollout_session_count(rollout_files, _rollout_records, CodexSessionUsageError)
+        )
+
+    # Canonical per-session tuple:
+    # (inp, cached_or_none, cache_verified, out, reasoning_or_none, has_reasoning, total, rounds_or_none, model)
+    by_session: dict[
+        str,
+        tuple[int, int | None, bool, int, int | None, bool, int, int | None, str],
+    ] = {}
+
+    for rollout_path in rollout_files:
+        seen_tz_awareness: set[bool] = set()
+        session_started_dt: datetime | None = None
+        prev_counters: tuple[int, int | None, int, int] | None = None
+        last_totals: Mapping[str, Any] | None = None
+        last_cached: int | None = None
+        file_cache_verified = True
+        round_trips_verified = True
+        saw_token_event = False
+        rollout_round_trips = 0
+
+        try:
+            for item in _rollout_records(rollout_path):
+                ts_ok, item_dt = _parse_strict_iso_timestamp(item.get("timestamp"))
+                if not ts_ok:
+                    return _fail_closed()
+                if item_dt is not None:
+                    seen_tz_awareness.add(_is_offset_aware(item_dt))
+                    if len(seen_tz_awareness) > 1:
+                        return _fail_closed()
+
+                kind = str(item.get("type") or "")
+                payload = item.get("payload")
+                if kind == "session_meta" and isinstance(payload, Mapping):
+                    meta_ts_ok, meta_dt = _parse_strict_iso_timestamp(payload.get("timestamp"))
+                    if not meta_ts_ok:
+                        return _fail_closed()
+                    if meta_dt is not None:
+                        seen_tz_awareness.add(_is_offset_aware(meta_dt))
+                        if len(seen_tz_awareness) > 1:
+                            return _fail_closed()
+                        if session_started_dt is None:
+                            session_started_dt = meta_dt
+                    elif session_started_dt is None and item_dt is not None:
+                        session_started_dt = item_dt
+                    continue
+
+                if kind != "event_msg":
+                    continue
+                if not isinstance(payload, Mapping) or str(payload.get("type") or "") != "token_count":
+                    continue
+                info = payload.get("info")
+                if info is None:
+                    continue
+                if not isinstance(info, Mapping):
+                    return _fail_closed()
+                totals = info.get("total_token_usage")
+                if not isinstance(totals, Mapping):
+                    return _fail_closed()
+
+                if session_started_dt is not None and item_dt is not None and item_dt < session_started_dt:
+                    return _fail_closed()
+
+                raw_in = totals.get("input_tokens") if "input_tokens" in totals else totals.get("prompt_tokens")
+                raw_out = (
+                    totals.get("output_tokens")
+                    if "output_tokens" in totals
+                    else totals.get("completion_tokens")
+                )
+                t_in = _nonneg_int(raw_in)
+                t_out = _nonneg_int(raw_out)
+                cache_types_ok, has_explicit_cache, t_cached = _extract_explicit_cached_tokens(totals)
+                if t_in is None or t_out is None or not cache_types_ok:
+                    return _fail_closed()
+                if has_explicit_cache:
+                    assert t_cached is not None
+                    if t_cached > t_in:
+                        return _fail_closed()
+                else:
+                    file_cache_verified = False
+
+                raw_step_tot = totals.get("total_tokens")
+                if raw_step_tot is None:
+                    step_tot = t_in + t_out
+                else:
+                    parsed_step_tot = _nonneg_int(raw_step_tot)
+                    if parsed_step_tot is None or parsed_step_tot < t_in + t_out:
+                        return _fail_closed()
+                    step_tot = parsed_step_tot
+
+                saw_token_event = True
+                current = (t_in, t_cached, t_out, step_tot)
+                if prev_counters is None:
+                    if (t_in, t_cached or 0, t_out, step_tot) != (0, 0, 0, 0):
+                        rollout_round_trips += 1
+                    prev_counters = current
+                else:
+                    if (
+                        current[0] < prev_counters[0]
+                        or current[2] < prev_counters[2]
+                        or current[3] < prev_counters[3]
+                    ):
+                        return _fail_closed()
+                    if (
+                        current[1] is not None
+                        and prev_counters[1] is not None
+                        and current[1] < prev_counters[1]
+                    ):
+                        return _fail_closed()
+                    if (current[1] is None) != (prev_counters[1] is None):
+                        file_cache_verified = False
+                    io_changed = (current[0], current[2], current[3]) != (
+                        prev_counters[0],
+                        prev_counters[2],
+                        prev_counters[3],
+                    )
+                    if io_changed:
+                        rollout_round_trips += 1
+                        prev_counters = current
+                    elif current[1] != prev_counters[1]:
+                        # Cache metadata changed/backfilled without any input/output/total change:
+                        # do not count a spurious extra round-trip; mark round-trips unverified unless explicit.
+                        round_trips_verified = False
+                        prev_counters = current
+                last_totals = totals
+                last_cached = t_cached
+        except (CodexSessionUsageError, TypeError, ValueError):
+            return _fail_closed()
+
+        try:
+            observation = read_codex_session_usage(rollout_path)
+        except (CodexSessionUsageError, TypeError, ValueError):
+            return _fail_closed()
+
+        if not saw_token_event:
+            return _fail_closed()
+
+        inp = _nonneg_int(observation.get("input_tokens"))
+        out = _nonneg_int(observation.get("output_tokens"))
+        if inp is None or out is None:
+            return _fail_closed()
+
+        raw_obs_cached = (
+            observation.get("cache_tokens")
+            if "cache_tokens" in observation
+            else observation.get("cached_input_tokens")
+        )
+        if raw_obs_cached is not None:
+            obs_cached = _nonneg_int(raw_obs_cached)
+            if obs_cached is None or obs_cached > inp:
+                return _fail_closed()
+        else:
+            obs_cached = None
+
+        if file_cache_verified:
+            if last_cached is None or last_cached > inp:
+                return _fail_closed()
+            if obs_cached is not None and obs_cached != last_cached:
+                return _fail_closed()
+            effective_cached: int | None = last_cached
+        else:
+            effective_cached = None
+
+        if (
+            prev_counters is not None
+            and (prev_counters[0], prev_counters[1] or 0, prev_counters[2], prev_counters[3]) == (0, 0, 0, 0)
+            and rollout_round_trips == 0
+        ):
+            rollout_round_trips = 1
+
+        explicit_rounds = _nonneg_int(observation.get("request_count"))
+        if explicit_rounds is None:
+            explicit_rounds = _nonneg_int(observation.get("turn_count"))
+        if explicit_rounds is not None and explicit_rounds > 0:
+            effective_rounds: int | None = explicit_rounds
+        elif not round_trips_verified:
+            effective_rounds = None
+        else:
+            if rollout_round_trips <= 0:
+                return _fail_closed()
+            effective_rounds = rollout_round_trips
+
+        raw_reasoning = (
+            last_totals.get("reasoning_output_tokens")
+            if last_totals is not None and "reasoning_output_tokens" in last_totals
+            else observation.get("reasoning_output_tokens")
+        )
+        if raw_reasoning is None:
+            has_reasoning = False
+            r_tok: int | None = None
+        else:
+            r_tok = _nonneg_int(raw_reasoning)
+            if r_tok is None or r_tok > out:
+                return _fail_closed()
+            has_reasoning = True
+
+        raw_total = (
+            last_totals.get("total_tokens")
+            if last_totals is not None and "total_tokens" in last_totals
+            else observation.get("total_tokens")
+        )
+        if raw_total is None:
+            t_tot = inp + out
+        else:
+            t_tot = _nonneg_int(raw_total)
+            if t_tot is None or t_tot < inp + out:
+                return _fail_closed()
+
+        session_id = str(observation.get("session_id") or "").strip()
+        if not session_id:
+            try:
+                digest = hashlib.sha256(rollout_path.read_bytes()).hexdigest()
+            except OSError:
+                return _fail_closed()
+            session_key = f"sha256:{digest}"
+        else:
+            session_key = f"session:{session_id}"
+
+        canonical = (
+            inp,
+            effective_cached,
+            file_cache_verified,
+            out,
+            r_tok,
+            has_reasoning,
+            t_tot,
+            effective_rounds,
+            str(observation.get("model") or ""),
+        )
+        existing = by_session.get(session_key)
+        if existing is None:
+            by_session[session_key] = canonical
+        elif existing != canonical:
+            return _fail_closed()
+
+    prompt_sum = 0
+    cached_sum = 0
+    all_have_cache_breakdown = True
+    completion_sum = 0
+    reasoning_sum = 0
+    all_have_reasoning = True
+    total_sum = 0
+    round_trips_sum = 0
+    all_have_round_trips = True
+
+    for (
+        inp,
+        effective_cached,
+        file_cache_verified,
+        out,
+        r_tok,
+        has_reasoning,
+        t_tot,
+        effective_rounds,
+        _model_name,
+    ) in by_session.values():
+        prompt_sum += inp
+        if file_cache_verified and effective_cached is not None:
+            cached_sum += effective_cached
+        else:
+            all_have_cache_breakdown = False
+        completion_sum += out
+        if has_reasoning and r_tok is not None:
+            reasoning_sum += r_tok
+        else:
+            all_have_reasoning = False
+        total_sum += t_tot
+        if effective_rounds is not None:
+            round_trips_sum += effective_rounds
+        else:
+            all_have_round_trips = False
+
+    cached_out: int | None = cached_sum if all_have_cache_breakdown else None
+    uncached_out: int | None = (prompt_sum - cached_sum) if all_have_cache_breakdown else None
+    cache_status = "verified" if all_have_cache_breakdown else "unverified_cache_breakdown"
+
+    return {
+        "session_count": len(by_session),
+        "cli_round_trips": round_trips_sum if all_have_round_trips else None,
+        "prompt_tokens": prompt_sum,
+        "cached_tokens": cached_out,
+        "cached_prompt_tokens": cached_out,
+        "uncached_prompt_tokens": uncached_out,
+        "completion_tokens": completion_sum,
+        "reasoning_tokens": reasoning_sum if all_have_reasoning else None,
+        "total_tokens": total_sum,
+        "usage_verified": True,
+        "usage_status": "verified",
+        "cache_breakdown_verified": all_have_cache_breakdown,
+        "cache_accounting_status": cache_status,
+    }
+
+
+def summarize_trial_telemetry(
+    logs_dir: Path,
+    *,
+    extra_control_seconds: float = 0.0,
+    exclude_wake_dirs: Iterable[Path] = (),
+    session_roots: Iterable[Path] | None = None,
+) -> dict[str, Any]:
+    """Merge single-trial wake control telemetry and rollout token/cache usage."""
+    logs_path = Path(logs_dir)
+    receipts, missing_count = read_wake_receipts(
+        logs_path / "wakes",
+        exclude=exclude_wake_dirs,
+    )
+    control_summary = aggregate_control_telemetry(
+        receipts,
+        extra_control_seconds=extra_control_seconds,
+        missing_receipts=missing_count,
+    )
+    roots = [logs_path] if session_roots is None else session_roots
+    usage_summary = summarize_rollout_token_usage(roots)
+    return {
+        "wake_count": len(receipts) + missing_count,
+        "missing_wake_receipts": missing_count,
+        **control_summary,
+        **usage_summary,
+    }
 
 
 @dataclass(frozen=True)
@@ -32,8 +696,17 @@ class Execution:
     context_delivery: str | None = None
     native_child_limit: int | None = None
     complete_turn: bool = False
+    official_stop_hook: bool = False
+    official_stop_hook_mode: str | None = None
+    semantic_unit_fold_json: str | None = None
+    context_strategy_mode: str = "off"
+    codex_controller_worker_preview: str | None = None
 
     def __post_init__(self) -> None:
+        if type(self.context_strategy_mode) is not str or self.context_strategy_mode not in CONTEXT_STRATEGY_MODES:
+            raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")
+        if self.context_strategy_mode != "off" and self.mode != "turn":
+            raise ValueError("context_strategy_mode=auto requires mode=turn")
         if self.native_child_limit is not None and (
             type(self.native_child_limit) is not int or self.native_child_limit < 1
         ):
@@ -44,10 +717,22 @@ class Execution:
             object.__setattr__(self, "context_delivery", "on" if self.mode == "heartbeat" else "off")
         if self.context_delivery not in ("off", "on") or (self.context_delivery != "off" and self.mode != "heartbeat"):
             raise ValueError("context_delivery supports only off or on with heartbeat execution")
-        if not isinstance(self.turn_envelope, bool) or (self.turn_envelope and self.mode != "heartbeat"):
-            raise ValueError("turn_envelope requires heartbeat execution and a boolean opt-in")
-        if type(self.complete_turn) is not bool or (self.complete_turn and (self.mode != "heartbeat" or self.turn_envelope)):
-            raise ValueError("complete_turn requires heartbeat execution without legacy turn_envelope")
+        if self.turn_envelope is not False or self.complete_turn is not False:
+            raise ValueError("Historical turn_envelope and complete_turn treatments require the recorded product and runner revisions")
+        if type(self.official_stop_hook) is not bool or (self.official_stop_hook and self.mode != "plain"):
+            raise ValueError("official_stop_hook requires plain execution and a boolean opt-in")
+        if self.official_stop_hook_mode is not None:
+            if (
+                type(self.official_stop_hook_mode) is not str
+                or self.official_stop_hook_mode not in OFFICIAL_STOP_HOOK_MODES
+            ):
+                raise ValueError(
+                    f"official_stop_hook_mode supports only {OFFICIAL_STOP_HOOK_MODES}"
+                )
+            if not self.official_stop_hook or self.mode != "plain":
+                raise ValueError(
+                    "official_stop_hook_mode requires official_stop_hook=True and plain execution"
+                )
         if self.mode not in MODES or self.context not in CONTEXTS:
             raise ValueError("unsupported execution mode or iteration context")
         if self.task_entry is None:
@@ -73,12 +758,36 @@ class Execution:
             raise ValueError("mode=turn requires an independent validation_command")
         if self.mode != "turn" and self.validation_command:
             raise ValueError("validation_command is only used by mode=turn")
+        normalized_fold = normalize_semantic_unit_fold_json(self.semantic_unit_fold_json)
+        object.__setattr__(self, "semantic_unit_fold_json", normalized_fold)
+        if normalized_fold is not None and self.mode != "turn":
+            raise ValueError("semantic_unit_fold_json requires mode=turn")
+        if self.codex_controller_worker_preview is not None and (
+            not self.codex_controller_worker_preview
+            or self.mode != "turn" or self.context != "fresh" or self.sandbox != "workspace-write"
+            or normalized_fold is not None or self.context_strategy_mode != "off"
+        ):
+            raise ValueError("Controller/Worker preview requires turn mode, fresh context and workspace-write, with context strategies disabled")
 
     def validation_receipt(self) -> dict[str, str]:
         if self.mode != "turn":
             return {}
         encoded = json.dumps(self.validation_command, separators=(",", ":")).encode()
         return {"validation_argv_sha256": hashlib.sha256(encoded).hexdigest()}
+
+    def semantic_unit_fold_receipt(self) -> dict[str, str]:
+        if self.semantic_unit_fold_json is None:
+            return {}
+        return {
+            "semantic_unit_fold_sha256": hashlib.sha256(
+                self.semantic_unit_fold_json.encode("utf-8")
+            ).hexdigest(),
+        }
+
+    def context_strategy_receipt(self) -> dict[str, str]:
+        if self.context_strategy_mode == "off":
+            return {}
+        return {"context_strategy_mode": self.context_strategy_mode}
 
     @property
     def uses_loopx(self) -> bool:
@@ -89,22 +798,11 @@ class Execution:
         return self.mode in {"native-goal", "loopx-goal"}
 
 
-def turn_envelope_receipt(*, explicit: bool, complete: bool = False) -> dict:
-    """Record only the explicit display opt-in; checkpoint capture is independent."""
-    return {**({"turn_envelope": True, "turn_envelope_source": "explicit"} if explicit else {}),
-        **({"complete_turn": True, "complete_turn_source": "explicit"} if complete else {})}
-
-
-def explicit_turn_display(env: dict[str, str]) -> Execution:
-    """Decode the shared explicit display request through its Execution owner."""
-    selected = {}
-    for variable, field in (("LOOPX_TURN_ENVELOPE", "turn_envelope"),
-                            ("LOOPX_COMPLETE_TURN", "complete_turn")):
-        value = env.get(variable, "0")
-        if value not in {"0", "1"}:
-            raise ValueError(f"{variable} must be 0 or 1")
-        selected[field] = value == "1"
-    return Execution(**selected)
+def reject_retired_turn_display(env: dict[str, str]) -> None:
+    """Fail historical requests before a new benchmark can use the wrong treatment."""
+    for variable in ("LOOPX_TURN_ENVELOPE", "LOOPX_COMPLETE_TURN"):
+        if env.get(variable, "0") != "0":
+            raise ValueError(f"{variable} requires the recorded historical product and runner revisions")
 
 
 def native_child_instructions(limit: int | None) -> str:
@@ -165,11 +863,13 @@ def codex_settings(
     *, execution: Execution, workspace: Path, model: str, effort: str,
     base_url: str, wire_api: str, web_search: str = "disabled",
     model_catalog: Path | None = None, model_catalog_destination: Path | None = None,
+    claim_ttl_seconds: int | None = None,
 ) -> str:
     """Render fixed settings for the worker and its fresh checkpoint receiver.
 
     Rendering does not create a home, change a session or handle credentials.
     """
+    claim_ttl = normalize_claim_ttl_seconds(claim_ttl_seconds)
     if not model or not effort:
         raise ValueError("model and effort are required")
     if wire_api not in {"responses", "chat"}:
@@ -205,9 +905,11 @@ def codex_settings(
             'LOOPX_USAGE_PING = "0"',
             f"LOOPX_CONTEXT_DELIVERY = {json.dumps(execution.context_delivery)}",
             *(['LOOPX_EXECUTION_MODE = "heartbeat"'] if execution.context_delivery != "off" else []),
+            *([f"{LOOPX_BENCHMARK_CLAIM_TTL_ENV} = {json.dumps(str(claim_ttl))}"] if claim_ttl is not None else []),
             "[features]",
             f"goals = {str(execution.native_goal).lower()}",
             "unified_exec = true",
+            *(["hooks = true"] if execution.official_stop_hook else []),
             *(["[agents]", f"max_concurrent_threads_per_session = {execution.native_child_limit}"]
               if execution.native_child_limit is not None else []),
             "[memories]",
@@ -248,6 +950,7 @@ def prepare_codex_home(
     web_search: str = "disabled",
     model_catalog: Path | None = None,
     model_catalog_destination: Path | None = None,
+    claim_ttl_seconds: int | None = None,
 ) -> None:
     """Materialize fixed inputs once; never delete sessions between iterations.
 
@@ -278,6 +981,7 @@ def prepare_codex_home(
         execution=execution, workspace=workspace, model=model, effort=effort,
         base_url=base_url, wire_api=wire_api, web_search=web_search,
         model_catalog=model_catalog, model_catalog_destination=model_catalog_destination,
+        claim_ttl_seconds=claim_ttl_seconds,
     )
     home.mkdir(parents=True, exist_ok=True)
     config = home / "config.toml"
@@ -299,9 +1003,55 @@ def prepare_codex_home(
     # The provider reads OPENAI_API_KEY. No credential file is copied to logs.
 
 
+def _prepend_existing_runtime_dirs(env: dict[str, str]) -> None:
+    """Keep explicit benchmark Node/LoopX runtime directories on worker PATH."""
+    candidates: list[str] = []
+    extra = env.get("LOOPX_BENCHMARK_PATH_PREPEND", "")
+    if extra:
+        for item in extra.split(os.pathsep):
+            if item and Path(item).is_dir():
+                candidates.append(item)
+    node_dir = env.get("LOOPX_NODE_DIR", "")
+    if node_dir:
+        node_bin = Path(node_dir) / "bin"
+        if node_bin.is_dir():
+            candidates.append(str(node_bin))
+    cli = env.get("LOOPX_CLI", "")
+    if cli:
+        cli_path = Path(cli)
+        if cli_path.is_absolute() and cli_path.parent.is_dir():
+            candidates.append(str(cli_path.parent))
+    if not candidates:
+        return
+    existing = [entry for entry in env.get("PATH", "").split(os.pathsep) if entry]
+    merged: list[str] = []
+    seen: set[str] = set()
+    for entry in (*candidates, *existing):
+        if entry not in seen:
+            seen.add(entry)
+            merged.append(entry)
+    env["PATH"] = os.pathsep.join(merged)
+
+
 def process_environment(
-    home: Path, *, base: dict[str, str] | None = None
+    home: Path,
+    *,
+    base: Mapping[str, str] | None = None,
+    semantic_unit_fold_json: str | None = None,
+    context_strategy_mode: str | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     env["CODEX_HOME"] = str(home)
+    normalized_fold = normalize_semantic_unit_fold_json(semantic_unit_fold_json)
+    if normalized_fold is not None:
+        env[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV] = normalized_fold
+    else:
+        env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
+    if context_strategy_mode is not None:
+        if type(context_strategy_mode) is not str or context_strategy_mode not in CONTEXT_STRATEGY_MODES:
+            raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")
+        env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] = context_strategy_mode
+    else:
+        env.pop(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV, None)
+    _prepend_existing_runtime_dirs(env)
     return env

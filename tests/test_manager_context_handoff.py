@@ -20,6 +20,7 @@ from loopx.capabilities.manager_context import (
 )
 from loopx.capabilities.manager_context.tracking import query
 from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
+from loopx.control_plane.goals.activation import build_goal_activation
 
 
 @pytest.fixture
@@ -198,8 +199,8 @@ def test_lifecycle_only_registry_cannot_supply_context_recipients(
     {},
     {"goal_instance_id": "invalid"},
     {"goal_instance_id": "ginst_" + "b" * 32, "id": "unsafe/alias"},
-    {"goal_instance_id": "ginst_" + "b" * 32, "activation_state": "stopped"},
-    {"goal_instance_id": "ginst_" + "b" * 32, "activation_state": "invalid"},
+    {"goal_instance_id": "ginst_" + "b" * 32, "activation": build_goal_activation(state="stopped", updated_at="2026-01-01T00:00:00Z", reason="fixture stop")},
+    {"goal_instance_id": "ginst_" + "b" * 32, "activation": {"schema_version": "loopx_goal_activation_v1", "state": "invalid"}},
 ])
 def test_source_session_catalog_keeps_only_current_instantiated_recipients(
     fixture, strict_envelope, other_goal
@@ -240,7 +241,11 @@ def test_stopped_goal_is_not_a_context_recipient_and_revokes_replay(fixture):
     first = deliver(root, registry, session=session, turn=turn, request=request)
 
     data = json.loads(registry.read_text())
-    data["goals"][0]["activation_state"] = "stopped"
+    data["goals"][0]["activation"] = build_goal_activation(
+        state="stopped",
+        updated_at="2026-01-01T00:00:00Z",
+        reason="fixture stop",
+    )
     registry.write_text(json.dumps(data))
     assert authority(root, registry, session, turn)["targets"] == [
         {"goal_id": "other", "agent_id": "peer"}
@@ -251,7 +256,11 @@ def test_stopped_goal_is_not_a_context_recipient_and_revokes_replay(fixture):
     assert before == {path: path.read_bytes() for path in _root(root).rglob("*.json")}
     assert len(pending(root, "research", "worker")["items"]) == 1
 
-    data["goals"][0]["activation_state"] = "active"
+    data["goals"][0]["activation"] = build_goal_activation(
+        state="active",
+        updated_at="2026-01-01T00:01:00Z",
+        reason="fixture resume",
+    )
     registry.write_text(json.dumps(data))
     assert deliver(root, registry, session=session, turn=turn, request=request) == {
         **first, "replayed": True
@@ -489,7 +498,11 @@ def test_operator_target_grant_fails_closed_without_audited_source_or_agent(fixt
     source["evidence_goal_ids"] = ["research"]
     _write(policy_path, {"schema_version": POLICY_SCHEMA, "sources": {channel: source}})
     data = json.loads(registry.read_text())
-    data["goals"][0]["activation_state"] = "stopped"
+    data["goals"][0]["activation"] = build_goal_activation(
+        state="stopped",
+        updated_at="2026-01-01T00:00:00Z",
+        reason="fixture stop",
+    )
     registry.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="active Goal"):
         configure_delivery_target(root, registry, channel=channel, **request, grant=True, execute=True)
@@ -558,7 +571,11 @@ def test_goal_delivery_grant_inherits_agents_and_rechecks_specific_revocation(fi
     assert deliver(root, registry, session=session, turn=turn, request=future)["request_id"] == receipt["request_id"]
     with pytest.raises(ValueError, match="not authorized"):
         deliver(root, registry, session=session, turn=turn, request={"goal_id": "other", "agent_id": "peer"})
-    data["goals"][0]["activation_state"] = "stopped"
+    data["goals"][0]["activation"] = build_goal_activation(
+        state="stopped",
+        updated_at="2026-01-01T00:00:00Z",
+        reason="fixture stop",
+    )
     registry.write_text(json.dumps(data))
     assert authority(root, registry, session, turn)["targets"] == []
 
@@ -713,7 +730,7 @@ def test_hook_keeps_decided_requests_open_until_receiver_returns_conclusion(
 def test_actual_manager_turn_delivers_and_reports_host_receipt(fixture, monkeypatch):
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
-    import loopx.chat_manager_context as manager_context
+    import loopx.chat.manager_context as manager_context
 
     root, registry, _session, turn, request = fixture
     original_registry = registry.read_bytes()
@@ -903,3 +920,40 @@ def test_sender_bound_default_delivers_across_goals_and_new_registration(fixture
     assert other not in authority(root, registry, session, turn)["targets"]
     configure_delivery_target(root, registry, channel=channel, **other, grant=True, execute=True)
     assert deliver(root, registry, session=session, turn=turn, request=other)["request_id"] == receipt["request_id"]
+
+
+def test_manager_context_deliver_reuses_effect_runtime_request_scope(fixture, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    root, registry, session, turn, request = fixture
+
+    fingerprint_calls = 0
+    rpc_calls: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_rpc = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint():
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_rpc(method, params=None, *args, **kwargs):
+        rpc_calls.append(method)
+        return real_rpc(method, params, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_rpc)
+
+    for idx in (1, 2):
+        fingerprint_calls = 0
+        rpc_calls.clear()
+        receipt = deliver(
+            root,
+            registry,
+            session=session,
+            turn={**turn, "client_turn_id": f"request-spy-{idx}"},
+            request=request,
+        )
+        assert receipt["status"] == "delivered"
+        assert len(rpc_calls) >= 4
+        assert fingerprint_calls == 1

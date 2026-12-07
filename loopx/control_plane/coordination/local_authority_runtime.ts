@@ -2,7 +2,7 @@ import {requirePromotionRegisteredAgents} from "./shadow_registry_source.ts";
 import {verifyReentrySettlement} from "./todo_terminal_reentry.ts";
 import {readPromotionReceipt, commitPromotionAndReadBack} from './promotion_receipt.ts';
 import {reviewedPromotionPlan, promotionPlanDigest, decodeReviewedPromotionOperation, REVIEWED_PROMOTION_OPERATION_RESULT_SCHEMA} from './reviewed_promotion_plan.ts';
-import {registryAuthoritySourceCheck} from "./authority_source.ts";
+import {registryAuthoritySourceCheck, requireReviewedRegistrySha256} from "./authority_source.ts";
 import {decodeTaskLeaseProof} from "./task_lease_proof.ts";
 import type {ClaimWorkspaceObserver} from "./claim_execution.ts";
 import {LeaseWorktreeObservationError, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
@@ -13,8 +13,7 @@ import {executeTodoContinuation} from "./todo_continuation.ts";
 import {canonicalAuthorityRouteFailure, requireCanonicalAuthority, withCanonicalWriter} from "./local_authority_write.ts";
 import { ShadowManagementError, withShadowMaintenanceLock } from "./shadow_management.ts";
 import { isAbsolute, join } from "node:path";
-import {readFile, realpath} from "node:fs/promises";
-import {createHash} from "node:crypto";
+import {realpath} from "node:fs/promises";
 
 import type { JsonObject } from "../effect_program.ts";
 import {decodeCompletionValidationRevision} from "../todos/completion_validation_revision.ts";
@@ -27,10 +26,6 @@ import {
   LOCAL_COORDINATION_PROMOTION_RESULT_SCHEMA,
   LOCAL_COORDINATION_PROMOTION_REVIEW_REQUEST_SCHEMA,
   LOCAL_COORDINATION_PROMOTION_REVIEW_RESULT_SCHEMA,
-  LOCAL_COORDINATION_TODO_LIST_REQUEST_SCHEMA,
-  LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA,
-  LOCAL_COORDINATION_TODO_READ_REQUEST_SCHEMA,
-  LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA,
 } from "./coordination_state_contract.generated.ts";
 import {
   indexCoordinationProjection,
@@ -66,6 +61,7 @@ import {
 import {
   COORDINATION_TODO_CLAIM_RESULT_SCHEMA,
   executeCoordinationTodoClaim,
+  unqualifiedGoalRefClaimFailure,
 } from "./todo_claim.ts";
 import {
   COORDINATION_TODO_CREATE_RESULT_SCHEMA,
@@ -107,12 +103,14 @@ export const LOCAL_COORDINATION_TODO_CLAIM_REQUEST_SCHEMA =
   "loopx_local_coordination_todo_claim_request_v0";
 export const LOCAL_COORDINATION_TODO_CLAIM_WITNESSED_REQUEST_SCHEMA = "loopx_local_coordination_todo_claim_request_v1";
 export const LOCAL_COORDINATION_TODO_MANAGED_CLAIM_REQUEST_SCHEMA = "loopx_local_coordination_todo_claim_request_v2";
+const REVIEWED_MANAGED_CLAIM_REQUEST_SCHEMA = "loopx_local_coordination_todo_claim_request_v3";
 export const LOCAL_COORDINATION_TODO_EXECUTION_UPDATE_REQUEST_SCHEMA = "loopx_local_coordination_todo_update_request_v6";
 export const LOCAL_COORDINATION_TODO_EXECUTION_TERMINAL_REQUEST_SCHEMA = "loopx_local_coordination_todo_terminal_lifecycle_request_v4";
 export const LOCAL_COORDINATION_TODO_CREATE_REQUEST_SCHEMA =
   "loopx_local_coordination_todo_create_request_v0";
 export const LOCAL_COORDINATION_TODO_CREATE_WITNESSED_REQUEST_SCHEMA = "loopx_local_coordination_todo_create_request_v1";
 export const LOCAL_COORDINATION_TODO_CREATE_REVIEWED_REQUEST_SCHEMA = "loopx_local_coordination_todo_create_request_v2";
+const SOURCE_BOUND_TODO_CREATE_REQUEST_SCHEMA = "loopx_local_coordination_todo_create_request_v3";
 export const LOCAL_COORDINATION_TODO_TERMINAL_LIFECYCLE_REQUEST_SCHEMA =
   "loopx_local_coordination_todo_terminal_lifecycle_request_v3";
 export const LOCAL_COORDINATION_TODO_ARCHIVE_REQUEST_SCHEMA =
@@ -541,7 +539,7 @@ function claimWorkspaceObserver(worktree: unknown): ClaimWorkspaceObserver | und
   }
   return async writeScopes => {
     try {
-      return await observeLeaseWorktree(worktree, path =>
+      return await observeLeaseWorktree(worktree, writeScopes === undefined ? undefined : path =>
         evaluateTaskLeaseWriteScopesOverlap({left: [...writeScopes], right: [path]}).overlap === true);
     } catch (error) {
       throw new Error(error instanceof LeaseWorktreeObservationError ? error.message
@@ -1051,20 +1049,39 @@ export async function claimLocalCoordinationTodo(
   let sourceAuthority = "file_v0";
   try {
     const input = requireJsonObject(value, "local coordination Todo claim request");
+    // Wire integrity lives before the field whitelist: an explicit goal_ref
+    // must be rejected, not silently dropped, on every claim wire version.
+    const scopeFailure = unqualifiedGoalRefClaimFailure(input);
+    if (scopeFailure !== null) return {...scopeFailure, source_authority: null,
+      decision_read_from_provider: false, legacy_fallback_used: false};
+    const reviewed = input.schema_version === REVIEWED_MANAGED_CLAIM_REQUEST_SCHEMA;
+    const managed = reviewed || input.schema_version === LOCAL_COORDINATION_TODO_MANAGED_CLAIM_REQUEST_SCHEMA;
     if (input.schema_version !== LOCAL_COORDINATION_TODO_CLAIM_REQUEST_SCHEMA &&
         input.schema_version !== LOCAL_COORDINATION_TODO_CLAIM_WITNESSED_REQUEST_SCHEMA &&
-        input.schema_version !== LOCAL_COORDINATION_TODO_MANAGED_CLAIM_REQUEST_SCHEMA) {
+        !managed) {
       throw new Error("local coordination Todo claim request schema mismatch");
     }
-    if (Object.hasOwn(input, "manage_execution") && input.schema_version !== LOCAL_COORDINATION_TODO_MANAGED_CLAIM_REQUEST_SCHEMA)
+    if (Object.hasOwn(input, "manage_execution") && !managed)
       throw new TypeError("Managed execution requires claim request v2");
+    const hasTopLevelTtl = Object.hasOwn(input, "ttl_seconds")
+      && input.ttl_seconds !== undefined && input.ttl_seconds !== null;
+    if (hasTopLevelTtl && !managed) {
+      throw new TypeError("Managed execution TTL requires claim request v2");
+    }
+    const topLevelTtl = hasTopLevelTtl ? normalizeTtl(input.ttl_seconds) : undefined;
+    if (reviewed ? input.manage_execution !== true || typeof input.expected_registry_sha256 !== "string"
+        : Object.hasOwn(input, "expected_registry_sha256"))
+      throw new TypeError("A Todo claim review basis requires a reviewed managed claim");
+    // Earlier claim wires did not bind caller-supplied provider revisions.
+    const expectedRevision = reviewed
+      ? requireAuthorityStoreId(input.expected_provider_revision, "expected provider revision") : undefined;
     const worktree = input.write_worktree;
-    if (worktree !== undefined && (input.schema_version !== LOCAL_COORDINATION_TODO_MANAGED_CLAIM_REQUEST_SCHEMA ||
+    if (worktree !== undefined && (!managed ||
         input.manage_execution !== true || typeof worktree !== "string" || !isAbsolute(worktree))) {
       throw new TypeError("Worktree observation requires a managed claim and an absolute caller path");
     }
     const authoritySourcesCurrent = registryAuthoritySourceCheck(input,
-      input.schema_version !== LOCAL_COORDINATION_TODO_CLAIM_REQUEST_SCHEMA);
+      input.schema_version !== LOCAL_COORDINATION_TODO_CLAIM_REQUEST_SCHEMA, input.expected_registry_sha256);
     if (typeof input.dry_run !== "boolean") {
       throw new Error("dry_run must be a JSON boolean");
     }
@@ -1111,6 +1128,8 @@ export async function claimLocalCoordinationTodo(
         operation_id: requireAuthorityStoreId(input.operation_id, "operation id"),
         lease_request: leaseRequest,
         ...(input.manage_execution === undefined ? {} : {manage_execution: input.manage_execution as boolean}),
+        ...(topLevelTtl === undefined ? {} : {ttl_seconds: topLevelTtl}),
+        ...(expectedRevision === undefined ? {} : {expected_provider_revision: expectedRevision}),
         dry_run: input.dry_run === true,
         now: claimObservedAt(input.observed_at),
       }, authoritySourcesCurrent, claimWorkspaceObserver(worktree));
@@ -1149,17 +1168,27 @@ export async function createLocalCoordinationTodo(
   };
   try {
     const input = requireJsonObject(value, "local coordination Todo create request");
+    const sourceBound = input.schema_version === SOURCE_BOUND_TODO_CREATE_REQUEST_SCHEMA;
+    const reviewed = sourceBound || input.schema_version === LOCAL_COORDINATION_TODO_CREATE_REVIEWED_REQUEST_SCHEMA;
     if (input.schema_version !== LOCAL_COORDINATION_TODO_CREATE_REQUEST_SCHEMA &&
         input.schema_version !== LOCAL_COORDINATION_TODO_CREATE_WITNESSED_REQUEST_SCHEMA &&
-        input.schema_version !== LOCAL_COORDINATION_TODO_CREATE_REVIEWED_REQUEST_SCHEMA) {
+        !reviewed) {
       throw new TypeError("local coordination Todo create request schema mismatch");
     }
-    const reviewed = input.schema_version === LOCAL_COORDINATION_TODO_CREATE_REVIEWED_REQUEST_SCHEMA;
     if (!reviewed && Object.hasOwn(input, "expected_provider_revision")) {
       throw new TypeError("expected_provider_revision requires Todo create request v2");
     }
+    if (!sourceBound && Object.hasOwn(input, "expected_registry_sha256")) {
+      throw new TypeError("expected_registry_sha256 requires Todo create request v3");
+    }
+    if (!sourceBound && Object.hasOwn(input, "expected_store_identity")) {
+      throw new TypeError("expected_store_identity requires Todo create request v3");
+    }
+    const expectedStore = Object.hasOwn(input, "expected_store_identity")
+      ? requireAuthorityStoreId(input.expected_store_identity, "expected store identity") : undefined;
+    const expectedRegistry = sourceBound ? requireReviewedRegistrySha256(input.expected_registry_sha256) : undefined;
     const authoritySourcesCurrent = registryAuthoritySourceCheck(input,
-      input.schema_version !== LOCAL_COORDINATION_TODO_CREATE_REQUEST_SCHEMA);
+      input.schema_version !== LOCAL_COORDINATION_TODO_CREATE_REQUEST_SCHEMA, expectedRegistry);
     const expectedRevision = reviewed
       ? requireAuthorityStoreId(input.expected_provider_revision, "expected provider revision") : undefined;
     if (typeof input.dry_run !== "boolean") {
@@ -1171,6 +1200,16 @@ export async function createLocalCoordinationTodo(
       const store = await openRuntimeStore(root, goalId, dependencies);
       sourceAuthority = sourceAuthorityFor(store);
       providerEvidence.source_authority = sourceAuthority;
+      if (expectedStore !== undefined) {
+        // Check within the same maintenance guard and against the same opened
+        // store used for receipt lookup, planning and commit.
+        const identity = await store.storeIdentity();
+        if (identity.status !== "available" || identity.store_identity !== expectedStore) {
+          return {...providerEvidence, schema_version: COORDINATION_TODO_CREATE_RESULT_SCHEMA,
+            status: "failed", reason_code: "local_authority_provider_identity_mismatch",
+            reason: "The reviewed Todo store is unavailable or changed"};
+        }
+      }
       if (!Array.isArray(input.registered_agents)) {
         throw new TypeError("registered_agents must be a JSON array");
       }
@@ -1186,7 +1225,11 @@ export async function createLocalCoordinationTodo(
         operation_id: requireAuthorityStoreId(input.operation_id, "operation id"),
         dry_run: input.dry_run === true,
         ...(expectedRevision === undefined ? {} : {expected_provider_revision: expectedRevision}),
+        // Prepared confirmations bind the original digest to the receipt.
+        // Witness-only callers retain the receipt identity of earlier builds.
+        ...(expectedStore === undefined ? {} : {expected_registry_sha256: expectedRegistry}),
         now: claimObservedAt(input.observed_at),
+        observed_at: input.observed_at as string,
       }, authoritySourcesCurrent);
       return {
         ...result,
@@ -1259,8 +1302,14 @@ export async function updateLocalCoordinationTodo(
       observationUpdate || completionUpdate || validationRevisionUpdate ||
       input.schema_version === COORDINATION_TODO_REVIEWED_UPDATE_REQUEST_SCHEMA;
     if (!reviewed && ["lifecycle_grants", "authority_reason", "registry_source",
-      "expected_provider_revision", "expected_registry_sha256"].some(field => Object.hasOwn(input, field))) {
+      "expected_provider_revision", "expected_registry_sha256",
+      "active_goal_registry_path"].some(field => Object.hasOwn(input, field))) {
       throw new TypeError("Todo update admission and revision fields require request v2");
+    }
+    const activeGoalRegistryPath = input.active_goal_registry_path;
+    if (activeGoalRegistryPath !== undefined &&
+        (typeof activeGoalRegistryPath !== "string" || !isAbsolute(activeGoalRegistryPath))) {
+      throw new TypeError("active_goal_registry_path must be an absolute path");
     }
     const grants = reviewed ? input.lifecycle_grants : [];
     if (!Array.isArray(grants)) throw new TypeError("lifecycle_grants must be an array");
@@ -1290,6 +1339,8 @@ export async function updateLocalCoordinationTodo(
             expected_provider_revision: requireAuthorityStoreId(input.expected_provider_revision, "expected_provider_revision")}),
           ...(input.expected_registry_sha256 == null ? {} : {
             expected_registry_sha256: claimAgentValue(input.expected_registry_sha256, "expected_registry_sha256")}),
+          ...(activeGoalRegistryPath === undefined ? {} : {
+            active_goal_registry_path: activeGoalRegistryPath}),
         } : {}),
         lease_idempotency_key: input.lease_idempotency_key == null ? null :
           requireAuthorityStoreId(input.lease_idempotency_key, "lease_idempotency_key"),
@@ -1438,6 +1489,7 @@ export async function terminalLifecycleLocalCoordinationTodo(
           ? true : Boolean(input.auto_archive_completed),
         dry_run: input.dry_run as boolean,
         now: claimObservedAt(input.observed_at),
+        observed_at: input.observed_at as string,
       }, async () => await authoritySourcesCurrent() && researchEvidence.current(),
         researchEvidence.qualify, request => verifyReentrySettlement(root, request), observeWorkspace), ...providerEvidence};
       } finally {await researchEvidence.close();}
@@ -1475,9 +1527,15 @@ export async function archiveLocalCoordinationTodos(
       "max_active_done",
     );
     const role = archiveRole(input.role);
+    const todoId = input.todo_id === undefined || input.todo_id === null ? undefined :
+      requireAuthorityStoreId(input.todo_id, "archive Todo id");
     const operationId = requireAuthorityStoreId(input.operation_id, "operation id");
     const expectedRevision = input.expected_provider_revision === undefined ? undefined :
       requireAuthorityStoreId(input.expected_provider_revision, "expected provider revision");
+    const witnessed = Object.hasOwn(input, "registry_source") || Object.hasOwn(input, "expected_registry_sha256");
+    const authoritySourcesCurrent = registryAuthoritySourceCheck(
+      input, witnessed, input.expected_registry_sha256,
+    );
     if (typeof input.dry_run !== "boolean") throw new TypeError("dry_run must be a boolean");
     const now = claimObservedAt(input.observed_at);
     return await withCanonicalWriter(root, goalId, input.dry_run === true, async () => {
@@ -1488,11 +1546,12 @@ export async function archiveLocalCoordinationTodos(
         goal_id: goalId,
         role,
         max_active_done: maxActiveDone,
+        ...(todoId === undefined ? {} : {todo_id: todoId}),
         operation_id: operationId,
         expected_provider_revision: expectedRevision,
         dry_run: input.dry_run as boolean,
         now,
-      }), ...providerEvidence};
+      }, authoritySourcesCurrent), ...providerEvidence};
     }, {businessWrite: "todo_archive"});
   } catch (error) {
     return {schema_version: COORDINATION_TODO_ARCHIVE_RESULT_SCHEMA,

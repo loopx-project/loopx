@@ -110,8 +110,8 @@ def _baseline(**overrides: object) -> dict[str, object]:
     return payload
 
 
-def _running_baseline(**overrides: object) -> dict[str, object]:
-    payload = _baseline(
+def _uncounted_running_baseline():
+    return _baseline(
         status="running",
         metrics={},
         countability={
@@ -121,8 +121,22 @@ def _running_baseline(**overrides: object) -> dict[str, object]:
         },
         insight={"status": "pending"},
     )
+
+
+def _running_baseline(**overrides: object) -> dict[str, object]:
+    payload = _uncounted_running_baseline()
     payload.update(overrides)
     return payload
+
+
+def _qualified_treatment_run(baseline):
+    return _baseline(
+        run_id="candidate",
+        arm_id="treatment",
+        arm_role="treatment",
+        treatment_fidelity="qualified",
+        comparison_anchor_run_id=baseline["run_id"],
+    )
 
 
 @pytest.mark.parametrize(
@@ -138,13 +152,7 @@ def _running_baseline(**overrides: object) -> dict[str, object]:
 )
 def test_metric_direction_uses_ratio_scale(before, after, higher, expected):
     baseline = _baseline()
-    candidate = _baseline(
-        run_id="candidate",
-        arm_id="treatment",
-        arm_role="treatment",
-        treatment_fidelity="qualified",
-        comparison_anchor_run_id=baseline["run_id"],
-    )
+    candidate = _qualified_treatment_run(baseline)
     baseline["metrics"]["feature_pass"] = {
         "value": before,
         "total": 100,
@@ -190,13 +198,7 @@ def test_metric_direction_uses_ratio_scale(before, after, higher, expected):
 )
 def test_primary_metric_incompatibility_excludes_pair(before, after, reason):
     baseline = _baseline()
-    candidate = _baseline(
-        run_id="candidate",
-        arm_id="treatment",
-        arm_role="treatment",
-        treatment_fidelity="qualified",
-        comparison_anchor_run_id=baseline["run_id"],
-    )
+    candidate = _qualified_treatment_run(baseline)
     baseline["metrics"]["feature_pass"] = before
     candidate["metrics"]["feature_pass"] = after
     comparison = build_benchmark_experiment_board([baseline, candidate])["comparisons"][
@@ -211,13 +213,7 @@ def test_primary_metric_incompatibility_excludes_pair(before, after, reason):
 
 def test_incompatible_auxiliary_metric_preserves_primary_pair():
     baseline = _baseline()
-    candidate = _baseline(
-        run_id="candidate",
-        arm_id="treatment",
-        arm_role="treatment",
-        treatment_fidelity="qualified",
-        comparison_anchor_run_id=baseline["run_id"],
-    )
+    candidate = _qualified_treatment_run(baseline)
     candidate["metrics"]["preservation_pass"]["unit"] = "seconds"
     comparison = build_benchmark_experiment_board([baseline, candidate])["comparisons"][
         0
@@ -244,6 +240,13 @@ def test_incompatible_auxiliary_metric_preserves_primary_pair():
     }
 
 
+def _four_arm_board(rows):
+    return build_benchmark_experiment_board(
+        rows,
+        four_arm_contract=_four_arm_contract(),
+    )
+
+
 def test_factorial_ratio_interaction_uses_one_scale():
     rows = _four_arm_rows()
     for row, value, total in zip(rows, [50, 60, 50, 55], [100, 200, 100, 100]):
@@ -252,10 +255,7 @@ def test_factorial_ratio_interaction_uses_one_scale():
             "total": total,
             "higher_is_better": True,
         }
-    contrast = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )["factorial_contrasts"][0]
+    contrast = _four_arm_board(rows)["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is True
     interaction = contrast["interaction_contrast"]["metric_contrasts"][
         "preservation_pass"
@@ -266,10 +266,7 @@ def test_factorial_ratio_interaction_uses_one_scale():
     # Two individually compatible effects still cannot be subtracted across units.
     for row in rows[2:]:
         row["metrics"]["preservation_pass"]["unit"] = "different-unit"
-    contrast = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )["factorial_contrasts"][0]
+    contrast = _four_arm_board(rows)["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is True
     assert contrast["interaction_contrast"]["metric_contrasts"][
         "preservation_pass"
@@ -282,10 +279,7 @@ def test_factorial_zero_primary_denominator_is_not_countable():
     rows = _four_arm_rows()
     for row in rows:
         row["metrics"]["feature_pass"].update(value=0, total=0)
-    contrast = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )["factorial_contrasts"][0]
+    contrast = _four_arm_board(rows)["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert "primary_metric_definition_mismatch" in contrast["reason_codes"]
 
@@ -293,13 +287,7 @@ def test_factorial_zero_primary_denominator_is_not_countable():
 @pytest.mark.parametrize("total", [None, 1e-308])
 def test_non_finite_comparison_does_not_publish_a_direction(total):
     baseline = _baseline()
-    candidate = _baseline(
-        run_id="candidate",
-        arm_id="treatment",
-        arm_role="treatment",
-        treatment_fidelity="qualified",
-        comparison_anchor_run_id=baseline["run_id"],
-    )
+    candidate = _qualified_treatment_run(baseline)
     for row, value in [(baseline, -1e308), (candidate, 1e308)]:
         row["metrics"]["feature_pass"] = {"value": value, "higher_is_better": True}
         if total is not None:
@@ -326,10 +314,7 @@ def test_factorial_non_finite_raw_interaction_is_unavailable(metric_name):
             "total": 1e308,
             "higher_is_better": True,
         }
-    contrast = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )["factorial_contrasts"][0]
+    contrast = _four_arm_board(rows)["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is (metric_name != "feature_pass")
     assert contrast["interaction_contrast"]["metric_contrasts"][metric_name] == {
         "comparison_unavailable_reason": "non_finite_difference",
@@ -545,6 +530,35 @@ def test_row_rejects_illegal_role_and_countability_states() -> None:
         normalize_benchmark_experiment_board_row(unqualified_countable)
 
 
+@pytest.mark.parametrize("anchor_role", ["control", "treatment"])
+@pytest.mark.parametrize("fidelity", ["failed", "pending"])
+def test_explore_pair_requires_qualified_standard_anchor(
+    anchor_role: str, fidelity: str
+) -> None:
+    baseline = _baseline()
+    anchor = _qualified_treatment_run(baseline)
+    anchor.update(arm_role=anchor_role, treatment_fidelity=fidelity)
+    explore = {
+        **anchor,
+        "arm_role": "explore",
+        "arm_id": "explore",
+        "run_id": "probe",
+        "claim_scope": "diagnostic_only",
+        "comparison_anchor_run_id": anchor["run_id"],
+        "treatment_fidelity": "qualified",
+    }
+
+    board = build_benchmark_experiment_board([baseline, anchor, explore])
+    pair = next(c for c in board["comparisons"] if c["candidate_run_id"] == "probe")
+    assert board["summary"]["score_countable_run_count"] == 3
+    assert pair["matched_pair_countable"] is False
+    assert pair["reason_codes"] == ["comparison_anchor_treatment_fidelity_not_qualified"]
+    assert board["summary"]["comparison_claim_scope_counts"]["diagnostic_only"] == {
+        "all": 1,
+        "matched_pair_countable": 0,
+    }
+
+
 def test_board_keeps_standard_and_explore_lanes_and_compares_explicit_anchor() -> None:
     baseline = _baseline()
     treatment = _row(
@@ -661,10 +675,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
     duplicate["run_id"] = "loopx-plain-12-r2"
     duplicate["observed_at"] = "2026-08-18T00:11:00+00:00"
     rows.append(duplicate)
-    board = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )
+    board = _four_arm_board(rows)
     contrast = board["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert contrast["reason_codes"] == ["cell_has_ambiguous_score_countable_runs"]
@@ -674,10 +685,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
     rows = _four_arm_rows()
     rows[3]["comparison_anchor_run_id"] = "goal-plain-12"
     rows[3]["runner_revision"] = "different-revision"
-    board = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )
+    board = _four_arm_board(rows)
     contrast = board["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert contrast["reason_codes"] == [
@@ -694,10 +702,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
         "revision": "different-revision",
     }
     rows[3]["metrics"]["feature_pass"]["total"] = 67
-    board = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )
+    board = _four_arm_board(rows)
     contrast = board["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert contrast["reason_codes"] == [
@@ -709,10 +714,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
     shared_runtime = rows[1]["orchestrator_runtime"]
     rows[0]["orchestrator_runtime"] = shared_runtime
     rows[2]["orchestrator_runtime"] = shared_runtime
-    board = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )
+    board = _four_arm_board(rows)
     contrast = board["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert contrast["reason_codes"] == ["factor_runtime_cohorts_not_distinct"]
@@ -730,16 +732,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
 
 def test_locked_jsonl_upsert_updates_one_stable_run_row(tmp_path: Path) -> None:
     ledger = tmp_path / "experiment-board.jsonl"
-    running = _baseline(
-        status="running",
-        metrics={},
-        countability={
-            "integrity_qualified": False,
-            "official_result_present": False,
-            "score_countable": False,
-        },
-        insight={"status": "pending"},
-    )
+    running = _uncounted_running_baseline()
     first = upsert_benchmark_experiment_board_row(ledger, running)
     second = upsert_benchmark_experiment_board_row(
         ledger, _baseline(arm_id="corrected-native-goal")
@@ -774,16 +767,7 @@ def test_upsert_rejects_stale_transition_after_terminal_state(tmp_path: Path) ->
     ledger = tmp_path / "experiment-board.jsonl"
     upsert_benchmark_experiment_board_row(ledger, _baseline())
 
-    stale_running = _baseline(
-        status="running",
-        metrics={},
-        countability={
-            "integrity_qualified": False,
-            "official_result_present": False,
-            "score_countable": False,
-        },
-        insight={"status": "pending"},
-    )
+    stale_running = _uncounted_running_baseline()
     with pytest.raises(ValueError, match="cannot move from completed to running"):
         upsert_benchmark_experiment_board_row(ledger, stale_running)
 
@@ -1223,3 +1207,283 @@ def test_capability_show_teaches_agents_to_use_the_board() -> None:
     assert "experiment-board-reconcile" in usage["board_commands"]["reconcile"]
     assert "## Agent Usage" in rendered
     assert "read_experiment_board_before_launch_or_case_selection" in rendered
+
+
+def test_experiment_board_reexport_identity_parity() -> None:
+    import loopx.capabilities.benchmark_toolkit as toolkit
+    from loopx.capabilities.benchmark_toolkit import (
+        experiment_board,
+        experiment_identity,
+        public_trajectory,
+        runtime_observation,
+    )
+
+    identity_symbols = (
+        "_INSIGHT_STATUSES",
+        "_as_map",
+        "_as_list",
+        "_strip_domain_state_key",
+        "_reject_unknown_fields",
+        "_optional_token",
+        "_artifact_ref",
+        "_finite_number",
+        "_non_negative_int",
+        "_timestamp",
+        "_metric_map",
+        "_countability",
+        "_insight",
+        "_orchestrator_runtime",
+        "_orchestrator_runtime_key",
+    )
+    for name in identity_symbols:
+        assert getattr(experiment_board, name) is getattr(experiment_identity, name), name
+
+    runtime_symbols = (
+        "BenchmarkExperimentBoardValidationError",
+        "_RUN_STATUSES",
+        "_RUN_STATUS_TRANSITIONS",
+        "_TERMINAL_RUN_STATUSES",
+        "benchmark_run_status_is_terminal",
+        "_validate_benchmark_run_status_transition",
+        "_benchmark_experiment_board_observed_at",
+        "_advance_reconciled_benchmark_experiment_board_row",
+        "_select_reconciled_benchmark_experiment_board_row",
+    )
+    for name in runtime_symbols:
+        assert getattr(experiment_board, name) is getattr(runtime_observation, name), name
+
+    markdown_symbols = (
+        "_format_metric",
+        "_format_orchestrator_runtime",
+        "_join_codes",
+        "_render_table_section",
+        "render_benchmark_experiment_board_markdown",
+    )
+    for name in markdown_symbols:
+        assert getattr(experiment_board, name) is getattr(public_trajectory, name), name
+
+    assert (
+        toolkit.BenchmarkExperimentBoardValidationError
+        is runtime_observation.BenchmarkExperimentBoardValidationError
+    )
+    assert (
+        toolkit.render_benchmark_experiment_board_markdown
+        is public_trajectory.render_benchmark_experiment_board_markdown
+    )
+
+
+def test_moved_experiment_identity_field_validators_characterization() -> None:
+    from types import MappingProxyType
+
+    from loopx.capabilities.benchmark_toolkit import experiment_identity as ei
+
+    assert ei._as_map(MappingProxyType({"a": 1})) == {"a": 1}
+    assert ei._as_map("not-a-map") == {}
+    assert ei._as_list(["x", 1]) == ["x", 1]
+    assert ei._as_list("not-a-list") == []
+
+    original = {"run_id": "run-1", "domain_state_key": {"run_id": "run-1"}}
+    stripped = ei._strip_domain_state_key(original)
+    assert stripped == {"run_id": "run-1"}
+    assert "domain_state_key" in original
+
+    ei._reject_unknown_fields({"a": 1}, allowed={"a", "b"}, field="row")
+    with pytest.raises(ValueError, match="row contains unsupported fields: extra"):
+        ei._reject_unknown_fields({"a": 1, "extra": 2}, allowed={"a"}, field="row")
+
+    assert ei._optional_token(None, field="version") is None
+    assert ei._optional_token("", field="version") is None
+    with pytest.raises(ValueError, match="compact public-safe token"):
+        ei._optional_token("  ", field="version")
+    assert ei._optional_token(" v1.0 ", field="version") == "v1.0"
+    assert ei._artifact_ref("case-1.json", field="artifact_ref") == "case-1.json"
+    with pytest.raises(ValueError, match="compact public-safe token"):
+        ei._artifact_ref("dir/case-1.json", field="artifact_ref")
+
+    assert ei._finite_number(3, field="val", non_negative=True) == 3
+    with pytest.raises(TypeError, match="val must be numeric"):
+        ei._finite_number(True, field="val")
+    with pytest.raises(ValueError, match="val must be finite"):
+        ei._finite_number(float("inf"), field="val")
+    with pytest.raises(ValueError, match="val must be non-negative"):
+        ei._finite_number(-1, field="val", non_negative=True)
+
+    assert ei._non_negative_int(0, field="attempt") == 0
+    with pytest.raises(ValueError, match="attempt must be a non-negative integer"):
+        ei._non_negative_int(True, field="attempt")
+    with pytest.raises(ValueError, match="attempt must be a non-negative integer"):
+        ei._non_negative_int(-1, field="attempt")
+
+    assert ei._timestamp("2026-08-18T00:00:00+00:00", field="observed_at") == (
+        "2026-08-18T00:00:00+00:00"
+    )
+    with pytest.raises(ValueError, match="observed_at must be an ISO-8601 timestamp"):
+        ei._timestamp("not-a-ts", field="observed_at")
+    with pytest.raises(ValueError, match="observed_at must include a timezone"):
+        ei._timestamp("2026-08-18T00:00:00", field="observed_at")
+
+    metrics = ei._metric_map(
+        {
+            "zeta": {"value": 2, "total": 4, "unit": "cases", "higher_is_better": True},
+            "alpha": {"value": 1},
+        }
+    )
+    assert list(metrics) == ["alpha", "zeta"]
+    with pytest.raises(ValueError, match="at most 16 entries"):
+        ei._metric_map({f"m{i}": {"value": i} for i in range(17)})
+    with pytest.raises(ValueError, match="metrics.alpha.value is required"):
+        ei._metric_map({"alpha": {}})
+    with pytest.raises(ValueError, match="higher_is_better must be boolean"):
+        ei._metric_map({"alpha": {"value": 1, "higher_is_better": "yes"}})
+
+    assert ei._countability(
+        {
+            "score_countable": True,
+            "integrity_qualified": True,
+            "official_result_present": True,
+        }
+    ) == {
+        "integrity_qualified": True,
+        "official_result_present": True,
+        "score_countable": True,
+    }
+    with pytest.raises(TypeError, match="countability.score_countable must be boolean"):
+        ei._countability(
+            {
+                "integrity_qualified": True,
+                "official_result_present": True,
+                "score_countable": "yes",
+            }
+        )
+
+    assert ei._insight(None) == {"status": "pending"}
+    assert ei._insight({"status": "complete", "artifact_ref": "note.json"}) == {
+        "status": "complete",
+        "artifact_ref": "note.json",
+    }
+    with pytest.raises(ValueError, match="insight.status is unsupported"):
+        ei._insight({"status": "bogus"})
+
+    assert ei._orchestrator_runtime({}) is None
+    runtime = ei._orchestrator_runtime(
+        {"provider_id": "loopx", "version": "0.5.2", "revision": "abc123"}
+    )
+    assert runtime == {"provider_id": "loopx", "revision": "abc123", "version": "0.5.2"}
+    assert ei._orchestrator_runtime_key({}) == "none"
+    assert ei._orchestrator_runtime_key({"orchestrator_runtime": runtime}) == (
+        "loopx@0.5.2@abc123"
+    )
+
+
+def test_moved_runtime_observation_lifecycle_and_reconcile_characterization() -> None:
+    from loopx.capabilities.benchmark_toolkit import runtime_observation as ro
+
+    for status in ("completed", "runner_invalid", "cancelled"):
+        assert ro.benchmark_run_status_is_terminal(status) is True
+    for status in ("planned", "running", "unknown", None, 1):
+        assert ro.benchmark_run_status_is_terminal(status) is False
+
+    ro._validate_benchmark_run_status_transition(
+        {"status": "runner_invalid"}, {"status": "completed"}
+    )
+    with pytest.raises(
+        ro.BenchmarkExperimentBoardValidationError,
+        match="cannot move from completed to running",
+    ):
+        ro._validate_benchmark_run_status_transition(
+            {"status": "completed"}, {"status": "running"}
+        )
+
+    running = normalize_benchmark_experiment_board_row(
+        _running_baseline(observed_at="2026-08-18T00:10:00+00:00")
+    )
+    completed = normalize_benchmark_experiment_board_row(
+        _baseline(observed_at="2026-08-18T00:20:00+00:00")
+    )
+    assert ro._benchmark_experiment_board_observed_at(running).year == 2026
+
+    assert ro._advance_reconciled_benchmark_experiment_board_row(running, running) == (
+        running,
+        False,
+    )
+    older_completed = normalize_benchmark_experiment_board_row(
+        _baseline(observed_at="2026-08-18T00:05:00+00:00")
+    )
+    assert ro._advance_reconciled_benchmark_experiment_board_row(
+        completed, older_completed
+    ) == (completed, True)
+
+    same_ts_other = normalize_benchmark_experiment_board_row(
+        _running_baseline(observed_at="2026-08-18T00:10:00+00:00", arm_id="alt-arm")
+    )
+    with pytest.raises(ValueError, match="same observed_at timestamp"):
+        ro._advance_reconciled_benchmark_experiment_board_row(running, same_ts_other)
+
+    cancelled = normalize_benchmark_experiment_board_row(
+        _running_baseline(status="cancelled", observed_at="2026-08-18T00:30:00+00:00")
+    )
+    with pytest.raises(ValueError, match="conflicting terminal states"):
+        ro._advance_reconciled_benchmark_experiment_board_row(completed, cancelled)
+
+    with pytest.raises(ValueError, match="requires source rows"):
+        ro._select_reconciled_benchmark_experiment_board_row(None, [])
+    with pytest.raises(ValueError, match="requires source rows"):
+        ro.reconcile_normalized_benchmark_experiment_board_rows([running], [])
+
+    new_case = normalize_benchmark_experiment_board_row(
+        _baseline(case_id="case-99", run_id="run-99", observed_at="2026-08-18T00:25:00+00:00")
+    )
+    merged, counts = ro.reconcile_normalized_benchmark_experiment_board_rows(
+        [running], [completed, new_case]
+    )
+    assert [row["case_id"] for row in merged] == ["case-12", "case-99"]
+    assert merged[0]["status"] == "completed"
+    assert counts == {
+        "source_row_count": 2,
+        "candidate_run_count": 2,
+        "inserted": 1,
+        "updated": 1,
+        "unchanged": 0,
+        "stale_skipped": 0,
+    }
+
+
+def test_moved_public_trajectory_markdown_rendering_characterization() -> None:
+    from loopx.capabilities.benchmark_toolkit import public_trajectory as pt
+
+    assert pt._format_metric(None) == "n/a"
+    assert pt._format_metric({}) == "n/a"
+    assert pt._format_metric({"value": 3}) == "3"
+    assert pt._format_metric({"value": 3, "total": 10}) == "3/10"
+
+    assert pt._format_orchestrator_runtime(None) == "n/a"
+    assert pt._format_orchestrator_runtime(
+        {"provider_id": "loopx", "revision": "0123456789abcdef"}
+    ) == "loopx:0123456789ab"
+    assert pt._format_orchestrator_runtime(
+        {"provider_id": "loopx", "version": "1.2", "revision": "0123456789abcdef"}
+    ) == "loopx@1.2:0123456789ab"
+
+    assert pt._join_codes([]) == "none"
+    assert pt._join_codes("not-a-list") == "none"
+    assert pt._join_codes(["a", "b"]) == "a, b"
+
+    empty_table = pt._render_table_section("Empty", ["ColA", "ColB"], ["---", "---"], [])
+    assert empty_table[-1] == "| n/a | n/a |"
+
+    empty_rendered = pt.render_benchmark_experiment_board_markdown(
+        build_benchmark_experiment_board([])
+    )
+    assert "- Runs: `0`" in empty_rendered
+    assert "- next: `upsert_first_run_row`" in empty_rendered
+
+    four_arm_rendered = pt.render_benchmark_experiment_board_markdown(
+        build_benchmark_experiment_board(
+            _four_arm_rows(), four_arm_contract=_four_arm_contract()
+        )
+    )
+    assert "pp |" in four_arm_rendered
+    assert "## Runs" in four_arm_rendered
+    assert "## Comparisons" in four_arm_rendered
+    assert "## Factorial Contrasts" in four_arm_rendered
+    assert "## Agent Lifecycle" in four_arm_rendered

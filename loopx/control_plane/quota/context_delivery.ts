@@ -12,6 +12,8 @@ import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
 
 const VERSION = "context_delivery_v1";
 const MAX_ANCESTRY = 32;
+const UNREAD_INDEX_PATH = ["context_details", "unread_context_index"];
+export const SUPPORTING_INDEX_HEADER_FIELDS = ["source", "coverage_confirmed", "read_before_dependent_work"] as const;
 type Path = (string | number)[];
 type Split = {fresh: JsonObject; valid: boolean};
 const clone = <T>(value: T): T => structuredClone(value);
@@ -38,7 +40,8 @@ export function compactTodoContextSource(content: JsonObject): JsonObject {
   }
   const authority = jsonObject(content.authority_read);
   const model = jsonObject(authority?.todo_read_model);
-  if (model?.schema_version === COORDINATION_STATE_CONTRACT.todo_read_record.schema_version
+  if (model && (model.schema_version === COORDINATION_STATE_CONTRACT.todo_read_record.schema_version
+      || model.schema_version === COORDINATION_STATE_CONTRACT.todo_domain_record.schema_version)
       && Array.isArray(model.contract_fields)
       && model.contract_fields.every(field => typeof field === "string")) {
     const {contract_fields: _dictionary, ...metadata} = model;
@@ -359,7 +362,7 @@ function groupCurrentValues(delta: Exclude<Delta, {value: unknown} | {from: Path
 }
 
 type SourceComparison = {identity: ReturnType<typeof contextSourceIdentity>;
-  before: Path; after: Path; values?: ProjectionSourceValues};
+  before: Path; after: Path; immutableSource: JsonObject; values?: ProjectionSourceValues};
 
 function changeTree(before: unknown, after: unknown, forced: Path[], preserveFileNumbers = false,
     source?: SourceComparison): Delta | null {
@@ -370,8 +373,15 @@ function changeTree(before: unknown, after: unknown, forced: Path[], preserveFil
   const copy = <T>(value: T): T => source?.values ? value : clone(value);
   const literal = (value: unknown, path: Path): Delta => {
     const result = {value: copy(value)};
-    if (source?.values && typeof value === "number")
-      source.values.set(result, new Map([["value", [...source.after, ...path]]]));
+    if (source?.values && typeof value === "number") {
+      // A staged view can place a number at a new path. The bridge can copy
+      // from that path only when it already holds the value in the capture.
+      const originalPath = [...source.after, ...path];
+      const captured = originalPath.reduce<unknown>((node, key) =>
+        node !== null && typeof node === "object" && Object.hasOwn(node, key)
+          ? (node as Record<string | number, unknown>)[key] : undefined, source.immutableSource);
+      if (Object.is(captured, value)) source.values.set(result, new Map([["value", originalPath]]));
+    }
     return result;
   };
   const identity = (value: unknown, path: Path, side: "before" | "after"): string => source
@@ -589,16 +599,33 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
   return publish(request, encodeContextDelivery(request, legacyQuotaFields, values), values);
 }
 
-/** Progressive file deltas expose current discovery even without a retained model baseline. */
+export function supportingIndexSource(details: JsonObject | undefined): JsonObject | undefined {
+  const index = jsonObject(details?.unread_context_index);
+  const source = jsonObject(index?.source);
+  if (index && Object.keys(index).every(key =>
+    ["source", "coverage_confirmed", "read_before_dependent_work", "pointers", "source_blocks"].includes(key))
+    && (index.source_blocks === undefined || Array.isArray(index.source_blocks)
+      && index.source_blocks.every(pointer => typeof pointer === "string"))
+    && index.coverage_confirmed === false && index.read_before_dependent_work === true
+    && Array.isArray(index.pointers) && index.pointers.every(pointer => typeof pointer === "string")
+    && typeof source?.path === "string" && typeof source.sha256 === "string"
+    && typeof details?.instruction === "string" && details.instruction.length > 0) return source;
+  return undefined;
+}
+
+/** File deltas always expose the current supporting-material route. The exact
+ * pointer list can use ordinary delta encoding and the current recovery file. */
 export function fileNavigationPaths(context: JsonObject): Path[] {
   const details = jsonObject(context.context_details);
-  return details && Object.hasOwn(details, "unread_context_index") ? [["context_details", "unread_context_index"]] : [];
+  if (!details || !Object.hasOwn(details, "unread_context_index")) return [];
+  if (!supportingIndexSource(details)) return [UNREAD_INDEX_PATH];
+  return SUPPORTING_INDEX_HEADER_FIELDS.map(field => [...UNREAD_INDEX_PATH, field]);
 }
 
 /** Shared encoding within one presentation transaction; callers publish once
  * against their original source so numeric facts never round-trip through JS. */
 export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: readonly string[],
-    values: ProjectionSourceValues, fileNavigation: Path[] = []): JsonObject {
+    values: ProjectionSourceValues, fileNavigation: Path[] = [], immutableSource = request): JsonObject {
   const context = requireJsonObject(request.context, "current projection");
   const identity = contextSourceIdentity(request, request.source_number_tokens);
   const surface = surfaceOf(request.surface ?? "work_context"), target = targetBinding(request, context, surface);
@@ -626,13 +653,15 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
   // The presentation owner may require navigation without opening the base.
   // This does not turn file continuity into confirmed model delivery.
   const changes = changeTree(prior, context, fileBacked ? fileNavigation : after.paths, fileBacked,
-    {identity, before: ["baseline", "context"], after: ["context"],
+    {identity, before: ["baseline", "context"], after: ["context"], immutableSource,
       ...(request.source_edits === true ? {values} : {})});
   const delta: JsonObject = {schema_version: VERSION, mode: "delta", target, base: binding,
     ancestry: Number(depth) + 1, changes,
     ...(fileBacked ? {continuity_basis: "captured_file"} : assumed ? {continuity_basis: "native_hook_assumption"} : {}),
     instruction: fileBacked ? "This is an exact difference between saved files, not proof of retained model context. "
       + "Use the baseline file for inherited fields or select necessary facts directly from the current full file. "
+      + (fileNavigation.length > 1 ? "For supporting pointers, add "
+        + "--select /context_details/unread_context_index to recovery.command. " : "")
       + "Choose the relevant changes and details; you need not read the entire baseline or delta. "
       + "Unchanged fields, including controls, are inherited from the verified baseline file; all current constraints remain binding. "
       + "Before dependent work recover any missing necessary facts from the current file. This view grants no authority. "
@@ -688,20 +717,21 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
     const before = freshPaths(context, surface, legacyQuotaFields, base), after = freshPaths(currentContext, surface, legacyQuotaFields, target);
     if (!fileBacked && (!before.valid || !after.valid)) return fallback();
     const currentChanges = (paths: Path[]) => changeTree(context, currentContext, paths, fileBacked,
-      {identity, before: ["baseline", "context"], after: ["current", "context"],
+      {identity, before: ["baseline", "context"], after: ["current", "context"], immutableSource: request,
         ...(request.source_edits === true ? {values} : {})});
     const wireIdentity = contextProjectionIdentity(request, {changes: delivery.changes}, request.source_number_tokens, values);
     const matches = (changes: ReturnType<typeof changeTree>) =>
       contextProjectionIdentity(request, {changes}, request.source_number_tokens, values) === wireIdentity;
     const navigation = fileBacked ? fileNavigationPaths(currentContext) : [];
-    let expected = currentChanges(fileBacked ? navigation : after.paths);
-    if (!matches(expected)) {
-      // The ordinary codec may encode the same file without progressive
-      // navigation. Verify that exact encoding too; never apply caller edits.
-      if (!navigation.length) return fallback();
-      expected = currentChanges([]);
-      if (!matches(expected)) return fallback();
+    const encodings = [fileBacked ? navigation : after.paths];
+    if (navigation.length > 1) encodings.push([UNREAD_INDEX_PATH]); // Earlier progressive captures.
+    if (navigation.length) encodings.push([]); // Ordinary file codec without progressive navigation.
+    let expected: ReturnType<typeof currentChanges> | undefined;
+    for (const paths of encodings) {
+      const changes = currentChanges(paths);
+      if (matches(changes)) { expected = changes; break; }
     }
+    if (expected === undefined) return fallback();
     const result = applyTree(context, expected);
     if (!equal(result, currentContext)) return fallback();
     return publish(request, {...copy(delivery), context: copy(currentContext)}, values);

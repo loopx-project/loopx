@@ -11,6 +11,7 @@ export async function writeDashboardBrowserCoverage(entries, { repoRoot, dashboa
   const { createContext } = require("istanbul-lib-report");
   const reports = require("istanbul-reports");
   const coverage = createCoverageMap({});
+  const dashboardSrcPrefix = `${relative(repoRoot, dashboardDir).split(sep).join("/")}/src/`;
   for (const entry of entries) {
     const pathname = new URL(entry.url).pathname;
     if (!pathname.startsWith("/src/") || !entry.source) continue;
@@ -21,7 +22,7 @@ export async function writeDashboardBrowserCoverage(entries, { repoRoot, dashboa
     const mapped = converter.toIstanbul();
     for (const [path, fileCoverage] of Object.entries(mapped)) {
       const localPath = relative(repoRoot, path).split(sep).join("/");
-      if (localPath.startsWith("apps/presentation/dashboard/src/")) {
+      if (localPath.startsWith(dashboardSrcPrefix)) {
         coverage.addFileCoverage({ ...fileCoverage, path: localPath });
       }
     }

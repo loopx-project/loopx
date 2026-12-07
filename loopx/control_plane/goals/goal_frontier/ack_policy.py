@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, TypeGuard, cast
 
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from ...todos.contract import (
     TODO_TASK_CLASS_ADVANCEMENT,
@@ -21,6 +21,7 @@ from ...work_items.progress_observation import (
     required_semantic_outcomes,
 )
 from ...work_items.autonomous_replan_obligation import ensure_replan_novelty_policy
+from ...work_items.replan_semantics_codec import receipt_bound_successor_review
 from .long_todo_chain import (
     LONG_TODO_CHAIN_TRIGGER,
     long_todo_chain_successor_checkpoints,
@@ -44,14 +45,13 @@ def autonomous_replan_ack_satisfies_obligation(
     replan_obligation: dict[str, Any] | None,
     acceptance_gaps: list[dict[str, Any]] | None,
     todo_succession_gap_open: bool = False,
-    stride_strategy: str = "off",
 ) -> bool:
     """Reject ACKs that miss the obligation's typed semantic outcome."""
 
     if not autonomous_replan_ack_has_frontier_delta(ack):
         return False
     if ack.get("source") == "todo_replan_successor_transition" and not replan_successor_transition_allowed(
-        replan_obligation or {}, stride_strategy=stride_strategy,
+        replan_obligation or {},
     ):
         return False
     semantic_delta = ack.get("semantic_delta") if isinstance(ack, dict) else {}
@@ -90,7 +90,6 @@ def replan_successor_transition_ack(
     agent_id: str | None,
     replan_obligation: dict[str, Any] | None,
     agent_todo_items: Iterable[dict[str, Any]] | None = None,
-    stride_strategy: str = "off",
 ) -> dict[str, Any] | None:
     """Project an exact runnable-successor Todo as the replan receipt.
 
@@ -168,7 +167,7 @@ def replan_successor_transition_ack(
     if successor_binding is None:
         return None
     if not replan_successor_transition_allowed(
-        replan_obligation or {}, stride_strategy=stride_strategy,
+        replan_obligation or {},
     ):
         return None
     if trigger_checkpoints is None:
@@ -204,6 +203,27 @@ def replan_successor_transition_ack(
     if frontier_identity:
         ack["frontier_identity"] = frontier_identity
     return ack
+
+
+def receipt_bound_delegation_successor_candidate(
+    *, review: Mapping[str, Any] | None, obligation_id: str | None,
+    agent_id: str | None, agent_todo_summary: dict[str, Any] | None,
+    agent_todo_items: Iterable[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Qualify the original delegation review using current canonical work."""
+    if review is None or not review.get("frontier_revision") or not obligation_id:
+        return None
+    candidates = [item for item in agent_todo_items or ()
+                  if item.get("replan_obligation_id") == obligation_id]
+    if not candidates:
+        return None
+    obligation = receipt_bound_successor_review(obligation_id=obligation_id, agent_id=agent_id, review=review)
+    if obligation is None:
+        return None
+    ack = replan_successor_transition_ack(
+        agent_todo_summary, agent_id=agent_id, replan_obligation=obligation, agent_todo_items=candidates,
+    )
+    return {"obligation": obligation, "ack": ack} if ack else None
 
 
 def attach_rejected_replan_feedback(

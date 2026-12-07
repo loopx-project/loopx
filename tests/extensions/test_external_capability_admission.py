@@ -316,33 +316,23 @@ def test_manifest_rejects_unbounded_transition_contract_authority(
         )
 
 
-def test_manifest_rejects_external_write_without_todo_contract(
+@pytest.mark.parametrize(
+    ("effect_class", "error"),
+    [("external_write", "requires todo_contract"), ("unknown_effect", "effect_class must be one of")],
+)
+def test_manifest_rejects_invalid_external_effect(
     tmp_path: Path,
+    effect_class: str,
+    error: str,
 ) -> None:
     provider = _provider(tmp_path / "provider")
     profile = _profile(tmp_path / "profile.json")
     profile.write_text(
-        profile.read_text(encoding="utf-8").replace("read_only", "external_write"),
+        profile.read_text(encoding="utf-8").replace("read_only", effect_class),
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="requires todo_contract"):
-        load_extension_manifest(
-            _manifest(tmp_path / "extension.toml", provider=provider)
-        )
-
-
-def test_manifest_rejects_unknown_external_capability_effect_class(
-    tmp_path: Path,
-) -> None:
-    provider = _provider(tmp_path / "provider")
-    profile = _profile(tmp_path / "profile.json")
-    profile.write_text(
-        profile.read_text(encoding="utf-8").replace("read_only", "unknown_effect"),
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="effect_class must be one of"):
+    with pytest.raises(ValueError, match=error):
         load_extension_manifest(
             _manifest(tmp_path / "extension.toml", provider=provider)
         )
@@ -387,6 +377,17 @@ def test_read_only_external_capability_is_bound_to_goal_not_turn(
     }
 
 
+def _bind_observer(registry_path, state_file):
+    return bind_external_capability_to_goal(
+        registry_path=registry_path,
+        state_file=state_file,
+        goal_id="fixture-goal",
+        capability_id="fixture-requirement-delivery",
+        operations=["observe"],
+        execute=True,
+    )
+
+
 def test_goal_binding_preview_execute_and_idempotent_readback(tmp_path: Path) -> None:
     state_file = _installed_extension(tmp_path)
     registry_path = _registry(tmp_path / "registry.json")
@@ -407,22 +408,8 @@ def test_goal_binding_preview_execute_and_idempotent_readback(tmp_path: Path) ->
     assert preview["quota_spent"] is False
     assert registry_path.read_text(encoding="utf-8") == original
 
-    written = bind_external_capability_to_goal(
-        registry_path=registry_path,
-        state_file=state_file,
-        goal_id="fixture-goal",
-        capability_id="fixture-requirement-delivery",
-        operations=["observe"],
-        execute=True,
-    )
-    repeated = bind_external_capability_to_goal(
-        registry_path=registry_path,
-        state_file=state_file,
-        goal_id="fixture-goal",
-        capability_id="fixture-requirement-delivery",
-        operations=["observe"],
-        execute=True,
-    )
+    written = _bind_observer(registry_path, state_file)
+    repeated = _bind_observer(registry_path, state_file)
     stored = load_goal_external_capability_binding(
         registry_path=registry_path,
         goal_id="fixture-goal",
@@ -440,14 +427,7 @@ def test_goal_binding_preview_execute_and_idempotent_readback(tmp_path: Path) ->
 def test_external_capability_resolves_durable_goal_binding(tmp_path: Path) -> None:
     state_file = _installed_extension(tmp_path)
     registry_path = _registry(tmp_path / "registry.json")
-    bind_external_capability_to_goal(
-        registry_path=registry_path,
-        state_file=state_file,
-        goal_id="fixture-goal",
-        capability_id="fixture-requirement-delivery",
-        operations=["observe"],
-        execute=True,
-    )
+    _bind_observer(registry_path, state_file)
 
     executed = invoke_external_capability(
         state_file=state_file,
@@ -469,14 +449,7 @@ def test_durable_goal_binding_fails_closed_after_provider_revision_drift(
 ) -> None:
     state_file = _installed_extension(tmp_path)
     registry_path = _registry(tmp_path / "registry.json")
-    bind_external_capability_to_goal(
-        registry_path=registry_path,
-        state_file=state_file,
-        goal_id="fixture-goal",
-        capability_id="fixture-requirement-delivery",
-        operations=["observe"],
-        execute=True,
-    )
+    _bind_observer(registry_path, state_file)
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
     registry["goals"][0]["external_capability_bindings"][0]["provider"]["revision"] = (
         "sha256:stale-provider-revision"
@@ -508,14 +481,7 @@ def test_durable_goal_binding_rejects_cross_goal_lineage(
 ) -> None:
     state_file = _installed_extension(tmp_path)
     registry_path = _registry(tmp_path / "registry.json")
-    bind_external_capability_to_goal(
-        registry_path=registry_path,
-        state_file=state_file,
-        goal_id="fixture-goal",
-        capability_id="fixture-requirement-delivery",
-        operations=["observe"],
-        execute=True,
-    )
+    _bind_observer(registry_path, state_file)
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
     binding = registry["goals"][0]["external_capability_bindings"][0]
     if requested_goal_id == "fixture-goal":

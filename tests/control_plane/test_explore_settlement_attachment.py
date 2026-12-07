@@ -70,9 +70,9 @@ def test_real_cli_settlement_exposes_optional_attachment(tmp_path, monkeypatch, 
     writeback = plan["ordered_steps"][1]
     assert writeback["optional_attachments"][0]["required"] is False
     assert "--explore-result-json" not in writeback["command_template"]
-    rc, compact = _run_cli(path, runtime, *command, "--turn-envelope", cwd=project)
+    rc, compact = _run_cli(path, runtime, *command, cwd=project)
     assert rc == 0, compact
-    assert compact["writeback"]["settlement_plan"] == plan
+    assert compact["interaction_contract"]["cli_channel"]["settlement_plan"] == plan
     rc, completed = _run_cli(path, runtime, "todo", "complete", *binding,
                             "--evidence", "Synthetic deliverable validated", "--no-follow-up", cwd=project)
     assert rc != 0 and completed["settlement_blocked_completion"], completed
@@ -80,7 +80,7 @@ def test_real_cli_settlement_exposes_optional_attachment(tmp_path, monkeypatch, 
     # affordance; evidence attachment never bypasses the ordinary receipt gate.
     def plans(value):
         if isinstance(value, dict):
-            if value.get("schema_version") == "quota_settlement_plan_v1":
+            if value.get("schema_version") in {"quota_settlement_plan_v1", "quota_settlement_plan_v2"}:
                 yield value
             for child in value.values():
                 yield from plans(child)
@@ -483,14 +483,17 @@ def test_ordinary_cli_settlement_without_evidence_does_not_create_graph(tmp_path
     assert rc == 0, guard
     steps = guard["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"]
     assert steps[1]["optional_attachments"][0]["required"] is False
+    assert steps[2]["owner"] == "runtime" and "command_template" not in steps[2]
     command = steps[1]["command_template"].replace("<validated_progress>", "validated_change").replace(
         "<scale>", "single_surface").replace("<outcome>", "outcome_progress")
-    rc, refreshed = _run_generated_cli(command + " --progress-result-class advanced"
+    refresh_cmd = (command + " --progress-result-class advanced"
         " --progress-evidence-id validation:ordinary-result --delivery-boundary in_flight_continuation"
-        " --no-global-sync --suppress-external-sinks", registry_path=path)
-    assert rc == 0, refreshed
-    rc, spent = _run_generated_cli(steps[2]["command_template"], registry_path=path)
-    assert rc == 0, spent
+        " --no-global-sync --suppress-external-sinks")
+    rc, refreshed = _run_generated_cli(refresh_cmd, registry_path=path)
+    assert rc == 0 and refreshed["settlement_progress"]["state"] == "settled", refreshed
+    assert refreshed["settlement_result"]["ok"] is True
+    rc, replayed = _run_generated_cli(refresh_cmd, registry_path=path)
+    assert rc == 0 and replayed["idempotent_replay"] is True, replayed
     assert _spend_run_count(runtime) == 1
     assert not explore_result_log_path(runtime, GOAL_ID).exists()
 
@@ -501,3 +504,60 @@ def test_turn_recovers_committed_yardstick_after_disable(tmp_path, monkeypatch, 
     test_turn_recovers_requested_delivery_from_original_run(
         tmp_path, monkeypatch, provider, "progress", "turn", with_yardstick=True,
     )
+
+
+def test_explore_result_writeback_chains_share_one_effect_runtime_scope(tmp_path, monkeypatch):
+    from loopx.capabilities.explore import result_writeback
+    from loopx.control_plane import effect_runtime
+    from tests.control_plane.test_explore_result_writeback import ATTACHMENT, payload
+
+    (tmp_path / "finding").mkdir()
+    (tmp_path / "delivery").mkdir()
+    args_a = fixture(tmp_path / "finding")
+    args_b = fixture(tmp_path / "delivery")
+    fingerprints = []
+    rpc_calls = []
+    orig_fp = effect_runtime._runtime_fingerprint
+    orig_rpc = effect_runtime.effect_runtime_result
+
+    def spy_fp():
+        value = orig_fp()
+        fingerprints.append(value)
+        return value
+
+    def spy_rpc(method, *args, **kwargs):
+        rpc_calls.append(method)
+        return orig_rpc(method, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(result_writeback, "effect_runtime_result", spy_rpc)
+
+    finding = result_writeback.record_work_finding(deepcopy(ATTACHMENT), **args_a)
+    assert finding["ok"] is True
+    assert len(fingerprints) == 1
+    assert len(rpc_calls) >= 2
+
+    before_norm = len(rpc_calls)
+    shorthand = {
+        "schema_version": "explore_result_attachment_v0",
+        "node_id": ATTACHMENT["node_id"],
+        "input_revision": "fixture-v2",
+        "observation": "Follow-up bound observation.",
+        "interpretation": "Still bounded by the recorded scope.",
+        "status": "refuted",
+        "evidence_refs": ["validation:counterexample-2"],
+    }
+    scope_ctx = {
+        **{k: v for k, v in args_a.items() if k != "runtime_root"},
+        "runtime_root_override": str(args_a["runtime_root"]),
+    }
+    normalized = result_writeback.normalize_result_attachment(shorthand, scope_context=scope_ctx)
+    assert normalized["question"] == ATTACHMENT["question"]
+    assert len(fingerprints) == 2
+    assert len(rpc_calls) - before_norm >= 1
+
+    before_delivery = len(rpc_calls)
+    delivered = result_writeback.deliver_result_attachment(payload=payload(), **args_b)
+    assert delivered["ok"] is True
+    assert len(fingerprints) == 3
+    assert len(rpc_calls) - before_delivery >= 2

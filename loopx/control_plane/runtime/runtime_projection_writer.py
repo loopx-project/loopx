@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from ...file_lock import exclusive_run_index_lock
 from ...history import append_run_index_record, load_index, reserve_unique_run_paths
+from .run_artifacts import create_exclusive_markdown
 from .time import now_local_iso
 
 
@@ -88,10 +89,7 @@ def write_compact_runtime_projection(
             json.dumps(record, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        markdown_path.write_text(
-            markdown_renderer(record) + "\n",
-            encoding="utf-8",
-        )
+        create_exclusive_markdown(markdown_path, markdown_renderer(record) + "\n")
         append_run_index_record(index_path, index_record)
 
         rows, _ = load_index(index_path)

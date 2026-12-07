@@ -10,6 +10,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateBilingualBlog } from "./blog-bilingual-index-smoke.mjs";
 import { scanPublicBoundary } from "./export-frontstage-share-bundle.mjs";
+import { legacyDashboardPath } from "./legacy-dashboard-paths.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = resolve("/tmp", "loopx-frontstage-share-bundle-smoke");
@@ -226,11 +227,11 @@ run(process.execPath, [resolve(repoRoot, "examples/export-frontstage-share-bundl
 if (await readFile(resolve(siteDir, "index.html"), "utf8") !== originalHomepage) throw new Error("case restore replaced the homepage");
 assertExists(resolve(siteDir, "docs/showcases/showcase-catalog.json"));
 const restoredCase = await readFile(resolve(siteDir, "docs/showcases/cases/0619-loopx-self-iteration.en.html"), "utf8");
-if (!restoredCase.includes("https://github.com/huangruiteng/loopx/blob/main/docs/showcases/cases/0619-loopx-self-iteration.md")) {
+if (!restoredCase.includes("https://github.com/loopx-project/loopx/blob/main/docs/showcases/cases/0619-loopx-self-iteration.md")) {
   throw new Error("case narrative source must not point to an unshipped Markdown URL");
 }
 
-const routerSource = await readFile(resolve(repoRoot, "apps/presentation/dashboard/src/router.tsx"), "utf8");
+const routerSource = await readFile(legacyDashboardPath(repoRoot, "src/router.tsx"), "utf8");
 if (!routerSource.includes("basepath:") || !routerSource.includes("import.meta.env.BASE_URL")) {
   throw new Error("dashboard router must derive basepath from Vite BASE_URL for GitHub Pages");
 }

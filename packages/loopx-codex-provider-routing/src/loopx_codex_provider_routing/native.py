@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
@@ -20,7 +19,7 @@ import threading
 import time
 import uuid
 
-from .native_host import HostError, discover
+from .native_host import HostError, discover, policy_node
 
 SCHEMA = "codex_native_accounts_v1"
 OBSERVER_SCHEMA = "codex_native_observer_v1"
@@ -67,10 +66,7 @@ def atomic(path: Path, value: dict) -> None:
 
 
 def policy(request: dict) -> dict:
-    node = shutil.which("node")
-    if not node:
-        raise HostError("node_unavailable")
-    result = subprocess.run([node, "--no-warnings", "--experimental-strip-types",
+    result = subprocess.run([policy_node(), "--no-warnings", "--experimental-strip-types",
                              str(Path(__file__).with_name("native_policy_bridge.ts"))],
                             input=json.dumps(request), capture_output=True, text=True, timeout=10)
     if result.returncode or len(result.stdout) > 131072:
@@ -246,25 +242,31 @@ class NativeAccounts:
         return (revision, slot) if isinstance(revision, str) and revision and isinstance(slot, str) and slot else None
 
     def steward_route(self, *, codex_home: Path, primary: str, pool: list[str], current: str,
-                      primary_capacity: dict | None, blocked_primary: dict | None = None, model: str | None = None) -> dict:
+                      primary_capacity: dict | None, fallback_capacity: dict | None = None,
+                      blocked_primary: dict | None = None, model: str | None = None) -> dict:
         """Observe the existing account owner; never start a second watcher."""
         state = self._load()
         adapter = state.get("adapter")
         if adapter and Path(adapter.get("profile", {}).get("home", "")).resolve() != codex_home.resolve():
             return {"endpoint": None, "blocked_primary": blocked_primary}
-        api_ready = bool(self.api_keys().candidates(model or "")) if state["policy"].get("steward_api_role") == "primary" else False
-        if api_ready:
+        policy_cfg = state.get("policy") or {}
+        role = policy_cfg.get("steward_api_role")
+        api_enabled = role == "primary" or (role != "disabled" and policy_cfg.get("api_fallback") is True)
+        api_ready = bool(self.api_keys().candidates(model or "")) if api_enabled else False
+        if role == "primary" and api_ready:
             return policy({"operation": "steward-route", "now": self.clock(), "primary": primary,
                 "pool": pool, "current": current, "native": self._projection(state), "api_ready": True,
-                "primary_capacity": primary_capacity, "blocked_primary": blocked_primary})
-        if primary_capacity is None:
+                "primary_capacity": primary_capacity, "fallback_capacity": fallback_capacity,
+                "blocked_primary": blocked_primary})
+        if primary == "antigravity" and primary_capacity is None:
             return {"endpoint": None, "blocked_primary": blocked_primary}
-        if state["policy"].get("enabled") is not True or not adapter:
+        if policy_cfg.get("enabled") is not True or not adapter:
             return {"endpoint": None, "blocked_primary": blocked_primary}
         native = self.transport(adapter, "status")
         return policy({"operation": "steward-route", "now": self.clock(),
             "primary": primary, "pool": pool, "current": current,
-            "native": self._projection(state, native), "primary_capacity": primary_capacity,
+            "native": self._projection(state, native), "api_ready": api_ready,
+            "primary_capacity": primary_capacity, "fallback_capacity": fallback_capacity,
             "blocked_primary": blocked_primary})
 
     def model_transport(self, *, codex_home: Path, consumer: str, model: str | None = None) -> dict | None:
@@ -394,8 +396,8 @@ class NativeAccounts:
             if not refresh and not manual_slot and now < (state.get("retry_at") or 0):
                 return self._projection(state)
             if refresh or manual_slot:
-                # A deliberate check/choice starts a new retry budget; healthy
-                # quota alone does not prove that a handoff succeeded.
+                # A deliberate check/choice starts a new retry budget.
+
                 state["failure_count"] = 0
             if "adapter" not in state:
                 # An explicit check/manual choice can connect existing slots

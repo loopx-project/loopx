@@ -7,13 +7,14 @@ existing worker and sandbox; private steward preparation remains distinct.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 from pathlib import Path
 import re
 from typing import Any
 
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...chat_store import _atomic_write_json
+from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
 
@@ -25,6 +26,92 @@ def _registered_goal_identity(goal: dict[str, Any] | None) -> dict[str, Any] | N
             "workspace_path": str(Path(goal["repo"]).resolve()),
             "creation_operation_id": goal.get("creation_operation_id"),
             "registered_agents": registered_agent_ids_for_goal(goal)}
+
+
+def _archive_entry_identity(entry: Path) -> tuple[set[str], set[str], set[str]]:
+    """Inspect Goal identity tokens recorded inside an archived goal directory."""
+    import json
+
+    goal_ids: set[str] = set()
+    instance_ids: set[str] = set()
+    creation_ops: set[str] = set()
+
+    def _record_mapping(obj: object) -> None:
+        if not isinstance(obj, Mapping):
+            return
+        gid = obj.get("goal_id")
+        if isinstance(gid, str) and gid:
+            goal_ids.add(gid)
+        inst = obj.get("goal_instance_id")
+        if isinstance(inst, str) and inst:
+            instance_ids.add(inst)
+        op = obj.get("creation_operation_id")
+        if isinstance(op, str) and op:
+            creation_ops.add(op)
+
+    for json_name in ("goal.json", "archive.json", "manifest.json", "lifecycle.json", "meta.json"):
+        meta_path = entry / json_name
+        if not meta_path.is_file():
+            continue
+        try:
+            _record_mapping(json.loads(meta_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+
+    for jsonl_name in ("closeout-ledger.jsonl", "rollout-event-log.jsonl"):
+        log_path = entry / jsonl_name
+        if not log_path.is_file():
+            continue
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for idx, raw_line in enumerate(handle):
+                    if idx >= 64:
+                        break
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        _record_mapping(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
+
+    return goal_ids, instance_ids, creation_ops
+
+
+def _is_goal_archived(
+    coord_root: Path,
+    *,
+    goal_id: str,
+    goal_instance_id: Any,
+    creation_operation_id: str,
+) -> bool:
+    """Return True when archived-goals holds an archive matching this Goal identity/lifecycle."""
+    archived_root = coord_root / "archived-goals"
+    if not archived_root.is_dir():
+        return False
+    timestamped_re = re.compile(rf"^{re.escape(goal_id)}-\d{{8}}T\d{{6}}Z(?:-\d+)?$")
+    try:
+        entries = sorted(archived_root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return False
+    for entry in entries:
+        is_exact = entry.name == goal_id
+        is_timestamped = entry.is_dir() and timestamped_re.fullmatch(entry.name) is not None
+        if not (is_exact or is_timestamped):
+            continue
+        if not entry.is_dir():
+            return True
+        seen_goal_ids, seen_instance_ids, seen_creation_ops = _archive_entry_identity(entry)
+        if seen_goal_ids and goal_id not in seen_goal_ids:
+            continue
+        if isinstance(goal_instance_id, str) and goal_instance_id and seen_instance_ids and goal_instance_id not in seen_instance_ids:
+            continue
+        if creation_operation_id and seen_creation_ops and creation_operation_id not in seen_creation_ops:
+            continue
+        return True
+    return False
 
 
 class StewardManagedMode:
@@ -43,7 +130,10 @@ class StewardManagedMode:
                 session = self.store.load_session(actor["session_id"])
             else:
                 candidates = self.bindings.local_sessions(binding_id)
-                candidates = [row for row in candidates if row.get("status") != "closed"]
+                candidates = [
+                    row for row in candidates
+                    if row.get("status") != "closed" and not (row.get("steward_context") or {}).get("topic_ref")
+                ]
                 channels = {row.get("channel_id") for row in candidates}
                 if len(channels) != 1 or not candidates:
                     raise ValueError("select the original private steward conversation first")
@@ -65,6 +155,156 @@ class StewardManagedMode:
 
     def _goal(self, goal_id: str) -> dict[str, Any] | None:
         return _registered_goal_identity(load_goal_from_registry(self.controller.registry_path, goal_id))
+
+    def heal_disconnected_goal(
+        self,
+        binding_id: str,
+        *,
+        binding: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Restore a prepared steward-agent-* Goal if it vanished from the global registry."""
+        import json
+        from ...bootstrap import build_goal_entry
+        from ...control_plane.projects.registry_codec import mutate_project_registry
+        from ...control_plane.runtime.time import now_utc
+
+        registry_path = getattr(self.controller, "registry_path", None)
+        if not isinstance(registry_path, Path) or not registry_path.is_file():
+            return False
+        if binding is None:
+            if self.bindings is None:
+                return False
+            binding = next(
+                (row for row in self.bindings.read().get("bindings", []) if isinstance(row, Mapping) and row.get("binding_id") == binding_id),
+                None,
+            )
+        if (
+            not isinstance(binding, Mapping)
+            or binding.get("enabled") is not True
+            or binding.get("context_kind") != "steward"
+            or binding.get("grant") != "portfolio_read"
+        ):
+            return False
+        actor = binding.get("managed_actor")
+        if not isinstance(actor, Mapping):
+            return False
+        goal_id = str(actor.get("goal_id") or "")
+        agent_id = str(actor.get("agent_id") or "")
+        session_id = str(actor.get("session_id") or "")
+        source_ref = str(actor.get("source_ref") or "")
+        creation_operation_id = str(actor.get("creation_operation_id") or "")
+        if (
+            not goal_id
+            or goal_id != f"steward-agent-{binding_id}"
+            or not agent_id
+            or not session_id
+            or not source_ref
+            or creation_operation_id != f"steward-managed:{binding_id}:{source_ref}"
+        ):
+            return False
+        if load_goal_from_registry(registry_path, goal_id) is not None:
+            return False
+        coord_root = getattr(self.controller, "coordination_runtime_root", None)
+        if isinstance(coord_root, Path) and _is_goal_archived(
+            coord_root,
+            goal_id=goal_id,
+            goal_instance_id=actor.get("goal_instance_id"),
+            creation_operation_id=creation_operation_id,
+        ):
+            return False
+        try:
+            session = self._session(binding_id, session_id)
+            workspace = self._workspace(session)
+        except (OSError, ValueError):
+            return False
+        saved = session.get("steward_context")
+        if (
+            not isinstance(saved, Mapping)
+            or session.get("status") == "closed"
+            or session.get("goal_id") != "loopx-manager"
+            or session.get("channel_id") != f"manager.external.native.{binding_id}.{source_ref}"
+            or saved.get("source_ref") != source_ref
+            or any(saved.get(key) != binding.get(key) for key in ("binding_id", "provider_ref", "operator_ref", "project_ref"))
+        ):
+            return False
+        state_file = workspace / ".loopx" / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+        goal_sha = hashlib.sha256(goal_id.encode("utf-8")).hexdigest()
+        provider_marker = coord_root / "authority" / f"provider-{goal_sha}.json" if isinstance(coord_root, Path) else None
+        if not state_file.is_file() and (provider_marker is None or not provider_marker.is_file()):
+            return False
+
+        goal_entry = build_goal_entry(
+            project=workspace,
+            goal_id=goal_id,
+            domain="personal-steward",
+            role="primary",
+            parent_goal_id=None,
+            state_file=state_file,
+            goal_doc=None,
+            adapter_kind="generic_project_goal_v0",
+            adapter_status="connected",
+            next_probe=None,
+            spawn_allowed=False,
+            max_children=0,
+            allowed_domains=[],
+            write_scope=[],
+            execution_profile=None,
+            display_name="Steward monitoring",
+        )
+        goal_entry["creation_operation_id"] = creation_operation_id
+        if actor.get("goal_instance_id") is not None:
+            goal_entry["goal_instance_id"] = actor.get("goal_instance_id")
+        coordination = goal_entry.setdefault("coordination", {})
+        coordination["registered_agents"] = [agent_id]
+        coordination["agent_model"] = "peer_v1"
+        if provider_marker is not None and provider_marker.is_file():
+            try:
+                marker_data = json.loads(provider_marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                marker_data = None
+            if isinstance(marker_data, Mapping) and marker_data.get("provider") == "sqlite":
+                coordination["storage_target"] = {
+                    "schema_version": "loopx_new_goal_storage_target_v1",
+                    "provider": "sqlite",
+                    "handoff_mode": "hard_lease",
+                }
+        if isinstance(coord_root, Path):
+            cadence_path = coord_root / "goals" / goal_id / "periodic_reports" / "cadence.json"
+            if cadence_path.is_file():
+                try:
+                    cadence_data = json.loads(cadence_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cadence_data = None
+                window = cadence_data.get("window") if isinstance(cadence_data, Mapping) else None
+                schedule = window.get("schedule") if isinstance(window, Mapping) else None
+                if isinstance(schedule, Mapping) and schedule.get("schedule_id"):
+                    goal_entry["control_plane"] = {
+                        "periodic_report": {
+                            "enabled": True,
+                            "profile_preset": "portfolio-progress",
+                            "route_ref": f"steward-private:{binding_id}:{source_ref}",
+                            "timezone": str(schedule.get("timezone") or "UTC"),
+                            "schedule": dict(schedule),
+                        }
+                    }
+
+        def _restore_goal(payload: dict[str, Any]) -> bool:
+            goals = payload.setdefault("goals", [])
+            if not isinstance(goals, list):
+                return False
+            if any(isinstance(row, Mapping) and row.get("id") == goal_id for row in goals):
+                return False
+            goals.append(goal_entry)
+            payload["updated_at"] = now_utc().isoformat(timespec="seconds")
+            return True
+
+        return bool(
+            mutate_project_registry(
+                registry_path,
+                operation=f"heal_disconnected_steward_goal_{binding_id}",
+                reducer=_restore_goal,
+            )
+        )
 
     def prepare(self, binding_id: str, *, session_id: str | None = None,
                 expected_plan_id: str | None = None, execute: bool = False) -> dict[str, Any]:
@@ -167,7 +407,7 @@ class StewardManagedMode:
             return {"available": True, "prepared": True,
                     **(self.bindings._core("collaboration.steward.managed_mode.executor", {
                         "binding": binding, "session": session})
-                       if binding["executor_endpoint_id"] != "codex" else {}),
+                       if binding["executor_endpoint_id"] != "codex" or session.get("agent_id") != "codex" else {}),
                     "scheduling_enabled": bool(active and monitor and monitor.get("status") == "open"),
                     "goal_active": active, "report": StewardReports(self.controller).health(binding_id),
                     "monitor": ({"todo_id": monitor["todo_id"], "status": monitor["status"],
@@ -267,19 +507,22 @@ class ManagedSessionTurn:
 
     def admit(self, request: dict[str, Any], *, turn: dict[str, Any] | None = None,
               settlement_recovery: dict[str, Any] | None = None,
-              selection_recovery: dict[str, Any] | None = None) -> dict[str, Any]:
+              selection_recovery: dict[str, Any] | None = None,
+              frozen_contract_recovery: dict[str, Any] | None = None) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
+        from .steward_commands import native_goal_source
         from .steward_turn import StewardTurnHost
         if self.controller.closed.is_set():
             raise ValueError("the original Chat host is stopped")
         actor = request["actor"]
         session = self.store.load_session(actor["session_id"])
-        goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
+        registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+        goal = load_goal_from_registry(registry_path, actor["goal_id"])
         monitor, report = None, {}
         if request.get("work_kind") == "monitor":
             from ...control_plane.todos.list_readback import list_goal_todos
-            readback = list_goal_todos(registry_path=self.controller.registry_path,
-                runtime_root_arg=str(self.controller.coordination_runtime_root),
+            readback = list_goal_todos(registry_path=registry_path,
+                runtime_root_arg=str(runtime_root),
                 goal_id=actor["goal_id"], todo_id=request.get("todo_id"), role="agent")
             monitor = readback.get("todo")
         if request.get("work_kind") == "report":
@@ -306,12 +549,14 @@ class ManagedSessionTurn:
                 "current_original_task": facts["current_original_task"]}
         return ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
-            "goal": StewardManagedMode(self.controller, None)._goal(actor["goal_id"]),
+            "goal": _registered_goal_identity(goal),
             "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
             "monitor_todo": monitor, **report, **creation,
             **({"report_settlement_recovery": settlement_recovery} if settlement_recovery is not None else {}),
+            **({"report_frozen_contract_recovery": frozen_contract_recovery} if frozen_contract_recovery is not None else {}),
             **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
             **StewardTurnHost(self.controller).report_quota_basis(request),
+            **StewardTurnHost(self.controller).report_timeout_basis(request),
             **StewardTurnHost(self.controller).monitor_restart_basis(request),
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
@@ -329,7 +574,7 @@ class ManagedSessionTurn:
             if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
                 raise ValueError("invalid operation identity")
             # Readback of an accepted/unknown request is not another execution.
-            result["turn"] = self.store.turn_for_client(session_id, "managed." + operation_id)
+            result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id))
         try:
             self.admit(self._request(session_id, agent_id or session.get("managed_agent_id") or "", "preview"))
             result["available"] = True
@@ -360,8 +605,7 @@ class ManagedSessionTurn:
     def _original_task_entry(self, session_id: str) -> dict[str, Any]:
         """Observe the existing creation/validation owners without any effects.
 
-        The returned plan does not claim a Task or authorize a model. Native
-        submit still rechecks current admission and every validation source.
+        Native submit still rechecks current admission and every validation source.
         """
         from ...control_plane.effect_runtime import effect_runtime_result
         from ...control_plane.goals.acceptance import inspect_goal_acceptance
@@ -382,8 +626,10 @@ class ManagedSessionTurn:
                     raise ValueError("the original creation operation belongs to another managed request")
                 unavailable["creation_turn"] = retained_turn
             self.admit(request)
-            basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
-                runtime_root=str(self.controller.coordination_runtime_root), goal_id=actor["goal_id"],
+            from .steward_commands import native_goal_source
+            registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+            basis = inspect_goal_acceptance(registry_path=registry_path,
+                runtime_root=str(runtime_root), goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], validation_workspace_path=Path(actor["workspace_path"]))
             selected = effect_runtime_result("goal.task.creation_selection", {"basis": basis})
             if selected["todo_id"] is None:
@@ -392,16 +638,36 @@ class ManagedSessionTurn:
             unavailable["todo_id"] = todo_id
             request["todo_id"] = todo_id
             self.admit(request)
-            plan = self._validation_source(request, todo_id)["plan"]
-            # Return only the display observation; commands, pins and private
-            # declarations stay with their existing owner.
+            source = self._validation_source(request, todo_id)
+            plan = source["plan"]
+            completion_turn = self._completed_task_turn(actor, source) if plan["canonical_done"] else None
+            # Commands, pins and private declarations stay with the validation owner.
             self.admit(request)
             return {**{key: plan[key] for key in ("todo_id", "state", "source", "observation", "canonical_done")},
-                **{key: unavailable[key] for key in ("creation_request", "creation_turn") if key in unavailable}}
+                **{key: unavailable[key] for key in ("creation_request", "creation_turn") if key in unavailable},
+                **({"completion_turn": completion_turn} if completion_turn is not None else {})}
         except (OSError, ValueError, RuntimeError) as exc:
             reason = ("the original task source is temporarily unavailable" if isinstance(exc, OSError)
                 else str(exc))
             return {**unavailable, "reason": reason}
+
+    def _completed_task_turn(self, actor: dict[str, Any], source: dict[str, Any]) -> dict[str, Any] | None:
+        completion_key = source.get("completion_turn_key")
+        operation = re.fullmatch(r"managed-session\.([A-Za-z0-9._:-]{1,100})",
+            completion_key if isinstance(completion_key, str) else "")
+        if operation is None:
+            return None
+        turn = self.store.turn_for_client(actor["session_id"], "managed." + operation[1])
+        if not isinstance(turn, dict):
+            return None
+        saved = turn.get("loopx_request")
+        if (turn.get("status") != "completed" or turn.get("origin") != "native_loopx"
+                or turn.get("loopx_execution") is not True or not isinstance(saved, dict)
+                or saved.get("operation") != "native_turn" or saved.get("work_kind") != "native_turn"
+                or saved.get("actor") != actor or saved.get("todo_id") != source["todo_id"]
+                or saved.get("turn_instance_id") != completion_key):
+            return None
+        return turn
 
     def submit(self, session_id: str, *, agent_id: str, operation_id: str,
                todo_id: str | None = None, monitor_deadline: str | None = None,
@@ -409,6 +675,7 @@ class ManagedSessionTurn:
                scheduled_window: dict[str, Any] | None = None,
                _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
+        from .steward_commands import native_goal_source
         controller = self.controller
         with controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
@@ -449,19 +716,22 @@ class ManagedSessionTurn:
                     retained = report_turn(self.store, request["actor"], report_window)
                     if retained is not None and retained["turn_id"] != existing["turn_id"]:
                         return retained, False
-                    quota_request = host.report_quota_request(existing)
-                    if quota_request is not None:
-                        request = quota_request
-                        client_id += ".quota-recovery"
+                    recovery_request = host.report_quota_request(existing, report_window=report_window)
+                    suffix = ".quota-recovery"
+                    if recovery_request is None:
+                        recovery_request = host.report_timeout_request(existing)
+                        suffix = ".timeout-recovery"
+                    if recovery_request is not None:
+                        request = recovery_request
+                        client_id += suffix
                         existing = None
                 selection_recovery = host.report_selection_recovery(existing) if existing is not None and report_window is not None else None
-                restart_request = host.monitor_restart_request(existing) if existing is not None and monitor_deadline is not None else None
-                if restart_request is not None:
-                    client_id += ".restart-recovery"
-                    continued = self.store.turn_for_client(session_id, client_id)
-                    if continued is not None:
-                        return continued, False
-                    request, existing = restart_request, None
+                recovery = (host.monitor_restart_carrier(existing, client_id)
+                    if existing is not None and monitor_deadline is not None else None)
+                if recovery is not None:
+                    if "turn" in recovery:
+                        return recovery["turn"], False
+                    request, client_id, existing = recovery["request"], recovery["client_id"], None
                     request["monitor_lease_version"] = retained["version"] if retained else 0
             if existing is not None:
                 if selection_recovery is None:
@@ -476,8 +746,9 @@ class ManagedSessionTurn:
                     resumed = self.store.turn_for_client(session_id, client_id)
                     if resumed is not None:
                         return resumed, False
+            registry_path, _ = native_goal_source(controller, request["actor"]["goal_id"])
             commit = managed_session_goal_commit(store=self.store,
-                registry_path=controller.registry_path, session_id=session_id)
+                registry_path=registry_path, session_id=session_id)
             with commit():
                 admitted = self.admit(request, selection_recovery=selection_recovery)
                 if _creation_request is not None:
@@ -524,32 +795,34 @@ class ManagedSessionTurn:
     def consume_creation_request(self, creation: dict[str, Any]) -> bool:
         """Consume one saved request through the existing managed acceptance owner."""
         from ...attached_session import managed_session_goal_commit
+        from ...control_plane.effect_runtime import effect_runtime_request_scope
         from .creation_queue import queued_turn_unstarted
-        session_id = creation["session_id"]
-        request = self._request(session_id, creation["agent_id"], creation["operation_id"], creation["todo_id"])
-        request["creation_request"] = creation
-        with self.controller._session_adapter_lock(session_id):
-            existing = self.store.turn_for_client(session_id, "managed." + creation["operation_id"])
-            if existing is not None:
-                if existing.get("loopx_request") != request:
-                    raise ValueError("the original creation operation belongs to another managed request")
-                if not queued_turn_unstarted(existing):
-                    return False  # Unknown, failed and completed operations are never re-executed.
-                with managed_session_goal_commit(store=self.store, registry_path=self.controller.registry_path,
-                        session_id=session_id)():
-                    admitted = self.admit(request, turn=existing)
-                    self._validation_source(request, creation["todo_id"])
-                    if not self._creation_allowance(request):
-                        return True
-                self._dispatch_accepted_turn(existing, admitted)
-                return True
-            self.admit(request)
-            self._validation_source(request, creation["todo_id"])
-            if not self._creation_allowance(request):
-                return True
-        self.submit(session_id, agent_id=creation["agent_id"], operation_id=creation["operation_id"],
-            todo_id=creation["todo_id"], _creation_request=creation)
-        return True
+        with effect_runtime_request_scope():
+            session_id = creation["session_id"]
+            request = self._request(session_id, creation["agent_id"], creation["operation_id"], creation["todo_id"])
+            request["creation_request"] = creation
+            with self.controller._session_adapter_lock(session_id):
+                existing = self.store.turn_for_client(session_id, "managed." + creation["operation_id"])
+                if existing is not None:
+                    if existing.get("loopx_request") != request:
+                        raise ValueError("the original creation operation belongs to another managed request")
+                    if not queued_turn_unstarted(existing):
+                        return False  # Unknown, failed and completed operations are never re-executed.
+                    with managed_session_goal_commit(store=self.store, registry_path=self.controller.registry_path,
+                            session_id=session_id)():
+                        admitted = self.admit(request, turn=existing)
+                        self._validation_source(request, creation["todo_id"])
+                        if not self._creation_allowance(request):
+                            return True
+                    self._dispatch_accepted_turn(existing, admitted)
+                    return True
+                self.admit(request)
+                self._validation_source(request, creation["todo_id"])
+                if not self._creation_allowance(request):
+                    return True
+            self.submit(session_id, agent_id=creation["agent_id"], operation_id=creation["operation_id"],
+                todo_id=creation["todo_id"], _creation_request=creation)
+            return True
 
     def _creation_allowance(self, request: dict[str, Any]) -> bool:
         """Read the existing typed selected-work admission, without binding or effects.
@@ -562,57 +835,66 @@ class ManagedSessionTurn:
         from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
         from ...control_plane.work_items.action_selection_contract import current_action_selection_admission
         from ...control_plane.goals.first_party_host_admission import capture_first_party_host_goal_ref
+        from .steward_commands import native_goal_source
         actor = request["actor"]
-        root = self.controller.coordination_runtime_root
-        status = collect_status(registry_path=self.controller.registry_path,
+        registry_path, root = native_goal_source(self.controller, actor["goal_id"])
+        status = collect_status(registry_path=registry_path,
             runtime_root_override=str(root), limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
             goal_id=actor["goal_id"], agent_lane_id=actor["agent_id"],
             available_capabilities=None, include_presentation_projections=False)
         decision = build_live_quota_should_run_decision(status,
             goal_id=actor["goal_id"], agent_id=actor["agent_id"], available_capabilities=None,
             include_scheduler_detail=False, codex_app_current_rrule=None,
-            registry_path=self.controller.registry_path, runtime_root=root,
+            registry_path=registry_path, runtime_root=root,
             requested_action_todo_id=request["todo_id"], turn_instance_id=request["turn_instance_id"],
             workspace_path=Path(actor["workspace_path"]),
-            goal_ref=capture_first_party_host_goal_ref(registry_path=self.controller.registry_path,
+            goal_ref=capture_first_party_host_goal_ref(registry_path=registry_path,
                 goal_id=actor["goal_id"]),
             scheduler_execution_context=scheduler_execution_context_for_turn(
                 host="codex-app-server", execution_mode="isolated-headless"))
-        agent = (decision.get("interaction_contract") or {}).get("agent_channel") or {}
+        interaction = decision.get("interaction_contract")
+        raw_agent = interaction.get("agent_channel") if isinstance(interaction, dict) else None
+        agent = raw_agent if isinstance(raw_agent, dict) else {}
         _, admitted = current_action_selection_admission(decision,
             requested_todo_id=request["todo_id"], agent_must_attempt=agent.get("must_attempt") is True,
             agent_delivery_allowed=agent.get("delivery_allowed"))
         return admitted
 
     def _validation_source(self, request: dict[str, Any], todo_id: str) -> dict[str, Any]:
-        from ...control_plane.effect_runtime import effect_runtime_result
+        from ...control_plane.effect_runtime import (
+            effect_runtime_request_scope,
+            effect_runtime_result,
+        )
         from ...control_plane.goals.acceptance import inspect_goal_acceptance, validation_effect_files_current
         from ...control_plane.todos.completion_validation import resolve_private_completion_validation_declaration
         from ...materials import goal_state_path
-        actor = request["actor"]
-        workspace = Path(actor["workspace_path"])
-        basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
-            runtime_root=str(self.controller.coordination_runtime_root), goal_id=actor["goal_id"],
-            agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
-        todo = basis.get("todo")
-        goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
-        if not isinstance(todo, dict) or goal is None:
-            raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
-        declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
-            state_file=goal_state_path(goal), runtime_root=self.controller.coordination_runtime_root,
-            registry_path=self.controller.registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
-            role=todo.get("role"), persist_if_resolved=False)
-        # Only the existing owner can resolve acceptance to explicit null.
-        # Applicable unbound/stale checks and failed reads must never fall back.
-        plan = effect_runtime_result("goal.task.validation_plan", {
-            "todo_id": todo_id, "basis": basis, "declaration": declaration})
-        if plan["state"] != "ready":
-            raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
-        if not validation_effect_files_current(effects=plan["effects"],
-                registry_path=self.controller.registry_path, goal_id=actor["goal_id"],
-                validation_workspace_path=workspace):
-            raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
-        return {**todo, "plan": plan}
+        from .steward_commands import native_goal_source
+        with effect_runtime_request_scope():
+            actor = request["actor"]
+            workspace = Path(actor["workspace_path"])
+            registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+            basis = inspect_goal_acceptance(registry_path=registry_path,
+                runtime_root=str(runtime_root), goal_id=actor["goal_id"],
+                agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
+            todo = basis.get("todo")
+            goal = load_goal_from_registry(registry_path, actor["goal_id"])
+            if not isinstance(todo, dict) or goal is None:
+                raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
+            declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
+                state_file=goal_state_path(goal), runtime_root=runtime_root,
+                registry_path=registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
+                role=todo.get("role"), persist_if_resolved=False)
+            # Only the existing owner can resolve acceptance to explicit null.
+            # Applicable unbound/stale checks and failed reads must never fall back.
+            plan = effect_runtime_result("goal.task.validation_plan", {
+                "todo_id": todo_id, "basis": basis, "declaration": declaration})
+            if plan["state"] != "ready":
+                raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
+            if not validation_effect_files_current(effects=plan["effects"],
+                    registry_path=registry_path, goal_id=actor["goal_id"],
+                    validation_workspace_path=workspace):
+                raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
+            return {**todo, "plan": plan}
 
     def prepare_validation(self, request: dict[str, Any], native_request: dict[str, Any], *,
                            _checked_work_identity: dict[str, str] | None = None) -> None:
@@ -701,3 +983,127 @@ class ManagedSessionTurn:
             return receipt
 
         return validate
+
+
+def _compact_managed_monitor_entry(
+    row: Mapping[str, Any],
+    *,
+    signal_scope: Mapping[str, Any] | None,
+    protected_paths: list[Path],
+) -> dict[str, Any]:
+    """Build a bounded, path-redacted summary row for one managed monitor Todo."""
+    from ...chat import redact_local_paths
+
+    raw_title = str(row.get("title") or row.get("text") or "").strip()
+    entry: dict[str, Any] = {
+        "todo_id": str(row["todo_id"]),
+        "target_key": row.get("target_key"),
+        "task_class": row.get("task_class"),
+        "status": row.get("status"),
+        "cadence": row.get("cadence"),
+        "last_checked_at": row.get("last_checked_at"),
+        "next_due_at": row.get("next_due_at"),
+        "title": redact_local_paths(raw_title, protected_paths=protected_paths)[:240],
+    }
+    if row.get("unblocks_todo_id"):
+        entry["unblocks_todo_id"] = row["unblocks_todo_id"]
+    if isinstance(signal_scope, Mapping):
+        entry["signal_scope"] = dict(signal_scope)
+    return entry
+
+
+def bound_steward_managed_monitors(
+    controller: Any, session: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Project the managed Steward's own monitor status and open monitor Todos read-only."""
+    steward_context = session.get("steward_context")
+    if not isinstance(steward_context, Mapping):
+        return None
+    binding_id = str(steward_context.get("binding_id") or "").strip()
+    if not binding_id:
+        return None
+    project_contexts = getattr(controller, "project_contexts", None)
+    bindings = getattr(project_contexts, "conversation_bindings", None) if project_contexts is not None else None
+    if bindings is None:
+        return None
+    try:
+        rows = bindings.read().get("bindings") or []
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    binding = next(
+        (row for row in rows if isinstance(row, Mapping) and row.get("binding_id") == binding_id),
+        None,
+    )
+    if binding is None:
+        return None
+    actor = binding.get("managed_actor")
+    if not isinstance(actor, Mapping):
+        return None
+    goal_id = str(actor.get("goal_id") or "")
+    agent_id = str(actor.get("agent_id") or "")
+    try:
+        health = StewardManagedMode(controller, bindings).health(binding_id)
+    except (KeyError, OSError, ValueError, TypeError):
+        health = {"available": False, "error_code": "managed_steward_identity_unavailable"}
+    if not health.get("available"):
+        return {
+            "available": False,
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "error_code": str(health.get("error_code") or "managed_steward_identity_unavailable"),
+            "monitors": [],
+        }
+
+    from ...control_plane.runtime.time import chronology_key
+    from .steward_monitor import FOLLOWUP_TARGET_PREFIX, StewardMonitor, read_steward_monitor_scope
+
+    try:
+        raw_todos = StewardMonitor(controller).todos(actor)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        raw_todos = []
+    open_items = [
+        row for row in raw_todos
+        if isinstance(row, Mapping)
+        and row.get("status") == "open"
+        and (
+            row.get("task_class") == "continuous_monitor"
+            or (
+                row.get("task_class") == "advancement_task"
+                and str(row.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX)
+            )
+        )
+    ]
+    open_items.sort(
+        key=lambda row: (
+            0 if row.get("task_class") == "continuous_monitor" else 1,
+            chronology_key(row.get("next_due_at")),
+            str(row.get("todo_id") or ""),
+        )
+    )
+    runtime_root = getattr(controller, "coordination_runtime_root", controller.store.root.parent)
+    protected_paths: list[Path] = [Path(controller.store.root), Path(runtime_root)]
+    monitors: list[dict[str, Any]] = []
+    for row in open_items[:16]:
+        target_key = row.get("target_key")
+        signal_scope: Mapping[str, Any] | None = None
+        if row.get("task_class") == "continuous_monitor" and isinstance(target_key, str) and target_key:
+            try:
+                signal_scope = read_steward_monitor_scope(runtime_root, goal_id, target_key)
+            except (OSError, ValueError, TypeError):
+                signal_scope = None
+        monitors.append(
+            _compact_managed_monitor_entry(
+                row,
+                signal_scope=signal_scope,
+                protected_paths=protected_paths,
+            )
+        )
+    return {
+        "available": True,
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "goal_active": bool(health.get("goal_active")),
+        "scheduling_enabled": bool(health.get("scheduling_enabled")),
+        "monitor_count": len(monitors),
+        "monitors": monitors,
+    }

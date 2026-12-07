@@ -39,7 +39,6 @@ from loopx.control_plane.testing.canary_harness import (  # noqa: E402
 from loopx.status import (  # noqa: E402
     AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
     collect_status,
-    parse_active_state_todos,
 )
 
 
@@ -287,13 +286,15 @@ def run_cli_markdown_expect_error(registry_path: Path, *args: str) -> str:
     return result.stdout
 
 
-def agent_todos(state_file: Path) -> list[dict]:
-    fields = parse_active_state_todos(state_file.read_text(encoding="utf-8"))
-    return fields["agent_todos"]["items"]
+def agent_todos(registry_path: Path) -> list[dict]:
+    # The Markdown fixture authors the import. The public provider read proves writeback.
+    result = run_cli(registry_path, "todo", "list", "--goal-id", GOAL_ID, "--role", "agent")
+    assert result["ok"] is True and result["authority_read"]["decision_read_from_provider"] is True, result
+    return result["todos"]
 
 
-def find_todo(state_file: Path, todo_id: str) -> dict:
-    for item in agent_todos(state_file):
+def find_todo(registry_path: Path, todo_id: str) -> dict:
+    for item in agent_todos(registry_path):
         if item.get("todo_id") == todo_id:
             return item
     raise AssertionError(f"missing todo {todo_id}")
@@ -313,8 +314,8 @@ def monitor_poll_records(registry_path: Path) -> list[dict]:
     ]
 
 
-def assert_due_monitor_selected(registry_path: Path, *, due_count: int = 1) -> None:
-    quota = run_cli(
+def _check_agent_quota(registry_path):
+    return run_cli(
         registry_path,
         "quota",
         "should-run",
@@ -325,6 +326,10 @@ def assert_due_monitor_selected(registry_path: Path, *, due_count: int = 1) -> N
         "--agent-id",
         AGENT_ID,
     )
+
+
+def assert_due_monitor_selected(registry_path: Path, *, due_count: int = 1) -> None:
+    quota = _check_agent_quota(registry_path)
     assert quota["should_run"] is True, quota
     contract = quota.get("work_lane_contract")
     assert isinstance(contract, dict), quota
@@ -361,7 +366,7 @@ def assert_unchanged_writeback() -> None:
         writeback = payload["todo_writeback"]
         assert writeback["todo_id"] == TODO_ID, payload
         assert writeback["consecutive_no_change"] == 5, payload
-        item = find_todo(state_file, TODO_ID)
+        item = find_todo(registry_path, TODO_ID)
         assert item["result_hash"] == "old", item
         assert item["consecutive_no_change"] == "5", item
         assert item["last_checked_at"], item
@@ -423,17 +428,7 @@ def assert_interleaved_monitor_stalls_replan_blocked_benchmark() -> None:
             primary_no_change_count=28,
             other_no_change_count=28,
         )
-        quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-        )
+        quota = _check_agent_quota(registry_path)
         assert quota["decision"] == "autonomous_replan_required", quota
         assert quota["effective_action"] == "autonomous_replan_required", quota
         assert quota["goal_frontier_projection"]["replan_required"] is True, quota
@@ -444,6 +439,22 @@ def assert_interleaved_monitor_stalls_replan_blocked_benchmark() -> None:
         assert obligation["triggers"][0]["monitor_target_id"], obligation
 
 
+def _check_network_quota(registry_path):
+    return run_cli(
+        registry_path,
+        "quota",
+        "should-run",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--available-capability",
+        "network",
+    )
+
+
 def assert_stalled_monitor_does_not_preempt_runnable_advancement() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-monitor-poll-runnable-advancement-") as tmp:
         registry_path, _ = write_fixture(
@@ -451,19 +462,7 @@ def assert_stalled_monitor_does_not_preempt_runnable_advancement() -> None:
             include_advancement=True,
             primary_no_change_count=28,
         )
-        quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "network",
-        )
+        quota = _check_network_quota(registry_path)
         assert quota["decision"] == "run", quota
         assert quota["effective_action"] == "normal_run", quota
         assert quota["work_lane_contract"]["lane"] == "advancement_task", quota
@@ -531,7 +530,7 @@ def assert_material_transition_followup() -> None:
         assert "--next-task-repository" in missing_repository[
             "reason"
         ], missing_repository
-        unchanged_monitor = find_todo(state_file, TODO_ID)
+        unchanged_monitor = find_todo(registry_path, TODO_ID)
         assert unchanged_monitor["result_hash"] == "old", unchanged_monitor
         assert unchanged_monitor["material_change"] == "false", unchanged_monitor
 
@@ -569,16 +568,16 @@ def assert_material_transition_followup() -> None:
         writeback = payload["todo_writeback"]
         assert writeback["consecutive_no_change"] == 0, payload
         assert writeback["next_todos"], payload
-        monitor = find_todo(state_file, TODO_ID)
+        monitor = find_todo(registry_path, TODO_ID)
         assert monitor["result_hash"] == "new", monitor
         assert monitor["consecutive_no_change"] == "0", monitor
         assert monitor["material_change"] == "true", monitor
         successors = [
             item
-            for item in agent_todos(state_file)
+            for item in agent_todos(registry_path)
             if item.get("unblocks_todo_id") == TODO_ID
         ]
-        assert successors, agent_todos(state_file)
+        assert successors, agent_todos(registry_path)
         assert successors[0]["task_class"] == "advancement_task", successors[0]
         assert successors[0]["action_kind"] == "review_material_transition", successors[0]
         assert successors[0]["task_repository"] == "git:github.com/huangruiteng/loopx", successors[0]
@@ -652,12 +651,12 @@ def assert_material_transition_followup() -> None:
         assert lane["lane"] == "advancement_task", lane
         assert lane["obligation"] == "advance_one_bounded_segment", lane
         assert "due_monitor_context" not in lane.get("reason_codes", []), lane
-        monitor_after = find_todo(state_file, TODO_ID)
+        monitor_after = find_todo(registry_path, TODO_ID)
         assert monitor_after["next_due_at"] != "2026-01-01T00:00:00+00:00", monitor_after
         scheduler = handoff["scheduler_hint"]
         assert scheduler["action"] == "run_now", scheduler
         assert scheduler["cadence_class"] == "active_work", scheduler
-        assert scheduler["codex_app"]["recommended_rrule"] == "FREQ=MINUTELY;INTERVAL=3", scheduler
+        assert scheduler["app_automation"]["recommended_rrule"] == "FREQ=MINUTELY;INTERVAL=3", scheduler
         contract = handoff["interaction_contract"]
         assert contract["agent_channel"]["must_attempt"] is True, contract
         assert contract["agent_channel"]["delivery_allowed"] is False, contract
@@ -670,7 +669,7 @@ def assert_material_transition_followup() -> None:
         ), "--context-delivery", "off")
         assert selected["heartbeat_receipt"]["settlement_identity"]["todo_id"] == successor_id, selected
         assert selected["interaction_contract"]["agent_channel"]["delivery_allowed"] is True, selected
-        assert not find_todo(state_file, successor_id).get("claimed_by")  # Selection is not a claim.
+        assert not find_todo(registry_path, successor_id).get("claimed_by")  # Selection is not a claim.
 
 
 def assert_external_material_transition_receipt_correlation() -> None:
@@ -722,17 +721,7 @@ def assert_external_material_transition_receipt_correlation() -> None:
 def assert_due_monitor_poll_allowed_with_open_user_gate() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-monitor-poll-user-gate-") as tmp:
         registry_path, state_file = write_fixture(Path(tmp), include_user_gate=True)
-        quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-        )
+        quota = _check_agent_quota(registry_path)
         assert quota["requires_user_action"] is True, quota
         contract = quota.get("work_lane_contract")
         assert isinstance(contract, dict), quota
@@ -763,7 +752,7 @@ def assert_due_monitor_poll_allowed_with_open_user_gate() -> None:
         assert user_channel["notify"] == "NOTIFY", user_channel
         assert user_channel["actions"], user_channel
         assert "publication gate" in user_channel["actions"][0], user_channel
-        item = find_todo(state_file, TODO_ID)
+        item = find_todo(registry_path, TODO_ID)
         assert item["consecutive_no_change"] == "2", item
         assert item["next_due_at"] != "2026-01-01T00:00:00+00:00", item
 
@@ -818,11 +807,33 @@ def assert_target_key_cannot_hijack_selected_due_monitor() -> None:
         assert "- registry_mutated: `False`" in markdown, markdown
         assert "- reason: monitor-poll requires" in markdown, markdown
         assert "`None`" not in markdown, markdown
-        selected = find_todo(state_file, TODO_ID)
-        other = find_todo(state_file, "todo_monitorpoll111")
+        selected = find_todo(registry_path, TODO_ID)
+        other = find_todo(registry_path, "todo_monitorpoll111")
         assert selected["result_hash"] == "old", selected
         assert other["result_hash"] == "old", other
         assert monitor_poll_records(registry_path) == [], run_index_records(registry_path)
+
+        explicit = run_cli(
+            registry_path,
+            "quota",
+            "monitor-poll",
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            "--todo-id",
+            other["todo_id"],
+            "--target-key",
+            OTHER_TARGET_KEY,
+            "--result-hash",
+            "old",
+            "--execute",
+        )
+        assert explicit["todo_writeback"]["todo_id"] == other["todo_id"], explicit
+        assert find_todo(registry_path, TODO_ID) == selected
+        assert find_todo(registry_path, other["todo_id"])["consecutive_no_change"] == "2"
+        assert len(monitor_poll_records(registry_path)) == 1
+        assert not any(r["classification"] == "quota_slot_spent" for r in run_index_records(registry_path))
 
 
 def assert_compacted_auxiliary_due_monitor_can_write_back() -> None:
@@ -833,19 +844,7 @@ def assert_compacted_auxiliary_due_monitor_can_write_back() -> None:
             include_advancement=True,
             primary_monitor_priority="P1",
         )
-        quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "network",
-        )
+        quota = _check_network_quota(registry_path)
         assert quota["work_lane_contract"]["obligation"] == "advance_one_bounded_segment", quota
         assert quota["agent_todo_summary"]["monitor_due_count"] == 2, quota
         assert len(quota["agent_todo_summary"]["monitor_due_items"]) == 1, quota
@@ -876,18 +875,15 @@ def assert_compacted_auxiliary_due_monitor_can_write_back() -> None:
         assert payload["todo_writeback"]["todo_id"] == "todo_monitorpoll111", payload
         assert "network" in payload["before"]["capability_gate"]["available"], payload
         assert "network" in payload["after"]["capability_gate"]["available"], payload
-        other = find_todo(state_file, "todo_monitorpoll111")
+        other = find_todo(registry_path, "todo_monitorpoll111")
         assert other["consecutive_no_change"] == "2", other
         assert other["next_due_at"] != "2026-01-01T00:00:00+00:00", other
 
 
 def assert_capability_gated_monitor_poll_requires_declaration_parity() -> None:
     capabilities = ("network", "external_evidence_poll")
-    capability_args = tuple(
-        arg
-        for capability in capabilities
-        for arg in ("--available-capability", capability)
-    )
+    observed_capability = ("--available-capability", "external_evidence_poll")
+    missing_capability = ("--available-capability", "network")
     with tempfile.TemporaryDirectory(prefix="loopx-monitor-poll-capability-parity-") as tmp:
         registry_path, state_file = write_fixture(
             Path(tmp),
@@ -904,10 +900,12 @@ def assert_capability_gated_monitor_poll_requires_declaration_parity() -> None:
             GOAL_ID,
             "--agent-id",
             AGENT_ID,
+            *observed_capability,
         )
         assert should_run["effective_action"] == "capability_bridge_repair", should_run
         assert should_run["capability_gate"]["action"] == "repair_bridge", should_run
-        assert should_run["capability_gate"]["missing"] == list(capabilities), should_run
+        assert should_run["capability_gate"]["required"] == list(capabilities), should_run
+        assert should_run["capability_gate"]["missing"] == ["network"], should_run
 
         failure = run_cli_expect_error(
             registry_path,
@@ -917,6 +915,7 @@ def assert_capability_gated_monitor_poll_requires_declaration_parity() -> None:
             GOAL_ID,
             "--agent-id",
             AGENT_ID,
+            *observed_capability,
             "--todo-id",
             TODO_ID,
             "--target-key",
@@ -929,8 +928,8 @@ def assert_capability_gated_monitor_poll_requires_declaration_parity() -> None:
         )
         assert "monitor-poll recomputes should-run" in failure["reason"], failure
         retry = failure["capability_retry"]
-        assert retry["missing"] == list(capabilities), retry
-        assert retry["cli_args"] == list(capability_args), retry
+        assert retry["missing"] == ["network"], retry
+        assert retry["cli_args"] == list(missing_capability), retry
 
         option_failure = run_cli_expect_error(
             registry_path,
@@ -952,7 +951,8 @@ def assert_capability_gated_monitor_poll_requires_declaration_parity() -> None:
             GOAL_ID,
             "--agent-id",
             AGENT_ID,
-            *capability_args,
+            *observed_capability,
+            *missing_capability,
             "--todo-id",
             TODO_ID,
             "--target-key",
@@ -965,7 +965,7 @@ def assert_capability_gated_monitor_poll_requires_declaration_parity() -> None:
         assert success["ok"] is True, success
         assert success["before"]["work_lane_contract"]["obligation"] == "attempt_due_monitor", success
         assert success["todo_writeback"]["todo_id"] == TODO_ID, success
-        assert find_todo(state_file, TODO_ID)["consecutive_no_change"] == "1"
+        assert find_todo(registry_path, TODO_ID)["consecutive_no_change"] == "1"
 
 
 def assert_cli_help_names_capability_sensitive_commands() -> None:
@@ -992,19 +992,7 @@ def assert_should_run_turn_receipt_is_idempotent() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-heartbeat-receipt-") as tmp:
         registry_path, _ = write_fixture(Path(tmp), include_advancement=True)
         turn_id = "2026-07-23T02:30:00Z"
-        ordinary = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "network",
-        )
+        ordinary = _check_network_quota(registry_path)
         assert ordinary["decision"] == "run", ordinary
         assert "heartbeat_receipt" not in ordinary, ordinary
         assert "heartbeat_stall_writeback" not in ordinary, ordinary
@@ -1119,7 +1107,7 @@ def assert_cli_monitor_poll_preserves_codex_app_scheduler_context() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-monitor-poll-codex-app-") as tmp:
         hints = cli_monitor_poll_scheduler_hints(write_fixture(Path(tmp))[0], "--codex-app")
         for scheduler_hint in hints:
-            assert scheduler_hint["codex_app"]["applicability"] == "applicable", scheduler_hint
+            assert scheduler_hint["app_automation"]["applicability"] == "applicable", scheduler_hint
             assert scheduler_hint["action"] != "repair_scheduler_execution_context", scheduler_hint
 
 
@@ -1132,8 +1120,8 @@ def assert_cli_monitor_poll_preserves_outer_controller_scheduler_context() -> No
             execution_context = scheduler_hint["execution_context"]
             execution_phase = scheduler_hint["execution_phase"]
             assert scheduler_hint["action"] != "repair_scheduler_execution_context", scheduler_hint
-            assert scheduler_hint["codex_app"]["applicability"] == "not_applicable", scheduler_hint
-            assert "stateful_backoff" not in scheduler_hint["codex_app"], scheduler_hint
+            assert scheduler_hint["app_automation"]["applicability"] == "not_applicable", scheduler_hint
+            assert "stateful_backoff" not in scheduler_hint["app_automation"], scheduler_hint
             assert (
                 execution_context["host_surface"],
                 execution_context["scheduler_owner"],
@@ -1161,8 +1149,8 @@ def assert_cli_monitor_poll_invalid_scheduler_context_fails_closed() -> None:
             execution_context = scheduler_hint["execution_context"]
             execution_phase = scheduler_hint["execution_phase"]
             assert scheduler_hint["action"] == "repair_scheduler_execution_context", scheduler_hint
-            assert scheduler_hint["codex_app"]["applicability"] == "blocked_invalid_context", scheduler_hint
-            assert "stateful_backoff" not in scheduler_hint["codex_app"], scheduler_hint
+            assert scheduler_hint["app_automation"]["applicability"] == "blocked_invalid_context", scheduler_hint
+            assert "stateful_backoff" not in scheduler_hint["app_automation"], scheduler_hint
             assert execution_context["valid"] is False, scheduler_hint
             assert execution_context["errors"] == [
                 "outer_controller requires execution_mode=isolated_headless"
@@ -1282,21 +1270,23 @@ def assert_cli_monitor_poll_uses_should_run_lookback() -> None:
     )
     original_collect_status = quota_command.collect_status
     original_record_monitor_poll = quota_command.record_quota_monitor_poll
-    try:
-        quota_command.collect_status = fake_collect_status
-        quota_command.record_quota_monitor_poll = fake_record_quota_monitor_poll
-        rc = quota_command.handle_quota_command(
-            args,
-            registry_path=REPO_ROOT / ".loopx" / "registry.json",
-            runtime_root_arg=None,
-            print_payload=fake_print_payload,
-            append_cli_rollout_event=lambda **_: {},
-        )
-    finally:
-        quota_command.collect_status = original_collect_status
-        quota_command.record_quota_monitor_poll = original_record_monitor_poll
+    with tempfile.TemporaryDirectory(prefix="loopx-monitor-poll-lookback-") as tmp:
+        registry_path, _ = write_fixture(Path(tmp))
+        try:
+            quota_command.collect_status = fake_collect_status
+            quota_command.record_quota_monitor_poll = fake_record_quota_monitor_poll
+            rc = quota_command.handle_quota_command(
+                args,
+                registry_path=registry_path,
+                runtime_root_arg=None,
+                print_payload=fake_print_payload,
+                append_cli_rollout_event=lambda **_: {},
+            )
+        finally:
+            quota_command.collect_status = original_collect_status
+            quota_command.record_quota_monitor_poll = original_record_monitor_poll
 
-    assert rc == 0, rc
+    assert rc == 0, (rc, seen.get("payload"))
     assert seen["limit"] == AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, seen
     assert seen["record_kwargs"]["available_capabilities"] == ["network"], seen
     scheduler_context = seen["record_kwargs"]["scheduler_execution_context"]

@@ -1,7 +1,7 @@
 import {useManagedConversation} from "../data/use-managed-conversation";
 import { normalizeGoalDraft, type GoalDraft } from "../../../../../loopx/control_plane/collaboration/goal_draft.js";
-import { withTurnActivity, type TurnStep } from "../data/turn-steps";
-import { conversationReturnSessions, conversationPendingReturnSessions, reconcileConversationHistory } from "../data/conversation-returns";
+import { applyTurnStepOutcomes, withTurnActivity, type TurnStep, type TurnStepOutcome } from "../data/turn-steps";
+import { conversationReturnSessions, conversationPendingReturnSessions, reconcileConversationHistory, workspaceImageAttachments, managedReplyDocuments } from "../data/conversation-returns";
 import { readConversationReturns, readTaskSessions } from "../data/conversation-return-observation";
 import { currentChannelSession, useConversationHistory } from "../data/use-conversation-history";
 import { useChatProjects } from "../data/use-chat-projects";
@@ -82,7 +82,6 @@ import {
   isTodoProposal,
   type ChatSessionSnapshot,
   type ChatSessionSummary,
-  type ChatImageAttachment,
   type ChatVisibleMessage,
   mergeChatSessionMessages,
   type ManagerChannelBinding,
@@ -412,7 +411,7 @@ function quotaStateForShare(row?: GoalDirectoryRow) {
 
 function buildAgentManagementRows(
   rows: GoalDirectoryRow[],
-  todoIndex?: TodoIndexSummary | null,
+  _todoIndex?: TodoIndexSummary | null,
   projection?: AgentManagementProjection | null,
 ): AgentManagementRow[] {
   const items: TodoExplorerItem[] = [];
@@ -566,15 +565,6 @@ type PersonalManagerMessage = {
   text: string;
 };
 
-function workspaceImageAttachments(attachments?: ChatImageAttachment[]): WorkspaceImageAttachment[] | undefined {
-  return attachments?.map((attachment) => ({
-    dataUrl: attachment.data_url,
-    id: attachment.id,
-    mimeType: attachment.mime_type,
-    name: attachment.name,
-    size: attachment.size,
-  }));
-}
 
 type PersonalAgentOption = {
   adapterKind?: string;
@@ -1142,12 +1132,17 @@ function buildPersonalHomeModel(
         })),
       } : undefined,
       acceptanceObservation: goal.acceptance_observation,
+      artifactLifecycle: goal.artifact_lifecycle,
       workerObservations: !goal.host_worker_observations ? null
         : goal.host_worker_observations.goal_id === goal.id ? goal.host_worker_observations
         : {read_status: "unreadable", rows: []},
       goalId: goal.id,
       parentGoalId: goal.parent_goal_id,
       sourceAccess: goal.source_access ? {...goal.source_access, readOnly: true} : undefined,
+      sourceRunHistory: goal.source_access ? {
+        total: goal.index_exists ? goal.unique_runs : null,
+        recent: goal.latest_runs.filter(run => run.goal_id === goal.id),
+      } : undefined,
       sourceStrategy: sourceStrategies?.sort((left, right) => Date.parse(right.recordedAt) - Date.parse(left.recordedAt))[0],
       latestActivity: row.latestRun?.generated_at ?? "",
       needsYou,
@@ -1981,14 +1976,7 @@ function PersonalGoalHome({
                 text: streamedText,
               });
             },
-            onActivity: (label, step) => {
-              setMessagesByContext((messages) => ({
-                ...messages,
-                [targetContextId]: (messages[targetContextId] ?? []).map((message) =>
-                  message.id !== streamingMessageId ? message : withTurnActivity(message, label, step, Date.now())
-                ),
-              }));
-            },
+            ...turnActivityHandlers(targetContextId, streamingMessageId),
           });
           // The completed Turn's proposal projection outlives this view: the
           // owner may have left for another conversation while it finished, and
@@ -2327,6 +2315,19 @@ function PersonalGoalHome({
     return id;
   }
 
+  function turnActivityHandlers(contextId: string, messageId: number) {
+    const update = (apply: (message: PersonalManagerMessage) => PersonalManagerMessage) => {
+      setMessagesByContext(messages => ({
+        ...messages,
+        [contextId]: (messages[contextId] ?? []).map(message => message.id === messageId ? apply(message) : message),
+      }));
+    };
+    return {
+      onActivity: (label: string, step: TurnStep | null) => update(message => withTurnActivity(message, label, step, Date.now())),
+      onStepOutcomes: (outcomes: readonly TurnStepOutcome[]) => update(message => ({...message, steps: applyTurnStepOutcomes(message.steps, outcomes)})),
+    };
+  }
+
   function updateConversationMessage(
     targetContextId: string,
     messageId: number,
@@ -2502,14 +2503,7 @@ function PersonalGoalHome({
           streamedText += delta;
           updateConversationMessage(targetContextId, streamingMessageId, { text: streamedText, queued: false });
         },
-        onActivity: (label: string, step: TurnStep | null) => {
-          setMessagesByContext((messages) => ({
-            ...messages,
-            [targetContextId]: (messages[targetContextId] ?? []).map((message) =>
-              message.id !== streamingMessageId ? message : withTurnActivity(message, label, step, Date.now())
-            ),
-          }));
-        },
+        ...turnActivityHandlers(targetContextId, streamingMessageId),
         onPhase: (phase: string, turnId: string) => {
           // Queued admission also owns an observer. A later native start may
           // precede the Session read that confirms which Turn owns controls.
@@ -2607,10 +2601,12 @@ function PersonalGoalHome({
         if (sessionIds.current.get(key) === sessionId && !newSessionRequired.current.has(key)) {
           recordSessionAdmission(targetContextId, stored.session);
         }
-        const answer = stored.messages.find((item) =>
-          item.turn_id === streamed.turnId && ["agent", "assistant"].includes(item.role));
+        const answer = stored.messages.find(item => item.message_id === `managed.${streamed.turnId}.completed`)
+          ?? stored.messages.find(item => item.turn_id === streamed.turnId && ["agent", "assistant"].includes(item.role));
+        const documents = answer && managedReplyDocuments(answer);
         if (answer) updateConversationMessage(targetContextId, completedMessageId, {
           sourceMessageId: answer.message_id, sourceSessionId: sessionId,
+          ...(documents ? {attachments: documents} : {}),
           sourceCreatedAt: answer.created_at,
           collaboration: answer.collaboration, collaborations: answer.collaborations, returnDelivery: answer.return_delivery,
         });

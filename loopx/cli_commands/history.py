@@ -52,6 +52,8 @@ def register_history_command(subparsers: argparse._SubParsersAction) -> None:
     )
     history_parser.add_argument("--goal-id", help="Only show one goal.")
     history_parser.add_argument("--limit", type=int, default=10)
+    history_parser.add_argument("--since", help="Include runs at or after this ISO timestamp (UTC when no offset is given).")
+    history_parser.add_argument("--until", help="Include runs before this ISO timestamp; filter before --limit (UTC when no offset is given).")
     history_parser.add_argument("--agent-id", help="Scope compact history to one Agent.")
     history_parser.add_argument("--evidence-ref", help="Read the exact public-safe evidence reference supplied by replan_context.")
     history_parser.add_argument(
@@ -80,6 +82,10 @@ def handle_history_command(
     runtime_root_arg: str | None,
     print_payload: PrintPayload,
 ) -> int:
+    if (args.since is not None or args.until is not None) and (args.history_action or args.evidence_ref):
+        print_payload({"ok": False, "error": "--since/--until cannot be combined with a history action or --evidence-ref"},
+                      args.format, render_history_markdown)
+        return 1
     if args.agent_id and (not args.goal_id or args.history_action):
         print_payload({"ok": False, "error": "--agent-id requires --goal-id without a history action"},
                       args.format, render_history_markdown)
@@ -136,25 +142,31 @@ def handle_history_command(
         print_payload(payload, args.format, render_trajectory_hygiene_markdown)
         return 0 if payload.get("ok") else 1
 
+    resolved_runtime_root: Path | None = None
     if args.history_action == "inspect-index-duplicates":
         try:
-            payload = inspect_index_duplicates(
-                registry_path=registry_path,
-                runtime_root_override=runtime_root_arg,
-                goal_id=args.goal_id,
-                limit=args.limit,
-            )
-        except Exception as exc:
-            registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(
-                registry,
+            loaded_registry = load_registry(registry_path)
+            resolved_runtime_root = resolve_runtime_root(
+                loaded_registry,
                 runtime_root_arg,
                 registry_path=registry_path,
             )
+            payload = inspect_index_duplicates(
+                registry_path=registry_path,
+                runtime_root_override=str(resolved_runtime_root),
+                goal_id=args.goal_id,
+                limit=args.limit,
+                registry=loaded_registry,
+            )
+        except Exception as exc:
             payload = {
                 "ok": False,
                 "registry": str(registry_path),
-                "runtime_root": str(runtime_root),
+                "runtime_root": (
+                    str(resolved_runtime_root)
+                    if resolved_runtime_root is not None
+                    else runtime_root_arg
+                ),
                 "goal_filter": args.goal_id,
                 "error": str(exc),
             }
@@ -163,25 +175,30 @@ def handle_history_command(
 
     if args.history_action == "repair-index-duplicates":
         try:
-            payload = repair_index_duplicates(
-                registry_path=registry_path,
-                runtime_root_override=runtime_root_arg,
-                goal_id=args.goal_id,
-                limit=args.limit,
-                execute=bool(args.execute),
-            )
-        except Exception as exc:
-            registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(
-                registry,
+            loaded_registry = load_registry(registry_path)
+            resolved_runtime_root = resolve_runtime_root(
+                loaded_registry,
                 runtime_root_arg,
                 registry_path=registry_path,
             )
+            payload = repair_index_duplicates(
+                registry_path=registry_path,
+                runtime_root_override=str(resolved_runtime_root),
+                goal_id=args.goal_id,
+                limit=args.limit,
+                execute=bool(args.execute),
+                registry=loaded_registry,
+            )
+        except Exception as exc:
             payload = {
                 "ok": False,
                 "dry_run": not bool(args.execute),
                 "registry": str(registry_path),
-                "runtime_root": str(runtime_root),
+                "runtime_root": (
+                    str(resolved_runtime_root)
+                    if resolved_runtime_root is not None
+                    else runtime_root_arg
+                ),
                 "goal_filter": args.goal_id,
                 "error": str(exc),
             }
@@ -194,6 +211,12 @@ def handle_history_command(
                 raise ValueError(
                     "history rebuild-index-collisions accepts either --dry-run or --execute, not both"
                 )
+            loaded_registry = load_registry(registry_path)
+            resolved_runtime_root = resolve_runtime_root(
+                loaded_registry,
+                runtime_root_arg,
+                registry_path=registry_path,
+            )
             reviewed_plan = None
             if args.review_plan_json:
                 raw_plan = (
@@ -208,24 +231,23 @@ def handle_history_command(
                     raise ValueError("--review-plan-json must contain a JSON object")
             payload = rebuild_index_artifact_collisions(
                 registry_path=registry_path,
-                runtime_root_override=runtime_root_arg,
+                runtime_root_override=str(resolved_runtime_root),
                 goal_id=args.goal_id,
                 limit=args.limit,
                 reviewed_plan=reviewed_plan,
                 execute=bool(args.execute),
+                registry=loaded_registry,
             )
         except Exception as exc:
-            registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(
-                registry,
-                runtime_root_arg,
-                registry_path=registry_path,
-            )
             payload = {
                 "ok": False,
                 "dry_run": not bool(args.execute),
                 "registry": str(registry_path),
-                "runtime_root": str(runtime_root),
+                "runtime_root": (
+                    str(resolved_runtime_root)
+                    if resolved_runtime_root is not None
+                    else runtime_root_arg
+                ),
                 "goal_filter": args.goal_id,
                 "error": str(exc),
             }
@@ -246,6 +268,8 @@ def handle_history_command(
             limit=max(0, args.limit),
             agent_lane_id=args.agent_id,
             scoped_agent_id=args.agent_id,
+            since=args.since,
+            until=args.until,
             # This display shows what remains readable and reports the quota as
             # unreadable; no projection or export is built from it.
             tolerate_undecodable=True,

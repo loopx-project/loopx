@@ -296,8 +296,7 @@ def _apply_selected_todo_guards(
             and no_executable_work
         ):
             # An empty generic Goal recommendation cannot replace the owner's
-            # current acceptance scope with another paid work attempt. A local
-            # accepted scope also does not certify the entire Goal as complete.
+            # current acceptance scope with another paid work attempt.
             # Original receipt recovery, admitted replan and actual independent
             # work retain their own routes; this only removes new empty delivery.
             prepared.normal_delivery_allowed = False
@@ -329,15 +328,22 @@ def _apply_selected_todo_guards(
     # A compact legacy projection may legitimately omit every boundary field.
     # Observe the selected workspace without inventing a write grant.
     goal_boundary = prepared.goal_boundary or {}
+    captured_workspace: dict[str, Any] = {}
     local_workspace = observe_goal_local_workspace(
-        prepared.item, selected_todo, goal_boundary.get("write_scope", [])
+        prepared.item, selected_todo, goal_boundary.get("write_scope", []),
+        captured_out=captured_workspace,
     )
+    if captured_workspace:
+        prepared.captured_local_workspace = captured_workspace
     if direct_sources is not None:
         direct_sources["delivery_workspace"] = source_fact(
             "delivery_workspace",
             last_read_at=now_utc_iso(),
             item_count=1 if selected_todo else 0,
         )
+    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
+    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
+    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
     if not prepared.inbox_priority_due:
         workspace_guard = build_agent_workspace_guard(
             prepared.item,
@@ -346,6 +352,8 @@ def _apply_selected_todo_guards(
             selected_todo=selected_todo,
             current_path=workspace_path,
             local_workspace=local_workspace,
+            project_asset=prepared.project_asset,
+            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
         )
     boundary_projection_repair = build_boundary_projection_repair_hint(
         {**goal_boundary, "write_scope": [
@@ -356,6 +364,8 @@ def _apply_selected_todo_guards(
         candidate_should_run=bool(route.should_run),
         capability_gate=prepared.capability_gate,
         selected_todo=selected_todo,
+        raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
+        goal_repo=prepared.item.get("repo") if isinstance(prepared.item, dict) else None,
     )
     if not workspace_guard and not boundary_projection_repair:
         return route
@@ -564,6 +574,7 @@ def build_quota_should_run(
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
+    retained_action_selection_todo_id: str | None = None,
     receipt_bound_monitor_phase: ReceiptBoundMonitorPhase | None = None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None = None,
     receipt_bound_terminal_phase: ReceiptBoundTerminalPhase | None = None,
@@ -581,6 +592,7 @@ def build_quota_should_run(
     authoritative_fallback_todo_items: FallbackTodoSource = None,
     replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None = None,
     app_scheduler_state_observer: Callable[[Mapping[str, Any]], None] | None = None,
+    reuse_fresh_canonical_snapshot: bool = False,
 ) -> dict[str, Any]:
     safe_goal_id = str(goal_id or "").strip()
     direct_sources: dict[str, dict[str, Any]] = {}
@@ -664,6 +676,7 @@ def build_quota_should_run(
             health_items=health_items,
             receipt_bound_todo_id=receipt_bound_todo_id,
             requested_action_todo_id=requested_action_todo_id,
+            retained_action_selection_todo_id=retained_action_selection_todo_id,
             receipt_bound_monitor_phase=receipt_bound_monitor_phase,
             receipt_bound_replay_phase=receipt_bound_replay_phase,
             receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
@@ -675,7 +688,19 @@ def build_quota_should_run(
             receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
             receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
             receipt_bound_replan_review=receipt_bound_replan_review,
+            reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
         )
+        if runtime_root is not None and turn_instance_id and prepared.agent_frontier_id:
+            prepared.vision_initialization_context = {
+                "runtime_root": str(runtime_root), "goal_id": safe_goal_id,
+                "agent_id": prepared.agent_frontier_id, "turn_instance_id": turn_instance_id,
+                "goal_ref": dict(goal_ref) if goal_ref is not None else None,
+                "receipt_bound": bool(receipt_bound_todo_id or receipt_bound_replan_obligation_id),
+                "todo_summary": prepared.agent_todo_summary,
+                "todo_items": prepared.agent_todo_planning_source_items,
+                "replan_obligation": prepared.replan_obligation,
+                "acceptance_gaps": prepared.goal_frontier_projection.get("acceptance_gaps"),
+            }
         route = _resolve_quota_should_run_route(prepared)
         route = _apply_selected_todo_guards(
             prepared,
@@ -689,6 +714,7 @@ def build_quota_should_run(
             turn_instance_id=turn_instance_id,
             include_agent_todo_detail=include_agent_todo_detail,
             runtime_root=runtime_root,
+            workspace_path=workspace_path,
             goal_ref=goal_ref,
             scheduler_state_read_observer=_app_scheduler_state_read_observer(
                 direct_sources, app_scheduler_state_observer,

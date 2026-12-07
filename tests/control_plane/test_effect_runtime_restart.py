@@ -171,6 +171,32 @@ def test_restart_stops_the_runtime_that_carries_the_serving_identity(
     effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
 
 
+def test_idle_runtime_retires_despite_a_silent_connection(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _isolate_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "1500")
+    started = effect_runtime.effect_runtime_result("runtime.ping", {})
+    info = json.loads(_runtime_info_path().read_text(encoding="utf-8"))
+    try:
+        # A caller that connected and then died never sends a request or closes.
+        with socket.create_connection((info["host"], int(info["port"]))):
+            deadline = time.monotonic() + 20
+            while True:
+                # A POSIX child stays visible to the probe until its parent reaps it.
+                effect_runtime._reap_exited_runtime_child(info)
+                if not effect_runtime._pid_is_alive(int(started["pid"])):
+                    break
+                assert time.monotonic() < deadline, "idle runtime stayed alive without listening"
+                time.sleep(0.2)
+            assert not _runtime_info_path().exists()
+            replacement = effect_runtime.effect_runtime_result("runtime.ping", {})
+        assert int(replacement["pid"]) != int(started["pid"])
+    finally:
+        effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
+
+
 def test_unqualified_serving_runtime_is_reported_with_a_restart_action(
     tmp_path: Path,
     monkeypatch,
@@ -212,6 +238,32 @@ def test_unqualified_serving_runtime_is_reported_with_a_restart_action(
     # restart is what makes an installed qualified Node take effect.
     assert restarted["runtime_identity"] == fresh_identity
     effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
+
+
+def test_unqualified_sqlite_backup_returns_a_public_diagnostic_over_socket(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _isolate_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    flags = os.environ.get("NODE_OPTIONS", "")
+    monkeypatch.setenv("NODE_OPTIONS", f"{flags} --no-experimental-sqlite".strip())
+    source, destination = tmp_path / "source.sqlite", tmp_path / "destination.sqlite"
+    try:
+        with pytest.raises(effect_runtime.EffectRuntimeRejected) as rejected:
+            effect_runtime.effect_runtime_result(
+                "coordination.sqlite_backup.snapshot",
+                {"source_path": str(source), "destination_path": str(destination)},
+            )
+        error = rejected.value
+        assert error.diagnostic_code == "sqlite_runtime_unqualified"
+        assert "Node 24.21.0 or newer" in str(error)
+        assert "loopx doctor --restart-runtime" in str(error)
+        assert str(tmp_path) not in str(error)
+        assert not destination.exists()
+        assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] > 0
+    finally:
+        effect_runtime.restart_effect_runtime()
 
 
 def test_deep_readiness_reports_the_identity_of_the_runtime_it_started(

@@ -41,7 +41,7 @@ second enum registry or writer.
 Todo completion, Turn settlement, Goal completion and result delivery are
 separate facts. A validated in-flight writeback can settle a Turn while its Todo
 remains open; a committed monitor observation can close without spending quota.
-A historical receipt records what happened and does not grant a new execution.
+
 `Running` remains derived from execution facts, not a new persisted Todo status.
 Legacy wire flags retain their codec semantics: for example, the canonical Todo
 record currently maps both `done` and `deferred` to `done=true`; callers must use
@@ -52,7 +52,7 @@ Use products for independent dimensions and sums for dependent alternatives.
 Within a selected TS domain, decode wire input into a constrained internal value;
 retain runtime source/fence checks because legal shape is not current authority.
 See [typed values](../../architecture/rfcs/typescript-control-plane-migration-v0.md#27-legal-domain-values-and-deterministic-decisions)
-and [composition verification](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md).
+and [composition verification](../../architecture/rfcs/verify-tree-v0.md).
 
 ## Runtime Decisions, Phases, And Read Conditions
 

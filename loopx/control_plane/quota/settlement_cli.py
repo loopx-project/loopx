@@ -7,6 +7,8 @@ import hashlib
 from collections.abc import Mapping
 from pathlib import Path
 
+from ..agents.agent_scope_frontier import AgentScopeFrontierAction
+from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..todos.contract import (
     normalize_todo_id,
     normalize_todo_replan_obligation_id,
@@ -20,10 +22,17 @@ from ..work_items.autonomous_replan_obligation import (
 from .effect_program import SettlementIdentity
 from .effective_action import EffectiveAction
 from .error_codes import HeartbeatReceiptIdentityConflictError
+from .execution_preparation import quota_prepared_lease_receipt_fields
 from .heartbeat_receipt import (
+    heartbeat_admission_next_action_details,
+    heartbeat_admission_resume_details,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
     upgrade_identityless_heartbeat_receipt,
+)
+from .selected_todo_projection import (
+    raw_agent_todo_summaries_from_status,
+    resolve_selected_todo_write_contract,
 )
 from .settlement import (
     QuotaSettlementReadback,
@@ -35,6 +44,7 @@ from .settlement_workspace_causality import (
     build_delivery_workspace_causality,
     delivery_workspace_causality_event_fields,
 )
+from .spend_sources import quota_spend_source_for_execution_context
 
 
 def reconcile_existing_heartbeat_receipt(
@@ -45,6 +55,10 @@ def reconcile_existing_heartbeat_receipt(
     turn_instance_id: str,
     existing: dict[str, object],
     goal_ref: Mapping[str, object] | None = None,
+    scheduler_execution_context: (
+        Mapping[str, object] | SchedulerExecutionContextResolution | None
+    ) = None,
+    status_payload: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], str, bool, str]:
     """Bind or qualify same-Turn work without replacing its settlement identity."""
 
@@ -140,8 +154,14 @@ def reconcile_existing_heartbeat_receipt(
                         "heartbeat receipt effect identity does not match its "
                         "persisted settlement binding"
                     )
-                rollout_details = quota_rollout_details(payload, args,
-                    todo_id=rollout_todo_id, replan_obligation_id=rollout_replan_obligation_id)
+                rollout_details = quota_rollout_details(
+                    payload,
+                    args,
+                    todo_id=rollout_todo_id,
+                    replan_obligation_id=rollout_replan_obligation_id,
+                    scheduler_execution_context=scheduler_execution_context,
+                    status_payload=status_payload,
+                )
                 rollout_details["settlement_effect_id"] = expected_effect_id
                 replan_packet = (
                     payload.get("replan_action_packet")
@@ -182,6 +202,8 @@ def reconcile_existing_heartbeat_receipt(
                 args,
                 todo_id=rollout_todo_id,
                 replan_obligation_id=rollout_replan_obligation_id,
+                scheduler_execution_context=scheduler_execution_context,
+                status_payload=status_payload,
             )
             receipt, upgraded = upgrade_identityless_heartbeat_receipt(
                 runtime_root,
@@ -219,6 +241,10 @@ def reconcile_existing_heartbeat_receipt_for_turn(
     turn_instance_id: str,
     existing: dict[str, object],
     goal_ref: Mapping[str, object] | None = None,
+    scheduler_execution_context: (
+        Mapping[str, object] | SchedulerExecutionContextResolution | None
+    ) = None,
+    status_payload: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], str, bool, str, bool]:
     """Reconcile an existing receipt and report whether the turn is receipt-ready."""
 
@@ -229,6 +255,8 @@ def reconcile_existing_heartbeat_receipt_for_turn(
         turn_instance_id=turn_instance_id,
         existing=existing,
         goal_ref=goal_ref,
+        scheduler_execution_context=scheduler_execution_context,
+        status_payload=status_payload,
     )
     return receipt, status, appended, stall_observation, True
 
@@ -283,6 +311,15 @@ def quota_rollout_settlement_binding(
         # decision and must not become this receipt's settlement identity.
         # Keeping the recovery receipt identity-less lets a verified same-Turn
         # reentry bind the next independent action without rewriting history.
+        return None, None
+
+    if (
+        getattr(args, "quota_command", None) == "should-run"
+        and payload.get("effective_action") == AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value
+        and payload.get("should_run") is False
+    ):
+        # A scoped wait can retain a missing Vision obligation for diagnosis.
+        # Its receipt grants no replan or Todo settlement identity on replay.
         return None, None
 
     explicit_todo_id = normalize_todo_id(getattr(args, "todo_id", None))
@@ -372,12 +409,136 @@ def quota_rollout_replan_obligation_id(
     return replan_obligation_id
 
 
+def _cli_rollout_details(
+    payload: Mapping[str, object],
+    args: argparse.Namespace,
+    *,
+    cli_channel: object,
+    todo_id: str | None,
+    replan_obligation_id: str | None,
+    scheduler_execution_context: (
+        Mapping[str, object] | SchedulerExecutionContextResolution | None
+    ),
+) -> dict[str, object]:
+    details: dict[str, object] = {}
+    if (
+        isinstance(cli_channel, Mapping)
+        and cli_channel.get("selection_required") is True
+        and payload.get("ok") is True
+        and payload.get("should_run") is True
+        and not todo_id
+        and not replan_obligation_id
+    ):
+        details["selection_required"] = True
+    spend_source = (
+        cli_channel.get("quota_spend_source")
+        if isinstance(cli_channel, Mapping)
+        else None
+    )
+    if not spend_source and getattr(args, "quota_command", None) == "should-run" and (
+        todo_id or replan_obligation_id
+    ):
+        # An explicit selection can bind a Turn before its hard lease creates a
+        # settlement plan. Preserve the host source for post-claim readback.
+        spend_source = quota_spend_source_for_execution_context(
+            scheduler_execution_context
+        )
+    if spend_source:
+        details["quota_spend_source"] = spend_source
+    return details
+
+
+def _replan_review_rollout_details(
+    payload: Mapping[str, object],
+    args: argparse.Namespace,
+    semantic_replan_obligation_id: str | None,
+) -> dict[str, object]:
+    obligation = payload.get("autonomous_replan_obligation")
+    if (
+        not semantic_replan_obligation_id
+        or not isinstance(obligation, Mapping)
+        or obligation.get("obligation_id") != semantic_replan_obligation_id
+    ):
+        return {}
+    from ...rollout_event_log import _safe_details
+    from ..work_items.replan_semantics_codec import project_replan_semantics
+
+    source = project_replan_semantics({
+        "operation": "receipt_review_source",
+        "agent_id": getattr(args, "agent_id", None),
+        "obligation": {key: value for key, value in obligation.items() if key != "replan_context"},
+    })
+    review = source["review_source"] if isinstance(source, Mapping) else None
+    if not isinstance(review, Mapping):
+        return {}
+    # Retain a short public stop clause verbatim.  A longer clause can
+    # still preserve its semantic identity through a digest, but only
+    # when the public metadata serializer accepts the entire source
+    # without private markers or whitespace normalization.  Unsafe or
+    # otherwise lossy sources keep legacy strict recovery.
+    try:
+        safe = _safe_details({
+            "semantic_replan_review_kind": review["kind"],
+            "semantic_replan_review_stop_condition": review["stop_condition"],
+            **({"semantic_replan_review_frontier_revision": review["frontier_revision"]}
+               if "frontier_revision" in review else {}),
+            **({"semantic_replan_review_trigger_checkpoints": review["trigger_checkpoints"]}
+               if "trigger_checkpoints" in review else {}),
+        })
+    except ValueError:
+        safe = {}
+    stop_condition = review.get("stop_condition")
+    frontier_revision = review.get("frontier_revision")
+    checkpoints = review.get("trigger_checkpoints")
+    companions_preserved = (
+        safe.get("semantic_replan_review_frontier_revision") == frontier_revision
+        and safe.get("semantic_replan_review_trigger_checkpoints") == checkpoints
+    )
+    if companions_preserved and safe.get("semantic_replan_review_stop_condition") == stop_condition:
+        return dict(safe)
+    if not (
+        companions_preserved
+        and safe.get("semantic_replan_review_kind") == review.get("kind")
+        and isinstance(stop_condition, str)
+        and len(stop_condition) > 240
+        and " ".join(stop_condition.split()) == stop_condition
+    ):
+        return {}
+    stop_details: dict[str, object] = {
+        "semantic_replan_review_kind": safe["semantic_replan_review_kind"],
+        # Older readers require the scalar stop field.  Keep them
+        # fail-closed on this path while a current reader verifies
+        # the full clause through its digest (and known contract,
+        # when available).
+        "semantic_replan_review_stop_condition": (
+            AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION
+        ),
+        "semantic_replan_review_stop_condition_sha256": hashlib.sha256(
+            stop_condition.encode("utf-8")
+        ).hexdigest(),
+        **({"semantic_replan_review_frontier_revision":
+            safe["semantic_replan_review_frontier_revision"]}
+           if "semantic_replan_review_frontier_revision" in safe else {}),
+    }
+    if stop_condition == AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION:
+        stop_details["semantic_replan_review_stop_contract_id"] = (
+            AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID
+        )
+    if isinstance(checkpoints, str):
+        stop_details["semantic_replan_review_trigger_checkpoints"] = checkpoints
+    return stop_details
+
+
 def quota_rollout_details(
     payload: Mapping[str, object],
     args: argparse.Namespace,
     *,
     todo_id: str | None,
     replan_obligation_id: str | None = None,
+    scheduler_execution_context: (
+        Mapping[str, object] | SchedulerExecutionContextResolution | None
+    ) = None,
+    status_payload: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     successor_todo_ids = (
         payload.get("successor_todo_ids")
@@ -398,7 +559,16 @@ def quota_rollout_details(
         else {}
     )
     retained_disposition = str(retained_selection.get("disposition") or "")
-    workspace_causality = build_delivery_workspace_causality(selected_todo)
+    selected_todo_contract = resolve_selected_todo_write_contract(
+        selected_todo,
+        *raw_agent_todo_summaries_from_status(
+            status_payload,
+            goal_id=str(
+                payload.get("goal_id") or getattr(args, "goal_id", "") or ""
+            ),
+        ),
+    )
+    workspace_causality = build_delivery_workspace_causality(selected_todo_contract)
     interaction = (
         payload.get("interaction_contract")
         if isinstance(payload.get("interaction_contract"), Mapping)
@@ -419,7 +589,7 @@ def quota_rollout_details(
     )
     details: dict[str, object] = {
         "command": "quota",
-        "quota_command": args.quota_command,
+        "quota_command": getattr(args, "quota_command", ""),
         "ok": bool(payload.get("ok")),
         "should_run": bool(payload.get("should_run")),
         "appended": bool(payload.get("appended")),
@@ -447,85 +617,59 @@ def quota_rollout_details(
         "quiet_noop_allowed": bool(agent_channel.get("quiet_noop_allowed")),
         "closeout_required": closeout_required,
     }
-    if closeout_required and selected_todo and selected_todo.get("todo_id") == todo_id:
-        # Freeze canonical selection facts at positive admission. Reentry must
-        # not mistake this already-runnable timer for a newly authored wait.
-        # The TypeScript recovery owner validates the comparison; unknown
-        # readiness and an absent timer remain explicit null facts here.
-        details["admission_resume_when"] = selected_todo.get("resume_when")
-        details["admission_resume_ready"] = selected_todo.get("resume_ready")
+    if closeout_required:
+        details.update(heartbeat_admission_resume_details(todo_id=todo_id, selected_todo=selected_todo))
+        details.update(heartbeat_admission_next_action_details(
+            todo_id=todo_id, agent_id=getattr(args, "agent_id", None), lane=payload.get("agent_lane_next_action"),
+        ))
     recovery = payload.get("unsettled_host_turn_recovery")
-    if isinstance(recovery, Mapping) and recovery.get("state") == "recovery_required":
+    if (
+        not getattr(args, "scheduler_observation", False)
+        and isinstance(recovery, Mapping)
+        and recovery.get("state") == "recovery_required"
+    ):
         checkpoint = recovery.get("admission_checkpoint")
         if isinstance(checkpoint, Mapping):
             details.update(checkpoint)
     replan_packet = payload.get("replan_action_packet")
-    obligation = payload.get("autonomous_replan_obligation")
-    if semantic_replan_obligation_id and isinstance(obligation, Mapping) and obligation.get("obligation_id") == semantic_replan_obligation_id:
-        from ...rollout_event_log import _safe_details
-        from ..work_items.replan_semantics_codec import project_replan_semantics
-
-        source = project_replan_semantics({"operation": "receipt_review_source",
-            "agent_id": getattr(args, "agent_id", None),
-            "obligation": {key: value for key, value in obligation.items() if key != "replan_context"}})
-        review = source["review_source"]
-        if isinstance(review, Mapping):
-            # Retain a short public stop clause verbatim.  A longer clause can
-            # still preserve its semantic identity through a digest, but only
-            # when the public metadata serializer accepts the entire source
-            # without private markers or whitespace normalization.  Unsafe or
-            # otherwise lossy sources keep legacy strict recovery.
-            try:
-                safe = _safe_details({"semantic_replan_review_kind": review["kind"],
-                    "semantic_replan_review_stop_condition": review["stop_condition"]})
-            except ValueError:
-                safe = {}
-            stop_condition = review.get("stop_condition")
-            if safe.get("semantic_replan_review_stop_condition") == stop_condition:
-                details.update(safe)
-            elif (
-                safe.get("semantic_replan_review_kind") == review.get("kind")
-                and isinstance(stop_condition, str)
-                and len(stop_condition) > 240
-                and " ".join(stop_condition.split()) == stop_condition
-            ):
-                stop_details = {
-                    "semantic_replan_review_kind": safe["semantic_replan_review_kind"],
-                    # Older readers require the scalar stop field.  Keep them
-                    # fail-closed on this path while a current reader verifies
-                    # the full clause through its digest (and known contract,
-                    # when available).
-                    "semantic_replan_review_stop_condition": (
-                        AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION
-                    ),
-                    "semantic_replan_review_stop_condition_sha256": hashlib.sha256(
-                        stop_condition.encode("utf-8")
-                    ).hexdigest(),
-                }
-                if stop_condition == AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION:
-                    stop_details["semantic_replan_review_stop_contract_id"] = (
-                        AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID
-                    )
-                details.update(stop_details)
-    receipt = payload.get("heartbeat_receipt")
-    capability_guard = (replan_packet.get("capability_guard") if isinstance(replan_packet, Mapping) else None) or (
-        receipt.get("semantic_replan_capability_guard") if isinstance(receipt, Mapping) else None
+    details.update(
+        _replan_review_rollout_details(payload, args, semantic_replan_obligation_id)
     )
-    if isinstance(capability_guard, Mapping):
+    receipt = payload.get("heartbeat_receipt")
+    capability_guard = (
+        replan_packet.get("capability_guard")
+        if isinstance(replan_packet, Mapping)
+        else None
+    )
+    if (
+        capability_guard is None
+        and semantic_replan_obligation_id
+        and isinstance(receipt, Mapping)
+        and normalize_todo_replan_obligation_id(
+            receipt.get("semantic_replan_obligation_id")
+        )
+        == semantic_replan_obligation_id
+    ):
+        capability_guard = receipt.get("semantic_replan_capability_guard")
+    if (
+        semantic_replan_obligation_id
+        and "semantic_replan_review_kind" not in details
+        and isinstance(capability_guard, Mapping)
+    ):
         details["semantic_replan_capability_id"] = capability_guard["capability_id"]
         details["semantic_replan_gap_id"] = capability_guard["gap_id"]
         details["semantic_replan_frontier_revision"] = capability_guard["frontier_revision"]
     cli_channel = interaction.get("cli_channel")
-    if (
-        isinstance(cli_channel, Mapping)
-        and cli_channel.get("selection_required") is True
-        and payload.get("ok") is True
-        and payload.get("should_run") is True
-        and not todo_id and not replan_obligation_id
-    ):
-        details["selection_required"] = True
-    if isinstance(cli_channel, Mapping) and cli_channel.get("quota_spend_source"):
-        details["quota_spend_source"] = cli_channel["quota_spend_source"]
+    details.update(
+        _cli_rollout_details(
+            payload,
+            args,
+            cli_channel=cli_channel,
+            todo_id=todo_id,
+            replan_obligation_id=replan_obligation_id,
+            scheduler_execution_context=scheduler_execution_context,
+        )
+    )
     retained_todo_id = normalize_todo_id(retained_selection.get("retained_todo_id"))
     if retained_todo_id:
         retained_bound = retained_disposition == "preserve_retained_todo"
@@ -545,6 +689,13 @@ def quota_rollout_details(
         )
     if workspace_causality:
         details.update(delivery_workspace_causality_event_fields(workspace_causality))
+    details.update(quota_prepared_lease_receipt_fields(
+        agent_channel.get("execution_preparation"),
+        todo_id=todo_id,
+        selected_todo_id=details["selected_todo_id"],
+        agent_id=getattr(args, "agent_id", None),
+        delivery_admitted=closeout_required,
+    ))
     return details
 
 

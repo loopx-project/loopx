@@ -1,7 +1,9 @@
 """Real File/SQLite capture to DSH stdio; the explicit runner invokes no model."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import io
 import json
 import os
 from pathlib import Path
@@ -13,21 +15,113 @@ import pytest
 
 import loopx
 
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.quota.turn_envelope import (
-    build_turn_envelope, compose_turn_decision, turn_envelope_action_signature_document,
+    build_turn_envelope, turn_envelope_action_signature_document,
 )
 from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
 from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import _canonical_hash
 from loopx.control_plane.turn_driver import codex_context
+from loopx.entrypoint import main as entrypoint_main
+from loopx.hosts.dsh.turn_host_adapter import main as dsh_adapter_main
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.host_process_fixture import assert_host_task_context
 from tests.control_plane.test_agent_context import POLICY
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, SELECTED_REPLAN_TODO_ID,
     _bind_selected_replan_guard, _configure_selected_todo_replan_fixture,
-    _initialize_fixture_authority, _initialize_git_checkout, _run_cli, _write_fixture,
+    _initialize_fixture_authority, _initialize_git_checkout, _write_fixture,
 )
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime_after_test(monkeypatch: pytest.MonkeyPatch):
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_in_process_main(
+    runner,
+    args: list[str],
+    *,
+    input_text: str | None = None,
+    cwd: Path | None = None,
+    env_overrides: dict[str, str | None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved_stdin = sys.stdin
+    saved_cwd = Path.cwd() if cwd is not None else None
+    saved_env: dict[str, str | None] = {}
+    if env_overrides:
+        for key, value in env_overrides.items():
+            saved_env[key] = os.environ.get(key)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    if input_text is not None:
+        sys.stdin = io.StringIO(input_text)
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = int(runner(args))
+            except SystemExit as exc:
+                raw_code = exc.code
+                code = 0 if raw_code is None else (int(raw_code) if isinstance(raw_code, int) else 1)
+    finally:
+        if saved_cwd is not None:
+            os.chdir(saved_cwd)
+        sys.stdin = saved_stdin
+        for key, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+    return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
+
+
+def _run_dsh_adapter(
+    command: list[str],
+    *,
+    input_text: str,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(command, input=input_text, text=True, capture_output=True, timeout=30)
+    idx = command.index("loopx.hosts.dsh")
+    return _run_in_process_main(dsh_adapter_main, command[idx + 1:], input_text=input_text)
+
+
+def _run_guard_cli(
+    registry: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    argv = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args]
+    if via_subprocess:
+        proc = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *argv],
+            cwd=cwd,
+            env={**os.environ, "LOOPX_CONTEXT_DELIVERY": "off"},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+    else:
+        proc = _run_in_process_main(
+            entrypoint_main,
+            argv,
+            cwd=cwd,
+            env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
+        )
+    assert proc.stdout.strip(), proc.stderr
+    return proc.returncode, json.loads(proc.stdout)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -71,25 +165,35 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
         "--turn-instance-id", "host-context-turn", "--codex-app",
         "--available-capability", "filesystem_read", "--available-capability", "subagent_spawn",
-        "--turn-envelope", "--decision-output-dir", str(capture), *delivery]
-    produced = subprocess.run(guard, cwd=project, text=True, capture_output=True, timeout=30)
+        "--decision-output-dir", str(capture), *delivery]
+    produced = (
+        subprocess.run(guard, cwd=project, text=True, capture_output=True, timeout=30)
+        if (provider == "sqlite" and mode == "inline")
+        else _run_in_process_main(entrypoint_main, guard[1:], cwd=project)
+    )
     assert produced.returncode == 0, produced.stdout + produced.stderr
     original = (capture / "decision.json").read_bytes()
     source = json.loads(original)
-    if mode == "legacy_reference":
-        assert json.loads(produced.stdout)["schema_version"] == "loopx_turn_envelope_v0"
-    envelope = build_turn_envelope(source, captured_decision_path=str(capture / "decision.json"))
+    assert source["schema_version"] == "loopx_turn_envelope_v1"
     context = source["interaction_contract"].get("agent_context")
     assert bool(context) is (mode != "off")
-    if not context:
-        assert "agent_context" not in envelope
     if mode == "legacy_reference":
+        assert json.loads(produced.stdout) == source
+        # The historical decoder receives an explicit adapter over the original
+        # source and its recorded host binding.
+        envelope = build_turn_envelope(source, captured_decision_path=str(capture / "decision.json"))
         envelope["agent_context"] = {
             **{k: context[k] for k in ("schema_version", "phase", "scope", "target", "authority", "delivery")},
             "content_hash": _canonical_hash(context),
             "detail_ref": "full_decision.interaction_contract.agent_context",
             "instruction": "Read original capability context before planning.",
         }
+        goal_source = next(row for row in source["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+                           if row["source"] == "goal_state")
+        envelope["required_reads"] = [{
+            **{key: goal_source[key] for key in ("source", "ordering", "command")},
+            "reason": "Read the original Goal file before work.",
+        }]
         digest = _canonical_hash(turn_envelope_action_signature_document(envelope))
         envelope["action_signature"].update(source_hash=digest, envelope_hash=digest)
 
@@ -100,19 +204,21 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         "    Path(workspace, 'received.txt').write_text(prompt)\n"
         "    return json.dumps({'result_kind':'wait','summary':'Protocol input recorded.'})\n"
     )
-    command = [sys.executable, "-m", "loopx.dsh_goal_mode", "--workspace", str(project),
+    command = [sys.executable, "-m", "loopx.hosts.dsh", "--workspace", str(project),
                "--dsh-home", str(tmp_path / "host-home"), "--dsh-runner", str(runner)]
-    # Ordinary quota still emits v0 in this extraction. Its recorded envelope
-    # must not be paired with a newly normalized source. Current Turn planning
-    # accepts that complete source directly and publishes its own capture.
-    plan = build_loopx_turn_plan(envelope if mode == "legacy_reference" else compose_turn_decision(source),
+    plan = build_loopx_turn_plan(envelope if mode == "legacy_reference" else source,
         host="dsh", execution_mode="isolated-headless", turn_instance_id="host-context-turn")
     if mode != "legacy_reference":
+        assert plan["work_contract"] == source
         plan = prepare_turn_decision_capture(plan, journal_path=tmp_path / "current-turn" / "journal.json",
             decision=plan["work_contract"], existing_journal=False)
     request = build_loopx_turn_host_request(plan)
     before = {p: p.read_bytes() for p in runtime.rglob("*") if p.is_file()}
-    result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, timeout=30)
+    result = _run_dsh_adapter(
+        command,
+        input_text=json.dumps(request),
+        via_subprocess=(provider == "sqlite" and mode == "inline"),
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["result_kind"] == "wait"
     prompt_path = project / "received.txt"
@@ -124,6 +230,10 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         assert authority["action_signature"] == envelope["action_signature"]
         assert authority["required_reads"] == envelope["required_reads"]
         assert authority["required_reads"]
+        if os.name != "nt":
+            read_goal = subprocess.run(shlex.split(authority["required_reads"][0]["command"]),
+                capture_output=True, check=True)
+            assert read_goal.stdout == state.read_bytes()
         assert authority["detail_ref"] == envelope["detail_ref"]
         detail = authority["detail_ref"]
         read = subprocess.run(shlex.split(detail["full_decision"]), capture_output=True, check=True).stdout
@@ -132,12 +242,12 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         assert _canonical_hash(json.loads(read)["interaction_contract"]["agent_context"]) == authority["agent_context"]["content_hash"]
         invalid = deepcopy(request)
         invalid["turn_envelope"]["agent_context"]["scope"]["agent_id"] = "wrong-agent"
-        rejected = subprocess.run(command, input=json.dumps(invalid), text=True, capture_output=True, timeout=30)
+        rejected = _run_dsh_adapter(command, input_text=json.dumps(invalid))
         assert rejected.returncode != 0 and "action signature" in rejected.stderr
         assert prompt_path.read_text() == prompt
         invalid = deepcopy(request)
         invalid["turn_envelope"]["required_reads"] = []
-        rejected = subprocess.run(command, input=json.dumps(invalid), text=True, capture_output=True, timeout=30)
+        rejected = _run_dsh_adapter(command, input_text=json.dumps(invalid))
         assert rejected.returncode != 0 and "action signature" in rejected.stderr
         assert prompt_path.read_text() == prompt
     else:
@@ -147,10 +257,9 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         detail = actual["detail_ref"]["captured_decision"]
         delivered_work = json.loads(Path(detail["path"]).read_text())
         assert delivered_work == plan["work_contract"]
+        model_context = assert_host_task_context(actual, delivered_work)
         assert actual["source_decision_hash"] == plan["source_decision_hash"]
-        assert "work_contract" not in actual
-        assert "Validate the complete acceptance: " + "preserve original evidence; " * 180 in json.dumps(delivered_work)
-        assert "turn_envelope" not in actual and "turn_authority" not in actual
+        assert "Validate the complete acceptance: " + "preserve original evidence; " * 180 in json.dumps(model_context)
         delivered_context = delivered_work["interaction_contract"].get("agent_context")
         assert delivered_context == context
         if context:
@@ -159,7 +268,7 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
                              ("schema_version", "loopx_turn_envelope_v999")):
             invalid = deepcopy(request)
             invalid["work_contract"][field] = value
-            rejected = subprocess.run(command, input=json.dumps(invalid), text=True, capture_output=True, timeout=30)
+            rejected = _run_dsh_adapter(command, input_text=json.dumps(invalid))
             assert rejected.returncode != 0 and "complete Turn contract rejected" in rejected.stderr
             assert prompt_path.read_text() == prompt  # Refusal precedes the provider seam.
         channel = source["interaction_contract"]["agent_channel"]
@@ -168,7 +277,7 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
             for row in channel["work_context"]["sources"])
         invalid = deepcopy(request)
         invalid["work_contract"]["interaction_contract"]["agent_channel"]["work_context"]["sources"] = []
-        rejected = subprocess.run(command, input=json.dumps(invalid), text=True, capture_output=True, timeout=30)
+        rejected = _run_dsh_adapter(command, input_text=json.dumps(invalid))
         assert rejected.returncode != 0 and "complete Turn contract rejected" in rejected.stderr
         assert prompt_path.read_text() == prompt
     assert (capture / "decision.json").read_bytes() == original
@@ -191,25 +300,25 @@ def test_bound_replan_reaches_actual_host_with_original_evidence(tmp_path, monke
     # fixture through its explicit conversion helper before exercising delivery.
     _initialize_fixture_authority(project, runtime, provider=provider)
     turn = "host-replan-turn"
-    code, initial = _run_cli(registry, runtime, "quota", "should-run",
+    code, initial = _run_guard_cli(registry, runtime, "quota", "should-run",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn,
-        "--codex-app",  cwd=project)
+        "--codex-app", cwd=project)
     assert code == 0 and initial["decision"] == "autonomous_replan_required", initial
     _bind_selected_replan_guard(registry, runtime, project, turn)
     capture = tmp_path / "capture"
-    code, envelope = _run_cli(registry, runtime, "quota", "should-run",
+    code, emitted = _run_guard_cli(registry, runtime, "quota", "should-run",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", SELECTED_REPLAN_TODO_ID, "--turn-instance-id", turn,
-        "--codex-app", "--turn-envelope", "--decision-output-dir", str(capture), cwd=project)
-    assert code == 0, envelope
+        "--codex-app", "--decision-output-dir", str(capture), cwd=project)
+    assert code == 0, emitted
     original = (capture / "decision.json").read_bytes()
     source = json.loads(original)
-    assert envelope["schema_version"] == "loopx_turn_envelope_v0"
+    assert emitted == source and source["schema_version"] == "loopx_turn_envelope_v1"
     agent_channel = source["interaction_contract"]["agent_channel"]
     assert agent_channel["delivery_allowed"] is False
     assert agent_channel["must_attempt"] is True
-    plan = build_loopx_turn_plan(compose_turn_decision(source), host="dsh", execution_mode="isolated-headless",
-                                 turn_instance_id=turn)
+    plan = build_loopx_turn_plan(source, host="dsh", execution_mode="isolated-headless", turn_instance_id=turn)
+    assert plan["work_contract"] == source
     plan = prepare_turn_decision_capture(plan, journal_path=tmp_path / "turn" / "journal.json",
         decision=plan["work_contract"], existing_journal=False)
     assert plan["route"]["kind"] == "replan_required"
@@ -223,24 +332,35 @@ def test_bound_replan_reaches_actual_host_with_original_evidence(tmp_path, monke
         "    Path(workspace, 'received.txt').write_text(prompt)\n"
         "    return json.dumps({'result_kind':'wait','summary':'Replan input recorded.'})\n"
     )
-    command = [sys.executable, "-m", "loopx.dsh_goal_mode", "--workspace", str(project),
+    command = [sys.executable, "-m", "loopx.hosts.dsh", "--workspace", str(project),
                "--dsh-home", str(tmp_path / "host-home"), "--dsh-runner", str(runner)]
     request = build_loopx_turn_host_request(plan)
     codex_prompt, _ = prepare_codex_cli_input(request)
     assert "Read detail_ref.replan_action_packet.review" in codex_prompt
     assert "before reading detail_ref.replan_action_packet.writeback" in codex_prompt
     before = {p: p.read_bytes() for p in runtime.rglob("*") if p.is_file()}
-    result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, timeout=30)
+    result = _run_dsh_adapter(
+        command,
+        input_text=json.dumps(request),
+        via_subprocess=(provider == "sqlite"),
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["result_kind"] == "wait"
     prompt_path = project / "received.txt"
     prompt = prompt_path.read_text()
     actual, _ = json.JSONDecoder().raw_decode(prompt.split("Turn request:\n", 1)[1])
+    assert actual["schema_version"] == "loopx_turn_model_context_v0"
     assert actual["source_decision_hash"] == plan["source_decision_hash"]
-    assert "work_contract" not in actual
-    # This Goal body is a pending original read, exercised below; a complete
-    # contract does not require every retained source to be inline.
-    assert "turn_envelope" not in actual and "turn_authority" not in actual
+    assert not {"work_contract", "turn_envelope", "turn_authority"}.intersection(actual)
+    model_context = actual["task_context"]
+    model_replan = model_context["replan_action_packet"]
+    original_replan = plan["work_contract"]["replan_action_packet"]
+    for key in ("obligation_id", "planning_guidance", "uncovered_frontier"):
+        assert model_replan[key] == original_replan[key]
+    original_plan = source["interaction_contract"]["cli_channel"]["settlement_plan"]
+    authoring = next(step["vision_authoring"] for step in original_plan["ordered_steps"]
+                     if step["kind"] == "durable_writeback")
+    assert model_replan["writeback_contract"]["vision_authoring"] == authoring
     # Execute the original observation readers actually delivered to the provider.
     detail = actual["detail_ref"]
     packet = detail["replan_action_packet"]
@@ -250,12 +370,16 @@ def test_bound_replan_reaches_actual_host_with_original_evidence(tmp_path, monke
     captured = detail["captured_decision"]
     assert (captured["goal_id"], captured["agent_id"], captured["turn_instance_id"]) == (GOAL_ID, AGENT_ID, turn)
     read = subprocess.run(shlex.split(detail["full_decision"]), capture_output=True, check=True).stdout
-    assert json.loads(read) == plan["work_contract"]
-    assert build_turn_envelope(json.loads(read))["action_signature"]["source_decision_hash"] == actual["source_decision_hash"]
+    recovered = json.loads(read)
+    assert recovered == plan["work_contract"]
+    assert recovered["contract_binding"]["content_hash"] == actual["source_decision_hash"]
     assert context["obligation_id"] == source["replan_action_packet"]["obligation_id"]
-    goal_read = next(r for r in agent_channel["required_reads"] if r["source"] == "goal_state")
-    delivered_goal = subprocess.run(shlex.split(goal_read["command"]), capture_output=True, check=True).stdout
-    assert delivered_goal == goal_bytes and stop.encode() in delivered_goal
+    delivered = model_context["interaction_contract"]["agent_channel"]
+    goal_source = next(row["content"] for row in delivered["work_context"]["sources"]
+                       if row["source"] == "goal_state")
+    assert goal_source["full_source"] is True
+    assert goal_source["text"].encode() == goal_bytes and stop in goal_source["text"]
+    assert not any(row["source"] == "goal_state" for row in delivered["required_reads"])
     assert "Read detail_ref.replan_action_packet.review" in prompt
     assert "before reading detail_ref.replan_action_packet.writeback" in prompt
     assert "Never re-enter quota admission" in prompt
@@ -263,7 +387,7 @@ def test_bound_replan_reaches_actual_host_with_original_evidence(tmp_path, monke
     for field in ("obligation_id", "planning_guidance", "uncovered_frontier"):
         invalid = deepcopy(request)
         invalid["work_contract"]["replan_action_packet"][field] = "changed after signing"
-        rejected = subprocess.run(command, input=json.dumps(invalid), text=True, capture_output=True, timeout=30)
+        rejected = _run_dsh_adapter(command, input_text=json.dumps(invalid))
         assert rejected.returncode != 0 and "complete Turn contract rejected" in rejected.stderr
         assert prompt_path.read_text() == prompt
     assert (capture / "decision.json").read_bytes() == original

@@ -265,3 +265,39 @@ def test_deadline_after_link_qualification_blocks_admission_and_adoption(tmp_pat
     monkeypatch.setattr(module, "effect_runtime_result", observe)
     module.adoption_evidence(runner, "source", "consumer")
     assert captured == [False]
+
+
+def test_dependency_observation_reuses_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import delegation_results as module
+
+    version = "b" * 64
+    roots = [
+        {"operation_id": f"source-{i}", "ref": f"out-{i}.json", "sha256": version,
+         "input_ref": f"in-{i}.json", "input_available": True}
+        for i in range(3)
+    ]
+    request = {"inputs": [{"delegation": {"operation_id": f"source-{i}"}} for i in range(3)]}
+    runner = SimpleNamespace(
+        _read_current=lambda op: {"status": "accepted", "artifacts": [{"ref": f"out-{op[-1]}.json", "sha256": version}]},
+        path=lambda op: tmp_path / op,
+        _bound=lambda row: {},
+    )
+    monkeypatch.setattr(module._ResultUseRead, "inputs", lambda self, binding, brief: roots if brief["inputs"] else [])
+    monkeypatch.setattr(module, "operation_brief", lambda service, row: {"inputs": []})
+    monkeypatch.setattr(module, "_read", lambda path: {})
+
+    fingerprints: list[str] = []
+    original = effect_runtime._runtime_fingerprint
+
+    def count_fingerprint(*args, **kwargs):
+        value = original(*args, **kwargs)
+        fingerprints.append(value)
+        return value
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_fingerprint)
+    links, aggregate = module._dependency_observation(runner, {}, request)
+    assert aggregate["state"] == "current"
+    assert len(links) == 3 and all(link["state"] == "current" for link in links)
+    assert len(fingerprints) == 1

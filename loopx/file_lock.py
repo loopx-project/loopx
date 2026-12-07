@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import errno
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -13,6 +14,8 @@ from pathlib import Path
 import re
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 import importlib
@@ -298,7 +301,7 @@ def _identity(
     operation: str | None,
     policy: LockAcquisitionPolicy,
 ) -> dict[str, object]:
-    return {
+    record: dict[str, object] = {
         "pid": os.getpid(),
         # A pid is only meaningful on the machine that wrote this record. Two
         # hosts sharing one runtime root can both read the holder, so the record
@@ -311,6 +314,10 @@ def _identity(
         ),
         "operation": _safe_label(operation or policy.value, fallback=policy.value),
     }
+    machine_id = lock_holder_machine_id()
+    if machine_id is not None:
+        record["machine_id"] = machine_id
+    return record
 
 
 def _holder_record(
@@ -423,6 +430,7 @@ _HOLDER_RECORD_FIELDS = frozenset(
         "lock_id",
         "policy",
         "host",
+        "machine_id",
         "pid",
         "agent_id",
         "operation",
@@ -471,6 +479,70 @@ def lock_holder_host_label() -> str:
     return _safe_label(socket.gethostname(), fallback="unknown")
 
 
+@lru_cache(maxsize=1)
+def lock_holder_machine_id() -> str | None:
+    """Return a stable opaque machine identifier digest across DHCP hostname shifts."""
+
+    raw_id = ""
+    if sys.platform == "darwin":
+        try:
+            completed = subprocess.run(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=2,
+            )
+            if completed.returncode == 0:
+                match = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', completed.stdout or "")
+                if match:
+                    raw_id = match.group(1).strip()
+        except (OSError, subprocess.SubprocessError):
+            raw_id = ""
+    elif os.name == "nt":
+        try:
+            winreg = importlib.import_module("winreg")
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Cryptography",
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "MachineGuid")
+                if isinstance(value, str):
+                    raw_id = value.strip()
+        except OSError:
+            raw_id = ""
+    else:
+        for candidate in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            if text:
+                raw_id = text
+                break
+    if not raw_id:
+        return None
+    return hashlib.sha256(f"loopx-lock-machine-v1:{raw_id}".encode("utf-8")).hexdigest()[:24]
+
+
+def lock_holder_matches_local_machine(record: Mapping[str, object]) -> bool:
+    """Return whether a holder record was written by this local machine.
+
+    Prefer the opaque ``machine_id`` digest when recorded so macOS DHCP
+    hostname changes across reboots do not misclassify local crashed locks as
+    ``foreign_host``. Legacy records without ``machine_id`` keep fail-closed
+    hostname comparison.
+    """
+
+    record_mid = record.get("machine_id")
+    if isinstance(record_mid, str) and record_mid:
+        local_mid = lock_holder_machine_id()
+        return bool(local_mid and record_mid == local_mid)
+    return record.get("host") == lock_holder_host_label()
+
+
 # Liveness of a lock's last holder, read from its record alone. The kernel lock
 # is never probed: a probe would hold the lock for an instant, and a real
 # single-flight acquisition racing that instant would be refused for nothing.
@@ -510,7 +582,7 @@ def lock_holder_liveness(path: Path) -> tuple[str, dict[str, object]]:
     released_at = record.get("released_at")
     if isinstance(released_at, str) and released_at:
         return LOCK_HOLDER_RELEASED, record
-    if record.get("host") != lock_holder_host_label():
+    if not lock_holder_matches_local_machine(record):
         return LOCK_HOLDER_FOREIGN_HOST, record
     pid = record.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int):
@@ -739,13 +811,39 @@ def try_exclusive_file_lock(
 ) -> Iterator[Path | None]:
     """Try once to hold a sibling lock file for single-flight work.
 
-    ``None`` means another process already owns the lock. POSIX uses ``flock``;
-    Windows uses the standard-library ``msvcrt`` byte-range lock.
-    Non-executing recovery can preserve the previous holder record while
-    taking the same kernel fence, so a failed recovery does not consume proof
-    of the original executor's death. Other callers retain normal recording.
+    ``None`` means another process already owns the lock. Non-executing
+    recovery can take the fence without overwriting the prior holder record.
     """
+    with _try_exclusive_lock(
+        path, agent_id=agent_id, operation=operation, preserve_holder=preserve_holder,
+    ) as held:
+        yield None if held is None else held[0]
 
+
+@contextmanager
+def try_posix_child_retained_file_lock(
+    path: Path, *, operation: str,
+) -> Iterator[int | None]:
+    """Yield the POSIX lock descriptor for explicit inheritance by a supervisor.
+
+    Only closing all copies releases the flock. The descriptor is not generally
+    inheritable; pass it only to the child that owns this operation's cleanup.
+    """
+    if fcntl is None:
+        raise RuntimeError("child-retained file locks require POSIX flock")
+    with _try_exclusive_lock(path, operation=operation, release_by_close=True) as held:
+        yield None if held is None else held[1]
+
+
+@contextmanager
+def _try_exclusive_lock(
+    path: Path,
+    *,
+    agent_id: str | None = None,
+    operation: str | None = None,
+    preserve_holder: bool = False,
+    release_by_close: bool = False,
+) -> Iterator[tuple[Path, int] | None]:
     lock_path = _lock_path(path)
     holder_path = lock_holder_path(path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -771,7 +869,7 @@ def try_exclusive_file_lock(
                     holder_path=holder_path,
                     record=record,
                 )
-            yield lock_path
+            yield lock_path, lock_file.fileno()
         finally:
             if not preserve_holder:
                 _mark_released(
@@ -780,7 +878,8 @@ def try_exclusive_file_lock(
                     holder_path=holder_path,
                     record=record,
                 )
-            _release_kernel_lock(lock_file)
+            if not release_by_close:
+                _release_kernel_lock(lock_file)
 
 
 EFFECT_MUTATION_LOCK_SUFFIX = ".ts-effect.lock"
@@ -1174,6 +1273,7 @@ def exclusive_mutation_file_lock(
     policy: LockAcquisitionPolicy | str = LockAcquisitionPolicy.MUTATION,
     timeout_seconds: float | None = None,
     poll_interval_seconds: float | None = None,
+    stale_probe_interval_seconds: float = 0.0,
     agent_id: str | None = None,
     operation: str | None = None,
 ) -> Iterator[Path]:
@@ -1198,6 +1298,7 @@ def exclusive_mutation_file_lock(
     started_at = _utc_now_iso()
     deadline = started + timeout
     retried_reclaimed_lock = False
+    next_stale_probe = started
     while True:
         try:
             descriptor = os.open(
@@ -1206,13 +1307,17 @@ def exclusive_mutation_file_lock(
                 0o600,
             )
         except FileExistsError:
-            reclaimed = _reclaim_stale_effect_mutation_lock(effect_lock_path)
-            # A zero-wait probe gets one immediate acquisition attempt after
-            # proving and removing a dead owner. It never waits for a live one.
-            if reclaimed and not retried_reclaimed_lock:
-                retried_reclaimed_lock = True
-                continue
             now = time.monotonic()
+            # Keep attempting acquisition at the regular cadence. Checking
+            # whether a marker needs recovery can use a slower cadence, with a
+            # final probe at the deadline even for a zero-wait attempt.
+            if now >= min(next_stale_probe, deadline):
+                next_stale_probe = now + stale_probe_interval_seconds
+                reclaimed = _reclaim_stale_effect_mutation_lock(effect_lock_path)
+                if reclaimed and not retried_reclaimed_lock:
+                    retried_reclaimed_lock = True
+                    continue
+                now = time.monotonic()
             if now >= deadline:
                 raise _timeout_error(
                     path,
@@ -1244,14 +1349,12 @@ def exclusive_mutation_file_lock(
     try:
         yield effect_lock_path
     finally:
-        _release_effect_mutation_lock(
-            effect_lock_path,
-            token,
-            # Lock cleanup is secondary to the durable body result.  A cleanup
-            # failure must not replace either a successful result or its
-            # original exception; stale-owner recovery handles a later retry.
-            suppress_errors=True,
-        )
+        # A transient cleanup error can strand the marker while its process is
+        # still alive. Retry once for the marker this context created and let
+        # the release operation recheck its token and claim before retiring it.
+        released = _release_effect_mutation_lock(effect_lock_path, token, suppress_errors=True)
+        if not released and _same_effect_file_identity(identity, _effect_file_identity(effect_lock_path)):
+            _release_effect_mutation_lock(effect_lock_path, token, suppress_errors=True)
 
 
 @contextmanager
@@ -1261,13 +1364,15 @@ def exclusive_cross_runtime_file_lock(
     policy: LockAcquisitionPolicy | str = LockAcquisitionPolicy.MUTATION,
     timeout_seconds: float | None = None,
     poll_interval_seconds: float | None = None,
+    stale_probe_interval_seconds: float = 0.0,
     agent_id: str | None = None,
     operation: str | None = None,
 ) -> Iterator[Path]:
     """Source writers retain their existing order: mutation marker, then kernel."""
     with exclusive_mutation_file_lock(
         path, policy=policy, timeout_seconds=timeout_seconds,
-        poll_interval_seconds=poll_interval_seconds, agent_id=agent_id, operation=operation,
+        poll_interval_seconds=poll_interval_seconds, stale_probe_interval_seconds=stale_probe_interval_seconds,
+        agent_id=agent_id, operation=operation,
     ):
         with exclusive_file_lock(
             path, policy=policy, timeout_seconds=timeout_seconds,

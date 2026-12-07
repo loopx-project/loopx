@@ -81,25 +81,75 @@ agents:
       replan_after_turns: 6
 ```
 
-For an explicitly selected **heartbeat-only** context experiment, add
-`turn_envelope: true` to `kwargs` (default `false`). Each wake creates a private
-capture root and asks the product renderer for a short TurnEnvelope dispatcher.
-Full decisions remain available through `detail_ref.full_decision` from the same
-guard invocation. Selection/reentry still evaluate current authority; generated
-selection commands retain the capture root. When enabled, the setting appears in install,
-execution and wake receipts as `turn_envelope: true`. When disabled, the field
-and worker environment override are absent, preserving the pre-opt-in shape. Invalid native-Goal/plain/Turn-driver combinations
-fail before execution. Set it back to `false` for the next run to roll back;
-do not change a running trial's treatment. Captures contain private Goal context.
-Transport tests do not establish lower token cost or better model decisions.
+### Official-style Codex Stop hook
+
+Set `execution_mode: plain` and `official_stop_hook: true` in
+`BenchmarkCodex` kwargs for a native Codex baseline. One
+`codex exec` owns the conversation. On attempted completion, the native Stop
+hook asks Codex to continue working, using the same instruction as EdgeBench's
+SForge official profile. The worker uses the remaining phase clock through
+native execution. The task controller may stop it earlier when the task's
+original final submission is accepted.
+
+The runner stages only its own hook in the trial's Codex home and trusts the
+exact handler identity discovered by that Codex binary. Both discovery requests
+share the worker deadline when one is declared. With no worker or phase deadline,
+discovery retains its bounded RPC timeouts while model work has no independent
+cutoff; the task controller still owns submission and cancellation. If the phase expires during discovery, the wake
+records budget exhaustion and no model launch. Earlier discovery failures
+still fail the trial before inference. Install and trajectory receipts record
+the opt-in. The wake receipt records successful hook discovery.
+Use the same pinned task, model, reasoning effort, time and evaluator in
+comparison arms. The benchmark adapter still owns feedback, final submission,
+and scoring. EdgeBench's SForge auto-resume remains a provider-specific part of
+its official profile. Use a fresh trial with the option omitted for a single-pass Codex baseline.
+
+To run the stronger counterfactual Stop-hook checklist baseline (opt-in and
+default-off), add `official_stop_hook_mode: "todo_checklist"` alongside
+`execution_mode: plain` and `official_stop_hook: true` (`"simple"` selects the
+original prompt-less Stop hook; invalid modes or pairing with non-`plain` /
+`official_stop_hook: false` fail validation before host preparation). When
+`todo_checklist` is selected, the worker stages a physical trial-local
+`baseline-todo/TODO.md` inside `LOOPX_CODEX_HOME` (never inside the workspace
+git repository, keeping patches and `git status` unpolluted), appends checklist
+and regression-verification guidance to the initial prompt, and checks that
+checklist on `Stop`: blocking continuation with unchecked item summaries while
+open items remain or no items are checked, and allowing completion (`{}`) once
+every item is marked `[x]`. Omitting `official_stop_hook_mode` leaves `plain`
+and `official_stop_hook: true` behavior, hooks, prompts, and existing receipt
+fields unchanged.
+
+### Control-plane overhead and tax telemetry
+
+Using local monotonic timings (with zero extra RPCs), worker wake receipts and
+Harbor phase `context.metadata` record `hook_prepare_seconds`,
+`control_overhead_seconds`, `work_wall_seconds`, `control_tax_ratio`
+(`control_overhead_seconds / (control_overhead_seconds + work_wall_seconds)`,
+summed cleanly across phase wakes without averaging ratios),
+`control_telemetry_verified`, and `control_telemetry_status` (`verified`,
+`missing_receipt`, or `untimed_receipt`). Missing, corrupt, or untimed current-phase
+receipts retain observed preparation/control seconds while leaving
+`work_wall_seconds` and `control_tax_ratio` as `null` (`control_telemetry_verified: false`)
+rather than synthesizing `0.0` work time or `1.0` control tax. Both LoopX
+heartbeat/context-delivery arms and Stop-hook counterfactual baseline arms emit
+these fields so net-of-tax outcomes can be compared directly.
+
+### Historical heartbeat formats
+
+Historical Short trials used `turn_envelope: true` and verified a v0 guard
+response before launching a model. Reproduce them with their recorded product
+and runner revisions. Include the original preview in startup and wake cost.
+The current runner rejects explicit historical display requests before Host
+preparation. Current heartbeat runs use the complete v1 default. Preserve the
+original decision, preview eligibility and complete settings of frozen runs.
 
 New native heartbeat trials default to context delivery `on`. Add
 `context_delivery: "off"` to the same heartbeat agent `kwargs` to disable it.
 An explicit off is pinned into both native tools and worker preflight; it cannot
 inherit a machine-wide on. Plain, native-Goal and Turn execution remain off.
 Only the existing Codex heartbeat worker accepts `"on"`; booleans, other modes and
-scenario names are rejected. This is an experimental transport setting, separate
-from `turn_envelope`.
+scenario names are rejected. This transport setting preserves the default
+complete v1 source.
 The existing EdgeBench/SForge entry exposes the same selection through
 `--context-delivery off` to disable a heartbeat worker's on default. Existing
 running or frozen trials retain their recorded source and treatment; do not
@@ -171,9 +221,11 @@ release remains the original typed transport failure, without publishing an
 optimized result or rerunning the guard. An interrupted guard continues with
 the original full packet; no delta is required for checkpoint recovery. Native
 cursor verification binds the context-directory/root option and the worker's
-original `--complete-turn` and `--turn-envelope` choices. A checkpoint without
-a complete-mode binding cannot verify a pending command that uses
-`--complete-turn`. Historical ordinary and envelope guards remain readable.
+original `--complete-turn` and `--turn-envelope` choices. Current generated
+heartbeat guards use the default complete v1 contract without emitting either
+alias. A checkpoint without a complete-mode binding cannot verify a pending
+command that uses `--complete-turn`. Historical ordinary and envelope guards
+remain readable.
 The existing Darwin native-checkpoint refusal remains in force.
 
 Restoring a pending replan for a fresh native conversation and checking whether
@@ -217,12 +269,10 @@ Do not modify an active/frozen trial. Set `context_delivery: "off"` for a new tr
 to roll back; default runs install no hooks, trust or trace settings. No scorer,
 budget, task semantics or launch authority changes with this option.
 
-Checkpoint capture is independent of this display experiment. A `fresh_replan`
-declaration may establish a private capture/handoff socket while
-`turn_envelope` remains false: the worker keeps the ordinary dispatcher and quota
-input, and only an explicit true setting selects the short view. This replaces
-the earlier implicit activation by checkpoint handoff. Do not relabel older
-receipts or trajectories as feature-off; qualify their actual input separately.
+A `fresh_replan` declaration can establish a private capture and handoff socket
+with either inline or progressive delivery. Both consume the same complete v1
+decision. Interpret old receipts and trajectories according to their recorded
+treatment and product revision.
 
 | Mode | Execution/continuation | LoopX skills and state |
 | --- | --- | --- |
@@ -384,13 +434,25 @@ For a task-entry comparison, pin the same source and vary only `task_entry`;
 keep task inputs, scoring, model, budget and evaluation windows fixed. Include
 planning time in the common run budget.
 
-New `loopx-planned` invocations deliver the product planning packet without the
-previous benchmark research-strategy prefix. Only explicitly selected execution
-observation tool context is added. This applies to both Harbor and SForge callers;
-task content, the Core first-delivery contract, identity/readback validation and
-host deadline enforcement remain unchanged. Pin the runner revision when comparing
-planning policies. This adapter change does not qualify model adoption, earlier
-evaluation or outcome improvement.
+New `loopx-planned` invocations deliver the product planning packet, optional
+initial batch authoring and explicitly selected execution observation tool
+context. This applies to both Harbor and SForge callers. Pin the runner revision
+when comparing planning policies. The batch changes how the planner submits its
+decisions. Model adoption, time to a scored candidate and outcome improvements
+require separate run evidence.
+
+For an empty planning frontier, the model can save the same requirement
+declaration and ordered advancement Todos in one JSON proposal and invoke
+`python -m benchmark.runtime.planning_batch PROPOSAL.json` during the planning
+wake (`--schema` prints the full JSON proposal schema and UTF-16 code unit field limits;
+product CLI callers reuse the same general `loopx.control_plane.goals.planning_batch`
+owner via `loopx todo plan-batch`). Use the
+checkpoint's exact input digest and acceptance provider revision.
+The command declares requirements, writes Todos and binds their actual IDs
+through public LoopX operations. Each write has its own receipt. If the command
+is interrupted, reuse the unchanged proposal so the original effects can be
+replayed and missing links completed. Use the ordinary planning steps for
+existing work, changes to requirements and blockers.
 
 The model writes or reuses actual task Todos through the public CLI. The worker
 reads the product packet again and checks the input digest, identity, Todo ids

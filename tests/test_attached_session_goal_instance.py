@@ -163,6 +163,25 @@ def _prepare_attached_operation(
     return turn
 
 
+def _offline_chat_controller(store, registry_path):
+    return ChatRuntimeController(
+        store=store,
+        codex_bin="missing-codex",
+        registry_path=registry_path,
+    )
+
+
+def _claim_registered_turn(store, registry_path, *, session_id, claim_id):
+    return claim_attached_agent_turn(
+        store=store,
+        registry_path=registry_path,
+        session_id=session_id,
+        host_surface=HOST_SURFACE,
+        host_session_id=HOST_SESSION_ID,
+        claim_id=claim_id,
+    )
+
+
 def _invoke_attached_operation(
     *,
     store: ChatSessionStore,
@@ -172,11 +191,7 @@ def _invoke_attached_operation(
     turn: dict[str, Any] | None,
     work_dir: Path,
 ) -> Any:
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     if operation == "submit":
         return runtime.submit_turn(
             session_id=session_id,
@@ -200,14 +215,7 @@ def _invoke_attached_operation(
             objective="Ship the release.",
         )
     if operation == "claim":
-        return claim_attached_agent_turn(
-            store=store,
-            registry_path=registry_path,
-            session_id=session_id,
-            host_surface=HOST_SURFACE,
-            host_session_id=HOST_SESSION_ID,
-            claim_id="fixture-claim",
-        )
+        return _claim_registered_turn(store, registry_path, session_id=session_id, claim_id="fixture-claim")
     if operation == "complete":
         assert turn is not None
         return complete_attached_agent_turn(
@@ -340,11 +348,7 @@ def test_recreated_goal_cannot_reuse_or_claim_from_attached_session(
     assert persisted_a["goal_instance_id"] == instance_a
     assert "goal_instance_id" not in bound_a["session"]  # type: ignore[operator]
 
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     first, created = runtime.submit_turn(
         session_id=session_a,
         client_turn_id="first",
@@ -363,14 +367,7 @@ def test_recreated_goal_cannot_reuse_or_claim_from_attached_session(
     assert first["goal_instance_id"] == instance_a
     assert second["goal_instance_id"] == instance_a
 
-    claimed = claim_attached_agent_turn(
-        store=store,
-        registry_path=registry_path,
-        session_id=session_a,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="claim-a",
-    )
+    claimed = _claim_registered_turn(store, registry_path, session_id=session_a, claim_id="claim-a")
     assert claimed["turn"]["turn_id"] == first["turn_id"]
     admitted = store.load_turn(session_a, str(first["turn_id"]))
     assert admitted is not None
@@ -386,14 +383,7 @@ def test_recreated_goal_cannot_reuse_or_claim_from_attached_session(
     assert persisted_b["goal_instance_id"] == instance_b
     before_b = persisted_b.copy()
 
-    replay = claim_attached_agent_turn(
-        store=store,
-        registry_path=registry_path,
-        session_id=session_a,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="claim-a",
-    )
+    replay = _claim_registered_turn(store, registry_path, session_id=session_a, claim_id="claim-a")
     assert replay["turn"]["turn_id"] == first["turn_id"]
 
     completed = complete_attached_agent_turn(
@@ -412,14 +402,7 @@ def test_recreated_goal_cannot_reuse_or_claim_from_attached_session(
     assert store.load_turn(session_a, str(first["turn_id"]))["status"] == "completed"  # type: ignore[index]
 
     with pytest.raises(ValueError, match="stale_goal_instance"):
-        claim_attached_agent_turn(
-            store=store,
-            registry_path=registry_path,
-            session_id=session_a,
-            host_surface=HOST_SURFACE,
-            host_session_id=HOST_SESSION_ID,
-            claim_id="claim-second",
-        )
+        _claim_registered_turn(store, registry_path, session_id=session_a, claim_id="claim-second")
     with pytest.raises(ValueError, match="stale_goal_instance"):
         runtime.resume_session(
             session_id=session_a,
@@ -435,11 +418,7 @@ def test_stale_attached_enqueue_is_rejected_without_mutation(
     registry_path, _runtime_root, store, instance_a = _register(tmp_path)
     session_a = str(_bind(store, registry_path)["session"]["session_id"])  # type: ignore[index]
     _recreate(registry_path, instance_a)
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     before = store.load_session(session_a)
 
     with pytest.raises(ValueError, match="stale_goal_instance"):
@@ -453,6 +432,14 @@ def test_stale_attached_enqueue_is_rejected_without_mutation(
 
     assert store.load_session(session_a) == before
     assert store.turn_for_client(session_a, "late") is None
+
+
+def _resume_release_session(runtime, session_id, tmp_path):
+    return runtime.resume_session(
+        session_id=session_id,
+        work_dir=tmp_path,
+        objective="Ship the release.",
+    )
 
 
 def test_stale_managed_resume_rejects_accepted_turn_without_mutation(
@@ -476,11 +463,7 @@ def test_stale_managed_resume_rejects_accepted_turn_without_mutation(
     assert created and turn["status"] == "queued"
     _recreate(registry_path, instance_a)
 
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     monkeypatch.setattr(
         runtime,
         "_start_adapter",
@@ -489,11 +472,7 @@ def test_stale_managed_resume_rejects_accepted_turn_without_mutation(
     before = _chat_business_state(store)
 
     with pytest.raises(ValueError, match="stale_goal_instance"):
-        runtime.resume_session(
-            session_id=session_id,
-            work_dir=tmp_path,
-            objective="Ship the release.",
-        )
+        _resume_release_session(runtime, session_id, tmp_path)
 
     assert _chat_business_state(store) == before
     assert runtime.adapters == {}
@@ -516,11 +495,7 @@ def test_legacy_managed_resume_does_not_create_goal_lifetime_lock(
         upstream_thread_id="managed-thread",
     )
     session_id = str(session["session_id"])
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     runtime.adapters[session_id] = SimpleNamespace(
         upstream_thread_id="managed-thread",
         healthcheck=lambda: True,
@@ -528,11 +503,7 @@ def test_legacy_managed_resume_does_not_create_goal_lifetime_lock(
     )
     lifetime_directory = guard_path(registry_path, GOAL_ID).parent
 
-    restored = runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="Ship the release.",
-    )
+    restored = _resume_release_session(runtime, session_id, tmp_path)
 
     assert restored["status"] == "ready"
     assert not lifetime_directory.exists()
@@ -551,11 +522,7 @@ def test_exact_managed_resume_fails_when_registry_disappears(
         upstream_thread_id="managed-thread",
     )
     registry_path.unlink()
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     monkeypatch.setattr(
         runtime,
         "_start_adapter",
@@ -583,11 +550,7 @@ def test_managed_resume_rechecks_goal_lifetime_after_adapter_start(
         upstream_thread_id="managed-thread",
     )
     session_id = str(session["session_id"])
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     adapter_starting = threading.Event()
     release_adapter = threading.Event()
     recreation_finished = threading.Event()
@@ -610,11 +573,7 @@ def test_managed_resume_rechecks_goal_lifetime_after_adapter_start(
     def resume() -> None:
         try:
             resumed.append(
-                runtime.resume_session(
-                    session_id=session_id,
-                    work_dir=tmp_path,
-                    objective="Ship the release.",
-                )
+                _resume_release_session(runtime, session_id, tmp_path)
             )
         except BaseException as exc:
             errors.append(exc)
@@ -669,11 +628,7 @@ def test_native_managed_resume_rechecks_before_local_recovery_writeback(
         goal_instance_id=instance_a,
         accepted_turn=accepted_turn,
     )
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     external_wait = threading.Event()
     release_external = threading.Event()
     native_session = _NativeRecoverySession(
@@ -700,11 +655,7 @@ def test_native_managed_resume_rechecks_before_local_recovery_writeback(
     def resume() -> None:
         try:
             resumed.append(
-                runtime.resume_session(
-                    session_id=session_id,
-                    work_dir=tmp_path,
-                    objective="Ship the release.",
-                )
+                _resume_release_session(runtime, session_id, tmp_path)
             )
         except BaseException as exc:
             resume_errors.append(exc)
@@ -758,11 +709,7 @@ def test_native_managed_resume_commits_recovery_observation(
         goal_instance_id=instance_a,
         accepted_turn=False,
     )
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     native_session = _NativeRecoverySession(
         block_second_read=False,
         read_entered=threading.Event(),
@@ -771,11 +718,7 @@ def test_native_managed_resume_commits_recovery_observation(
     adapter = CodexAppServerAdapter(native_session)  # type: ignore[arg-type]
     monkeypatch.setattr(runtime, "_start_adapter", lambda **_kwargs: adapter)
 
-    restored = runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="Ship the release.",
-    )
+    restored = _resume_release_session(runtime, session_id, tmp_path)
 
     assert restored["status"] == "ready"
     assert restored["native_goal"] == {
@@ -808,11 +751,7 @@ def test_strict_profile_rejects_unstamped_attached_session(
         host_surface=HOST_SURFACE,
     )
     session_id = str(session["session_id"])
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     turn: dict[str, object] | None = None
     if operation in {"claim", "complete"}:
         turn, _created = store.create_queued_turn(
@@ -850,20 +789,9 @@ def test_strict_profile_rejects_unstamped_attached_session(
                 objective="Ship the release.",
             )
         elif operation == "resume":
-            runtime.resume_session(
-                session_id=session_id,
-                work_dir=tmp_path,
-                objective="Ship the release.",
-            )
+            _resume_release_session(runtime, session_id, tmp_path)
         elif operation == "claim":
-            claim_attached_agent_turn(
-                store=store,
-                registry_path=registry_path,
-                session_id=session_id,
-                host_surface=HOST_SURFACE,
-                host_session_id=HOST_SESSION_ID,
-                claim_id="strict-claim",
-            )
+            _claim_registered_turn(store, registry_path, session_id=session_id, claim_id="strict-claim")
         else:
             assert turn is not None
             complete_attached_agent_turn(
@@ -1044,11 +972,7 @@ def test_resume_writeback_holds_goal_lifetime_guard(
 ) -> None:
     registry_path, _runtime_root, store, instance_a = _register(tmp_path)
     session_a = str(_bind(store, registry_path)["session"]["session_id"])  # type: ignore[index]
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     update_entered = threading.Event()
     release_update = threading.Event()
     recreation_finished = threading.Event()
@@ -1109,11 +1033,7 @@ def test_strict_managed_open_fails_before_provider_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry_path, _runtime_root, store, _instance_a = _register(tmp_path)
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     monkeypatch.setattr(
         runtime,
         "_start_adapter",
@@ -1143,11 +1063,7 @@ def test_strict_context_does_not_fall_back_when_registry_disappears(
     if latest_session == "unstamped":
         _create_unstamped_attached_session(store)
     registry_path.unlink()
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin="missing-codex",
-        registry_path=registry_path,
-    )
+    runtime = _offline_chat_controller(store, registry_path)
     monkeypatch.setattr(
         runtime,
         "_start_adapter",

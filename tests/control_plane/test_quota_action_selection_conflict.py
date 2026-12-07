@@ -91,17 +91,21 @@ def test_a_qualified_selection_for_the_requested_todo_is_not_a_conflict() -> Non
     assert is_conflict is None
 
 
-def test_failure_payload_reports_the_conflict_instead_of_collection_failure() -> None:
-    error = _raise(
-        _payload(action_selection_qualification=_qualified_for(SELECTED_TODO_ID))
-    )
-    args = argparse.Namespace(
+def _quota_conflict_args():
+    return argparse.Namespace(
         quota_command="should-run",
         goal_id="quota-conflict-fixture",
         agent_id="agent-fixture",
         runtime_root=None,
         verbose=False,
     )
+
+
+def test_failure_payload_reports_the_conflict_instead_of_collection_failure() -> None:
+    error = _raise(
+        _payload(action_selection_qualification=_qualified_for(SELECTED_TODO_ID))
+    )
+    args = _quota_conflict_args()
 
     payload = quota_failure_payload(
         args,
@@ -168,13 +172,7 @@ def test_unsettled_prior_turn_is_named_instead_of_a_selection_conflict() -> None
     assert "resume_prior_turn" in str(error)
     assert "neither the projection's current selection" not in str(error)
 
-    args = argparse.Namespace(
-        quota_command="should-run",
-        goal_id="quota-conflict-fixture",
-        agent_id="agent-fixture",
-        runtime_root=None,
-        verbose=False,
-    )
+    args = _quota_conflict_args()
     payload = quota_failure_payload(
         args,
         registry_path=Path("/tmp/quota-conflict-registry.json"),
@@ -212,13 +210,7 @@ def test_refused_delivery_boundary_is_published_as_a_typed_admission_fact() -> N
     assert error.admission_delivery_allowed is False
     assert "delivery_allowed=False" in str(error)
 
-    args = argparse.Namespace(
-        quota_command="should-run",
-        goal_id="quota-conflict-fixture",
-        agent_id="agent-fixture",
-        runtime_root=None,
-        verbose=False,
-    )
+    args = _quota_conflict_args()
     payload = quota_failure_payload(
         args,
         registry_path=Path("/tmp/quota-conflict-registry.json"),
@@ -256,13 +248,7 @@ def test_retained_selection_names_the_replan_obligation_that_owns_the_turn() -> 
     assert "retained pending selection" in str(error)
     assert "own" in str(error.recommended_action)
 
-    args = argparse.Namespace(
-        quota_command="should-run",
-        goal_id="quota-conflict-fixture",
-        agent_id="agent-fixture",
-        runtime_root=None,
-        verbose=False,
-    )
+    args = _quota_conflict_args()
     payload = quota_failure_payload(
         args,
         registry_path=Path("/tmp/quota-conflict-registry.json"),

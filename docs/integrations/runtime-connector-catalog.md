@@ -17,6 +17,8 @@ host loops that can wake an agent, ask LoopX whether work is allowed, write back
 validated state, and expose enough liveness for users and maintainers to reason
 about the work.
 
+See the [external dispatch recovery design](session-runtime-control-plane-adapter.md#recovering-an-external-dispatch-gh-c35-design) for the evidence a connector needs after losing a prompt reply.
+
 ## Connector Fields
 
 | Field | Meaning |
@@ -49,7 +51,7 @@ about the work.
 | `http_webhook` | HTTP webhook or local daemon | Request-driven bridge | Loopback callback, webhook, or host event | Adapter validates, then emits LoopX todo/gate/evidence events | Request log plus compact status export | Webhooks do not self-poll; scheduler hints are advisory unless a scheduler owns the retry | Quota spend only after accepted writeback | Dashboard/status feed | Loopback by default; write endpoints require explicit dry-run/preview and CLI-equivalent fallback | Loopback smoke rejects remote status/write authority and proves preview-gated writes. |
 | `worker_bridge` | Worker bridge | External executor, task container, or remote worker bridge | Worker event, bridge message, or runner sidecar | Bridge emits compact public-safe state, todo, or evidence | Worker heartbeat/status and compact counter trace | Host-specific stop/reset maps back to scheduler hints and outcome policy | Quota event for accepted work; bridge evidence grants no task-score authority | Dashboard/frontstage projection and compact evidence timeline | Strip raw logs, local paths, private traces, task text, and credentials | Worker bridge install/status smoke proves source mount, counter trace, and private-boundary stripping. |
 | `computer_use_runtime` | Browser, desktop, or app automation runtime (a provider/runtime execution surface, not a LoopX product capability or a `value-connectors` connector) | Visible or replayable UI execution surface | Bounded action request from an owning capability, host replay event, or user takeover handoff | Compact typed receipt (facts only) handed back to the owning capability's domain-local reducer, which proposes the LoopX gate/evidence writeback for Kernel validation | Host-owned replay/screenshot pointer plus compact receipt fields | Stop at unknown modal, privacy ambiguity, or final external-write action; scheduler hints still come from LoopX quota | Quota spend only after the owning capability's reducer proposal is accepted by the Kernel; readiness/profile checks stay no-spend | Review card with intended action, forbidden effect classes, evidence handle, and takeover path | Do not copy credentials, cookies, raw screenshots, private UI bodies, or perform sends/purchases/production mutations without exact gate; a provider must never author the Kernel writeback itself | Synthetic runtime-profile/action-request/receipt smokes prove gate-before-write, raw-evidence stripping, and rejection of provider-authored writeback fields. |
-| `deepseek_harness_loop` | DeepSeek Harness | Isolated headless bounded execution through LoopX Turn | `loopx turn run-once` with `loopx.dsh_goal_mode` (compat: `scripts/dsh_turn_host_adapter.py`) | Same CLI todo/refresh/spend path after validated dsh result | Compact Turn receipt plus local dsh session pointer | Outer controller obeys scheduler hints; preview/failed validation stays no-spend | Quota slot only after validated writeback | Operator sees typed result, validator receipt, and next preview command | Do not copy dsh JSONL sessions, raw transcripts, credentials, local paths, or model tool logs | Adapter smoke, fake-dsh e2e, and real-dsh e2e prove typed result shaping, real dsh runtime startup, writeback, and replay idempotence. |
+| `deepseek_harness_loop` | DeepSeek Harness | Isolated headless bounded execution through LoopX Turn | `loopx turn run-once` with `loopx.hosts.dsh` (compat: `scripts/dsh_turn_host_adapter.py`) | Same CLI todo/refresh/spend path after validated dsh result | Compact Turn receipt plus local dsh session pointer | Outer controller obeys scheduler hints; preview/failed validation stays no-spend | Quota slot only after validated writeback | Operator sees typed result, validator receipt, and next preview command | Do not copy dsh JSONL sessions, raw transcripts, credentials, local paths, or model tool logs | Adapter smoke, fake-dsh e2e, and real-dsh e2e prove typed result shaping, real dsh runtime startup, writeback, and replay idempotence. |
 | `loopx_turn` | LoopX Turn host adapter | Isolated headless bounded execution | `loopx host-mode-plan` selects the mode, then `loopx turn plan` previews one typed decision | `loopx turn run-once --execute` writes back only after independent validation | Compact Turn receipt and scheduler execution context | Outer controller obeys scheduler hints; cadence-only/preview work stays no-spend | Quota slot only after validated writeback | Operator sees selected host, execution mode, validator requirement, and next preview command | Do not publish opaque session handles, raw transcripts, local paths, credentials, or host-local logs | Host-mode-plan smoke proves host-mode selection, scoped identity, Turn mapping, and visible/headless/hybrid handoff readiness. |
 
 ### Reusable shell_worker reference
@@ -104,8 +106,7 @@ original response/idle/hard deadline. Waiting for another native writer consumes
 that allowance before acquiring the Goal fence; there is no separate one-second
 ceiling on a healthy send. Backpressure or an interrupted partial send cancels and reaps the same
 native peer and drains the writer before releasing the fence; it cannot leave
-a sender to deliver that Turn after Stop. This is a dispatch timeout, not proof
-of non-acceptance or permission to replay. Successful large and Unicode inputs
+a sender to deliver that Turn after Stop. This is a dispatch timeout. Successful large and Unicode inputs
 retain the full original text stream; no new input-size truncation is applied.
 If current admission consumes the remaining request deadline before a writer
 starts, the Session owner still retires that same peer inside the launch fence.
@@ -177,7 +178,7 @@ creates no model Turn or quota debit.
 
 This full decision callback is qualified for executable legacy local, source
 and source-to-global routes. Source-session admission retains its separate
-lifecycle-only boundary; this qualification does not enable its CLI execution.
+lifecycle-only boundary.
 Benchmark `plain`, `native-goal` and `loopx-goal` modes keep their existing owners
 and are outside this quota callback. Restoring an archived checkpoint uses the
 destination Goal's current guard, without importing the source Goal's claims,
@@ -267,9 +268,7 @@ guessed or rebound, and the durable attempt is never rewritten by this upgrade.
 
 普通存活轮询可以创建缺失的回执，但不能覆盖无法读取的回执。损坏的 JSON、
 UTF-8、schema 或 Goal 关联仍保留在原位置，观察写入明确失败，当前 quota 判断
-正常返回，页面继续显示未知。原 worker 可从持久 attempt 恢复观测，
-但这不证明原操作已经结束，
-也不允许再次派发。
+正常返回，页面继续显示未知。原 worker 可从持久 attempt 恢复观测。
 新观测绑定完整 source Goal 和原注册表路径，正常同步到 global 后仍可显示原
 Agent、义务和观测时间。同步时间变化不改变该来源；来源、实例、配置或运行环境
 真正变化时仍显示过期/未知。旧记录沿用原关联检查，不把缺失的来源证明补造成权限。

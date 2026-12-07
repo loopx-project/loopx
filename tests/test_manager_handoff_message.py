@@ -93,3 +93,56 @@ def test_each_preview_item_has_a_visible_bound():
     assert "k" * 91 not in message and "r" * 121 not in message
     assert "…" in message and "另有 3 项" in message and "另有 4 项" in message
     assert huge["return_requirement"] == "r" * 1000
+
+
+def test_dispatch_and_queued_pump_share_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.capabilities.manager_context import execution
+    from loopx.control_plane import effect_runtime
+
+    dispatch_seen: list[object | None] = []
+
+    def spy_grants(_root, _registry, _session, _turn):
+        dispatch_seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return [{"goal_id": "research", "agent_id": "worker", "binding_id": "bind-1"}]
+
+    def spy_service(_root, _registry, _grant):
+        dispatch_seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        raise ValueError("stop after observing request scope")
+
+    monkeypatch.setattr(execution, "_grants", spy_grants)
+    monkeypatch.setattr(execution, "_service", spy_service)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    out = execution.dispatch(
+        tmp_path,
+        tmp_path / "registry.json",
+        session={},
+        turn={},
+        request={"execution_binding_id": "bind-1", "goal_id": "research", "agent_id": "worker", "brief": BRIEF},
+        receipt={"goal_id": "research", "agent_id": "worker", "status": "delivered", "request_id": "req-1"},
+        execution_allowed=lambda: True,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert out["submitted"] is False
+    assert len(dispatch_seen) == 2
+    assert all(token is not None for token in dispatch_seen)
+    assert len({id(token) for token in dispatch_seen}) == 1
+
+    pump_seen: list[object | None] = []
+    first = tmp_path / "a.json"
+    second = tmp_path / "b.json"
+    first.write_text("{}", encoding="utf-8")
+    second.write_text("{}", encoding="utf-8")
+    pump = execution.QueuedSourcePump(tmp_path, tmp_path / "registry.json", None)  # type: ignore[arg-type]
+    pump.paths = iter([first, second])
+    monkeypatch.setattr(
+        execution.QueuedSourcePump,
+        "_resume",
+        lambda self, path, cancelled: pump_seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or False,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    pump.tick()
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(pump_seen) == 2
+    assert all(token is not None for token in pump_seen)
+    assert len({id(token) for token in pump_seen}) == 1

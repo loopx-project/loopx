@@ -107,6 +107,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/capabilities/content_media_image.ts",
   "control_plane/capabilities/explore_execution_observation.ts",
   "control_plane/capabilities/explore_result_page.ts",
+  "control_plane/capabilities/explore_verification_evidence.ts",
   "control_plane/capabilities/external_evidence.ts",
   "control_plane/capabilities/goal_capability_organization.ts",
   "control_plane/capabilities/native_child_result_inbox.ts",
@@ -123,6 +124,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/collaboration/request_control.ts",
   "control_plane/collaboration/result_publication.ts",
   "control_plane/collaboration/return_delivery.ts",
+  "control_plane/collaboration/return_recovery.ts",
   "control_plane/collaboration/semantic_request.ts",
   "control_plane/collaboration/steward_managed_mode.ts",
   "control_plane/collaboration/turn_context.ts",
@@ -134,7 +136,6 @@ const CANONICAL_CONSUMERS = [
   "control_plane/coordination/local_authority_shadow.ts",
   "control_plane/coordination/local_authority_shadow_outbox.ts",
   "control_plane/coordination/remote_authority_contract.ts",
-  "control_plane/coordination/remote_authority_policy.ts",
   "control_plane/coordination/reviewed_promotion_plan.ts",
   "control_plane/coordination/runtime_shadow.ts",
   "control_plane/coordination/shadow_drain_files.ts",
@@ -162,9 +163,16 @@ const CANONICAL_CONSUMERS = [
   "control_plane/presentation/action_review_plan.ts",
   "control_plane/presentation/goal_source_links.ts",
   "control_plane/presentation/report_review.ts",
+  "control_plane/presentation/verification_workbench.ts",
+  "control_plane/quota/context_strategy_decision.ts",
+  "control_plane/quota/execution_loss_closeout_record.ts",
+  "control_plane/quota/heartbeat_receipt_identity.ts",
   "control_plane/quota/refresh_external_delivery.ts",
+  "control_plane/quota/semantic_replan_guard.ts",
   "control_plane/quota/settlement_readback.ts",
+  "control_plane/quota/stage_then_swap.ts",
   "control_plane/quota/turn_envelope.ts",
+  "control_plane/quota/turn_envelope_references.ts",
   "control_plane/runtime/checkpoint_artifacts.ts",
   "control_plane/runtime/checkpoint_retention.ts",
   "control_plane/runtime/execution_identity.ts",
@@ -177,9 +185,14 @@ const CANONICAL_CONSUMERS = [
   "control_plane/todos/read_transport.ts",
   "control_plane/turn_driver/capability_context.ts",
   "control_plane/turn_driver/chat_turn_acceptance.ts",
+  "control_plane/turn_driver/controller_input.ts",
+  "control_plane/turn_driver/turn_journal.ts",
+  "control_plane/turn_driver/turn_journal_query.ts",
+  "control_plane/turn_driver/semantic_unit_fold_core.ts",
   "control_plane/work_items/operation_agent_handoff.ts",
   "control_plane/work_items/goal_context_source.ts",
   "control_plane/work_items/interaction_contract.ts",
+  "control_plane/work_items/meta_goal_measurements.ts",
   "control_plane/work_items/pending_capability_intent.ts",
   "control_plane/work_items/progress_review_evidence.ts",
   "control_plane/work_items/replan_context.ts",
@@ -246,6 +259,22 @@ function digestEnvelope(pattern: string): Envelope | null {
       body = body.slice(spelling.length);
       break;
     }
+  }
+  while (body.endsWith(")")) {
+    if (body.startsWith("(?:")) {
+      body = body.slice(3, -1);
+      continue;
+    }
+    const named = /^\(\?<[A-Za-z_$][A-Za-z0-9_$]*>(.*)\)$/.exec(body);
+    if (named !== null) {
+      body = named[1] as string;
+      continue;
+    }
+    if (body.startsWith("(")) {
+      body = body.slice(1, -1);
+      continue;
+    }
+    break;
   }
   const classOnly = /^\[([^\]]*)\]\{64\}$/.exec(body);
   if (classOnly === null) return null;
@@ -697,6 +726,11 @@ test("restating the shape is the same violation in every form the constructor is
     ],
     ["flags assembled from a constant", 'const FLAGS = "u";\nconst CHECK = new RegExp("^[0-9a-f]{64}$", FLAGS);\n'],
     ["union envelope restated", "const CHECK = /^(?:sha256:)?[0-9a-f]{64}$/;\n"],
+    ["capturing group bare digest", "const CHECK = /^([0-9a-f]{64})$/u;\n"],
+    ["non-capturing group bare digest", "const CHECK = /^(?:[0-9a-f]{64})$/;\n"],
+    ["capturing group enveloped digest", "const CHECK = /^sha256:([a-f0-9]{64})$/u;\n"],
+    ["non-capturing group enveloped digest", "const CHECK = /^sha256:(?:[a-f0-9]{64})$/u;\n"],
+    ["named capturing group enveloped digest", "const CHECK = /^sha256:(?<digest>[a-f0-9]{64})$/u;\n"],
     [
       "pattern a call cannot fold, but its class is visible",
       'const CHECK = new RegExp(compile("^[0-9a-f]{64}$"));\n',

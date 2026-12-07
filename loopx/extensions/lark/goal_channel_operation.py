@@ -3,13 +3,18 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
-import html
 import json
+import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ...chat_action_store import ActionConflictError, ChatActionStore
+from ...chat_action_store import (
+    AUTHENTICATED_LARK_CARD_CALLBACK,
+    HUMAN_ACTOR_CLASS,
+    ActionConflictError,
+    ChatActionStore,
+)
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...file_lock import exclusive_file_lock
 from ...extensions.runtime import (
@@ -25,6 +30,7 @@ from .card_callback import (
     read_callback_card_content,
     update_callback_card,
 )
+from ...control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .goal_channel_contracts import operation_packet
 from .goal_channel_delivery_contract import (
     goal_channel_binding_digest,
@@ -35,7 +41,7 @@ from .goal_channel_message_delivery import (
     GoalChannelMessageDeliverySession,
     resolve_bound_goal_channel,
 )
-from .identity_shapes import require_card_callback_identity
+from .identity_shapes import LARK_MESSAGE_ID_SEARCH, require_card_callback_identity
 from .cli_transport import CommandRunner, default_subprocess_runner
 
 
@@ -51,20 +57,36 @@ def _digest(value: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+# One scan decides every entity, so no escape rule can consume another rule's
+# output: the previous sequential form re-escaped the ``#`` inside entities it
+# had just produced (``*`` -> ``&&#35;42;``) and inside ``html.escape``'s
+# ``&#x27;``. Named entities keep the ``html.escape(quote=True)`` spelling;
+# Lark markdown metacharacters use single-pass numeric references. Output for
+# the reachable identifier charset (no metacharacter except ``_``) stays
+# byte-identical to the sequential form (#9108).
+_CARD_TEXT_ENTITIES = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#x27;",
+    "*": "&#42;",
+    "~": "&#126;",
+    "[": "&#91;",
+    "]": "&#93;",
+    "(": "&#40;",
+    ")": "&#41;",
+    "#": "&#35;",
+    "_": "&#95;",
+}
+_CARD_TEXT_ESCAPE_PATTERN = re.compile(r"[&<>\"'*~\[\]()#_]")
+
+
 def _card_text(value: object) -> str:
-    text = html.escape(str(value or "").strip(), quote=True)
-    for character, entity in {
-        "*": "&#42;",
-        "~": "&#126;",
-        "[": "&#91;",
-        "]": "&#93;",
-        "(": "&#40;",
-        ")": "&#41;",
-        "#": "&#35;",
-        "_": "&#95;",
-    }.items():
-        text = text.replace(character, entity)
-    return text
+    text = str(value or "").strip()
+    return _CARD_TEXT_ESCAPE_PATTERN.sub(
+        lambda match: _CARD_TEXT_ENTITIES[match.group()], text
+    )
 
 
 def _proposal_operation(
@@ -482,7 +504,8 @@ def deliver_goal_channel_operation_card(
         Callable[[Mapping[str, Any], Path], Mapping[str, Any]] | None
     ) = None,
 ) -> dict[str, Any]:
-    store = ChatActionStore(action_store_root)
+    delivery_journal = OperationDeliveryJournal(runtime_root)
+    store = ChatActionStore(action_store_root, operation_delivery_journal=delivery_journal)
     proposal = store.load(proposal_id)
     if proposal is None:
         raise ValueError("typed operation proposal was not found")
@@ -506,6 +529,32 @@ def deliver_goal_channel_operation_card(
     )
     card_digest = _digest(card)
     key = str(operation["confirmation_digest"])
+    delivery_binding = {
+        "provider": "lark",
+        "chat_id": route["chat_id"],
+        "app_id": route["bot_app_id"],
+        "binding_digest": goal_channel_binding_digest(binding),
+        "card_digest": card_digest,
+    }
+    prior_delivery = operation.get("delivery")
+    dispatch = store.operation_delivery_dispatch(proposal)
+    delivery_evidence = prior_delivery if prior_delivery is not None else dispatch
+    prior_message_id = None
+    if delivery_evidence is not None:
+        prior_message_id = delivery_evidence.get("message_id") if isinstance(delivery_evidence, Mapping) else None
+        if (
+            not isinstance(delivery_evidence, Mapping)
+            or prior_delivery is not None and prior_message_id is None
+            or prior_message_id is not None and (
+                not isinstance(prior_message_id, str) or not LARK_MESSAGE_ID_SEARCH.fullmatch(prior_message_id)
+            )
+            or any(delivery_evidence.get(field) != value for field, value in delivery_binding.items())
+        ):
+            raise GoalChannelDeliveryStageError(
+                "The recorded operation card belongs to a different delivery binding",
+                blocker="delivery_receipt_conflict",
+                failure_stage="prepare_delivery_transaction",
+            )
     if not execute:
         return operation_packet(
             ok=True,
@@ -533,6 +582,20 @@ def deliver_goal_channel_operation_card(
             agent_id=agent_id,
         )
 
+    attempt_id: str | None = None
+
+    def reserve_dispatch() -> None:
+        nonlocal attempt_id
+        try:
+            attempt_id = store.start_operation_delivery(proposal_id, confirmation_digest=key, binding=delivery_binding)
+        except ActionConflictError as exc:
+            raise GoalChannelDeliveryStageError(
+                "Goal Channel operation delivery requires reconciliation before sending",
+                blocker="delivery_outcome_unknown",
+                failure_stage="prepare_delivery_transaction",
+                external_write_performed=None,
+            ) from exc
+
     session = GoalChannelMessageDeliverySession(
         goal_id=goal_id,
         binding=binding,
@@ -541,6 +604,7 @@ def deliver_goal_channel_operation_card(
         history_start_at=str(proposal["created_at"]),
         resolve_current_binding=resolve_current,
         runner=runner,
+        before_send=reserve_dispatch,
     )
     if session.verify(route) is not True:
         raise GoalChannelDeliveryStageError(
@@ -553,8 +617,31 @@ def deliver_goal_channel_operation_card(
     build_goal_channel_operation_card(
         proposal, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000)
     )
-    sent = dict(session.send(card, key, route))
+    try:
+        sent = dict(session.send(card, key, route, receipt_message_id=prior_message_id))
+    except GoalChannelDeliveryStageError as exc:
+        if attempt_id is not None and exc.no_write_evidence is not None:
+            try:
+                delivery_journal.record_rejection(proposal, attempt_id, exc.no_write_evidence)
+            except (ActionConflictError, OSError, ValueError) as record_error:
+                raise GoalChannelDeliveryStageError(
+                    "Goal Channel could not preserve the send rejection",
+                    blocker="delivery_receipt_write_failed",
+                    failure_stage="record_delivery_rejection",
+                    external_write_performed=None,
+                ) from record_error
+        raise
     message_id = str(sent.get("message_id") or "")
+    if sent.get("external_write_performed") is True:
+        try:
+            delivery_journal.record_locator(proposal, message_id, attempt_id=attempt_id)
+        except (ActionConflictError, KeyError, OSError, ValueError) as exc:
+            raise GoalChannelDeliveryStageError(
+                "Goal Channel accepted the operation card but its locator could not be saved",
+                blocker="delivery_receipt_write_failed",
+                failure_stage="record_delivery_locator",
+                external_write_performed=True,
+            ) from exc
     try:
         observed = dict(session.readback(message_id))
     except Exception as exc:
@@ -587,12 +674,8 @@ def deliver_goal_channel_operation_card(
         store.record_operation_delivery(
             proposal_id,
             delivery={
-                "provider": "lark",
+                **delivery_binding,
                 "message_id": message_id,
-                "chat_id": route["chat_id"],
-                "app_id": route["bot_app_id"],
-                "binding_digest": goal_channel_binding_digest(binding),
-                "card_digest": card_digest,
                 "delivered_at": datetime.now(timezone.utc).isoformat(),
             },
         )
@@ -701,12 +784,14 @@ def _resolve_operation_executor_binding(
         )
     if not isinstance(executor, Mapping):
         raise ValueError("operation executor binding is unavailable")
-    return resolve_extension_binding(
-        str(executor["extension_id"]),
-        state_file=default_extension_state_file(runtime_root),
-        capability_id=OPERATION_EXECUTOR_CAPABILITY_ID,
-        protocol=str(executor["protocol"]),
-        permission=str(executor["permission"]),
+    return dict(
+        resolve_extension_binding(
+            str(executor["extension_id"]),
+            state_file=default_extension_state_file(runtime_root),
+            capability_id=OPERATION_EXECUTOR_CAPABILITY_ID,
+            protocol=str(executor["protocol"]),
+            permission=str(executor["permission"]),
+        )
     )
 
 
@@ -1058,6 +1143,8 @@ def handle_goal_channel_operation_callback(
             "confirmation_digest": action["confirmation_digest"],
             "card_digest": str(delivery["card_digest"]),
             "confirmed_at": _callback_timestamp(event.get("timestamp")),
+            "actor_class": HUMAN_ACTOR_CLASS,
+            "verification_kind": AUTHENTICATED_LARK_CARD_CALLBACK,
         },
     )
     dispatch_lock = store.root / f"{action['operation_id']}.dispatch.lock"
@@ -1103,6 +1190,7 @@ def handle_goal_channel_operation_callback(
         if current is None:
             raise ValueError("operation disappeared before result delivery")
         decided = current
+        _, decided_operation = _proposal_operation(decided)
         result_card = build_goal_channel_operation_result_card(decided)
         if _result_delivery_current(decided):
             update = {"external_write_performed": False, "readback_verified": True}
@@ -1119,7 +1207,7 @@ def handle_goal_channel_operation_callback(
             )
             if (
                 update["readback_verified"] is True
-                and decided["operation"]["lifecycle_state"] == "outcome_observed"
+                and decided_operation.get("lifecycle_state") == "outcome_observed"
             ):
                 decided = store.record_operation_result_delivery(
                     action["operation_id"],
@@ -1134,10 +1222,11 @@ def handle_goal_channel_operation_callback(
                         **_result_delivery_stage(decided),
                     },
                 )
+                _, decided_operation = _proposal_operation(decided)
     update_verified = update["readback_verified"]
     observed_outcome = (
-        decided["operation"].get("reconciliation")
-        or decided["operation"].get("outcome")
+        decided_operation.get("reconciliation")
+        or decided_operation.get("outcome")
         or {}
     )
     return {
@@ -1145,11 +1234,11 @@ def handle_goal_channel_operation_callback(
         "schema_version": OPERATION_CALLBACK_RECEIPT_SCHEMA_VERSION,
         "operation_id": action["operation_id"],
         "decision": action["decision"],
-        "lifecycle_state": decided["operation"]["lifecycle_state"],
+        "lifecycle_state": decided_operation["lifecycle_state"],
         "outcome": observed_outcome.get("outcome"),
         "claim_id": (
-            decided["operation"]["claim"]["claim_id"]
-            if isinstance(decided["operation"].get("claim"), Mapping)
+            decided_operation["claim"]["claim_id"]
+            if isinstance(decided_operation.get("claim"), Mapping)
             else None
         ),
         "callback_ack_is_execution_receipt": False,
@@ -1157,7 +1246,7 @@ def handle_goal_channel_operation_callback(
         "card_update_verified": update_verified,
         "status": (
             "authorization_pending"
-            if decided["operation"]["lifecycle_state"] == "claimed"
+            if decided_operation["lifecycle_state"] == "claimed"
             else "submission_unknown"
             if observed_outcome.get("outcome") == "submission_unknown"
             else "outcome_observed"

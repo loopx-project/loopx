@@ -209,6 +209,7 @@ def test_original_native_code_action_result_survives_later_timeout_without_repla
     store, runtime, provider, transport, binding, _, _ = steward
     binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
         executor_endpoint_id="antigravity", context_kind="steward")
+    runtime.idle_timeout_sec = 300.0
     runtime.hard_timeout_sec = None
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
             "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
@@ -326,14 +327,17 @@ def test_native_timeout_reports_its_clock_without_extending_native_retry(
     _native_clock(monkeypatch, language_server, frames)
     events = []
     with pytest.raises(CodexChatAgentError) as raised:
-        adapter_for(tmp_path, hard_timeout_sec=hard_limit).start_turn(
+        adapter_for(tmp_path, idle_timeout_sec=300.0, hard_timeout_sec=hard_limit).start_turn(
             "Original task", lambda kind, data: events.append((kind, data)))
     assert raised.value.error_code == "response_timeout"
     diagnostic = next(data["timeout"] for kind, data in events
         if kind == "agent.phase" and data.get("method") == "native/timeout")
     assert diagnostic["kind"] == ("hard" if hard_limit is not None else "idle")
     assert diagnostic["limit_seconds"] == (hard_limit or 300.0)
-    assert diagnostic["native_error_count"] == ((3 if hard_limit else 4) if native_error else 0)
+    # Under hard_limit=150.0, GetCascadeTrajectory at t=240.0 enforces the hard
+    # deadline immediately without issuing a post-deadline GetCascadeTrajectorySteps
+    # RPC, so only the two pre-deadline frames (at=1.0, 120.0) are observed.
+    assert diagnostic["native_error_count"] == ((2 if hard_limit else 4) if native_error else 0)
     assert raised.value.native_error_info == {"timeout": diagnostic}
     assert language_server["now"] == (240.0 if hard_limit else 305.0)
     assert language_server["cancelled"].is_set()
@@ -355,6 +359,7 @@ def test_original_steward_observes_native_work_at_idle_deadline_and_replies_once
     _, runtime, provider, transport, binding, _, _ = steward
     binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
         executor_endpoint_id="antigravity", context_kind="steward")
+    runtime.idle_timeout_sec = 300.0
     runtime.hard_timeout_sec = None
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
@@ -418,13 +423,14 @@ def test_original_lark_timeout_keeps_typed_reason_and_never_replays(
         monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
         binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
             executor_endpoint_id="antigravity", context_kind="steward")
+        runtime.idle_timeout_sec = 300.0
         runtime.hard_timeout_sec = 150.0 if kind == "hard" else None
         frames = _native_frames(stagnant=True)
         for index, frame in enumerate(frames):
             frame["steps"] += [{"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
                 "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2 + attempt}},
                 "errorMessage": {"error": {"shortError": "EOF NATIVE_PRIVATE_SENTINEL"}}}
-                for attempt in range(index)]
+                for attempt in range(index + 1)]
         _native_clock(monkeypatch, language_server, frames)
     source = provider.event("steward-app", "native-timeout-source", "Complete this original request")
     transport.admit("steward-app", source)
@@ -461,6 +467,17 @@ def test_timeout_presentation_does_not_trust_unknown_diagnostic_text(info):
         phase_events=[{"kind": "agent.phase", "payload": {"method": "native/timeout", "timeout": info}}])
     assert code == "processing_failed" and "超时" in text and "不会自动重放" in text
     assert "NATIVE_PRIVATE_SENTINEL" not in text and "期间原生助手记录了调用错误" not in text
+
+
+def test_worker_exit_reply_distinguishes_lost_execution_from_unknown_errors():
+    from loopx.extensions.lark.manager_context import manager_failure_reply
+
+    code, text = manager_failure_reply({"error_code": "execution_worker_exited", "error": "NATIVE_PRIVATE_SENTINEL"})
+    assert code == "execution_worker_exited"
+    assert "执行任务" in text and "原请求和会话已保留" in text and "不会自动重跑" in text
+    unknown, generic = manager_failure_reply({"error_code": "runtime_error", "error": "execution worker exited"})
+    assert unknown == "processing_failed" and "执行任务" not in generic
+    assert "NATIVE_PRIVATE_SENTINEL" not in text
 
 
 @pytest.mark.parametrize("source_code", ["response_timeout", "antigravity_step_error", "unknown"])
@@ -638,7 +655,7 @@ def test_cleared_native_error_does_not_extend_deadline(
         return rpc_post(url, token, method, args, **kwargs)
 
     monkeypatch.setattr(antigravity_adapter, "_rpc_post", bounded_read)
-    adapter = adapter_for(tmp_path, hard_timeout_sec=hard_limit)
+    adapter = adapter_for(tmp_path, idle_timeout_sec=300.0, hard_timeout_sec=hard_limit)
     events = []
     with pytest.raises(CodexChatAgentError) as raised:
         adapter.start_turn("Complete this original request", lambda kind, data: events.append((kind, data)))
@@ -718,6 +735,8 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
         login_epoch = ["original-login"]
         monkeypatch.setattr(codex_auth, "conversation_account_epoch",
                             lambda *_args, **_kwargs: (login_epoch[0], "subscription"))
+        monkeypatch.setattr(native, "probe_antigravity_endpoint",
+                            lambda *_args, **_kwargs: (False, None, "synthetic unavailable"))
         configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
     original_thread = "working-thread" if checkpoint else "durable-thread"
     code = fake.read_text().replace('result = {"thread": {"id": "durable-thread"}}', '''result = {"thread": {"id": "durable-thread"}, "model": "gpt-6.1-sol"}
@@ -1198,6 +1217,61 @@ def test_cleared_visible_answer_is_only_stable_historical_review_evidence(monkey
     assert not set(calls) - {"GetCascadeTrajectory", "GetCascadeTrajectorySteps"}
 
 
+@pytest.mark.parametrize("fault", [None, "cleared", "unknown-key"])
+def test_interrupted_native_inventory_tolerates_modern_metadata_keys_without_weakening_guards(monkeypatch, fault):
+    prompt = "original synthetic input"
+    meta = {"createdAt": "2026-01-01T00:00:05Z", "executionId": "original"}
+    if fault == "cleared":
+        steps = [
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_CLEARED", "metadata": meta,
+             "userInput": {"items": [{"text": prompt}]}, "customExtensions": {"trace": "ignored"}},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_CLEARED", "metadata": meta,
+             "plannerResponse": {"response": "Existing visible draft"}, "customExtensions": {"safety": "ok"}},
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "userInput": {"items": [{"text": "Later question"}]}},
+        ]
+    else:
+        steps = [
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "userInput": {"items": [{"text": prompt}]}, "customExtensions": {"trace": "ignored"}},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "plannerResponse": {"thinking": "private reasoning", "toolCalls": []},
+             "customExtensions": {"[exa.cortex_pb.safety_signals]": {"verdict": "SAFE"}}},
+            {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "runCommand": {"commandLine": "read existing", "combinedOutput": "ok", "blocking": True, "exitCode": 0},
+             "taskDetails": {"id": "native/task-1"}},
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "errorMessage": {"error": {"errorCode": 429}}},
+        ]
+        if fault == "unknown-key":
+            steps[2]["newEffect"] = {"unexpected": True}
+
+    def read(_url, _token, method, _body, **_):
+        if method == "GetCascadeTrajectory":
+            return {"trajectory": {"cascadeId": "native"}, "numTotalSteps": len(steps), "status": "CASCADE_RUN_STATUS_IDLE"}
+        return {"steps": deepcopy(steps)}
+
+    monkeypatch.setattr(native, "discover_antigravity_language_server", lambda: {"url": "local", "csrf_token": "test"})
+    monkeypatch.setattr(native, "_rpc_post", read)
+    monkeypatch.setattr(native, "manager_input_matches", lambda text, **_: text == prompt)
+    proof = native.AntigravityAdapter.interrupted_answer_observation(
+        cascade_id="native",
+        request_ref="f" * 24,
+        message="original",
+        started_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-01T00:00:10Z",
+        input_anchor={"thread_id": "native", "start_step_index": 0, "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()},
+    )
+    if fault == "unknown-key":
+        assert proof is None
+    elif fault == "cleared":
+        assert proof is not None and proof["visible_results"] == [{"visible_response": "Existing visible draft"}]
+        assert "customExtensions" not in json.dumps(proof)
+    else:
+        assert proof is not None and proof["visible_results"][0]["combinedOutput"] == "ok"
+        assert "customExtensions" not in json.dumps(proof) and "taskDetails" not in json.dumps(proof)
+
+
 @pytest.mark.parametrize("fault", [None, "stop", "source-changed", "source-edited-at-send", "source-recalled-at-send",
     "no-capacity", "review-action", "review-gate", "queue-change", "already-codex", "post-enqueue-crash",
     "lost-ack", "new-question-during-answer", "restricted-review", "primary-quota-unreadable", "native-tail",
@@ -1210,6 +1284,10 @@ def test_original_worker_answers_interrupted_steward_question_once(tmp_path, lan
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOOPX_CHAT_CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, capture, workspace = next(fixture)
     try:

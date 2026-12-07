@@ -3,35 +3,34 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...history import load_registry
 from ...materials import find_registry_goal, goal_repo
-from ..context_providers.base import ContextProvider
+from ...paths import PATH_SEGMENT_UNSAFE_RE
 from ..reward_memory.experiment import (
     resolve_reward_memory_experiment,
     resolve_reward_memory_surface_config,
 )
-from .core import (
+from .catalog_entry import (
     AGENT_TURN_RECALL_SCHEMA_VERSION,
     AGENT_TURN_RECALL_SURFACE_ID,
-    build_agent_turn_recall_preview,
-    build_agent_turn_situation,
-    run_agent_turn_recall,
+    agent_turn_recall_installed,
 )
+
+if TYPE_CHECKING:
+    from ..context_providers.base import ContextProvider
 
 
 AGENT_TURN_RECALL_RECEIPT_SCHEMA_VERSION = "agent_turn_recall_receipt_v1"
-_SAFE_PATH_TOKEN = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _safe_token(value: str, *, fallback: str) -> str:
-    readable = _SAFE_PATH_TOKEN.sub("-", value).strip("-") or fallback
+    readable = PATH_SEGMENT_UNSAFE_RE.sub("-", value).strip("-") or fallback
     digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
     return f"{readable[:60]}-{digest}"
 
@@ -162,12 +161,26 @@ def deduplicated_agent_turn_recall_payload(
     *,
     goal_id: str,
     agent_id: str,
+    situation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    """Replay one same-Turn receipt without a provider call or a write.
+
+    The receipt is the authority for identity and guidance. Its diagnostic
+    (`freshness_detail`) is not: that field is excluded from the fingerprint
+    because it carries wall-clock values, so two retries of the same Turn can
+    legitimately disagree about which decision is stale. Re-projecting the
+    current situation keeps the agent reading the decision it is blocked on
+    right now while the recall identity, the stored receipt and the guidance
+    stay untouched.
+    """
     context = receipt.get("context")
     if not isinstance(context, Mapping):
         return None
     if receipt.get("goal_id") != goal_id or receipt.get("agent_id") != agent_id:
         return None
+    projected = dict(context)
+    if situation is not None:
+        projected["situation"] = dict(situation)
     return {
         "ok": True,
         "schema_version": AGENT_TURN_RECALL_SCHEMA_VERSION,
@@ -177,7 +190,7 @@ def deduplicated_agent_turn_recall_payload(
         "surface_id": AGENT_TURN_RECALL_SURFACE_ID,
         "turn_recall_id": receipt.get("turn_recall_id"),
         "situation_fingerprint": receipt.get("situation_fingerprint"),
-        "context": dict(context),
+        "context": projected,
         "provider_call_count": 0,
         "same_turn_receipt_reused": True,
         "source_status": receipt.get("source_status"),
@@ -275,6 +288,16 @@ def run_configured_agent_turn_recall(
             )
         )
 
+    if not agent_turn_recall_installed():
+        # Recall is optional in an installed Core. Its absence must not mask
+        # the original configuration or suppress independent ingest recovery.
+        return with_reconciliation(
+            _unavailable_payload(goal_id=goal_id, agent_id=agent_id, status=experiment_status)
+            | {"status": "runtime_unavailable", "reason_code": "automatic_recall_not_installed"}
+        )
+
+    from .core import build_agent_turn_recall_preview, build_agent_turn_situation, run_agent_turn_recall
+
     identity = reward_memory_turn_identity_scope(config)
     situation = build_agent_turn_situation(
         quota_decision,
@@ -297,6 +320,7 @@ def run_configured_agent_turn_recall(
             previous,
             goal_id=goal_id,
             agent_id=agent_id,
+            situation=situation,
         )
         if previous and previous.get("turn_recall_id") == situation["turn_recall_id"]
         and previous.get("binding_revision") == experiment_status.get("binding_revision")

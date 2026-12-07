@@ -17,7 +17,21 @@ export type ActionReviewReason =
   | "apply_failed" | "inactive_proposal"
   | "operation_authorization_pending" | "operation_outcome_pending"
   | "operation_confirmation_expired" | "operation_expiry_unknown" | "team_plan_retry"
-  | "canonical_update_retry" | "canonical_update_projection_pending" | "goal_creation_retry" | "task_start_retry";
+  | "canonical_update_retry" | "canonical_update_projection_pending" | "goal_creation_retry" | "task_start_retry"
+  | "todo_creation_retry" | "canonical_create_projection_pending"
+  | "monitor_signal_scope_preserved" | "monitor_signal_scope_unverified";
+
+export type MonitorSignalScopeStatus =
+  | "applied"
+  | "preserved_current"
+  | "matched_existing"
+  | "not_applied"
+  | "unverified";
+
+export type MonitorSignalScopeReadback = {
+  status: MonitorSignalScopeStatus;
+  currentScope?: Record<string, unknown>;
+};
 
 export type OperationReviewContent = {
   title: string;
@@ -49,7 +63,7 @@ export type OperationReviewFrame = OperationReviewFrameBase & (
       attentionKind: "authority";
       interactionMode: "confirm_reject";
       decisions: readonly ["confirm", "reject"];
-      /** Canonical transport receipt, not proof of confirmation or execution. */
+
       confirmationDeliveryVerified: boolean;
     }
   | {
@@ -94,17 +108,21 @@ export type ActionReviewPlan = ActionReviewIdentity & ActionReviewState & {
   decisionFrame?: DecisionReviewFrame;
   /** Recover this exact canonical command; generating a new preview loses its receipt identity. */
   retryOriginal?: true;
+  /** A saved create attempt is never replaced by implicit regeneration. */
+  prohibitRegeneration?: true;
   /** Recorded creation effects, not evidence of a completed Goal or model Turn. */
   creationProgress?: GoalCreationProgress;
   creationOutcome?: GoalCreationOutcome;
   /** New Session routing only. Recorded Sessions recover through creationProgress;
-   * this identity decision does not certify Task acceptance or execution. */
+   *  */
   creationSession?: {managedAgentId: string};
   /** Explicit fresh creation intent; admission and effective approval are
    * independently checked before the original native Task is dispatched. */
   creationExecution?: GoalCreationExecutionReview;
-  /** Accepted dispatch bound to its original Turn. It does not establish a result. */
+  /** Accepted dispatch bound to its original Turn. */
   taskExecution?: { goalId: string; todoId: string; sessionId: string; turnId: string };
+  /** Verified or unverified monitor signal scope outcome reported by the backend receipt/failure. */
+  monitorSignalScope?: MonitorSignalScopeReadback;
 };
 
 export type GoalCreationProgress = {
@@ -549,6 +567,28 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
   const reviewCardFrame = compileReviewCardFrame(proposal);
   const decisionFrame = compileDecisionReviewFrame(proposal);
   const parameters = objectValue(proposal.normalized_parameters);
+  const steps = objectValue(objectValue(proposal.checkpoint)?.steps);
+  const createPlan = objectValue(steps?.todo_create_prepared);
+  const failure = objectValue(proposal.failure);
+  const createdTodo = objectValue(steps?.todo_created);
+  const createReceipt = objectValue(createdTodo?.canonical_receipt);
+  const originalTodoMatches = proposal.action_kind === "todo.create"
+    && textValue(createdTodo?.todo_id) && createdTodo?.todo_id === createReceipt?.todo_id
+    && textValue(parameters?.goal_id) && createReceipt?.goal_id === parameters?.goal_id
+    && createReceipt?.preview_id === identity.sourceFingerprint && createReceipt.status === "applied";
+  const creationContext = objectValue(proposal.context);
+  const legacyCreateMatches = originalTodoMatches && createdTodo !== null && !Object.hasOwn(createdTodo, "source")
+    && createReceipt?.schema_version === "loopx_chat_todo_receipt_v0"
+    && createReceipt.outcome === "todo_added" && textValue(createReceipt.receipt_id) && textValue(createReceipt.preview_revision)
+    && (creationContext?.goal_id == null || creationContext.goal_id === parameters?.goal_id)
+    && !textValue(creationContext?.binding_id);
+  const legacySourceGate = proposal.status === "gated" && legacyCreateMatches
+    && proposal.permission_classification === "durable_write"
+    && objectValue(proposal.gate)?.kind === "canonical_authority_required";
+  const todoCreation = proposal.action_kind === "todo.create" || proposal.action_kind === "monitor.create";
+  const createAttemptFailed = proposal.status === "failed" && failure?.error_code === "canonical_action_failed";
+  const prohibitRegeneration = todoCreation && (createAttemptFailed || proposal.status === "applying"
+    || Object.hasOwn(steps ?? {}, "todo_create_prepared") || Object.hasOwn(steps ?? {}, "todo_created"));
   const creationProgress = goalCreationProgress(proposal);
   const creationExecution = proposal.action_kind === "goal.create" && parameters
     ? goalCreationExecutionReview(parameters) : undefined;
@@ -557,17 +597,16 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
   const creationOutcome = creationProgress?.todoIds && (!creationProgress.sessionId && !creationProgress.firstTurn
       || creationProgress.completionBasis)
     ? goalCreationOutcome(identity.proposalId, parameters ?? {}, creationProgress.todoIds) : undefined;
-  const creationSteps = objectValue(objectValue(proposal.checkpoint)?.steps);
   // A persisted Session/Turn, including a malformed checkpoint, always owns
   // recovery. Never infer a new managed identity from its old creation fields.
   const creationSession = proposal.action_kind === "goal.create" && parameters?.agent_id === "codex"
     && parameters.native_token_budget == null && proposal.status !== "applied"
     && !creationProgress?.sessionId && !creationProgress?.firstTurn
     && !Object.hasOwn(proposal, "first_turn_readback")
-    && (proposal.checkpoint == null || creationSteps !== null
-      && (Object.keys(creationSteps).length === 0 || creationProgress !== undefined))
-    && !Object.hasOwn(creationSteps ?? {}, "first_session_opened")
-    && !Object.hasOwn(creationSteps ?? {}, "first_turn_started")
+    && (proposal.checkpoint == null || steps !== null
+      && (Object.keys(steps).length === 0 || creationProgress !== undefined))
+    && !Object.hasOwn(steps ?? {}, "first_session_opened")
+    && !Object.hasOwn(steps ?? {}, "first_turn_started")
     ? {managedAgentId: "codex"} : undefined;
   const finish = (state: ActionReviewState): ActionReviewPlan => ({
     ...identity,
@@ -576,6 +615,7 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
     ...(reviewCardFrame ? { reviewCardFrame } : {}),
     ...(decisionFrame ? { decisionFrame } : {}),
     ...(creationProgress ? { creationProgress } : {}),
+    ...(prohibitRegeneration ? {prohibitRegeneration: true as const} : {}),
     ...(creationOutcome ? { creationOutcome } : {}),
     ...(creationSession ? { creationSession } : {}),
     ...(creationExecution ? { creationExecution } : {}),
@@ -588,7 +628,9 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
   if (operationFrame?.kind === "inactive") return held("inactive", operationFrame.reason);
   // Lifecycle uses conservative fact precedence. Generic deferred proposals may
   // retain a historical gate; their existing status-based retry path is preserved.
-  if ((lifecycle && proposal.gate != null) || proposal.status === "gated") return held("gated", "authority_gate");
+  if ((lifecycle && proposal.gate != null) || (proposal.status === "gated" && !legacySourceGate)) {
+    return held("gated", "authority_gate");
+  }
   if ((lifecycle && proposal.stale != null) || proposal.status === "stale") return held("refresh", "stale_proposal");
   // Host readback may return an immutable terminal replay which never started.
   // Its acceptance id is still original, but cannot certify first-Turn startup.
@@ -605,12 +647,27 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
     const receipt = objectValue(proposal.receipt);
     if (receipt?.projection_verified !== true
         || (proposal.action_kind === "operation.execute"
-          && (operationFrame?.kind !== "result" || !operationFrame.resultDeliveryVerified))) {
+          && (operationFrame?.kind !== "result" || !operationFrame.resultDeliveryVerified))
+        || ((proposal.action_kind === "monitor.create" || proposal.action_kind === "monitor.update")
+          && receipt?.signal_scope_status === "unverified")) {
       return held("repair", "readback_unverified");
     }
     const taskExecution = taskExecutionReadback(proposal, receipt, identity.sourceFingerprint);
-    const completed = held("completed", "readback_verified");
-    return taskExecution ? {...completed, taskExecution} : completed;
+    if (taskExecution && proposal.task_execution_dispatch_pending === true
+        && proposal.permission_classification === "durable_write" && identity.proposalId
+        && !objectValue(proposal.context)?.binding_id) {
+      return {...finish({interaction: "review", canApply: true, reason: "task_start_retry"}), retryOriginal: true};
+    }
+    const monitorSignalScope = monitorSignalScopeFromReceipt(proposal, receipt);
+    const completed = held(
+      "completed",
+      monitorSignalScope?.status === "preserved_current" ? "monitor_signal_scope_preserved" : "readback_verified",
+    );
+    return {
+      ...completed,
+      ...(taskExecution ? { taskExecution } : {}),
+      ...(monitorSignalScope ? { monitorSignalScope } : {}),
+    };
   }
   const basis = objectValue(proposal.canonical_update_basis);
   // Recovery keeps the frozen workspace and committed effects. The server
@@ -621,17 +678,53 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
       && creationProgress) {
     return {...finish({interaction: "review", canApply: true, reason: "goal_creation_retry"}), retryOriginal: true};
   }
-  if (proposal.action_kind === "todo.create" && parameters?.start_execution === true
+  const unverifiedMonitorScope = (proposal.action_kind === "monitor.create" || proposal.action_kind === "monitor.update")
+    && proposal.status === "failed"
+    && failure?.error_code === "monitor_signal_scope_unverified"
+    && objectValue(failure.details)?.canonical_committed === true;
+  const pendingDisplay = !unverifiedMonitorScope
+    && ((failure?.error_code === "canonical_create_projection_pending"
+        && objectValue(failure.details)?.canonical_committed === true)
+      || (objectValue(steps?.todo_assigned) ?? createdTodo)?.projection_delivery === "pending");
+  if (originalTodoMatches && parameters?.start_execution === true && !pendingDisplay
       && proposal.permission_classification === "durable_write" && identity.proposalId && identity.sourceFingerprint
-      && (proposal.status === "applying" || (proposal.status === "failed" && objectValue(proposal.failure)?.retry_safe === true))) {
-    const steps = objectValue(objectValue(proposal.checkpoint)?.steps);
-    const created = objectValue(steps?.todo_created);
-    const receipt = objectValue(created?.canonical_receipt);
-    if (textValue(created?.todo_id) && created?.todo_id === receipt?.todo_id
-        && textValue(parameters.goal_id) && receipt?.goal_id === parameters.goal_id
-        && receipt?.preview_id === identity.sourceFingerprint && receipt.status === "applied") {
-      return {...finish({interaction: "review", canApply: true, reason: "task_start_retry"}), retryOriginal: true};
-    }
+      && (proposal.status === "applying" || legacySourceGate || (proposal.status === "failed" && failure?.retry_safe === true))) {
+    return {...finish({interaction: "review", canApply: true, reason: "task_start_retry"}), retryOriginal: true};
+  }
+  // Older confirmations may have saved the created Todo before the
+  // preparation checkpoint was introduced.
+  const createdSource = objectValue(createdTodo?.source);
+  const recordedCreateMatches = originalTodoMatches
+    && textValue(createdSource?.source_identity) && textValue(createdSource?.source_authority)
+    && textValue(createdSource?.store_identity) && textValue(createdSource?.registry_sha256)
+    && textValue(createdSource?.provider_revision) && textValue(createdSource?.operation_id);
+  const preparedCreateMatches = createPlan?.operation_id === ("chat-create:" + identity.proposalId)
+    && createPlan.preview_id === identity.sourceFingerprint
+    && textValue(createPlan.source_identity) && textValue(createPlan.source_authority)
+    && textValue(createPlan.expected_provider_revision) && textValue(createPlan.expected_registry_sha256)
+    && textValue(createPlan.expected_store_identity);
+  // The server may fail before any checkpoint is saved. The same apply still
+  // owns the reviewed source and must revalidate it before the first write.
+  const interruptedBeforePlan = proposal.checkpoint == null
+    && Array.isArray(proposal.available_transitions) && proposal.available_transitions.includes("apply")
+    && ((createAttemptFailed && failure?.retry_safe === true)
+      || (proposal.status === "applying" && proposal.creation_retry_available === true));
+  if (todoCreation && (["failed", "applying"].includes(String(proposal.status)) || legacySourceGate)
+      && proposal.permission_classification === "durable_write"
+      && failure?.retry_safe !== false
+      && identity.proposalId && identity.sourceFingerprint && textValue(parameters?.goal_id)
+      && (interruptedBeforePlan || preparedCreateMatches || recordedCreateMatches || legacyCreateMatches)) {
+    return {
+      ...finish({
+        interaction: "review",
+        canApply: true,
+        reason: unverifiedMonitorScope
+          ? "monitor_signal_scope_unverified"
+          : pendingDisplay ? "canonical_create_projection_pending" : "todo_creation_retry",
+      }),
+      retryOriginal: true,
+      ...(unverifiedMonitorScope ? { monitorSignalScope: { status: "unverified" as const } } : {}),
+    };
   }
   const isCanonicalUpdate = basis?.schema_version === "loopx_chat_canonical_update_basis_v0"
     && textValue(basis.provider_revision) !== null && textValue(basis.registry_sha256) !== null
@@ -643,10 +736,18 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
       || (proposal.action_kind === "monitor.update" && parameters?.operation === "stop")
       || (proposal.action_kind === "gate.resolve" && ["approve", "reject", "cancel"].includes(String(parameters?.decision))));
   if ((isCanonicalUpdate || isCanonicalTerminal) && (proposal.status === "applying" || proposal.status === "failed")) {
-    const failure = objectValue(proposal.failure);
-    return {...finish({interaction: "review", canApply: true,
-      reason: failure?.error_code === "canonical_update_projection_pending"
-        ? "canonical_update_projection_pending" : "canonical_update_retry"}), retryOriginal: true};
+    return {
+      ...finish({
+        interaction: "review",
+        canApply: true,
+        reason: unverifiedMonitorScope
+          ? "monitor_signal_scope_unverified"
+          : failure?.error_code === "canonical_update_projection_pending"
+            ? "canonical_update_projection_pending" : "canonical_update_retry",
+      }),
+      retryOriginal: true,
+      ...(unverifiedMonitorScope ? { monitorSignalScope: { status: "unverified" as const } } : {}),
+    };
   }
   const teamPlanFrame = proposal.action_kind === "team.plan" ? reviewCardFrame : undefined;
   const teamPlanFailure = objectValue(proposal.failure);
@@ -711,6 +812,29 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
     return finish({ interaction: "direct", reason, canApply: true });
   }
   return reviewed(reason === "ready_stop" ? "action_review" : reason);
+}
+
+const MONITOR_SIGNAL_SCOPE_RECEIPT_STATUSES = new Set<MonitorSignalScopeStatus>([
+  "applied",
+  "preserved_current",
+  "matched_existing",
+  "not_applied",
+]);
+
+function monitorSignalScopeFromReceipt(
+  proposal: Record<string, unknown>,
+  receipt: Record<string, unknown>,
+): MonitorSignalScopeReadback | undefined {
+  if (proposal.action_kind !== "monitor.create" && proposal.action_kind !== "monitor.update") return undefined;
+  const rawStatus = textValue(receipt.signal_scope_status);
+  if (!rawStatus || !MONITOR_SIGNAL_SCOPE_RECEIPT_STATUSES.has(rawStatus as MonitorSignalScopeStatus)) {
+    return undefined;
+  }
+  const currentScope = objectValue(receipt.current_signal_scope);
+  return {
+    status: rawStatus as MonitorSignalScopeStatus,
+    ...(currentScope ? { currentScope } : {}),
+  };
 }
 
 /** The existing Chat error envelope, not translated prose, identifies stale state. */

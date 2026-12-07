@@ -10,9 +10,10 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .control_plane.host_adapter_settlement import (
+    HOST_ADAPTER_SETTLEMENT_SCHEMA_VERSION,
     HostTodoSettlementRequest,
     host_vision_request,
     project_host_interaction,
@@ -22,6 +23,65 @@ from .control_plane.host_adapter_settlement import (
 
 
 ContextResolver = Callable[[], dict[str, Any] | None]
+_CLAUDE_COMPLETION_MAX_OUTPUT_BYTES = 8000
+
+
+def _bounded_claude_completion(
+    output: str, binding: Mapping[str, Any], reader_argv: list[str],
+) -> str:
+    """Keep completed work visible when Claude would offload its full tool result."""
+    registry = binding.get("registry")
+    if not isinstance(registry, str) or not registry or len(output.encode("utf-8")) <= _CLAUDE_COMPLETION_MAX_OUTPUT_BYTES:
+        return output
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return output
+    if not isinstance(payload, dict) or (
+        payload.get("schema_version") != HOST_ADAPTER_SETTLEMENT_SCHEMA_VERSION
+        or payload.get("ok") is not True
+        or payload.get("completed") is not True
+        or payload.get("status") != "done"
+    ):
+        return output
+    identity = payload.get("settlement_identity")
+    settlement = payload.get("settlement")
+    if not isinstance(identity, dict) or not isinstance(settlement, dict) or (
+        identity.get("goal_id") != binding.get("goal_id")
+        or identity.get("agent_id") != binding.get("agent_id")
+        or settlement.get("ok") is not True
+    ):
+        return output
+    spend = settlement.get("quota_spend")
+    if not isinstance(spend, dict) or not any(
+        spend.get(key) is True for key in ("appended", "idempotent_replay", "receipt_repaired")
+    ):
+        return output
+
+    from .cli_commands.quota_capture import budgeted_settlement_result
+    from .control_plane.quota.error_codes import QuotaDecisionTransportError
+    from .paths import effective_runtime_root
+
+    # The complete provider receipts remain readable from one immutable result.
+    # Keep their spend disposition immediately available to existing callers.
+    summary = {"ok": True, "quota_spend": {
+        key: spend[key] for key in ("ok", "appended", "idempotent_replay", "receipt_repaired")
+        if key in spend
+    }}
+    summary_bytes = len(json.dumps({"settlement": summary}, separators=(",", ":")).encode("utf-8"))
+    try:
+        result = budgeted_settlement_result(
+            payload, runtime_root=effective_runtime_root(Path(registry), None),
+            output_bytes=_CLAUDE_COMPLETION_MAX_OUTPUT_BYTES - summary_bytes,
+            reader_argv=reader_argv, supporting_fields=("completion", "settlement"),
+        )
+    except (OSError, ValueError, QuotaDecisionTransportError):
+        # Preserve the original response when private result capture is unavailable.
+        return output
+    if result.get("completed") is True:
+        result["settlement"] = summary
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
 
 @dataclass(frozen=True)
 class GoalModeMCPConfig:
@@ -62,33 +122,6 @@ class GoalModeMCPControlPlane:
             "goal_id": goal_id,
             "goal_instance_id": goal_instance_id,
         }
-
-    def _allow_terminal_stride_path(self, goal_id: str, vision: dict[str, Any] | None) -> bool:
-        """Use the same effective Goal cadence as formal writeback before Todo effects."""
-        if not isinstance(vision, dict) or not isinstance(vision.get("path_delta"), dict):
-            return False
-        if vision["path_delta"].get("outcome") != "stop" or "stride_decision" not in vision:
-            return False
-        from .capabilities.todo_replan_cadence.machine_defaults import resolve_todo_replan_cadence_goal
-        from .control_plane.projects.registry_codec import load_registry
-        from .paths import (default_registry_path, global_registry_path,
-                            resolve_runtime_root, select_default_runtime_root)
-        from .registry import find_registry_goal
-
-        selected = self.context()[1]
-        if selected == "@host-global":
-            registry_path = global_registry_path(select_default_runtime_root())
-        else:
-            registry_path = Path(selected).expanduser() if selected else default_registry_path()
-            if not selected and not registry_path.exists():
-                registry_path = global_registry_path(select_default_runtime_root())
-        registry = load_registry(registry_path)
-        goal = find_registry_goal(registry, goal_id)
-        if goal is None:
-            raise ValueError(f"{goal_id}: registry does not contain the Goal for Vision preflight")
-        runtime_root = resolve_runtime_root(registry, registry_path=registry_path)
-        effective = resolve_todo_replan_cadence_goal(goal, runtime_root)
-        return (effective.get("execution_profile") or {}).get("stride_strategy") == "evidence_conditioned_v1"
 
     def command_prefix(self) -> list[str]:
         executable = shutil.which("loopx")
@@ -174,12 +207,16 @@ class GoalModeMCPControlPlane:
             ],
         )
 
-    def should_run(self) -> str:
+    def should_run(self, context_delivery: Literal["off", "auto"] = "off") -> str:
         goal_id, _ = self.context()
         if not goal_id:
             return self.no_goal_message()
         args, legacy_args = self.should_run_args(goal_id, self.bound_agent_id())
-        return project_host_interaction(self.run_cli(args, legacy_args=legacy_args))
+        output = self.run_cli(args, legacy_args=legacy_args)
+        if (self.config.legacy_host_surface == "claude_code" and context_delivery == "auto"
+                and os.environ.get("LOOPX_CONTEXT_DELIVERY") != "off"):
+            return project_host_interaction(output, replan_reader_argv=self.command_prefix())
+        return project_host_interaction(output)
 
     def list_todos(self) -> str:
         return self.should_run()
@@ -281,8 +318,7 @@ class GoalModeMCPControlPlane:
             no_follow_up=no_follow_up,
             goal_ref=self.goal_ref(),
         )
-        with host_vision_request(request, agent_vision, vision_unchanged_reason,
-                                 allow_terminal_stride_path=self._allow_terminal_stride_path(goal_id, agent_vision)) as authored:
+        with host_vision_request(request, agent_vision, vision_unchanged_reason) as authored:
             return settle_host_todo_completion(authored, run_cli=self.run_cli)
 
     def review_task_vision(
@@ -305,8 +341,7 @@ class GoalModeMCPControlPlane:
             checkpoint_read_context_id=read_context_id or None,
             goal_ref=self.goal_ref(),
         )
-        with host_vision_request(request, agent_vision, vision_unchanged_reason,
-                                 allow_terminal_stride_path=self._allow_terminal_stride_path(goal_id, agent_vision)) as authored:
+        with host_vision_request(request, agent_vision, vision_unchanged_reason) as authored:
             return refresh_host_todo_vision(authored, run_cli=self.run_cli)
 
 
@@ -342,10 +377,15 @@ def create_fastmcp_server(
             """Read current Claude Goal execution rules for this server's bound identity."""
             return control.host_prompt()
 
-    @server.tool()
-    def should_run() -> str:
-        """Whether the bound goal and agent should run now."""
-        return control.should_run()
+        @server.tool(name="should_run")
+        def claude_should_run(context_delivery: Literal["off", "auto"] = "off") -> str:
+            """Read the bound Goal guard. Auto can show the binding action before large replan details."""
+            return control.should_run(context_delivery)
+    else:
+        @server.tool()
+        def should_run() -> str:
+            """Whether the bound goal and agent should run now."""
+            return control.should_run()
 
     @server.tool()
     def list_todos() -> str:
@@ -372,8 +412,7 @@ def create_fastmcp_server(
         a goal_vision_replan_contract_v0 packet with state and vision_patch fields.
         Compare Goal acceptance with evidence; vision_closed closes a stage and
         still requires a successor, no_followup asserts no remaining scoped work.
-        An unchanged reason requires an existing valid vision. Recheck should_run;
-        checkpoint success alone does not certify Goal completion or clear gates.
+        An unchanged reason requires an existing valid vision. Recheck should_run.
         """
         return control.review_task_vision(todo_id, agent_id, agent_vision, vision_unchanged_reason, read_context_id)
 
@@ -401,8 +440,11 @@ def create_fastmcp_server(
         Omission keeps a required checkpoint open; repair with review_task_vision.
         If settlement failed, correct uncommitted input and retry complete_task
         with the same completion intent; checkpoint-only recovery cannot spend.
+        When a settled result includes result_details, use its command to read
+        the original receipt if more detail is needed.
         """
-        return control.complete_task(
+        claude_binding = control.state() if config.legacy_host_surface == "claude_code" else None
+        output = control.complete_task(
             todo_id,
             agent_id,
             evidence,
@@ -413,5 +455,8 @@ def create_fastmcp_server(
             agent_vision=agent_vision,
             vision_unchanged_reason=vision_unchanged_reason,
         )
+        if claude_binding:
+            return _bounded_claude_completion(output, claude_binding, control.command_prefix())
+        return output
 
     return server, control

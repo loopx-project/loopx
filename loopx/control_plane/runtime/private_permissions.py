@@ -7,6 +7,20 @@ import stat
 import sys
 
 
+def prepare_private_snapshot_file(path: Path, data: bytes | None = None) -> None:
+    """Exclusively create a caller-owned snapshot and apply native permissions."""
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    if data is None:
+        try:
+            protect_private_path(path)
+        finally:
+            os.close(descriptor)
+        return
+    with os.fdopen(descriptor, "wb") as file:
+        protect_private_path(path)
+        file.write(data)
+
+
 def protect_private_path(path: Path, *, directory: bool = False) -> None:
     """Restrict an existing private leaf to its current account and OS admins.
 
@@ -86,14 +100,19 @@ def _protect_windows_path(path: Path, *, directory: bool) -> None:
 def require_private_path(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
     """Read OS access facts without repairing an untrusted caller's file."""
     info = path.lstat()
+    # A hard link is a regular file. Directories keep their ordinary link
+    # count; a leaf is private only when this entry is its only name.
     if (stat.S_ISLNK(info.st_mode)
             or getattr(info, "st_file_attributes", 0) & 0x400
-            or (not stat.S_ISDIR(info.st_mode) if directory else not stat.S_ISREG(info.st_mode))):
+            or (not stat.S_ISDIR(info.st_mode) if directory else not stat.S_ISREG(info.st_mode))
+            or (not directory and info.st_nlink != 1)):
         raise OSError("private IO path is not a regular owned leaf")
     if descriptor is not None:
         opened = os.fstat(descriptor)
         if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
             raise OSError("private IO path changed after open")
+        if not directory and (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1):
+            raise OSError("private IO path is not a regular owned leaf")
         info = opened
     if sys.platform != "win32":
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -187,11 +206,17 @@ def _require_windows_private_path(path: Path, *, descriptor: int | None) -> None
 if __name__ == "__main__":
     # Fixed, package-owned OS IO helper for Node on Windows; no Goal decisions.
     import sys
-    if len(sys.argv) != 3 or sys.argv[1] != "--verify-snapshot":
+    if len(sys.argv) != 3 or sys.argv[1] not in {"--verify-snapshot", "--protect-locator"}:
         raise SystemExit(2)
     try:
         leaf = Path(sys.argv[2])
         require_private_path(leaf.parent, directory=True)
+        if sys.argv[1] == "--protect-locator":
+            # The publisher exclusively created an empty temporary leaf inside
+            # the verified private directory; protect it before writing a token.
+            if leaf.lstat().st_nlink != 1:
+                raise OSError("private locator must have exactly one link")
+            protect_private_path(leaf)
         with leaf.open("rb") as handle:
             require_private_path(leaf, descriptor=handle.fileno())
     except OSError:

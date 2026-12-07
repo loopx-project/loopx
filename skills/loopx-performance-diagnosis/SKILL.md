@@ -46,12 +46,19 @@ Do not choose a tool from popularity or claim one profiler covers every layer.
    or V8 CPU using `loopx performance-diagnosis inspect --profile-json FILE
    --format json`; Memray/heap use their own reporters. Keep threads independent
    and self/inclusive time distinct. Never sum inclusive rows to obtain latency.
-6. Turn the hotspot into a falsifiable hypothesis. Use a controlled intervention
-   to distinguish caller/transport, shared semantics and backend cost. Reuse the
-   owning contract; do not skip freshness, authority checks or decision inputs.
+6. Turn the hotspot into a falsifiable hypothesis, starting with the
+   **"make this 100x faster" elimination lens**: before micro-tuning local
+   code, ask which structural assumption (e.g., full-tree scan vs. provably
+   sound prefilter, repeated subprocess/IPC round-trips, redundant decoding or
+   allocation, or missing index/batching) must change to remove an entire class
+   of overhead, or which redundant layer can be deleted outright without
+   breaking anything. Use a controlled intervention to distinguish
+   caller/transport, shared semantics and backend cost. For any fast path,
+   prefilter, or cache, state the implicit invariant guaranteeing equivalence
+   and test boundary counterexamples; reuse the owning contract and never skip
+   freshness, authority checks, soundness guarantees, or decision inputs.
 7. Repeat the original uninstrumented workload and semantic checks after a fix.
    Preserve passed, failed and untested results and update the existing checkpoint.
-   Readback of a stack does not prove root cause, improvement or provider admission.
 
 Do not add a new receipt/approval requirement or automatically mutate scheduling,
 Goal state or telemetry. Stop invoking the workflow to disable it; remove optional

@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "identifier": "io.loopx.control-plane",
   "build": {
+    "beforeBuildCommand": "npm run stage:node",
     "beforeDevCommand": "bash scripts/dashboard.sh dev",
     "devUrl": "http://127.0.0.1:5173",
     "frontendDist": "../static"
@@ -12,14 +13,15 @@
     "withGlobalTauri": true,
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:8766 http://127.0.0.1:8767; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:"
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:8766 http://127.0.0.1:8767 http://127.0.0.1:8796 ws://127.0.0.1:8796; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:"
     }
   },
   "bundle": {
     "createUpdaterArtifacts": false,
+    "externalBin": ["binaries/loopx-node"],
     "resources": {"../runtime/runtime-source.tar.gz": "runtime/runtime-source.tar.gz", "../runtime/identity.json": "runtime/identity.json"},
     "active": true,
-    "macOS": {"infoPlist": "Info.plist"},
+    "macOS": {"infoPlist": "Info.plist", "entitlements": "Entitlements.plist"},
     "targets": ["app", "dmg", "msi", "nsis", "deb", "appimage"],
     "category": "DeveloperTool",
     "shortDescription": "Local LoopX control plane",

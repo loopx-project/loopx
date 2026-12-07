@@ -1,14 +1,23 @@
 """Publication may resume, but must never replace already published bytes."""
 
+import hashlib
 import importlib.util
+import io
 import json
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import pytest
+from loopx.cli_commands.update_artifact import (
+    PUBLIC_DEFAULT_CONTRACT,
+    QUALIFIED_DEFAULT_CONTRACT_FIELD,
+    RUNTIME_ARTIFACT_SCHEMA_VERSION,
+)
 
 SPEC = importlib.util.spec_from_file_location(
     "publication_artifacts", Path(__file__).parents[1] / "scripts/release_artifacts.py"
@@ -23,8 +32,11 @@ SPEC.loader.exec_module(owner)
 @pytest.mark.parametrize("metadata", ["valid", "mismatch", "malformed"])
 def test_colocated_artifact_cli_never_initializes_the_candidate(tmp_path, isolated, metadata):
     root = Path(__file__).resolve().parents[1]
-    (tmp_path / "loopx").mkdir()
-    shutil.copyfile(root / "loopx/release_metadata.py", tmp_path / "loopx/release_metadata.py")
+    (tmp_path / "loopx/control_plane/testing").mkdir(parents=True)
+    shutil.copyfile(
+        root / "loopx/control_plane/testing/release_metadata.py",
+        tmp_path / "loopx/control_plane/testing/release_metadata.py",
+    )
     (tmp_path / "scripts").mkdir()
     script = tmp_path / "scripts/release_artifacts.py"
     shutil.copyfile(root / "scripts/release_artifacts.py", script)
@@ -51,14 +63,279 @@ def test_colocated_artifact_cli_never_initializes_the_candidate(tmp_path, isolat
             assert "version mismatch" in result.stderr
 
 
+SPLIT_VERSION = "1.2.3rc1"
+SPLIT_PACKAGES = (
+    "loopx", "loopx-core", "loopx-workspace",
+    "loopx-capability-agent-turn-recall", "loopx-capability-benchmark-toolkit",
+    "loopx-capability-issue-fix", "loopx-capability-pull-request-review",
+    "loopx-capability-research",
+)
+SPLIT_PINS = tuple(f"{name}=={SPLIT_VERSION}" for name in SPLIT_PACKAGES[1:])
+
+
+def _write_split_artifact(
+    path, name, *, pins=(), version=SPLIT_VERSION, archive_version=SPLIT_VERSION, dynamic=(), metadata_version="2.4",
+):
+    prefix = f"{name.replace('-', '_')}-{archive_version}"
+    headers = [
+        f"Metadata-Version: {metadata_version}", f"Name: {name}", f"Version: {version}",
+        *(f"Requires-Dist: {pin}" for pin in pins), *(f"Dynamic: {field}" for field in dynamic),
+    ]
+    payload = ("\n".join(headers) + "\n\n").encode()
+    if path.suffix == ".whl":
+        with ZipFile(path, "w") as archive:
+            archive.writestr(f"{prefix}.dist-info/METADATA", payload)
+    else:
+        with tarfile.open(path, "w:gz") as archive:
+            member = tarfile.TarInfo(f"{prefix}/PKG-INFO")
+            member.size = len(payload)
+            member.mtime = 1_700_000_090
+            archive.addfile(member, io.BytesIO(payload))
+
+
+@pytest.fixture
+def split_artifacts(tmp_path):
+    project = tmp_path / "project"
+    (project / "loopx").mkdir(parents=True)
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "loopx"\nversion = "1.2.3rc1"\n', encoding="utf-8",
+    )
+    (project / "loopx/__init__.py").write_text('__version__ = "1.2.3rc1"\n', encoding="utf-8")
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    for name in SPLIT_PACKAGES:
+        prefix = f"{name.replace('-', '_')}-{SPLIT_VERSION}"
+        for filename in (f"{prefix}-py3-none-any.whl", f"{prefix}.tar.gz"):
+            _write_split_artifact(packages / filename, name, pins=SPLIT_PINS if name == "loopx" else ())
+
+    def command(operation, *args, split=True):
+        return subprocess.run(
+            [sys.executable, "-I", "-S", str(SPEC.origin), "--project-root", str(project), operation,
+             *(["--split"] if split else []), "--dist-dir", str(packages), *map(str, args)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+
+    return packages, tmp_path / "SHA256SUMS", command
+
+
+@pytest.mark.parametrize("with_capabilities", [True, False])
+def test_split_artifacts_normalize_and_verify_the_declared_inventory(split_artifacts, with_capabilities):
+    packages, checksums, command = split_artifacts
+    if not with_capabilities:
+        for artifact in packages.glob("loopx_capability_*"):
+            artifact.unlink()
+        for artifact in packages.glob(f"loopx-{SPLIT_VERSION}*"):
+            _write_split_artifact(artifact, "loopx", pins=SPLIT_PINS[:2])
+    source_metadata = {}
+    for sdist in packages.glob("*.tar.gz"):
+        with tarfile.open(sdist, "r:gz") as archive:
+            source_metadata[sdist] = archive.extractfile(archive.getmembers()[0]).read()
+    default = command("write-checksums", "--output", checksums, split=False)
+    assert default.returncode == 2 and "unexpected files" in default.stderr
+    normalize = command("normalize-sdist", "--source-date-epoch", 1_700_000_000)
+    assert normalize.returncode == 0, normalize.stderr
+    for sdist in packages.glob("*.tar.gz"):
+        with tarfile.open(sdist, "r:gz") as archive:
+            (member,) = archive.getmembers()
+            assert member.mtime == 1_700_000_000
+            assert archive.extractfile(member).read() == source_metadata[sdist]
+
+    written = command("write-checksums", "--output", checksums)
+    assert written.returncode == 0, written.stderr
+    paths = sorted(packages.iterdir())
+    assert len(paths) == (16 if with_capabilities else 6)
+    assert checksums.read_text(encoding="ascii").splitlines() == [
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in paths
+    ]
+    verify = command("verify-checksums", "--checksum-file", checksums)
+    assert verify.returncode == 0, verify.stderr
+
+    with ZipFile(packages / "loopx_workspace-1.2.3rc1-py3-none-any.whl", "a") as archive:
+        archive.writestr("loopx/workspace_fixture.txt", b"changed")
+    changed = command("verify-checksums", "--checksum-file", checksums)
+    assert changed.returncode == 2 and "does not match release distributions" in changed.stderr
+
+
+@pytest.mark.parametrize("extension", ["*.whl", "*.tar.gz"])
+@pytest.mark.parametrize("requirement", ["loopx-core==1.2.2", 'loopx_core==1.2.2; extra == "standard"'])
+def test_split_artifacts_refuse_conflicting_companion_pins(split_artifacts, extension, requirement):
+    packages, checksums, command = split_artifacts
+    artifact, = packages.glob(f"loopx_workspace-{extension}")
+    _write_split_artifact(artifact, "loopx-workspace", pins=(requirement,))
+
+    result = command("write-checksums", "--output", checksums)
+
+    assert result.returncode == 2, result.stderr
+    assert f"split dependency must pin loopx-core=={SPLIT_VERSION} in {artifact.name}" in result.stderr
+    assert not checksums.exists()
+
+
+@pytest.mark.parametrize(
+    ("metadata_version", "dynamic", "pins"),
+    [
+        ("2.4", ("Requires-Dist",), ()),
+        ("2.4", ("Description", "requires-dist"), (f"loopx-core=={SPLIT_VERSION}",)),
+        ("2.1", (), (f"loopx-core=={SPLIT_VERSION}",)),
+    ],
+)
+def test_split_companion_sdists_must_declare_static_dependencies(split_artifacts, metadata_version, dynamic, pins):
+    packages, checksums, command = split_artifacts
+    artifact = packages / f"loopx_workspace-{SPLIT_VERSION}.tar.gz"
+    _write_split_artifact(artifact, "loopx-workspace", pins=pins, dynamic=dynamic, metadata_version=metadata_version)
+
+    result = command("normalize-sdist", "--source-date-epoch", 1_700_000_000)
+    assert result.returncode == 2, result.stderr
+    assert "split sdist must declare static dependencies" in result.stderr
+    assert artifact.name in result.stderr
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2, result.stderr
+    assert "split sdist must declare static dependencies" in result.stderr
+    assert not checksums.exists()
+
+
+def test_split_artifacts_allow_same_release_pins_with_extras_and_markers(split_artifacts):
+    packages, checksums, command = split_artifacts
+    pins = (
+        f'loopx_core[standard] (== {SPLIT_VERSION}); python_version >= "3.11"',
+        'tzdata; sys_platform == "win32"',
+    )
+    for artifact in packages.glob("loopx_workspace-*"):
+        dynamic = ("Description",) if artifact.suffix != ".whl" else ()
+        _write_split_artifact(artifact, "loopx-workspace", pins=pins, dynamic=dynamic)
+
+    result = command("write-checksums", "--output", checksums)
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("case", "diagnostic"),
+    [
+        ("missing", "expected exactly one wheel and one sdist for loopx-workspace"),
+        ("missing_companion", "expected exactly one wheel and one sdist for loopx-capability-research"),
+        ("mixed", "expected exactly one wheel and one sdist for loopx-core"),
+        ("extra", "unexpected files"),
+        ("duplicate", "expected exactly one wheel and one sdist for loopx-core"),
+    ],
+)
+def test_split_artifacts_require_the_exact_inventory(split_artifacts, case, diagnostic):
+    packages, checksums, command = split_artifacts
+    if case == "missing":
+        (packages / "loopx_workspace-1.2.3rc1.tar.gz").unlink()
+    elif case == "missing_companion":
+        for path in packages.glob("loopx_capability_research-*"):
+            path.unlink()
+    elif case == "mixed":
+        (packages / "loopx_core-1.2.3rc1.tar.gz").rename(packages / "loopx_core-1.2.2.tar.gz")
+    elif case == "extra":
+        (packages / "unlisted-1.2.3rc1.tar.gz").write_bytes(b"unexpected")
+    else:
+        (packages / "loopx_core-1.2.3rc1-1-py3-none-any.whl").write_bytes(b"duplicate")
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2 and diagnostic in result.stderr
+    assert not checksums.exists()
+
+
+@pytest.mark.parametrize(
+    ("pins", "diagnostic"),
+    [
+        (SPLIT_PINS[1:], "missing required pins for loopx-core"),
+        ((*SPLIT_PINS, "LoopX_Core==1.2.3rc1"), "requires distinct LoopX packages"),
+        ((*SPLIT_PINS[:-1], "loopx-capability-research==1.2.2"), "must be exact pins"),
+        ((*SPLIT_PINS[:-1], 'loopx-capability-research==1.2.3rc1; python_version >= "3.11"'), "must be exact pins"),
+    ],
+)
+def test_split_metapackage_requires_exact_same_train_pins(split_artifacts, pins, diagnostic):
+    packages, checksums, command = split_artifacts
+    _write_split_artifact(packages / "loopx-1.2.3rc1-py3-none-any.whl", "loopx", pins=pins)
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2 and diagnostic in result.stderr
+    assert not checksums.exists()
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_split_metapackage_sdist_must_declare_the_same_static_pins(split_artifacts, dynamic):
+    packages, checksums, command = split_artifacts
+    _write_split_artifact(
+        packages / "loopx-1.2.3rc1.tar.gz", "loopx",
+        pins=SPLIT_PINS if dynamic else SPLIT_PINS[:-1], dynamic=["requires-dist"] if dynamic else [],
+    )
+    result = command("write-checksums", "--output", checksums)
+    diagnostic = "must declare static dependencies" if dynamic else "declare different dependencies"
+    assert result.returncode == 2 and diagnostic in result.stderr
+    assert not checksums.exists()
+
+
+def test_split_artifact_names_must_match_metadata(split_artifacts):
+    packages, checksums, command = split_artifacts
+    _write_split_artifact(
+        packages / "loopx_capability_research-1.2.3rc1-py3-none-any.whl",
+        "loopx-capability-research", version="1.2.2",
+    )
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2 and "metadata identity does not match loopx-capability-research" in result.stderr
+    assert not checksums.exists()
+
+
+def test_split_metapackage_wheel_has_no_owned_runtime_files(split_artifacts):
+    packages, checksums, command = split_artifacts
+    with ZipFile(packages / "loopx-1.2.3rc1-py3-none-any.whl", "a") as archive:
+        archive.writestr("loopx/runtime_fixture.txt", b"runtime files belong to a companion")
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2 and "must contain distribution metadata only" in result.stderr
+    assert not checksums.exists()
+
+
+def test_split_normalization_preserves_inputs_when_one_sdist_is_malformed(split_artifacts):
+    packages, _, command = split_artifacts
+    (packages / "loopx_workspace-1.2.3rc1.tar.gz").write_bytes(b"unreadable archive")
+    before = {path.name: path.read_bytes() for path in packages.iterdir()}
+    result = command("normalize-sdist", "--source-date-epoch", 1_700_000_000)
+    assert result.returncode == 2 and "cannot read split artifact metadata" in result.stderr
+    assert {path.name: path.read_bytes() for path in packages.iterdir()} == before
+
+
+def stable_runtime(root, identity, *, current):
+    revision = "a" * 40
+    profile = PUBLIC_DEFAULT_CONTRACT if current else {
+        "surface": "quota_packet", "schema_version": None,
+        "interaction_schema_version": "loopx_interaction_contract_v0",
+    }
+    archive = root / "runtime" / f"loopx-runtime-{revision}.tar.gz"
+    archive.write_bytes(b"qualified runtime bytes")
+    manifest = {
+        "schema_version": RUNTIME_ARTIFACT_SCHEMA_VERSION,
+        "source_revision": revision,
+        "package_version": identity.version,
+        "channel": "stable",
+        "size": archive.stat().st_size,
+        "sha256": owner.sha256(archive),
+        "urls": [f"https://github.com/owner/repo/releases/download/{identity.tag}/{archive.name}"],
+        (QUALIFIED_DEFAULT_CONTRACT_FIELD if current else "default_contract"): profile,
+    }
+    (archive.parent / "loopx-runtime.json").write_text(json.dumps(manifest))
+    qualification = dict.fromkeys((
+        "ok", "clean_install", "upgrade", "doctor", "skills", "frontend_bundle_contract",
+        "frontend_http", "no_frontend_build_tools", "license_notices", "activation_failure_restored",
+    ), True)
+    qualification.update(
+        source_revision=revision, bytes=manifest["size"], sha256=manifest["sha256"],
+        channel="stable", default_contract=profile,
+    )
+    (archive.parent / "qualification.json").write_text(json.dumps(qualification))
+
+
 @pytest.fixture
 def bundle(tmp_path):
     identity = owner.ReleaseIdentity("loopx", "1.2.3")
-    (tmp_path / "packages").mkdir()
+    packages = tmp_path / "packages"
+    packages.mkdir()
     (tmp_path / "runtime").mkdir()
-    for name in ["loopx-1.2.3-py3-none-any.whl", "loopx-1.2.3.tar.gz"]:
-        (tmp_path / "packages" / name).write_bytes(name.encode())
-    (tmp_path / "runtime/qualification.json").write_bytes(b'{"ok":true}')
+    with ZipFile(packages / "loopx-1.2.3-py3-none-any.whl", "w") as archive:
+        archive.writestr("loopx/cli.py", "pass\n")
+    with tarfile.open(packages / "loopx-1.2.3.tar.gz", "w:gz") as archive:
+        archive.addfile(tarfile.TarInfo("loopx-1.2.3/loopx/cli.py"))
+    stable_runtime(tmp_path, identity, current=True)
     (tmp_path / "RELEASE-SOURCES.json").write_text(json.dumps({
         "product_tag": identity.tag, "product_commit": "a" * 40,
     }))
@@ -92,6 +369,52 @@ def transport(files, *, mismatch=False, wrong_case=False, attestation_failure=Fa
     return calls, gh, download
 
 
+def test_quota_packet_runtime_cannot_reach_stable_release(bundle):
+    root, identity = bundle
+    stable_runtime(root, identity, current=False)
+    calls, gh, download = transport([])
+    with patch.object(owner, "gh", gh), patch.object(owner.subprocess, "run", download):
+        with pytest.raises(owner.ReleaseArtifactError, match="requires a qualified default contract"):
+            owner.upload_immutable(root, identity, "owner/repo")
+    assert not calls
+
+
+def test_qualified_complete_turn_can_publish_stable_runtime(bundle):
+    root, identity = bundle
+    calls, gh, download = transport([])
+    with patch.object(owner, "gh", gh), patch.object(owner.subprocess, "run", download):
+        owner.upload_immutable(root, identity, "owner/repo")
+    uploads = [call for call in calls if call[:2] == ("release", "upload")]
+    assert len(uploads) == 1 and uploads[0][2] == identity.tag
+    assert str(root / "runtime/loopx-runtime.json") in uploads[0]
+
+
+@pytest.mark.parametrize("filename", ["loopx-1.2.3-py3-none-any.whl", "loopx-1.2.3.tar.gz"])
+def test_stable_publication_requires_legacy_update_module_in_both_distributions(bundle, filename):
+    root, identity = bundle
+    packages = root / "packages"
+    _write_split_artifact(
+        packages / filename, "loopx", version=identity.version, archive_version=identity.version,
+        pins=("loopx-core==1.2.3", "loopx-workspace==1.2.3"),
+    )
+    owner.write_manifest(packages, root / "SHA256SUMS", identity)
+
+    with patch.object(owner, "gh") as github:
+        with pytest.raises(owner.ReleaseArtifactError, match=r"stable Python updates require loopx/cli\.py"):
+            owner.upload_immutable(root, identity, "owner/repo")
+        github.assert_not_called()
+
+
+def test_stable_runtime_refuses_changed_bytes_before_github(bundle):
+    root, identity = bundle
+    (root / "runtime" / ("loopx-runtime-" + "a" * 40 + ".tar.gz")).write_bytes(b"changed")
+    calls, gh, download = transport([])
+    with patch.object(owner, "gh", gh), patch.object(owner.subprocess, "run", download):
+        with pytest.raises(owner.ReleaseArtifactError, match="bytes differ"):
+            owner.upload_immutable(root, identity, "owner/repo")
+    assert not calls
+
+
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_resume_only_uploads_missing_files(bundle, dry_run):
     root, identity = bundle
@@ -116,6 +439,50 @@ def test_collision_or_changed_bytes_prevents_every_upload(bundle, wrong_case, mi
             owner.upload_immutable(root, identity, "owner/repo")
     assert not any(c[:2] == ("release", "upload") for c in calls)
 
+
+
+@pytest.mark.parametrize("failure", ["quota-packet", "missing", "changed", "draft", None])
+def test_named_release_preserves_old_latest_until_qualified_bundle_readback(bundle, failure):
+    root, identity = bundle
+    if failure == "quota-packet":
+        stable_runtime(root, identity, current=False)
+    files = owner.publication_files(root, identity)
+    asset_files = files[:-1] if failure == "missing" else files
+    old = {"id": 41, "tag_name": "v1.2.2"}
+    release = {"id": 42, "tag_name": identity.tag, "draft": failure == "draft", "prerelease": False}
+    latest = old
+    notes_file = root / "NOTES.md"
+    notes_file.write_text("Release notes", encoding="utf-8")
+    calls, read_remote, download = transport(asset_files, mismatch=failure == "changed")
+
+    def github(*args):
+        nonlocal latest
+        if args[:2] == ("release", "create"):
+            assert args[2] == identity.tag and "--verify-tag" in args
+            if "--latest=false" not in args:
+                latest = release
+            return b""
+        if args == ("api", f"repos/owner/repo/releases/tags/{identity.tag}"):
+            return json.dumps(release).encode()
+        if args == ("api", "repos/owner/repo/releases/latest"):
+            return json.dumps(latest).encode()
+        if args == ("api", "--method", "PATCH", "repos/owner/repo/releases/42", "-f", "make_latest=true"):
+            latest = release
+            return b""
+        return read_remote(*args)
+
+    with patch.object(owner, "gh", github), patch.object(owner.subprocess, "run", download):
+        owner.create_named_release(identity, "owner/repo", notes_file, "LoopX 1.2.3")
+        assert latest == old
+        if failure is not None:
+            with pytest.raises(owner.ReleaseArtifactError):
+                owner.promote_latest(root, identity, "owner/repo", execute=True)
+            assert latest == old
+        else:
+            owner.promote_latest(root, identity, "owner/repo", execute=False)
+            assert latest == old
+            owner.promote_latest(root, identity, "owner/repo", execute=True)
+            assert latest == release
 
 def test_recovery_attestation_failure_cannot_publish(bundle):
     root, identity = bundle

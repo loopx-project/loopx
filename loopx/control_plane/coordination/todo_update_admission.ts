@@ -96,7 +96,9 @@ export function todoUpdateAdmissionRejection(
     // admission failures use a provider-neutral explanation.
     const reason = code === "update_owner_mismatch"
       ? "Todo update cannot edit another claim owner's work"
-      : "Todo update is outside the actor's registered owner/binding scope";
+      : code === "handoff_mode_requires_lease"
+        ? "Todo update requires an active execution lease for this hard_lease Goal"
+        : "Todo update is outside the actor's registered owner/binding scope";
     return {...reject(code, reason), handoff_mode: mode,
       recovery: {action: "reconcile_lease_owner", reason,
         todo_status: todo.status, claimed_by: todo.claimed_by ?? null,
@@ -113,8 +115,8 @@ export function todoUpdateAdmissionRejection(
     mode === "hard_lease" && lease === undefined &&
     input.lease_idempotency_key == null && input.lease_expected_version == null;
   // Preserve the single-agent compatibility path only for genuinely
-  // unowned work. An empty registry is not evidence that an arbitrary actor
-  // may rewrite an already-owned Todo.
+  // unowned work.
+
   if (input.registered_agents.length === 0 && input.actor_agent_id !== null) {
     return reject("actor_not_registered", "Todo update requires a registered actor");
   }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -10,7 +11,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import threading
 from typing import Any, Iterator
 import uuid
@@ -25,41 +25,72 @@ from .capabilities.native_chat.model_settings import (
     MODEL_SELECTION_UNSET as _MODEL_SELECTION_UNSET, normalize_agent_model_id as normalize_agent_model_id,
     normalize_session_model_settings, session_model_settings_supported, normalize_session_model_changes,
 )
-from .chat.event_cache import ChatEventCache, ChatEventStreamMixin
-from .chat.journal import decode_chat_journal
-from .chat_ingress import (
+from .chat.event_cache import ChatEventCache, ChatEventStreamMixin, recover_completing_turns
+from .chat.journal import CachedJournalRows, decode_chat_journal
+from .chat.ingress import (
     ChatIngressStore,
     SESSION_QUEUE_MAX_PENDING as SESSION_QUEUE_MAX_PENDING,
     SESSION_QUEUE_TTL_SECONDS as SESSION_QUEUE_TTL_SECONDS,
+)
+from .chat.ingress_common import (
+    QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    QueuedTurnAttachmentRecoveryError,
 )
 from .control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
     plan_managed_turn_acceptance,
 )
+from .control_plane.collaboration.source_chat_observation import (
+    CHAT_SESSION_SCHEMA_VERSION as CHAT_SESSION_SCHEMA_VERSION,
+    CHAT_TURN_SCHEMA_VERSION as CHAT_TURN_SCHEMA_VERSION,
+    _opaque_id as _opaque_id,
+    _read_json as _read_json,
+)
+from .control_plane.runtime.time import chronology_key
 from .file_lock import exclusive_file_lock, try_exclusive_file_lock, write_json_atomic
 
 
 CHAT_STORE_SCHEMA_VERSION = "loopx_chat_store_v1"
-CHAT_SESSION_SCHEMA_VERSION = "loopx_chat_session_state_v1"
-CHAT_TURN_SCHEMA_VERSION = "loopx_chat_turn_state_v1"
 CHAT_EVENT_SCHEMA_VERSION = "loopx_chat_event_v1"
 CHAT_MESSAGE_SCHEMA_VERSION = "loopx_chat_message_v1"
 CHAT_INGRESS_SCHEMA_VERSION = "loopx_chat_ingress_receipt_v1"
-CHAT_SESSION_MODE_MANAGED = "managed_runtime"
-CHAT_SESSION_MODE_ATTACHED = "attached_host"
+CHAT_SESSION_MODES = ("managed_runtime", "attached_host")
+CHAT_SESSION_MODE_MANAGED = CHAT_SESSION_MODES[0]
+CHAT_SESSION_MODE_ATTACHED = CHAT_SESSION_MODES[1]
 RESUMABLE_SESSION_STATES = {"ready", "busy", "stale", "resuming"}
-TERMINAL_TURN_STATES = {"completed", "interrupted", "timed_out", "failed"}
-TERMINAL_EVENT_KINDS = {"turn.completed", "turn.failed", "turn.interrupted"}
+TERMINAL_EVENT_BY_TURN_STATE = {
+    "completed": "turn.completed", "interrupted": "turn.interrupted",
+    "failed": "turn.failed", "timed_out": "turn.failed",
+}
+TERMINAL_TURN_STATES = set(TERMINAL_EVENT_BY_TURN_STATE)
+TERMINAL_EVENT_KINDS = set(TERMINAL_EVENT_BY_TURN_STATE.values())
 REPLAY_ONLY_EVENT_KINDS = {"answer.delta", "assistant.delta", "agent.phase", "turn.activity"}
 
-_OPAQUE_ID = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
 _SESSION_RELEASE_UNSET = object()
 
-# Keep both active conversation journals warm within the original total budget.
-_PAGED_HISTORY_MAX_SESSIONS = 2
-_PAGED_HISTORY_MAX_BYTES = 64 * 1024 * 1024
-_PAGED_HISTORY_MAX_ROWS = 8192
+# Keep active steward and project conversation journals warm across multi-MB image histories.
+_PAGED_HISTORY_MAX_SESSIONS = 4
+_PAGED_HISTORY_MAX_BYTES = 256 * 1024 * 1024
+_PAGED_HISTORY_MAX_ROWS = 65536
+
+
+def scheduled_task_completion_request(turn: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Find the original request for a reserved calendar result awaiting delivery."""
+    request, response = turn.get("loopx_request"), turn.get("response")
+    if (turn.get("status") != "completing" or not isinstance(request, dict)
+            or request.get("work_kind") != "scheduled_task" or not isinstance(response, dict)):
+        return None
+    native = response.get("native_loopx")
+    return request if isinstance(native, dict) and native.get("status") == "committed" else None
+
+
+def public_chat_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
+    if turn is None:
+        return None
+    reserved = scheduled_task_completion_request(turn) is not None
+    return {key: value for key, value in turn.items()
+            if key != "_acceptance" and (key != "response" or not reserved)}
 
 
 def utc_now() -> str:
@@ -73,11 +104,10 @@ def _instant(value: Any) -> datetime | None:
         return None
 
 
-def _opaque_id(value: Any, *, field: str) -> str:
-    token = str(value or "").strip()
-    if not _OPAQUE_ID.fullmatch(token):
-        raise ValueError(f"{field} must be a compact opaque id")
-    return token
+def _session_recency_key(session: dict[str, object]) -> tuple[int, datetime, str]:
+    valid, timestamp, raw = chronology_key(session.get("updated_at"))
+    # Session discovery order remains the tie break for equal instants.
+    return valid, timestamp, "" if valid else raw
 
 
 def _upstream_id(value: Any) -> str:
@@ -85,14 +115,6 @@ def _upstream_id(value: Any) -> str:
     if not token or len(token) > 1024 or any(ord(character) < 32 for character in token):
         raise ValueError("upstream_thread_id must be a bounded opaque string")
     return token
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _read_jsonl(
@@ -200,11 +222,12 @@ def _replace_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     """Filesystem store kept outside project and public LoopX run history."""
 
-    def __init__(self, runtime_root: Path, *, startup_maintenance: bool = True) -> None:
+    def __init__(self, runtime_root: Path, *, startup_maintenance: bool = True, compact_on_init: bool = True) -> None:
         self.root = runtime_root.expanduser().resolve() / "chat"
         self.sessions_root = self.root / "sessions"
         self._session_lock_guard = threading.Lock()
         self._session_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+        self._session_maintenance_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._event_lock = threading.RLock()
         self._event_cache = ChatEventCache(self._event_lock)
         self._event_pending: dict[tuple[str, str], list[tuple[dict[str, Any], str]]] = {}
@@ -214,10 +237,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         self.sessions_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
         os.chmod(self.sessions_root, 0o700)
-        # A scoped lifecycle repair must not compact unrelated history or finish
-        # other pending completions merely by opening their data owner.
+        # Scoped repairs open the data owner without mutating unrelated history.
         if startup_maintenance:
-            self.compact_completed_events()
+            if compact_on_init:
+                self.compact_completed_events()
             self._recover_turn_completions()
 
     def _session_dir(self, session_id: str) -> Path:
@@ -238,6 +261,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     def _locked_session_path(self, session_id: str, operation: str) -> Iterator[Path]:
         path = self._session_path(session_id)
         with self._session_lock(session_id), exclusive_file_lock(path, agent_id="loopx-chat", operation=operation):
+            yield path
+
+    def _session_maintenance_lock(self, session_id: str) -> threading.Lock:
+        token = _opaque_id(session_id, field="session_id")
+        with self._session_lock_guard:
+            return self._session_maintenance_locks.setdefault(token, threading.Lock())
+
+    @contextmanager
+    def locked_session_maintenance(self, session_id: str, operation: str) -> Iterator[Path]:
+        """Serialize session archival rotation and startup event compaction in O(1) FDs."""
+        path = self._session_dir(session_id) / ".maintenance"
+        with self._session_maintenance_lock(session_id), exclusive_file_lock(
+            path, agent_id="loopx-chat", operation=operation
+        ):
             yield path
 
     def _turn_path(self, session_id: str, turn_id: str) -> Path:
@@ -297,10 +334,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             or normalized_mode != CHAT_SESSION_MODE_MANAGED
         ):
             raise ValueError("codex_home must be an absolute managed Codex home")
-        if normalized_mode not in {
-            CHAT_SESSION_MODE_MANAGED,
-            CHAT_SESSION_MODE_ATTACHED,
-        }:
+        if normalized_mode not in CHAT_SESSION_MODES:
             raise ValueError("session_mode must be managed_runtime or attached_host")
         normalized_host_surface = (
             _opaque_id(host_surface, field="host_surface") if host_surface else None
@@ -468,7 +502,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
     def update_session(self, session_id: str, *, expected_statuses: set[str] | None = None,
                        expected_upstream_thread_id: str | None = None, metadata_review: bool = False,
-                       quota_recovery: bool = False,
+                       quota_recovery: bool = False, preparation_recovery_attempt: int | None = None,
                        answer_review_admission: bool = False,
                        **changes: Any) -> dict[str, Any]:
         with self._locked_session_path(session_id, "update_chat_session") as path:
@@ -512,18 +546,23 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 active = self.load_turn(session_id, payload["active_turn_id"]) if payload.get("active_turn_id") else None
                 endpoint = changes.get("agent_id")
                 history = changes.get("upstream_context_history") or []
+                preparation_route = (
+                    type(preparation_recovery_attempt) is int and 1 <= preparation_recovery_attempt <= 3
+                    and payload.get("steward_context") is not None and active is not None
+                    and str(active.get("client_turn_id")).endswith(f"-preparation-{preparation_recovery_attempt}")
+                )
                 if (expected_upstream_thread_id is None or not _session_channel(payload).startswith("manager")
                         or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED or payload.get("managed_agent_id")
                         or payload.get("upstream_mode") not in {"default", "chat"}
                         or not active or active.get("status") != "queued" or active.get("upstream_turn_id")
                         or active.get("origin") == "native_loopx"
                         or answer_review_admission and changes.get("answer_review") is not True
-                        or ("-recovery-" in str(active.get("client_turn_id")) and not ((metadata_review or quota_recovery or answer_review_admission)
+                        or ("-recovery-" in str(active.get("client_turn_id")) and not preparation_route and not ((metadata_review or quota_recovery or answer_review_admission)
                             and payload.get("steward_context") is not None and endpoint == "codex"
                             and str(active.get("client_turn_id")).endswith(
-                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else "-quota-1")))
+                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else ("-quota-1", "-quota-2"))))
                         or allocation["selection_policy"] != "flexible"
-                        or allocation["configured_endpoint"] != "antigravity"
+                        or allocation["configured_endpoint"] not in {"antigravity", "codex"}
                         or set(allocation["eligible_endpoints"]) != {"antigravity", "codex"}
                         or endpoint not in {"antigravity", "codex"} or endpoint == payload.get("agent_id")
                         or changes.get("executor_endpoint_id") != endpoint or allocation["executor_endpoint"] != endpoint
@@ -697,7 +736,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             agent_id=agent_id,
             channel_id=channel_id,
         )
-        return max(candidates, key=lambda item: str(item.get("updated_at") or ""), default=None)
+        return max(candidates, key=_session_recency_key, default=None)
 
     def resumable_session_candidates(
         self,
@@ -753,7 +792,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                       channel_id: str | None = None) -> list[dict[str, Any]]:
         metadata = self.iter_session_metadata(goal_id=goal_id, agent_id=agent_id, channel_id=channel_id)
         rows = (self.public_session(payload) for _, payload in metadata)
-        return sorted(rows, key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+        return sorted(rows, key=_session_recency_key, reverse=True)
 
     def iter_session_metadata(self, *, goal_id: str | None = None, agent_id: str | None = None,
                               channel_id: str | None = None) -> Iterator[tuple[Path, dict[str, Any]]]:
@@ -782,6 +821,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         origin: str | None = None,
         message_id: str | None = None,
         goal_draft: dict[str, Any] | None = None,
+        return_dispatch_provider: str | None = None,
     ) -> dict[str, Any]:
         """Append a message, or return an identical explicit-ID retry.
 
@@ -802,6 +842,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"origin": _opaque_id(origin, field="origin")} if origin else {}),
             **({"attachments": attachments} if attachments else {}),
             **({"goal_draft": goal_draft} if goal_draft and role == "agent" else {}),
+            # Provenance of the first insertion. An explicit-ID replay returns
+            # the original row, including the absence of this field on upgrade.
+            **({"return_dispatch_provider": _opaque_id(return_dispatch_provider, field="return_dispatch_provider")}
+               if return_dispatch_provider and origin == "manager_followup" and role == "agent" else {}),
             "created_at": utc_now(),
         }
         with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_message"):
@@ -817,8 +861,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         return payload
 
     def messages(self, session_id: str, *, strict: bool = False) -> list[dict[str, Any]]:
-        return _read_jsonl(self._session_dir(session_id) / "messages.jsonl",
-                          raise_on_error=strict, strict=strict)
+        if strict:
+            return self._paged_history_messages(session_id, copy_cached=True)
+        try:
+            return self._paged_history_messages(session_id, copy_cached=True)
+        except (OSError, ValueError):
+            return _read_jsonl(
+                self._session_dir(session_id) / "messages.jsonl",
+                raise_on_error=False,
+                strict=False,
+            )
 
     def _paged_history_messages(
         self, session_id: str, *, copy_cached: bool = True,
@@ -847,7 +899,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         rows = decode_chat_journal(lines, strict=True)
         if digest is not None and len(rows) <= _PAGED_HISTORY_MAX_ROWS:
             with suppress(RecursionError):
-                saved = deepcopy(rows)
+                saved = CachedJournalRows(deepcopy(rows), journal_sha256=digest)
                 with self._paged_history_lock:
                     self._paged_history[session_id] = (digest, size, saved)
                     self._paged_history.move_to_end(session_id)
@@ -1075,6 +1127,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 path = self._turn_path(session_token, turn_id)
                 _atomic_write_json(path, payload)
                 os.chmod(path, 0o600)
+                self._remember_client_turn_hint(session_token, client_id, path)
             else:
                 if existing is None or plan.turn_id != existing_turn_id:
                     raise ValueError("chat turn acceptance selected an invalid replay")
@@ -1210,7 +1263,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     turn.get("goal_instance_id") != admitted_goal_instance_id
                 ):
                     raise ValueError("queued Turn Goal instance does not match its Session")
-                self._recover_queued_turn_input(session_id, turn)
+                try:
+                    self._recover_queued_turn_input(session_id, turn)
+                except QueuedTurnAttachmentRecoveryError as exc:
+                    self._fail_unrecoverable_queued_turn(
+                        session_id,
+                        turn_id,
+                        error_code=QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+                        error=str(exc),
+                    )
+                    continue
                 if host_claim_id:
                     now_text = utc_now()
                     # Share the Turn write lock that `begin_turn_interrupt`
@@ -1275,7 +1337,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         """Freeze once; a completed backfill requires the exact unchanged Turn.
 
         The automatic recovery owner first verifies the original native proof
-        and current source. This fence changes neither its Turn nor its events.
+        and current source.
         """
         with self._locked_turn_path(session_id, turn_id, "retain_native_result"):
             turn = self.load_turn(session_id, turn_id)
@@ -1313,13 +1375,25 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "delta_count", "sse_reconnect_count", "expires_at", "host_claim_id",
                 "completion_id", "loopx_execution", "loopx_request",
                 "collaboration_answer",
-                "native_context_preparation",
+                "native_context_preparation", "execution_dispatch",
             }
             unknown = set(changes) - allowed
             if unknown:
                 raise ValueError(f"unsupported chat turn fields: {sorted(unknown)}")
             if expected_statuses is not None and payload.get("status") not in expected_statuses:
                 return None
+            if "execution_dispatch" in changes:
+                previous = payload.get("execution_dispatch")
+                dispatch = changes["execution_dispatch"]
+                if (dispatch == "pending" and previous is None and payload.get("status") == "queued"
+                        and changes.get("status") == "starting"):
+                    # This is established in the same write that starts the worker.
+                    # Legacy records never acquire evidence about whether they dispatched.
+                    if payload.get("origin") != "lark" or not str(payload.get("client_turn_id") or "").startswith("external-"):
+                        changes.pop("execution_dispatch")
+                elif (dispatch != "committed" or previous not in {"pending", "committed"}
+                      or payload.get("status") not in {"starting", "running"} or "status" in changes):
+                    raise ValueError("invalid chat execution dispatch transition")
             if "native_context_preparation" in changes:
                 observation = changes["native_context_preparation"]
                 flags = {"native_checkpoint_requested", "working_checkpoint_available", "manager_context_migration",
@@ -1410,6 +1484,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         self,
         session_id: str,
         turn_id: str,
+        *,
+        coordination_runtime_root: Path | None = None,
     ) -> dict[str, Any] | None:
         """Publish a reserved managed completion after all visible side effects."""
         with self._locked_turn_path(session_id, turn_id, "finalize_managed_chat_turn") as path:
@@ -1423,10 +1499,31 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             response = turn.get("response")
             if not isinstance(response, dict):
                 raise ValueError("completing chat turn requires a response")
+            scheduled_request = scheduled_task_completion_request(turn)
+            if scheduled_request is not None:
+                from .capabilities.native_chat.steward_turn_common import committed_steward_result_matches_request
+
+                native = response["native_loopx"]
+                if coordination_runtime_root is None or not committed_steward_result_matches_request(
+                    native, scheduled_request, runtime_root=coordination_runtime_root,
+                ):
+                    return None
+                results = [event["payload"] for event in self.events_after(session_id, turn_id, None)
+                    if event["kind"] == "native_loopx.result"]
+                if results != [native]:
+                    return None
             completed_at = str(turn.get("completed_at") or utc_now())
-            if response.get("message"):
+            attachments = response.get("attachments")
+            if attachments:
+                from .chat.attachments import local_goal_reply_route
+                from .control_plane.collaboration import conversation_scope
+                session = self.load_session(session_id) or {}
+                if not local_goal_reply_route(session, turn, scope_kind=conversation_scope(session)["kind"]):
+                    attachments = None
+            if response.get("message") or attachments:
                 self.append_message(
-                    session_id, role="agent", text=str(response["message"]), turn_id=turn_id,
+                    session_id, role="agent", text=str(response.get("message") or ""), turn_id=turn_id,
+                    attachments=attachments,
                     message_id=f"managed.{turn_id}.completed", goal_draft=response.get("goal_draft"),
                 )
             self.append_completed_response_events(session_id, turn_id, response=response, idempotent=True)
@@ -1439,20 +1536,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         self,
         session_id: str,
         turn_id: str,
+        *,
+        coordination_runtime_root: Path | None = None,
     ) -> dict[str, Any] | None:
         turn = self.load_turn(session_id, turn_id)
         if turn is None:
             raise KeyError("chat turn was not found")
         if turn.get("completion_id"):
             return self.finalize_attached_turn_completion(session_id, turn_id)
-        return self.finalize_managed_turn_completion(session_id, turn_id)
+        return self.finalize_managed_turn_completion(
+            session_id, turn_id, coordination_runtime_root=coordination_runtime_root,
+        )
 
     def _recover_turn_completions(self) -> None:
-        # ponytail: owner-local startup scan; add an index only if history makes it measurable.
-        for path in self.sessions_root.glob("*/turns/*.json"):
-            turn = _read_json(path)
-            if turn.get("schema_version") == CHAT_TURN_SCHEMA_VERSION and turn.get("status") == "completing":
-                self.finalize_turn_completion(str(turn["session_id"]), str(turn["turn_id"]))
+        recover_completing_turns(self)
 
     def finalize_attached_turn_completion(
         self,
@@ -1667,23 +1764,52 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             and payload.get("status") in RESUMABLE_SESSION_STATES,
         }
 
-    def session_snapshot(self, session_id: str, *, strict_messages: bool = False) -> dict[str, Any]:
+    def session_snapshot(
+        self, session_id: str, *, strict_messages: bool = False, copy_messages: bool = True,
+    ) -> dict[str, Any]:
         payload = self.load_session(session_id)
         if payload is None:
             raise KeyError("chat session was not found")
-        active_turn = None
-        if payload.get("active_turn_id"):
-            active_turn = self.load_turn(session_id, str(payload["active_turn_id"]))
-            if active_turn is not None:
-                active_turn = {
-                    key: value
-                    for key, value in active_turn.items()
-                    if key != "_acceptance"
-                }
+        active_turn = self.load_turn(session_id, str(payload["active_turn_id"])) if payload.get("active_turn_id") else None
         return {
             "ok": True,
             "schema_version": CHAT_STORE_SCHEMA_VERSION,
             "session": self.public_session(payload),
-            "messages": self._paged_history_messages(session_id) if strict_messages else self.messages(session_id),
-            "active_turn": active_turn,
+            "messages": (
+                self._paged_history_messages(session_id, copy_cached=copy_messages)
+                if strict_messages else self.messages(session_id)
+            ),
+            "active_turn": public_chat_turn(active_turn),
         }
+
+    def invalidate_session_caches(
+        self,
+        session_id: str,
+        *,
+        archived_turn_ids: tuple[str, ...] = (),
+    ) -> None:
+        """Drop in-memory transcript/event caches after external or archive mutation."""
+        session_token = _opaque_id(session_id, field="session_id")
+        with self._paged_history_lock:
+            self._paged_history.pop(session_token, None)
+        for turn_id in archived_turn_ids:
+            self._event_cache.drop((session_token, turn_id))
+
+    def archive_session_history(
+        self,
+        session_id: str,
+        *,
+        retain_messages: int = 200,
+        retain_turns: int = 80,
+        archive_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Archive older messages and terminal turns cleanly outside ``turns/``."""
+        from .capabilities.native_chat.session_archive import archive_session_history
+
+        return archive_session_history(
+            self,
+            session_id,
+            retain_messages=retain_messages,
+            retain_turns=retain_turns,
+            archive_id=archive_id,
+        )

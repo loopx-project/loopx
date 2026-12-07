@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from loopx.capabilities.native_chat.codex_adapter import failed_request_readback, interrupted_result_readback
 
 import contextlib
@@ -16,8 +17,9 @@ import time
 from types import SimpleNamespace
 from pathlib import Path
 
+import loopx.chat as chat
 import loopx.chat_agent as chat_agent
-import loopx.chat_providers as chat_providers
+import loopx.chat.providers as chat_providers
 import loopx.chat_runtime as chat_runtime
 import pytest
 
@@ -191,7 +193,7 @@ def test_failed_worker_preserves_original_error_and_drains_followup(tmp_path, mo
     adapter = Adapter()
     monkeypatch.setattr(chat_turn_acceptance, "managed_turn_execution_allowed", checked)
     monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **kw: adapter)
-    try:
+    with closing(runtime):
         runtime._drain_session_queue(session_id=sid, work_dir=tmp_path, objective="Research")
         result = store.load_turn(sid, first["turn_id"])
         assert result["status"] == ("timed_out" if failure_kind == "timeout" else "failed")
@@ -202,8 +204,6 @@ def test_failed_worker_preserves_original_error_and_drains_followup(tmp_path, mo
         assert calls == ["Keep original request.", "Independent follow-up."]
         assert sum(row["kind"] == "turn.failed" for row in store.events_after(sid, first["turn_id"], None)) == 1
         assert [row["text"] for row in store.messages(sid) if row["role"] == "error"] == ["Original provider failure."]
-    finally:
-        runtime.close()
 
 
 def test_transport_retry_refuses_unavailable_control_without_sending(tmp_path, monkeypatch):
@@ -267,7 +267,7 @@ def test_late_provider_failure_preserves_concurrent_stop_or_completion(tmp_path,
     adapter = SimpleNamespace(upstream_thread_id="saved-thread", start_turn=fail,
         healthcheck=lambda: True, interrupt_turn=lambda: effects.append("cancel"))
     monkeypatch.setattr(chat_turn_acceptance, "managed_turn_execution_allowed", checked)
-    try:
+    with closing(runtime):
         runtime._run_turn(session_id=sid, turn_id=turn["turn_id"], message=turn["message"], attachments=[], adapter=adapter)
         after, (before, original_turn) = store.session_snapshot(sid), preserved[0]
         # Closing the event buffer finishes activity timestamps, not ownership.
@@ -285,8 +285,6 @@ def test_late_provider_failure_preserves_concurrent_stop_or_completion(tmp_path,
         assert observed_turn == original_turn
         assert not effects
         assert not any(row["kind"] == "turn.failed" for row in store.events_after(sid, turn["turn_id"], None))
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("mode", ["chat", "execution", "structured", "review"])
@@ -431,7 +429,7 @@ def test_result_review_enforces_workspace_read_profile_on_the_original_thread_an
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id=None, objective="project", **options, codex_home=home,
         resume_thread_id="thread-loopx-chat", read_only_review=True, model="synthetic", reasoning_effort="high")
-    try:
+    with closing(session):
         sent = []
         def request(method, params, **_kw):
             assert method == "turn/start"
@@ -461,8 +459,6 @@ def test_result_review_enforces_workspace_read_profile_on_the_original_thread_an
         assert session.metadata_review == metadata
         if not metadata:
             assert "do not re-execute" in turn["input"][0]["text"]
-    finally:
-        session.close()
 
 
 def test_silent_event_reader_releases_dispatch_fence_for_control_receipt(tmp_path, monkeypatch):
@@ -722,7 +718,7 @@ def test_failed_empty_thread_materialization_closes_without_publishing_or_replay
     store = ChatSessionStore(tmp_path)
     controller = chat_runtime.ChatRuntimeController(store=store, codex_bin="codex")
     monkeypatch.setattr(controller, "capabilities", lambda: [{"agent_id": "codex", "available": True}])
-    try:
+    with closing(controller):
         with pytest.raises(chat_agent.CodexChatAgentError, match="rejected thread/name/set") as caught:
             controller.open_session(goal_id="loopx-manager", agent_id="codex", work_dir=tmp_path,
                                     objective="Chat", mode="new", channel_id="manager")
@@ -733,8 +729,6 @@ def test_failed_empty_thread_materialization_closes_without_publishing_or_replay
         methods = [json.loads(line)["method"] for line in process.stdin.getvalue().splitlines()]
         assert methods.count("thread/start") == 1
         assert not set(methods) & {"thread/resume", "thread/fork", "turn/start"}
-    finally:
-        controller.close()
 
 
 @pytest.mark.parametrize("reported", [None, "fixture-model"])
@@ -746,12 +740,10 @@ def test_requested_model_is_not_reported_as_observed_without_native_readback(tmp
     monkeypatch.setattr(chat_agent.subprocess, "Popen", lambda *a, **k: process)
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id="fixture", objective="Read configuration.", model="fixture-model")
-    try:
+    with closing(session):
         assert session.model == "fixture-model"  # The request remains explicit for execution.
         assert CodexAppServerAdapter(session).current_model_id == reported
         assert not any(json.loads(line).get("method") == "turn/start" for line in process.stdin.getvalue().splitlines())
-    finally:
-        session.close()
 
 
 def _native_control_clock(monkeypatch):
@@ -1048,6 +1040,214 @@ def test_historical_context_recovery_reads_only_proven_pre_execution_failure(tmp
     assert set(calls) <= {"thread/turns/list", "thread/items/list"}
 
 
+@pytest.mark.parametrize("case", [
+    "valid", "answer", "completed", "active", "policy", "duplicate_user",
+    "empty_items", "missing_item_id", "foreign_item", "only_compaction",
+    "malformed_turns", "unstable_turns", "empty", "pruned", "rpc-error",
+])
+def test_failed_request_readback_distinguishes_contradiction_from_unavailable_history(tmp_path, monkeypatch, case):
+    session = chat_agent.CodexChatAgentSession(process=SimpleNamespace(poll=lambda: None),
+        messages=queue.Queue(), thread_id="original-thread", work_dir=tmp_path, response_timeout_sec=.2)
+    turns_reads = 0
+
+    def write(packet):
+        nonlocal turns_reads
+        method = packet["method"]
+        if case == "rpc-error":
+            session.messages.put({"id": packet["id"], "error": {"code": -32000, "message": "history unavailable"}})
+            return
+        if method == "thread/turns/list":
+            turns_reads += 1
+            if case == "empty":
+                rows = []
+            elif case == "pruned":
+                rows = [{"id": "other-turn", "status": "completed"}]
+            elif case == "malformed_turns":
+                rows = [
+                    {"id": "failed", "status": "failed", "error": {"codexErrorInfo": "other"}},
+                    {"id": "failed", "status": "failed", "error": {"codexErrorInfo": "other"}},
+                ]
+            elif case in {"only_compaction", "unstable_turns"}:
+                rows = [{"id": "failed", "status": "failed", "error": {
+                    "codexErrorInfo": "other", "message": "workspace routing discovery timed out",
+                }}]
+                if case == "unstable_turns" and turns_reads % 2 == 0:
+                    rows.insert(0, {"id": "later-routing", "status": "failed", "error": {
+                        "codexErrorInfo": "other", "message": "workspace routing discovery timed out",
+                    }})
+            else:
+                status = "completed" if case == "completed" else "failed"
+                info = "cyberPolicy" if case == "policy" else "other"
+                rows = [{"id": "failed", "status": status, "error": {"codexErrorInfo": info}}]
+                if case == "active":
+                    rows.insert(0, {"id": "later", "status": "inProgress"})
+            result = {"data": rows}
+        else:
+            if case == "empty_items":
+                rows = []
+            elif case == "missing_item_id":
+                rows = [{"turnId": "failed", "item": {"type": "userMessage"}}]
+            elif case == "foreign_item":
+                rows = [{"turnId": "other-turn", "item": {"id": "input", "type": "userMessage"}}]
+            elif case == "only_compaction":
+                rows = [{"turnId": "failed", "item": {"id": "compact-1", "type": "contextCompaction"}}]
+            else:
+                rows = [{"turnId": "failed", "item": {"id": "input", "type": "userMessage"}}]
+                if case == "answer":
+                    rows.append({"turnId": "failed", "item": {"id": "reply", "type": "agentMessage"}})
+                elif case == "duplicate_user":
+                    rows.append({"turnId": "failed", "item": {"id": "input-2", "type": "userMessage"}})
+            result = {"data": rows}
+        session.messages.put({"id": packet["id"], "result": result})
+
+    monkeypatch.setattr(session, "_write", write)
+    default_proof = failed_request_readback(session, "failed")
+    marked_proof = failed_request_readback(session, "failed", include_contradiction=True)
+    detailed_proof = failed_request_readback(
+        session, "failed", include_contradiction=True, contradiction_detail=True,
+    )
+    if case == "valid":
+        expected = {"thread_id": "original-thread", "turn_id": "failed",
+            "only_original_user_item": True, "codex_error_info": "other"}
+        assert default_proof == expected and marked_proof == expected and detailed_proof == expected
+    elif case in {"answer", "completed", "policy", "duplicate_user"}:
+        assert default_proof is None
+        assert marked_proof == {"contradicted": True}
+        assert detailed_proof == {
+            "contradicted": True,
+            "explicit_contradiction": True,
+            "thread_id": "original-thread",
+            "turn_id": "failed",
+        }
+    elif case == "active":
+        assert default_proof is None
+        assert marked_proof == {"contradicted": True}
+        assert detailed_proof == {
+            "contradicted": True,
+            "in_progress": True,
+            "thread_id": "original-thread",
+            "turn_id": "failed",
+        }
+    elif case in {"empty_items", "only_compaction", "empty", "pruned", "rpc-error"}:
+        assert default_proof is None
+        assert marked_proof is None
+        assert detailed_proof is None
+    else:
+        assert default_proof is None
+        assert detailed_proof is None
+
+
+@pytest.mark.parametrize("older_state", ["valid", "explicit_contradiction", "empty"])
+def test_failed_request_observation_prioritizes_definitive_over_in_progress(tmp_path, monkeypatch, older_state):
+    import loopx.capabilities.native_chat.codex_adapter as codex_adapter
+
+    script = tmp_path / "fake_codex.py"
+    queried_threads = tmp_path / "queried.jsonl"
+    script.write_text(f"""import json, sys
+from pathlib import Path
+log = Path({str(queried_threads)!r})
+for raw in sys.stdin:
+    req = json.loads(raw)
+    method = req.get("method")
+    if method == "initialize":
+        print(json.dumps({{"id": req["id"], "result": {{}}}}), flush=True)
+    elif method == "thread/turns/list":
+        tid = req["params"]["threadId"]
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"method": method, "threadId": tid}}) + "\\n")
+        if tid == "newer-thread":
+            rows = [{{"id": "unrelated-active", "status": "inProgress"}}]
+        elif {older_state!r} == "empty":
+            rows = []
+        else:
+            rows = [{{"id": "target-turn", "status": "failed", "error": {{"codexErrorInfo": "other"}}}}]
+        print(json.dumps({{"id": req["id"], "result": {{"data": rows}}}}), flush=True)
+    elif method == "thread/items/list":
+        tid = req["params"]["threadId"]
+        items = [{{"turnId": "target-turn", "item": {{"id": "u1", "type": "userMessage"}}}}]
+        if tid == "older-thread" and {older_state!r} == "explicit_contradiction":
+            items.append({{"turnId": "target-turn", "item": {{"id": "a1", "type": "agentMessage"}}}})
+        print(json.dumps({{"id": req["id"], "result": {{"data": items}}}}), flush=True)
+""", encoding="utf-8")
+    real_popen = codex_adapter.subprocess.Popen
+
+    def launch(command, *args, **kwargs):
+        if command and command[0] == "fake-codex":
+            command = [sys.executable, str(script)]
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(codex_adapter.subprocess, "Popen", launch)
+    result = codex_adapter.CodexAppServerAdapter.failed_request_observation(
+        codex_bin="fake-codex", codex_home=tmp_path,
+        thread_ids=["newer-thread", "older-thread"], turn_id="target-turn",
+        include_contradiction=True, contradiction_detail=True)
+    observed = [json.loads(line)["threadId"] for line in queried_threads.read_text(encoding="utf-8").splitlines()]
+    if older_state == "valid":
+        assert result == {"thread_id": "older-thread", "turn_id": "target-turn",
+            "only_original_user_item": True, "codex_error_info": "other"}
+        assert observed == ["newer-thread", "older-thread", "older-thread"]
+    elif older_state == "explicit_contradiction":
+        assert result == {"contradicted": True, "explicit_contradiction": True,
+            "thread_id": "older-thread", "turn_id": "target-turn"}
+        assert observed == ["newer-thread", "older-thread"]
+    else:
+        assert result == {"contradicted": True, "in_progress": True,
+            "thread_id": "newer-thread", "turn_id": "target-turn"}
+        assert observed == ["newer-thread", "older-thread"]
+
+
+@pytest.mark.parametrize("newer_state", ["contradicted", "empty"])
+def test_failed_request_observation_stops_immediately_on_contradiction(tmp_path, monkeypatch, newer_state):
+    import loopx.capabilities.native_chat.codex_adapter as codex_adapter
+
+    script = tmp_path / "fake_codex.py"
+    queried_threads = tmp_path / "queried.jsonl"
+    script.write_text(f"""import json, sys
+from pathlib import Path
+log = Path({str(queried_threads)!r})
+for raw in sys.stdin:
+    req = json.loads(raw)
+    method = req.get("method")
+    if method == "initialize":
+        print(json.dumps({{"id": req["id"], "result": {{}}}}), flush=True)
+    elif method == "thread/turns/list":
+        tid = req["params"]["threadId"]
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"method": method, "threadId": tid}}) + "\\n")
+        if tid == "newer-thread":
+            rows = [] if {newer_state!r} == "empty" else [{{"id": "target-turn", "status": "failed", "error": {{"codexErrorInfo": "other"}}}}]
+        else:
+            rows = [{{"id": "target-turn", "status": "failed", "error": {{"codexErrorInfo": "other"}}}}]
+        print(json.dumps({{"id": req["id"], "result": {{"data": rows}}}}), flush=True)
+    elif method == "thread/items/list":
+        tid = req["params"]["threadId"]
+        items = [{{"turnId": "target-turn", "item": {{"id": "u1", "type": "userMessage"}}}}]
+        if tid == "newer-thread":
+            items.append({{"turnId": "target-turn", "item": {{"id": "a1", "type": "agentMessage"}}}})
+        print(json.dumps({{"id": req["id"], "result": {{"data": items}}}}), flush=True)
+""", encoding="utf-8")
+    real_popen = codex_adapter.subprocess.Popen
+
+    def launch(command, *args, **kwargs):
+        if command and command[0] == "fake-codex":
+            command = [sys.executable, str(script)]
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(codex_adapter.subprocess, "Popen", launch)
+    result = codex_adapter.CodexAppServerAdapter.failed_request_observation(
+        codex_bin="fake-codex", codex_home=tmp_path,
+        thread_ids=["newer-thread", "older-thread"], turn_id="target-turn",
+        include_contradiction=True)
+    observed = [json.loads(line)["threadId"] for line in queried_threads.read_text(encoding="utf-8").splitlines()]
+    if newer_state == "contradicted":
+        assert result == {"contradicted": True, "thread_id": "newer-thread", "turn_id": "target-turn"}
+        assert observed == ["newer-thread"]
+    else:
+        assert result == {"thread_id": "older-thread", "turn_id": "target-turn",
+            "only_original_user_item": True, "codex_error_info": "other"}
+        assert observed == ["newer-thread", "older-thread", "older-thread"]
+
+
 @pytest.mark.parametrize("fault", [None, "older", "active", "tool", "answer", "reasoning", "compaction",
     "unknown", "correction", "foreign", "duplicate", "changed-items", "changed-turn", "native-error"])
 def test_disconnected_latest_interruption_requires_stable_user_only_inventory(tmp_path, monkeypatch, fault):
@@ -1136,6 +1336,45 @@ def test_routing_failure_readback_allows_only_native_compaction_before_execution
         error = chat_agent._terminal_turn_error({"codexErrorInfo": "other", "message":
             ("Error running remote compact task: " if compact else "") + f"workspace routing discovery {diagnostic}"}, "fallback")
         assert error.error_code == "upstream_transport_failure" and error.native_routing_timeout
+    else:
+        assert proof is None
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("fault", [None, "external-url", "status-403", "disconnect-variant", "tool", "answer", "older-compaction"])
+def test_loopback_relay_auth_readback_is_strictly_bounded(tmp_path, monkeypatch, compact, fault):
+    session = chat_agent.CodexChatAgentSession(process=SimpleNamespace(poll=lambda: None),
+        messages=queue.Queue(), thread_id="relay-thread", work_dir=tmp_path, response_timeout_sec=.2)
+    url = "https://api.openai.com/v1/responses" if fault == "external-url" else "http://127.0.0.1:57500/v1/responses"
+    status = 403 if fault == "status-403" else 401
+    variant = "responseStreamDisconnected" if fault == "disconnect-variant" else "httpConnectionFailed"
+    prefix = "Error running remote compact task: " if compact else ""
+    message = f"{prefix}unexpected status {status}: OpenAI API fallback request could not complete., url: {url}"
+
+    def write(packet):
+        method = packet["method"]
+        if method == "thread/turns/list":
+            rows = [{"id": "failed", "status": "failed", "error": {
+                "codexErrorInfo": {variant: {"httpStatusCode": status}}, "message": message}}]
+            if fault == "older-compaction":
+                rows.insert(0, {"id": "newer", "status": "completed"})
+            result = {"data": rows}
+        else:
+            items = [{"turnId": "failed", "item": {"id": "user", "type": "userMessage"}}]
+            if compact:
+                items.append({"turnId": "failed", "item": {"id": "compact", "type": "contextCompaction"}})
+            if fault in {"tool", "answer"}:
+                items.append({"turnId": "failed", "item": {"id": "extra",
+                    "type": "commandExecution" if fault == "tool" else "agentMessage"}})
+            result = {"data": items}
+        session.messages.put({"id": packet["id"], "result": result})
+
+    monkeypatch.setattr(session, "_write", write)
+    proof = failed_request_readback(session, "failed")
+    if fault is None or (fault == "older-compaction" and not compact):
+        assert proof == {"thread_id": "relay-thread", "turn_id": "failed",
+            "only_original_user_item": not compact, "only_pre_execution_items": True,
+            "codex_error_info": {variant: {"httpStatusCode": 401}}, "loopback_relay_auth_failure": True}
     else:
         assert proof is None
 
@@ -1405,7 +1644,7 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
                      "mcp_servers": {"caller_fixture": {"enabled": True}},
                      "shell_environment_policy": {"inherit": "all", "include_only": ["*"],
                                                   "set": {"PRIVATE_FIXTURE": "synthetic"}}})
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         method = "thread/resume" if resume else "thread/start"
         params = next(r["params"] for r in requests if r.get("method") == method)
@@ -1463,11 +1702,9 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
         if public_reader:
             assert "requested version's URL" in prompt and "truncation and read coverage" in prompt
         else:
-            assert prompt == chat_agent._turn_prompt("Continue.", context_summary=session.context_summary,
+            assert prompt == chat._turn_prompt("Continue.", context_summary=session.context_summary,
                 runtime_profile=session.runtime_profile, project_work=grant == "workspace_write")
         assert sent[0][1]["threadId"] == session.thread_id == "thread-loopx-chat"
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -1510,7 +1747,7 @@ def test_host_default_project_does_not_advertise_operator_workspace_reader(monke
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path, goal_id=None,
         objective="project", project_context=context, resume_thread_id="thread-loopx-chat" if resume else None,
         model="synthetic-model", reasoning_effort="high")
-    try:
+    with closing(session):
         turns = []
         monkeypatch.setattr(session, "_request", lambda method, params, **kw:
             turns.append(params) or {"turn": {"id": "owned-turn"}})
@@ -1519,8 +1756,6 @@ def test_host_default_project_does_not_advertise_operator_workspace_reader(monke
         session.send("Read the public documentation.")
         assert "loopx_public_source_read" not in turns[0]["input"][0]["text"]
         assert session.permissions_profile is None
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("response", [
@@ -1597,7 +1832,7 @@ def test_project_git_configuration_preserves_local_config_without_account_inheri
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=workspace,
         goal_id=None, objective="project", project_context=context,
         codex_home=tmp_path / "account-codex", host_config=host_config)
-    try:
+    with closing(session):
         request = next(json.loads(line) for line in process.stdin.getvalue().splitlines()
                        if json.loads(line).get("method") == "thread/start")
         policy = request["params"]["config"]["shell_environment_policy"]
@@ -1620,8 +1855,6 @@ def test_project_git_configuration_preserves_local_config_without_account_inheri
             assert request["params"]["config"]["mcp_servers"] == snapshot["mcp_servers"]
             assert settings == snapshot["shell_environment_policy"]["set"]
             assert run("rev-parse", "HEAD", environment={**control_env, **settings}).returncode != 0
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -1674,7 +1907,7 @@ def test_owner_project_git_writes_use_native_permissions_without_isolated_accoun
         goal_id=None, objective="project", project_context=context, codex_home=home,
         model="synthetic-model", reasoning_effort="high", host_config=host_config,
         resume_thread_id="thread-loopx-chat" if resume else None)
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(r["params"] for r in requests if r.get("method") in {"thread/start", "thread/resume"})
         assert start["approvalPolicy"] == "never"
@@ -1700,8 +1933,6 @@ def test_owner_project_git_writes_use_native_permissions_without_isolated_accoun
         session.send("Perform the authorized repository update.")
         assert "permissions" not in sent[0]
         assert sent[0]["threadId"] == "thread-loopx-chat"
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("fault", ["invalid-roots", "missing-root", "foreign-root", "wrong-policy", "invalid-native-roots", "missing-skills-root"])
@@ -1730,44 +1961,52 @@ def test_owner_git_permissions_require_valid_configuration_and_native_readback(m
     assert process.returncode == 0
 
 
-class _FakeClaudeProcess:
-    def __init__(self, stdout: str) -> None:
-        self.stdout = io.StringIO(stdout)
-
-    def wait(self) -> int:
-        return 0
-
-
 @pytest.mark.parametrize(
-    "stdout",
+    "scripted_turns",
     [
-        "",
-        "not-json\n[]\n",
-        json.dumps({"type": "result", "result": ""}) + "\n",
+        [{"text": ""}],
+        [{"text": "   "}],
     ],
 )
 def test_claude_code_rejects_successful_process_without_a_response(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    stdout: str,
+    scripted_turns: list[dict[str, object]],
 ) -> None:
-    monkeypatch.setattr(
-        chat_providers.subprocess,
-        "Popen",
-        lambda *args, **kwargs: _FakeClaudeProcess(stdout),
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(
+        runtime_dir=tmp_path / "oar-host",
+        idle_ms=30_000,
+        allow_scripted_runtime=True,
+    )
+    opened = client.open_session(
+        {
+            "runtimeId": "scripted",
+            "cwd": str(tmp_path),
+            "permissionMode": "read_only",
+            "scriptedTurns": scripted_turns,
+        }
     )
     adapter = chat_providers.ClaudeCodeAdapter(
         claude_bin="claude",
         work_dir=tmp_path,
         session_id="session-fixture",
+        oar_client=client,
+        oar_runtime_id="scripted",
     )
+    adapter._oar_session_key = str(opened["session_key"])
     events: list[tuple[str, dict[str, object]]] = []
 
-    with pytest.raises(chat_agent.CodexChatAgentError) as caught:
-        adapter.start_turn(
-            "Reply briefly.",
-            lambda kind, payload: events.append((kind, payload)),
-        )
+    try:
+        with pytest.raises(chat_agent.CodexChatAgentError) as caught:
+            adapter.start_turn(
+                "Reply briefly.",
+                lambda kind, payload: events.append((kind, payload)),
+            )
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
 
     assert caught.value.error_code == "provider_empty_response"
     assert not any(kind == "answer.final" for kind, _ in events)
@@ -1775,44 +2014,55 @@ def test_claude_code_rejects_successful_process_without_a_response(
 
 
 @pytest.mark.parametrize(
-    "payload",
+    "scripted_turns",
     [
-        {"type": "result", "result": "Completed."},
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "Completed."},
-            },
-        },
+        [{"text": "Completed."}],
+        [{"chunks": ["Comp", "leted."]}],
     ],
 )
 def test_claude_code_accepts_a_nonempty_response_event(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    payload: dict[str, object],
+    scripted_turns: list[dict[str, object]],
 ) -> None:
-    stdout = json.dumps({**payload, "session_id": "upstream-session"})
-    monkeypatch.setattr(
-        chat_providers.subprocess,
-        "Popen",
-        lambda *args, **kwargs: _FakeClaudeProcess(stdout + "\n"),
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(
+        runtime_dir=tmp_path / "oar-host",
+        idle_ms=30_000,
+        allow_scripted_runtime=True,
     )
+    opened = client.open_session(
+        {
+            "runtimeId": "scripted",
+            "cwd": str(tmp_path),
+            "permissionMode": "read_only",
+            "scriptedTurns": scripted_turns,
+        }
+    )
+    expected_native_id = str(opened["native_session_id"])
     adapter = chat_providers.ClaudeCodeAdapter(
         claude_bin="claude",
         work_dir=tmp_path,
         session_id="session-fixture",
+        oar_client=client,
+        oar_runtime_id="scripted",
     )
+    adapter._oar_session_key = str(opened["session_key"])
     events: list[tuple[str, dict[str, object]]] = []
 
-    response = adapter.start_turn(
-        "Reply briefly.",
-        lambda kind, payload: events.append((kind, payload)),
-    )
+    try:
+        response = adapter.start_turn(
+            "Reply briefly.",
+            lambda kind, payload: events.append((kind, payload)),
+        )
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
 
     assert response["message"] == "Completed."
     assert sum(kind == "answer.final" for kind, _ in events) == 1
-    assert adapter.session_id == "upstream-session"
+    assert adapter.session_id == expected_native_id
     assert adapter.resumed is True
 
 
@@ -1836,10 +2086,8 @@ def test_codex_chat_app_server_stdio_uses_utf8(
         goal_id="loopx-chat-smoke",
         objective="Keep multilingual chat transport stable.",
     )
-    try:
+    with closing(session):
         assert launch_options["encoding"] == "utf-8"
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize(
@@ -1968,11 +2216,9 @@ def test_codex_chat_pins_explicit_home_in_child_environment(monkeypatch, tmp_pat
         objective="fixture",
         codex_home=tmp_path / "bound",
     )
-    try:
+    with closing(session):
         assert options["env"]["CODEX_HOME"] == str((tmp_path / "bound").resolve())
         assert chat_agent.os.environ["CODEX_HOME"] == str(tmp_path / "ambient")
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("provider", ["openai", "fixture-api-relay"])
@@ -1985,14 +2231,12 @@ def test_resumed_chat_follows_native_account_route_without_replaying(monkeypatch
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id="fixture", objective="fixture", resume_thread_id="original-thread",
         codex_home=tmp_path / "original-home")
-    try:
+    with closing(session):
         packets = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         resume = next(p["params"] for p in packets if p.get("method") == "thread/resume")
         assert resume["threadId"] == "original-thread" and resume["modelProvider"] == provider
         assert resume["sandbox"] == "read-only" and resume["approvalPolicy"] == "never"
         assert not any(p.get("method") in {"thread/start", "turn/start", "account/login/start"} for p in packets)
-    finally:
-        session.close()
 
 
 def test_native_route_readback_mismatch_blocks_dispatch(monkeypatch, tmp_path):
@@ -2018,7 +2262,7 @@ def test_codex_chat_provider_override_resumes_original_thread_and_preserves_poli
         resume_thread_id="original-thread", model="fixture-model", reasoning_effort="high",
         codex_home=tmp_path / "original-home",
     )
-    try:
+    with closing(session):
         packets = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         resume = next(p for p in packets if p.get("method") == "thread/resume")
         assert resume["params"]["threadId"] == "original-thread"
@@ -2028,8 +2272,6 @@ def test_codex_chat_provider_override_resumes_original_thread_and_preserves_poli
         assert resume["params"]["sandbox"] == "read-only"
         assert resume["params"]["approvalPolicy"] == "never"
         assert not any(p.get("method") in {"thread/start", "turn/start"} for p in packets)
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("actual", [None, "different-provider"])
@@ -2057,12 +2299,10 @@ def test_chat_provider_override_does_not_select_managed_goal_executor_provider(m
         codex_bin="codex", work_dir=tmp_path, goal_id="fixture", objective="fixture",
         execution_mode=True,
     )
-    try:
+    with closing(session):
         packets = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(p for p in packets if p.get("method") == "thread/start")
         assert "modelProvider" not in start["params"]
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("commentary", ["I will read the context.", '{"answer":"not-final"}'])
@@ -2162,6 +2402,11 @@ def test_trusted_manager_profile_reaches_app_server_and_turn_prompt(
     public_reader,
 ):
     monkeypatch.setenv("LOOPX_CHAT_PUBLIC_SOURCE_READ", "on" if public_reader else "off")
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
+    monkeypatch.setattr("loopx.chat.oar_codex_chat._codex_binary_supports_oar", lambda *a, **kw: True)
+    monkeypatch.setattr("loopx.chat.oar_codex_chat.default_oar_client",
+                        lambda: pytest.fail("trusted-owner Chat needs its native sandbox"))
     process = _FakeAppServerProcess()
     monkeypatch.setattr(chat_agent.shutil, "which", lambda _: "codex")
     monkeypatch.setattr(chat_agent.subprocess, "Popen", lambda *a, **k: process)
@@ -2172,7 +2417,7 @@ def test_trusted_manager_profile_reaches_app_server_and_turn_prompt(
         objective="global",
         runtime_profile="trusted_owner",
     )
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(row for row in requests if row["method"] == "thread/start")
         assert start["params"]["sandbox"] == "danger-full-access"
@@ -2198,8 +2443,6 @@ def test_trusted_manager_profile_reaches_app_server_and_turn_prompt(
         assert "Do not edit files" not in prompt
         assert "loopx_public_source_read" not in prompt
         assert "For bounded workspace edits" in prompt
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize(
@@ -2283,7 +2526,7 @@ def test_explicit_manager_model_and_effort_reach_start_resume_and_turn(
         reasoning_effort="medium",
         resume_thread_id=resume_thread_id,
     )
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(
             r for r in requests if r["method"] in {"thread/start", "thread/resume"}
@@ -2309,8 +2552,6 @@ def test_explicit_manager_model_and_effort_reach_start_resume_and_turn(
         assert turns[0][0] == "turn/start"
         assert turns[0][1]["model"] == "gpt-6-astra"
         assert turns[0][1]["effort"] == "medium"
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("grant,sandbox", [
@@ -2335,7 +2576,7 @@ def test_project_resume_uses_effective_host_settings_without_widening_grant(
         codex_bin="codex", work_dir=tmp_path, goal_id=None, objective="project",
         project_context=context, resume_thread_id="thread-loopx-chat", **explicit,
     )
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         assert next(r for r in requests if r.get("method") == "config/read")["params"] == {
             "cwd": str(tmp_path), "includeLayers": False,
@@ -2358,8 +2599,6 @@ def test_project_resume_uses_effective_host_settings_without_widening_grant(
         prompt = sent[0][1]["input"][0]["text"]
         assert ("For bounded workspace edits" in prompt) is (grant == "workspace_write")
         assert ("Do not edit files" in prompt) is (grant == "workspace_read")
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("execution_mode", [False, True])
@@ -2387,7 +2626,7 @@ def test_focused_edit_guidance_reaches_confirmed_execution_only(tmp_path, monkey
     ):
         assert (competing_route in prompt) is not execution_mode
     if execution_mode:
-        assert chat_agent.WORK_RESULT_VERIFICATION_INSTRUCTION in prompt
+        assert chat.WORK_RESULT_VERIFICATION_INSTRUCTION in prompt
         assert "Never claim the change has been written without a verified control-plane receipt" not in prompt
         assert "keep proposals=[], goal_draft=null and context_handoff=null" in prompt
         assert "protected_action must be null" in prompt
@@ -2397,7 +2636,7 @@ def test_focused_edit_guidance_reaches_confirmed_execution_only(tmp_path, monkey
     {}, {"runtime_profile": "trusted_owner"}, {"project_work": True}, {"execution_mode": True},
 ])
 def test_turn_guidance_scopes_gates_without_cutting_requested_results(mode):
-    prompt = chat_agent._turn_prompt(
+    prompt = chat._turn_prompt(
         "Inspect the seven requested files; publishing still needs owner authorization.", **mode
     )
     assert "stop only actions that depend on the missing authority or tool" in prompt
@@ -2597,6 +2836,20 @@ def test_unstructured_upstream_error_stays_generic() -> None:
     assert "private upstream" not in str(error) + json.dumps(error.gate)
 
 
+def test_typed_bad_request_error_classifies_without_leaking_prose() -> None:
+    error = chat_agent._terminal_turn_error(
+        {
+            "codexErrorInfo": "badRequest",
+            "message": "private model entitlement detail",
+        },
+        "generic fallback",
+    )
+    assert error.error_code == "upstream_invalid_request"
+    assert "private model" not in str(error) + json.dumps(error.gate)
+    assert "模型" in error.gate["next_action"]
+    assert "不会自动重放" in error.gate["next_action"]
+
+
 @pytest.mark.parametrize("retry_info", [
     "rateLimitExceeded", "serverOverloaded",
     {"responseStreamConnectionFailed": {"httpStatusCode": 429}},
@@ -2730,3 +2983,89 @@ def test_native_child_callback_is_scoped_to_owned_thread_and_turn(monkeypatch, t
     observed = []
     session.send("Reply briefly.", on_native_item=observed.append)
     assert observed == [item]
+
+
+def test_turn_retry_keeps_the_adapter_selected_before_failed_start(tmp_path, monkeypatch):
+    import runpy
+    from concurrent.futures import ThreadPoolExecutor
+
+    from loopx.chat_store import ChatSessionStore
+
+    native_calls = tmp_path / "native-calls.jsonl"
+    fixture = Path(__file__).resolve().parents[1] / "examples" / "loopx-chat-runtime-smoke.py"
+    source = runpy.run_path(str(fixture))["FAKE_CODEX"]
+    source = source.replace(
+        '    method = request.get("method")',
+        '    method = request.get("method")\n'
+        f"    with open({str(native_calls)!r}, 'a') as log:\n"
+        '        print(json.dumps(method), file=log)\n',
+        1,
+    )
+    executable = tmp_path / "codex"
+    executable.write_text(source, encoding="utf-8")
+    executable.chmod(0o700)
+    store = ChatSessionStore(tmp_path / "runtime")
+    runtime = chat_runtime.ChatRuntimeController(store=store, codex_bin=str(executable))
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    runtime.codex_home = home
+    first_starting = threading.Event()
+    retry_selected_adapter = threading.Event()
+    first_returned = threading.Event()
+    with closing(runtime):
+        session, _ = runtime.open_session(
+            goal_id="fixture", agent_id="codex", work_dir=tmp_path,
+            objective="Keep this native conversation.", mode="new",
+        )
+        session_id = session["session_id"]
+        adapter = runtime.adapters[session_id]
+        start_worker = runtime._start_accepted_turn_worker
+        start_thread = threading.Thread.start
+
+        def hold_retry_before_worker_registration(**kwargs):
+            if first_starting.is_set():
+                assert kwargs["adapter"] is adapter
+                retry_selected_adapter.set()
+                assert first_returned.wait(timeout=5)
+            return start_worker(**kwargs)
+
+        def fail_first_worker(thread):
+            if getattr(thread, "_target", None) == runtime._run_turn and not first_starting.is_set():
+                first_starting.set()
+                assert retry_selected_adapter.wait(timeout=5)
+                raise RuntimeError("can't start new thread")
+            start_thread(thread)
+
+        monkeypatch.setattr(runtime, "_start_accepted_turn_worker", hold_retry_before_worker_registration)
+        monkeypatch.setattr(threading.Thread, "start", fail_first_worker)
+
+        def submit():
+            return runtime.submit_turn(
+                session_id=session_id, client_turn_id="same-turn", message="complete normally",
+                work_dir=tmp_path, objective="Keep this native conversation.",
+            )
+
+        def submit_first():
+            try:
+                return submit()
+            finally:
+                first_returned.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(submit_first)
+            assert first_starting.wait(timeout=5)
+            retry = executor.submit(submit)
+            with pytest.raises(RuntimeError, match="can't start new thread"):
+                first.result(timeout=7)
+            replay, created = retry.result(timeout=7)
+
+        assert created is False
+        completed = runtime.wait_for_turn(session_id=session_id, turn_id=replay["turn_id"], timeout_sec=8)
+        assert completed["status"] == "completed", completed.get("error")
+        assert completed["upstream_turn_id"] == "durable-turn-1"
+        assert runtime.adapters[session_id] is adapter
+        assert adapter.healthcheck()
+        assert store.load_session(session_id)["upstream_thread_id"] == "durable-thread"
+        assert [json.loads(line) for line in native_calls.read_text().splitlines()].count("turn/start") == 1
+        assert runtime.close_session(session_id) is True
+        assert not adapter.healthcheck()

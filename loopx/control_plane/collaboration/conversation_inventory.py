@@ -1,8 +1,7 @@
 """Read original conversation requests through existing Inbox/receipt owners.
 
 Host IO verifies the source Session and Goal lifetime before projecting content.
-The shared TypeScript agenda decides what remains unfinished; this is not a
-second work ledger or an acknowledgement of receiver work.
+The shared TypeScript agenda decides what remains unfinished.
 """
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ import json
 
 from ..content_digest import BARE_SHA256_PATTERN
 from .goal_instance_scope import collaboration_goal_scope, inspect_original_request_batch
-from .inbox import _entry, _now, _read, _receipt, _request_lock, _root, read_inbox_transaction, reply_status
+from .inbox import _entry, _now, _read, _receipt, _request_lock, _root, read_inbox_transaction
 from .links import read_linked_work
 from .source_chat_observation import is_source_chat_host, original_delivery_facts, original_turn_reader
 from .source_grant_observation import source_context_target_authority
@@ -59,7 +58,7 @@ def _read_receipt_batch(root, rows):
         return []
     try:
         observed = read_inbox_transaction(root, {"operation": "receipt_states", "rows": rows, "include_agenda": True})
-        states = list(zip(observed["items"], observed["agenda_items"], strict=True))
+        states = list(zip(observed["items"], observed["agenda_items"], observed["return_items"], strict=True))
         if len(states) != len(rows):
             raise ValueError("Inbox receipt count does not match requests")
         return states
@@ -71,11 +70,7 @@ def _read_receipt_batch(root, rows):
 
 
 def _project_request_observations(observations, *, history):
-    """Project request facts before selecting the response window.
-
-    Linked Core work neither selects nor orders requests. Reading it here made
-    every page wait for unrelated Goals, including completed/filtered requests.
-    """
+    """Project request facts before selecting the response window."""
     rows, unreadable = [], 0
     for row, source_session_id, turn, state, agenda, controlled, read, read_error, decision, decision_error, replies in observations:
         try:
@@ -222,11 +217,10 @@ def read_conversation_requests(root, registry, store, session, *, goal_ids, core
                         failed += 1
                         continue
                     try:
-                        state, agenda = observed
+                        state, agenda, replies = observed
                         controlled = state.get("readback")
                         read, read_error = _receipt(root, "reads", row)
                         decision, decision_error = _receipt(root, "decisions", row)
-                        replies = reply_status(root, row)
                         work_reads.append((row, source_session_id, source_turn, state, agenda, controlled,
                                            read, read_error, decision, decision_error, replies))
                     except (OSError, ValueError, KeyError, TypeError):
@@ -251,7 +245,7 @@ def read_conversation_requests(root, registry, store, session, *, goal_ids, core
             (row.get("brief") or {}).get("purpose"), (row.get("brief") or {}).get("context")))]
     visible.sort(key=lambda row: (row.get("last_event_at") or "", row["request_id"]), reverse=True)
     coverage = {"scan_complete": scan_complete, "unreadable": unreadable, "diagnostics": diagnostics}
-    # A page fence over observations, not an atomic snapshot or a new ledger.
+    # A page fence over observations.
     snapshot_digest = hashlib.sha256(json.dumps([visible, coverage, query], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     # Core is a separate, current observation. It must not invalidate an
     # otherwise unchanged request cursor, or load every Goal for a collapsed list.

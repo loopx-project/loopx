@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import signal
 import subprocess
 import sys
 import threading
@@ -28,6 +29,26 @@ from loopx.runtime_activation import restart_managed_loopx_services
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALLED_COMMIT = "1" * 40
 TARGET_COMMIT = "2" * 40
+
+
+@pytest.fixture
+def python_package_readback(monkeypatch):
+    def identity(fingerprint):
+        return {"schema_version": "loopx_runtime_identity_v1",
+            "package_version": __version__, "package_fingerprint": "sha256:" + fingerprint * 64}
+
+    monkeypatch.setattr("loopx.self_update.release_runtime_identity", lambda *_: identity("1"))
+    # These lifecycle tests start after pip has checked a same-layout target.
+    monkeypatch.setattr(
+        "loopx.cli_commands.update_source.pin_pip_update_target",
+        lambda _command, **_: f"loopx=={__version__}",
+    )
+
+    def doctor(fingerprint="2"):
+        body = {"ok": True, "scope": "installation_only", "service_runtime_identity": identity(fingerprint)}
+        return subprocess.CompletedProcess([], 0, json.dumps(body), "")
+
+    return doctor
 
 
 class FakeVersionResponse:
@@ -414,7 +435,7 @@ def test_update_actions_are_explicit_and_legacy_flags_remain_compatible() -> Non
         resolve_update_action("check", execute=True)
 
 
-def test_python_distribution_apply_uses_the_owning_interpreter_pip() -> None:
+def test_python_distribution_apply_uses_the_owning_interpreter_pip(python_package_readback) -> None:
     doctor = doctor_payload()
     doctor["package"] = {
         "install_kind": "python_distribution",
@@ -463,7 +484,10 @@ def test_python_distribution_apply_uses_the_owning_interpreter_pip() -> None:
     with (
         mock.patch(
             "loopx.self_update.subprocess.run",
-            side_effect=[passed, passed, passed, passed, passed, passed],
+            side_effect=[
+                passed, python_package_readback(), *([passed] * 3),
+                python_package_readback(), passed, python_package_readback(),
+            ],
         ) as run,
         mock.patch(
             "loopx.runtime_activation.restart_managed_loopx_services",
@@ -475,18 +499,23 @@ def test_python_distribution_apply_uses_the_owning_interpreter_pip() -> None:
     assert result["ok"] is True
     assert result["changes_applied"] is True
     assert result["execution"]["driver"] == "python_pip"
+    assert result["execution"]["previous_runtime_identity"]["package_version"] == __version__
+    assert result["execution"]["installed_runtime_identity"]["package_version"] == __version__
     assert result["execution"]["restarted_services"] == ["com.loopx.status"]
     assert run.call_args_list[0].args[0] == [
         sys.executable,
+        "-E",
+        "-P",
         "-m",
         "pip",
         "install",
         "--upgrade",
-        "loopx",
+        f"loopx=={__version__}",
     ]
-    assert run.call_args_list[1].args[0][-4:] == ["authority-archive", "upgrade", "--all-known", "--execute"]
-    assert run.call_args_list[2].args[0][3:5] == ["workflow-skills", "--install"]
-    assert run.call_args_list[3].args[0][3:5] == ["slash-commands", "--install"]
+    assert run.call_args_list[1].args[0][-2:] == ["doctor", "--installation-only"]
+    assert run.call_args_list[2].args[0][-4:] == ["authority-archive", "upgrade", "--all-known", "--execute"]
+    assert run.call_args_list[3].args[0][5:7] == ["workflow-skills", "--install"]
+    assert run.call_args_list[4].args[0][5:7] == ["slash-commands", "--install"]
 
 
 @pytest.mark.parametrize("installer", ["pip", "pipx"])
@@ -598,7 +627,55 @@ def test_real_windows_console_refuses_before_starting_installer(tmp_path: Path) 
     assert "loopx.entrypoint" in refusal["next_action"]["command"]
 
 
-def test_pipx_distribution_apply_preserves_the_pipx_environment() -> None:
+@pytest.mark.parametrize("core_already_present", [False, True])
+def test_pip_apply_refuses_split_target_before_starting_install(monkeypatch, core_already_present):
+    rows = [{
+        "metadata": {"name": "loopx", "requires_dist": ["LoopX_Core (==2.4.2rc1)"]},
+    }]
+    if not core_already_present:
+        rows.append({"metadata": {"name": "loopx-core"}})
+    report = subprocess.CompletedProcess([], 0, json.dumps({"version": "1", "install": rows}), "")
+    run = mock.Mock(return_value=report)
+    monkeypatch.setattr("loopx.self_update.subprocess.run", run)
+
+    result = execute_update_plan(apply_plan_for_driver("python_pip"))
+
+    run.assert_called_once()
+    assert "--dry-run" in run.call_args.args[0]
+    assert result["ok"] is False and result["changes_applied"] is False
+    assert result["plan"]["mutates_release_install"] is False
+    assert result["execution"] is None
+    assert result["next_action"]["kind"] == "review_update_target"
+    assert "separate environment" in result["error"]
+
+
+@pytest.mark.parametrize("legacy_report", [False, True])
+def test_pip_update_installs_the_verified_artifact_and_redacts_its_url(monkeypatch, legacy_report):
+    version = __version__
+    artifact = f"https://packages.example.invalid/loopx-{version}-py3-none-any.whl?access=fixture"
+    digest = "a" * 64
+    archive = {"hash": "sha256=" + digest} if legacy_report else {"hashes": {"sha256": digest}}
+    target = {"metadata": {"name": "loopx", "version": version},
+              "download_info": {"url": artifact, "archive_info": archive}}
+    report_version = "0" if legacy_report else "1"
+    report = subprocess.CompletedProcess([], 0, json.dumps({"version": report_version, "install": [target]}), "")
+    # Failing at the package-manager boundary isolates the next command and its
+    # error receipt from the unrelated post-install reconciliation steps.
+    refused = subprocess.CompletedProcess([], 1, "", f"File changed at {artifact}#sha256={digest}")
+    run = mock.Mock(side_effect=[report, refused])
+    monkeypatch.setattr("loopx.self_update.subprocess.run", run)
+    monkeypatch.setattr("loopx.self_update.restart_services_for_runtime_activation", lambda **_: {})
+
+    result = execute_update_plan(apply_plan_for_driver("python_pip"))
+
+    assert run.call_count == 2
+    assert run.call_args.args[0][-1] == f"loopx @ {artifact}#sha256={digest}"
+    assert result["ok"] is False and result["changes_applied"] is False
+    assert artifact not in json.dumps(result)
+    assert "<verified LoopX package>" in result["execution"]["install_stderr_tail"]
+
+
+def test_pipx_distribution_apply_preserves_the_pipx_environment(python_package_readback) -> None:
     doctor = doctor_payload()
     doctor["package"] = {"install_kind": "python_distribution"}
     doctor["install_freshness"].update(
@@ -621,7 +698,10 @@ def test_pipx_distribution_apply_preserves_the_pipx_environment() -> None:
     with (
         mock.patch(
             "loopx.self_update.subprocess.run",
-            side_effect=[passed, passed, passed, passed, passed, passed],
+            side_effect=[
+                passed, python_package_readback(), *([passed] * 3),
+                python_package_readback(), passed, python_package_readback(),
+            ],
         ) as run,
         mock.patch(
             "loopx.runtime_activation.restart_managed_loopx_services",
@@ -829,8 +909,10 @@ def test_restart_managed_loopx_services_restarts_only_loopx_launchagents(
         "com.loopx.chat",
         "com.goal-harness.status",
     }
-    assert len(calls) == 3
-    assert all(call[0] == "launchctl" for call in calls)
+    launchctl_calls = [call for call in calls if call[0] == "launchctl"]
+    assert len(launchctl_calls) == 3
+    assert all(call[1:3] == ["kickstart", "-k"] for call in launchctl_calls)
+    assert {call[-1].rsplit("/", 1)[1] for call in launchctl_calls} == set(restarted)
 
 
 @pytest.mark.skipif(
@@ -910,13 +992,14 @@ def test_windows_execute_update_fails_closed_without_launching_bash(
     assert "install-windows.ps1" in updated["recommended_action"]
 
 
-def test_failed_authority_upgrade_does_not_activate_services_or_continue_host_updates():
+def test_failed_authority_upgrade_does_not_activate_services_or_continue_host_updates(python_package_readback):
     doctor = doctor_payload()
     doctor["package"] = {"install_kind": "python_distribution", "release_root": None}
     doctor["install_freshness"].update(install_kind="python_distribution", python_distribution_installer="pip")
     payload = build_update_plan(action="apply", doctor_payload=doctor)
     with mock.patch("loopx.self_update.subprocess.run", side_effect=[
         subprocess.CompletedProcess([], 0, "installed", ""),
+        python_package_readback(),
         subprocess.CompletedProcess([], 1, '{"status":"failed","reason":"backup failed"}', ""),
     ]) as run, mock.patch("loopx.runtime_activation.restart_managed_loopx_services") as restart:
         result = execute_update_plan(payload)
@@ -924,7 +1007,7 @@ def test_failed_authority_upgrade_does_not_activate_services_or_continue_host_up
     assert result["changes_applied"]  # Package installed; data migration failure is not a rollback.
     assert result["execution"]["authority_upgrade_returncode"] == 1
     assert result["execution"]["doctor_status"] == "skipped_prior_step_failed"
-    assert run.call_count == 2
+    assert run.call_count == 3
     restart.assert_not_called()
 
 
@@ -953,7 +1036,9 @@ def apply_plan_for_driver(driver):
     "python_pip",
     "python_pipx",
 ])
-def test_update_preserves_selected_route_through_install_and_readback(tmp_path, monkeypatch, driver):
+def test_update_preserves_selected_route_through_install_and_readback(
+    tmp_path, monkeypatch, driver, python_package_readback,
+):
     registry, runtime = tmp_path / "project/.loopx/registry.json", tmp_path / "selected runtime"
     payload = apply_plan_for_driver(driver)
     calls, installer_env = [], {}
@@ -964,6 +1049,8 @@ def test_update_preserves_selected_route_through_install_and_readback(tmp_path, 
         return passed, {"stage": "installer_execution"}
     def run(command, **kwargs):
         calls.append(command)
+        if "doctor" in command:
+            return python_package_readback()
         return passed
     monkeypatch.setattr("loopx.self_update.run_archive_installer", install)
     monkeypatch.setattr("loopx.self_update.subprocess.run", run)
@@ -980,9 +1067,10 @@ def test_update_preserves_selected_route_through_install_and_readback(tmp_path, 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX snapshot rollback")
+@pytest.mark.parametrize("with_helper", [False, True])
 @pytest.mark.parametrize("failed_stage", [None, "compatibility", "doctor", "extensions"])
 def test_rollback_cli_preserves_selected_route_and_failure_boundaries(
-    tmp_path, monkeypatch, capsys, failed_stage,
+    tmp_path, monkeypatch, capsys, failed_stage, with_helper,
 ):
     from loopx.cli import main
     from loopx.self_update import render_update_plan_markdown
@@ -999,6 +1087,13 @@ def test_rollback_cli_preserves_selected_route_and_failure_boundaries(
     launcher = tmp_path / "bin/loopx"
     launcher.parent.mkdir()
     launcher.symlink_to(current / "scripts/loopx")
+    helper = launcher.with_name("loopx-apply-rrule")
+    if with_helper:
+        for release in (current, target):
+            script = release / "scripts" / helper.name
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+        helper.symlink_to(current / "scripts" / helper.name)
     monkeypatch.setattr("loopx.self_update._user_loopx_bin", lambda *_: launcher)
     monkeypatch.setattr("loopx.self_update._user_releases_dir", lambda *_: releases)
     snapshot = doctor_payload()
@@ -1013,6 +1108,8 @@ def test_rollback_cli_preserves_selected_route_and_failure_boundaries(
         stage = ("compatibility" if "authority-archive" in command else
                  "extensions" if "extension" in command else "doctor")
         calls.append((stage, command))
+        if with_helper and stage != "compatibility":
+            assert helper.resolve() == target / "scripts" / helper.name
         passed = stage != failed_stage
         return subprocess.CompletedProcess(
             command, 0 if passed else 1,
@@ -1053,6 +1150,171 @@ def test_rollback_cli_preserves_selected_route_and_failure_boundaries(
         assert "cannot read current authority formats" not in rendered
     expected_release = current if failed_stage in {"compatibility", "doctor"} else target
     assert launcher.resolve() == expected_release / "scripts/loopx"
+    if with_helper:
+        assert helper.resolve() == expected_release / "scripts" / helper.name
+    else:
+        assert not os.path.lexists(helper)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX snapshot rollback")
+@pytest.mark.parametrize(
+    "scenario", [
+        "missing_helper", "switch_failure", "switch_failure_without_cli",
+        "signal_after_cli", "signal_after_helper", "later_writer", "interrupted", "foreign", "split",
+    ],
+)
+def test_rollback_reconciles_only_managed_helpers(tmp_path, monkeypatch, scenario):
+    from loopx.self_update import execute_rollback_plan
+
+    releases = tmp_path / ".local/share/loopx/releases"
+    current, target, other = (releases / name for name in ("current", "target", "other"))
+    launcher = tmp_path / ".local/bin/loopx"
+    helper = launcher.with_name("loopx-apply-rrule")
+    launcher.parent.mkdir(parents=True)
+    for release in (current, target, other):
+        (release / "scripts").mkdir(parents=True)
+        for command in (launcher, helper):
+            script = release / "scripts" / command.name
+            if release == target and command == helper and scenario == "missing_helper":
+                continue
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+    first_helper = (
+        tmp_path / "custom-helper" if scenario == "foreign"
+        else (other if scenario == "split" else current) / "scripts" / helper.name
+    )
+    if scenario == "foreign":
+        first_helper.touch()
+    if scenario != "switch_failure_without_cli":
+        launcher.symlink_to(current / "scripts" / launcher.name)
+    helper.symlink_to(os.path.relpath(first_helper, helper.parent))
+    before = (os.readlink(launcher) if launcher.is_symlink() else None, os.readlink(helper))
+    fail_before = {"switch_failure": helper, "switch_failure_without_cli": launcher}.get(scenario)
+    interrupt_after = {"signal_after_cli": launcher, "signal_after_helper": helper}.get(scenario)
+    replace_file = os.replace
+
+    def replace(source, destination):
+        if destination == fail_before:
+            raise OSError("synthetic launcher switch failure")
+        replace_file(source, destination)
+        if destination == interrupt_after and destination.resolve() == target / "scripts" / destination.name:
+            signal.raise_signal(signal.SIGINT)
+
+    def run(command, **_kwargs):
+        if interrupt_after is not None:
+            assert "authority-archive" in command
+        if scenario == "interrupted" and command[-1] == "doctor":
+            raise KeyboardInterrupt
+        if scenario == "later_writer" and command[-1] == "doctor":
+            replacement = helper.with_name("newer-helper")
+            replacement.symlink_to(other / "scripts" / helper.name)
+            replace_file(replacement, helper)
+            return subprocess.CompletedProcess(command, 1, '{"ok":false}', "")
+        return subprocess.CompletedProcess(command, 0, '{"ok":true}', "")
+
+    monkeypatch.setattr("loopx.self_update.os.replace", replace)
+    monkeypatch.setattr("loopx.self_update.subprocess.run", run)
+    payload = {"ok": True, "plan": {"selected_release_root": str(target)}}
+    if scenario == "interrupted" or interrupt_after is not None:
+        with pytest.raises(KeyboardInterrupt):
+            execute_rollback_plan(payload, home=tmp_path)
+        assert (os.readlink(launcher), os.readlink(helper)) == before
+        return
+    result = execute_rollback_plan(payload, home=tmp_path)
+
+    if scenario == "switch_failure_without_cli":
+        assert not result["ok"]
+        assert not result["execution"]["restored_previous_on_failure"]
+        assert "restore_error" not in result["execution"]
+        assert not os.path.lexists(launcher)
+        assert os.readlink(helper) == before[1]
+    elif scenario in {"missing_helper", "switch_failure", "later_writer"}:
+        assert not result["ok"]
+        assert result["execution"]["restored_previous_on_failure"] is (scenario != "missing_helper")
+        assert os.readlink(launcher) == before[0]
+        if scenario == "later_writer":
+            assert helper.resolve() == other / "scripts" / helper.name
+        else:
+            assert os.readlink(helper) == before[1]
+    else:
+        assert result["ok"]
+        assert launcher.resolve() == target / "scripts" / launcher.name
+        if scenario == "foreign":
+            assert os.readlink(helper) == before[1]
+        else:
+            assert helper.resolve() == target / "scripts" / helper.name
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX archive rollback")
+@pytest.mark.parametrize("same_target", [False, True])
+@pytest.mark.parametrize("during_restore", [False, True], ids=["activation", "recovery"])
+def test_rollback_preserves_concurrent_helper_replacement(tmp_path, monkeypatch, same_target, during_restore):
+    from loopx.self_update import execute_rollback_plan
+
+    releases = tmp_path / ".local/share/loopx/releases"
+    current, target = releases / "current", releases / "target"
+    launcher = tmp_path / ".local/bin/loopx"
+    helper = launcher.with_name("loopx-apply-rrule")
+    launcher.parent.mkdir(parents=True)
+    for release in (current, target):
+        scripts = release / "scripts"
+        scripts.mkdir(parents=True)
+        for name in (launcher.name, helper.name):
+            script = scripts / name
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+    launcher.symlink_to(current / "scripts" / launcher.name)
+    helper.symlink_to(current / "scripts" / helper.name)
+    owner_release = target if during_restore else current
+    replacement_target = (
+        owner_release / "scripts" / helper.name if same_target else tmp_path / "independent-rrule"
+    )
+    replacement_stat = None
+    replace_file = os.replace
+    create_symlink = Path.symlink_to
+
+    def replace_helper():
+        nonlocal replacement_stat
+        new_helper = helper.with_name("newer-helper")
+        new_helper.symlink_to(replacement_target)
+        replace_file(new_helper, helper)
+        replacement_stat = helper.lstat()
+
+    def replace(source, destination):
+        replace_file(source, destination)
+        if during_restore:
+            return
+        if destination == launcher and launcher.resolve() == target / "scripts" / launcher.name:
+            replace_helper()
+        elif destination == helper and helper.resolve() == target / "scripts" / helper.name:
+            raise OSError("synthetic interruption after the helper rename")
+
+    def symlink_to(link, link_target, target_is_directory=False):
+        create_symlink(link, link_target, target_is_directory=target_is_directory)
+        if during_restore and link.name == helper.name and Path(link_target) == current / "scripts" / helper.name:
+            replace_helper()
+
+    def run(command, **_kwargs):
+        if "authority-archive" in command:
+            return subprocess.CompletedProcess(command, 0, '{"ok":true}', "")
+        assert during_restore and command[-1] == "doctor"
+        return subprocess.CompletedProcess(command, 1, '{"ok":false}', "")
+
+    monkeypatch.setattr("loopx.self_update.os.replace", replace)
+    monkeypatch.setattr("loopx.self_update.subprocess.run", run)
+    monkeypatch.setattr(Path, "symlink_to", symlink_to)
+    result = execute_rollback_plan(
+        {"ok": True, "plan": {"selected_release_root": str(target)}}, home=tmp_path,
+    )
+    assert not result["ok"] and result["execution"]["restored_previous_on_failure"]
+    assert launcher.resolve() == current / "scripts" / launcher.name
+    assert replacement_stat is not None and os.path.samestat(helper.lstat(), replacement_stat)
+    assert helper.resolve() == replacement_target
+    error = result["execution"]["error"]
+    if during_restore:
+        assert "failed runtime checks" in error
+    else:
+        assert f"launcher changed during rollback checks ({helper.name})" in error
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX snapshot rollback")
@@ -1060,8 +1322,9 @@ def test_rollback_cli_preserves_selected_route_and_failure_boundaries(
     "target_read", ["compatible", "rejected", "other_revision", "legacy_fallback", "launcher_changed"],
 )
 @pytest.mark.parametrize("select_source_registry", [False, True])
+@pytest.mark.parametrize("archive_layout", ["default", "configured"])
 def test_rollback_checks_registered_todo_read_before_switching(
-    tmp_path, monkeypatch, capsys, target_read, select_source_registry,
+    tmp_path, monkeypatch, capsys, target_read, select_source_registry, archive_layout,
 ):
     from loopx.cli import main
 
@@ -1082,21 +1345,32 @@ def test_rollback_checks_registered_todo_read_before_switching(
         ],
     }))
     source_runtime = project / "state"
-    releases = tmp_path / "releases"
+    user_home = tmp_path / "user"
+    monkeypatch.setattr(Path, "home", lambda: user_home)
+    default_launcher = user_home / ".local/bin/loopx"
+    if archive_layout == "configured":
+        releases = tmp_path / "configured releases"
+        launcher = tmp_path / "configured bin/loopx"
+        monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases))
+        monkeypatch.setenv("LOOPX_BIN_DIR", str(launcher.parent))
+        default_launcher.parent.mkdir(parents=True)
+        default_launcher.write_text("Unrelated launcher")
+    else:
+        releases = user_home / ".local/share/loopx/releases"
+        launcher = default_launcher
+        monkeypatch.setenv("LOOPX_RELEASES_DIR", "")
+        monkeypatch.setenv("LOOPX_BIN_DIR", "")
     current, target, concurrent = (
         releases / label / "scripts/loopx" for label in ("current", "target", "concurrent")
     )
     for command in (current, target, concurrent):
         command.parent.mkdir(parents=True)
         command.touch()
-    launcher = tmp_path / "bin/loopx"
-    launcher.parent.mkdir()
+    launcher.parent.mkdir(parents=True)
     launcher.symlink_to(current)
     original_inode = launcher.lstat().st_ino
     snapshot = doctor_payload()
     snapshot["package"]["release_root"] = str(current.parent.parent)
-    monkeypatch.setattr("loopx.self_update._user_loopx_bin", lambda *_: launcher)
-    monkeypatch.setattr("loopx.self_update._user_releases_dir", lambda *_: releases)
     monkeypatch.setattr("loopx.self_update.collect_doctor", lambda **_: snapshot)
     authority = "loopx.control_plane.coordination.local_authority"
     promoted = []
@@ -1147,6 +1421,8 @@ def test_rollback_checks_registered_todo_read_before_switching(
         "--format", "json", "update", "--rollback", "target",
     ])
     result = json.loads(capsys.readouterr().out)
+    if archive_layout == "configured":
+        assert default_launcher.read_text() == "Unrelated launcher"
     assert (common_runtime, "legacy-only") in promoted
     assert current_reads == [(source_runtime, goal_id)]
     if target_read == "compatible":
@@ -1279,15 +1555,140 @@ def test_archive_readback_and_activation_follow_installer_bin_owner(
 
 
 @pytest.mark.parametrize("driver", ["python_pip", "python_pipx"])
-def test_python_distribution_activation_ignores_archive_bin_override(tmp_path, monkeypatch, driver):
+def test_python_distribution_activation_ignores_archive_bin_override(
+    tmp_path, monkeypatch, driver, python_package_readback,
+):
     monkeypatch.setenv("LOOPX_BIN_DIR", str(tmp_path / "custom/bin"))
     payload = apply_plan_for_driver(driver)
     passed = subprocess.CompletedProcess([], 0, '{"ok":true}', '')
     with (
-        mock.patch("loopx.self_update.subprocess.run", return_value=passed),
+        mock.patch("loopx.self_update.subprocess.run",
+            side_effect=[
+                passed, python_package_readback(), *([passed] * 3),
+                python_package_readback(), passed, python_package_readback(),
+            ]),
         mock.patch("loopx.runtime_activation.restart_managed_loopx_services", return_value=[]) as restart,
     ):
         result = execute_update_plan(payload)
     assert result["ok"]
     restart.assert_called_once_with()
-    assert result["execution"]["restart_status"] == "restarted"
+    assert result["execution"]["restart_status"] == "not_running"
+
+
+@pytest.mark.parametrize("driver", ["python_pip", "python_pipx"])
+def test_unchanged_python_package_still_refreshes_host_material(driver, python_package_readback):
+    payload = apply_plan_for_driver(driver)
+    passed = subprocess.CompletedProcess([], 0, '{"ok":true}', '')
+    with (
+        mock.patch("loopx.self_update.subprocess.run",
+            side_effect=[
+                passed, python_package_readback("1"), *([passed] * 3),
+                python_package_readback("1"), passed, python_package_readback("1"),
+            ],
+        ) as run,
+        mock.patch("loopx.runtime_activation.restart_managed_loopx_services", return_value=[]),
+    ):
+        result = execute_update_plan(payload)
+    assert run.call_count == 8
+    assert result["ok"] and result["changes_applied"] is False
+    assert result["execution"]["package_identity_verified"] is True
+    assert result["execution"]["restart_status"] == "not_running"
+    assert result["execution"]["extension_doctor_returncode"] == 0
+    assert "unchanged" in result["recommended_action"]
+
+
+@pytest.mark.parametrize("readback", [
+    subprocess.CompletedProcess([], 1, '', 'not installed'),
+    subprocess.CompletedProcess([], 0, '{"ok":true,"scope":"installation_only"}', ''),
+])
+def test_python_update_preserves_unverified_result_without_activating(readback, python_package_readback):
+    payload = apply_plan_for_driver("python_pipx")
+    passed = subprocess.CompletedProcess([], 0, 'already at latest version', '')
+    with (
+        mock.patch("loopx.self_update.subprocess.run", side_effect=[passed, readback]) as run,
+        mock.patch("loopx.runtime_activation.restart_managed_loopx_services") as restart,
+    ):
+        result = execute_update_plan(payload)
+    assert result["ok"] is False and result["changes_applied"] is False
+    assert result["execution"]["install_returncode"] == 0
+    assert result["execution"]["package_identity_verified"] is False
+    assert result["next_action"]["command"] == "loopx doctor --installation-only"
+    assert run.call_count == 2
+    restart.assert_not_called()
+
+
+@pytest.mark.parametrize("driver", ["python_pip", "python_pipx"])
+@pytest.mark.parametrize("final_fingerprint", ["1", "2"])
+def test_python_update_rechecks_final_package_before_service_activation(
+    driver, final_fingerprint, python_package_readback,
+):
+    passed = subprocess.CompletedProcess([], 0, '{"ok":true}', '')
+    with (
+        mock.patch("loopx.self_update.subprocess.run", side_effect=[
+            passed, python_package_readback("1"), passed, passed, passed,
+            python_package_readback(final_fingerprint), passed, python_package_readback("1"),
+        ]),
+        mock.patch("loopx.runtime_activation.restart_managed_loopx_services", return_value=[]) as restart,
+    ):
+        result = execute_update_plan(apply_plan_for_driver(driver))
+    assert result["ok"] is (final_fingerprint == "1")
+    assert result["execution"]["package_identity_verified"] is (final_fingerprint == "1")
+    assert result["changes_applied"] is False
+    if final_fingerprint == "2":
+        restart.assert_not_called()
+        assert result["execution"]["restart_status"] == "skipped_runtime_not_activated"
+    else:
+        restart.assert_called_once()
+
+
+@pytest.mark.parametrize("driver", ["python_pip", "python_pipx"])
+@pytest.mark.parametrize("extension_returncode", [0, 1])
+def test_python_update_rejects_package_replaced_during_extension_check(
+    driver, extension_returncode, python_package_readback, monkeypatch,
+):
+    passed = subprocess.CompletedProcess([], 0, '{"ok":true}', '')
+    extension = subprocess.CompletedProcess([], extension_returncode, '', '')
+    checked = python_package_readback("2")
+    replacement = python_package_readback("3")
+    monkeypatch.setattr("loopx.hosts.managed_service_runtime.has_runtime_binding", lambda: False)
+    with (
+        mock.patch("loopx.self_update.subprocess.run", side_effect=[
+            passed, checked, passed, passed, passed, checked, extension, replacement,
+        ]) as run,
+        mock.patch("loopx.runtime_activation.restart_managed_loopx_services") as restart,
+    ):
+        result = execute_update_plan(apply_plan_for_driver(driver))
+
+    assert result["ok"] is False
+    assert result["changes_applied"] is False
+    assert result["execution"]["install_returncode"] == 0
+    assert result["execution"]["installed_runtime_identity"]["package_fingerprint"].endswith("2" * 64)
+    assert result["execution"]["package_identity_verified"] is False
+    assert result["execution"]["extension_doctor_returncode"] == extension_returncode
+    assert result["execution"]["restart_status"] == "skipped_runtime_not_activated"
+    assert result["next_action"]["command"] == "loopx doctor --installation-only"
+    assert run.call_args_list[-1].args[0][-2:] == ["doctor", "--installation-only"]
+    restart.assert_not_called()
+
+
+@pytest.mark.parametrize("driver", ["python_pip", "python_pipx"])
+def test_python_update_passes_doctor_owned_launcher_from_background_worker(
+    tmp_path, monkeypatch, driver, python_package_readback,
+):
+    launcher = tmp_path / "own venv/bin/loopx"
+    passed = subprocess.CompletedProcess([], 0, '{"ok":true}', '')
+    final = python_package_readback()
+    body = json.loads(final.stdout)
+    body["path"] = {"loopx": str(launcher)}
+    final = subprocess.CompletedProcess([], 0, json.dumps(body), '')
+    monkeypatch.setattr(sys, "argv", ["-c"])
+    with (
+        mock.patch("loopx.self_update.subprocess.run", side_effect=[
+            passed, python_package_readback(), passed, passed, passed,
+            python_package_readback(), passed, final,
+        ]),
+        mock.patch("loopx.self_update.restart_services_for_runtime_activation", return_value={}) as activate,
+    ):
+        result = execute_update_plan(apply_plan_for_driver(driver))
+    assert result["ok"]
+    assert activate.call_args.kwargs["installed_bin"] == launcher

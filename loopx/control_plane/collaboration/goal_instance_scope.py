@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,11 @@ from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
     load_project_registry,
 )
+
+# On a busy team the general 50 ms polling interval can outlast several
+# mailbox commits. Keep the lifetime fence and its deadline while retrying sooner.
+_GOAL_LIFETIME_POLL_SECONDS = 0.005
+_GOAL_LIFETIME_STALE_PROBE_SECONDS = 0.050
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,8 +72,8 @@ def _registered_goal(
         ),
         None,
     )
-    if goal is None or any(
-        agent not in registered_agent_ids_for_goal(goal) for agent in agents
+    if goal is None or (
+        agents and not set(agents).issubset(registered_agent_ids_for_goal(goal))
     ):
         raise ValueError("collaboration requires registered Agents of the same Goal")
     if require_active and not goal_accepts_collaboration(goal):
@@ -114,6 +119,8 @@ def collaboration_goal_scope(
         guards.enter_context(
             exclusive_cross_runtime_file_lock(
                 guard_path(registry_path, goal_id),
+                poll_interval_seconds=_GOAL_LIFETIME_POLL_SECONDS,
+                stale_probe_interval_seconds=_GOAL_LIFETIME_STALE_PROBE_SECONDS,
                 operation="collaboration_goal_lifetime",
             )
         )
@@ -175,6 +182,28 @@ def capture_collaboration_goal_ref(
             if scope.exact
             else None
         )
+
+
+def scope_for_caller_goal_ref(
+    scope: CollaborationGoalScope,
+    caller_goal_ref: dict[str, str] | None,
+) -> CollaborationGoalScope:
+    """Bind one entry's caller_goal_ref under an already-held Goal lifetime scope."""
+
+    if not scope.exact:
+        return scope
+    if caller_goal_ref is not None and not isinstance(caller_goal_ref, dict):
+        raise TypeError("source-session caller_goal_ref must be a mapping")
+    if scope.current_goal_ref is None:
+        raise ValueError("source-session Goal scope requires current_goal_ref")
+    return replace(
+        scope,
+        caller_goal_ref=_caller_ref(
+            goal_id=scope.goal_id,
+            requested=caller_goal_ref,
+            current=scope.current_goal_ref,
+        ),
+    )
 
 
 class CollaborationLifecycleRejected(ValueError):

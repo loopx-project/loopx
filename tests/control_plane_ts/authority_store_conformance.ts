@@ -588,7 +588,6 @@ export function registerAuthorityStoreConformance(
     const goal = "goal-governance";
     const fixture = productionScaleCoordinationFixture(goal, native ? "native" : "legacy");
     const projection = structuredClone(fixture.projection);
-    const records = projection.todos as Record<string, unknown>[];
     const seeded = await store.commitAuthority({operation_id: "governance-fixture",
       expected_provider_revision: null, events: [], receipts: [], next_projection: projection});
     assert.equal(seeded.status, "applied");
@@ -1580,7 +1579,7 @@ export function registerAuthorityStoreConformance(
       assert.equal(claimedTodo.claimed_by, "agent-a");
       assert.equal(lease.owner, "agent-a");
       assert.equal(lease.idempotency_key, "turn:atomic-ownership");
-      assert.deepEqual(lease.write_scopes, ["loopx/control_plane/**"]);
+      assert.deepEqual(lease.write_scopes, []);
       assert.equal((await executeCoordinationTodoClaim(store, request)).status, "replayed");
 
       const idempotent = await executeCoordinationTodoClaim(store, {

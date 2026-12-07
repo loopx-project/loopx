@@ -91,15 +91,6 @@ def register_configure_goal_command(subparsers: argparse._SubParsersAction) -> N
         "--clear-execution-yardstick-enabled", action="store_true",
         help="Remove the Goal Yardstick choice and restore the live device preference.",
     )
-    from ..control_plane.work_items.stride_policy_codec import stride_strategy_options
-    configure_goal_parser.add_argument(
-        "--execution-stride-strategy", choices=stride_strategy_options(),
-        help="Choose a versioned Agent stride strategy. Off preserves ordinary review; no automatic execution or authority change.",
-    )
-    configure_goal_parser.add_argument(
-        "--clear-execution-stride-strategy", action="store_true",
-        help="Remove the strategy from the Goal review override (off). Clear the review cadence too to restore device defaults.",
-    )
     configure_goal_parser.add_argument(
         "--quota-compute",
         type=float,
@@ -132,6 +123,9 @@ def register_configure_goal_command(subparsers: argparse._SubParsersAction) -> N
     owners = configure_goal_parser.add_mutually_exclusive_group()
     owners.add_argument("--pr-review-owner-login", action="append", metavar="LOGIN", help="Replace the additional queue-owner logins; repeat for multiple accounts. The authenticated reviewer remains an owner. Grants no authority.")
     owners.add_argument("--clear-pr-review-owner-logins", action="store_true", help="Use only the authenticated reviewer as queue owner; preserve direction and CI settings.")
+    repos = configure_goal_parser.add_mutually_exclusive_group()
+    repos.add_argument("--pr-review-repo", action="append", metavar="OWNER/REPO", help="Replace the configured PR review repositories (owner/repo); repeat for multiple repositories. Grants no GitHub or merge authority.")
+    repos.add_argument("--clear-pr-review-repos", action="store_true", help="Clear configured PR review repositories and restore single-repository resolution.")
     configure_goal_parser.add_argument("--clear-pr-review-configuration", action="store_true", help="Remove Goal PR review overrides and restore machine defaults.")
     configure_goal_parser.add_argument(
         "--change-quality-enabled",

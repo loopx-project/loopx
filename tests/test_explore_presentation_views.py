@@ -240,6 +240,17 @@ def _small_projection() -> dict[str, object]:
     }
 
 
+def _graph_result(nodes, edges):
+    return {
+        "ok": True,
+        "goal_id": "goal-public-fixture",
+        "source_event_count": len(nodes) + len(edges),
+        "nodes": nodes,
+        "edges": edges,
+        "findings": [],
+    }
+
+
 def _complex_projection() -> dict[str, object]:
     nodes = [_node("root", status="open", tags=["decision"])]
     edges = []
@@ -260,14 +271,7 @@ def _complex_projection() -> dict[str, object]:
         )
     )
     edges.append(_edge("root", "candidate"))
-    return {
-        "ok": True,
-        "goal_id": "goal-public-fixture",
-        "source_event_count": len(nodes) + len(edges),
-        "nodes": nodes,
-        "edges": edges,
-        "findings": [],
-    }
+    return _graph_result(nodes, edges)
 
 
 def _lane_projection() -> dict[str, object]:
@@ -316,14 +320,7 @@ def _lane_projection() -> dict[str, object]:
             "edge_type": "subtopic_of",
         },
     ]
-    return {
-        "ok": True,
-        "goal_id": "goal-public-fixture",
-        "source_event_count": len(nodes) + len(edges),
-        "nodes": nodes,
-        "edges": edges,
-        "findings": [],
-    }
+    return _graph_result(nodes, edges)
 
 
 def test_small_graph_keeps_canonical_only_and_complete() -> None:
@@ -527,14 +524,7 @@ def test_executive_view_suppresses_dense_hub_scaffolding_edges() -> None:
             "edge_type": "leads_to",
         }
     )
-    projection = {
-        "ok": True,
-        "goal_id": "goal-public-fixture",
-        "source_event_count": len(nodes) + len(edges),
-        "nodes": nodes,
-        "edges": edges,
-        "findings": [],
-    }
+    projection = _graph_result(nodes, edges)
 
     bundle = build_explore_presentation_bundle(projection)
 
@@ -570,18 +560,22 @@ def test_presentation_rejects_a_bounded_canonical_finding_projection() -> None:
         build_explore_presentation_bundle(projection)
 
 
+def _board_config():
+    return {
+        "board": {
+            "base_token": "PUBLIC_FIXTURE_BASE",
+            "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
+        }
+    }
+
+
 def test_visual_configuration_preserves_legacy_and_supports_stage_boards(
     tmp_path,
 ) -> None:
     config_path = tmp_path / "lark-explore.json"
     write_lark_explore_local_config(
         config_path,
-        {
-            "board": {
-                "base_token": "PUBLIC_FIXTURE_BASE",
-                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
-            }
-        },
+        _board_config(),
     )
     configure_lark_explore_visual_sink(
         config_path=config_path,
@@ -687,12 +681,7 @@ def test_visual_configuration_rejects_out_of_range_stage_capacity(tmp_path) -> N
     config_path = tmp_path / "lark-explore.json"
     write_lark_explore_local_config(
         config_path,
-        {
-            "board": {
-                "base_token": "PUBLIC_FIXTURE_BASE",
-                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
-            }
-        },
+        _board_config(),
     )
 
     with pytest.raises(ValueError, match="between 10 and 20"):
@@ -714,12 +703,7 @@ def test_visual_configuration_can_create_all_stage_boards_from_docx(tmp_path) ->
     config_path = tmp_path / "lark-explore.json"
     write_lark_explore_local_config(
         config_path,
-        {
-            "board": {
-                "base_token": "PUBLIC_FIXTURE_BASE",
-                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
-            }
-        },
+        _board_config(),
     )
 
     configure_lark_explore_visual_sink(
@@ -936,12 +920,7 @@ def test_visual_configuration_auto_create_plans_without_writes(tmp_path) -> None
     config_path = tmp_path / "lark-explore.json"
     write_lark_explore_local_config(
         config_path,
-        {
-            "board": {
-                "base_token": "PUBLIC_FIXTURE_BASE",
-                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
-            }
-        },
+        _board_config(),
     )
 
     planned = configure_lark_explore_visual_sink(
@@ -1176,6 +1155,24 @@ def test_stage_svg_visual_publish_preserves_lane_source_and_remote_marker(
     assert synced["readback"]["observed_marker"] == published_marker
 
 
+def _publish_executive_view(config, projection, tmp_path, bundle, runner):
+    return sync_explore_visual_to_lark(
+        config,
+        projection=projection,
+        visual_sink={
+            "whiteboard_token": "wb_executive_fixture",
+            "view_role": "executive",
+            "renderer": "mermaid",
+        },
+        config_path=tmp_path / "lark-explore.json",
+        semantic_digest=bundle["source_digest"],
+        display_projection=bundle["executive"],
+        view_key="executive",
+        execute=True,
+        runner=runner,
+    )
+
+
 def test_mermaid_visual_publish_reads_back_remote_delivery_marker(tmp_path) -> None:
     projection = _complex_projection()
     config = LarkExploreConfig(base_token="PUBLIC_FIXTURE_BASE")
@@ -1216,21 +1213,7 @@ def test_mermaid_visual_publish_reads_back_remote_delivery_marker(tmp_path) -> N
             "stderr": "",
         }
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert len(calls) == 3
     assert synced["ok"] is True
@@ -1309,21 +1292,7 @@ def test_visual_publish_timeout_blocks_update_without_repeating_host_wait(
         observed_timeouts.append(timeout)
         raise subprocess.TimeoutExpired(args, timeout)
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert observed_timeouts == [10.0]
     assert synced["ok"] is False
@@ -1378,21 +1347,7 @@ def test_mermaid_visual_publish_retries_idempotency_replay_error(tmp_path) -> No
             "stderr": "",
         }
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert synced["ok"] is True
     assert synced["publish_attempt_count"] == 2
@@ -1448,21 +1403,7 @@ def test_mermaid_visual_readback_retries_lark_doc_applying(
             "stderr": "" if payload.get("ok") else json.dumps(payload),
         }
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert synced["ok"] is True
     assert synced["published"] is True
@@ -1470,6 +1411,14 @@ def test_mermaid_visual_readback_retries_lark_doc_applying(
     assert synced["readback"]["attempt_count"] == 2
     assert synced["readback"]["attempts"][0]["error_code"] == 4003101
     assert delays == [0.25]
+
+
+def _successful_cli_result(payload):
+    return {
+        "returncode": 0,
+        "stdout": json.dumps(payload),
+        "stderr": "",
+    }
 
 
 def test_mermaid_visual_readback_retries_until_remote_marker_is_visible(
@@ -1515,27 +1464,9 @@ def test_mermaid_visual_readback_retries_until_remote_marker_is_visible(
                     ]
                 },
             }
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+        return _successful_cli_result(payload)
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert synced["ok"] is True
     assert synced["published"] is True
@@ -1566,27 +1497,9 @@ def test_mermaid_visual_publish_fails_closed_when_remote_marker_is_missing(
             if "+query" in args
             else {"ok": True}
         )
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+        return _successful_cli_result(payload)
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert synced["ok"] is False
     assert synced["status"] == "publish_unverified"
@@ -1594,6 +1507,15 @@ def test_mermaid_visual_publish_fails_closed_when_remote_marker_is_missing(
     assert synced["readback"]["performed"] is True
     assert synced["readback"]["verified"] is False
     assert "expected delivery marker" in synced["error"]
+
+
+def _published_marker_result(published_markers, token):
+    return {
+        "ok": True,
+        "data": {
+            "nodes": [{"text": {"text": published_markers.get(token, "")}}]
+        },
+    }
 
 
 def test_visual_sync_creates_one_document_section_and_board_per_missing_stage(
@@ -1669,17 +1591,8 @@ def test_visual_sync_creates_one_document_section_and_board_per_missing_stage(
             payload = {"ok": True}
         else:
             token = args[args.index("--whiteboard-token") + 1]
-            payload = {
-                "ok": True,
-                "data": {
-                    "nodes": [{"text": {"text": published_markers.get(token, "")}}]
-                },
-            }
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+            payload = _published_marker_result(published_markers, token)
+        return _successful_cli_result(payload)
 
     synced = sync_explore_visuals_to_lark(
         config,
@@ -1792,17 +1705,8 @@ def test_stage_document_recreates_configured_board_missing_from_document(
             payload = {"ok": True}
         else:
             token = args[args.index("--whiteboard-token") + 1]
-            payload = {
-                "ok": True,
-                "data": {
-                    "nodes": [{"text": {"text": published_markers.get(token, "")}}]
-                },
-            }
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+            payload = _published_marker_result(published_markers, token)
+        return _successful_cli_result(payload)
 
     synced = sync_explore_visuals_to_lark(
         config,
@@ -1931,17 +1835,8 @@ def test_stage_document_reconciliation_removes_all_stale_duplicate_sections(
             payload = {"ok": True}
         else:
             token = args[args.index("--whiteboard-token") + 1]
-            payload = {
-                "ok": True,
-                "data": {
-                    "nodes": [{"text": {"text": published_markers.get(token, "")}}]
-                },
-            }
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+            payload = _published_marker_result(published_markers, token)
+        return _successful_cli_result(payload)
 
     synced = sync_explore_visuals_to_lark(
         config,
@@ -2034,3 +1929,271 @@ def test_visual_delivery_digest_changes_when_target_whiteboard_changes(
     assert first["source_digest"] == changed["source_digest"]
     assert first["delivery_digest"] != changed["delivery_digest"]
     assert first["command"]["command"] != changed["command"]["command"]
+
+
+def test_sync_issue_fix_explore_reports_visual_sync_when_whiteboard_target_changes_and_rows_unchanged(
+    tmp_path,
+    monkeypatch,
+    capsys,
+) -> None:
+    from pathlib import Path
+    import re
+    import subprocess as _subprocess
+
+    from loopx.capabilities.explore.result_log import (
+        append_explore_result_event,
+        build_explore_node_event,
+        explore_result_log_path,
+    )
+    from loopx.cli import main as loopx_cli_main
+    from loopx.cli_commands import lark_kanban as lark_kanban_cli
+    from loopx.control_plane.coordination.goal_storage_initialization import (
+        initialize_goal_storage_target,
+    )
+    from loopx.extensions.lark.presentation import explore_results as explore_results_mod
+    from loopx.extensions.lark.presentation.kanban import save_lark_kanban_board_config
+
+    runtime_root = tmp_path / "runtime"
+    loopx_dir = tmp_path / ".loopx"
+    loopx_dir.mkdir(parents=True)
+    (tmp_path / "goal.md").write_text("# Goal\n\n## Agent Todos\n", encoding="utf-8")
+    registry_path = loopx_dir / "registry.json"
+    goal = {
+        "id": "research",
+        "creation_operation_id": "goal-create:research",
+        "status": "active",
+        "repo": str(tmp_path),
+        "state_file": "goal.md",
+        "coordination": {
+            "registered_agents": ["worker"],
+            "storage_target": {
+                "schema_version": "loopx_new_goal_storage_target_v1",
+                "provider": "file",
+                "handoff_mode": "soft_claim",
+            },
+        },
+    }
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(runtime_root),
+                "goals": [goal],
+            }
+        ),
+        encoding="utf-8",
+    )
+    initialize_goal_storage_target(runtime_root, goal, registry_path=registry_path)
+    append_explore_result_event(
+        explore_result_log_path(runtime_root, "research"),
+        build_explore_node_event(goal_id="research", node_id="fix_pr_lane", title="Root fix"),
+    )
+
+    kanban_config = loopx_dir / "lark-kanban.json"
+    save_lark_kanban_board_config(
+        kanban_config,
+        base_token="PUBLIC_FIXTURE_BASE",
+        table_id="tblKanban",
+        cli_bin="lark-cli",
+        identity="user",
+    )
+    explore_config = loopx_dir / "lark-explore.json"
+
+    def _write_visual_target(overview_token: str) -> None:
+        current = explore_results_mod.read_lark_explore_local_config(explore_config)
+        payload = {
+            "schema_version": "loopx_lark_explore_local_config_v0",
+            "board": {
+                "base_token": "PUBLIC_FIXTURE_BASE",
+                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
+                "cli_bin": "lark-cli",
+                "identity": "user",
+            },
+            "visual_sinks": {
+                "canonical": {
+                    "whiteboard_token": "wb_canonical_fixture",
+                    "overview_whiteboard_token": overview_token,
+                    "view_role": "canonical",
+                    "projection_mode": "canonical_full",
+                    "stage_boards_enabled": False,
+                    "stage_capacity": 14,
+                }
+            },
+        }
+        for preserved_key in (
+            "automatic_projection_sync",
+            "result_records",
+            "result_digests",
+            "visual_delivery_digests",
+        ):
+            if isinstance(current.get(preserved_key), dict):
+                payload[preserved_key] = dict(current[preserved_key])
+        explore_results_mod.write_lark_explore_local_config(explore_config, payload)
+
+    _write_visual_target("wb_overview_v1")
+
+    row_sync_calls: list[bool] = []
+    published_markers: dict[str, str] = {}
+
+    def fake_sync_rows(*args, **kwargs):
+        row_sync_calls.append(bool(kwargs.get("execute")))
+        return {
+            "ok": True,
+            "written_rows": 1,
+            "readback": {"verified": True},
+            "records": [],
+        }
+
+    def fake_runner(args, cwd, _timeout):
+        if "+update" in args:
+            token = args[args.index("--whiteboard-token") + 1]
+            source_arg = args[args.index("--source") + 1]
+            source = (Path(cwd) / source_arg.removeprefix("@")).read_text(encoding="utf-8")
+            marker = re.search(r"LoopX delivery [0-9a-f]{20}", source)
+            assert marker is not None
+            published_markers[token] = marker.group(0)
+            return {"returncode": 0, "stdout": json.dumps({"ok": True}), "stderr": ""}
+        token = args[args.index("--whiteboard-token") + 1]
+        return {
+            "returncode": 0,
+            "stdout": json.dumps(
+                _published_marker_result(published_markers, token)
+            ),
+            "stderr": "",
+        }
+
+    monkeypatch.setattr(explore_results_mod, "sync_explore_results_to_lark", fake_sync_rows)
+
+    initial = explore_results_mod.sync_issue_fix_explore_on_material_change(
+        registry_path=registry_path,
+        goal_id="research",
+        execute=True,
+        external_sink_delivery_authorized=True,
+        runner=fake_runner,
+    )
+    assert initial["ok"] is True
+    assert initial["status"] == "synced"
+    assert len(row_sync_calls) == 1
+
+    monkeypatch.setattr(
+        lark_kanban_cli,
+        "sync_loopx_todos_to_lark_kanban",
+        lambda *args, **kwargs: {"ok": True},
+    )
+    monkeypatch.setattr(
+        lark_kanban_cli,
+        "resolve_extension_activation",
+        lambda *args, **kwargs: {
+            "extension_id": "loopx-lark",
+            "provider_version": "0.1.0",
+            "revision": "rev-fixture",
+            "enabled": True,
+            "doctor_verified": True,
+            "required_permissions": ["lark.projection_sink.use"],
+        },
+    )
+
+    def _run_kanban_cli(*extra: str) -> dict[str, object]:
+        capsys.readouterr()
+        rc = loopx_cli_main(
+            [
+                "--registry",
+                str(registry_path),
+                "--runtime-root",
+                str(runtime_root),
+                "--format",
+                "json",
+                "lark-kanban",
+                "sync-loopx-todos",
+                "--config-path",
+                str(kanban_config),
+                "--goal-id",
+                "research",
+                *extra,
+            ]
+        )
+        assert rc == 0
+        return json.loads(capsys.readouterr().out)
+
+    unchanged_direct = explore_results_mod.sync_issue_fix_explore_on_material_change(
+        registry_path=registry_path,
+        goal_id="research",
+        execute=False,
+    )
+    assert unchanged_direct["status"] == "unchanged"
+    assert unchanged_direct["needs_row_sync"] is False
+    assert unchanged_direct["needs_visual_sync"] is False
+
+    unchanged_cli = _run_kanban_cli()
+    assert unchanged_cli["issue_fix_explore_lark_sync"]["status"] == "unchanged"
+    assert unchanged_cli["issue_fix_explore_lark_sync"]["visual_status"] == "unchanged"
+
+    _write_visual_target("wb_overview_v2")
+
+    dry_run = explore_results_mod.sync_issue_fix_explore_on_material_change(
+        registry_path=registry_path,
+        goal_id="research",
+        execute=False,
+    )
+    assert dry_run["status"] == "would_sync"
+    assert dry_run["needs_row_sync"] is False
+    assert dry_run["needs_visual_sync"] is True
+    assert dry_run["needs_sync"] is True
+
+    suppressed = explore_results_mod.sync_issue_fix_explore_on_material_change(
+        registry_path=registry_path,
+        goal_id="research",
+        execute=True,
+        external_sink_delivery_authorized=False,
+    )
+    assert suppressed["status"] == "external_sink_suppressed"
+    assert suppressed["needs_row_sync"] is False
+    assert suppressed["needs_visual_sync"] is True
+    assert suppressed["needs_sync"] is True
+
+    cli_preview = _run_kanban_cli()
+    assert cli_preview["issue_fix_explore_lark_sync"]["status"] == "would_sync"
+    assert cli_preview["issue_fix_explore_lark_sync"]["needs_row_sync"] is False
+    assert cli_preview["issue_fix_explore_lark_sync"]["needs_visual_sync"] is True
+    assert cli_preview["issue_fix_explore_lark_sync"]["visual_status"] != "unchanged"
+
+    published = explore_results_mod.sync_issue_fix_explore_on_material_change(
+        registry_path=registry_path,
+        goal_id="research",
+        execute=True,
+        external_sink_delivery_authorized=True,
+        runner=fake_runner,
+    )
+    assert published["ok"] is True
+    assert published["status"] == "synced"
+    assert published["needs_row_sync"] is False
+    assert published["needs_visual_sync"] is True
+    assert published["needs_sync"] is True
+    assert len(row_sync_calls) == 1
+    assert published["visual_sync"]["status"] == "published"
+
+    _write_visual_target("wb_overview_v3")
+    orig_run = _subprocess.run
+
+    def _dispatch_subprocess(*args, **kwargs):
+        cmd = args[0] if args else kwargs.get("args") or []
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == "lark-cli":
+            out = fake_runner(list(cmd), kwargs.get("cwd") or tmp_path, kwargs.get("timeout"))["stdout"]
+            return _subprocess.CompletedProcess(args=cmd, returncode=0, stdout=out, stderr="")
+        return orig_run(*args, **kwargs)
+
+    monkeypatch.setattr(_subprocess, "run", _dispatch_subprocess)
+    cli_execute = _run_kanban_cli("--execute")
+    assert cli_execute["issue_fix_explore_lark_sync"]["status"] == "synced"
+    assert cli_execute["issue_fix_explore_lark_sync"]["needs_visual_sync"] is True
+    assert cli_execute["issue_fix_explore_lark_sync"]["visual_status"] == "published"
+    assert len(row_sync_calls) == 1
+
+    settled = explore_results_mod.sync_issue_fix_explore_on_material_change(
+        registry_path=registry_path,
+        goal_id="research",
+        execute=False,
+    )
+    assert settled["status"] == "unchanged"
+    assert settled["needs_row_sync"] is False
+    assert settled["needs_visual_sync"] is False

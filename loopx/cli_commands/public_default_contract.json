@@ -1,0 +1,5 @@
+{
+  "surface": "complete_turn",
+  "schema_version": "loopx_turn_envelope_v1",
+  "interaction_schema_version": "loopx_interaction_contract_v0"
+}

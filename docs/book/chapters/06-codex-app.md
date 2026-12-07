@@ -50,8 +50,7 @@ Agent Turn    no delivery
 validate -> writeback -> optional spend
 ```
 
-右分支是合法结局，而且是经常发生的那一种。它只说明**这一次**没有该做的工作，不等于 Goal
-frontier 已经收尾：已结算 Turn 的回放会返回 `should_run=false`，同时保留当前 cadence，等新的
+右分支是合法结局，而且是经常发生的那一种。它只说明**这一次**没有该做的工作：已结算 Turn 的回放会返回 `should_run=false`，同时保留当前 cadence，等新的
 Turn identity 再评估。所以频繁走到右分支并不说明 cadence 该放慢；只有当前 `scheduler_hint`
 提出调整（`apply_needed=true`）时，才按下面的四步执行。
 
@@ -94,8 +93,7 @@ Codex 当前通过 command-facade skill 暴露 LoopX；不要假设用户自定�
 第 5 步和第 7 步的顺序容易搞反。先激活 heartbeat 意味着你在 Todo 成型之前就开始被定时唤醒，每次
 唤醒都会拿到一个还没有 frontier 的 Goal。先写 Todo 再激活，第一轮唤醒就有确定的候选。
 
-你不需要手工执行所有内部命令，但应该能从 Agent 报告中看到这些状态转换。得到一段自然语言计划，
-不等于项目状态已经建立；看到 guided packet，也不等于 heartbeat 已经安装。这两件事都要单独 readback。
+你不需要手工执行所有内部命令，但应该能从 Agent 报告中看到这些状态转换。这两件事都要单独 readback。
 
 ## 每一轮仍然要过 Quota Gate
 
@@ -150,8 +148,7 @@ loopx quota scheduler-ack-current <packet-bound-args...>
 这里最容易漏掉的是 readback。应用了 `recommended_rrule` 就当作完成，是一种常见做法：本地 ACK
 ledger 里有了记录，cadence 看起来生效了。但 ledger 记下的是**提议**，Host 上真正生效的**实际值**要单独读回。两者
 不一致时，packet 会在 `scheduler_hint.app_automation.stateful_backoff.host_observation.status`
-上报 `drift_detected`，这时真实 cadence 和 ledger 已经分叉，必须按当前 hint 修复，而不是信任那份
-看起来完整的记录。
+上报 `drift_detected`，这时真实 cadence 和 ledger 已经分叉，必须按当前 hint 修复。
 
 反向的组合也存在。当 `apply_needed=false, ack_needed=true` 时，精确 Host readback 已经匹配目标
 cadence，应当跳过这次 no-op update 并直接执行绑定 ACK。把它当成"没事可做"会留下一条未结算的
@@ -173,7 +170,7 @@ readback 中表现为 `drift_detected`。
 这是一条需要 readback 才能闭合的链路，不像本地写一个变量那样即时。
 
 **代价三：空转与工作在图上看不出区别。** 两者都留下触发记录、都以成功退出。要区分它们，必须看
-writeback 和 spend 历史，而不是看 heartbeat 日志。
+writeback 和 spend 历史。
 
 **边界一：heartbeat 不创造 frontier。** 一个没有 Todo 的 Goal 不会因为被频繁唤醒而出现下一步。
 App 能保证有人看，不能保证有东西可做；没有可运行候选时就该进入 wait 或 monitor，让 cadence 放慢。
@@ -222,8 +219,7 @@ loopx start-goal --guided --project . \
 
 ### heartbeat 频繁空跑
 
-查看 `scheduler_hint`、monitor Todo 和 spend history。无变化的外部等待应转为 monitor/backoff，
-而不是每次启动完整 Agent Turn。若 RRULE 已放慢但触发频率没变，检查 `host_observation.status`
+查看 `scheduler_hint`、monitor Todo 和 spend history。无变化的外部等待应转为 monitor/backoff。若 RRULE 已放慢但触发频率没变，检查 `host_observation.status`
 是否报告 `drift_detected`，并按当前 hint 重新 apply 与 ACK。
 
 ### Goal 被 Gate 阻塞
@@ -245,5 +241,5 @@ Turn identity 重新评估；`false` 的次数或本 Turn 的 receipt 都不能�
    `drift_detected` 修复。
 6. **切换 Host 需要明确接管。** 同一 Goal 可被多处读取，写入仍须满足当前 authority、claim/lease 与围栏要求。
 
-这六条指向同一件事：定时唤醒买到的是**持续尝试的能力**，不是**持续进展的事实**。区分这两者，
+这六条指向同一件事：定时唤醒买到的是**持续尝试的能力**。区分这两者，
 就是本章要求四的全部内容。
