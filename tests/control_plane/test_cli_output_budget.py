@@ -1342,7 +1342,15 @@ def test_thin_json_budget_retains_full_supported_scope(tmp_path: Path) -> None:
         assert "Honor root continuation, budget and stops." in payload["task_body"]
 
 
-@pytest.mark.parametrize("route_padding, within_budget", [("", True), ("x" * 48, False)])
+@pytest.mark.parametrize(
+    "route_padding, within_budget",
+    [
+        ("", True),
+        # The route appears at least twice in the emitted body, so padding
+        # beyond half the allowance must overflow it regardless of fixture drift.
+        ("x" * 2_700, False),
+    ],
+)
 def test_thin_budget_covers_complete_capability_and_cli_routes(
     tmp_path: Path, route_padding: str, within_budget: bool,
 ) -> None:
