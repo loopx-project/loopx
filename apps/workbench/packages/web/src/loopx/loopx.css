@@ -143,6 +143,13 @@
 .goal-confirm-select { width: 100%; min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--surface); color: var(--text); font: inherit; }
 .goal-confirm-note { margin: 0; font-size: 12.5px; color: var(--muted); }
 .goal-confirm-note.ok { color: var(--loopx-blue); }
+.goal-controller-profile { margin: 0; }
+.goal-controller-profile-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(7.5rem, 0.6fr); gap: 10px; }
+.goal-controller-profile-action { display: flex; flex-wrap: wrap; gap: 8px; }
+.goal-controller-profile-facts { grid-template-columns: fit-content(8rem) minmax(0, 1fr); row-gap: 2px; }
+.goal-controller-profile-facts dd { overflow-wrap: anywhere; word-break: normal; }
+.goal-controller-profile-action > button { transition-property: opacity; }
+.goal-controller-profile-status { display: flex; align-items: center; flex-wrap: wrap; column-gap: 8px; row-gap: 4px; }
 .goal-confirm-error { padding: 8px 10px; border-radius: var(--radius-sm, 8px); background: rgba(192, 57, 43, 0.1); color: var(--text); font-size: 12.5px; }
 .goal-confirm-error p { margin: 0 0 4px; }
 .goal-confirm-error ul { margin: 0; padding-left: 18px; }

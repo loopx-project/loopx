@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 from uuid import uuid4
 
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
@@ -65,6 +65,10 @@ class GoalAcceptanceRejected(ValueError):
         super().__init__(code)
         self.code = code
         self.payload = {"error_detail": detail}
+
+
+class TaskValidationUnavailable(ValueError):
+    """The current Task lacks an available, owner-declared validation plan."""
 
 
 class GoalAcceptanceRoute(TypedDict):
@@ -346,6 +350,37 @@ def inspect_goal_acceptance(
         # reuse it after host-side oracle readback changes those facts.
         basis.pop("outcome_context", None)
     return basis
+
+
+def read_task_validation_source(
+    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str,
+    todo_id: str, workspace: Path, allow_observation: bool = False,
+) -> dict[str, Any]:
+    """Bind the private verifier or read an explicitly permitted undeclared task."""
+    from ...materials import goal_state_path
+    from ..effect_runtime import effect_runtime_request_scope
+    from ..todos.completion_validation import resolve_private_completion_validation_declaration
+
+    with effect_runtime_request_scope():
+        basis = inspect_goal_acceptance(registry_path=registry_path, runtime_root=str(runtime_root),
+            goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, validation_workspace_path=workspace)
+        todo = basis.get("todo")
+        goal = load_goal_from_registry(registry_path, goal_id)
+        if not isinstance(todo, dict) or goal is None:
+            raise TaskValidationUnavailable("the selected task's canonical validation source is unavailable")
+        declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
+            state_file=goal_state_path(goal), runtime_root=runtime_root, registry_path=registry_path,
+            goal_id=goal_id, todo_id=todo_id, role=todo.get("role"), persist_if_resolved=False)
+        plan = effect_runtime_result("goal.task.validation_plan", {
+            "todo_id": todo_id, "basis": basis, "declaration": declaration})
+        if allow_observation and plan["state"] == "unbound" and plan.get("reason") == "no_declaration":
+            return {**todo, "plan": plan}
+        if plan["state"] != "ready":
+            raise TaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
+        if not validation_effect_files_current(effects=plan["effects"], registry_path=registry_path,
+                goal_id=goal_id, validation_workspace_path=workspace):
+            raise TaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
+        return {**todo, "plan": plan}
 
 
 def configure_goal_acceptance(

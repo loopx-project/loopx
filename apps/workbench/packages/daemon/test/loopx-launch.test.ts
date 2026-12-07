@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { imagePathNote } from '../src/attachments.js';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
 import { HttpError } from '../src/errors.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
@@ -51,7 +52,7 @@ after(() => server.close());
 
 type Manager = { threads: { id: string; cwd: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
 
-function fakeManager(fail: Manager['fail'] = 'none'): Manager & { api: unknown } {
+function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Manager & { api: unknown } {
   const m: Manager = { threads: [], turns: [], events: new Map(), fail };
   const api = {
     // Slow enough that two confirmations of one proposal overlap here.
@@ -65,6 +66,7 @@ function fakeManager(fail: Manager['fail'] = 'none'): Manager & { api: unknown }
       if (m.fail === 'after') { m.fail = 'none'; throw new Error('daemon stopped'); }
       return { turnId };
     },
+    threadView: () => ({ agent: activeAgent }),
     listEvents: (id: string) => m.events.get(id) ?? [],
     announceLoopx: () => {},
     autoHandover: { setOverride: () => {} },
@@ -72,14 +74,17 @@ function fakeManager(fail: Manager['fail'] = 'none'): Manager & { api: unknown }
   return Object.assign(m, { api });
 }
 
-function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manager?: ReturnType<typeof fakeManager> } = {}) {
+function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean } = {}) {
   const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), 'registry.json');
-  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted }] }));
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+    ...(opts.automaticContext ? { policy: { context_strategy: { mode: 'auto' } } } : {}) }] }));
   const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
   const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), 'loopx-data-'));
   const service = new LoopxService({
     dataDir, core,
-    adapters: new Map([['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }], ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
+    adapters: new Map([['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+      ['codex-custom', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+      ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
     dirs: { all: () => [root] } as never,
     cli: { command: [process.execPath, fake], registry },
   });
@@ -178,6 +183,39 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   assert.equal(joined.permission, 'read_only');
   assert.equal(threads.at(-1)!.cwd, granted);
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
+});
+
+test('Controller profile checks use the bound Goal without granting execution or widening the validator scope', async () => {
+  const projectSubdir = 'scoped-output';
+  mkdirSync(join(granted, projectSubdir));
+  const checker = 'independent-checker';
+  writeFileSync(join(granted, checker), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  writeFileSync(join(granted, projectSubdir, checker), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-profile-'));
+  const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  const scope = { goalId: 'g-a', goalAgentId: 'codex', managedAgentId: 'registered-agent',
+    goalInstanceId: null, workspace: granted };
+  bindings.set('write', { ...scope, permission: 'workspace_auto' });
+  bindings.set('read', { ...scope, permission: 'read_only' });
+  const { service, turns } = harness('none', { dataDir, manager: fakeManager('none', 'codex-custom') });
+  const profile = { workspace: projectSubdir, validator: checker, deadline: 30 };
+  assert.deepEqual(await service.controllerProfile('write', profile), {
+    iterationContext: 'fresh', operatorInput: false, workSelected: true,
+  });
+  await rejects(service.controllerProfile('read', profile), 409, 'controller_profile_read_only');
+  await rejects(service.controllerProfile('unbound', profile), 404, 'controller_profile_unavailable');
+  await rejects(service.controllerProfile('write', { ...profile, workspace: '..' }), 400, 'controller_profile_invalid');
+  await rejects(service.controllerProfile('write', { ...profile, validator: `${projectSubdir}/${checker}` }), 400, 'controller_profile_invalid');
+  assert.deepEqual(turns, []);
+  const automatic = harness('none', { dataDir, automaticContext: true, manager: fakeManager('none', 'codex-custom') });
+  await rejects(automatic.service.controllerProfile('write', profile), 409, 'codex_role_context_strategy_incompatible');
+  await rejects(automatic.service.controllerProfile('write', { ...profile, contextStrategy: 'auto' }), 400, 'controller_profile_invalid');
+  await rejects(automatic.service.controllerProfile('read', { ...profile, contextStrategy: 'off' }), 409, 'controller_profile_read_only');
+  assert.deepEqual(await automatic.service.controllerProfile('write', { ...profile, contextStrategy: 'off' }), {
+    iterationContext: 'fresh', operatorInput: false, workSelected: true,
+  });
+  await rejects(automatic.service.controllerProfile('write', profile), 409, 'codex_role_context_strategy_incompatible');
+  assert.deepEqual(automatic.turns, []);
 });
 
 test('two confirmations of one proposal at once open one thread and send one first message', async () => {

@@ -74,6 +74,15 @@ def execution_payload(
     )
     turn_key = str(transaction.get("turn_key") or "")
     planned_host = plan.get("host") if isinstance(plan.get("host"), dict) else {}
+    role_configuration = {}
+    if not execute and journal.get("status") == "preview" and planned_host.get("codex_role_preview"):
+        from .turn_journal_runtime import resolve_codex_role_configuration
+
+        role_configuration["codex_role_configuration"] = resolve_codex_role_configuration(
+            predecessor=planned_host.get("codex_role_predecessor"),
+            requested=None,
+            operator_input=planned_host.get("codex_role_operator_input") is True,
+        )
     writeback = _mapping(journal.get("writeback"))
     todo_completion = _mapping(writeback.get("completion"))
     quota_spent = effects.get("quota_spent") is True or "quota_spend" in list(
@@ -106,6 +115,7 @@ def execution_payload(
         "host": journal.get("host"),
         **managed_executor_payload_entry(plan),
         **project_codex_role_observation(journal, plan),
+        **role_configuration,
         # Preview admission is an observation; execution receipts stay unchanged.
         **({"route": {
             "kind": plan["route"]["kind"],

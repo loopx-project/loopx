@@ -392,6 +392,27 @@ invocation-local Codex permission profile. The checker and its verification
 rules stay outside the writable directory. The generic route accepts its
 approved adapter. Both routes require
 the caller's independent check and recover through the original executor.
+For an opt-in two-role first task, use
+`--codex-controller-worker-preview WORKSPACE_SUBDIR --timeout-seconds SECONDS`
+in place of `--write-dir`. This profile starts fresh Controller and Worker
+sessions, uses the existing directory as the exact Goal and Task write scope,
+and turns off automatic context for that Turn. The Controller stays read-only.
+The original launch binds the directory and deadline. Use the same request to
+recover its Turn, or inspect that Turn to read the effective role configuration.
+If the caller retained the instance ID when it lost the launch reply,
+`turn inspect-journal --goal-id GOAL --agent-id AGENT --turn-instance-id INSTANCE`
+reads the unique original journal without launching or resuming work.
+Workbench can use that address for a read of a known Controller conversation.
+Core still checks the original native session and Goal lifetime. Sending input
+uses the verified Turn key returned by readback.
+
+For an existing scoped Codex role task, `turn run-once --todo-id TODO
+--validation-from-task` reads an independent executable from the selected
+Todo's current declaration. This profile accepts one executable without
+arguments, outside the Worker directory. The Turn pins the original
+validation declaration and checks the Todo again around validation. Use the
+same validation source when resuming that Turn.
+
 Before first registration the native route looks for Codex on PATH. Adapter
 and check commands resolve from the task directory on POSIX and are checked
 for explicitly absolute paths on Windows. An unavailable program is

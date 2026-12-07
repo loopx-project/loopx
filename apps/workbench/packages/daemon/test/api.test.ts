@@ -1054,6 +1054,125 @@ test('import: Codex reads just the chosen session and rechecks its directory and
   }
 });
 
+test('Workbench confirms a reviewed role launch only once and reads its original receipt', async () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'loopx-role-launch-'));
+  const project = realpathSync(fixture);
+  const worker = join(project, 'work');
+  const activity = join(project, 'native-starts');
+  const refusal = join(project, 'review-refusal');
+  const cli = join(project, 'core.mjs');
+  const fingerprint = 'a'.repeat(64);
+  const turnKey = 'sha256:' + 'b'.repeat(64);
+  mkdirSync(worker);
+  writeFileSync(cli, `
+    import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    const pick = flag => args[args.indexOf(flag) + 1];
+    const activity = ${JSON.stringify(activity)};
+    const instance = pick('--turn-instance-id');
+    const output = body => console.log(JSON.stringify(body));
+    if (args.includes('registry')) {
+      output({ ok: true, goals: [{ id: 'role-goal', repo: ${JSON.stringify(project)} }] });
+    } else if (args.includes('inspect-journal')) {
+      if (!existsSync(activity) || !readFileSync(activity,'utf8').split('\\n').includes(instance)) process.exit(1);
+      output({ ok: true, schema_version: 'loopx_turn_journal_inspection_v1', journal_consistent: true,
+        journal_status: 'committed', turn_address: { goal_id: 'role-goal', agent_id: 'codex',
+          turn_instance_id: instance, turn_key: ${JSON.stringify(turnKey)} } });
+    } else if (args.includes('run-once') && args.includes('--validation-from-task')
+        && pick('--todo-id') === 'owned-todo' && pick('--goal-id') === 'role-goal'
+        && pick('--agent-id') === 'codex' && pick('--codex-controller-worker-preview') === ${JSON.stringify(worker)}) {
+      if (args.includes('--execute')) {
+        if (pick('--expect-role-launch-fingerprint') !== ${JSON.stringify(fingerprint)}) process.exit(1);
+        const refusal = ${JSON.stringify(refusal)};
+        if (existsSync(refusal)) {
+          output({ ok: false, schema_version: 'loopx_turn_execution_v0', mode: 'run_once',
+            error_code: 'codex_role_review_changed', effects_scope: 'current_invocation',
+            effects: { host_invoked: readFileSync(refusal,'utf8') === 'uncertain' ? null : false,
+              state_written: false, quota_spent: false, scheduler_acknowledged: false } });
+          process.exit(1);
+        }
+        appendFileSync(activity, instance + '\\n');
+      } else {
+        output({ ok: true, schema_version: 'loopx_turn_execution_v0', mode: 'run_once',
+          dry_run: true, status: 'preview', role_launch_fingerprint: ${JSON.stringify(fingerprint)},
+          effects: { host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false },
+          codex_role_configuration: { host: 'codex-cli', execution_mode: 'isolated-headless',
+            iteration_context: 'fresh', operator_input: false },
+          route: { would_invoke_host: true, selected_todo_id: 'owned-todo' } });
+      }
+    } else {
+      process.exit(1);
+    }
+  `);
+  const adapters = new Map([['codex', new CodexAppServerAdapter([process.execPath, join(here, 'fixtures', 'fake-codex.mjs')])]]);
+  const dirs = new Workdirs([project], join(project, 'workdirs.json'));
+  const localStore = new Store(project);
+  const m = new ThreadManager(localStore, adapters, dirs, new AttachmentStore(project));
+  const loopx = new LoopxService({ dataDir: project, adapters, dirs,
+    cli: { command: [process.execPath, cli], registry: join(project, 'registry.json') } });
+  loopx.attach(m);
+  m.loopx = loopx;
+  const srv = createHttpServer({ manager: m, loopx, token: TOKEN, webDir: null, version: 'test' });
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/api/loopx`;
+  const call = (path: string, body?: object) => fetch(base + path, { headers: { ...auth, 'Content-Type': 'application/json' },
+    ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
+  try {
+    const bind = async () => {
+      const thread = await m.createThread({ agent: 'codex', cwd: project });
+      loopx.bindings.set(thread.id, { workspace: project, goalId: 'role-goal', goalInstanceId: 'goal-creation',
+        goalAgentId: 'codex', managedAgentId: 'codex', permission: 'workspace_auto' });
+      return thread.id;
+    };
+    const thread = await bind();
+    const foreign = await bind();
+    const profile = '/controller-profile/' + thread;
+    const request = { workspace: 'work', deadline: 25, todoId: 'owned-todo' };
+    const direct = await call(profile, request);
+    assert.equal(direct.status, 200);
+    assert.equal((await direct.json()).workerWorkspace, 'work');
+    symlinkSync(worker, join(project, 'work-link'), 'dir');
+    const preview = await call(profile, { ...request, workspace: 'work-link' });
+    assert.equal(preview.status, 200);
+    const { launchId, fingerprint: exposed, workerWorkspace } = await preview.json();
+    assert.equal(exposed, undefined);
+    assert.equal(workerWorkspace, 'work');
+    assert.equal(existsSync(activity), false);
+    assert.equal((await call('/controller-launch/' + foreign, { launchId })).status, 409);
+    const route = '/controller-launch/' + thread;
+    const address = route + '?' + new URLSearchParams({ launchId });
+    assert.equal((await (await call(address)).json()).status, 'reviewed');
+    const requests = await Promise.all([call(route, { launchId }), call(route, { launchId })]);
+    assert.deepEqual(requests.map(response => response.status), [202, 202]);
+    const settled = await waitFor(async () => {
+      const observed = await (await call(address)).json();
+      return observed.status === 'committed' ? observed : null;
+    });
+    assert.deepEqual(settled, { launchId, turnKey, status: 'committed' });
+    assert.deepEqual(await (await call(route, { launchId })).json(), settled);
+    assert.equal(readFileSync(activity, 'utf8').trim(), launchId);
+    for (const [kind, status] of [['confirmed', 'review_changed'], ['uncertain', 'unconfirmed']]) {
+      const checked = await call('/controller-profile/' + thread, { workspace: 'work', deadline: 25, todoId: 'owned-todo' });
+      assert.equal(checked.status, 200);
+      const { launchId: staleId } = await checked.json();
+      writeFileSync(refusal, kind);
+      assert.equal((await call(route, { launchId: staleId })).status, 202);
+      const rejected = await waitFor(async () => {
+        const observed = await (await call(route + '?' + new URLSearchParams({ launchId: staleId }))).json();
+        return observed.status !== 'pending' ? observed : null;
+      });
+      assert.deepEqual(rejected, { launchId: staleId, status });
+      assert.deepEqual(await (await call(route, { launchId: staleId })).json(), rejected);
+      assert.equal(readFileSync(activity, 'utf8').trim(), launchId);
+    }
+  } finally {
+    srv.close();
+    await m.shutdown();
+    localStore.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test('Workbench admits ordinary sends while keeping original C1 Controller sends on the Core entrypoint', async () => {
   const fixture = mkdtempSync(join(tmpdir(), 'loochat-test-c1-entry-'));
   const profile = join(fixture, 'native');
@@ -1076,9 +1195,10 @@ test('Workbench admits ordinary sends while keeping original C1 Controller sends
   const dirs = new Workdirs([workdir], join(fixture, 'workdirs.json'));
   const m = new ThreadManager(localStore, adapters, dirs, new AttachmentStore(fixture));
   // The ordinary entrypoint has to distinguish the native session even without a running Core.
+  const reader = join(fixture, 'loopx-inspect.mjs');
   const loopx = new LoopxService({
     dataDir: fixture, adapters, dirs,
-    cli: { command: [join(fixture, 'missing-loopx')], registry: join(fixture, 'unavailable.json') },
+    cli: { command: [process.execPath, reader], registry: join(fixture, 'fixture-registry.json') },
   });
   loopx.attach(m);
   m.loopx = loopx;
@@ -1089,7 +1209,8 @@ test('Workbench admits ordinary sends while keeping original C1 Controller sends
     method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ text: 'Fixture follow-up', queue }),
   });
-  const readController = (id: string) => fetch(`${endpoint}/api/loopx/controller-turn/${id}`, { headers: auth });
+  const controllerPath = (id: string) => `${endpoint}/api/loopx/controller-turn/${id}`;
+  const readController = (id: string, query = '') => fetch(controllerPath(id) + query, { headers: auth });
   const starts = () => readFileSync(transportLog, 'utf8').trim().split('\n')
     .map(line => JSON.parse(line)).filter(call => call.method === 'turn/start');
   try {
@@ -1101,6 +1222,33 @@ test('Workbench admits ordinary sends while keeping original C1 Controller sends
     const unavailable = await readController(controller.id);
     assert.equal(unavailable.status, 409);
     assert.equal((await unavailable.json()).code, 'original_turn_unavailable');
+    writeFileSync(reader, `
+      const args = process.argv.slice(2);
+      const value = (flag) => args[args.indexOf(flag) + 1];
+      if (!args.includes('inspect-journal') || !args.includes('--turn-instance-id')
+        || value('--match-codex-controller-session') !== 'hist-controller'
+        || value('--goal-id') !== 'fixture-goal' || value('--agent-id') !== 'codex') process.exit(1);
+      console.log(JSON.stringify({
+        ok: true, schema_version: 'loopx_turn_journal_inspection_v1',
+        journal_consistent: true, journal_status: 'committed',
+        turn_address: { goal_id: 'fixture-goal', agent_id: 'codex', turn_instance_id: 'launch-request',
+          turn_key: 'sha256:' + 'a'.repeat(64) },
+        codex_role_preview: { attempt: 1, observed_roles: ['controller', 'worker'] },
+      }));
+    `);
+    const address = '?goalId=fixture-goal&agentId=codex&turnInstanceId=launch-request';
+    const recovered = await readController(controller.id, address);
+    assert.equal(recovered.status, 200);
+    assert.deepEqual(await recovered.json(), { goalId: 'fixture-goal', agentId: 'codex',
+      turnKey: 'sha256:' + 'a'.repeat(64), status: 'committed', attempt: 1, calls: [] });
+    assert.equal((await readController(ordinary.id, address)).status, 409);
+    assert.equal((await readController(controller.id, address.replace('launch-request', 'other-request'))).status, 409);
+    assert.equal((await readController(controller.id, address + '&turnKey=ambiguous')).status, 400);
+    const inputByInstance = await fetch(controllerPath(controller.id) + address, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Fixture follow-up', workerSequence: 1, operationId: 'fixture-request' }),
+    });
+    assert.equal(inputByInstance.status, 400);
     const originalEvents = m.listEventsSince(controller.id, 0);
     for (const queue of [false, true]) {
       const rejected = await send(controller.id, queue);

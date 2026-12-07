@@ -282,9 +282,9 @@ export function createEffectRuntimeHandlers(
     ["host_failure.observe", lazyHandler(() => import("./turn_driver/host_failure.ts"), ({hostFailureObservationRequest}) => hostFailureObservationRequest)],
     ["turn.controller", lazyHandler(() => import("./turn_driver/loop_controller.ts"), ({controllerRequest}) => controllerRequest)],
     ["turn.codex_role_context", lazyHandler(() => import("./turn_driver/turn_journal.ts"),
-      ({resolveCodexRoleIterationContext}) => (params) => {
+      ({resolveCodexRoleConfiguration}) => (params) => {
         const request = requiredObject(params, "turn.codex_role_context params");
-        return resolveCodexRoleIterationContext(request.predecessor, request.requested);
+        return resolveCodexRoleConfiguration(request.predecessor, request.requested, request.operator_input);
       })],
     ["turn_journal.write", lazyHandler(() => import("./turn_driver/turn_journal_effects.ts"), ({commitTurnJournal}) => commitTurnJournal)],
     ["turn_journal.controller_input", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({queueControllerInput}) => queueControllerInput)],
