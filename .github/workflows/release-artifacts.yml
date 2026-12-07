@@ -254,6 +254,7 @@ jobs:
               "examples/personal-workspace-browser/lark-cli-missing.mjs",
               "examples/personal-workspace-browser/pr-review-agent-order.mjs",
               "apps/presentation/dashboard/smoke/workspace-locale-browser-smoke.mjs",
+              "deprecated/dashboard/smoke/workspace-locale-browser-smoke.mjs",
           }
           changed = set(git("diff", "--name-only", product, fixture, "--", *sorted(allowed)).splitlines())
           if fixture != product and not changed:
@@ -371,7 +372,11 @@ jobs:
 
       - name: Restore browser fixtures and bind verified package checksums
         run: |
-          git restore -- examples/personal-workspace-browser apps/presentation/dashboard/smoke/workspace-locale-browser-smoke.mjs
+          restore_paths=(examples/personal-workspace-browser)
+          for f in deprecated/dashboard/smoke/workspace-locale-browser-smoke.mjs apps/presentation/dashboard/smoke/workspace-locale-browser-smoke.mjs; do
+            [ -e "$f" ] && restore_paths+=("$f")
+          done
+          git restore -- "${restore_paths[@]}"
           python scripts/release_artifacts.py verify-checksums --dist-dir dist/packages --checksum-file dist/SHA256SUMS
           python - <<'PY'
           import hashlib
@@ -501,14 +506,24 @@ jobs:
           validate_bundle(target, source_root=Path.cwd())
           PY
 
+      - name: Resolve legacy dashboard directory
+        id: legacy-dashboard
+        shell: bash
+        run: |
+          if [ -f deprecated/dashboard/package.json ]; then
+            echo "dir=deprecated/dashboard" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=apps/presentation/dashboard" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install browser validation dependencies
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: |
           npm ci --ignore-scripts
           ./node_modules/.bin/playwright install --with-deps chromium
 
       - name: Exercise the installed page in a real browser
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         env:
           LOOPX_PYTHON_BIN: ${{ runner.temp }}/loopx-browser-wheel/bin/python
           LOOPX_RELEASE_SOURCES_FILE: ${{ github.workspace }}/dist/RELEASE-SOURCES.json
@@ -527,7 +542,11 @@ jobs:
         id: receipt
         run: |
           set -euo pipefail
-          git restore -- examples/personal-workspace-browser apps/presentation/dashboard/smoke/workspace-locale-browser-smoke.mjs
+          restore_paths=(examples/personal-workspace-browser)
+          for f in deprecated/dashboard/smoke/workspace-locale-browser-smoke.mjs apps/presentation/dashboard/smoke/workspace-locale-browser-smoke.mjs; do
+            [ -e "$f" ] && restore_paths+=("$f")
+          done
+          git restore -- "${restore_paths[@]}"
           python scripts/release_artifacts.py verify-checksums --dist-dir dist/packages --checksum-file dist/SHA256SUMS
           python - <<'PY'
           import hashlib
