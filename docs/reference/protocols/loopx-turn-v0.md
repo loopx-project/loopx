@@ -497,9 +497,12 @@ incomplete. UTF-8 characters split across byte chunks remain intact. Raw Host
 output is not written to LoopX state.
 
 Generic results require complete output and zero exit status. Codex retains its
-existing separate typed result-file contract: incomplete diagnostics do not
-invent a failure category, and a validated result file remains usable. Timeout
-still preserves the observed opaque session for the existing retry path. No
+separate typed result contract. Timeout preserves the observed opaque session
+for the existing retry path. A completed native Codex turn can also use that path
+when the returned text fails JSON decoding, contains a non-object, or lacks
+required native evidence, provided the original session binding was saved.
+Its recovery record binds that session by digest. Explicit retry rechecks that
+proof before dispatch and at launch. The digest stays out of the model input. No
 process observation certifies Todo completion, refunds spend or rolls back an
 external effect; independent validation and settlement keep their owners.
 
