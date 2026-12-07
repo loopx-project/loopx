@@ -122,7 +122,7 @@ test('healthy near-quota turns are never interrupted; only plan_exhausted spawns
 
     const starts = h.store.listEventsOfType(fork.id, 'turn.started');
     assert.equal(starts.length, 2);
-    assert.match(String(starts[0].data.text), /<loochat-fork-anchor>/);
+    assert.match(String(starts[0].data.text), /<loopx-context kind="fork-anchor">/);
     assert.match(String(starts[0].data.text), /quota-near/);
     assert.equal(String(starts[0].data.displayText ?? starts[0].data.text), 'quota-exhausted');
     assert.equal(String(starts[1].data.displayText ?? starts[1].data.text), 'queued followup');
@@ -142,7 +142,7 @@ test('exhausted fallback skips unavailable and near-quota targets and forks onto
     assert.equal(fork.agent, 'agy3');
     await h.done(fork.id);
     const start = h.store.listEventsOfType(fork.id, 'turn.started')[0];
-    assert.match(String(start.data.text), /<loochat-fork-anchor>/);
+    assert.match(String(start.data.text), /<loopx-context kind="fork-anchor">/);
     assert.match(String(start.data.text), /先完成前半段/);
     assert.match(String(start.data.text), /quota-exhausted/);
   } finally { await h.close(); }

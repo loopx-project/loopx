@@ -19,8 +19,14 @@ from .event_inbox import (
     inspect_lark_event_inbox,
     load_lark_event_inbox_config,
     project_lark_event_inbox_urgency,
+    read_captured_material_review_event,
+    read_material_review,
     settle_lark_event_inbox_material_review,
 )
+
+
+class LarkInboxConfigUnavailableError(ValueError):
+    """Raised when a bound Lark inbox or collector configuration is missing or unreadable."""
 
 
 def lark_inbox_config_kind(*, project: str | Path, config_path: str | Path) -> str:
@@ -33,28 +39,34 @@ def lark_inbox_config_kind(*, project: str | Path, config_path: str | Path) -> s
         path.relative_to(root)
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        raise ValueError(
+        raise LarkInboxConfigUnavailableError(
             "Lark inbox config must be readable inside the project"
         ) from exc
     schema_version = (
         str(payload.get("schema_version") or "") if isinstance(payload, Mapping) else ""
     )
-    if schema_version == INBOX_SCHEMA_VERSION:
-        load_lark_event_inbox_config(project=root, config_path=path)
-        return "inbox"
-    if schema_version in COLLECTOR_SCHEMA_VERSIONS:
-        load_lark_event_collector_config(project=root, config_path=path)
-        return "collector"
-    raise ValueError("Lark inbox config schema is unsupported")
+    try:
+        if schema_version == INBOX_SCHEMA_VERSION:
+            load_lark_event_inbox_config(project=root, config_path=path)
+            return "inbox"
+        if schema_version in COLLECTOR_SCHEMA_VERSIONS:
+            load_lark_event_collector_config(project=root, config_path=path)
+            return "collector"
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise LarkInboxConfigUnavailableError(str(exc)) from exc
+    raise LarkInboxConfigUnavailableError("Lark inbox config schema is unsupported")
 
 
 def _collector_routes(
     *, project: str | Path, config_path: str | Path
 ) -> tuple[Path, list[dict[str, Any]]]:
-    config = load_lark_event_collector_config(
-        project=project,
-        config_path=config_path,
-    )
+    try:
+        config = load_lark_event_collector_config(
+            project=project,
+            config_path=config_path,
+        )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise LarkInboxConfigUnavailableError(str(exc)) from exc
     return Path(config["project"]), list(config["routes"])
 
 
@@ -252,11 +264,21 @@ def resolve_routed_lark_inbox_config(
 
     if not MESSAGE_ID_PATTERN.fullmatch(str(message_id or "").strip()):
         raise ValueError("routed Lark inbox lookup requires a valid message id")
-    kind = lark_inbox_config_kind(project=project, config_path=config_path)
-    if kind == "inbox":
-        return str(config_path)
+    matches = _message_inbox_configs(project, config_path, message_id)
+    if len(matches) != 1:
+        raise ValueError("message id must resolve to exactly one configured Lark inbox route")
+    return matches[0]
+
+
+def _scan_routed_inbox_matches(
+    project: str | Path, config_path: str | Path, message_id: str
+) -> tuple[list[str], int, int]:
+    if lark_inbox_config_kind(project=project, config_path=config_path) == "inbox":
+        return [str(config_path)], 1, 0
     _, routes = _collector_routes(project=project, config_path=config_path)
     matches: list[str] = []
+    available = 0
+    unreadable = 0
     for route in routes:
         inbox_path = route["inbox"].get("inbox_path")
         if inbox_path is None:
@@ -264,13 +286,48 @@ def resolve_routed_lark_inbox_config(
             # never contain the requested message and must fail closed cleanly
             # instead of raising on a None path.
             continue
-        if (inbox_path / f"{message_id}.json").is_file():
-            matches.append(str(route["event_inbox_config_ref"]))
-    if len(matches) != 1:
-        raise ValueError(
-            "message id must resolve to exactly one configured Lark inbox route"
+        available += 1
+        state, _ = read_captured_material_review_event(
+            inbox_path / f"{message_id}.json", message_id
         )
-    return matches[0]
+        if state == "unavailable":
+            unreadable += 1
+        elif state == "readable":
+            matches.append(str(route["event_inbox_config_ref"]))
+    return matches, available, unreadable
+
+
+def _message_inbox_configs(project: str | Path, config_path: str | Path, message_id: str) -> list[str]:
+    matches, _, unreadable = _scan_routed_inbox_matches(project, config_path, message_id)
+    return [] if unreadable else matches
+
+
+def read_routed_material_review(*, project: str | Path, config_path: str | Path,
+                                message_id: str, route_key: str | None = None) -> dict[str, Any]:
+    message = str(message_id or "").strip()
+    if not MESSAGE_ID_PATTERN.fullmatch(message):
+        raise ValueError("material review requires a valid Lark message id")
+    if route_key is None:
+        matches, available, unreadable = _scan_routed_inbox_matches(project, config_path, message)
+        if unreadable:
+            return {"ok": False, "schema_version": "lark_material_review_readback_v0",
+                    "status": "readback_unavailable", "write_performed": False}
+        if len(matches) != 1:
+            status = (
+                "ambiguous_route" if matches
+                else "inbox_unavailable" if available == 0
+                else "not_captured"
+            )
+            return {"ok": status == "not_captured", "schema_version": "lark_material_review_readback_v0",
+                    "status": status, "write_performed": False}
+        selected = matches[0]
+    else:
+        selected = resolve_routed_lark_inbox_route(project=project, config_path=config_path, route_key=route_key)
+    try:
+        config = load_lark_event_inbox_config(project=project, config_path=selected)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise LarkInboxConfigUnavailableError(str(exc)) from exc
+    return read_material_review(config, message)
 
 
 def resolve_routed_lark_inbox_route(
@@ -279,7 +336,7 @@ def resolve_routed_lark_inbox_route(
     config_path: str | Path,
     route_key: str | None,
 ) -> str:
-    """Resolve one explicit top-level outbound route without exposing its target."""
+    """Resolve one explicit top-level route without exposing its target."""
 
     kind = lark_inbox_config_kind(project=project, config_path=config_path)
     requested = str(route_key or "").strip()
@@ -295,7 +352,7 @@ def resolve_routed_lark_inbox_route(
     ]
     if not requested or len(matches) != 1:
         raise ValueError(
-            "routed Lark outbound send requires exactly one configured route_key"
+            "routed Lark inbox requires exactly one configured route_key"
         )
     return matches[0]
 

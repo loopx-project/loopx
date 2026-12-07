@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, api, launchBrowser, startNewThread } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -83,7 +83,7 @@ test('a long thread folds its past, and the ruler jumps between the turns on scr
 
 test('short threads show no ruler and no fold', async () => {
   await openUi(page, daemon);
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
   await page.locator('.composer .context-btn').first().click();
   await page.getByRole('menuitemradio', { name: /^pi/ }).click();
   await page.locator('.composer textarea').click();

@@ -1368,6 +1368,31 @@ test("a prior committed monitor poll never blocks a later unbound Turn rebind", 
   }
 });
 
+test("a readiness upgrade retains the original work admission's Next Action basis", async () => {
+  const root = await fixture({});
+  try {
+    const log = join(root, "goals", goalId, "rollout-event-log.jsonl");
+    const guard = JSON.parse((await readFile(log, "utf8")).trim());
+    const basis = `sha256:${"a".repeat(64)}`;
+    guard.details.admission_next_action_basis = basis;
+    const readiness = {...guard, event_id: "readiness-upgrade",
+      causality: {source_event_id: guard.event_id, caused_by: guard.event_id},
+      details: {...guard.details, settlement_receipt_revision: "lease_readiness",
+        admission_next_action_basis: `sha256:${"b".repeat(64)}`}};
+    await writeFile(log, [guard, readiness].map(event => JSON.stringify(event)).join("\n") + "\n");
+    const retry = {vision: null, unchanged_reason: null, merge_patch: false, workspace_requested: false,
+      mutation: {next_action: "Inspect the next artifact."}, delivery_outcome: "outcome_progress",
+      delivery_batch_scale: null, delivery_boundary: null, progress_observation: null};
+    const result = await readQuotaSettlement(request(root, {refresh_retry: retry}));
+    assert.equal(requireJsonObject(result.heartbeat_receipt, "receipt").event_id, readiness.event_id);
+    assert.equal(result.admission_next_action_basis, basis);
+    const ordinary = await readQuotaSettlement(request(root));
+    assert.equal(ordinary.admission_next_action_basis, undefined);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
 test("refresh recovery admission never survives a failed Turn identity", async () => {
   const root = await fixture({ guard: false, writeback: true });
   try {
@@ -2787,7 +2812,7 @@ test("readback exposes matching supersede_event when records are included", asyn
   }
 });
 
-test("default verified writeback without boundary or completion enters settlement_pending until spend settles", async t => {
+test("default writeback keeps accounting and required checkpoint recovery distinct", async t => {
   const missingRequiredCheckpoint = {
     schema_version: "vision_checkpoint_v0",
     agent_id: agentId,
@@ -2802,6 +2827,7 @@ test("default verified writeback without boundary or completion enters settlemen
     removeEvent?: string;
     expectedProgress: string;
     expectedReplayPhase: string;
+    owesCheckpoint?: boolean;
   }[] = [
     {
       name: "default writeback without checkpoint stays settlement_pending",
@@ -2823,8 +2849,15 @@ test("default verified writeback without boundary or completion enters settlemen
       expectedReplayPhase: "settlement_pending",
     },
     {
-      name: "completed spend without completion or accepted checkpoint stays open",
+      name: "completed spend with an explicit missing checkpoint allows only recovery",
       options: {writeback: true, spend: true, visionCheckpoint: missingRequiredCheckpoint},
+      expectedProgress: "settled",
+      expectedReplayPhase: "settlement_pending",
+      owesCheckpoint: true,
+    },
+    {
+      name: "legacy spend without an explicit missing checkpoint retains open replay",
+      options: {writeback: true, spend: true},
       expectedProgress: "settled",
       expectedReplayPhase: "open",
     },
@@ -2850,6 +2883,7 @@ test("default verified writeback without boundary or completion enters settlemen
         const readback = await readQuotaSettlement(request(runtimeRoot));
         assert.equal((readback.progress as any)?.state, entry.expectedProgress);
         assert.equal(readback.replay_phase, entry.expectedReplayPhase);
+        assert.equal((readback.progress as any).checkpoint_recovery_required === true, entry.owesCheckpoint === true);
       } finally {
         await rm(runtimeRoot, {recursive: true, force: true});
       }

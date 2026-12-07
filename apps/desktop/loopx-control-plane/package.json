@@ -4,10 +4,11 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "scripts": {
-    "prebuild": "python3 ../../../scripts/desktop_runtime_bundle.py",
+    "stage:node": "node -e \"const {spawnSync}=require('node:child_process');const a=process.argv.slice(1);const cs=process.platform==='win32'?[['python',a],['py',['-3',...a]],['python3',a]]:[['python3',a],['python',a]];for(const [c,x] of cs){const r=spawnSync(c,x,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT')continue;if(r.error)throw r.error;process.exit(r.status===null?1:r.status);}console.error('Python 3 not found for '+a[0]);process.exit(1);\" -- ../../../scripts/desktop_node_sidecar.py",
+    "prebuild": "node -e \"const {spawnSync}=require('node:child_process');const a=process.argv.slice(1);const cs=process.platform==='win32'?[['python',a],['py',['-3',...a]],['python3',a]]:[['python3',a],['python',a]];for(const [c,x] of cs){const r=spawnSync(c,x,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT')continue;if(r.error)throw r.error;process.exit(r.status===null?1:r.status);}console.error('Python 3 not found for '+a[0]);process.exit(1);\" -- ../../../scripts/desktop_runtime_bundle.py",
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "node scripts/build.cjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.11.4"

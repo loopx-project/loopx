@@ -904,7 +904,8 @@ def test_usage_comparison_http_is_source_scoped_read_only_and_keeps_unknown(work
     assert not w["count"].exists(), "GET comparison and its refusal never dispatch an analysis"
 
 
-def test_usage_comparison_http_returns_native_command_deltas_without_execution(workspace):
+@pytest.mark.parametrize("unpaired_checkpoint", [False, True], ids=["reconciled", "unpaired-checkpoint"])
+def test_usage_comparison_http_returns_native_command_deltas_without_execution(workspace, unpaired_checkpoint):
     from tests.capabilities.test_trajectory_assessment_store import _request_usage_fixture
 
     w, packs = workspace, []
@@ -916,6 +917,9 @@ def test_usage_comparison_http_returns_native_command_deltas_without_execution(w
             call_id="command", arguments=json.dumps(dict(cmd="loopx todo list")))))
         rows.insert(index + 2, dict(type="response_item", payload=dict(type="function_call_output",
             call_id="command", output="No tasks")))
+        if unpaired_checkpoint and session == "current-session":
+            checkpoint_index = next(i for i, row in enumerate(rows) if row["payload"].get("type") == "token_count")
+            rows.insert(checkpoint_index + 1, dict(rows[checkpoint_index]))
         for i, row in enumerate(rows):
             row["timestamp"] = f"2026-01-01T00:00:{i:02d}Z"
         artifact = session + ".jsonl"
@@ -925,6 +929,13 @@ def test_usage_comparison_http_returns_native_command_deltas_without_execution(w
             usage_jsonl=artifact, usage_session_id=session, include_tool_context=True))
     query = dict(pack_id=packs[0]["pack_id"], compare_pack_id=packs[1]["pack_id"])
     comparison = w["request"](**query)["comparison"]
+    if unpaired_checkpoint:
+        assert comparison == dict(method="trajectory_usage_comparison_v1", status="unavailable",
+                                  reason="request_coverage_unavailable")
+        saved = w["request"](pack_id=packs[0]["pack_id"])["pack"]["solver_usage"]["projection"]
+        assert saved["input_tokens"] == 140
+        assert not w["count"].exists()
+        return
     assert comparison["status"] == "observed"
     # Independent native receipts: current 100/60/10; reference 40/20/5.
     assert comparison["delta"]["command_input"] == 60

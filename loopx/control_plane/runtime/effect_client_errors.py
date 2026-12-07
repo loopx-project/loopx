@@ -156,10 +156,18 @@ class EffectRuntimeResponseAmbiguous(EffectRuntimeStartupError):
     """The request may have executed even though its response was lost."""
 
     def __init__(self, method: str, *, timeout: float) -> None:
+        recovery = "the operation may have committed. Read its exact durable receipt before any retry"
+        if method in {"capabilities.pr_review.configuration", "explore.configuration.plan"}:
+            # Even the patch action only returns a computed value. Persistence
+            # belongs to the enclosing caller, which can have its own effects.
+            recovery = (
+                "this configuration calculation writes no durable receipt. "
+                "Repeat the calculation with current inputs. Check any enclosing "
+                "operation's effects separately before repeating it"
+            )
         super().__init__(
             f"TypeScript Effect runtime returned no verifiable response for {method} "
-            f"(request budget {timeout:g}s); the operation may have committed. Read its exact "
-            "durable receipt before any retry",
+            f"(request budget {timeout:g}s); {recovery}",
             diagnostic_code="runtime_response_ambiguous",
         )
 

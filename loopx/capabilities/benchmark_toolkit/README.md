@@ -1704,6 +1704,48 @@ It requires no complete study or run-row upload and has no score authority.
 local provider. See [the bilingual contract and workflow](../../../docs/reference/benchmark-behavior-findings.md)
 for the required fields, evidence boundary and revision commands.
 
+## Cross-benchmark Golden Cases curation and selection
+
+To avoid single-benchmark tunnel vision while preventing cherry-picking,
+`benchmark-toolkit` validates cross-benchmark `benchmark_golden_cases_catalog_v0`
+portfolios, distills case-level discrimination and concentration diagnostics from
+`experiment-board` history, and selects balanced multi-benchmark waves:
+
+```bash
+loopx benchmark golden-cases-validate \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --require-balanced \
+  --format json
+
+loopx benchmark golden-cases-curate \
+  --goal-id <GOAL_ID> \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --format json
+
+loopx benchmark golden-cases-select \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --goal-id <GOAL_ID> \
+  --budget-tier short \
+  --max-cases 6 \
+  --format json
+```
+
+Each curated case declares its `benchmark_id`, `case_id`, `domain_axis`,
+`selection_role` (`uplift_discriminator`, `regression_sentinel`,
+`capability_probe`, or `fast_gate`), `budget_tiers` (`smoke`, `short`, `medium`,
+`long_horizon`), `harness_signal_axes`, `primary_metric`, `rationale`, and
+public-safe `historical_basis` with explicit `limitations`. Non-smoke selections
+with `max_cases >= 2` anchor both a `regression_sentinel` and an
+`uplift_discriminator` or `capability_probe` task (never letting `fast_gate`
+displace the second balanced role) unless `--allow-unbalanced-diagnostic` is
+explicitly passed; `claim_scope_recommendation` is `matched_study` only when the
+final selected wave is non-`smoke` and includes both role classes, otherwise
+`diagnostic_only`. In `golden-cases-curate`, catalog cases with only `planned`,
+`running`, or non-completed terminal rows remain in `untested_catalog_cases`
+with their board status counts until a `completed` or `score_countable` result
+exists. None of these read-only commands grant runner, launch, or score
+authority.
+
 ## Related commands
 
 ```bash

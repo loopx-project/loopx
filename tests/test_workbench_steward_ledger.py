@@ -23,6 +23,7 @@ from loopx.capabilities.manager_context.inspection import (
 )
 from loopx.capabilities.manager_context.workbench_ledger import (
     WORKBENCH_STEWARD_CREDENTIAL_ENV,
+    resolve_workbench_steward_credential_path,
 )
 
 
@@ -222,6 +223,7 @@ def test_forged_socket_token_returns_403_and_stopped_workbench_returns_explicit_
 
     # 1. Stopped / unconfigured Workbench returns honest unavailable source_health, never empty-as-complete.
     monkeypatch.delenv(WORKBENCH_STEWARD_CREDENTIAL_ENV, raising=False)
+    monkeypatch.delenv("LOOPX_WORKBENCH_DATA_DIR", raising=False)
     monkeypatch.delenv("LOOCHAT_DATA_DIR", raising=False)
     monkeypatch.delenv("WORKBENCH_STATE_DIR", raising=False)
     offline = inspector.read(STEWARD_LEDGER_READ_TOOL_NAME, {})
@@ -349,8 +351,9 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
 
     try:
         # 1. Private global manager channel -> receives all 3 local-session tools,
-        # instructions in both objective and workspace AGENTS.md, and can read the
-        # local session transcript through ManagerInspection.
+        # workspace AGENTS.md instructions (deduplicated out of objective under
+        # trusted_owner), and can read the local session transcript through
+        # ManagerInspection.
         private_session, _ = runtime.open_session(
             goal_id=MANAGER_AGENT_GOAL_ID,
             agent_id="codex",
@@ -364,11 +367,12 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
         private_start = starts[-1]
         private_tool_names = [t["name"] for t in (private_start["dynamic_tools"] or [])]
         assert private_tool_names == [TOOL_NAME, *[t["name"] for t in STEWARD_WORKBENCH_TOOLS]]
+        assert private_start["workspace_instructions_loaded"] is True
+        assert private_start["objective"] == ""
         private_agents_md = (Path(private_start["work_dir"]) / "AGENTS.md").read_text(
             encoding="utf-8"
         )
         for name in local_tool_names:
-            assert name in private_start["objective"]
             assert name in private_agents_md
 
         private_inspector, private_records = _make_inspector(
@@ -565,3 +569,50 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
         if socket_path.exists():
             socket_path.unlink()
         sock_dir.rmdir()
+
+
+def test_resolve_workbench_steward_credential_path_prefers_loopx_and_falls_back_to_legacy(
+    tmp_path: Path,
+) -> None:
+    new_data = tmp_path / "new-data"
+    old_data = tmp_path / "old-data"
+    new_cred = new_data / "steward" / "credential.json"
+    old_cred = old_data / "steward" / "credential.json"
+    new_cred.parent.mkdir(parents=True)
+    old_cred.parent.mkdir(parents=True)
+    new_cred.write_text("{}", encoding="utf-8")
+    old_cred.write_text("{}", encoding="utf-8")
+
+    # Canonical LOOPX_WORKBENCH_DATA_DIR wins over legacy LOOCHAT_DATA_DIR.
+    assert (
+        resolve_workbench_steward_credential_path(
+            {
+                "LOOPX_WORKBENCH_DATA_DIR": str(new_data),
+                "LOOCHAT_DATA_DIR": str(old_data),
+            },
+        )
+        == new_cred
+    )
+    # Legacy LOOCHAT_DATA_DIR still resolves when canonical env is unset.
+    assert (
+        resolve_workbench_steward_credential_path({"LOOCHAT_DATA_DIR": str(old_data)})
+        == old_cred
+    )
+
+    # XDG_STATE_HOME prefers loopx-workbench and falls back to legacy loochat-workbench.
+    xdg_state = tmp_path / "xdg-state"
+    legacy_state_cred = xdg_state / "loochat-workbench" / "data" / "steward" / "credential.json"
+    legacy_state_cred.parent.mkdir(parents=True)
+    legacy_state_cred.write_text("{}", encoding="utf-8")
+    assert (
+        resolve_workbench_steward_credential_path({"XDG_STATE_HOME": str(xdg_state)})
+        == legacy_state_cred
+    )
+
+    canonical_state_cred = xdg_state / "loopx-workbench" / "data" / "steward" / "credential.json"
+    canonical_state_cred.parent.mkdir(parents=True)
+    canonical_state_cred.write_text("{}", encoding="utf-8")
+    assert (
+        resolve_workbench_steward_credential_path({"XDG_STATE_HOME": str(xdg_state)})
+        == canonical_state_cred
+    )

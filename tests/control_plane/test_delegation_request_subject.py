@@ -168,7 +168,7 @@ def ordinary_source(delegation_service, monkeypatch, request):
         from test_loopx_turn_codex_cli import _fake_codex
         executable, log = _fake_codex(root)
         monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
-        host_source = executable.read_text().replace('output_path = pathlib.Path', f'''
+        host_source = executable.read_text().replace('result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))', f'''
 from loopx.control_plane.collaboration.peers import read_inbox, return_result
 from loopx.control_plane.collaboration.inbox import acknowledge
 from loopx.capabilities.manager_context.roundtrip import report
@@ -181,7 +181,7 @@ for item in read_inbox(root / 'runtime', root / 'registry.json', {runner.goal_id
         return_result(root / 'runtime', {runner.goal_id!r}, 'analyst', item['request_id'], '42')
     else:
         report(root / 'runtime', {runner.goal_id!r}, 'analyst', item['request_id'], 'conclusion', '42')
-output_path = pathlib.Path''')
+result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{{}}")))''')
         executable.write_text(host_source)
         config_data = json.loads(runner.config.read_text())
         config_data["bindings"][0]["host_args"] = ["--host", "codex-cli", "--codex-bin", str(executable)]

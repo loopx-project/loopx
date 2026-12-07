@@ -330,9 +330,16 @@ def test_native_cli_navigation_runs_initial_and_complete_reads_on_same_program(
     complete = read(view["recovery"]["command"])
     assert read(view["command"]) == complete
     first = read(view["first_read_command"])
+    prefixes = first.get("pointer_prefixes") or []
+    decoded_selections = [
+        {"pointer": f"{prefixes[row[0]]}{row[1]}", "value": row[2]}
+        if isinstance(row, list) and len(row) >= 3 and isinstance(row[0], int)
+        else row
+        for row in first["selections"]
+    ]
     assert any(row.get("pointer") == "/goal_id" and row.get("value") == cli.GOAL_ID
-               for row in first["selections"])
-    for row in first["selections"]:
+               for row in decoded_selections)
+    for row in decoded_selections:
         if "value" not in row:
             continue
         expected = complete

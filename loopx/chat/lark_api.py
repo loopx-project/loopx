@@ -509,6 +509,72 @@ class LarkChatRequestMixin:
             }
         )
 
+    def _lark_material_read(self) -> None:
+        from ..control_plane.runtime.goal_project_route import resolve_goal_project_route
+        from ..extensions.lark import (
+            LARK_EXTENSION_ID,
+            LARK_INBOX_READ_PERMISSION,
+            goal_inbox_config,
+        )
+        from ..extensions.lark.routed_inbox import (
+            LarkInboxConfigUnavailableError,
+            read_routed_material_review,
+        )
+        from ..extensions.runtime import (
+            ExtensionDoctorNotReadyError,
+            default_extension_state_file,
+            resolve_extension_activation,
+        )
+        from ..status_server import is_loopback_host
+
+        if not is_loopback_host(str(self.server.server_address[0])):
+            self._send_error("Inbox lookup requires a local server.", status=403)
+            return
+        try:
+            body = self._read_json()
+            if (
+                set(body) - {"goal_id", "message_id", "agent_id", "route_key"}
+                or not {"goal_id", "message_id"} <= body.keys()
+                or any(not isinstance(v, str) or not v.strip() for v in body.values())
+            ):
+                raise ValueError("invalid lookup")
+        except ValueError:
+            self._send_error("Invalid inbox lookup fields.", status=400)
+            return
+        try:
+            goal, project, route = resolve_goal_project_route(
+                registry_path=self.server.registry_path, goal_id=body["goal_id"]
+            )
+            config = goal_inbox_config(goal, agent_id=body.get("agent_id"))
+            if config is None:
+                raise ValueError("unconfigured inbox")
+            runtime_root = route["source_runtime_root"]
+            if Path(route["source_registry"]).resolve() == self.server.registry_path.resolve():
+                runtime_root = self.server.runtime_root_override or runtime_root
+            resolve_extension_activation(
+                LARK_EXTENSION_ID,
+                state_file=default_extension_state_file(runtime_root),
+                required_permissions=(LARK_INBOX_READ_PERMISSION,),
+            )
+        except ExtensionDoctorNotReadyError as exc:
+            self._send_error(str(exc), status=409, error_code=exc.error_code)
+            return
+        except (ValueError, OSError):
+            self._send_error("The selected inbox is unavailable.", status=409, error_code="inbox_unavailable")
+            return
+        try:
+            result = read_routed_material_review(
+                project=project, config_path=config, message_id=body["message_id"],
+                route_key=body.get("route_key"),
+            )
+        except (LarkInboxConfigUnavailableError, OSError):
+            self._send_error("The selected inbox is unavailable.", status=409, error_code="inbox_unavailable")
+            return
+        except ValueError:
+            self._send_error("Check the message ID and configured route.", status=400, error_code="invalid_inbox_lookup")
+            return
+        self._send_json(result)
+
     def _lark_setup_start(self) -> None:
         try:
             body = self._read_json()

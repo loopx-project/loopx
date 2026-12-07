@@ -1098,6 +1098,96 @@ On resume, a missing or different native ID stops startup before the next
 native request. A later retry can reopen the recorded ID.
 [Codex adapter](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
 
+Earlier File and SQLite trials imported a C1 Controller session into Workbench and read
+its real native history. An ordinary Workbench reply then advanced that
+history. C1 refused to reuse the now-stale predecessor, with its journal and
+one debit retained. Managed Workbench roles need operator input delivered
+through the original C1 work binding before advancing the role sessions.
+
+The original C1 journal records each role's native call before launch and
+records its return before the other role can proceed. CLI inspection and watch
+read the latest committed checkpoint during execution. They expose the
+per-role sequence and observed return without exposing the native IDs or
+inputs. The Workbench daemon can read a named original Turn from the imported
+Controller thread after restarting. Core checks the Goal creation, Agent,
+Turn key and original native Controller session against the same journal
+snapshot it returns. Readback traces to the original attempt and quota record.
+
+The local two-role preview can opt into operator follow-ups. The daemon
+submits the exact Worker sequence, original Controller binding and input
+operation ID. Core reserves it durably before resuming that Controller under
+the existing read-only workspace policy. The reply is visible through the
+same conversation readback. File and SQLite trials kept the initial Worker
+blocked until the Owner received the substantive reply. The following
+Controller decision applied the correction, and the independent validator
+accepted the changed artifact. A daemon restart and a submission retry
+retained the original reservation.
+
+In the imported Workbench conversation, Core locates the Turn from the
+observed native Controller session and verifies the original Goal creation.
+The native profile supplies the session locator. For a bound Controller,
+Workbench follows the registered Goal source to read the original Turn and
+receipts. A missing source keeps that Controller in recovery and offers retry.
+Workbench checks the native profile's Controller locator before automatic
+readback and before queueing or launching an ordinary Turn. A conversation
+without a locator can open and send while Core is unavailable. A known
+Controller waits for Core to recover if its original Turn cannot be read.
+The conversation composer sends the follow-up to that Turn, then displays
+the owner's message, actual reply and Worker checkpoint. Native history
+is available in a disclosure. Reopening the conversation recovers the same
+readback. The composer saves the draft with the original Turn, Worker sequence
+and input operation ID before sending. On reload, a matching Core receipt
+clears that draft. An undelivered draft can be retried with the same operation
+ID while its original Turn and Worker call can still accept input. If the first
+read is unavailable, the composer retains the draft and offers retry. An observed
+executor loss leaves the outcome unconfirmed and closes intake for new inputs.
+Core can still return an accepted input's receipt for the same operation ID
+and content. The conversation's
+Stop Goal uses the existing owner lifecycle action and binds its confirmation
+to the Goal source observed by the original Turn. It stops advancement for
+that Goal and requests interruption of active work. Before queuing input,
+Core checks the original source under the same writer guard as Stop. When
+Stop commits first, no new input is queued and prior receipts remain readable.
+The conversation shows the accepted request, executor exit and any
+unconfirmed reply separately.
+Local File and SQLite trials with matching Core and Workspace wheels
+exercised the browser action while both native model responses were held.
+Cancelling the review made no transition. Confirming interrupted both
+original native processes. Reopening the conversation after daemon restart
+preserved the accepted stop and the unconfirmed reply. Recovery added no
+Host call or quota debit.
+
+Owner follow-ups of equal priority retain their arrival order in the
+original Turn. This preview permits five unanswered inputs and retains up to
+twenty inputs per Turn for readback and retries. An accepted operation ID
+replays the same receipt. When the Worker return is recorded, intake for
+that Worker call closes. The original Controller finishes already accepted
+follow-ups before assessing the Worker return. Stop still interrupts either
+role without waiting for an answer. The conversation shows any dispatched
+reply that remains unconfirmed and any saved input that stayed in the queue.
+An older one-input record remains readable. Router relay, cross-source
+causality and sustained fairness need their own qualification.
+
+In paired File and SQLite Workbench trials using the same-version wheels,
+five follow-ups filled the inbox and a sixth was refused. Retrying an accepted
+operation after daemon restart returned its original receipt. The Worker
+returned with three follow-ups still pending. The original Controller answered
+all five in order and used the revision in its assessment. The independent
+validator accepted the result and the original Turn settled once.
+With the same full inbox in both backends, operator Stop interrupted both
+original native processes. After restart, the dispatched reply remained
+unconfirmed and four inputs remained saved in the queue. Recovery recorded
+zero additional Host calls and quota debits.
+
+The original Worker keeps its own process observation while the Controller
+answers an operator follow-up. The recorded Worker return closes intake for
+that call. One Controller finishes accepted replies and then assesses the
+result. In File and SQLite trials with the installed Core wheel, the Worker
+return was readable while the first reply was still held. A new input was
+refused at the closed boundary, the accepted retry reused its receipt, and
+four pending follow-ups completed before independent validation and one
+original Turn settlement.
+
 ### C1 baseline boundary and reuse inventory
 
 The complete field, consumer and qualification detail is in [the contract and context annex](controller-executor-unified-contract-v0/contract-and-context.md#c1-baseline-boundary-and-reuse-inventory).

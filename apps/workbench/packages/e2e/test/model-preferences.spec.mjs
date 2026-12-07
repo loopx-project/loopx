@@ -2,11 +2,11 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { startDaemon, api, launchBrowser, repoRoot } from '../harness.mjs';
+import { startDaemon, api, launchBrowser, repoRoot, startNewThread } from '../harness.mjs';
 
 let daemon, other, browser;
 const prefsPath = '/api/draft-model-preferences';
-const env = { LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: ['codex', 'second'].map(id => ({
+const env = { LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: ['codex', 'second'].map(id => ({
   id, label: id, adapter: 'codex', command: [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-codex.mjs')],
 })) }) };
 before(async () => { daemon = await startDaemon(env); other = await startDaemon(env); browser = await launchBrowser(); });
@@ -21,13 +21,13 @@ async function waitFor(check) {
   assert.fail('preference did not settle');
 }
 async function screenshot(page, name) {
-  if (!process.env.LOOCHAT_E2E_SHOTS_DIR) return;
-  mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-  await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `${name}.png`) });
+  if (!process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) return;
+  mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+  await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `${name}.png`) });
 }
 async function newThread(page, mobile) {
   if (mobile) await page.locator('.menu-btn').click();
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
 }
 async function agent(page, name) {
   await page.locator('.composer .context-btn').first().click();

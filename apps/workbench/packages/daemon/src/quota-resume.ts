@@ -40,9 +40,12 @@ const MAX_PROBES = 10;
 const MAX_AGE_MS = 24 * 3600_000;
 /** Backoff between probes when the reset time is unknown or was missed. Minutes. */
 const RESUME_BACKOFF_MS = [5, 15, 30, 60, 120].map(m => m * 60_000);
-const envNumber = (name: string, fallback: number) => {
-  const v = Number(process.env[name]);
-  return Number.isFinite(v) && v > 0 ? v : fallback;
+const envNumber = (names: string | readonly string[], fallback: number) => {
+  for (const name of typeof names === 'string' ? [names] : names) {
+    const v = Number(process.env[name]);
+    if (Number.isFinite(v) && v > 0) return v;
+  }
+  return fallback;
 };
 
 export class QuotaResume {
@@ -50,13 +53,13 @@ export class QuotaResume {
   private closed = false;
   private checking = false;
 
-  private graceMs = envNumber('LOOCHAT_RESUME_GRACE_MS', RESUME_GRACE_MS);
+  private graceMs = envNumber(['LOOPX_WORKBENCH_RESUME_GRACE_MS', 'LOOCHAT_RESUME_GRACE_MS'], RESUME_GRACE_MS);
 
   constructor(
     private readonly store: Store,
     private readonly manager: ThreadManager,
     private readonly autoHandover: AutoHandover,
-    private readonly tickMs = envNumber('LOOCHAT_RESUME_TICK_MS', 30_000),
+    private readonly tickMs = envNumber(['LOOPX_WORKBENCH_RESUME_TICK_MS', 'LOOCHAT_RESUME_TICK_MS'], 30_000),
     private readonly backoffMs: number[] = RESUME_BACKOFF_MS,
   ) {}
 

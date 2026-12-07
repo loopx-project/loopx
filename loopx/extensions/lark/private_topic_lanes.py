@@ -73,6 +73,13 @@ def _steers_active_pre_lane_lobby_turn(
     return False
 
 
+def _antigravity_cascade_running(cascade_id: str) -> bool:
+    """Return True only when a live Antigravity cascade still reports RUNNING."""
+    from ...capabilities.native_chat import antigravity_adapter
+
+    return antigravity_adapter.probe_cascade_running(cascade_id)
+
+
 def _lobby_session_busy(store: Any, channel_id: str) -> bool:
     for row in store.list_sessions(channel_id=channel_id):
         if row.get("status") == "closed":
@@ -82,6 +89,10 @@ def _lobby_session_busy(store: Any, channel_id: str) -> bool:
             continue
         if session.get("active_turn_id") or store.queued_turns(str(session["session_id"])):
             return True
+        if session.get("agent_id") == "antigravity" or session.get("adapter_kind") == "antigravity_ls":
+            cascade_id = str(session.get("upstream_thread_id") or "").strip()
+            if cascade_id and _antigravity_cascade_running(cascade_id):
+                return True
     return False
 
 
