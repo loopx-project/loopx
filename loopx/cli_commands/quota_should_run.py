@@ -194,7 +194,7 @@ def dispatch_quota_turn_start_hooks(
                     context_dispatch.get(key) or 0
                 )
             if not preview:
-                from ..capabilities.periodic_report.cadence_runtime import (
+                from ..capabilities.periodic_report.runtime_hooks import (
                     extend_cadence_turn_start_dispatch,
                 )
 

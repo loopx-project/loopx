@@ -11,7 +11,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-import loopx
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
@@ -25,7 +24,17 @@ from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
 
 
 TURN = "turn-periodic-successor-review"
-ROOT = Path(loopx.__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _cli_subprocess_env() -> dict[str, str]:
+    """Pin subprocess imports to this checkout ahead of any caller PYTHONPATH."""
+    env = dict(os.environ)
+    existing = [entry for entry in env.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    root_str = str(ROOT)
+    ordered = [root_str, *(entry for entry in existing if entry != root_str)]
+    env["PYTHONPATH"] = os.pathsep.join(ordered)
+    return env
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, later_vision: bool = False, future_monitor: bool = True, initial_todos: list[dict] | None = None, handoff_mode: str = "soft_claim"):
@@ -83,7 +92,7 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, 
             args = (*args, "--context-delivery", "off")
         result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
             "--runtime-root", str(runtime), "--format", "json", *args], cwd=ROOT,
-            capture_output=True, text=True, timeout=60)
+            env=_cli_subprocess_env(), capture_output=True, text=True, timeout=60)
         payload = json.loads(result.stdout)
         assert result.returncode == expected_code, {k: payload.get(k) for k in ["error", "reason", "autonomous_replan_obligation", "heartbeat_receipt", "goal_frontier_projection"]}
         return payload
@@ -137,6 +146,59 @@ def test_linked_replan_successor_uses_the_original_turn(tmp_path, monkeypatch, p
     assert second.returncode == 1 and "no open replan obligation" in json.loads(second.stdout)["error"]
     saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
     assert saved["todo"]["replan_obligation_id"] == identity["replan_obligation_id"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_original_vision_review_accepts_bound_successor_after_frontier_changes(
+    tmp_path, monkeypatch, provider,
+):
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, later_vision=True, future_monitor=False)
+    original = _guard(call)
+    assert original["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+    identity = original["heartbeat_receipt"]["settlement_identity"]
+    obligation = identity["replan_obligation_id"]
+    command = (
+        "todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+        "--text", "Independently verify the artifact", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--target-key", "verification-artifact",
+        "--operation-id", "vision-source-successor",
+    )
+    call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+         "--text", "Advance another available source", "--task-class", "advancement_task",
+         "--action-kind", "validate", "--target-key", "another-source")
+    binding = ("--replan-obligation-id", obligation)
+    denied = call(*command, *binding, expected_code=1)
+    assert "no open replan obligation" in denied["error"]
+    for attempted in (
+        (*binding, "--turn-instance-id", "different-turn"),
+        ("--replan-obligation-id", "replan-2222222222222222", "--turn-instance-id", TURN),
+        (*binding, "--turn-instance-id", TURN, "--claimed-by", "different-agent"),
+    ):
+        denied = call(*command, *attempted, expected_code=1)
+        assert "no open replan obligation" in denied["error"]
+
+    deferred = (
+        *command, *binding, "--turn-instance-id", TURN, "--status", "deferred",
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+    )
+    pending = (
+        *command, *binding, "--turn-instance-id", TURN,
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+    )
+    for args in (deferred, (*deferred, "--dry-run"), pending):
+        rejected = call(*args, expected_code=1)
+        assert "must be runnable before creation" in rejected["error"]
+        assert rejected.get("replan_transition") is None
+    # Use the same operation id after denial to prove no non-runnable Todo
+    # was committed and no transition was recorded for either attempt.
+    accepted = call(*command, *binding, "--turn-instance-id", TURN,
+                    "--resume-when", "resume_at:2000-01-01T00:00:00Z")
+    assert accepted["settlement_identity"] == identity
+    assert accepted["replan_transition"]["outcome"] == "new_runnable_successor"
+    denied = call(*command, *binding, "--turn-instance-id", TURN, expected_code=1)
+    assert "no open replan obligation" in denied["error"]
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
+    assert saved["todo"]["replan_obligation_id"] == obligation
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

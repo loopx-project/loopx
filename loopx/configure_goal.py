@@ -709,7 +709,13 @@ def configure_goal(
         clear_todo_lifecycle_authority
     )
     supervised_agents = _clean_registered_agents(supervised_agents)
+    requested_scope_values = write_scope
     write_scope = normalize_goal_write_scope(write_scope, fold=False)
+    if replace_write_scope and requested_scope_values and not write_scope:
+        raise ValueError(
+            "--write-scope contained only empty or delimiter-only values; pass at "
+            "least one scope, or use --clear-write-scope to clear the write scope"
+        )
     issue_fix_reviewer_notification_config = _local_private_config_path(
         issue_fix_reviewer_notification_config,
         label="reviewer notification config",

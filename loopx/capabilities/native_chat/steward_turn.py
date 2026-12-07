@@ -209,6 +209,9 @@ class StewardTurnHost:
 
         goal_id = str(actor["goal_id"])
         goal = as_optional_dict(load_goal_from_registry(cast(Path, self.controller.registry_path), goal_id))
+        if goal is None and goal_id.startswith("steward-agent-") and binding is not None:
+            if self.managed.heal_disconnected_goal(str(saved["binding_id"]), binding=binding):
+                goal = as_optional_dict(load_goal_from_registry(cast(Path, self.controller.registry_path), goal_id))
         canonical_actor = as_optional_dict(as_mapping(selected.get("binding")).get("managed_actor"))
         monitor = (
             next(

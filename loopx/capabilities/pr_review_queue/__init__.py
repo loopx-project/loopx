@@ -16,6 +16,7 @@ _EXPORTS = {
     "build_review_execution_contract": "review_contract",
     "build_review_plan": "review_contract",
     "build_review_template": "review_contract",
+    "resolve_private_verify_tree_mount": "review_contract",
     "build_scheduling_policy": "scheduling",
     "DEFAULT_REVIEW_PRIORITY": "scheduling",
     "classify_scheduling_lane": "scheduling",

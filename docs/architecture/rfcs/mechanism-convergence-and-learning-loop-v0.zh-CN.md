@@ -287,6 +287,14 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
 
+**冻结版本的 Linux 覆盖。** 在
+[`d402bc22b7`](https://github.com/loopx-project/loopx/commit/d402bc22b761aad7d1e59d189b847e053b819ce3)，
+[原 Linux 任务](https://github.com/loopx-project/loopx/actions/runs/47184913271)收集了 44,321 项用例，
+其中 41,061 项有结果。[补充任务](https://github.com/loopx-project/loopx/actions/runs/47269218908)
+在 Linux x86_64、Python 3.11.18 下通过，补齐原任务缺少结果的 3,260 项。选中与报告的用例
+标识摘要一致，与原任务的结果没有重叠，全部收集用例现均有结果。这份验收记录适用于该
+冻结版本。后续版本和安装版 Workbench 的 Linux 组合验收仍开放。
+
 Core 和 Research 2.4.1 的实装组合在 File、SQLite 上均通过共用回归。卸载后，历史
 Turn 的原命令与新 Turn 捕获的命令均可分页读取同一 Goal 已确认和已反驳的证据。
 过时游标要求从首页重读，只有 Research 提供的写入被拒绝。重装同版后恢复汇总和
@@ -661,8 +669,16 @@ Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI �
 [原生双角色预览](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
 已接入 C1 内置 Codex 入口。两个角色沿用原 Turn 日志和 Host 尝试绑定，可按原作用域读回。
 独立校验、回执与扣额沿用原 Turn，失败或状态不明时保留原生观察供核对。CLI 接续候选已在
-有原始权威创建回执的 Goal 上验证新准入 Turn 复用原会话对。失去尝试后的自动重连、
-Workbench 安装版接入和完整成本对照仍待验证。
+有原始权威创建回执的 Goal 上验证新准入 Turn 复用原会话对。Workbench 本地构建安装同版
+Core 和 Workspace wheel 后，已在 File 和 SQLite 上接回原生 Controller。
+[C1 产品回归](controller-executor-unified-contract-v0.zh-CN.md#9-验证与验收)中，
+操作者在原 Worker 返回前提交五条补充。daemon 重启后仍按原顺序读回，后续 Controller
+决策采用补充要求，独立校验器验收了修订产物。失去尝试后的自动重连、发行版采用和完整成本对照
+仍待验证。
+
+Core 实装回归也能在 Controller 回应仍等待时读到原 Worker 返回。两种本地后端都先记录
+返回，再完成已接收的补充并评估原产物。这一轮验收操作者直接交流的边界。Router 修订转达
+仍需能执行工作的 Goal 配置和既有精确来源权限。目前精确 Source Session 配置只支持生命周期操作。
 
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)

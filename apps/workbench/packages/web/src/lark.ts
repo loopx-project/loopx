@@ -59,7 +59,15 @@ export function realtimeLine(realtime: LarkRealtime | undefined): { text: string
 const FILTER_REASONS = ['deleted', 'outside-watch-scope', 'not-a-request'] as const;
 
 /** Where a kept signal went, in words. */
-export function signalDestination({ outcome, reason, pending }: MatterSignal['disposition']): string {
+export function signalDestination(disposition: MatterSignal['disposition'], matterId?: string): string {
+  const { reason, pending, workerStates } = disposition;
+  let outcome = disposition.outcome;
+  if (matterId && workerStates?.length) {
+    const worker = workerStates.find(w => w.matterId === matterId);
+    if (worker) return t(`desk.signal.worker.${worker.state}`);
+    outcome = disposition.deliveries?.some(d => d.matterId === matterId) ? 'delivered' : 'router';
+  }
+  if (outcome === 'queued') return t('desk.signal.worker.queued');
   if (outcome === 'delivered') return t('desk.signal.delivered');
   if (outcome === 'unconfirmed') return t('desk.signal.unconfirmed');
   if (outcome === 'withdrawn') return t('desk.signal.withdrawn');

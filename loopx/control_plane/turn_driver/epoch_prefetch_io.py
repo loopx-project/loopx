@@ -7,6 +7,7 @@ integration remain owned by `quota/stage_then_swap.ts` and `epoch_prefetch.py`.
 """
 from __future__ import annotations
 
+import codecs
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ import signal
 import sqlite3
 import subprocess
 import time
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from .quiet_turn_store import (
     atomic_write_json as _atomic_write_json,
@@ -35,6 +36,7 @@ _MIN_HARD_WIRE_DRAIN_BYTES = 262_144
 class BoundedPrefetchRunResult(TypedDict):
     """Structured outcome of one bounded read-only prefetch command execution."""
 
+    executed: NotRequired[bool]
     exit_code: int | None
     timed_out: bool
     truncated: bool
@@ -65,14 +67,18 @@ def _normalize_json_object(value: object) -> dict[str, object] | None:
     return normalized
 
 
-def _utf8_prefix(data: bytes, max_bytes: int) -> tuple[str, bool]:
-    if len(data) <= max_bytes:
-        return data.decode("utf-8", errors="replace"), False
-    clipped = data[:max_bytes]
-    # Back off past any split UTF-8 continuation bytes so output stays valid text.
-    while clipped and (clipped[-1] & 0xC0) == 0x80:
-        clipped = clipped[:-1]
-    return clipped.decode("utf-8", errors="replace"), True
+def _utf8_prefix(data: bytes | bytearray, max_bytes: int, *, truncated: bool = False) -> tuple[str, bool]:
+    if len(data) > max_bytes:
+        data = data[:max_bytes]
+        truncated = True
+    # A byte cap may split a valid character. Replace incomplete input only at real EOF.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    text = decoder.decode(data, final=not truncated)
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, truncated
+    # Replacement characters can expand malformed bytes beyond the delivery limit.
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
 def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -106,18 +112,20 @@ def run_bounded_prefetch_subprocess(
     timed_out = False
     hard_overflow = False
 
-    process = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        shell=False,
-        cwd=str(cwd) if cwd is not None else None,
-        start_new_session=(os.name == "posix"),
-    )
-    assert process.stdout is not None and process.stderr is not None
-    selector = selectors.DefaultSelector()
+    process: subprocess.Popen[bytes] | None = None
+    selector: selectors.BaseSelector | None = None
     try:
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            shell=False,
+            cwd=str(cwd) if cwd is not None else None,
+            start_new_session=(os.name == "posix"),
+        )
+        assert process.stdout is not None and process.stderr is not None
+        selector = selectors.DefaultSelector()
         for pipe_stream, kind in ((process.stdout, "stdout"), (process.stderr, "stderr")):
             os.set_blocking(pipe_stream.fileno(), False)
             selector.register(pipe_stream, selectors.EVENT_READ, data=kind)
@@ -171,14 +179,34 @@ def run_bounded_prefetch_subprocess(
         else:
             process.wait()
             exit_code = None if timed_out else -1
+    except OSError as exc:
+        if process is None:
+            failure = "could not start"
+        else:
+            _terminate_process_group(process)
+            process.wait()
+            failure = "could not collect output"
+        return {
+            "executed": process is not None,
+            "exit_code": None,
+            "timed_out": timed_out,
+            "truncated": truncated,
+            "raw_bytes_read": raw_stdout_bytes,
+            "prefetched_output": "",
+            "latency_ms": max(0, int(round((time.monotonic() - start) * 1000))),
+            "error_observation": f"prefetch_command {failure} ({type(exc).__name__})",
+        }
     finally:
-        selector.close()
-        process.stdout.close()
-        process.stderr.close()
+        if selector is not None:
+            selector.close()
+        if process is not None:
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
 
     latency_ms = max(0, int(round((time.monotonic() - start) * 1000)))
-    output_text, utf8_truncated = _utf8_prefix(bytes(stdout_kept), max_output_bytes)
-    truncated = truncated or utf8_truncated
+    output_text, truncated = _utf8_prefix(stdout_kept, max_output_bytes, truncated=truncated)
     stderr_text = stderr_kept.decode("utf-8", errors="replace").strip()
     error_observation: str | None = None
     if timed_out:

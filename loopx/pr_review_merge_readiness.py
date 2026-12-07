@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from .capabilities.pr_review_queue.check_attempts import superseded_cancelled_github_urls
-from .capabilities.pr_review_queue.github_source import run_gh_json as _run_gh_json
+from .capabilities.pr_review_queue.github_source import (
+    GitHubPullRequestNotFoundError,
+    is_github_pull_request_not_found_error,
+    run_gh_json as _run_gh_json,
+)
 from .capabilities.pr_review_queue.merge_readiness import build_merge_readiness
 from .presentation.markdown import as_dict as _as_dict
 from .presentation.markdown import as_list as _as_list
@@ -102,10 +106,18 @@ def fetch_github_pull_request(
     )
     if wait_for_ci:
         fields += ",statusCheckRollup"
-    payload = _run_gh_json(
-        ["pr", "view", str(number), "--json", fields, "--repo", repo],
-        cwd=cwd,
-    )
+    try:
+        payload = _run_gh_json(
+            ["pr", "view", str(number), "--json", fields, "--repo", repo],
+            cwd=cwd,
+        )
+    except Exception as exc:
+        if is_github_pull_request_not_found_error(exc):
+            raise GitHubPullRequestNotFoundError(
+                repository=repo,
+                number=number,
+            ) from exc
+        raise
     if not isinstance(payload, dict) or payload.get("number") != number:
         raise RuntimeError("GitHub returned an invalid pull-request readback")
     if wait_for_ci:

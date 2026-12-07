@@ -95,7 +95,7 @@ def sqlite_restart_recommendation(
             "The stdio Effect runtime uses Node "
             f"{identity.get('node_version')} with SQLite "
             f"{identity.get('sqlite_version')}. Rerun this command on a PATH "
-            "with qualified Node 22.22.3 or newer to use SQLite authority."
+            f"with qualified Node {MINIMUM_NODE_VERSION_TEXT} or newer to use SQLite authority."
         )
     # The File path is ready but the SQLite authority lane is not: the serving
     # runtime keeps its own Node, so installing Node alone would not repair it.
@@ -103,7 +103,7 @@ def sqlite_restart_recommendation(
         "The managed Effect runtime serving this revision runs Node "
         f"{identity.get('node_version')} with SQLite "
         f"{identity.get('sqlite_version')}, which lacks the WAL-reset fix. "
-        "Install the qualified Node 22.22.3 runtime and run "
+        f"Install the qualified Node {MINIMUM_NODE_VERSION_TEXT} runtime and run "
         "`loopx doctor --restart-runtime` so the next request starts a new "
         "runtime; the SQLite authority lane stays unavailable until then."
     )

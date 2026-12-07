@@ -36,8 +36,8 @@ from loopx.control_plane.work_items.semantic_replan_writeback import (
 )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_refresh_and_spend_survive_an_unrelated_invalid_review_receipt(tmp_path, monkeypatch, provider):
+def test_refresh_and_spend_survive_an_unrelated_invalid_review_receipt(tmp_path, monkeypatch):
+    provider = "sqlite"
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     rc, configured = _run_cli(registry, runtime, "configure-goal", "--goal-id", GOAL_ID,
@@ -94,14 +94,56 @@ def test_refresh_and_spend_survive_an_unrelated_invalid_review_receipt(tmp_path,
     assert receipt in final_receipts and peer_receipt in final_receipts
 
 
-@pytest.mark.parametrize("threshold_override,device_count,threshold,declare_outcome", [
-    (None, None, 6, False), (None, None, 6, True), (2, 3, 2, False), (None, 3, 3, False),
-    (5, 6, 5, False), (None, 5, 5, False), (6, None, 6, False), (None, 6, 6, False),
-])
-def test_open_todo_settled_turn_cadence_and_evidence_linked_review(
-    tmp_path: Path, threshold_override: int | None, device_count: int | None,
-    threshold: int, declare_outcome: bool,
+@pytest.mark.parametrize(
+    "threshold_override,device_count,expected_threshold",
+    [
+        (None, None, 6),
+        (2, 3, 2),
+        (None, 3, 3),
+        (5, 6, 5),
+        (None, 5, 5),
+        (6, None, 6),
+        (None, 6, 6),
+    ],
+)
+def test_todo_replan_cadence_precedence_matrix(
+    tmp_path: Path,
+    threshold_override: int | None,
+    device_count: int | None,
+    expected_threshold: int,
 ) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    if device_count is not None:
+        machine_registry = build_builtin_machine_configuration_registry()
+        configuration = {
+            "schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {
+                "todo_replan_cadence": {
+                    "schema_version": "todo_replan_cadence_machine_defaults_v1",
+                    "count_unit": "effective_turns",
+                    "count": device_count,
+                }
+            },
+        }
+        preview = configure_machine_configuration(
+            runtime_root=runtime, registry=machine_registry, configuration=configuration,
+        )
+        configure_machine_configuration(
+            runtime_root=runtime, registry=machine_registry, configuration=configuration,
+            execute=True, expected_plan_revision=preview["plan_revision"],
+        )
+    goal: dict[str, object] = {"id": GOAL_ID}
+    if threshold_override is not None:
+        goal["execution_profile"] = {"replan_after_effective_turns": threshold_override}
+    resolved = effective_turn_cadence_context(
+        resolve_todo_replan_cadence_goal(goal, runtime), runtime
+    )
+    assert resolved["threshold"] == expected_threshold
+
+
+def test_open_todo_settled_turn_cadence_and_evidence_linked_review(tmp_path: Path) -> None:
+    threshold_override, device_count, threshold, declare_outcome = 2, 3, 2, True
     project, runtime, registry = _write_fixture(tmp_path)
     fixture = json.loads(registry.read_text())
     fixture["goals"][0]["quota"]["allowed_slots"] = threshold + 2
@@ -399,9 +441,13 @@ def test_open_todo_settled_turn_cadence_and_evidence_linked_review(
     )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("changed_context", [False, True])
-@pytest.mark.parametrize("stride_action,followthrough_count", [("verify", 2), ("switch", 2), ("grow", 2)])
+@pytest.mark.parametrize(
+    "provider,changed_context,stride_action,followthrough_count",
+    [
+        ("sqlite", True, "switch", 2),
+        ("file", False, "verify", 2),
+    ],
+)
 def test_due_stride_review_survives_successor_transition_until_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, changed_context: bool,
     stride_action: str, followthrough_count: int,

@@ -100,20 +100,7 @@ def test_real_turn_host_stdin_carries_anti_entropy_guidance(tmp_path: Path) -> N
     assert added.returncode == 0, added.stdout + added.stderr
     assert json.loads(added.stdout)["status"] == "applied"
 
-    capture = tmp_path / "host_capture.txt"
-    fake_codex = tmp_path / "codex"
-    fake_codex.write_text(
-        "#!/bin/sh\n"
-        "{\n"
-        "  echo '=== ARGV ==='\n"
-        "  printf '%s\\n' \"$@\"\n"
-        "  echo '=== STDIN ==='\n"
-        "  cat\n"
-        f'}} > "{capture}"\n'
-        "exit 9\n",
-        encoding="utf-8",
-    )
-    fake_codex.chmod(0o755)
+    capture, fake_codex = _make_capture_host(tmp_path)
 
     turn = _run_cli(
         registry,
@@ -210,14 +197,38 @@ def _make_capture_host(tmp_path: Path) -> tuple[Path, Path]:
     capture = tmp_path / "host_capture.txt"
     fake_codex = tmp_path / "codex"
     fake_codex.write_text(
-        "#!/bin/sh\n"
-        "{\n"
-        "  echo '=== ARGV ==='\n"
-        "  printf '%s\\n' \"$@\"\n"
-        "  echo '=== STDIN ==='\n"
-        "  cat\n"
-        f'}} > "{capture}"\n'
-        "exit 9\n",
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "if '--version' in args:\n"
+        "    print('codex-cli 0.169.1', flush=True)\n"
+        "    raise SystemExit(0)\n"
+        "if 'app-server' in args and '--help' in args:\n"
+        "    print('Usage: codex app-server [OPTIONS]', flush=True)\n"
+        "    raise SystemExit(0)\n"
+        "def _send(payload):\n"
+        "    sys.stdout.write(json.dumps(payload) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "thread_id = 'capture-session-1'\n"
+        "for raw in sys.stdin:\n"
+        "    line = raw.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    msg = json.loads(line)\n"
+        "    method, req_id, params = msg.get('method'), msg.get('id'), msg.get('params') or {}\n"
+        "    if method == 'initialize':\n"
+        "        _send({'id': req_id, 'result': {'userAgent': 'codex-cli/0.169.1'}})\n"
+        "    elif method in ('thread/start', 'thread/resume'):\n"
+        "        thread_id = params.get('threadId') or thread_id\n"
+        "        _send({'id': req_id, 'result': {'thread': {'id': thread_id, 'cwd': params.get('cwd') or os.getcwd(), 'turns': []}, 'model': params.get('model') or 'fixture-model', 'approvalPolicy': 'never', 'sandbox': {'type': 'readOnly'}}})\n"
+        "    elif method == 'turn/start':\n"
+        "        prompt = ''.join(p.get('text', '') for p in (params.get('input') or []) if isinstance(p, dict))\n"
+        f"        pathlib.Path({str(capture)!r}).write_text('=== ARGV ===\\n' + '\\n'.join(args) + '\\n=== STDIN ===\\n' + prompt, encoding='utf-8')\n"
+        "        _send({'id': req_id, 'result': {'turn': {'id': 'turn-1', 'status': 'inProgress', 'items': [], 'error': None}}})\n"
+        "        _send({'method': 'turn/started', 'params': {'threadId': thread_id, 'turn': {'id': 'turn-1', 'status': 'inProgress', 'items': [], 'error': None}}})\n"
+        "        _send({'method': 'turn/completed', 'params': {'threadId': thread_id, 'turn': {'id': 'turn-1', 'status': 'failed', 'items': [], 'error': {'message': 'capture-only failure', 'codexErrorInfo': 'unknown_provider_failure'}}}})\n"
+        "    elif req_id is not None:\n"
+        "        _send({'id': req_id, 'result': {}})\n",
         encoding="utf-8",
     )
     fake_codex.chmod(0o755)

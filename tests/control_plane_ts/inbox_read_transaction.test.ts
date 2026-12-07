@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import test from "node:test";
-import {mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
+import {existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
+import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
+import {peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -80,6 +83,100 @@ for (const profile of ["legacy", "exact"] as const) {
     assert.equal((repeated.context as JsonObject).read_complete, false);
   });
 }
+
+test("recording an Inbox read cannot recreate a missing SQLite mailbox", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+
+  await assert.rejects(f.call("receiver_read"),
+    {code: "io_failure", kind: "io_permanent", message: /Peer mailbox database cannot be opened/});
+  assert.deepEqual(readdirSync(mailbox), []);
+  assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1"]);
+});
+
+test("a provisioned Inbox fails when its whole SQLite directory is missing", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  writeFileSync(join(f.base, "peer-mailbox-v1.initialized"), "SQLite peer mailbox initialized\n");
+
+  for (const operation of ["turn_start", "receiver_read"] as const) {
+    await assert.rejects(f.call(operation), {
+      code: "io_failure", kind: "io_permanent", message: /Restore the existing database/,
+    });
+  }
+  assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1.initialized"]);
+});
+
+test("a read-only Inbox restores the committed view after a writer exits with a hot journal", async t => {
+  const f = fixture(t), original = f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const filename = join(mailbox, "messages.sqlite3");
+  const seed = new DatabaseSync(filename);
+  try {
+    seed.exec(`CREATE TABLE requests (request_id TEXT, receiver_scope TEXT, body TEXT,
+                                   receiver_override TEXT, delivered_at TEXT);
+      CREATE TABLE crash_pages (body BLOB);
+      WITH RECURSIVE pages(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM pages WHERE i < 120)
+        INSERT INTO crash_pages SELECT zeroblob(12000) FROM pages;`);
+    seed.prepare("INSERT INTO requests VALUES (?, ?, ?, NULL, NULL)").run(
+      original.request_id, targets.exact, JSON.stringify(original));
+  } finally { seed.close(); }
+
+  const writer = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import {DatabaseSync} from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA cache_size=6; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;");
+    db.exec("UPDATE requests SET body='{}'; UPDATE crash_pages SET body=randomblob(12000);");
+    process.exit(17);
+  `, filename], {encoding: "utf8", timeout: 15_000});
+  assert.equal(writer.status, 17, writer.stderr);
+  const ordinaryReader = new DatabaseSync(filename, {readOnly: true});
+  try {
+    assert.throws(() => ordinaryReader.prepare("PRAGMA user_version").get(), {errcode: 776});
+  } finally { ordinaryReader.close(); }
+
+  const entry = join(f.folder, original.request_id + ".json");
+  const restored = await withPeerMailbox(f.base, false, async () => {
+    assert.throws(() => updatePeerReceiver(entry, {}), /readonly/);
+    return peerMessage(entry);
+  });
+  assert.deepEqual(restored, original);
+  assert.equal(existsSync(filename + "-journal"), false);
+});
+
+test("an inaccessible SQLite journal reports storage recovery for the existing mailbox", async t => {
+  const f = fixture(t), original = f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const filename = join(mailbox, "messages.sqlite3");
+  const seed = new DatabaseSync(filename);
+  try {
+    seed.exec("CREATE TABLE requests (request_id TEXT, receiver_scope TEXT, receiver_override TEXT)");
+    seed.prepare("INSERT INTO requests VALUES (?, ?, NULL)").run(original.request_id, targets.exact);
+  } finally { seed.close(); }
+
+  const journal = filename + "-journal";
+  mkdirSync(journal);
+  const entry = join(f.folder, original.request_id + ".json");
+  const updated = {...original, message: "Inspect the revised artifact."};
+  const record = () => withPeerMailbox(f.base, true, async () => updatePeerReceiver(entry, updated));
+  await assert.rejects(record(), {
+    code: "io_failure", kind: "io_permanent", message: /Check disk space and storage access/,
+  });
+  rmSync(journal, {recursive: true});
+
+  const readback = new DatabaseSync(filename, {readOnly: true});
+  try {
+    const stored = () => readback.prepare("SELECT receiver_override FROM requests WHERE request_id=?")
+      .get(original.request_id)?.receiver_override;
+    assert.equal(stored(), null);
+    await record();
+    assert.equal(stored(), JSON.stringify(updated));
+  } finally { readback.close(); }
+});
 
 test("a later damaged entry cannot block the complete current page", async t => {
   const f = fixture(t);
@@ -447,4 +544,62 @@ test("terminal attention page reports unreadable sent requests even without a co
   assert.equal(attention.next_cursor, null);
   assert.equal(attention.unavailable_count, 1);
   assert.deepEqual(sourceBytes(operations), before);
+});
+
+test("reconciliation ages use the first open instant and preserve a backward or missing clock", async t => {
+  const f = fixture(t);
+  const row = f.publish(1);
+  const folder = join(f.base, "replies", row.request_id);
+  mkdirSync(folder, {recursive: true});
+  writeFileSync(join(folder, "conclusion.json"), JSON.stringify({...row, phase: "conclusion"}));
+  const path = join(folder, "conclusion.delivery.json");
+  const start = "2026-10-19T00:00:00.000001Z";
+  writeFileSync(path, JSON.stringify({status: "explicit_unverified", unverified_since: start}));
+  for (const [clock, age, due] of [
+    ["00:00:00.000000", null, null], ["00:01:00.000000", 59, false], ["00:01:00.000001", 60, true],
+  ] as const) {
+    const report = await f.call("reconciliation", {offset: 0, limit: 1, escalate_after_seconds: 60,
+      observed_at: "2026-10-19T" + clock + "Z"});
+    const [item] = report.rows as JsonObject[];
+    assert.equal(item.age_seconds, age);
+    assert.equal(item.escalation_due, due);
+    assert.equal(item.unverified_since, start);
+  }
+  for (const corrupt of [{}, {status: {nested: "unsafe"}}, {status: "delivered", goal_ref: {goal_id: "other"}},
+    {status: "verification_required", attempt: {message_ref: "untrusted"}}]) {
+    writeFileSync(path, JSON.stringify(corrupt));
+    const report = await f.call("reconciliation", {offset: 0, limit: 1});
+    const [item] = report.rows as JsonObject[];
+    assert.equal(item.mode, "manual");
+    assert.equal(item.reason, "delivery_state_unreadable");
+    assert.equal(item.age_seconds, null);
+    assert.equal(item.attempt_evidence, null);
+  }
+});
+
+test("reconciliation includes historical admissions with unknown dispatch and age", async t => {
+  const f = fixture(t);
+  const paths: string[] = [];
+  for (const [index, fields] of [[1, {}], [2, {dispatch_started: false}]] as const) {
+    const row = f.publish(index);
+    const folder = join(f.base, "replies", row.request_id);
+    mkdirSync(folder, {recursive: true});
+    writeFileSync(join(folder, "conclusion.json"), JSON.stringify({...row, phase: "conclusion"}));
+    const path = join(folder, "conclusion.delivery.json");
+    writeFileSync(path, JSON.stringify({status: "admitted", goal_ref: ref, admission: {token: "retained", ...fields}}));
+    paths.push(path);
+  }
+  const before = paths.map(path => readFileSync(path));
+  const report = await f.call("reconciliation", {offset: 0, limit: 2, escalate_after_seconds: 60});
+  assert.equal(report.scan_complete, true);
+  assert.equal(report.open_count, 1);
+  assert.equal(report.unknown_age_count, 1);
+  const [item] = report.rows as JsonObject[];
+  assert.equal((report.rows as JsonObject[]).length, 1);
+  assert.equal(item.request_id, f.row(1).request_id);
+  assert.equal(item.mode, "automatic_check");
+  assert.equal(item.unverified_since, null);
+  assert.equal(item.age_seconds, null);
+  assert.equal(item.escalation_due, null);
+  assert.deepEqual(paths.map(path => readFileSync(path)), before);
 });

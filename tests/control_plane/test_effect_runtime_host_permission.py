@@ -188,7 +188,13 @@ def test_failed_guard_keeps_host_recovery_without_runtime_presentation(
     assert registry.read_text() == "{}"
 
 
-def test_permission_error_after_send_remains_ambiguous(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(("method", "guidance"), [
+    ("todo.complete", "Read its exact durable receipt"),
+    ("capabilities.pr_review.configuration", "this configuration calculation writes no durable receipt"),
+    ("explore.configuration.plan", "this configuration calculation writes no durable receipt"),
+    ("capabilities.pr_review.future", "Read its exact durable receipt"),
+])
+def test_permission_error_after_send_remains_ambiguous(tmp_path: Path, monkeypatch, method, guidance) -> None:
     _locator(tmp_path, monkeypatch)
     sends: list[bytes] = []
 
@@ -208,7 +214,8 @@ def test_permission_error_after_send_remains_ambiguous(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(effect_runtime.socket, "create_connection", lambda *_a, **_k: Connection())
     with pytest.raises(effect_runtime.EffectRuntimeResponseAmbiguous) as raised:
-        effect_runtime.effect_runtime_request("todo.complete", {})
+        effect_runtime.effect_runtime_request(method, {})
+    assert guidance in str(raised.value)
     assert raised.value.diagnostic_code == "runtime_response_ambiguous"
     assert len(sends) == 1
 
@@ -318,7 +325,7 @@ def test_readiness_preserves_locator_permission_diagnostic_and_recovery(
     tmp_path: Path, monkeypatch, deep: bool,
 ) -> None:
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path)
-    monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: NodeProbe(NodeProbeOutcome.READY, "node", "24.0.0"))
+    monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: NodeProbe(NodeProbeOutcome.READY, "node", "24.21.0"))
     locator = effect_runtime._runtime_info_path(effect_runtime._runtime_fingerprint())
     original = Path.read_text
 
@@ -402,7 +409,7 @@ def test_deep_readiness_connection_denial_keeps_host_recovery(
     tmp_path: Path, monkeypatch,
 ) -> None:
     _locator(tmp_path, monkeypatch)
-    monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: NodeProbe(NodeProbeOutcome.READY, "node", "24.0.0"))
+    monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: NodeProbe(NodeProbeOutcome.READY, "node", "24.21.0"))
 
     def denied(*_args, **_kwargs):
         raise PermissionError(errno.EPERM, "private connection details")

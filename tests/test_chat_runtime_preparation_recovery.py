@@ -448,3 +448,179 @@ def test_pending_delivery_paths_orders_mixed_clocks_fallback_and_untimed(
     })
     ordered_fb = transport.pending_delivery_paths()
     assert ordered_fb.index(untimed) < ordered_fb.index(fb_older) < ordered_fb.index(fb_newer)
+
+
+def test_antigravity_active_cascade_resume_failed_with_image_attachment_does_not_promise_auto_replay(
+    steward, language_server, monkeypatch,  # noqa: F811
+):
+    """Attachment-bearing pre-dispatch resume_failed must match Core's noAttachments gate."""
+    from test_lark_private_images import image_runner
+    from loopx.capabilities.steward_executor import (
+        STEWARD_EXECUTOR_SCHEMA,
+        effective_steward_executor_defaults,
+    )
+
+    store, runtime, provider, transport, binding, _capture, _workspace = steward
+    transport.runner = image_runner(provider)
+    defaults = effective_steward_executor_defaults({
+        "schema_version": "loopx_machine_configuration_v0",
+        "namespaces": {"steward_executor": {
+            "schema_version": STEWARD_EXECUTOR_SCHEMA,
+            "selection_policy": "preferred",
+            "executor_endpoint": "antigravity",
+            "eligible_endpoints": [],
+            "executor_model": "gemini-4-argon-high",
+            "executor_reasoning_effort": "high",
+        }},
+    })
+    monkeypatch.setattr(runtime, "steward_executor_defaults", lambda: defaults)
+    transport.bindings.configure(
+        transport_ref="steward-app",
+        project_ref=binding["project_ref"],
+        executor_endpoint_id="antigravity",
+        context_kind="steward",
+    )
+
+    assert transport.admit("steward-app", provider.event("steward-app", "warmup-img", "Warm up cascade"))["status"] == "durably_accepted"
+    warmup = transport.core.pending()[0]
+    assert finish(runtime, warmup)["status"] == "completed"
+    assert transport.reconcile() >= 1
+
+    # Simulate an active orphaned cascade receiving a p2p message carrying an image attachment.
+    language_server["mode"] = "running"
+    language_server["active"] = True
+    img_event = provider.event(
+        "steward-app",
+        "active-img-msg",
+        "Explain this screenshot\n![Image](img_example)",
+        kind="post",
+    )
+    monkeypatch.setattr(
+        "loopx.extensions.lark.private_topic_lanes._antigravity_cascade_running",
+        lambda _cid: False,
+    )
+    assert transport.admit("steward-app", img_event)["status"] == "durably_accepted"
+    row = next(item for item in transport.core.pending() if item["request_ref"] != warmup["request_ref"])
+    assert row.get("attachments")
+    failed = finish(runtime, row)
+    assert failed["status"] == "failed" and failed["error_code"] == "resume_failed"
+    assert transport.reconcile() >= 1
+
+    saved_record = _read_json(transport.root / f"{row['request_ref']}.json")
+    terminal_text = saved_record["deliveries"]["terminal"]["text"]
+    assert "原 Antigravity 会话仍在处理其他任务，本次未能注入" in terminal_text
+    assert "原队列会自动按顺序接续回复" not in terminal_text
+
+    # Core's noAttachments gate rejects auto-recovery even after cascade becomes IDLE.
+    advance_recovery_clock(monkeypatch)
+    language_server["active"] = False
+    language_server["mode"] = "complete"
+    assert transport.core.context_recovery_candidate(row["request_ref"]) is False
+    transport.reconcile_request(transport.root / f"{row['request_ref']}.json")
+    assert transport.core.read_request(row["request_ref"])["turn_id"] == failed["turn_id"]
+
+
+def test_antigravity_active_cascade_resume_failed_exhausted_attempt_does_not_promise_auto_replay(
+    steward, language_server, monkeypatch,  # noqa: F811
+):
+    """Exhausted attempt-3 pre-dispatch resume_failed must not promise further auto-replay."""
+    from datetime import datetime, timedelta
+    import loopx.capabilities.native_chat.external_conversations as external
+    from loopx.capabilities.steward_executor import (
+        STEWARD_EXECUTOR_SCHEMA,
+        effective_steward_executor_defaults,
+    )
+
+    store, runtime, provider, transport, binding, _capture, _workspace = steward
+    defaults = effective_steward_executor_defaults({
+        "schema_version": "loopx_machine_configuration_v0",
+        "namespaces": {"steward_executor": {
+            "schema_version": STEWARD_EXECUTOR_SCHEMA,
+            "selection_policy": "preferred",
+            "executor_endpoint": "antigravity",
+            "eligible_endpoints": [],
+            "executor_model": "gemini-4-argon-high",
+            "executor_reasoning_effort": "high",
+        }},
+    })
+    monkeypatch.setattr(runtime, "steward_executor_defaults", lambda: defaults)
+    transport.bindings.configure(
+        transport_ref="steward-app",
+        project_ref=binding["project_ref"],
+        executor_endpoint_id="antigravity",
+        context_kind="steward",
+    )
+
+    assert transport.admit("steward-app", provider.event("steward-app", "warmup-cap", "Warm up cascade"))["status"] == "durably_accepted"
+    warmup = transport.core.pending()[0]
+    assert finish(runtime, warmup)["status"] == "completed"
+    assert transport.reconcile() >= 1
+
+    language_server["mode"] = "running"
+    language_server["active"] = True
+    monkeypatch.setattr(
+        "loopx.extensions.lark.private_topic_lanes._antigravity_cascade_running",
+        lambda _cid: False,
+    )
+    assert transport.admit("steward-app", provider.event("steward-app", "active-cap-msg", "Retry after 3 attempts"))["status"] == "durably_accepted"
+    row = next(item for item in transport.core.pending() if item["request_ref"] != warmup["request_ref"])
+    request_ref = row["request_ref"]
+    record_path = transport.root / f"{request_ref}.json"
+
+    # Initial failure (attempt 0) is still within the 3-attempt recovery budget.
+    failed = finish(runtime, row)
+    assert failed["status"] == "failed" and failed["error_code"] == "resume_failed"
+    assert transport.reconcile() >= 1
+    assert "原队列会自动按顺序接续回复" in _read_json(record_path)["deliveries"]["terminal"]["text"]
+
+    # Drive real recovery attempts 1, 2, and 3: cascade is idle at admission then busy at dispatch.
+    real_enqueue = runtime.enqueue_turn
+
+    def enqueue_then_busy(**kwargs):
+        language_server["active"] = True
+        language_server["mode"] = "running"
+        return real_enqueue(**kwargs)
+
+    monkeypatch.setattr(runtime, "enqueue_turn", enqueue_then_busy)
+    real_now = datetime.now
+    for expected_attempt in (1, 2, 3):
+        offset_minutes = expected_attempt * 10
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None, _mins=offset_minutes):
+                return real_now(tz) + timedelta(minutes=_mins)
+
+        monkeypatch.setattr(external, "datetime", Clock)
+        language_server["active"] = False
+        language_server["mode"] = "complete"
+        transport._context_recovery_probe_at.clear()
+        transport._context_recovery_noop_backoff.clear()
+        transport.reconcile_request(record_path)
+        current = transport.core.read_request(request_ref)
+        assert current["context_recovery"]["preparation_attempt"] == expected_attempt
+        attempt_failed = finish(runtime, current)
+        assert attempt_failed["status"] == "failed" and attempt_failed["error_code"] == "resume_failed"
+        transport.reconcile_request(record_path)
+        saved_after = _read_json(record_path)
+        latest_key = next(
+            key for key in reversed(list(saved_after["deliveries"]))
+            if key.startswith("terminal.recovery.")
+        )
+        latest_text = saved_after["deliveries"][latest_key]["text"]
+        if expected_attempt < 3:
+            assert "原队列会自动按顺序接续回复" in latest_text
+        else:
+            assert "原 Antigravity 会话仍在处理其他任务，本次未能注入" in latest_text
+            assert "原队列会自动按顺序接续回复" not in latest_text
+
+    # Core also refuses a 4th recovery attempt even when idle and after advancing the clock.
+    class LaterClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_now(tz) + timedelta(minutes=60)
+
+    monkeypatch.setattr(external, "datetime", LaterClock)
+    language_server["active"] = False
+    language_server["mode"] = "complete"
+    assert transport.core.context_recovery_candidate(request_ref) is False

@@ -129,7 +129,7 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS = 45.0
 CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS = 15.0
 _RUNTIME_SOURCE_SUFFIXES = frozenset({".json", ".ts"})
-_RUNTIME_SOURCE_PATHS = frozenset({"runtime/private_permissions.py"})
+_RUNTIME_SOURCE_PATHS = frozenset({"runtime/private_permissions.py", "measure-worker.cjs"})
 _RuntimeSourceSnapshot: TypeAlias = tuple[tuple[str, int, int, int], ...]
 _SOURCE_DIGEST_SCHEMA_VERSION = "loopx_effect_runtime_source_digest_v1"
 _SOURCE_DIGEST_MAX_BYTES = 4096
@@ -270,12 +270,13 @@ def _scan_runtime_source_snapshot(root: Path) -> _RuntimeSourceSnapshot:
             except OSError:
                 continue
             if is_dir:
-                if name != "__pycache__":
+                if name not in {"__pycache__", "node_modules"}:
                     stack.append((entry.path, f"{relative_prefix}{name}/"))
                 continue
             relative = f"{relative_prefix}{name}"
             dot = name.rfind(".")
-            if (dot <= 0 or name[dot:] not in suffixes) and relative not in exact_paths:
+            is_meter_module = name.endswith(".js") and relative_prefix.startswith("meter_assets/cjs/")
+            if (dot <= 0 or name[dot:] not in suffixes) and relative not in exact_paths and not is_meter_module:
                 continue
             if use_path_stat:
                 source = Path(directory, name)

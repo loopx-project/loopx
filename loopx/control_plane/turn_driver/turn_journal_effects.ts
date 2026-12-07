@@ -280,6 +280,32 @@ function requireSourceAdmission(
   };
 }
 
+function requireNativeRoleCallTransition(
+  previousObservation: JsonObject, nextObservation: JsonObject, previous: JournalState, next: JournalState,
+): void {
+  const before = asObject(previousObservation.native_calls);
+  const after = asObject(nextObservation.native_calls);
+  for (const role of ["controller", "worker"]) {
+    const prior = asObject(before[role]), incoming = asObject(after[role]);
+    if (prior.sequence === incoming.sequence && prior.input_sha256 === incoming.input_sha256
+        && prior.returned === incoming.returned) continue;
+    if (previous.status !== "in_progress" || next.status !== "in_progress"
+        || previous.completedPhases.length !== 0 || next.completedPhases.length !== 0) {
+      conflict("Native role calls can only advance before the original Host result");
+    }
+    const recordedReturn = incoming.sequence === prior.sequence && incoming.input_sha256 === prior.input_sha256
+      && prior.returned === false && incoming.returned === true;
+    const newCall = incoming.returned === false && (prior.sequence === undefined
+      ? incoming.sequence === 1
+      : typeof prior.sequence === "number" && prior.returned === true && incoming.sequence === prior.sequence + 1);
+    if (!recordedReturn && !newCall) conflict("Native role call cannot replace or skip the original dispatch");
+    if (newCall && !(role === "controller" && incoming.sequence === 1)
+      && asObject(before[role === "controller" ? "worker" : "controller"]).returned !== true) {
+      conflict("Native role calls require the previous role's durable return");
+    }
+  }
+}
+
 function requireJournalTransition(
   existing: JsonObject,
   incoming: JsonObject,
@@ -293,6 +319,7 @@ function requireJournalTransition(
   }
   const previousObservation = asObject(existing.codex_role_observation);
   const nextObservation = asObject(incoming.codex_role_observation);
+  requireNativeRoleCallTransition(previousObservation, nextObservation, previous, next);
   const previousRoles = asObject(previousObservation.sessions);
   const nextRoles = asObject(nextObservation.sessions);
   if (Object.entries(previousRoles).some(([role, id]) => nextRoles[role] !== id)) {
@@ -438,7 +465,8 @@ export async function commitTurnJournal(
       }
       if (existing === null && (
         incomingState.status !== "in_progress" ||
-        incomingState.completedPhases.length !== 0
+        incomingState.completedPhases.length !== 0 ||
+        Object.hasOwn(asObject(journal.codex_role_observation), "native_calls")
       )) {
         conflict("A new Turn journal must begin in progress with no completed phases");
       }

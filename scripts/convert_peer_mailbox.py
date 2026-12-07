@@ -11,13 +11,26 @@ import re
 import shutil
 import sqlite3
 import tempfile
-from contextlib import closing
 from pathlib import Path
 
 from loopx.control_plane.collaboration import peer_mailbox
 from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, _write_file
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.runtime.document_io import fsync_state_directory
+from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+
+def _validate_database(db: sqlite3.Connection) -> None:
+    tables = db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('requests', 'results')"
+    ).fetchall()
+    if len(tables) != 2:
+        raise ValueError("SQLite snapshot is missing the peer mailbox tables")
+    if (
+        db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",)
+        or db.execute("PRAGMA foreign_key_check").fetchone()
+    ):
+        raise ValueError("SQLite mailbox integrity check failed")
 
 
 def _record(path: Path) -> dict:
@@ -53,6 +66,7 @@ def _addresses(owner: Path, sender: str, operation: str, row: dict):
 def _import(owner: Path) -> tuple[int, int]:
     from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
 
+    peer_mailbox._database(owner)  # Reject an incomplete snapshot before importing File records.
     count = results = 0
     verified_routes: set[str] = set()
     original_recipients: dict[str, dict] = {}
@@ -136,17 +150,20 @@ def _import(owner: Path) -> tuple[int, int]:
         operation = old_lock.name.removesuffix(".lock.lock")
         if old_lock.is_file() and all(BARE_SHA256_PATTERN.fullmatch(k) for k in (old_lock.parent.name, operation)):
             old_lock.unlink()
+    database = peer_mailbox._database(owner)
+    if database is not None:
+        with peer_mailbox._connection(database) as db:
+            _validate_database(db)
     return count, results
 
 
 def _export(owner: Path) -> tuple[int, int]:
-    database = owner / peer_mailbox.DATABASE
-    if not database.parent.exists():
+    database = peer_mailbox._database(owner)
+    if database is None:
         return 0, 0
     count = results = 0
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone():
-            raise ValueError("SQLite mailbox integrity check failed")
+    with peer_mailbox._connection(database) as db:
+        _validate_database(db)
         for sender, key, rid, body in db.execute("SELECT sender_scope, operation, request_id, body FROM requests"):
             row = json.loads(body)
             if row.get("request_id") != rid:
@@ -173,15 +190,18 @@ def _export(owner: Path) -> tuple[int, int]:
             count += 1
     database.unlink()
     database.parent.rmdir()  # Unexpected files block publication of the staging copy.
+    (owner / peer_mailbox.PROVISIONED).unlink(missing_ok=True)
     return count, results
 
 
 def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
     if backend not in {"sqlite", "file"}:
         raise ValueError("unknown mailbox backend")
-    source, output = source.resolve(strict=True), output.absolute()
+    source = windows_extended_path(source).resolve(strict=True)
+    output = windows_extended_path(output.absolute())
     if not source.is_dir() or output.exists() or output.is_symlink() or output.resolve().is_relative_to(source):
         raise ValueError("select a cold source directory and an unused destination outside it")
+    source = windows_extended_path(source)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         stage = Path(temp) / "manager-context"
         shutil.copytree(source, stage, symlinks=True)

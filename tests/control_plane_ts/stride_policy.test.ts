@@ -381,6 +381,25 @@ test("Explore evidence and previous adoption are bound without inferring gain or
     considered_refs: [], reason: "Source unavailable; no applicability or utility inference."}})[0]!;
   assert.equal(strideReviewMismatch(unknown, {explore_basis: unavailable}), null);
   assert.match(String(strideReviewMismatch(decision, {explore_basis: unavailable})), /undelivered|revision/);
+  for (const disposition of ["no_applicable_evidence", "unavailable"] as const) {
+    const emptyExplore = normalizeStrideDecision({...proposal, explore_review: {revision: null, disposition,
+      considered_refs: [], reason: "No Explore sources were delivered."}})[0]!;
+    assert.equal(strideReviewMismatch(emptyExplore, {}), null, disposition);
+    const qualified = projectReplanSemantics({
+      operation: "qualify",
+      obligation: {
+        obligation_id: proposal.reference_obligation_id,
+        triggers: [{kind: "periodic_review_due"}],
+        replan_context: {stride_strategy: "evidence_conditioned_v1", context_id: contextId},
+      },
+      agent_vision: buildVisionCheckpoint({...request, agent_vision_packet: {...packet, stride_decision: emptyExplore}}).agent_vision,
+    });
+    assert.equal(qualified.accepted, true, disposition);
+  }
+  const deferredWithoutBasis = normalizeStrideDecision({...proposal, explore_review: {revision: null, disposition: "deferred",
+    considered_refs: [], reason: "Deferred without delivered basis."}})[0]!;
+  assert.match(String(strideReviewMismatch(deferredWithoutBasis, {})), /delivered scoped basis/);
+  assert.match(String(strideReviewMismatch({...decision, previous_review: undefined}, {})), /delivered scoped basis/);
 });
 
 test("recorded fixed-vector decisions remain readable but cannot be newly authored", async () => {
@@ -513,4 +532,9 @@ test("all decision codecs reject non-string reference identities without coercio
     assert.throws(() => normalizeStrideDecision({...proposal, previous_review: {...previous, reference_decision_ref: wrap(previous.reference_decision_ref)}}), /string/);
     assert.throws(() => normalizeStrideDecision({...proposal, explore_review: {...explore, revision: wrap(explore.revision)}}), /string/);
   }
+  const initialContract = strideControlContract({stride_strategy: "evidence_conditioned_v1", context_id: contextId}, proposal.reference_obligation_id)!;
+  assert.equal(initialContract.previous_decision_ref, null);
+  assert.equal(initialContract.explore_basis, null);
+  assert.match(String(initialContract.rule), /Omit previous_review when stride_control\.previous_decision_ref is null/);
+  assert.match(String(initialContract.rule), /When stride_control\.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable/);
 });

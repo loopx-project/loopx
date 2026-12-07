@@ -47,6 +47,7 @@ from .runtime_state import (
     MAX_VERIFIED_ENTRYPOINTS as MAX_VERIFIED_ENTRYPOINTS,
     ExtensionCapabilityResolution as ExtensionCapabilityResolution,
     ExtensionCatalogEntry as ExtensionCatalogEntry,
+    ExtensionDoctorNotReadyError as ExtensionDoctorNotReadyError,
     ExtensionHookAdapterEntry as ExtensionHookAdapterEntry,
     ExtensionRuntimeBinding as ExtensionRuntimeBinding,
     _active_manifest as _active_manifest,

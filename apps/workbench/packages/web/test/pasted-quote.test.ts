@@ -33,8 +33,9 @@ test('any pasted Markdown quote becomes a quote; mixed or plain text stays text'
 
 test('a note from another thread says so and reads back the same', () => {
   const sent = withNotes([{ quote: 'passage', comment: '', source: { threadId: 'T1', turnId: 'U1', elsewhere: true } }], 'body');
-  assert.match(sent, /^\[注释 1\]\n来源：另一个会话，原文和上下文用 loochat history T1 --turn U1 读\n> passage/);
+  assert.match(sent, /^\[注释 1\]\n来源：另一个会话，原文和上下文用 loopx-context history T1 --turn U1 读\n> passage/);
   assert.deepEqual(splitNotes(sent).notes[0].source, { threadId: 'T1', turnId: 'U1', elsewhere: true });
+  assert.deepEqual(splitNotes('[注释 1]\n来源：另一个会话，原文和上下文用 loochat history T1 --turn U1 读\n> passage\n\nbody').notes[0].source, { threadId: 'T1', turnId: 'U1', elsewhere: true });
   const chain = withNotes([{ quote: 'p', comment: '', source: { threadId: 'T2', turnId: 'U2' } }], '');
   assert.deepEqual(splitNotes(chain).notes[0].source, { threadId: 'T2', turnId: 'U2' });
 });

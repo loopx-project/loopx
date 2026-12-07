@@ -236,9 +236,9 @@ for (const mobile of [false, true]) for (const theme of ['light', 'dark']) test(
     const original = await (await api(daemon, `/api/threads/${source.id}`)).json();
     assert.equal(original.model, 'fake/think'); assert.equal(original.effort, 'high');
     await side.locator('.side-chat-title').click();
-    if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-      const { mkdirSync } = await import('node:fs'); mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-      await p.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `side-quote-${mobile ? 'phone' : 'desktop'}-${theme}.png`), animations: 'disabled' });
+    if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+      const { mkdirSync } = await import('node:fs'); mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+      await p.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `side-quote-${mobile ? 'phone' : 'desktop'}-${theme}.png`), animations: 'disabled' });
     }
     assert.deepEqual(errors, []);
   } finally { await context.close(); }

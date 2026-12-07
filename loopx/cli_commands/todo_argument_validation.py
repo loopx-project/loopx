@@ -210,8 +210,9 @@ def register_todo_linkage_arguments(
         "--clear-resume-when",
         action="store_true",
         help=(
-            "For todo update, remove the existing resume condition after its "
-            "successor replan has made the todo runnable."
+            "For todo update, remove the existing resume condition. Combine with the "
+            "same satisfied monitor_changed condition and a runnable successor to "
+            "re-arm that wait in one update."
         ),
     )
 
@@ -798,10 +799,6 @@ def validate_shared_todo_options(args: argparse.Namespace) -> None:
         )
     if args.clear_resume_when and args.todo_command != "update":
         raise ValueError("--clear-resume-when is supported only by todo update")
-    if args.clear_resume_when and args.resume_when:
-        raise ValueError(
-            "todo update accepts either --resume-when or --clear-resume-when, not both"
-        )
     if (
         args.todo_command != "list"
         and args.todo_limit is not None

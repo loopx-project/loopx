@@ -281,14 +281,16 @@ def test_restore_cli_does_not_accept_ownership_options(tmp_path):
 
 def test_handoff_only_does_not_construct_review_packet(monkeypatch, capsys, tmp_path):
     from argparse import Namespace
-    from loopx.cli_commands import status
+    from loopx.cli_commands import status, status_diagnostics
 
-    monkeypatch.setattr(status, "collect_status", lambda **_: status_fixture())
+    monkeypatch.setattr(
+        status_diagnostics, "collect_status", lambda **_: status_fixture()
+    )
 
     def forbidden(*args, **kwargs):
         raise AssertionError("handoff-only must not build a human packet")
 
-    monkeypatch.setattr(status, "build_review_packet", forbidden)
+    monkeypatch.setattr(status_diagnostics, "build_review_packet", forbidden)
     args = Namespace(
         handoff_only=True,
         goal_id="handoff-contract",

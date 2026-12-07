@@ -49,8 +49,10 @@ verified delivered partial answer for its current revision stays on the compact
 agenda, with its remaining work and the unfiltered read command. Requests
 without that proof, including queued or unreadable returns, still supply the
 full brief before work. Read a request's full current brief with `--request-id`
-before resuming it or returning an answer. Peer returns, native child results
-and operation handoffs use their usual readers.
+before resuming it or returning an answer. The unfinished-delegation agenda is
+on the opening attention page. Incoming page cursors read the next requests
+and their current receipts. Restart without a cursor for a fresh agenda.
+Peer returns, native child results and operation handoffs use their usual readers.
 
 The rule calls for a useful outcome first, explained terms and comparisons with
 units and direction. Full evidence, negative results, unknown costs and remaining
@@ -386,7 +388,9 @@ output budget, the command returns a private, digest-checked reader for that
 exact Inbox result. Compare each page's digest with the opening and use its
 direct recovery command if the reference is unavailable. Read the captured
 bytes to EOF, then use the Inbox `--cursor` or `--operation-cursor` for the next
-Inbox page. A transport
+Inbox page. An attention read offers peer results on its opening page. Follow
+`peer_returns.next_cursor` in the same bound Turn for later results, and start
+a fresh attention read to discover new arrivals. A transport
 failure is not an empty Inbox. Reading the saved result does not record a
 second Inbox read, consume a return, or qualify context retention. Plain or JSON
 CLI reads retain the per-item fields, including the required read when context
@@ -399,7 +403,8 @@ delivery is explicitly off.
 12,000 字节工具输出预算时，命令给出绑定原 Inbox 结果摘要的私有 reader。逐页与开场
 摘要核对，引用不可用时使用直接恢复命令。先按字节偏移
 读到 EOF，再按 Inbox 的 `--cursor` 或 `--operation-cursor` 读后续请求；这两类分页
-不能混用。交付失败不表示 Inbox 为空。读回保存结果不会再次记 Inbox 读取回执、消费
+不能混用。注意力读在首个请求页提供同伴结果。同一绑定 Turn 中沿 `peer_returns.next_cursor`
+读取后续结果，重新发起注意力读可发现新到达的结果。交付失败不表示 Inbox 为空。读回保存结果不会再次记 Inbox 读取回执、消费
 返回结果或证明模型保留了上下文。普通或 JSON CLI 读保留逐条字段；显式关闭上下文
 交付时，必读命令仍使用 JSON 视图。
 
@@ -1022,6 +1027,90 @@ Replies are immutable and additive, separate from private decision reasons and
 Core progress. Query `manager-inbox status` or `loopx_manager_read view=handoffs`
 for delivery diagnostics. These queries are not required from the user.
 
+### Restore a Steward return after a runtime rollback
+
+For an ordinary Lark Steward return with a captured Lark source and no attached
+files, publishing a new result first opens a private recovery record. Each
+delivery transition commits there before updating the runtime's Inbox receipt.
+The record binds the request and result key to the original publication and
+route. It retains the verified provider receipt and locator when available.
+Replaying the publication reuses the existing record.
+
+The local service uses `$XDG_STATE_HOME/loopx/return-witnesses`. The fallback
+is `%LOCALAPPDATA%/loopx/return-witnesses` on Windows and
+`~/.local/state/loopx/return-witnesses` elsewhere. Set `LOOPX_RETURN_WITNESS_DIR`
+to an absolute private directory on storage retained across restoration of the
+runtime. The publishing and sending processes must resolve the same store.
+Access to the private records includes access to provider locators. Keep the
+store through the lifetime of all restorable runtime backups and pending
+returns. Removing an enrolled record leaves the return pending reconciliation.
+
+After restoring a runtime, the return pump checks the current authority and
+original publication before repairing the Inbox receipt. A verified receipt
+can restore the recorded delivery. A saved locator can be read back. A
+confirmed zero-effect refusal can proceed through normal admission with the
+original key. Ambiguous writes, conflicting revisions and missing evidence
+remain visible through the reconciliation query. An enrolled return whose
+recovery store was unavailable becomes eligible for another check after five
+minutes. Historical queued Lark results without enrollment or a provider locator
+require operator review.
+Historical verified deliveries and recoverable locators retain their existing
+read paths.
+
+The single-text recovery tests exercise a restart on one host with the
+independent store intact. Reverting both stores can erase the evidence of a
+remote write. Keep prior-version senders stopped during a rollback. Verification
+of a full-state backup creates an inert inspection copy.
+
+### Take over a return before its first provider write
+
+An enrolled ordinary Lark return can use a sender that checkpoints before its
+first possible provider effect. Core records that protocol with the exact
+admission in the detached recovery record. The sender checkpoints before a
+single provider call or before the part-delivery flow can send a part or a
+stall notice.
+
+When a worker exits during admission or preview, a qualified worker can take
+over at the 60-second deadline. Core rechecks the original result and grant,
+verifies the untouched admission in the retained record, and issues a new
+token and revision. Delayed callbacks using the original generation are
+rejected. A worker without that protocol leaves the reservation available for
+a qualified worker.
+
+Admissions without a recorded protocol and dispatched attempts without a
+locator stay unverified. A saved locator follows the existing readback path.
+This recovery covers the ordinary external route. Steward-bound providers and
+attachment uploads have separate delivery paths.
+
+### Find returns that still need reconciliation
+
+From the local owner CLI, run the following with the registered receiving Goal
+and Agent. Use the escalation age agreed for that route. Omitting it leaves
+the escalation decision unknown.
+
+```sh
+loopx manager-inbox reconciliation --goal-id research --agent-id worker --escalate-after-seconds 3600
+```
+
+The report counts unresolved return effects across the current receiver's
+Inbox before paging. Each row identifies a request and result key. A row
+marked `automatic_check` is still eligible for the delivery pump to inspect.
+A row marked `manual` needs operator review. For a valid provider attempt
+the report includes the intent and receipt digests and whether a locator
+exists. The provider locator and message body stay in private storage.
+
+`unverified_since` records the first possible dispatch or observed uncertainty
+in the current unresolved episode. Historical cases can have an unknown start.
+`age_seconds` is also unknown if the observation clock predates the start.
+`oldest_known_age_seconds` covers dated cases. Check `unknown_age_count` and
+`unreadable_requests` alongside it. The threshold marks cases due for
+escalation in this report. Reading it has no delivery or notification effects.
+
+Use `--offset` with `next_offset` to continue, or `--request-id` for one
+request. Each invocation observes current local receipts. A changing inbox
+can change page membership. Independent receiver records are needed to
+establish what the provider actually delivered.
+
 ## Semantic delegation and peer review
 
 Shared request/decision/result storage now lives in the
@@ -1200,7 +1289,9 @@ boundary. The full `read_context` response also carries a CLI acknowledgement
 command for each exact delivery. In a managed Codex App work Turn, the standard
 `manager-inbox read` command uses the guard's native context location to verify
 the current admission in the prepared workspace and return the same
-acknowledgement command. When the result carries
+acknowledgement command. If the bound inbox reports `peer_returns.next_cursor`,
+pass that value as `--cursor` on the same inbox read to fetch the next peer
+result page. The top-level `next_cursor` continues the request list. When the result carries
 a `read_token`, that command includes the corresponding `--read-token`:
 
 ```sh

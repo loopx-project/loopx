@@ -8,6 +8,7 @@ from typing import Any
 
 from ...turn_identity import normalize_turn_instance_id
 from ..scheduler.execution_context import (
+    APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES,
     ExecutionMode,
     HostSurface,
     NATIVE_GOAL_RUNTIME_PROFILES,
@@ -134,16 +135,15 @@ def resolve_exact_heartbeat_turn_identity(
             scheduler_execution_context
         )
     )
-    if profile not in {
-        SchedulerRuntimeProfile.GENERIC_CLI_AGENT_LOOP,
-        SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT,
-        SchedulerRuntimeProfile.TRAE_APP,
-        SchedulerRuntimeProfile.ANTIGRAVITY_APP,
-    }:
+    supported = APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES | {
+        SchedulerRuntimeProfile.GENERIC_CLI_AGENT_LOOP
+    }
+    if profile not in supported:
+        choices = ", ".join(sorted(item.value for item in supported))
         raise ValueError(
-            "--turn-instance-id requires runtime-profile generic_cli or "
-            "codex_app_heartbeat, or trae_app so quota guard creates "
-            "a heartbeat receipt"
+            f"--turn-instance-id is supported by these heartbeat-prompt profiles: {choices}. "
+            "Keep the current profile and omit --turn-instance-id and --decision-output-root "
+            "for a standard prompt. Use the original Turn ID when running its quota should-run guard."
         )
     return normalized, f" --turn-instance-id {shlex.quote(normalized)}", {
         "schema_version": HEARTBEAT_PROMPT_SCHEMA_VERSION,

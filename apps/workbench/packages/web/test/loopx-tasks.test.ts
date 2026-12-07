@@ -5,6 +5,7 @@ import {
   applyTodoMutation,
   buildFallbackWorkMap,
   buildTodoMutationPayload,
+  classifyTodoScopeError,
   DEFAULT_BROWSE,
   defaultTodoActorAgent,
   dryRunGoalTodo,
@@ -174,6 +175,11 @@ test('dryRunGoalTodo, applyGoalTodo, detail, completed history and mutations cal
       buildTodoMutationPayload({ goalId: 'g', todoId: 'u-act', role: 'user', taskClass: 'user_action', kind: 'resolve', decision: 'cancel', agentId: 'codex', summary: 'Cancel' }),
       { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-act', decision: 'cancel', agent_id: 'codex' } },
     );
+    // continuous_monitor run_now -> monitor.update(operation='run_now')
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'm-1', role: 'agent', taskClass: 'continuous_monitor', kind: 'run_now', agentId: 'steward', summary: 'Run monitor m-1 now' }),
+      { action_kind: 'monitor.update', normalized_parameters: { goal_id: 'g', todo_id: 'm-1', operation: 'run_now', agent_id: 'steward' } },
+    );
     assert.equal(isUserGateTask('user_gate'), true);
     assert.equal(isUserGateTask('user_action'), false);
     assert.equal(defaultTodoActorAgent({ role: 'user', taskClass: 'user_gate', blocksAgent: 'claude-code', boundAgent: 'codex' }, ['codex']), 'claude-code');
@@ -253,4 +259,62 @@ test('fallback work map computes topological depths and edges, and Core goal_map
   assert.equal(parsed.complete, true);
   assert.equal(parsed.nodes.length, 2);
   assert.equal(parsed.edges[0].fromNodeId, 'n2');
+});
+
+test('parseGoalTasks prefers Goal coordination.registered_agents and honors agent boundAgent', () => {
+  const withRegistered = parseGoalTasks({
+    ...payload([
+      todo('a1', { claimed_by: 'codex' }),
+      todo('a2', { claimed_by: null, bound_agent: 'worker-b' }),
+    ], []),
+    run_history: { goals: [{ id: 'g', coordination: { registered_agents: ['worker-a', 'worker-b'] } }] },
+  }, 'g');
+  assert.deepEqual(withRegistered.registeredAgents, ['worker-a', 'worker-b']);
+  assert.deepEqual(knownAgents(withRegistered), ['worker-a', 'worker-b']);
+  assert.equal(defaultTodoActorAgent({ role: 'agent', owner: null, boundAgent: 'worker-b' }, ['worker-a', 'worker-b']), 'worker-b');
+  assert.equal(defaultTodoActorAgent({ role: 'agent', owner: null, boundAgent: null }, ['worker-a', 'worker-b']), 'worker-a');
+
+  const emptyRegistered = parseGoalTasks({
+    ...payload([todo('a1', { claimed_by: 'codex' })], []),
+    run_history: { goals: [{ id: 'g', coordination: null }] },
+  }, 'g');
+  assert.deepEqual(emptyRegistered.registeredAgents, []);
+  assert.deepEqual(knownAgents(emptyRegistered), []);
+
+  // Omitted coordination / registered_agents / spawn_policy keeps registeredAgents undefined so baseline inference stays intact.
+  const omittedGoal = parseGoalTasks({
+    ...payload([todo('a1', { claimed_by: 'legacy-owner', bound_agent: 'legacy-bound' })], []),
+    run_history: { goals: [{ id: 'g' }] },
+  }, 'g');
+  assert.equal(omittedGoal.registeredAgents, undefined);
+  assert.deepEqual(knownAgents(omittedGoal), ['legacy-bound', 'legacy-owner']);
+
+  // Merge coordination.registered_agents, goal.registered_agents, and spawn_policy.registered_agents (matches Core registered_agent_ids_for_goal).
+  const spawnRegistered = parseGoalTasks({
+    ...payload([todo('a1', { claimed_by: null })], []),
+    run_history: {
+      goals: [{
+        id: 'g',
+        coordination: { registered_agents: ['worker-a'] },
+        registered_agents: ['worker-b'],
+        spawn_policy: { registered_agents: ['worker-s', 'worker-a'] },
+      }],
+    },
+  }, 'g');
+  assert.deepEqual(spawnRegistered.registeredAgents, ['worker-a', 'worker-b', 'worker-s']);
+  assert.deepEqual(knownAgents(spawnRegistered), ['worker-a', 'worker-b', 'worker-s']);
+
+  // Explicitly empty registry must not fall back to stale boundAgent or blocksAgent.
+  assert.equal(defaultTodoActorAgent({ role: 'agent', owner: null, boundAgent: 'former-worker' }, [], true), '');
+  assert.equal(defaultTodoActorAgent({ role: 'user', taskClass: 'user_gate', blocksAgent: 'former-worker', boundAgent: 'former-worker' }, [], true), '');
+  // Legacy omitted registry retains boundAgent compatibility.
+  assert.equal(defaultTodoActorAgent({ role: 'agent', owner: null, boundAgent: 'former-worker' }, []), 'former-worker');
+
+  assert.equal(classifyTodoScopeError("Todo update is outside the actor's registered owner/binding scope. Resolve and retry."), 'actor_scope');
+  assert.equal(classifyTodoScopeError("claimed_by is not registered for this goal. Resolve and retry."), 'actor_scope');
+  assert.equal(classifyTodoScopeError("Todo is bound to another agent. Resolve and retry."), 'actor_scope');
+  assert.equal(classifyTodoScopeError("Todo update cannot edit another claim owner's work"), 'owner_mismatch');
+  assert.equal(classifyTodoScopeError("Todo is already claimed by another agent"), 'owner_mismatch');
+  assert.equal(classifyTodoScopeError("Todo update requires an active execution lease for this hard_lease Goal"), 'lease_required');
+  assert.equal(classifyTodoScopeError('network timeout'), null);
 });

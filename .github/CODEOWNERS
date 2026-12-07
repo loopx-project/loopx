@@ -61,6 +61,7 @@
 
 # Frontend source and chat bundle delivery (built assets are not tracked).
 /apps/presentation/dashboard/ @huangruiteng @maxliux5 @songoow @loopx-agent
+/deprecated/dashboard/ @huangruiteng @maxliux5 @songoow @loopx-agent
 /loopx/presentation/chat_bundle.py @huangruiteng @maxliux5 @songoow @loopx-agent
 /scripts/chat_bundle* @huangruiteng @maxliux5 @songoow @loopx-agent
 

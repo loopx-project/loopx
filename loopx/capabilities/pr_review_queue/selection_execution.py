@@ -102,15 +102,18 @@ def materialize_review_execution(
     repository: str | None = None,
     review_threads: Mapping[str, Any] | None = None,
     cross_model_review_needed: bool = False,
+    private_verify_tree_mount: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     action_kind = review_action_kind(item, cross_model_review_needed=cross_model_review_needed)
     key = exact_head_key(item)
+    item_repository = str(item.get("repository") or "").strip() or None
+    effective_repository = item_repository or repository
     readiness_observation: dict[str, Any] | None = None
-    if action_kind == "qualify_pull_request_merge_readiness" and key and repository:
-        observed = (readiness_observations or {}).get(observation_key(repository, key))
+    if action_kind == "qualify_pull_request_merge_readiness" and key and effective_repository:
+        observed = (readiness_observations or {}).get(observation_key(effective_repository, key))
         if observed:
             material_state = readiness_material_state(
-                repository=repository,
+                repository=effective_repository,
                 item=item,
                 review_threads=review_threads or {},
                 wait_for_ci=item.get("wait_for_ci") is not False,
@@ -168,17 +171,18 @@ def materialize_review_execution(
 
     number = item.get("number")
     actionable_item = dict(item) | result
+    repo_flag = f" --repo {item_repository}" if item_repository else ""
     comparison = normalize_merge_comparison(item.get("merge_comparison"), head_oid=item.get("head_oid"))
     merge_evidence: list[str] = []
     merge_guidance = ""
-    if comparison and type(number) is int and number > 0 and repository and re.fullmatch(
-        r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repository,
+    if comparison and type(number) is int and number > 0 and effective_repository and re.fullmatch(
+        r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", effective_repository,
     ):
         merge_oid = comparison["merge_oid"]
         base_oid = comparison["base_oid"]
         head_oid = comparison["head_oid"]
         merge_evidence.append(
-            f"git fetch --no-tags --no-recurse-submodules https://github.com/{repository}.git refs/pull/{number}/merge"
+            f"git fetch --no-tags --no-recurse-submodules https://github.com/{effective_repository}.git refs/pull/{number}/merge"
             f' && test "$(git --no-replace-objects rev-list --parents -n 1 FETCH_HEAD)" = "{merge_oid} {base_oid} {head_oid}"'
             f" && git --no-replace-objects diff --no-ext-diff --no-textconv {base_oid} {merge_oid} --"
         )
@@ -198,12 +202,12 @@ def materialize_review_execution(
         "specification first, then execute this exact-head review_plan and its evidence commands."
         + merge_guidance,
         "evidence_commands": [
-            f"gh pr view {number} --json title,body,files,commits,headRefOid,updatedAt" + (",statusCheckRollup" if item.get("wait_for_ci", True) else ""),
-            f"gh pr diff {number} --name-only",
-            f"gh pr diff {number} --patch",
+            f"gh pr view {number}{repo_flag} --json title,body,files,commits,headRefOid,updatedAt" + (",statusCheckRollup" if item.get("wait_for_ci", True) else ""),
+            f"gh pr diff {number}{repo_flag} --name-only",
+            f"gh pr diff {number}{repo_flag} --patch",
             *merge_evidence,
-            f"gh pr view {number} --json headRefOid,updatedAt",
+            f"gh pr view {number}{repo_flag} --json headRefOid,updatedAt",
         ],
-        "review_plan": build_review_plan(actionable_item),
+        "review_plan": build_review_plan(actionable_item, private_verify_tree_mount=private_verify_tree_mount),
         "review_template": build_review_template(actionable_item),
     }

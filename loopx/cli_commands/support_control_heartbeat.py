@@ -135,9 +135,7 @@ def handle_heartbeat_prompt_command(
         reward_memory_enabled = False
         effective_available_capabilities: list[str] | None = None
         if effective_agent_id is not None:
-            from ..capabilities.reward_memory.configuration import (
-                reward_memory_automatic_ingest_for_agent,
-            )
+            from ..capabilities.reward_memory import reward_memory_automatic_ingest_for_agent
             from ..control_plane.agents.capability_memory import (
                 heartbeat_evidence_poll_possible,
                 resolve_agent_capabilities,
@@ -324,6 +322,14 @@ def handle_heartbeat_prompt_command(
         and recurring_thin_surface
         else payload
     )
+    if (output_payload is not payload and output_payload.get("ok") and args.codex_app
+            and effective_agent_id and not args.bootstrap and not args.turn_instance_id
+            and args.context_delivery in {"on", "auto"} and args.delta_delivery != "off"):
+        from ..control_plane.turn_driver.native_heartbeat_wake import project_observed_app_wake
+
+        project_observed_app_wake(output_payload, payload, registry=agent_registry_path,
+            runtime_root=args.runtime_root, directory=args.codex_context_dir,
+            context_root=args.codex_context_root, generation=getattr(args, "_context_delivery_generation", None))
     print_payload(
         output_payload,
         selected_output_format,
