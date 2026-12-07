@@ -86,7 +86,11 @@ def _build(previous: Path | None, *, install: bool) -> None:
         subprocess.run(
             [npm, "run", "build:chat:vite"],
             cwd=dashboard,
-            env={**os.environ, "LOOPX_CHAT_OUT_DIR": str(staged)},
+            env={
+                **os.environ,
+                "LOOPX_CHAT_OUT_DIR": str(staged),
+                "LOOPX_REPO_ROOT": str(ROOT),
+            },
             check=True,
         )
         current = sorted(

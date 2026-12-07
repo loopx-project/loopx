@@ -615,3 +615,52 @@ def test_chat_bundle_resolves_deprecated_dashboard_location(tmp_path, monkeypatc
     (deprecated / "src/entry.ts").write_text("export const v = 2;\n")
     with pytest.raises(RuntimeError, match="frontend source changed"):
         validate_bundle(tmp_path / "loopx/web/chat", source_root=tmp_path)
+
+
+def test_repo_root_anchor_resolves_shared_modules_across_dashboard_depths(tmp_path):
+    anchor_src = (
+        Path(__file__).resolve().parents[2]
+        / "apps/presentation/dashboard/repo-root-anchor.mjs"
+    )
+    # Place a decoy sibling checkout one directory above repo_root so naive
+    # relative traversal from deprecated/dashboard would escape into it.
+    decoy = tmp_path / "loopx/control_plane"
+    decoy.mkdir(parents=True)
+    (decoy / "shared.ts").write_text("export const marker = 'decoy';\n")
+
+    repo_root = tmp_path / "checkout"
+    repo_root.mkdir(parents=True)
+    (repo_root / "pyproject.toml").write_text("[project]\nname='loopx'\n")
+    (repo_root / "loopx/control_plane").mkdir(parents=True)
+    (repo_root / "loopx/control_plane/shared.ts").write_text("export const marker = 'real';\n")
+    (repo_root / "examples").mkdir(parents=True)
+    (repo_root / "examples/status.example.json").write_text("{}\n")
+
+    deprecated = repo_root / "deprecated/dashboard"
+    (deprecated / "src/views").mkdir(parents=True)
+    (deprecated / "package.json").write_text('{"type":"module"}\n')
+    (deprecated / "repo-root-anchor.mjs").write_text(anchor_src.read_text(encoding="utf-8"))
+
+    probe = (
+        "import assert from 'node:assert/strict';"
+        "import path from 'node:path';"
+        "import { findLoopxRepoRoot, rewriteRepoAnchoredSpecifier } from './repo-root-anchor.mjs';"
+        "const root = findLoopxRepoRoot(process.cwd());"
+        "assert.equal(root, path.resolve(process.cwd(), '../..'));"
+        "const importer = path.join(process.cwd(), 'src/views/page.tsx');"
+        "const rewritten = rewriteRepoAnchoredSpecifier('../../../../../loopx/control_plane/shared.js', importer, process.cwd(), root);"
+        "assert.equal(rewritten, '../../../../loopx/control_plane/shared.js');"
+        "const exRewritten = rewriteRepoAnchoredSpecifier('../../../../../examples/status.example.json', importer, process.cwd(), root);"
+        "assert.equal(exRewritten, '../../../../examples/status.example.json');"
+        "assert.equal(rewriteRepoAnchoredSpecifier('./local.ts', importer, process.cwd(), root), null);"
+        "console.log('OK');"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", probe],
+        cwd=deprecated,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "OK"
+

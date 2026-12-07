@@ -22,6 +22,7 @@ _DASHBOARD_SUBROOTS = ("src", "chat", "public")
 _DASHBOARD_FILES = (
     "package.json",
     "package-lock.json",
+    "repo-root-anchor.mjs",
     "vite.chat.config.ts",
     "tsconfig.json",
 )
