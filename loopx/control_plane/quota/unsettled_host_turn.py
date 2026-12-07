@@ -494,6 +494,7 @@ def apply_receipt_bound_wait_recovery(
     settlement_progress: dict[str, Any] | None = None,
     replay_phase: ReceiptBoundReplayPhase | None = None,
     heartbeat_receipt: Mapping[str, Any] | None = None,
+    prepared_lease: Mapping[str, Any] | None = None,
 ) -> bool:
     """Read full provider facts only when a replay lost its executable binding."""
     from ..todos.list_readback import list_goal_todos
@@ -534,9 +535,21 @@ def apply_receipt_bound_wait_recovery(
     from .settlement_precedence import clear_quota_action_projections
 
     clear_quota_action_projections(payload)
+    recovery_lease_proof = None
+    if prepared_lease and verdict["recovery"].get("repair") == "blocked_writeback":
+        from .execution_preparation import (
+            prepared_task_lease_proof,
+            project_selected_todo_execution_preparation,
+        )
+
+        preparation = project_selected_todo_execution_preparation(
+            runtime_root=runtime_root, goal_id=goal_id, selected_todo={"todo_id": todo_id},
+            agent_id=agent_id, registry_path=registry_path,
+        )
+        recovery_lease_proof = prepared_task_lease_proof(preparation, prepared_lease)
     _apply_recovery_projection(payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
         current_turn_instance_id=turn_instance_id, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context)
+        scheduler_execution_context=scheduler_execution_context, recovery_lease_proof=recovery_lease_proof)
     if verdict["recovery"].get("repair") == "durable_writeback":
         # Resume the original effect through the same composed command as
         # ordinary C1 delivery. Recovery never grants new task execution.
@@ -579,6 +592,7 @@ def _apply_recovery_projection(
     payload: dict[str, Any], *, verdict: Mapping[str, Any], registry_path: Path, runtime_root: Path,
     current_turn_instance_id: str | None, available_capabilities: list[str] | None,
     scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution | None,
+    recovery_lease_proof: dict[str, Any] | None = None,
 ) -> SchedulerArbitration:
     recovery = verdict["recovery"]
     obligation = verdict["obligation"]
@@ -663,7 +677,6 @@ def _apply_recovery_projection(
     )
     if attention:
         payload["effective_action"] = EffectiveAction.BLOCKED_WAIT.value
-    recovery_lease_proof: dict[str, Any] | None = None
     if not attention and recovery.get("repair") == "monitor_poll":
         from .execution_preparation import project_selected_todo_execution_preparation
 

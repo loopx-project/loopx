@@ -16,6 +16,21 @@ ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(ROOT / "tests/control_plane"))
 isolate_sqlite_runtime = importlib.import_module("canonical_authority_fixture").isolate_sqlite_runtime
 
+LEGACY_DASHBOARD_CANDIDATES: tuple[str, ...] = (
+    "deprecated/dashboard",
+    "apps/presentation/dashboard",
+)
+
+
+def _legacy_dashboard_dir(repo_root: Path = ROOT) -> Path:
+    for candidate in LEGACY_DASHBOARD_CANDIDATES:
+        if (repo_root / candidate / "package.json").is_file():
+            return repo_root / candidate
+    for candidate in LEGACY_DASHBOARD_CANDIDATES:
+        if (repo_root / candidate).is_dir():
+            return repo_root / candidate
+    return repo_root / LEGACY_DASHBOARD_CANDIDATES[-1]
+
 
 # The second run starts the Goal with a picture, the way the composer sends one.
 @pytest.mark.parametrize("with_picture", [False, True])
@@ -50,7 +65,7 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
             "chat", "--host", "localhost", "--port", str(port), "--no-open",
             "--scan-path", str(project), "--scan-root", str(project),
             "--project-workspace-grant", "workspace_read",
-            "--assets-dir", str(ROOT / "apps/presentation/dashboard"),
+            "--assets-dir", str(_legacy_dashboard_dir(ROOT)),
         ], cwd=ROOT, stdout=subprocess.PIPE, stderr=log, text=True)
         try:
             deadline = time.monotonic() + 20

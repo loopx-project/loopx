@@ -16,6 +16,23 @@ from loopx.file_lock import exclusive_file_lock, LockAcquisitionPolicy
 
 from .host import run, cleanup, config_digest
 from .receipt import Receipt
+from .receipt_lookup import decode_strict_json_object, lookup_result
+
+
+_MAX_REQUEST_CHARS = 256_000
+_MAX_REQUEST_UTF8_BYTES = 4 * _MAX_REQUEST_CHARS
+
+
+def _read_request_text() -> str:
+    # Preserve the execution budget in Unicode characters. The UTF-8 ceiling
+    # bounds the read without rejecting a request for using multibyte text.
+    raw = sys.stdin.buffer.read(_MAX_REQUEST_UTF8_BYTES + 1)
+    if len(raw) > _MAX_REQUEST_UTF8_BYTES:
+        raise AdapterError("request_exceeds_limit")
+    text = raw.decode("utf-8")
+    if len(text) > _MAX_REQUEST_CHARS:
+        raise AdapterError("request_exceeds_limit")
+    return text
 
 
 def parser() -> argparse.ArgumentParser:
@@ -34,6 +51,7 @@ def parser() -> argparse.ArgumentParser:
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--doctor", action="store_true", help="Read configuration only; make no network calls.")
     mode.add_argument("--inspect-turn-key", help="Read a private host receipt without calling the provider.")
+    mode.add_argument("--read-result-turn-key", help="Read an eligible result; provide the original request on stdin.")
     mode.add_argument("--cleanup-turn-key", help="Retry deletion/readback for this attempt's known resources; never launch work.")
     return p
 
@@ -78,6 +96,12 @@ async def execute(args: argparse.Namespace) -> dict:
         return {"ok": True, "provider": "loopx-ark-turn", "context": "fresh", "model": config.model,
                 "credential_present": bool(os.environ.get("ARK_API_KEY")), "selected_tools": list(config.tool_names),
                 "continuation_owner": "loopx_turn", "network_checked": False}
+    if args.read_result_turn_key is not None:
+        try:
+            request = decode_strict_json_object(_read_request_text())
+        except (ValueError, RecursionError, OSError):
+            return {"ok": False, "reason": "host_receipt_invalid_request"}
+        return lookup_result(config, args.read_result_turn_key, request)
     receipt = None
     if args.inspect_turn_key or args.cleanup_turn_key:
         receipt = Receipt(config.state_dir, args.inspect_turn_key or args.cleanup_turn_key)
@@ -97,10 +121,7 @@ async def execute(args: argparse.Namespace) -> dict:
                 if receipt.data.get("provider_config_digest") != config_digest(config):
                     raise AdapterError("host_receipt_configuration_mismatch")
                 return {"ok": await cleanup(client, receipt), **receipt.projection()}
-        text = sys.stdin.read(256_001)
-        if len(text) > 256_000:
-            raise AdapterError("request_exceeds_limit")
-        request = json.loads(text)
+        request = json.loads(_read_request_text())
         if not isinstance(request, dict):
             raise AdapterError("request_must_be_object")
         return await run(request, config, client)

@@ -55,7 +55,8 @@ function externalWait(todo: JsonObject, intent: JsonObject, scope: JsonObject,
   });
   return planTodoExternalWaitTransition({schema_version: TODO_EXTERNAL_WAIT_REQUEST_SCHEMA_VERSION,
     todo_id: todo.todo_id, resume_when: resume,
-    successor_todo_ids: intent.successor_todo_ids ?? todo.successor_todo_ids ?? [], items});
+    successor_todo_ids: intent.successor_todo_ids ?? todo.successor_todo_ids ?? [], items},
+    intent.clear_resume_when === true);
 }
 
 export function planPublicTodoUpdate(value: unknown): JsonObject {
@@ -95,7 +96,7 @@ export function planPublicTodoUpdate(value: unknown): JsonObject {
   const transition = externalWait(todo, intent, scope, context);
   const metadata = transition ? requireJsonObject(transition.metadata_updates, "external wait updates") : null;
   const role = context.role;
-  const effectiveIntent = {...intent,
+  const effectiveIntent: JsonObject = {...intent,
     bound_agent: role === "user" ? scope.bound_agent : null,
     // Carry an explicit false when a gate changes from goal-wide to an
     // agent-bound continuation; omission would leave stale goal_bound=true in
@@ -105,9 +106,12 @@ export function planPublicTodoUpdate(value: unknown): JsonObject {
     clear_user_binding: scope.clear_user_binding,
     resume_when: scope.normalized_resume_when,
     resume_monitor_generation: metadata?.resume_monitor_generation ?? null};
-  // A retained condition revalidated by a topology edit keeps its original
-  // generation; it must never silently capture a newer Monitor observation.
-  if (transition) effectiveIntent.resume_when = transition.resume_when;
+  if (transition) {
+    effectiveIntent.resume_when = transition.resume_when;
+    // The external-wait owner validated the explicit replacement. Commit only
+    // the new condition and its baseline, with no intermediate runnable Todo.
+    delete effectiveIntent.clear_resume_when;
+  }
   const plan = planTodoFieldUpdate({schema_version: TODO_FIELD_UPDATE_REQUEST_SCHEMA,
     todo, intent: effectiveIntent, updated_at: request.updated_at,
     monitor_context: {metadata: intent.monitor_metadata ?? null,

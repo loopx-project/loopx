@@ -21,6 +21,11 @@ from ..projects.registry_codec import (
 )
 from .peer_mailbox import retry_busy
 
+# On a busy team the general 50 ms polling interval can outlast several
+# mailbox commits. Keep the lifetime fence and its deadline while retrying sooner.
+_GOAL_LIFETIME_POLL_SECONDS = 0.005
+_GOAL_LIFETIME_STALE_PROBE_SECONDS = 0.050
+
 
 @dataclass(frozen=True, slots=True)
 class CollaborationGoalScope:
@@ -72,8 +77,8 @@ def _registered_goal(
         ),
         None,
     )
-    if goal is None or any(
-        agent not in registered_agent_ids_for_goal(goal) for agent in agents
+    if goal is None or (
+        agents and not set(agents).issubset(registered_agent_ids_for_goal(goal))
     ):
         raise ValueError("collaboration requires registered Agents of the same Goal")
     if require_active and not goal_accepts_collaboration(goal):
@@ -119,6 +124,8 @@ def collaboration_goal_scope(
         guards.enter_context(
             exclusive_cross_runtime_file_lock(
                 guard_path(registry_path, goal_id),
+                poll_interval_seconds=_GOAL_LIFETIME_POLL_SECONDS,
+                stale_probe_interval_seconds=_GOAL_LIFETIME_STALE_PROBE_SECONDS,
                 operation="collaboration_goal_lifetime",
             )
         )
