@@ -482,7 +482,7 @@ def handle_todo_command(
                         assert identity is not None
                         payload["settlement_identity"] = identity.as_dict()
                         payload["settlement_plan"] = _todo_settlement_plan(
-                            identity,
+                            successor_settlement,
                             args=args,
                             registry_path=registry_path,
                             runtime_root=runtime_root,
@@ -714,8 +714,6 @@ def handle_todo_command(
                     no_follow_up=bool(args.no_follow_up),
                 )
                 if completion_error is not None:
-                    progress = settlement_readback.progress
-                    assert progress is not None
                     settlement_result = settlement_readback.settlement
                     payload = {
                         "ok": False,
@@ -730,12 +728,11 @@ def handle_todo_command(
                             settlement_result
                         ),
                         "settlement_plan": _todo_settlement_plan(
-                            identity,
+                            settlement_readback,
                             args=args,
                             registry_path=registry_path,
                             runtime_root=runtime_root,
                             goal_ref=goal_ref,
-                            quota_spend_source=progress["quota_spend_source"],
                         ),
                         "error": completion_error,
                     }

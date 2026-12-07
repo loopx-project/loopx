@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {
   LOOPX_VERIFY_TREE_PACK,
   TRANSITIONAL_PYTHON_VERIFY_TREE_ALLOWLIST,
@@ -210,6 +211,18 @@ function evaluateSingleExternalPackBinding(
   env: Readonly<Record<string, string | undefined>>,
   findings: DriftFinding[],
 ): ExternalPackBindingResult {
+  const pinnedRevision = binding.pinned_revision;
+  const pinnedManifestSha256 = binding.manifest_sha256;
+  const pinFields: {
+    readonly pinned_revision?: string;
+    readonly manifest_sha256?: string;
+  } = {
+    ...(pinnedRevision !== undefined ? { pinned_revision: pinnedRevision } : {}),
+    ...(pinnedManifestSha256 !== undefined
+      ? { manifest_sha256: pinnedManifestSha256 }
+      : {}),
+  };
+
   const rawMountDir = env[binding.mount_env_var]?.trim() ?? "";
   if (!shouldCheckMounts || !rawMountDir) {
     return {
@@ -217,8 +230,7 @@ function evaluateSingleExternalPackBinding(
       repository: binding.repository,
       tier: binding.tier,
       mount_env_var: binding.mount_env_var,
-      pinned_revision: binding.pinned_revision,
-      manifest_sha256: binding.manifest_sha256,
+      ...pinFields,
       status: "skipped_unmounted_public_contributor",
       detail: `External pack '${binding.pack_id}' (${binding.repository}) not mounted; ${binding.mount_env_var} is unset.`,
     };
@@ -239,8 +251,7 @@ function evaluateSingleExternalPackBinding(
         repository: binding.repository,
         tier: binding.tier,
         mount_env_var: binding.mount_env_var,
-        pinned_revision: binding.pinned_revision,
-        manifest_sha256: binding.manifest_sha256,
+        ...pinFields,
         status: "failed",
         detail: `External pack '${binding.pack_id}' mount path via ${binding.mount_env_var} is not a directory.`,
       };
@@ -261,8 +272,7 @@ function evaluateSingleExternalPackBinding(
       repository: binding.repository,
       tier: binding.tier,
       mount_env_var: binding.mount_env_var,
-      pinned_revision: binding.pinned_revision,
-      manifest_sha256: binding.manifest_sha256,
+      ...pinFields,
       status: "failed",
       detail: isMissing
         ? `External pack '${binding.pack_id}' mount directory via ${binding.mount_env_var} does not exist.`
@@ -291,13 +301,17 @@ function evaluateSingleExternalPackBinding(
     });
   }
 
-  if (actualRevision !== undefined && actualRevision !== binding.pinned_revision) {
+  if (
+    pinnedRevision !== undefined &&
+    actualRevision !== undefined &&
+    actualRevision !== pinnedRevision
+  ) {
     failed = true;
     findings.push({
       code: "EXTERNAL_PACK_REVISION_MISMATCH",
       severity: "error",
       subject: binding.pack_id,
-      message: `External pack '${binding.pack_id}' HEAD '${actualRevision}' does not match pinned_revision '${binding.pinned_revision}'.`,
+      message: `External pack '${binding.pack_id}' HEAD '${actualRevision}' does not match pinned_revision '${pinnedRevision}'.`,
     });
   }
 
@@ -343,13 +357,16 @@ function evaluateSingleExternalPackBinding(
 
     if (manifestBytes !== undefined) {
       actualManifestSha256 = sha256Hex(manifestBytes);
-      if (actualManifestSha256 !== binding.manifest_sha256) {
+      if (
+        pinnedManifestSha256 !== undefined &&
+        actualManifestSha256 !== pinnedManifestSha256
+      ) {
         failed = true;
         findings.push({
           code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
           severity: "error",
           subject: manifestRel,
-          message: `External pack '${binding.pack_id}' manifest SHA-256 '${actualManifestSha256}' does not match pinned '${binding.manifest_sha256}'.`,
+          message: `External pack '${binding.pack_id}' manifest SHA-256 '${actualManifestSha256}' does not match pinned '${pinnedManifestSha256}'.`,
         });
       }
 
@@ -397,11 +414,26 @@ function evaluateSingleExternalPackBinding(
             message: `External pack manifest '${manifestRel}' metadata (${String(parsed.pack_id)}/${String(parsed.tier)}) mismatches binding (${binding.pack_id}/${binding.tier}).`,
           });
         }
-        if (Array.isArray(parsed.suites)) {
+        if (!Array.isArray(parsed.suites) || parsed.suites.length === 0) {
+          failed = true;
+          findings.push({
+            code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+            severity: "error",
+            subject: manifestRel,
+            message: `External pack '${binding.pack_id}' manifest '${manifestRel}' must declare a non-empty suites list.`,
+          });
+        } else {
           suiteCount = parsed.suites.length;
           const packDir = path.dirname(manifestAbs);
           for (const rawSuite of parsed.suites) {
-            if (!rawSuite || typeof rawSuite !== "object") {
+            if (!rawSuite || typeof rawSuite !== "object" || Array.isArray(rawSuite)) {
+              failed = true;
+              findings.push({
+                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+                severity: "error",
+                subject: manifestRel,
+                message: `External pack '${binding.pack_id}' manifest '${manifestRel}' contains a non-object suite entry.`,
+              });
               continue;
             }
             const suite = rawSuite as { path?: unknown; sha256?: unknown };
@@ -412,6 +444,22 @@ function evaluateSingleExternalPackBinding(
                 severity: "error",
                 subject: manifestRel,
                 message: `External pack '${binding.pack_id}' manifest '${manifestRel}' contains invalid suite path '${String(suite.path)}'.`,
+              });
+              continue;
+            }
+            const declaredSuiteSha = suite.sha256;
+            if (
+              declaredSuiteSha !== undefined &&
+              declaredSuiteSha !== null &&
+              (typeof declaredSuiteSha !== "string" ||
+                !BARE_SHA256_PATTERN.test(declaredSuiteSha))
+            ) {
+              failed = true;
+              findings.push({
+                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+                severity: "error",
+                subject: suite.path,
+                message: `External pack '${binding.pack_id}' suite '${suite.path}' declares an invalid sha256 value in '${manifestRel}'.`,
               });
               continue;
             }
@@ -429,7 +477,7 @@ function evaluateSingleExternalPackBinding(
                 });
                 continue;
               }
-              if (typeof suite.sha256 === "string" && suite.sha256.length > 0) {
+              if (typeof declaredSuiteSha === "string") {
                 suiteBytes = readFileSync(suiteAbs);
               }
             } catch (err) {
@@ -453,13 +501,13 @@ function evaluateSingleExternalPackBinding(
             }
             if (suiteBytes !== undefined) {
               const actualSuiteHash = sha256Hex(suiteBytes);
-              if (actualSuiteHash !== suite.sha256) {
+              if (actualSuiteHash !== declaredSuiteSha) {
                 failed = true;
                 findings.push({
                   code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
                   severity: "error",
                   subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' SHA-256 '${actualSuiteHash}' mismatches manifest '${suite.sha256}'.`,
+                  message: `External pack '${binding.pack_id}' suite '${suite.path}' SHA-256 '${actualSuiteHash}' mismatches manifest '${String(declaredSuiteSha)}'.`,
                 });
               }
             }
@@ -469,20 +517,23 @@ function evaluateSingleExternalPackBinding(
     }
   }
 
+  const hasExplicitPin =
+    pinnedRevision !== undefined || pinnedManifestSha256 !== undefined;
   return {
     pack_id: binding.pack_id,
     repository: binding.repository,
     tier: binding.tier,
     mount_env_var: binding.mount_env_var,
-    pinned_revision: binding.pinned_revision,
-    manifest_sha256: binding.manifest_sha256,
+    ...pinFields,
     status: failed ? "failed" : "passed",
     actual_revision: actualRevision,
     actual_manifest_sha256: actualManifestSha256,
     suite_count: suiteCount,
     detail: failed
       ? `External pack '${binding.pack_id}' mounted verification failed.`
-      : `Verified mounted external pack '${binding.pack_id}' (${binding.tier}) at pinned revision and manifest SHA-256.`,
+      : hasExplicitPin
+        ? `Verified mounted external pack '${binding.pack_id}' (${binding.tier}) at pinned revision and/or manifest SHA-256.`
+        : `Verified mounted external pack '${binding.pack_id}' (${binding.tier}) checkout, manifest, and suites (unpinned).`,
   };
 }
 
@@ -893,12 +944,8 @@ export function evaluateVerifyTreeDrift(
     }
   }
 
-  const migratedExternalPaths = new Set<string>();
   const externalPackResults: ExternalPackBindingResult[] = [];
   for (const binding of pack.externalPackBindings ?? []) {
-    for (const rel of binding.migrated_repo_paths ?? []) {
-      migratedExternalPaths.add(normalizeRelPath(rel));
-    }
     externalPackResults.push(
       evaluateSingleExternalPackBinding(
         binding,
@@ -917,9 +964,6 @@ export function evaluateVerifyTreeDrift(
           continue;
         }
         const rel = `tests/verify_tree/${entry}`;
-        if (migratedExternalPaths.has(rel)) {
-          continue;
-        }
         if (!boundLeafPaths.has(rel)) {
           findings.push({
             code: "ORPHAN_VERIFY_TREE_TEST",
@@ -1038,10 +1082,7 @@ export function evaluateVerifyTreeDrift(
     const allNewFilesMapped =
       newLeafOrLedgerPaths.length > 0 &&
       newLeafOrLedgerPaths.every(
-        (p) =>
-          boundLeafPaths.has(p) ||
-          boundLedgerPaths.has(p) ||
-          migratedExternalPaths.has(p),
+        (p) => boundLeafPaths.has(p) || boundLedgerPaths.has(p),
       );
     const watchedTargets = watchesByPr.get(pr.number);
 

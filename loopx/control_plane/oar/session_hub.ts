@@ -914,6 +914,8 @@ export function extractSanitizedNativeChildItem(
 export class OarSessionHub {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
   private readonly pendingSessionKeys = new Set<string>();
+  private pendingOpenScope = new AbortController();
+  private activeDisposeAllCount = 0;
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly degradedPersistenceBySession = new Map<string, PersistenceHealth>();
   private readonly resolveRuntime: RuntimeResolver;
@@ -1064,13 +1066,20 @@ export class OarSessionHub {
   }
 
   async openSession(params: OpenOarSessionParams, owner?: AbortSignal): Promise<Record<string, unknown>> {
+    const openSignal = owner ? AbortSignal.any([owner, this.pendingOpenScope.signal]) : this.pendingOpenScope.signal;
     const sessionKey = (params.sessionKey ?? `oar_${randomUUID().replaceAll("-", "")}`).trim();
     if (!sessionKey) {
       throw new EffectRuntimeRequestError("sessionKey must be non-empty", "invalid_request");
     }
+    if (openSignal.aborted) {
+      throw normalizeOarError(openSignal.reason);
+    }
     const inflightClose = this.closingSessions.get(sessionKey);
     if (inflightClose) {
       await inflightClose.catch(() => {});
+    }
+    if (openSignal.aborted) {
+      throw normalizeOarError(openSignal.reason);
     }
     if (this.sessions.has(sessionKey) || this.pendingSessionKeys.has(sessionKey)) {
       throw new EffectRuntimeRequestError(
@@ -1092,8 +1101,10 @@ export class OarSessionHub {
 
     let mcpBridge: LoopxControlPlaneMcpBridge | null = null;
     let openedSession: Session | null = null;
+    let unsubscribeOnFailure: (() => void) | undefined;
+    let observerActive = true;
     let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
-    let persistedSessionRow = false;
+    let persistedOpenHealth: PersistenceHealth | null = null;
     let legacySessionId: string | null = null;
     try {
       if (params.sessionKey && this.sessionStore) {
@@ -1121,6 +1132,7 @@ export class OarSessionHub {
         : params.cursorSdkModule
           ? await loadWorkbenchCursorRuntime(params.cursorSdkModule)
           : await this.resolveRuntime(params.runtimeId, params.clientEnvironment);
+      openSignal.throwIfAborted();
       const snapshot = params.workbenchEnvironment ? params.env : params.clientEnvironment;
       const processEnv = runtime.execution === "process"
         ? snapshot
@@ -1129,6 +1141,7 @@ export class OarSessionHub {
         : undefined;
       const sessionEnv = processEnv ?? (params.env ? { ...params.env, ...oarSecretDenyOverlay(params.env) } : undefined);
       const installation = await resolveRuntimeInstallation(runtime, params.executablePath, processEnv);
+      openSignal.throwIfAborted();
 
       if (installation.kind !== "available") {
         throw new EffectRuntimeRequestError(
@@ -1149,6 +1162,7 @@ export class OarSessionHub {
           const served = await mcpBridge.start();
           mcpServers.push(served.server);
           mcpAttached = true;
+          openSignal.throwIfAborted();
         } else if (callbackHostTools.length > 0) {
           throw new EffectRuntimeRequestError(
             `OAR runtime '${runtime.id}' cannot attach HTTP MCP callback tools`,
@@ -1201,10 +1215,10 @@ export class OarSessionHub {
         effectiveInstallation = { ...installation, command: dshBudgetOverlay.wrapperCommand };
       }
 
-      owner?.throwIfAborted();
+      openSignal.throwIfAborted();
       const session = await runtime.session(effectiveInstallation, built.sessionOptions);
       openedSession = session;
-      owner?.throwIfAborted();
+      openSignal.throwIfAborted();
       if (params.resume !== undefined && !params.fork && session.id !== params.resume) {
         throw new EffectRuntimeRequestError(
           "OAR did not resume the requested native session",
@@ -1257,25 +1271,43 @@ export class OarSessionHub {
         activeTurnPersistence: null,
       };
 
+      // Read provider-owned reply fields before claiming an archive key. A failed
+      // handshake must leave a previously unused durable key available for retry.
+      const nativeHandshake = typeof session.records === "function" ? extractAcpHandshakeMetadata(session.records()) : null;
+      const opened = {
+        schema_version: "loopx_oar_session_opened_v0",
+        session_key: sessionKey,
+        runtime_id: runtime.id,
+        native_session_id: session.id,
+        placement: session.placement,
+        capabilities: session.capabilities,
+        mcp_attached: mcpAttached,
+        security_boundary: built.securityBoundary,
+        model: session.model().value,
+        effort: session.effort().value,
+        service_tier: session.serviceTier().value,
+      };
+      openSignal.throwIfAborted();
       const priorHealth = this.sessionStore?.upsertSession({
         sessionKey,
         runtimeId: runtime.id,
         nativeSessionId: session.id,
         cwd: params.cwd,
         permissionMode: params.permissionMode ?? "workspace_write",
-        model: session.model().value ?? params.model ?? null,
-        effort: session.effort().value ?? params.effort ?? null,
-        serviceTier: session.serviceTier().value ?? params.serviceTier ?? null,
+        model: opened.model ?? params.model ?? null,
+        effort: opened.effort ?? params.effort ?? null,
+        serviceTier: opened.service_tier ?? params.serviceTier ?? null,
         openedAtMs: entry.openedAtMs,
         legacySessionId,
         openStream: true,
       });
-      persistedSessionRow = this.sessionStore !== null;
+      if (this.sessionStore) persistedOpenHealth = persistence;
       if (priorHealth && !persistence.degraded) Object.assign(persistence, priorHealth);
 
       let failureNeedsFlush = false;
       const unsub = session.rawEvents(
         (record: RawEvent) => {
+          if (!observerActive) return;
           entry.lastActivityMs = Date.now();
           // A long turn may evict its native request header before settlement.
           if (entry.activeTurnAbort && entry.expectedMaxTokens !== undefined && !entry.turnBudgetError) {
@@ -1323,34 +1355,21 @@ export class OarSessionHub {
         },
         { sessionId: session.id, afterSeq: -1 },
       );
+      unsubscribeOnFailure = unsub;
+      const acpMeta = nativeHandshake ?? extractAcpHandshakeMetadata(entry.records.slice(entry.recordHead));
+      openSignal.throwIfAborted();
       const release = () => {
         if (this.sessions.get(sessionKey) === entry) void this.closeSession(sessionKey).catch(() => {});
       };
       owner?.addEventListener("abort", release, { once: true });
       (entry as { unsubscribe: () => void }).unsubscribe = () => {
+        observerActive = false;
         owner?.removeEventListener("abort", release);
         unsub();
       };
       this.sessions.set(sessionKey, entry);
-      openedSession = null;
-      persistedSessionRow = false;
-
-      const snapshotRecords =
-        typeof session.records === "function" ? session.records() : entry.records.slice(entry.recordHead);
-      const acpMeta = extractAcpHandshakeMetadata(snapshotRecords);
-
       return {
-        schema_version: "loopx_oar_session_opened_v0",
-        session_key: sessionKey,
-        runtime_id: runtime.id,
-        native_session_id: session.id,
-        placement: session.placement,
-        capabilities: session.capabilities,
-        mcp_attached: mcpAttached,
-        security_boundary: built.securityBoundary,
-        model: session.model().value,
-        effort: session.effort().value,
-        service_tier: session.serviceTier().value,
+        ...opened,
         ...(acpMeta.configOptions !== null ? { config_options: acpMeta.configOptions } : {}),
         ...(acpMeta.models !== null ? { models: acpMeta.models } : {}),
         ...(acpMeta.agentCapabilities !== null
@@ -1358,20 +1377,20 @@ export class OarSessionHub {
           : {}),
       };
     } catch (error) {
-      if (openedSession) {
-        await openedSession.dispose().catch(() => {});
-      }
-      if (persistedSessionRow) {
+      observerActive = false;
+      try { unsubscribeOnFailure?.(); } catch { /* continue native cleanup */ }
+      // Each resource gets its own cleanup attempt, including when a provider
+      // throws synchronously. The caller must receive the original open error.
+      try { await openedSession?.dispose(); } catch { /* continue cleanup */ }
+      if (persistedOpenHealth && this.sessionStore) {
         try {
-          this.sessionStore?.markSessionClosed(sessionKey);
-        } catch {
-          // Best-effort cleanup of half-opened session row.
-        }
+          if (this.sessionStore.releaseFailedOpen(sessionKey, persistedOpenHealth)) {
+            this.degradedPersistenceBySession.delete(sessionKey);
+          }
+        } catch { /* preserve in-memory persistence diagnostics */ }
       }
-      dshBudgetOverlay?.cleanup();
-      if (mcpBridge) {
-        await mcpBridge.close().catch(() => {});
-      }
+      try { dshBudgetOverlay?.cleanup(); } catch { /* continue cleanup */ }
+      try { await mcpBridge?.close(); } catch { /* preserve the opening failure */ }
       throw normalizeOarError(error);
     } finally {
       this.pendingSessionKeys.delete(sessionKey);
@@ -2056,13 +2075,27 @@ export class OarSessionHub {
   }
 
   async disposeAll(): Promise<number> {
-    const keys = [...this.sessions.keys()];
-    for (const key of keys) {
-      await this.closeSession(key).catch(() => {});
+    // Native session startup has no cancellation API. Fence in-flight and
+    // concurrent opens across the full disposal drain so a late provider result
+    // is disposed before it can publish a session.
+    this.activeDisposeAllCount += 1;
+    this.pendingOpenScope.abort(
+      new EffectRuntimeRequestError("OAR session hub was disposed during open", "oar_host_unavailable"),
+    );
+    try {
+      const keys = [...this.sessions.keys()];
+      for (const key of keys) {
+        await this.closeSession(key).catch(() => {});
+      }
+      if (this.closingSessions.size > 0) {
+        await Promise.allSettled([...this.closingSessions.values()]);
+      }
+      return keys.length;
+    } finally {
+      this.activeDisposeAllCount -= 1;
+      if (this.activeDisposeAllCount === 0) {
+        this.pendingOpenScope = new AbortController();
+      }
     }
-    if (this.closingSessions.size > 0) {
-      await Promise.allSettled([...this.closingSessions.values()]);
-    }
-    return keys.length;
   }
 }

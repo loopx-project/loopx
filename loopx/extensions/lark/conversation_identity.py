@@ -8,13 +8,48 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .goal_channel_transport import APP_ID_PATTERN, call, json_payload, lark_args
 from .identity_shapes import LARK_OPEN_ID_PATTERN as OPEN_ID_PATTERN
 from .goal_topic_connections import _profile_ref
 from .cli_transport import CommandRunner
+
+_TRANSIENT_IDENTITY_ERROR_RE = re.compile(
+    r"(?:eof|timed?\s*out|deadline exceeded|connection reset|connection refused|"
+    r"broken pipe|tls|handshake|502|503|504|bad gateway|service unavailable|"
+    r"temporarily unavailable|network is unreachable|i/o timeout|proxyconnect|"
+    r"temporary failure|too many requests|429)",
+    re.IGNORECASE,
+)
+_NON_TRANSIENT_ERROR_TYPES = frozenset({"validation", "auth", "permission"})
+_NON_TRANSIENT_ERROR_SUBTYPES = frozenset({"invalid_argument", "not_found", "unauthorized", "forbidden"})
+
+
+def _is_transient_identity_failure(
+    result: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    bot: object,
+) -> bool:
+    """Return True only when a read-only `--verify` probe failed due to a transient transport error."""
+    if result.get("timed_out") is True:
+        return True
+    err = payload.get("error")
+    if isinstance(err, Mapping):
+        if str(err.get("type") or "").lower() in _NON_TRANSIENT_ERROR_TYPES:
+            return False
+        if str(err.get("subtype") or "").lower() in _NON_TRANSIENT_ERROR_SUBTYPES:
+            return False
+    diag_parts = [str(result.get("stderr") or "")]
+    if result.get("returncode") != 0:
+        diag_parts.append(str(result.get("stdout") or ""))
+        return bool(_TRANSIENT_IDENTITY_ERROR_RE.search("\n".join(diag_parts)))
+    if isinstance(bot, Mapping) and bot.get("available") is True and bot.get("verified") is not True:
+        diag_parts.append(str(bot.get("message") or ""))
+        return bool(_TRANSIENT_IDENTITY_ERROR_RE.search("\n".join(diag_parts)))
+    return False
 
 
 def identity_ref(*values: str) -> str:
@@ -32,22 +67,42 @@ class LarkOwnerIdentityUnavailable(ValueError):
 
 
 def observe_lark_conversation_identity(*, profile: str, runner: CommandRunner,
-                                       cli_bin: str, audience: str = "owner") -> dict[str, Any]:
+                                       cli_bin: str, audience: str = "owner",
+                                       max_attempts: int = 3,
+                                       retry_delay_seconds: float = 0.25,
+                                       sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     if audience not in {"owner", "group"}:
         raise ValueError("unsupported conversation audience")
     profile = _profile_ref(profile)
     if profile.casefold() == "default":
         raise ValueError("private conversations require an explicit non-default App profile")
-    result = call(runner, lark_args(cli_bin=cli_bin, profile=profile,
-                                  tail=["auth", "status", "--verify", "--json"]))
-    payload = json_payload(result)
-    identities = payload.get("identities")
-    identities = identities if isinstance(identities, Mapping) else {}
-    bot, owner = identities.get("bot"), identities.get("user")
-    app_id = str(payload.get("appId") or "")
-    if result.get("returncode") != 0 or not APP_ID_PATTERN.fullmatch(app_id):
-        raise ValueError("the selected App identity could not be verified")
-    if not isinstance(bot, Mapping) or not (bot.get("available") is True and bot.get("verified") is True):
+    attempts = max(1, int(max_attempts))
+    cmd = lark_args(cli_bin=cli_bin, profile=profile, tail=["auth", "status", "--verify", "--json"])
+    result: Mapping[str, Any] = {}
+    payload: Mapping[str, Any] = {}
+    bot: object = None
+    owner: object = None
+    app_id = ""
+    for attempt in range(1, attempts + 1):
+        result = call(runner, cmd)
+        payload = json_payload(result)
+        identities = payload.get("identities")
+        identities = identities if isinstance(identities, Mapping) else {}
+        bot, owner = identities.get("bot"), identities.get("user")
+        app_id = str(payload.get("appId") or "")
+        verified = (
+            result.get("returncode") == 0
+            and bool(APP_ID_PATTERN.fullmatch(app_id))
+            and isinstance(bot, Mapping)
+            and bot.get("available") is True
+            and bot.get("verified") is True
+        )
+        if verified:
+            break
+        if attempt < attempts and _is_transient_identity_failure(result, payload, bot):
+            if retry_delay_seconds > 0:
+                sleep(retry_delay_seconds * attempt)
+            continue
         raise ValueError("the selected App identity could not be verified")
     provider_ref = identity_ref(app_id)
     bot_display_name = str(bot.get("appName") or "")

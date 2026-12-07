@@ -26,6 +26,7 @@ from ..capabilities.pr_review_queue.readiness_observation import (
     read_readiness_observations,
     record_readiness_observation,
 )
+from ..capabilities.pr_review_queue.core import repositories_match_scope
 from ..capabilities.pr_review_queue.github_source import (
     GitHubPullRequestHeadMismatchError,
     GitHubPullRequestNotFoundError,
@@ -178,7 +179,7 @@ def register_pr_review_command(
         default=None,
         help="Deprecated alias: other-developers-first maps to forward; owner-first maps to reverse (complete actionable queue).",
     )
-    parser.add_argument("--review-order", choices=("forward", "reverse"), help="Override this call's configured review direction. Reverse inverts the complete actionable forward queue.")
+    parser.add_argument("--review-order", choices=("forward", "reverse"), help="Override this call's configured review direction. Reverse inverts the complete actionable forward queue (within each repository priority tier when multiple repositories are configured).")
     parser.add_argument("--agent-id", help="Registered Goal Agent whose capability direction is used; a bound Codex App thread is resolved automatically.")
     parser.add_argument(
         "--since",
@@ -881,7 +882,11 @@ def handle_pr_review_command(
             ).strip()
             if (
                 checkpoint_repository
-                and checkpoint_repository != str(repository or "").strip()
+                and not repositories_match_scope(
+                    checkpoint_repository,
+                    repository,
+                    current_repositories=active_repositories,
+                )
             ):
                 raise ValueError(
                     "observation state repository does not match the requested repository"
@@ -936,6 +941,7 @@ def handle_pr_review_command(
                 review_priority=resolved_review_priority,
                 review_order=selected_order,
                 owner_logins=payload["scheduling_policy"].get("owner_logins", []),
+                repositories=active_repositories,
             )
             payload["autonomous_review"] = autonomous_review
             payload["request"]["autonomous_observation"] = True

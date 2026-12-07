@@ -46,7 +46,7 @@ from .file_discovery import (
     _same_store_method, cached_external_conversations, external_source_route_path, file_change_fingerprint,
     later_equivalent_source_input, latest_selection_target_from_discovery, observe_quota_backlog_batch,
     observed_turn_event_summary, recovery_journal_fields, resolve_fresh_steward_flexible_allocation,
-    selection_rows_from_discovery, source_control_fields,
+    selection_rows_from_discovery, source_control_fields, strip_turn_attachment_bytes,
 )
 from .steward_commands import ExternalStewardCommissionMixin
 
@@ -213,8 +213,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             "request": recovery_row,
             "current_session": session, "binding": selected_binding,
             "context_recovery": {"version": MANAGER_CONTEXT_VERSION,
-                "failed_turn": ({key: value for key, value in turn.items() if key != "attachments"}
-                                if image_failure else turn),
+                "failed_turn": strip_turn_attachment_bytes(turn, drop_attachments=image_failure),
                 **({"image_attachments": {"request": _preparation_image_identity(row.get("attachments")),
                     "failed": _preparation_image_identity(turn.get("attachments")),
                     "admitted": _preparation_image_identity((admitted or {}).get("attachments"))},
@@ -222,8 +221,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     if image_failure else {"native_result_present": bool(store.native_result(session["session_id"], turn["turn_id"]))}
                     if runtime_failure else {}),
                 "observed_at": datetime.now(timezone.utc).isoformat(),
-                "admitted_turn": ({key: value for key, value in admitted.items() if key != "attachments"}
-                                  if image_failure and admitted is not None else admitted),
+                "admitted_turn": strip_turn_attachment_bytes(admitted, drop_attachments=image_failure),
                 "queued_input_present": (discovery_reads.queued(session["session_id"])
                     if discovery_reads is not None else bool(store.queued_turns(session["session_id"]))),
                 "attachments_present": bool(row.get("attachments")),

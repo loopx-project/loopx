@@ -394,6 +394,21 @@ export class OarSessionSqliteStore {
       .run(JSON.stringify(health), sessionKey, this.ownerLease?.slot ?? null);
   }
 
+  releaseFailedOpen(sessionKey: string, health: PersistenceHealth): boolean {
+    if (health.degraded === false) {
+      // Only release a fresh placeholder owned by this writer. A legacy
+      // identity, a replayed event, or a failure receipt is durable history.
+      const result = this.ensureOpen().prepare(
+        `DELETE FROM oar_sessions WHERE session_key = ? AND owner_slot = ? AND status = 'open'
+         AND legacy_session_id IS NULL AND archive_health IS NULL AND NOT EXISTS (
+           SELECT 1 FROM oar_records WHERE session_key = oar_sessions.session_key
+         )`,
+      ).run(sessionKey, this.ownerLease?.slot ?? null);
+      if (result.changes) return true;
+    }
+    return this.markSessionClosed(sessionKey, Date.now(), health.degraded ? health : undefined);
+  }
+
   markSessionClosed(sessionKey: string, closedAtMs = Date.now(), health?: PersistenceHealth): boolean {
     const db = this.ensureOpen();
     const result = db.prepare(

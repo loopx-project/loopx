@@ -499,3 +499,23 @@ test('HistoryStore projects local image paths from tool steps onto history.work 
     f.close();
   }
 });
+
+test('HistoryStore page turnIds omits null/empty entries and deduplicates repeated turn starts', async () => {
+  const f = fixture();
+  try {
+    f.add('t1', 'turn.started', { text: 'first' });
+    f.add('t1', 'turn.done', {});
+    f.store.appendEvent('thread', null, 'turn.started', { text: 'missing id' });
+    f.add('', 'turn.started', { text: 'empty id' });
+    f.add('t2', 'turn.started', { text: 'second' });
+    f.add('t2', 'turn.done', {});
+    f.add('t1', 'turn.started', { text: 'duplicate id' });
+    f.add('t3', 'turn.started', { text: 'third' });
+    f.add('t3', 'turn.done', {});
+
+    const page = await f.store.history.page('thread');
+    assert.deepEqual(page.turnIds, ['t1', 't2', 't3']);
+  } finally {
+    f.close();
+  }
+});

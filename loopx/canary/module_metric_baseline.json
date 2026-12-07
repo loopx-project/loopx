@@ -95,6 +95,23 @@
     },
     "loopx/control_plane/goals/goal_frontier/__init__.py": {
       "any_count": 0,
+      "dict_any_count": 0,
+      "lines": 1000
+    },
+    "loopx/control_plane/goals/goal_frontier/acceptance.py": {
+      "any_count": 0,
+      "dict_any_count": 0
+    },
+    "loopx/control_plane/goals/goal_frontier/ack_policy.py": {
+      "any_count": 0,
+      "dict_any_count": 0
+    },
+    "loopx/control_plane/goals/goal_frontier/projection.py": {
+      "any_count": 0,
+      "dict_any_count": 0
+    },
+    "loopx/control_plane/goals/goal_frontier/replan_rules.py": {
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/control_plane/goals/goal_frontier/terminal.py": {
@@ -181,6 +198,11 @@
       "any_count": 0,
       "dict_any_count": 0,
       "lines": 1427
+    },
+    "loopx/self_update.py": {
+      "any_count": 0,
+      "dict_any_count": 0,
+      "lines": 1799
     },
     "loopx/slash_command_install.py": {
       "any_count": 0,

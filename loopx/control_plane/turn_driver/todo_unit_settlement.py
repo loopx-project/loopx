@@ -35,7 +35,10 @@ from .host_input import (
     resolve_active_host_renderer,
 )
 from .quiet_turn_store import init_turn_prefetch_sqlite_db
-from .semantic_unit_hook import _evaluate_semantic_unit_fold
+from .semantic_unit_hook import (
+    _evaluate_semantic_unit_fold,
+    replayed_fold_satisfies_verifier_gate,
+)
 
 
 SEMANTIC_UNIT_STORE_SCHEMA = "loopx_semantic_unit_settlement_store_v0"
@@ -610,8 +613,41 @@ def commit_turn_semantic_unit_fold_after_settlement(
         if store_conflict:
             return None
         folds_map = _as_dict(state.get("folds"))
-        if isinstance(folds_map.get(replay_key), Mapping):
-            return {**_as_dict(folds_map[replay_key]), "replayed": True, "executed": False}
+        fold_anchors_map = _as_dict(state.get("fold_anchors"))
+        anchors_map = _as_dict(state.get("anchors"))
+        baselines_map = _as_dict(state.get("anchor_baselines"))
+        raw_vg = fold_cfg.get("verifier_gate")
+        verifier_gate_enabled = raw_vg is True or (
+            isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True
+        )
+        cached_fold = folds_map.get(replay_key)
+        had_cached_replay = isinstance(cached_fold, Mapping)
+        anchor = (
+            _as_dict(anchors_map.get(todo_id))
+            if isinstance(anchors_map.get(todo_id), Mapping)
+            else (
+                _as_dict(fold_anchors_map.get(replay_key))
+                if verifier_gate_enabled and had_cached_replay and isinstance(fold_anchors_map.get(replay_key), Mapping)
+                else (
+                    _as_dict(fold_cfg.get("anchor"))
+                    if verifier_gate_enabled and isinstance(fold_cfg.get("anchor"), Mapping)
+                    else None
+                )
+            )
+        )
+        if (
+            had_cached_replay
+            and isinstance(cached_fold, Mapping)
+            and replayed_fold_satisfies_verifier_gate(
+                cached_fold,
+                fold_cfg,
+                anchor=anchor,
+                todo_id=todo_id,
+                context_epoch=context_epoch,
+                goal_id=goal_id,
+            )
+        ):
+            return {**_as_dict(cached_fold), "replayed": True, "executed": False}
 
         explicit_source = fold_cfg.get("source_ref")
         source_ref = (
@@ -625,9 +661,6 @@ def commit_turn_semantic_unit_fold_after_settlement(
                 completion_record=_as_dict(scope.get("completion_record")),
             )
         )
-        anchors_map = _as_dict(state.get("anchors"))
-        baselines_map = _as_dict(state.get("anchor_baselines"))
-        anchor = _as_dict(anchors_map.get(todo_id)) if isinstance(anchors_map.get(todo_id), Mapping) else None
         recorded_baseline = baselines_map.get(todo_id)
         settlement_prep = build_settlement_fold_eval_request(
             fold_cfg=fold_cfg,
@@ -666,10 +699,45 @@ def commit_turn_semantic_unit_fold_after_settlement(
         if outcome.get("operator") == "FoldToReceipt":
             folds_map[replay_key] = outcome
             state["folds"] = folds_map
+            outcome_vg = outcome.get("verifier_gate")
+            if (
+                verifier_gate_enabled
+                and anchor is not None
+                and isinstance(outcome_vg, Mapping)
+                and outcome_vg.get("action") == "FoldToReceipt"
+            ):
+                fold_anchors_map[replay_key] = anchor
+                state["fold_anchors"] = fold_anchors_map
+            elif replay_key in fold_anchors_map:
+                fold_anchors_map.pop(replay_key, None)
+                if fold_anchors_map:
+                    state["fold_anchors"] = fold_anchors_map
+                else:
+                    state.pop("fold_anchors", None)
             anchors_map.pop(todo_id, None)
             baselines_map.pop(todo_id, None)
             state["anchors"] = anchors_map
             state["anchor_baselines"] = baselines_map
+            _sync_codex_context_if_configured(
+                plan=plan,
+                fold_cfg=fold_cfg,
+                event_fields={
+                    "semantic_unit_fold": {
+                        **fold_eval_req,
+                        "anchor": anchor,
+                        "obs_next_cmd": outcome.get("obs_next_cmd"),
+                    }
+                },
+            )
+        elif had_cached_replay:
+            folds_map.pop(replay_key, None)
+            state["folds"] = folds_map
+            if replay_key in fold_anchors_map:
+                fold_anchors_map.pop(replay_key, None)
+                if fold_anchors_map:
+                    state["fold_anchors"] = fold_anchors_map
+                else:
+                    state.pop("fold_anchors", None)
             _sync_codex_context_if_configured(
                 plan=plan,
                 fold_cfg=fold_cfg,
