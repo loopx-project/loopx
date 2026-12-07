@@ -137,7 +137,8 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
                 "implicit invariants" in sec and "counterexample" in sec
             ),
             "deletion pressure lens": (
-                "delete half the codebase without breaking anything" in sec
+                "deletion pressure" in sec
+                and re.search(r"what can be deleted(?: now)? without breaking callers or contracts", sec) is not None
                 and "never delete" not in sec
             ),
             "property/mutation test check": "property" in sec and "mutation" in sec,
@@ -447,11 +448,12 @@ def test_skill_section_extractor_ignores_fenced_headings_and_catches_modality_in
     assert "## Next" not in extracted
 
     pr_review = (REPO_ROOT / "skills" / "loopx-pr-review" / "SKILL.md").read_text(encoding="utf-8")
-    mutated_review = pr_review.replace(
-        "Delete half the codebase without breaking anything",
-        "Never delete code without breaking anything",
-        1,
+    mutated_review, count = re.subn(
+        r"what can be deleted(?: now)? without breaking callers or contracts",
+        "what must never be deleted",
+        pr_review, count=1,
     )
+    assert count == 1
     assert "deletion pressure lens" in _missing_adversarial_skill_clauses("loopx-pr-review", mutated_review)
 
     self_repair = (REPO_ROOT / "skills" / "loopx-self-repair" / "SKILL.md").read_text(encoding="utf-8")
