@@ -233,6 +233,22 @@ def _handle_turn_command_scoped(
             or any(getattr(args, key, None) for key in ("resume_goal_id", "resume_agent_id", "resume_todo_id"))
         ):
             raise ValueError("--todo-id selects fresh work and cannot retarget a resumed Turn or session")
+        if (
+            args.host == "codex-cli"
+            and getattr(args, "codex_controller_worker_preview", None) is not None
+            and not getattr(args, "resume_turn_key", None)
+        ):
+            # A fresh request with a known incompatible policy must stop
+            # before the start hooks, context freeze, or execution claim.
+            from ..capabilities.context_strategy import resolve_context_strategy_config
+            from .turn_host_request import require_codex_role_preview_context_strategy
+
+            require_codex_role_preview_context_strategy(resolve_context_strategy_config(
+                cli_mode=args.context_strategy_mode,
+                cli_json=args.context_strategy_json,
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+            ))
         delegated_context = None
         if getattr(args, "delegation_context_json", None) is not None:
             if getattr(args, "resume_turn_key", None):
