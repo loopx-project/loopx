@@ -6,8 +6,7 @@ import type {
 
 /**
  * Closed transitional allowlist of public L0/L1 Python suites under `tests/verify_tree/`.
- * Any new `tests/verify_tree/*.py` file outside this set (and not listed as a
- * migrated external-pack path during Slice A transition) fails `drift_guard.ts`
+ * Any new `tests/verify_tree/*.py` file outside this set fails `drift_guard.ts`
  * unless explicitly bound to a canonical node in `LOOPX_VERIFY_TREE_PACK`.
  */
 export const TRANSITIONAL_PYTHON_VERIFY_TREE_ALLOWLIST: ReadonlySet<string> =
@@ -402,7 +401,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       parentBenchmarkIds: ["B01"],
       requiresSystemInvariants: ["SYS-5", "SYS-6"],
       counterexample:
-        "Manager context offloads only 3 sections while leaking ~43 KB of duplicate agents[*].todos and lifecycle payloads inline or mutating caller dicts.",
+        "Manager context leaks duplicate inline sections or mutates caller dicts instead of offloading losslessly.",
       leafBindings: [CONTEXT_DELIVERY_TREE_LEAF, PROJECTION_OUTPUT_BUDGET_TREE_LEAF],
       ledgerRefs: [LEDGER_STEWARD_EFFICIENCY],
     },
@@ -488,10 +487,10 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J01",
       domainId: "DOM-A",
-      title: "Zero-config startup, existing :8767 Core reuse & zero-copy local session import",
+      title: "Zero-config startup, single-daemon loopback Core reuse & pointer-based local session import",
       maturity: "planned_gap",
       productInvariants: [
-        "Reuse healthy loopback :8767 Core daemon without spawning duplicate servers",
+        "Reuse healthy loopback Core daemon without spawning duplicate servers",
         "Import existing local sessions by pointer without duplicating transcripts",
       ],
       requiresSystemInvariants: ["SYS-1", "SYS-6", "SYS-8"],
@@ -508,15 +507,15 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J02",
       domainId: "DOM-A",
-      title: "Multi-host streaming chat, in-flight Stop/Steer/Queue & 1-click 0-Token Fork",
+      title: "Multi-host streaming chat, in-flight Stop/Steer/Queue & prefix-preserving Fork",
       maturity: "planned_gap",
       productInvariants: [
         "Stop fences exact session/turn claims so late responses never reopen stopped turns",
-        "1-click 0-Token Fork shares immutable parent prefix bytes without re-inference",
+        "Prefix-preserving Fork shares immutable parent prefix bytes without unnecessary re-inference",
       ],
       requiresSystemInvariants: ["SYS-1", "SYS-2", "SYS-3", "SYS-5"],
       counterexample:
-        "Late provider chunk after Stop mutates conversation state or Fork recomputes parent tokens.",
+        "Late provider chunk after Stop mutates conversation state or Fork invalidates immutable parent prefix continuity.",
       leafBindings: [
         PORTABLE_CLI_TREE_LEAF,
         RELEASE_INVARIANTS_LEAF,
@@ -528,15 +527,15 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J03",
       domainId: "DOM-B",
-      title: "1-click promote_attach to Goal-backed loop, supervision bar & 15 inline typed approval cards",
+      title: "Session-to-Goal promotion, supervision bar & inline typed approval gates",
       maturity: "planned_gap",
       productInvariants: [
         "Session-to-Goal promotion preserves actor/context continuity without transcript loss",
-        "Inline approval cards bind exact typed gate identity and revision CAS",
+        "Inline approval gates bind exact typed gate identity and revision CAS",
       ],
       requiresSystemInvariants: ["SYS-1", "SYS-2", "SYS-4", "SYS-6"],
       counterexample:
-        "Promoting an active chat drops pending approvals or allows stale card replay to approve a newer gate.",
+        "Promoting an active chat drops pending approvals or allows stale gate replay to approve a newer gate.",
       leafBindings: [PORTABLE_CLI_TREE_LEAF, COORDINATION_HOOKS_TREE_LEAF],
       ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
@@ -544,7 +543,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J04",
       domainId: "DOM-B",
-      title: "Same (Goal, Agent) original conversation fast-lane chat + slow-lane native_turn + unobstructed /stop",
+      title: "Dual-lane foreground chat + background governed Turn with unobstructed /stop",
       maturity: "planned_gap",
       productInvariants: [
         "Foreground chat remains responsive while governed native_turn executes in background",
@@ -565,11 +564,11 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J05",
       domainId: "DOM-B",
-      title: "Isolated-Origin CSP sandbox HTML report review (zero read-side mutation) + 6-tuple Explore multi-arm comparison",
+      title: "Sandboxed read-only artifact review (zero read-side mutation) & multi-arm Explore comparison",
       maturity: "planned_gap",
       productInvariants: [
         "HTML artifacts render inside an isolated Origin + strict CSP with zero read-side state mutation",
-        "Explore multi-arm comparison preserves full 6-tuple provenance across arms",
+        "Explore multi-arm comparison preserves verified provenance across arms without mutating canonical state",
       ],
       requiresSystemInvariants: ["SYS-1", "SYS-4", "SYS-6"],
       counterexample:
@@ -581,15 +580,15 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J06",
       domainId: "DOM-C",
-      title: "Repo-external lark-bridge loopback connect & dual-surface confirmed listening vs unconfirmed state parity",
+      title: "Repo-external IM bridge loopback connect & dual-surface confirmed listening parity",
       maturity: "qualified_on_main",
       productInvariants: [
         "Configured credentials never report listening before live loopback consumer handshake",
-        "Workbench and Lark report identical confirmed listening vs unconfirmed bridge states",
+        "Workbench and IM channel surfaces report identical confirmed listening vs unconfirmed bridge states",
       ],
       requiresSystemInvariants: ["SYS-1", "SYS-6", "SYS-8"],
       counterexample:
-        "Configured but disconnected lark-bridge displays green active status and drops inbound IM events.",
+        "Configured but disconnected IM bridge displays active listening status and drops inbound events.",
       leafBindings: [CLI_ENTRYPOINT_TREE_LEAF, PORTABLE_CLI_TREE_LEAF],
       ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
@@ -597,15 +596,15 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J07",
       domainId: "DOM-C",
-      title: "3-tier group binding, flat main-group 3-point low-noise discipline & dual-@ active-worker deduplication",
+      title: "Isolated channel/thread routing, low-noise milestone emission & active-worker deduplication",
       maturity: "planned_gap",
       productInvariants: [
-        "Main group, topic thread, and DM bindings isolate Goal routing without cross-talk",
-        "Flat main group emits only at intake/blocker/final-delivery and deduplicates dual-@ mentions on one active worker",
+        "Channel, thread, and DM bindings isolate Goal routing without cross-talk",
+        "Shared channels emit concise milestone updates and deduplicate concurrent mentions targeting one active worker",
       ],
       requiresSystemInvariants: ["SYS-1", "SYS-2", "SYS-4", "SYS-7"],
       counterexample:
-        "Dual-@ mention launches two competing worker turns or floods flat main group with intermediate logs.",
+        "Duplicate mention launches competing worker turns or floods a shared channel with intermediate logs.",
       leafBindings: [COORDINATION_HOOKS_TREE_LEAF, PROJECTION_OUTPUT_BUDGET_TREE_LEAF],
       ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
@@ -613,16 +612,16 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J08",
       domainId: "DOM-C",
-      title: "In-flight steering, one-time claim card gate & post-archive exact-audience original-route return",
+      title: "In-flight steering, single-use claim gate & post-archive exact-audience original-route return",
       maturity: "qualified_on_main",
       productInvariants: [
-        "Interactive claim cards enforce single-use token consumption",
+        "Interactive claim gates enforce single-use token consumption",
         "Late results after session archive/switch still return to the exact permitted audience on the original route",
       ],
       requiresSystemInvariants: ["SYS-2", "SYS-3", "SYS-4", "SYS-6"],
       subsystemBranchIds: ["S2", "S3"],
       counterexample:
-        "Repeated button click double-claims work or archived session reroutes private output to a wider group.",
+        "Repeated callback double-claims work or archived session reroutes private output to a wider audience.",
       leafBindings: [
         COORDINATION_HOOKS_TREE_LEAF,
         {
@@ -640,11 +639,11 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J09",
       domainId: "DOM-D",
-      title: "Cross-Goal truthful triage (user_gate/user_action/agent_work/unverified_dependency) + <=32 independent context_handoff dispatches",
+      title: "Cross-Goal truthful triage (user_gate/user_action/agent_work/unverified_dependency) & scoped handoff dispatches",
       maturity: "qualified_on_main",
       productInvariants: [
         "Stale open Todos never fabricate owner merge/approval demands without current external verification",
-        "Up to 32 (goal_id, agent_id) context_handoff entries dispatch independently with per-recipient briefs and receipts",
+        "Independent scoped handoffs dispatch per recipient with isolated briefs and receipts (no batch completion inference)",
       ],
       requiresSystemInvariants: ["SYS-1", "SYS-4", "SYS-6", "SYS-7"],
       subsystemBranchIds: ["S1", "S2", "S3", "S4", "S5", "S6"],
@@ -661,16 +660,16 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       kind: "journey",
       id: "J10",
       domainId: "DOM-D",
-      title: "Zero-spend quiet continuous_monitor, [window_start, window_end) periodic report reconciliation & entitlement/loop circuit breakers",
+      title: "Zero-spend quiet continuous_monitor, bounded-window report reconciliation & entitlement/loop circuit breakers",
       maturity: "planned_gap",
       productInvariants: [
         "Unchanged continuous_monitor polls spend zero model tokens/slots",
-        "Offset-aware [window_start, window_end) pagination pins expected_source_revision; entitlement and cross-bot loop breakers fail closed",
+        "Bounded-window pagination pins expected_source_revision; entitlement and loop circuit breakers fail closed",
       ],
       requiresSystemInvariants: ["SYS-3", "SYS-4", "SYS-7", "SYS-8"],
       subsystemBranchIds: ["S1", "S2", "S4", "S5", "S6"],
       counterexample:
-        "Quiet monitor wakes paid model every poll, sliding lookback drops boundary deliveries, or free-plan/mutual-@ bots loop indefinitely.",
+        "Quiet monitor wakes paid model every poll, sliding lookback drops boundary deliveries, or ineligible/looping executors run unboundedly.",
       leafBindings: [
         RELEASE_INVARIANTS_LEAF,
         QUOTA_SETTLEMENT_TREE_LEAF,
@@ -763,93 +762,9 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
     {
       pack_id: "loopx-core-deep",
       repository: "loopx-project/loopx-verify-trees",
-      pinned_revision: "af5de1af3878c29330e70a6fd88772bdd0d479f5",
-      manifest_sha256:
-        "e8c113572837d012d8c6916b5c5acca2091ad8a3644838aeb236f2f191133d44",
       tier: "L2_private_deep",
       mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
       manifest_path: "packs/loopx-core-deep/manifest.json",
-      migrated_repo_paths: [
-        "tests/verify_tree/test_nextgen_delegation_replan_tree.py",
-        "tests/verify_tree/test_nextgen_steward_contract_tree.py",
-        "tests/verify_tree/test_nextgen_lark_chat_contract_tree.py",
-        "tests/verify_tree/test_steward_token_efficiency_verify_tree.py",
-        "tests/verify_tree/test_nextgen_antigravity_steward_tree.py",
-        "tests/verify_tree/test_nextgen_turn_replan_and_inbox_tree.py",
-        "tests/verify_tree/test_nextgen_chat_bindings_tree.py",
-        "tests/verify_tree/test_nextgen_lark_private_tree.py",
-        "tests/verify_tree/test_nextgen_decision_capture_heartbeat_tree.py",
-        "tests/verify_tree/test_nextgen_stage_then_swap_fold_tree.py",
-        "tests/verify_tree/test_nextgen_replan_effect_runtime_tree.py",
-      ],
-    },
-  ],
-  relatedOpenPrWatches: [
-    {
-      prNumber: 10261,
-      title: "Sync history-working-set delivery status on main after closing #8450",
-      targetNodeIds: ["J02", "B01", "SYS-5"],
-      rationale: "Aligns history-working-set and roadmap maturity docs with shipped default-off slices.",
-    },
-    {
-      prNumber: 10270,
-      title: "Offer saved context deltas on verified DSH resumes",
-      targetNodeIds: ["J02", "B01", "SYS-5"],
-      rationale: "Extends verified DSH resume context delta delivery under SYS-5.",
-    },
-    {
-      prNumber: 10277,
-      title: "OAR session policy, closeOnDisconnect & probe/engine invariants",
-      targetNodeIds: ["J01", "J02", "SYS-2", "SYS-8"],
-      rationale: "Hardens OAR session lifecycle and readiness probes under Workbench Chat.",
-    },
-    {
-      prNumber: 10275,
-      title: "OAR multiplexed session host framing, control slots & token rotation",
-      targetNodeIds: ["J01", "J02", "SYS-2", "SYS-6", "SYS-8"],
-      rationale: "Hardens multiplexed transport framing and credential rotation boundaries.",
-    },
-    {
-      prNumber: 10284,
-      title: "Core skill adversarial invariant, deletion, property-test & 100x lenses",
-      targetNodeIds: ["L0", "B01", "B02"],
-      rationale: "Reinforces Loop 2 counterexample discovery and Loop 3 subtraction review gates.",
-    },
-    {
-      prNumber: 10291,
-      title: "Keep the admitted request revision through delegation replan settlement",
-      targetNodeIds: ["J04", "J09", "SYS-3", "SYS-7"],
-      rationale: "Preserves admitted request revision across delegation replan settlement.",
-    },
-    {
-      prNumber: 10289,
-      title: "Bind replan successor creation and recovery to the admitted review",
-      targetNodeIds: ["J04", "J09", "SYS-3", "SYS-7"],
-      rationale: "Binds replan successor admission and recovery to the admitted review basis.",
-    },
-    {
-      prNumber: 10259,
-      title: "Coordination registered-agent closeout on goal-wide User action under hard_lease",
-      targetNodeIds: ["J03", "J09", "SYS-1", "SYS-2"],
-      rationale: "Refines pure-TS todo_lifecycle_decision.ts under hard_lease goals.",
-    },
-    {
-      prNumber: 10249,
-      title: "Host resource-headroom probe and recovery capture pruning",
-      targetNodeIds: ["B01", "B02", "SYS-8"],
-      rationale: "Adds host resource-headroom gating and recovery capture retention hygiene.",
-    },
-    {
-      prNumber: 10247,
-      title: "Quota claim_required Turn settlement after completion",
-      targetNodeIds: ["J04", "SYS-3", "SYS-4"],
-      rationale: "Closes Turn vs Todo post-completion settlement gap.",
-    },
-    {
-      prNumber: 9548,
-      title: "Steward PR-signal cross-generation pagination counterexample",
-      targetNodeIds: ["J09", "SYS-4"],
-      rationale: "Candidate Lean 4 cross-generation pagination counterexample.",
     },
   ],
 };
