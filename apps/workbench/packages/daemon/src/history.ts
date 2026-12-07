@@ -441,8 +441,8 @@ export class HistoryStore {
     }
     // Read only the indexed turn boundaries, never the message/tool payloads. Paging keeps
     // the initial index; live turn.started events extend it in the client.
-    const turnIds = before === undefined ? (this.db.prepare("SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' AND seq<=? ORDER BY seq")
-      .all(thread, snapshotSeq) as { turn_id: string }[]).map(row => row.turn_id) : undefined;
+    const turnIds = before === undefined ? [...new Set((this.db.prepare("SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' AND seq<=? AND turn_id IS NOT NULL AND turn_id!='' ORDER BY seq")
+      .all(thread, snapshotSeq) as { turn_id: string }[]).map(row => row.turn_id))] : undefined;
     if (forward) return { events, snapshotSeq, nextCursor: hasNewer ? end - 1 : null, hasOlder: false, hasNewer, turnIds };
     return { events, snapshotSeq, nextCursor: hasOlder ? start : null, hasOlder, turnIds };
   }
