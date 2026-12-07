@@ -115,7 +115,7 @@ import { StewardPage } from './components/StewardPage';
 import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { useLoopxStatus } from './loopx/use-status';
-import { needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree } from './loopx/status';
+import { failureLabel, needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
@@ -3767,6 +3767,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           storagePrefix={showcase ? 'calli.showcase.sidebar' : undefined}
           showEmptySections={!showcase}
           threads={listedThreads}
+          coreDirectory={token && !api.demo && !showcase && !hostId && !merging ? {
+            goals: loopxStatus?.goals ?? [],
+            pending: !loopxStatus && !loopxRead.failure,
+            failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
+            retry: loopxRead.reload,
+            open: goalId => openGoal(goalId, 'conversations'),
+          } : undefined}
           members={teamMembers}
           dispatchedChildren={dispatchedChildren}
           forks={forkMembers}

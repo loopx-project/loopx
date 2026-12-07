@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OriginalTaskDeclined, originalConversations, originalHistory, originalOarStatus, originalTaskTurn } from '../src/loopx/original-conversations.js';
+import { OriginalTaskDeclined, originalConversations, originalHistory, readOriginalHistory, originalOarStatus, originalTaskTurn } from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
@@ -28,6 +28,18 @@ test('selecting a sibling verifies its registration and requests only its histor
   });
   assert.deepEqual((await originalHistory(target, undefined, signal)).map(row => row.text), ['Only the selected history']);
   assert.deepEqual(reads, ['/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer', '/api/loopx/api/chat/sessions/second']);
+});
+
+test('a visible reader skips unchanged transcripts and revalidates the selected lifetime on every poll', async t => {
+  const revised = { ...directory, sessions: [{ ...session, updated_at: 'rev2' }] };
+  const replies = [revised, revised, snapshot, { ...directory, sessions: [] }];
+  t.mock.method(globalThis, 'fetch', async () => Response.json(replies.shift()));
+  assert.equal(await readOriginalHistory(target, undefined, signal, 'rev2'), null);
+  const result = await readOriginalHistory(target, undefined, signal, 'rev1');
+  assert.equal(result?.updatedAt, 'rev2');
+  assert.equal(result?.messages[0]?.text, 'Only the selected history');
+  await assert.rejects(readOriginalHistory(target, undefined, signal, 'rev2'));
+  assert.equal(replies.length, 0);
 });
 
 test('a replaced registration or lifetime cannot open an earlier selection', async t => {

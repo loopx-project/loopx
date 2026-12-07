@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   originalConversations,
-  originalHistory,
+  readOriginalHistory,
   type OriginalConversation,
 } from '../loopx/original-conversations';
 import type { ManagerMessage } from '../loopx/manager';
@@ -21,10 +21,33 @@ function AgentConversations({ goalId, agentId, token, binding }: { binding?: Goa
   useEffect(() => {
     const controller = new AbortController();
     setView({ kind: 'loading' });
-    const read = selected ? originalHistory(selected, token, controller.signal).then((messages): View => ({ kind: 'history', messages }))
-      : originalConversations(goalId, agentId, token, controller.signal).then((rows): View => ({ kind: 'list', rows }));
-    void read.then(next => { if (!controller.signal.aborted) setView(next); }, () => { if (!controller.signal.aborted) setView({ kind: 'error' }); });
-    return () => controller.abort();
+    let timer: ReturnType<typeof setTimeout>;
+    let lastUpdate: string | null = null;
+    async function read() {
+      try {
+        if (selected) {
+          const result = await readOriginalHistory(selected, token, controller.signal, lastUpdate);
+          if (result && !controller.signal.aborted) {
+            lastUpdate = result.updatedAt;
+            setView({ kind: 'history', messages: result.messages });
+          }
+        } else {
+          const rows = await originalConversations(goalId, agentId, token, controller.signal);
+          if (!controller.signal.aborted) setView({ kind: 'list', rows });
+        }
+      } catch {
+        lastUpdate = null;
+        if (!controller.signal.aborted) setView({ kind: 'error' });
+      } finally {
+        if (selected && !controller.signal.aborted) timer = setTimeout(checkVisible, 10000);
+      }
+    }
+    function checkVisible() {
+      if (document.hidden) timer = setTimeout(checkVisible, 10000);
+      else void read();
+    }
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [goalId, agentId, selected, token, attempt]);
 
   function choose(row: OriginalConversation | null) {

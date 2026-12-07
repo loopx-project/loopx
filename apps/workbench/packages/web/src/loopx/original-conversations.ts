@@ -44,13 +44,21 @@ export async function originalConversations(goalId: string, agentId: string, tok
 }
 
 export async function originalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal) {
+  const current = await readOriginalHistory(target, token, signal);
+  return current!.messages;
+}
+
+/** A visible reader checks the small directory before downloading a changed transcript. */
+export async function readOriginalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousUpdate?: string | null) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
   const current = await originalConversations(target.goalId, target.agentId, token, signal);
-  if (!current.some(row => row.sessionId === target.sessionId && row.instance === target.instance)) throw new Error('Session no longer registered');
+  const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
+  if (!row) throw new Error('Session no longer registered');
+  if (row.updatedAt && row.updatedAt === previousUpdate) return null;
   const snapshot = await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal);
   if (snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new Error('Unverified conversation history');
-  return parseManagerHistory(snapshot.messages);
+  return { messages: parseManagerHistory(snapshot.messages), updatedAt: row.updatedAt };
 }
 
 export interface OriginalOarStatus {

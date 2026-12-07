@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
+import type { LoopxGoal } from '../loopx/status';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
@@ -76,6 +77,13 @@ interface Props {
   onThreadMenu: (thread: Thread, x: number, y: number) => void;
   onSectionMenu: (section: Section, x: number, y: number) => void;
   onNewSection: () => void;
+  coreDirectory?: {
+    goals: readonly Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents'>[];
+    pending: boolean;
+    failure: string | null;
+    retry: () => void;
+    open: (goalId: string) => void;
+  };
   onOpenSteward?: () => void;
   /** Leaves Steward back to the thread list when the user switches to Chat or loop while Steward is active. */
   onLeaveSteward?: () => void;
@@ -182,6 +190,7 @@ export function Sidebar({
   onThreadMenu,
   onSectionMenu,
   onNewSection,
+  coreDirectory,
   onOpenSteward,
   onLeaveSteward,
   stewardActive = false,
@@ -857,7 +866,13 @@ export function Sidebar({
       </section>
     );
 
-  const empty = (
+  const directory = !merged && !hostId && !down && !stewardActive && !activeWsFilter
+    && activeKindFilter !== 'ordinary' ? coreDirectory : undefined;
+  const coreGoals = directory?.goals.filter(goal =>
+    goal.activationState === 'active' && goal.registeredAgents?.length
+    && (!query || [goal.title, goal.goalId, ...goal.registeredAgents].some(value => value.toLowerCase().includes(query.toLowerCase())))
+  ) ?? [];
+  const empty = coreGoals.length || directory?.failure || directory?.pending ? null : (
     <p className="group-empty top" role={loading ? 'status' : undefined}>
       {loading
         ? t('sidebar.loading')
@@ -1338,6 +1353,17 @@ export function Sidebar({
             )}
           </div>
         )}
+        {coreGoals.length > 0 && <nav aria-label={t('loopx.original.title')} className="thread-groups">
+          {kindFilteredRows.length > 0 && <div className="group-label">{t('loopx.original.title')}</div>}
+          {coreGoals.map(goal => <button type="button" className="goal-files-row sidebar-core-goal" key={goal.goalId}
+            data-core-goal={goal.goalId} onClick={() => directory?.open(goal.goalId)}>
+            <strong>{goal.title || goal.goalId}</strong><small>{goal.registeredAgents?.join(', ')}</small>
+          </button>)}
+        </nav>}
+        {directory?.pending && <p className="group-empty top" role="status">{t('sidebar.loading')}</p>}
+        {directory?.failure && <p className="group-empty external-error" role="alert">{directory.failure}{' '}
+          <button type="button" className="ghost" onClick={directory.retry}>{t('common.retry')}</button>
+        </p>}
         {!down && groups}
         {/* Reading the machine's sessions, or importing one, went wrong: said here, where the rows
             are, with a way to try again. Cleared by the next attempt. */}
