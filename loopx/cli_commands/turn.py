@@ -400,28 +400,12 @@ def _handle_turn_command_scoped(
                     available=args.available_capabilities,
                 )
 
-            from ..capabilities.decision_context.turn_start_hook import (
-                extend_turn_start_dispatch as extend_decision_context,
-            )
-            from ..capabilities.machine_configuration.verify_tree_packs import (
-                extend_turn_start_dispatch as extend_verify_tree_packs,
-            )
-            from ..capabilities.semantic_preference.agent_preferences import extend_turn_start_dispatch as extend_preferences
-            turn_start_hook_dispatch = extend_preferences(turn_start_hook_dispatch, runtime_root=runtime_root,
-                registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id)
-            turn_start_hook_dispatch = extend_decision_context(
-                turn_start_hook_dispatch,
-                runtime_root=runtime_root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-            )
-            turn_start_hook_dispatch = extend_verify_tree_packs(
-                turn_start_hook_dispatch,
-                runtime_root=runtime_root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
+            from ..capabilities.turn_start import observe_agent_turn_context
+
+            # Narrowly delegated work receives context from its original request.
+            turn_start_hook_dispatch = observe_agent_turn_context(
+                turn_start_hook_dispatch, registry_path=registry_path, runtime_root=runtime_root,
+                goal_id=args.goal_id, agent_id=args.agent_id, read_inbox=not delegated_context,
             )
             if delegated_context:
                 # Invocation material shares normal capture/delivery. It is not a
@@ -709,7 +693,8 @@ def _handle_turn_command_scoped(
                 # Bind the adapter handoff to this invocation, while leaving the
                 # signed, provider-neutral intent untouched. This only projects
                 # argv; the Turn driver never executes a projected shell string.
-                command = shlex.split(capability_action["intent"]["command"])
+                intent = capability_action["intent"]
+                command = intent["command_argv"] if intent.get("schema_version") == "operator_inbox_turn_read_v0" else shlex.split(intent["command"])
                 capability_action["command_argv"] = [command[0], "--registry", str(registry_path),
                     "--runtime-root", str(runtime_root), *command[1:]]
                 capability_action["command"] = shlex.join(capability_action["command_argv"])

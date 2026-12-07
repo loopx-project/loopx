@@ -43,6 +43,29 @@ def extend_turn_start_dispatch(dispatch: dict[str, Any], *, registry_path: Path,
     )
 
 
+def observe_agent_turn_context(dispatch: dict[str, Any], *, registry_path: Path,
+                               runtime_root: Path, goal_id: str, agent_id: str | None,
+                               read_inbox: bool, model_read: bool = True,
+                               native_location: tuple[str, str] | None = None) -> dict[str, Any]:
+    """Project local context for the original Goal/Agent before work selection."""
+    from .decision_context.turn_start_hook import extend_turn_start_dispatch as decision_context
+    from .machine_configuration.verify_tree_packs import extend_turn_start_dispatch as verify_tree
+    from .semantic_preference.agent_preferences import extend_turn_start_dispatch as preferences
+
+    if agent_id and read_inbox:
+        from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
+
+        inbox = dispatch_turn_start_hooks((turn_start_hook(
+            runtime_root, registry_path, goal_id, agent_id,
+            model_read=model_read, native_location=native_location,
+        ),))
+        dispatch = merge_turn_start_dispatch(dispatch, inbox, include_uncertain=True)
+    for observe in (preferences, decision_context, verify_tree):
+        dispatch = observe(dispatch, registry_path=registry_path, runtime_root=runtime_root,
+                           goal_id=goal_id, agent_id=agent_id)
+    return dispatch
+
+
 def attach_turn_start_effects(payload: dict[str, Any], dispatch: dict[str, Any]) -> None:
     """Preserve known and uncertain local effects from every registered hook."""
     if dispatch.get("registered_count") or dispatch.get("failures"):
