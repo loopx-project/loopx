@@ -868,7 +868,10 @@ function hasExplicitVerifierGatePayload(rawGate: JsonObject | null): boolean {
  *   the next turn supplies explicit verifier payloads targeting the folded todo,
  *   enforces the same full TS gate re-validation; when Turn 2 supplies bare
  *   `{ enabled: true }` (or a different Todo's verifier_gate), verifies the committed
- *   fold's `VerifiedScopeIdentity`, epoch, refs, and any current `acceptance_digest`.
+ *   fold's `VerifiedScopeIdentity`, epoch, refs, and any target-Todo `acceptance_digest`
+ *   (scoping both `acceptance_digest` and `evidence_paths` to
+ *   `reqTodoId === null || reqTodoId === context.todo_id` so a distinct successor Todo's
+ *   own `acceptance_digest` does not invalidate a valid folded predecessor).
  */
 export function validateReplayedSemanticUnitVerifierGate(params: {
   readonly cached_fold: unknown;
@@ -909,11 +912,12 @@ export function validateReplayedSemanticUnitVerifierGate(params: {
       ? reqIdentityObj.acceptance_digest.trim()
       : (hasReference(rawReq.acceptance_digest) ? rawReq.acceptance_digest.trim() : null);
 
+  const isTargetTodoRequest = reqTodoId === null || reqTodoId === params.context.todo_id;
   const shouldRunFullGate =
     mode === "same_scope_replay"
     || (
       hasExplicitVerifierGatePayload(rawGateObj)
-      && (reqTodoId === null || reqTodoId === params.context.todo_id)
+      && isTargetTodoRequest
     );
 
   if (shouldRunFullGate) {
@@ -963,7 +967,7 @@ export function validateReplayedSemanticUnitVerifierGate(params: {
   }
 
   // `next_turn_projection` with bare `{ enabled: true }` or a downstream Todo's verifier_gate:
-  // validate the committed fold's verified identity, refs, epoch, open obligations, and any current acceptance_digest.
+  // validate the committed fold's verified identity, refs, epoch, open obligations, and any target-Todo acceptance_digest.
   if (cachedVg === null || cachedVg.action !== "FoldToReceipt" || cachedVg.verdict !== "passed") {
     return {
       enabled: true,
@@ -1004,7 +1008,11 @@ export function validateReplayedSemanticUnitVerifierGate(params: {
       outcome: cachedVg,
     };
   }
-  if (reqAcceptanceDigest !== null && reqAcceptanceDigest !== cachedIdentity.acceptance_digest) {
+  if (
+    isTargetTodoRequest
+    && reqAcceptanceDigest !== null
+    && reqAcceptanceDigest !== cachedIdentity.acceptance_digest
+  ) {
     return {
       enabled: true,
       valid: false,
@@ -1020,7 +1028,6 @@ export function validateReplayedSemanticUnitVerifierGate(params: {
       outcome: cachedVg,
     };
   }
-  const isTargetTodoRequest = reqTodoId === null || reqTodoId === params.context.todo_id;
   const baseDir = isTargetTodoRequest
     ? (hasReference(rawGateObj.evidence_base_dir)
       ? rawGateObj.evidence_base_dir.trim()

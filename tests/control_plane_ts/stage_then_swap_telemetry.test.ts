@@ -1332,7 +1332,8 @@ test('buildSemanticUnitFoldSwap rejects missing, unreadable, and mismatched-scop
   assert.equal(r2PassedReplay.valid, false);
   assert.equal(r2PassedReplay.fallback_reason, 'verifier_scope_mismatch');
 
-  // 6. Next-turn projection rejects R2 failed (same ref) AND downstream acceptance_digest drift R1 -> R2.
+  // 6. Next-turn projection rejects R2 failed (same ref) AND target/unscoped acceptance_digest drift R1 -> R2,
+  //    while a distinct successor Todo's own acceptance_digest preserves todo_neg_1's valid fold.
   const projReq = {parent_prefix: {policy: 'keep'}, exploratory_context: []};
   const projR2Failed = planNextTurnSemanticUnitFoldProjection({
     request: projReq,
@@ -1347,7 +1348,7 @@ test('buildSemanticUnitFoldSwap rejects missing, unreadable, and mismatched-scop
   assert.equal(projR2Failed.decision, 'keep_raw');
   assert.equal((projR2Failed.fold_payload as Record<string, unknown>).fallback_reason, 'verifier_verdict_failed');
 
-  const projDownstreamR2 = planNextTurnSemanticUnitFoldProjection({
+  const projTargetDigestDrift = planNextTurnSemanticUnitFoldProjection({
     request: projReq,
     latest_fold: committedR1,
     fold_cfg: {
@@ -1355,7 +1356,7 @@ test('buildSemanticUnitFoldSwap rejects missing, unreadable, and mismatched-scop
       todo_id: 'todo_neg_2',
       verifier_gate: {
         enabled: true,
-        identity: {...r2Identity, todo_id: 'todo_neg_2'},
+        acceptance_digest: r2Digest,
       },
     },
     goal_id: 'goal_neg_1',
@@ -1364,8 +1365,20 @@ test('buildSemanticUnitFoldSwap rejects missing, unreadable, and mismatched-scop
     host_id: 'dsh',
     surface_op: 'replace',
   });
-  assert.equal(projDownstreamR2.decision, 'keep_raw');
-  assert.equal((projDownstreamR2.fold_payload as Record<string, unknown>).fallback_reason, 'verifier_scope_mismatch');
+  assert.equal(projTargetDigestDrift.decision, 'keep_raw');
+  assert.equal((projTargetDigestDrift.fold_payload as Record<string, unknown>).fallback_reason, 'verifier_scope_mismatch');
+
+  const successorReplayOk = validateReplayedSemanticUnitVerifierGate({
+    cached_fold: committedR1,
+    verifier_gate: {
+      enabled: true,
+      identity: {...r2Identity, todo_id: 'todo_neg_2'},
+    },
+    context: {todo_id: 'todo_neg_1', context_epoch: 'epoch-neg-1', goal_id: 'goal_neg_1', has_open_obligations: false},
+    mode: 'next_turn_projection',
+  });
+  assert.equal(successorReplayOk.valid, true);
+  assert.equal(successorReplayOk.fallback_reason, null);
 });
 
 test('planNextTurnSemanticUnitFoldProjection keeps raw exploration when logical summary file disappears before Turn 2 delivery', () => {

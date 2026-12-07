@@ -856,3 +856,187 @@ test("implicit relative refs resolved via evidence_base_dir persist into evidenc
     rmSync(otherDir, { recursive: true, force: true });
   }
 });
+
+test("next_turn_projection scopes acceptance_digest to folded Todo so successor Todo digest preserves FoldToReceipt while target-Todo drift fails closed", () => {
+  const dir1 = mkdtempSync(join(tmpdir(), "loopx-vg-succ-t1-"));
+  const dir2 = mkdtempSync(join(tmpdir(), "loopx-vg-succ-t2-"));
+  try {
+    const receipt1 = join(dir1, "receipt.json");
+    const oracle1 = join(dir1, "oracle.json");
+    const source1 = join(dir1, "raw-source.json");
+    const summary1 = join(dir1, "summary.md");
+    const receipt2 = join(dir2, "receipt.json");
+    const oracle2 = join(dir2, "oracle.json");
+    const source2 = join(dir2, "raw-source.json");
+    const summary2 = join(dir2, "summary.md");
+    for (const p of [receipt1, oracle1, source1, summary1, receipt2, oracle2, source2, summary2]) {
+      writeFileSync(p, "{\"ok\":true}\n", "utf8");
+    }
+
+    const digestTodo1 = "1".repeat(64);
+    const digestTodo2 = "2".repeat(64);
+    const idTodo1 = {
+      goal_id: "goal_succ_1",
+      todo_id: "todo_succ_1",
+      parent_epoch_ref: "epoch-succ-1",
+      child_scope_ref: "scope:succ:1",
+      candidate_sha: "sha256:" + "c".repeat(64),
+      acceptance_digest: digestTodo1,
+      verifier_version: "verifier:succ:v1",
+    };
+    const idTodo2 = {
+      goal_id: "goal_succ_1",
+      todo_id: "todo_succ_2",
+      parent_epoch_ref: "epoch-succ-1",
+      child_scope_ref: "scope:succ:2",
+      candidate_sha: "sha256:" + "d".repeat(64),
+      acceptance_digest: digestTodo2,
+      verifier_version: "verifier:succ:v1",
+    };
+    const idTodo1Changed = { ...idTodo1, acceptance_digest: digestTodo2 };
+
+    const evalTodo1 = evaluateSemanticUnitVerifierGate({
+      enabled: true,
+      identity: idTodo1,
+      receipt_ref: receipt1,
+      overlap: "low",
+      open_obligations: false,
+      receipt: {
+        identity: idTodo1,
+        oracle_evidence_ref: oracle1,
+        source_ref: source1,
+        falsification_refs: [],
+        verdict: "passed",
+        summary_ref: summary1,
+      },
+      evidence_records: [
+        { ref: oracle1, role: "oracle_evidence", identity: idTodo1 },
+        { ref: source1, role: "source", identity: idTodo1 },
+        { ref: summary1, role: "summary", identity: idTodo1 },
+      ],
+    }, {
+      todo_id: "todo_succ_1",
+      context_epoch: "epoch-succ-1",
+      goal_id: "goal_succ_1",
+      has_open_obligations: false,
+    });
+    assert.equal(evalTodo1.passed, true);
+    assert.equal(evalTodo1.outcome?.action, "FoldToReceipt");
+
+    const cachedFold = {
+      operator: "FoldToReceipt",
+      todo_id: "todo_succ_1",
+      context_epoch: "epoch-succ-1",
+      verifier_gate: evalTodo1.outcome,
+    };
+    const replayCtx = {
+      todo_id: "todo_succ_1",
+      context_epoch: "epoch-succ-1",
+      goal_id: "goal_succ_1",
+      has_open_obligations: false,
+    };
+
+    // 1. Successor Todo (todo_succ_2) supplying its own distinct acceptance_digest (identity-only AND full payload) keeps todo_succ_1 folded.
+    const successorIdentityOnly = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: {
+        enabled: true,
+        identity: idTodo2,
+      },
+      context: replayCtx,
+      mode: "next_turn_projection",
+    });
+    assert.equal(successorIdentityOnly.valid, true);
+    assert.equal(successorIdentityOnly.fallback_reason, null);
+    assert.equal(successorIdentityOnly.outcome?.action, "FoldToReceipt");
+
+    const successorFullGate = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: {
+        enabled: true,
+        identity: idTodo2,
+        receipt_ref: receipt2,
+        overlap: "low",
+        open_obligations: false,
+        receipt: {
+          identity: idTodo2,
+          oracle_evidence_ref: oracle2,
+          source_ref: source2,
+          falsification_refs: [],
+          verdict: "passed",
+          summary_ref: summary2,
+        },
+        evidence_records: [
+          { ref: oracle2, role: "oracle_evidence", identity: idTodo2 },
+          { ref: source2, role: "source", identity: idTodo2 },
+          { ref: summary2, role: "summary", identity: idTodo2 },
+        ],
+      },
+      context: replayCtx,
+      mode: "next_turn_projection",
+    });
+    assert.equal(successorFullGate.valid, true);
+    assert.equal(successorFullGate.fallback_reason, null);
+    assert.equal(successorFullGate.outcome?.action, "FoldToReceipt");
+
+    // 2. Unscoped acceptance_digest change (reqTodoId === null) STILL fails closed with verifier_scope_mismatch.
+    const unscopedDigestDrift = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: {
+        enabled: true,
+        acceptance_digest: digestTodo2,
+      },
+      context: replayCtx,
+      mode: "next_turn_projection",
+    });
+    assert.equal(unscopedDigestDrift.valid, false);
+    assert.equal(unscopedDigestDrift.fallback_reason, "verifier_scope_mismatch");
+
+    // 3. Same-Todo (reqTodoId === todo_succ_1) changed acceptance_digest STILL fails closed with verifier_scope_mismatch.
+    const sameTodoDigestDrift = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: {
+        enabled: true,
+        identity: idTodo1Changed,
+        receipt_ref: receipt1,
+        overlap: "low",
+        open_obligations: false,
+        receipt: {
+          identity: idTodo1Changed,
+          oracle_evidence_ref: oracle1,
+          source_ref: source1,
+          falsification_refs: [],
+          verdict: "passed",
+          summary_ref: summary1,
+        },
+        evidence_records: [
+          { ref: oracle1, role: "oracle_evidence", identity: idTodo1Changed },
+          { ref: source1, role: "source", identity: idTodo1Changed },
+          { ref: summary1, role: "summary", identity: idTodo1Changed },
+        ],
+      },
+      context: replayCtx,
+      mode: "next_turn_projection",
+    });
+    assert.equal(sameTodoDigestDrift.valid, false);
+    assert.equal(sameTodoDigestDrift.fallback_reason, "verifier_scope_mismatch");
+
+    // 4. Even with a distinct successor Todo identity, deleting todo_succ_1's summary file STILL fails closed.
+    rmSync(summary1);
+    const successorAfterSummaryDeleted = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: {
+        enabled: true,
+        identity: idTodo2,
+      },
+      context: replayCtx,
+      mode: "next_turn_projection",
+    });
+    assert.equal(successorAfterSummaryDeleted.valid, false);
+    assert.equal(successorAfterSummaryDeleted.fallback_reason, "missing_verifier_evidence");
+    assert.equal(successorAfterSummaryDeleted.outcome?.action, "KeepRaw");
+  } finally {
+    rmSync(dir1, { recursive: true, force: true });
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
