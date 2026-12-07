@@ -577,6 +577,16 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     )
     assert human_res["status"] == "context_only_captured"
 
+    late_bot = {**hop3_event, "message_id": "om_pre_human_late", "event_id": "ev_pre_human_late"}
+    for expected_status in ("context_only_captured", "context_only_already_captured"):
+        late = runtime.process_lark_goal_topic_event(
+            target_payload=fixture["targets"], binding_payloads=fixture["manager_bindings"],
+            event=late_bot, runtime_root=runtime_root, answer=answer, reply_runner=runner,
+        )
+        assert late["status"] == expected_status
+        assert late["reason"] == LarkTopicEventDecisionReason.HISTORICAL_CONTEXT_ONLY.value
+        assert late["turn_authorized"] is False
+
     # Replaying previously rejected hop3 after human reset STILL keeps hop3 rejected!
     hop3_replay = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
@@ -961,7 +971,8 @@ def test_property_parent_id_quote_chains_sender_parity_and_concurrent_burst(
     assert _normalize_event_at({"create_time": 100_000_000_000})[:4] == "1973"
     assert _normalize_event_at({"create_time": 1_764_928_200_000_000})[:4] == "2025"
     assert _normalize_event_at({"create_time": "1764928200.5"})[:4] == "2025"
-    assert _normalize_event_at({"create_time": float("nan")}) is None
+    for invalid_time in (float("nan"), 10**400, "9" * 5000, "0001-01-01T00:00:00+12:00"):
+        assert _normalize_event_at({"create_time": invalid_time}) is None
 
     # 4. Concurrent burst across 8 threads admits at most max_bot_hops=2 with zero state corruption.
     concurrent_chat = "oc_concurrent_burst_test"
@@ -1157,6 +1168,10 @@ def test_async_inbox_requires_admission_receipt_for_collector_items_and_survives
     #    guard admits it and stamps bot_loop_admitted onto the existing file.
     human_reset_ev = _worker_ev("om_human_reset_async", 12, sender_type="user", sender_id="ou_owner_human")
     assert _process(human_reset_ev)["status"] == "queued_for_agent"
+
+    late = _process(_worker_ev("om_after_reset_old_timestamp", 10))
+    assert late["status"] == "ignored"
+    assert late["reason"] == LarkTopicEventDecisionReason.HISTORICAL_CONTEXT_ONLY.value
 
     precollected_ev = _worker_ev("om_collector_then_admitted", 15)
     pre_res = ingest_lark_event_inbox(

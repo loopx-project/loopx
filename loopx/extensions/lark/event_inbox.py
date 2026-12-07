@@ -264,7 +264,7 @@ def _load_processed(path: Path, *, strict: bool = False) -> set[str]:
     }
 
 
-BOT_LOOP_GUARD_REASONS = frozenset({"bot_loop_hop_limit", "bot_loop_cooldown"})
+BOT_LOOP_GUARD_REASONS = frozenset({"bot_loop_hop_limit", "bot_loop_cooldown", "historical_context_only"})
 _BOT_LOOP_RECIPIENT_PATTERN = re.compile(r"r_[0-9a-f]{16}")
 
 

@@ -656,7 +656,10 @@ retaining lock inodes).
 Historical backfill never mutates live loop state; and live verified human
 messages are deduplicated by `message_id` and provider event-time watermarks
 (including events that tripped or hit cooldown) so replayed or delayed human
-events cannot clear a newer cooldown. After tripping
+events cannot clear a newer cooldown. A newly delivered bot message predating
+the latest human intervention is classified as `historical_context_only`: a manager
+captures it as context and a worker acknowledges it without starting a turn.
+Manager redelivery preserves the same disposition. After tripping
 `bot_loop_hop_limit` / `bot_loop_cooldown`, manager routes persist
 `bot_loop_guarded=true` so the event stays readable in the next authorized
 manager Turn's context without triggering a model call, reply, or reply-due

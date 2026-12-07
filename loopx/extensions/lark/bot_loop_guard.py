@@ -143,14 +143,15 @@ def _epoch_to_utc_iso(value: float) -> str | None:
 def _normalize_event_at(event: Mapping[str, object]) -> str | None:
     raw = event.get("create_time")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return _epoch_to_utc_iso(float(raw))
+        try:
+            return _epoch_to_utc_iso(float(raw))
+        except OverflowError:
+            return None
     if not isinstance(raw, str):
         return None
     text = raw.strip()
     if not text:
         return None
-    if text.isdigit():
-        return _epoch_to_utc_iso(float(int(text)))
     try:
         numeric = float(text)
     except ValueError:
@@ -160,11 +161,11 @@ def _normalize_event_at(event: Mapping[str, object]) -> str | None:
     candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
         parsed = datetime.fromisoformat(candidate)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _load_raw_state(path: Path) -> tuple[dict[str, object] | None, str]:
@@ -374,7 +375,9 @@ def evaluate_lark_bot_loop_guard(
     path = bot_loop_state_path(
         runtime_root, chat_id=chat_id, thread_scope=thread_scope
     )
-    if path is None or not MESSAGE_ID_PATTERN.fullmatch(message_id) or len(message_id) > _MAX_MESSAGE_ID_LEN:
+    if len(message_id) > _MAX_MESSAGE_ID_LEN:
+        return _blocked_cooldown_result() if sender_kind == "bot" else _guard_result(allowed=True, reason="scope_unbounded")
+    if path is None or not MESSAGE_ID_PATTERN.fullmatch(message_id):
         return _guard_result(allowed=True, reason="scope_unbounded")
     event_at = _normalize_event_at(event)
     unavailable = (
@@ -448,9 +451,14 @@ def evaluate_lark_bot_loop_guard(
     if should_prune:
         now_dt = datetime.now(UTC) if now is None else (now if now.tzinfo else now.replace(tzinfo=UTC))
         _prune_stale_state_files(path.parent, current_path=path, now_epoch=now_dt.timestamp())
+    reason = str(evaluated.get("reason") or "")
+    if reason == "stale_bot_event":
+        # A provider event superseded by a newer human intervention is now
+        # context only. Expose the existing Lark disposition on initial delivery and replay.
+        reason = LarkTopicEventDecisionReason.HISTORICAL_CONTEXT_ONLY.value
     return _guard_result(
         allowed=bool(evaluated.get("allowed")),
-        reason=str(evaluated.get("reason") or ""),
+        reason=reason,
         hop_limit=bool(evaluated.get("bot_loop_hop_limit_reached")),
         cooldown=bool(evaluated.get("bot_loop_cooldown_active")),
         hops=int(evaluated.get("consecutive_bot_hops") or 0),
