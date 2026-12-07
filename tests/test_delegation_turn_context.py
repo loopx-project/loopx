@@ -507,8 +507,9 @@ def test_before_work_reader_requires_exact_peer_delivery(flow):
 
     assert first_receipt["request_id"] == first
     assert first_receipt["result_key"] == "conclusion"
-    with pytest.raises(ValueError, match="peer return delivery receipt scope mismatch"):
-        read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
+    returns = read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")["peer_returns"]
+    assert returns["unavailable_count"] == 1
+    assert [item["request_id"] for item in returns["items"]] == [first]
     assert json.loads(second_delivery.read_bytes()) == wrong_result
 
     second_delivery.write_text(json.dumps(legacy))
