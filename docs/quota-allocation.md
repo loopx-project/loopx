@@ -345,6 +345,15 @@ selection of independent work remain unchanged. A previously committed debit
 is retained, and neither a bare blocker declaration nor an unqualified ACK
 closes the Turn.
 
+When a newly received delegation is the only replan trigger, the admission
+retains its exact request revision and original stop condition on the review
+receipt. Linking a successor can change the live frontier. The original Turn
+still qualifies its own writeback and debit. A newer request revision remains
+eligible for an independent review.
+
+仅由新委派触发重规划时，准入回执保留原请求修订和停止条件。关联后继待办可能改变
+当前工作前沿，原 Turn 仍按自己的回执完成写回和扣额。更新的请求修订仍可独立评估。
+
 History selection also distinguishes this accepted administrative blocked replan
 from a delivered milestone. The existing TypeScript settlement owner qualifies
 the persisted Run facts in one batch; a bare blocker, unaccepted ACK, mismatched
@@ -430,15 +439,17 @@ writer restores the receipt without another debit. Ordinary refresh and recovery
 report the remaining step. An explicit `refresh-state --settle-turn` may execute
 that command after verified writeback. A definitive `index_digest_conflict` with
 `appended=false` allows one retry of the same command within the original timeout.
-The retry rereads the original Turn and can replay a concurrent settlement. For
-an ambiguous outcome, the adapter reads the receipts and returns any step still
-owed. JSON and normal/recovery Markdown expose the same step. Rejected recovery
+The retry rereads the original Turn and can replay a concurrent settlement. If
+the retry also loses its index comparison and readback verifies the exact debit
+from another writer, the adapter returns a settled replay. For an ambiguous
+outcome, it reads the receipts and returns any step still owed. JSON and normal/recovery Markdown expose the same step. Rejected recovery
 reports observed progress without offering a spend command.
 
 普通刷新与恢复返回原轮次剩余操作。显式指定 `refresh-state --settle-turn` 时，写回
 核验后可执行原结算命令。若确认 `index_digest_conflict` 且 `appended=false`，则在
-原超时窗口内用同一命令重试一次，重新读取原轮次，也可回读并发完成的结算。结果不明
-时读取回执并返回仍待执行的步骤。
+原超时窗口内用同一命令重试一次，重新读取原轮次。若重试也遇到索引冲突，但读回确认
+另一写入者已完成原轮次扣额，则返回结算成功的幂等结果。结果不明时读取回执并返回仍
+待执行的步骤。
 The raw Python refresh API returns `writeback_receipt_required` until its CLI
 caller appends the refresh receipt and rereads the chain; it must not offer a
 spend command before that point. If the CLI stops in this interval, re-entering

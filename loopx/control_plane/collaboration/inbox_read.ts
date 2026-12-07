@@ -322,14 +322,19 @@ async function pendingPage(source: InboxSource, params: JsonObject): Promise<Jso
   const outgoing = !moreIncoming && outgoingScope !== null
     ? await outgoingSummaryPage(source, outgoingScope, "", 0) : null;
   const nextCursor = moreIncoming ? `1:${scope}:${page.at(-1)!.item.request_id}` : outgoing?.next_cursor ?? null;
+  const incomingAttentionContinuation = attentionOnly && after !== "";
   return {ok: true, items: page.filter(entry => !entry.summary).map(entry => entry.item),
     ...(attentionOnly ? {open_request_summaries: page.filter(entry => entry.summary).map(entry => entry.item)} : {}),
     ...(outgoing && nextCursor === null && outgoing.unavailable_count > 0
       ? {unavailable_count: outgoing.unavailable_count} : {}),
     has_more: nextCursor !== null, next_cursor: nextCursor, _cursor_scope: operationCursorScope,
+    ...(incomingAttentionContinuation ? {_incoming_attention_continuation: true} : {}),
     instruction: TRIAGE + (attentionOnly ? ATTENTION_GUIDANCE : "") +
-      " Follow next_cursor to read later pending requests. Restart without a cursor to discover new " +
-      "requests before it. The end of a page sequence is not work completion."};
+      " Follow next_cursor to read later pending requests. " +
+      (incomingAttentionContinuation
+        ? "The opening page carries the unfinished-delegation agenda. Restart without a cursor for a fresh agenda and newly arrived requests. "
+        : "Restart without a cursor to discover new requests before it. ") +
+      "The end of a page sequence is not work completion."};
 }
 function inspectResult(root: string, row: JsonObject, key: string, reply: JsonObject,
     observations?: JsonObject[]): JsonObject | null {
@@ -906,7 +911,9 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   const cursorScope = page._cursor_scope;
   delete page._cursor_scope;
   const outgoingContinuation = page._outgoing_continuation === true;
+  const incomingAttentionContinuation = page._incoming_attention_continuation === true;
   delete page._outgoing_continuation;
+  delete page._incoming_attention_continuation;
   if (outgoingContinuation && operation !== "turn_start") {
     return {result: page, cursor_scope: cursorScope, ...(operation === "receiver_read"
       ? {completed: true, read_receipts: [], followthrough: [], outgoing_continuation: true} : {})};
@@ -914,7 +921,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   const boundReader = operation === "receiver_read" && params.turn_instance_id != null && !conversation;
   const allowPartialReturns = !conversation && (operation === "receiver_read"
     || operation === "turn_start" && params.attention_only === true);
-  const includeReturns = params.request_id == null && !nativeCursor;
+  // Attention request cursors advance only the request pages. Peer results
+  // are offered on the opening page and continued by their own cursor above.
+  const includeReturns = params.request_id == null && !nativeCursor
+    && (params.attention_only !== true || params.cursor == null);
   const returns = includeReturns ? await collectReturns(source,
     boundReader ? peerReturnPage(source, {...params, cursor: null, mark_read: true}) : null,
     allowPartialReturns) : {view: {items: []}, deliveries: []};
@@ -943,6 +953,8 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
         : "This page contains no deliverable host-native child results."),
   };
   if (operation === "turn_start") return {result: page, cursor_scope: cursorScope, context: await turnContext(source, params)};
+  const continuation = nativeCursor ? {native_child_continuation: true}
+    : incomingAttentionContinuation ? {incoming_attention_continuation: true} : {};
   if (operation === "receiver_read") {
     const work = receiverWork(source, page.items as JsonObject[]);
     if (conversation) work.needsProvider = false;
@@ -955,10 +967,11 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
       }
       const final = await recordReads(source, {...params, items: page.items, deliveries: returns.deliveries,
         native_child_result_ids: nativeResultIds,
-        work_observations: work.observations, include_context: !conversation && !nativeCursor && params.request_id == null});
-      return {result: page, cursor_scope: cursorScope, completed: true, ...(nativeCursor ? {native_child_continuation: true} : {}), ...final};
+        work_observations: work.observations,
+        include_context: !conversation && !nativeCursor && !incomingAttentionContinuation && params.request_id == null});
+      return {result: page, cursor_scope: cursorScope, completed: true, ...continuation, ...final};
     }
   }
-  return {result: page, cursor_scope: cursorScope, ...(nativeCursor ? {native_child_continuation: true} : {}), ...(operation === "receiver_read"
+  return {result: page, cursor_scope: cursorScope, ...continuation, ...(operation === "receiver_read"
     ? {deliveries: returns.deliveries, native_child_result_ids: nativeResultIds} : {})};
 }

@@ -41,12 +41,15 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from loopx import paths  # noqa: E402
 from loopx.cli import main as cli_main  # noqa: E402
+from loopx.control_plane.testing.canary_harness import import_fixture_authority  # noqa: E402
 from loopx.control_plane.turn_driver.host_binding import (  # noqa: E402
     DSH_RUNTIME_UNAVAILABLE,
     EXECUTOR_KIND_INDIVIDUAL,
@@ -57,6 +60,7 @@ from loopx.control_plane.turn_driver.host_binding import (  # noqa: E402
 GOAL_ID = "loopx-turn-managed-default-flow"
 AGENT_ID = "codex-managed-default-flow"
 TODO_ID = "todo_manageddefault01"
+TODO_TEXT = "Write the managed default flow marker."
 CREDENTIAL_ENV = "DEEPSEEK_API_KEY"
 ENDPOINT_ENV = "DEEPSEEK_BASE_URL"
 MARKER_NAME = "docs/managed-default-flow-marker.txt"
@@ -66,7 +70,8 @@ MARKER_VALUE = "loopx-turn-managed-default-flow-step-1"
 def _write_fixture(root: Path) -> tuple[Path, Path, Path, Path]:
     project = root / "project"
     runtime = root / "runtime"
-    workspace = root / "workspace"
+    # Validation and durable writeback use the same producing Goal workspace.
+    workspace = project
     runtime.mkdir(parents=True)
     (workspace / "docs").mkdir(parents=True)
 
@@ -88,7 +93,7 @@ def _write_fixture(root: Path) -> tuple[Path, Path, Path, Path]:
                 "",
                 "## Agent Todo",
                 "",
-                "- [ ] [P1] Write the managed default flow marker.",
+                f"- [ ] [P1] {TODO_TEXT}",
                 "  <!-- loopx:todo "
                 f"todo_id={TODO_ID} status=open task_class=advancement_task "
                 "action_kind=implement claimed_by=codex-managed-default-flow -->",
@@ -140,6 +145,7 @@ def _write_fixture(root: Path) -> tuple[Path, Path, Path, Path]:
         + "\n",
         encoding="utf-8",
     )
+    import_fixture_authority(registry, GOAL_ID, provider="sqlite")
     return project, runtime, workspace, registry
 
 
@@ -228,6 +234,7 @@ def _run_once_argv(
     workspace: Path,
     dsh_home: Path,
     cordis: Path,
+    disabled_codex: Path,
     turn_instance_id: str,
     runner_binding: bool = True,
 ) -> list[str]:
@@ -251,6 +258,10 @@ def _run_once_argv(
         turn_instance_id,
         "--project",
         str(workspace),
+        "--codex-bin",
+        str(disabled_codex),
+        "--timeout-seconds",
+        "45",
     ]
     if runner_binding:
         argv.extend(
@@ -350,6 +361,8 @@ def main() -> int:
         {
             "result_kind": "validated_progress",
             "classification": "managed_default_flow_mock_llm",
+            "work_evidence": [f"artifact:{MARKER_NAME}"],
+            "validation_evidence": ["fixture:independent-marker-validator"],
             "summary": "The default managed flow returned a typed result.",
             "recommended_action": "Review the managed default flow marker.",
             "next_action": "Inspect the marker and replay idempotently.",
@@ -357,19 +370,40 @@ def main() -> int:
         }
     )
 
-    with tempfile.TemporaryDirectory(prefix="loopx-managed-default-flow-") as directory:
+    with tempfile.TemporaryDirectory(prefix="loopx-managed-default-flow-") as directory, contextlib.ExitStack() as stack:
         root = Path(directory)
+        home = root / "home"
+        home.mkdir()
+        # Default selection must resolve the fixture's own credential, even
+        # on a machine with an unreadable operator store or an active CLI login.
+        fixture_env = {name: os.environ[name] for name in ("PATH", "TMPDIR", "LANG", "LC_ALL") if name in os.environ}
+        fixture_env.update(
+            HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / ".codex"),
+            LOOPX_USAGE_PING="0", LOOPX_RELEASE_ROOT=str(REPO_ROOT),
+        )
+        stack.enter_context(patch.dict(os.environ, fixture_env, clear=True))
+        stack.enter_context(patch.object(paths, "DEFAULT_RUNTIME_ROOT", home / ".loopx"))
+        stack.enter_context(patch.object(paths, "LEGACY_RUNTIME_ROOT", home / ".codex" / "loopx"))
         project, runtime, workspace, registry = _write_fixture(root)
+        disabled_codex = root / "disabled-codex"
+        disabled_codex.write_text("#!/bin/sh\nexit 93\n", encoding="utf-8")
+        disabled_codex.chmod(0o700)
         session_root = root / "sessions"
         session_root.mkdir(parents=True)
         dsh_home = root / "dsh-home"
         cordis = _write_minimal_cordis(session_root)
         marker_path = workspace / MARKER_NAME
+        model_requests = 0
+        received_selected_work = False
 
         class MockHandler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                nonlocal model_requests, received_selected_work
+                model_requests += 1
                 length = int(self.headers.get("content-length", "0"))
-                self.rfile.read(length)
+                body = json.loads(self.rfile.read(length))
+                messages = json.dumps(body.get("messages", []))
+                received_selected_work = TODO_ID in messages and TODO_TEXT in messages
                 # The mock model is the only tool in this composition: it
                 # writes the marker that independent validation then checks.
                 marker_path.write_text(MARKER_VALUE, encoding="utf-8")
@@ -434,6 +468,11 @@ def main() -> int:
                 individual_exit, individual_payload = _run_cli(
                     _plan_argv(registry, runtime, project, host="codex-cli")
                 )
+                managed = managed_plan.get("managed_executor") or {}
+                if (managed_plan_exit != 0 or managed_plan.get("host", {}).get("kind") != "dsh"
+                        or managed.get("operator_credential_bound") is not True):
+                    print("managed default fixture did not resolve its local DSH credential")
+                    return 1
                 run_exit, run_payload = _run_cli(
                     _run_once_argv(
                         registry=registry,
@@ -442,6 +481,7 @@ def main() -> int:
                         workspace=workspace,
                         dsh_home=dsh_home,
                         cordis=cordis,
+                        disabled_codex=disabled_codex,
                         turn_instance_id="managed-default-flow-turn-1",
                     )
                 )
@@ -455,6 +495,7 @@ def main() -> int:
                             workspace=workspace,
                             dsh_home=dsh_home,
                             cordis=cordis,
+                            disabled_codex=disabled_codex,
                             turn_instance_id="managed-default-flow-turn-2",
                             runner_binding=False,
                         )
@@ -544,6 +585,8 @@ def main() -> int:
                 },
                 "quota_slot_spend_count": spend_count,
                 "quota_slot_spend_count_after_refusal": spend_after_refusal,
+                "loopback_model_request_count": model_requests,
+                "loopback_received_selected_work": received_selected_work,
                 "managed_runtime_unavailable": {
                     "exit_code": unavailable_exit,
                     "status": unavailable_payload.get("status"),
@@ -628,6 +671,8 @@ def main() -> int:
             "scheduler_acknowledged": False,
         }
         and spend_after_refusal == 1
+        and summary["loopback_model_request_count"] == 1
+        and summary["loopback_received_selected_work"] is True
     )
     if not ok:
         print("managed default flow smoke failed")
