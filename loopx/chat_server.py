@@ -38,6 +38,7 @@ from .chat.goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
+from .chat.ingress_common import ChatTurnAcceptanceReadError
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
@@ -714,7 +715,7 @@ class ChatRequestHandler(
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
-        except ChatTurnAcceptanceUnavailableError:
+        except (ChatTurnAcceptanceUnavailableError, ChatTurnAcceptanceReadError):
             self._send_error(
                 "Chat turn acceptance is temporarily unavailable.",
                 status=503,
