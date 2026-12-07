@@ -2193,15 +2193,97 @@ def test_native_claim_refusal_is_reported_once_for_the_original_capture(tmp_path
     assert _spend_run_count(runtime, goal_id=GOAL) == 0
 
 
-@pytest.mark.parametrize(("reason_code", "isolatable"), [
-    ("write_scope_conflict", False), ("workspace_lease_conflict", True),
+@pytest.mark.parametrize(("provider", "owner"), [("file", AGENT), ("sqlite", AGENT), ("sqlite", "agent-b")])
+def test_native_workspace_conflict_identifies_an_owned_blocker_and_allows_independent_work(
+    tmp_path, monkeypatch, provider, owner,
+):
+    from loopx.control_plane.turn_driver.codex_context import codex_context_hook
+    from test_quota_settlement_cli import _initialize_git_checkout, _spend_run_count
+
+    project = tmp_path.resolve() / "project"
+    project.mkdir()
+    _initialize_git_checkout(project)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "--allow-empty", "--quiet", "-m", "fixture"], cwd=project, check=True)
+    worktree = tmp_path / "independent worktree"
+    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(worktree)], cwd=project, check=True)
+    occupied = tmp_path / "occupied worktree"
+    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(occupied)], cwd=project, check=True)
+    native, capture = tmp_path / "native", tmp_path / "blocked"
+    native.mkdir(mode=0o700)
+    runtime, registry = project / "runtime", project / "registry.json"
+    scenario, session, blocker = "codex_app_heartbeat", "workspace-conflict-session", "todo_blocker"
+    monkeypatch.setenv("CODEX_THREAD_ID", session)
+    assert codex_context_hook(str(native), {"session_id": session, "cwd": str(project),
+        "hook_event_name": "SessionStart", "source": "startup"}) == {}
+    cli = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry), "--runtime-root", str(runtime)]
+
+    def post():
+        event = {"session_id": session, "cwd": str(project), "hook_event_name": "PostToolUse"}
+        result = subprocess.run([*cli, "quota", "context-hook", "--context-delivery", "on",
+            "--runtime-profile", scenario, "--codex-context-dir", str(native)], input=json.dumps(event),
+            cwd=project, capture_output=True, text=True, check=True, timeout=30)
+        return json.loads(result.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    guard = ["--runtime-profile", scenario, "--todo-id", TODO, "--defer-context-presentation",
+             "--codex-context-dir", str(native)]
+    todo = {**_todo(), "task_domain": "code", "task_repository": "git:github.com/example/read-only-settlement-fixture"}
+    initial = _run(project, monkeypatch, provider, [], *guard, "--turn-instance-id", "same-checkout",
+        "--decision-output-dir", str(capture), todos=[todo, {**todo, "todo_id": blocker, "index": 2,
+        "claimed_by": owner}], context_delivery="on", guard_cwd=occupied)
+    assert initial.get("execution_preparation", {}).get("state") == "claim_required", initial
+    code, accepted = run_json_cli_result("todo", "claim", "--goal-id", GOAL, "--agent-id", owner,
+        "--claimed-by", owner, "--todo-id", blocker, "--claim-operation-id", "blocking-claim",
+        registry_path=registry, runtime_root=runtime, cwd=occupied)
+    assert code == 0 and accepted["ok"], accepted
+
+    def inspect_blocker():
+        code, inspected = run_json_cli_result("task-lease", "inspect", "--goal-id", GOAL,
+            "--todo-id", blocker, registry_path=registry, runtime_root=runtime)
+        assert code == 0 and inspected["active"], inspected
+        return inspected["lease"]
+
+    original = inspect_blocker()
+    assert original["write_workspace"]
+    _present_saved_guard(project, native, capture, scenario, "same-checkout")
+    message = post()
+    assert "workspace_lease_conflict" in message and "independent authorized worktree" in message
+    if owner == AGENT:
+        inspection = message.split("Inspect your conflicting Todo lease with: ", 1)[1]
+        observed = subprocess.run(shlex.split(inspection), cwd=worktree, capture_output=True, text=True,
+                                  check=True, timeout=30)
+        assert json.loads(observed.stdout)["lease"] == original
+    else:
+        assert blocker not in message and "task-lease inspect" not in message
+    assert not post()
+
+    capture = tmp_path / "isolated"
+    code, fresh = run_json_cli_result("quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
+        *guard, "--turn-instance-id", "isolated-checkout", "--decision-output-dir", str(capture),
+        "--context-delivery", "on", registry_path=registry, runtime_root=runtime, cwd=worktree)
+    assert code == 0 and fresh["execution_preparation"]["state"] == "claim_required", fresh
+    _present_saved_guard(project, native, capture, scenario, "isolated-checkout")
+    ready = json.loads(post().rsplit("Receipt: ", 1)[-1])
+    assert ready["event"] == "host_execution_prepared" and ready["todo_id"] == TODO
+    assert inspect_blocker() == original
+    assert _spend_run_count(runtime, goal_id=GOAL) == 0
+
+
+@pytest.mark.parametrize(("reason_code", "own_conflict"), [
+    ("write_scope_conflict", None),
+    ("workspace_lease_conflict", None),
+    ("workspace_lease_conflict", {"todo_id": TODO, "owner": AGENT}),
+    ("workspace_lease_conflict", {"todo_id": "todo_other --unexpected", "owner": AGENT}),
+    ("workspace_lease_conflict", {"todo_id": "todo_other", "owner": "agent-b"}),
 ])
-def test_lease_refusal_explains_when_a_fresh_guard_can_retry(tmp_path, reason_code, isolatable):
+def test_lease_refusal_explains_when_a_fresh_guard_can_retry(tmp_path, reason_code, own_conflict):
     from loopx.control_plane.turn_driver.codex_execution_preparation import NativeClaimRejected, _run_json
 
     identity = {"goal_id": GOAL, "todo_id": TODO, "actor_agent_id": AGENT, "claim_operation_id": "original"}
     decision = {**identity, "schema_version": "loopx_coordination_todo_claim_decision_v0",
         "status": "rejected", "reason_code": reason_code, "reason": "Conflicting active lease"}
+    if own_conflict is not None:
+        decision.update(claim_owner=AGENT, own_conflicting_lease=own_conflict)
     reply = subprocess.CompletedProcess([], 1, json.dumps({"ok": False, "source_authority": "file_v0",
         "decision_read_from_provider": True, "legacy_fallback_used": False, "claim_decision": decision}), "")
     with pytest.raises(NativeClaimRejected) as refusal:
@@ -2209,7 +2291,9 @@ def test_lease_refusal_explains_when_a_fresh_guard_can_retry(tmp_path, reason_co
             cwd=tmp_path, timeout=1, runner=lambda *args, **kwargs: reply, claim_identity=identity)
     message = str(refusal.value)
     assert "lease is released or expires" in message and "fresh eligible guard" in message
-    assert ("independent authorized worktree if the work can be isolated" in message) == isolatable
+    assert ("independent authorized worktree if the work can be isolated" in message) == (
+        reason_code == "workspace_lease_conflict")
+    assert "task-lease inspect" not in message
 
 
 @pytest.mark.parametrize("case", ["wrong-operation", "unverified-provider", "prior-receipt"])

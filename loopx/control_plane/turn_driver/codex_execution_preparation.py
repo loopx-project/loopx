@@ -180,17 +180,16 @@ def _run_json(
     if exclude_workdir_imports and route[1:] == ["-m", "loopx.entrypoint"]:
         # Keep the caller's Python installation when launching from the admitted checkout.
         route = [route[0], "-P", *route[1:]]
-    command = command_argv(
+    command_prefix = command_argv(
         Path(route[0]),
         [
             *route[1:],
             "--registry", str(registry_path),
             *(["--runtime-root", str(runtime_root)] if runtime_root is not None else []),
             "--format", "json",
-            *arguments,
         ],
     )
-    completed = runner(command, cwd=cwd, timeout=timeout)
+    completed = runner([*command_prefix, *arguments], cwd=cwd, timeout=timeout)
     try:
         payload = json.loads(completed.stdout or "{}")
     except json.JSONDecodeError as exc:
@@ -218,10 +217,24 @@ def _run_json(
                     "or in an independent authorized worktree if the work can be isolated"
                 ),
             }.get(decision["reason_code"], "after the blocking condition changes")
+            inspection = ""
+            conflict = decision.get("own_conflicting_lease")
+            if (decision["reason_code"] == "workspace_lease_conflict" and isinstance(conflict, dict)
+                    and conflict.get("owner") == holder == claim_identity["actor_agent_id"]):
+                from ..todos.text import normalize_todo_id
+
+                conflicting_todo = conflict.get("todo_id")
+                if (isinstance(conflicting_todo, str) and conflicting_todo != claim_identity["todo_id"]
+                        and normalize_todo_id(conflicting_todo) == conflicting_todo):
+                    inspect_command = shlex.join([
+                        *command_prefix, "task-lease", "inspect", "--goal-id", claim_identity["goal_id"],
+                        "--todo-id", conflicting_todo,
+                    ])
+                    inspection = f"\nInspect your conflicting Todo lease with: {inspect_command}"
             raise NativeClaimRejected(
                 f"Claim for {claim_identity['todo_id']} declined ({decision['reason_code']}): "
                 f"{decision['reason'].rstrip('.')}.{ownership} Continue other eligible work. "
-                f"Retry this Todo with a fresh eligible guard {condition}."
+                f"Retry this Todo with a fresh eligible guard {condition}.{inspection}"
             )
     if (
         completed.returncode != 0

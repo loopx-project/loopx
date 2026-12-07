@@ -167,6 +167,12 @@ Other holders in distinct worktrees need not release their grants to admit an
 isolated code editor. Existing records and historical receipts are retained;
 no foreign ownership, shared-runtime permission or merge authority changes.
 
+When a managed claim identifies one conflicting workspace lease owned by the
+claiming Agent, the Codex Host returns a read-only inspection command for that
+Todo. The command uses the claim's registry and runtime. A fresh guard from an
+independent authorized worktree can admit eligible isolated work while the
+original lease stays active.
+
 **Behavior change:** lease conflict checks enforce Todo ownership and same
 physical checkout exclusivity (`workspace_lease_conflict`). Per-path
 `write_scopes` conflict blocking and `integration_overlap_advisories` have been
@@ -213,6 +219,10 @@ Todo 实例 lease、CAS、TTL、重放、续租及生命周期写入仍按原规
 远端分支和合并权限不由工作区隔离本身授予。
 如需变更目录或切换 worktree，按读回版本释放自己的 lease，再用新的执行 key
 重新取得；无需干扰其他 worktree 的持有人。
+
+托管领取确认恰有一个由当前领取 Agent 持有的工作区冲突租约时，Codex Host
+提供对应 Todo 的只读检查命令，沿用本次领取的 registry 和 runtime。独立工作可以
+在已获授权的 worktree 上通过新的 guard 准入，原租约在此期间继续有效。
 
 ## Operate the current lease
 
