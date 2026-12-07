@@ -264,8 +264,10 @@ def test_bound_inbox_isolates_an_unreadable_peer_delivery_receipt(
         acknowledge(runtime, goal, receiver, rid, "adopt", "Check the evidence", registry=registry)
         return_result(runtime, goal, receiver, rid, f"Verified {operation}.", registry=registry)
         ids.append(rid)
-    with closing(sqlite3.connect((_root(runtime) / DATABASE).as_uri() + "?mode=ro", uri=True)) as db:
+    database = _root(runtime) / DATABASE
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         assert {row[0] for row in db.execute("SELECT request_id FROM results")} == set(ids)
+        sqlite_receipt = db.execute("PRAGMA user_version").fetchone()[0] >= 3
 
     def bound(turn):
         return read_turn_peer_returns(runtime, registry, goal, sender,
@@ -273,11 +275,27 @@ def test_bound_inbox_isolates_an_unreadable_peer_delivery_receipt(
 
     damaged, healthy = [item["request_id"] for item in bound("receipt-before-damage")["items"]]
     receipt = _root(runtime) / "replies" / damaged / "conclusion.delivery.json"
-    original = receipt.read_bytes()
+
+    def read_receipt():
+        if not sqlite_receipt:
+            return receipt.read_bytes()
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            body, = db.execute("SELECT delivery FROM results WHERE request_id=?", (damaged,)).fetchone()
+            return body.encode()
+
+    def write_receipt(value):
+        if not sqlite_receipt:
+            receipt.write_bytes(value)
+            return
+        with closing(sqlite3.connect(database)) as db, db:
+            assert db.execute("UPDATE results SET delivery=? WHERE request_id=?",
+                              (value.decode(), damaged)).rowcount == 1
+
+    original = read_receipt()
     invalid = b"{unreadable" if damage == "invalid_json" else json.dumps({
         **json.loads(original), "request_id": healthy,
     }).encode()
-    receipt.write_bytes(invalid)
+    write_receipt(invalid)
     turn = "receipt-after-damage"
     inbox = read_inbox(runtime, registry, goal, sender, turn_instance_id=turn)
     assert inbox["items"] == []
@@ -295,10 +313,10 @@ def test_bound_inbox_isolates_an_unreadable_peer_delivery_receipt(
     assert still_healthy["request_id"] == healthy and still_healthy["read_token"] == result["read_token"]
     assert deferred["peer_returns"]["unavailable_count"] == 1
     assert bound(turn) == partial
-    assert receipt.read_bytes() == invalid
+    assert read_receipt() == invalid
     assert consume_return(runtime, goal, sender, healthy, registry=registry, turn_instance_id=turn,
                           disposition="accepted", read_token=result["read_token"])["status"] == "consumed"
-    receipt.write_bytes(original)
+    write_receipt(original)
     recovered = bound(turn)
     assert [item["request_id"] for item in recovered["items"]] == [damaged]
     assert recovered["items"][0]["read_token"]
