@@ -1,5 +1,6 @@
 import { RouterSignalConflict, routerSignalKeys, routerSourceRef } from './router-signal-receipts.js';
 import { applyModelPreference, readModelPreferences, type DraftModelPreference, type DraftModelPreferences, type ModelPreferencePatch } from './model-preferences.js';
+import { applyDispatchPresetPatch, DISPATCH_PRESETS_SETTING_KEY, readDispatchPresetSettings, type DispatchPresetPatch, type DispatchPresetSettings } from './dispatch-presets.js';
 import { PreviewNotes } from './preview-notes.js';
 import { ContextReferences, referenceBody, referenceDisplay } from './context-references.js';
 import { GitManager, gitWorktreeRoot } from './git.js';
@@ -23,7 +24,7 @@ import { Injections, type InjectionGate } from './injections.js';
 import type { LoopxHooks } from './adapters/loopx/service.js';
 import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -450,6 +451,8 @@ export class ThreadManager {
   readonly briefs: PersonalBriefSchedule;
   private readonly quietTurns = new Set<string>();
   private readonly settlingHandovers = new Set<Promise<unknown>>();
+  /** Single-file HTML/SVG preview grants for files outside browseRoots that a thread's answer explicitly named. */
+  private readonly previewRefs = new Map<string, string>();
 
   constructor(
     private readonly store: Store,
@@ -545,28 +548,29 @@ export class ThreadManager {
   }
 
   async listAgents(): Promise<AgentInfo[]> {
-    const out: AgentInfo[] = [];
     const meta = new Map(this.agentMeta().map((m) => [m.id, m]));
-    for (const [id, a] of this.adapters) {
-      // The key is the instance id: a second account of the same CLI must not report the
-      // adapter's own name, or the picker could not tell the two apart.
-      const m = meta.get(id);
-      out.push({
-        id,
-        label: a.label,
-        icon: a.icon,
-        ...(m?.adapter ? { adapter: m.adapter } : {}),
-        ...(m?.account !== undefined ? { account: m.account } : {}),
-        ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
-        available: await a.available(),
-        ...(a.unavailableReason ? { unavailableReason: a.unavailableReason } : {}),
-        ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
-        ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
-        capabilities: a.capabilities,
-        ...(a.capabilities.streamBridge ? { streamBridgeEnabled: a.streamBridgeEnabled ?? false } : {}),
-      });
-    }
-    return out;
+    return Promise.all(
+      [...this.adapters.entries()].map(async ([id, a]): Promise<AgentInfo> => {
+        // The key is the instance id: a second account of the same CLI must not report the
+        // adapter's own name, or the picker could not tell the two apart.
+        const m = meta.get(id);
+        const available = await a.available();
+        return {
+          id,
+          label: a.label,
+          icon: a.icon,
+          ...(m?.adapter ? { adapter: m.adapter } : {}),
+          ...(m?.account !== undefined ? { account: m.account } : {}),
+          ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
+          available,
+          ...(a.unavailableReason ? { unavailableReason: a.unavailableReason } : {}),
+          ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
+          ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
+          capabilities: a.capabilities,
+          ...(a.capabilities.streamBridge ? { streamBridgeEnabled: a.streamBridgeEnabled ?? false } : {}),
+        };
+      }),
+    );
   }
 
   /** Invalidate only metadata; running turns keep their existing adapter until they finish. */
@@ -1609,6 +1613,29 @@ export class ThreadManager {
     return preference;
   }
 
+  dispatchPresets(): DispatchPresetSettings {
+    return readDispatchPresetSettings(this.store.hubSetting<unknown>(DISPATCH_PRESETS_SETTING_KEY, null));
+  }
+
+  saveDispatchPresets(input: unknown): DispatchPresetSettings {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new HttpError(400, 'invalid dispatch presets');
+    }
+    const next = readDispatchPresetSettings(input);
+    this.store.saveHubSetting(DISPATCH_PRESETS_SETTING_KEY, next);
+    return next;
+  }
+
+  patchDispatchPresets(input: unknown): DispatchPresetSettings {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new HttpError(400, 'invalid dispatch preset patch');
+    }
+    const current = this.dispatchPresets();
+    const next = applyDispatchPresetPatch(current, input as DispatchPresetPatch);
+    this.store.saveHubSetting(DISPATCH_PRESETS_SETTING_KEY, next);
+    return next;
+  }
+
   private async validateModelOrNull(agent: string, model: string): Promise<string | null> {
     try { return await this.validateModel(agent, model); }
     catch { return null; }
@@ -1820,20 +1847,41 @@ export class ThreadManager {
    * link inside cannot point the way out. Anything else is "not found", whether it exists or not.
    * `root` is the real path of the folder it was found in, which the file browser counts from.
    */
-  resolveInThread(threadId: string, rawPath: unknown, notFound: HttpError, scope: 'browse' | 'task' = 'browse'): { real: string; root: string } {
+  resolveInThread(threadId: string, rawPath: unknown, notFound: HttpError, scope: 'browse' | 'task' = 'browse'): { real: string; root: string; rootIndex: number } {
     const thread = this.getThread(threadId);
     if (rawPath !== undefined && rawPath !== null && typeof rawPath !== 'string') throw new HttpError(400, 'path must be a string');
     if (typeof rawPath === 'string' && rawPath.length > 4096) throw new HttpError(400, 'path is too long');
     const given = !rawPath ? thread.cwd : expandHome(stripFileUrl(rawPath));
+    const roots = scope === 'browse' ? this.browseRoots(thread) : this.taskRoots(thread);
 
-    let real: string;
-    try {
-      real = realpathSync(isAbsolute(given) ? given : resolve(thread.cwd, given));
-    } catch {
-      throw notFound;
-    }
-    for (const root of scope === 'browse' ? this.browseRoots(thread) : this.taskRoots(thread)) {
-      if (real === root.path || real.startsWith(root.path.endsWith(sep) ? root.path : root.path + sep)) return { real, root: root.path };
+    const resolveCandidate = (candidate: string): { real: string; root: string; rootIndex: number } | null => {
+      let real: string;
+      try {
+        real = realpathSync(candidate);
+      } catch {
+        return null;
+      }
+      for (let i = 0; i < roots.length; i++) {
+        const root = roots[i]!;
+        if (real === root.path || real.startsWith(root.path.endsWith(sep) ? root.path : root.path + sep)) {
+          return { real, root: root.path, rootIndex: i };
+        }
+      }
+      return null;
+    };
+
+    const direct = resolveCandidate(isAbsolute(given) ? given : resolve(thread.cwd, given));
+    if (direct) return direct;
+
+    // For non-traversing relative paths (such as `.local/playground/...` referenced from a worktree),
+    // also resolve against configured project roots before failing closed.
+    if (scope === 'browse' && !isAbsolute(given) && !given.startsWith('..') && !given.includes('/../') && !given.includes('\\..\\')) {
+      for (let i = 1; i < roots.length; i++) {
+        const root = roots[i]!;
+        if (root.kind !== 'project') continue;
+        const found = resolveCandidate(resolve(root.path, given));
+        if (found) return found;
+      }
     }
     throw notFound;
   }
@@ -1935,13 +1983,76 @@ export class ThreadManager {
     return { root: real, ...(await findFiles(real, query)) };
   }
 
-  /** A text file in the thread's directory, for the file viewer. A binary one comes back without text. */
-  /** One file of the thread's directory (or an artifact dir), resolved and checked, for previews. */
+  /**
+   * One file of the thread's directory (or another browse root, or a single referenced HTML/SVG file),
+   * resolved and checked for sandbox previews.
+   */
   threadFile(threadId: string, rawPath: unknown): { real: string; rel: string } {
     const notFound = new HttpError(404, 'no such file in this thread');
-    const { real, root } = this.resolveInThread(threadId, rawPath, notFound);
+    if (typeof rawPath === 'string') {
+      // Single-file grant for an explicitly referenced HTML/SVG outside browseRoots:
+      // only the exact registered file may be read (never sibling directory assets).
+      const refMatch = /^__ref\/([0-9a-f]{16})\/([^/]+)$/.exec(rawPath);
+      if (refMatch) {
+        const real = this.previewRefs.get(`${threadId}:${refMatch[1]}`);
+        if (!real || basename(real) !== refMatch[2]) throw notFound;
+        try {
+          if (!statSync(real).isFile()) throw notFound;
+        } catch {
+          throw notFound;
+        }
+        return { real, rel: rawPath };
+      }
+      // File inside a secondary browse root (project root, session artifact dir, or home):
+      // resolve strictly inside that exact root so sibling relative assets keep working.
+      const rootMatch = /^__root\/(\d+)\/(.+)$/.exec(rawPath);
+      if (rootMatch) {
+        const idx = Number(rootMatch[1]);
+        const subPath = rootMatch[2]!;
+        const roots = this.browseRoots(this.getThread(threadId));
+        const root = idx > 0 && idx < roots.length ? roots[idx] : undefined;
+        if (!root) throw notFound;
+        let real: string;
+        try {
+          real = realpathSync(resolve(root.path, subPath));
+        } catch {
+          throw notFound;
+        }
+        const prefix = root.path.endsWith(sep) ? root.path : root.path + sep;
+        if (real !== root.path && !real.startsWith(prefix)) throw notFound;
+        if (!statSync(real).isFile()) throw notFound;
+        return { real, rel: rawPath };
+      }
+    }
+
+    try {
+      const { real, root, rootIndex } = this.resolveInThread(threadId, rawPath, notFound);
+      if (!statSync(real).isFile()) throw notFound;
+      const relPath = real === root ? '' : real.slice(root.length + 1).split(sep).join('/');
+      return { real, rel: rootIndex > 0 ? `__root/${rootIndex}/${relPath}` : relPath };
+    } catch (error) {
+      if (error !== notFound) throw error;
+    }
+
+    // Outside browseRoots: allow single-file sandbox preview ONLY for explicitly referenced HTML/SVG files
+    // (never non-previewable files like .md or path traversals, and never granting sibling directory access).
+    if (typeof rawPath !== 'string' || !rawPath || !/\.(?:html?|svg)$/i.test(stripFileUrl(rawPath))) throw notFound;
+    let real: string;
+    try {
+      real = this.resolveReadableFile(threadId, rawPath, notFound).real;
+    } catch {
+      throw notFound;
+    }
+    if (!/\.(?:html?|svg)$/i.test(real)) throw notFound;
     if (!statSync(real).isFile()) throw notFound;
-    return { real, rel: real === root ? '' : real.slice(root.length + 1) };
+    const refId = createHash('sha256').update(real).digest('hex').slice(0, 16);
+    const key = `${threadId}:${refId}`;
+    this.previewRefs.set(key, real);
+    if (this.previewRefs.size > 200) {
+      const oldest = this.previewRefs.keys().next().value;
+      if (oldest) this.previewRefs.delete(oldest);
+    }
+    return { real, rel: `__ref/${refId}/${basename(real)}` };
   }
 
   readThreadText(threadId: string, rawPath: unknown): { root: string; path: string; hash: string | null; editable: boolean } & TextFile {
@@ -3043,6 +3154,10 @@ export class ThreadManager {
   async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
     if (!images.length) return;
     const adapter = this.adapters.get(agent);
+    if (adapter && !adapter.capabilities.images) {
+      // Lazy-probed OAR adapters populate `capabilities.images` during their first availability check.
+      await adapter.available();
+    }
     if (!adapter?.capabilities.images) throw new HttpError(400, `${agent} does not accept images`);
     let option = await this.modelOption(adapter, model);
     if (adapter.modelForImages) option = await adapter.modelForImages(model);

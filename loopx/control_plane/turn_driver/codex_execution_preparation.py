@@ -479,7 +479,7 @@ def unconsumed_preparation_refusal(
     return UnconsumedExecutionPreparationClaim(recovery)
 
 
-def _native_claim_operation_id(request: Mapping[str, Any]) -> str:
+def native_claim_operation_id(request: Mapping[str, Any]) -> str:
     """Reuse the captured managed claim identity on an authorized retry."""
     digest = request.get("claim_source_sha256")
     if not isinstance(digest, str) or BARE_SHA256_PATTERN.fullmatch(digest) is None:
@@ -625,7 +625,7 @@ def codex_execution_preparation_readback_context(
         return None
     operation_id = request.get("claim_operation_id")
     if not isinstance(operation_id, str) or not operation_id:
-        operation_id = _native_claim_operation_id(request)
+        operation_id = native_claim_operation_id(request)
     base = [*current_loopx_cli_argv(), "--registry", registry_path,
             "--runtime-root", runtime_root, "--format", "json"]
     facts: dict[str, Any] = {
@@ -653,7 +653,7 @@ def codex_execution_preparation_readback_context(
         and scenario in {"codex_app_heartbeat", "codex_app_ssh_goal"}
         and context_directory is not None
         and (session_directory := Path(context_directory)).is_absolute()
-        and operation_id == _native_claim_operation_id(request)
+        and operation_id == native_claim_operation_id(request)
     ):
         if "claim_workspace" in request:
             try:
@@ -805,7 +805,7 @@ def execute_codex_execution_preparation(
         or not isinstance(source_sha256, str) or BARE_SHA256_PATTERN.fullmatch(source_sha256) is None
     ):
         raise ValueError("Native execution preparation requires a bound captured Turn")
-    claim_operation_id = _native_claim_operation_id(request)
+    claim_operation_id = native_claim_operation_id(request)
     expected_claim += ["--claim-operation-id", claim_operation_id]
     if request.get("claim_args") != expected_claim:
         raise ValueError("invalid Codex execution-preparation claim arguments")

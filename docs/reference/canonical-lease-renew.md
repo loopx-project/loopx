@@ -454,6 +454,18 @@ If the receipt exists but the current head cannot be read, the command returns
 `ambiguous` with same-operation recovery, not the historical active lease.
 Switching away from `hard_lease` also invalidates atomic claim/acquire success.
 
+A managed claim bound to an independent Git worktree can be reused from that
+checkout, its subdirectories and physical aliases. Preparing work, replaying the
+active claim, and updating or completing by claim reference reject a different
+checkout with `lease_workspace_divergence`. Use the original checkout to resume
+or end its execution before claiming from another checkout. Historical receipts
+remain readable from elsewhere.
+
+绑定独立 Git worktree 的受管认领可在原检出目录、其子目录和物理别名中继续使用。
+从另一个检出目录准备工作、重放活跃认领或按认领引用更新和完成时，会返回
+`lease_workspace_divergence`。回到原目录继续，或先结束该次执行再从新目录认领。
+历史回执仍可在其他目录读取。
+
 | Readback | Meaning | Next action |
 | --- | --- | --- |
 | `replayed`, same epoch, newer lease version | Same execution was renewed | Use the returned current lease version. |

@@ -3,8 +3,9 @@ import { APPEARANCE_KEY, parseAppearance, resolveTheme, type Appearance, type Th
 import { noteEdgeSwipe } from './appHistory';
 
 function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() => typeof window !== 'undefined' && window.matchMedia(query).matches);
+  const [matches, setMatches] = useState(() => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(query).matches);
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia(query);
     const onChange = () => setMatches(mq.matches);
     onChange();

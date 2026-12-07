@@ -106,7 +106,13 @@ def _materialize_oar_attachments(
         target = temp_dir / f"attachment-{index + 1}{suffix}"
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, raw_bytes)
+            view = memoryview(raw_bytes)
+            written = 0
+            while written < len(view):
+                chunk_written = os.write(fd, view[written:])
+                if chunk_written <= 0:
+                    raise OSError(f"short write while materializing attachment {target.name}")
+                written += chunk_written
         finally:
             os.close(fd)
         images.append({"path": str(target), "mediaType": mime_type})
@@ -365,7 +371,7 @@ def start_oar_codex_chat_session(
                     with suppress(Exception):
                         client.close_session(allocated_key, timeout=0.25)
                 raise
-    except OarHostError as exc:
+    except (OarHostError, OSError) as exc:
         raise error_cls(
             f"OAR Codex chat session could not start: {exc}",
             gate=gate_fn(
@@ -736,13 +742,33 @@ def steer_oar_codex_chat(
 
 def interrupt_oar_codex_chat(session: Any, turn_id: str | None) -> None:
     target = turn_id or session.current_turn_id
-    if not target:
+    client = session._oar_client
+    session_key = session._oar_session_key
+    if not target or client is None or not session_key:
         return
     # Chat publishes the turn ID before prompt dispatch. The control socket
     # can arrive first; retry only while the selected prompt is still in flight.
-    deadline = time.monotonic() + session.response_timeout_sec
+    deadline = time.monotonic() + max(0.5, float(session.response_timeout_sec))
     while session.current_turn_id == target:
-        reply = session._oar_client.abort(session._oar_session_key, expected_turn_id=target)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise session._runtime_error("OAR could not confirm cancellation of the selected Codex turn.")
+        try:
+            reply = client.abort(
+                session_key,
+                expected_turn_id=target,
+                timeout=max(0.25, min(5.0, remaining)),
+            )
+        except OarHostError as exc:
+            if exc.code in {"oar_turn_mismatch", "oar_session_not_found"}:
+                return
+            raise session._runtime_error(
+                f"OAR could not confirm cancellation of the selected Codex turn: {exc}",
+            ) from exc
+        except OSError as exc:
+            raise session._runtime_error(
+                f"OAR could not confirm cancellation of the selected Codex turn: {exc}",
+            ) from exc
         outcome = reply.get("outcome") or {}
         if outcome.get("kind") == "accepted":
             return

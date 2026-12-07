@@ -608,6 +608,90 @@ def test_complete_review_indexes_current_requirements_without_changing_historica
         assert detail["outcome"] == original
 
 
+def test_bound_periodic_review_defers_only_independent_outcome_detail(tmp_path):
+    from replan_packet_fixture import AGENT_ID, GOAL_ID, populated_replan_source
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+
+    source = populated_replan_source(tmp_path, acceptance=True)
+    obligation = source["autonomous_replan_obligation"]
+    obligation["triggers"] = [{"kind": "periodic_review_due"}]
+    contract = obligation["replan_context"]["core_goal"]["acceptance_contract"]
+    selected = source["planning_horizon"]["work_items"][0]
+    todo_id = selected["todo_id"]
+    source["selected_todo"] = selected
+    source["agent_id"] = AGENT_ID
+    cli = source["interaction_contract"]["cli_channel"]
+    cli["selection_required"] = False
+    source["heartbeat_receipt"] = {"settlement_identity": {"todo_id": todo_id}}
+    work = source["interaction_contract"]["agent_channel"].setdefault("work_context", {})
+    navigation = {
+        "schema_version": "outcome_context_navigation_v1",
+        "goal_id": GOAL_ID, "agent_id": AGENT_ID, "todo_id": todo_id,
+        "outcome_revision": contract["outcome_requirements"]["revision"],
+        "provider_revision": "provider:fixture:1", "coverage_complete": True,
+        "suggested_outcome_ids": ["outcome-0", "outcome-2"], "limitations": [],
+    }
+    work["sources"] = [{
+        "source": "goal_acceptance",
+        "content": {
+            "status": "loaded", "provider_revision": "provider:fixture:1",
+            "decision_read_from_provider": True, "legacy_fallback_used": False,
+            "outcome_context": navigation, "goal_acceptance_contract": copy.deepcopy(contract),
+        },
+    }]
+    _, scoped, params = _views(compose_turn_decision(source))
+    original_rows = contract["outcome_requirements"]["outcomes"]
+    scoped_rows = scoped["acceptance_index"]["outcomes"]
+    assert len(scoped_rows) == len(original_rows)
+    for row, original in zip(scoped_rows, original_rows, strict=True):
+        detail = _turn_envelope_result("replan_view", **params, stage="acceptance", outcome_ref=row["outcome_ref"])
+        assert detail["outcome"] == original
+        if row["id"] in navigation["suggested_outcome_ids"]:
+            assert row["work"] == original["work"]
+            assert [r["id"] for r in original["requirements"]] == row["requirement_states"][0]["requirement_ids"]
+        else:
+            assert "work" not in row and "requirement_states" not in row
+            assert row["requirement_state_counts"] == [{
+                "count": len(original["requirements"]), "status": "unverified", "planning_satisfied": False,
+                "agent_review": {"conclusion": "unmet", "basis_current": True, "independently_verified": False},
+            }]
+
+    navigation["coverage_complete"] = False
+    _, broad, _ = _views(compose_turn_decision(source))
+    assert scoped["core_goal"] == broad["core_goal"]
+    assert scoped["next"] != {"selection_required": True}
+    assert [r["outcome_ref"] for r in scoped_rows] == [
+        r["outcome_ref"] for r in broad["acceptance_index"]["outcomes"]]
+    assert all("requirement_states" in r for r in broad["acceptance_index"]["outcomes"])
+    assert json_bytes(scoped) < json_bytes(broad)
+
+    navigation["coverage_complete"] = True
+    navigation["provider_revision"] = "provider:fixture:stale"
+    _, stale, _ = _views(compose_turn_decision(source))
+    assert stale["acceptance_index"]["outcomes"] == broad["acceptance_index"]["outcomes"]
+    assert "instruction" not in stale["acceptance_index"]
+
+    navigation["provider_revision"] = "provider:fixture:1"
+    obligation["triggers"].append({"kind": "typed_progress_repeat"})
+    _, multiple, _ = _views(compose_turn_decision(source))
+    assert multiple["acceptance_index"]["outcomes"] == broad["acceptance_index"]["outcomes"]
+    assert "instruction" not in multiple["acceptance_index"]
+
+    obligation["triggers"].pop()
+    cli["selection_required"] = True
+    _, unbound, _ = _views(compose_turn_decision(source))
+    assert unbound["acceptance_index"]["outcomes"] == broad["acceptance_index"]["outcomes"]
+    assert "instruction" not in unbound["acceptance_index"]
+
+    cli["selection_required"] = False
+    alternate = source["planning_horizon"]["core_goal"]["acceptance_contract"]
+    alternate["outcome_requirements"]["outcomes"][1]["revision"] = 3
+    _, ambiguous, _ = _views(compose_turn_decision(source))
+    conflicts = [r for r in ambiguous["acceptance_index"]["outcomes"] if r["id"] == "outcome-1"]
+    assert len(conflicts) == 2
+    assert all("requirement_states" in r for r in ambiguous["acceptance_index"]["outcomes"])
+
+
 def test_populated_history_and_cumulative_acceptance_have_separate_budgets(tmp_path):
     from replan_packet_fixture import populated_replan_source
 

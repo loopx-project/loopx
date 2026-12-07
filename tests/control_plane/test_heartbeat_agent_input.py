@@ -263,7 +263,8 @@ def test_agent_input_projection_rejects_non_thin_generator_payload() -> None:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="native session journals require POSIX")
 @pytest.mark.parametrize("writer_version", ["0.162.0-alpha.2", "0.171.0-alpha.13.2"])
-def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, writer_version):
+@pytest.mark.parametrize("moved_workspace", [False, True])
+def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, writer_version, moved_workspace):
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook, codex_context_directory
 
     goal, agent, session = "sample-goal", "worker", "sample-session"
@@ -291,10 +292,23 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
         return json.loads(subprocess.check_output([*command, *extra]))
 
     transcript = tmp_path.resolve() / "session.jsonl"
+    initial_workspace = tmp_path / "initial" if moved_workspace else tmp_path
+    initial_workspace.mkdir(exist_ok=True)
     transcript.write_text(json.dumps({"type": "session_meta", "payload": {
-        "id": session, "cwd": str(tmp_path.resolve()), "history_mode": "paginated",
+        "id": session, "cwd": str(initial_workspace.resolve()), "history_mode": "paginated",
         "cli_version": writer_version,
     }}) + "\n")
+
+    def enter(*workspaces, root="turn"):
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {
+                "type": "task_started", "turn_id": "turn", "root_turn_id": root,
+            }}) + "\n")
+            for workspace in workspaces:
+                stream.write(json.dumps({"type": "turn_context", "payload": {
+                    "turn_id": "turn", "root_turn_id": root, "cwd": str(workspace.resolve()),
+                    "model": "fixture",
+                }}) + "\n")
 
     def present(output):
         with transcript.open("a") as stream:
@@ -324,6 +338,30 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
           tool_response={"output": json.dumps(cold), "truncated": True})
     observe(cold, agent_id="subagent")
     assert load("--permission-rule", "Keep evidence private.") == cold
+    if moved_workspace:
+        for workspace, root_turn in ((initial_workspace, "turn"), (tmp_path, "unrelated-root")):
+            enter(workspace, root=root_turn)
+            observe(cold)
+            present(json.dumps(cold))
+            assert load("--permission-rule", "Keep evidence private.") == cold
+        # Contradictory records cannot qualify one root Turn in either order.
+        for workspaces in ((initial_workspace, tmp_path), (tmp_path, initial_workspace)):
+            enter(*workspaces)
+            observe(cold)
+            present(json.dumps(cold))
+            assert load("--permission-rule", "Keep evidence private.") == cold
+        enter(tmp_path, tmp_path)
+        observe(cold)
+        present(json.dumps(cold))
+        original = transcript.read_bytes()
+        # Rechecking the original prefix must detect a changed workspace even
+        # when the transcript metadata and presentation packet still match.
+        prior, workspace, after = original.rpartition(str(tmp_path.resolve()).encode())
+        assert workspace
+        transcript.write_bytes(prior + b"/" + b"x" * (len(workspace) - 1) + after)
+        assert load("--permission-rule", "Keep evidence private.") == cold
+        transcript.write_bytes(original)
+        enter(tmp_path)
     observe(cold)
     present("0")
     assert load("--permission-rule", "Keep evidence private.") == cold
@@ -331,6 +369,8 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     present(json.dumps(cold))
     present("x" * (128 * 1024))
     assert load("--permission-rule", "Keep evidence private.") == cold
+    if moved_workspace:
+        enter(tmp_path)
     observe(cold)
     present(json.dumps(cold))
     warm = load("--permission-rule", "Keep evidence private.")
