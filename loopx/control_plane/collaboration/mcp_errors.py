@@ -6,8 +6,8 @@ import json
 from functools import wraps
 from typing import TYPE_CHECKING, cast
 
-from .control_plane.collaboration.peers import InboxReadResponseAmbiguous
-from .file_lock import LockAcquireTimeoutError
+from ...file_lock import LockAcquireTimeoutError
+from .peers import InboxReadResponseAmbiguous
 
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP

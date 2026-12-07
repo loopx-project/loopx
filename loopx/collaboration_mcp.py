@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
 
-from .collaboration_mcp_errors import mailbox_tool
 from .file_lock import (
     LOCK_HOLDER_ABSENT, LOCK_HOLDER_DEAD, LOCK_HOLDER_FOREIGN_HOST, LOCK_HOLDER_LIVE,
     LOCK_HOLDER_RELEASED, LockAcquireTimeoutError, LockAcquisitionPolicy,
@@ -47,6 +46,7 @@ from .control_plane.turn_driver.lane_fence import (
     turn_lane_liveness, turn_lane_target,
 )
 from .control_plane.collaboration import delegation_results, delegation_stop_lease, delegation_validation
+from .control_plane.collaboration.mcp_errors import mailbox_tool
 from .control_plane.collaboration.delegation_inventory import (
     DELEGATION_HOST_PROCESS_SUFFIX, DELEGATION_STOP_RECEIPT_SUFFIX,
 )
