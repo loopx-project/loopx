@@ -78,6 +78,7 @@ elif prompt.startswith("Worker return:"):
     assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
     schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
     Path(__CONTROLLER_SCHEMA_DIR__, "assessment.json").write_text(json.dumps(schema))
+    assert "Use validated_completion when" in prompt
     final = {key: "" for key in schema["properties"]["result"]["anyOf"][0]["properties"]}
     final.update(schema_version="loopx_turn_result_v0", turn_key=Path(__TURN_KEY__).read_text(),
         result_kind="validated_progress", completed_phases=["host_execute", "typed_result"],
@@ -92,6 +93,8 @@ else:
     turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
     Path(__TURN_KEY__).write_text(turn_key)
     assert "You are the Controller" in prompt
+    assert "Execute exactly one bounded LoopX Turn" not in prompt
+    assert "Use validated_completion when" not in prompt
     schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
     Path(__CONTROLLER_SCHEMA_DIR__, "initial.json").write_text(json.dumps(schema))
     result = {"instruction": "Prepare the artifact in the shared workspace.", "result": None}

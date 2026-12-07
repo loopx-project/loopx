@@ -25,7 +25,7 @@ from .codex_cli import (
     _run_codex_exec,
     codex_cli_event_session_id,
     normalize_codex_result,
-    prepare_codex_cli_input,
+    prepare_codex_controller_input,
 )
 from .decision_capture import open_regular_capture
 from .codex_sessions import codex_session_profile_digest
@@ -175,7 +175,9 @@ def run_codex_roles(
             raise BuiltInHostError("codex_role_deadline", failure_kind="executor_timeout")
         return seconds
 
-    prompt, result_schema = prepare_codex_cli_input(request, required_write_scope=write_scope)
+    prompt, result_schema, assessment_instructions = prepare_codex_controller_input(
+        request, required_write_scope=write_scope,
+    )
     options = _role_options(workspace, binary, remaining())
     # The model-facing schema follows the existing Worker-return requirement.
     before_worker_schema = _controller_decision_schema({
@@ -382,9 +384,10 @@ def run_codex_roles(
     message = (
         "You are the Controller for this admitted Turn. Use the following complete Turn request as "
         "the authority for the role pair. Inspect the workspace as needed. Before a Worker return, "
-        "give the isolated Worker a scoped instruction for eligible work or return a typed stop result "
-        "when the admitted contract requires it. Include task and success criteria in the instruction "
-        "without private Core data, Turn credentials, or authority. After a Worker return, verify its "
+        "return a scoped instruction through the instruction field so the Host can start the isolated Worker. "
+        "Delegate the admitted delivery work even when an existing artifact only needs verification. "
+        "Use a typed stop only when the contract requires stopping before dispatch. Include task and "
+        "success criteria without private Core data, Turn credentials, or authority. After a Worker return, verify its "
         "artifacts and choose a further scoped instruction or the typed Turn result. Set the unused "
         "field to null. Core independently validates and settles the result.\n\n"
     ) + prompt
@@ -407,7 +410,10 @@ def run_codex_roles(
         report = _worker_report(returned, workspace)
         # The exact native user message identifies this delivery even when
         # successive Worker reports have identical content.
-        message = f"Worker return:\nDelivery reference: {uuid.uuid4().hex}\n{report}"
+        message = f"Worker return:\nDelivery reference: {uuid.uuid4().hex}\n"
+        if schema is before_worker_schema:
+            message += assessment_instructions + "\n\n"
+        message += report
 
 
 def recover_codex_role_result(
