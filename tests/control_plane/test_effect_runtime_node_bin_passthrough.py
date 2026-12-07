@@ -369,19 +369,22 @@ def test_windows_launcher_and_desktop_services_option2_contract_parity() -> None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX relative PATH normalization test")
+@pytest.mark.parametrize(("path_value", "tools_subdir"), [("./tools", "tools"), (":missing", "")])
 def test_relative_path_entry_normalizes_to_absolute_node_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_value: str, tools_subdir: str,
 ) -> None:
-    tools_dir = tmp_path / "tools"
+    tools_dir = tmp_path / tools_subdir
     rel_path_node = _write_node_script(tools_dir / "node", "#!/bin/sh\necho v24.23.0\n")
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("LOOPX_NODE_BIN", raising=False)
-    monkeypatch.setenv("PATH", "./tools")
+    monkeypatch.setenv("PATH", path_value)
 
     resolved_from_path = node_probe.resolve_node_executable()
     assert resolved_from_path == str(rel_path_node)
-    assert os.path.isabs(resolved_from_path)
+    other_cwd = tmp_path / "child"
+    other_cwd.mkdir()
+    assert subprocess.check_output([resolved_from_path, "--version"], cwd=other_cwd, text=True).strip() == "v24.23.0"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub fixtures")

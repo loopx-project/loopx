@@ -184,7 +184,7 @@ def resolve_node_executable() -> str | None:
 
     executable = shutil.which("node")
     if executable is not None:
-        return os.path.abspath(executable) if os.path.dirname(executable) else executable
+        return os.path.abspath(executable)
 
     # Exported tool commands can use a private interpreter without putting
     # that interpreter's other installed scripts on the caller's PATH.
