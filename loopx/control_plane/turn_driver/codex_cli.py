@@ -40,8 +40,10 @@ from .codex_sessions import (
     _valid_session_id,
     approved_codex_workspace_write_resume,
     codex_cli_session_binding as codex_cli_session_binding,
+    codex_native_start_added_project_trust,
     codex_session_profile_digest,
     load_codex_cli_session as load_codex_cli_session,
+    read_codex_user_config,
     require_codex_session_profile,
 )
 from .driver import SUPPORTED_ITERATION_CONTEXT_POLICIES
@@ -1199,6 +1201,7 @@ def _run_codex_via_oar(
     finalize_request: HostRequestFinalizer | None = None,
     input_text: str | None = None,
     verify_oar_binary: bool = False,
+    verify_opened_profile: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
     mcp_env = collaboration_mcp_turn_environment(
@@ -1274,6 +1277,8 @@ def _run_codex_via_oar(
 
         def _prepare_prompt_payload() -> dict[str, object]:
             nonlocal prepared_input
+            if verify_opened_profile is not None:
+                verify_opened_profile()
             if prepared_input is None:
                 source = finalize_request(request) if finalize_request is not None else request
                 prepared_input = _prepare_codex_cli_prompt(source, **write_context)
@@ -1472,20 +1477,20 @@ def run_codex_cli_host(
     )
     if epoch_binding_backup is not None and selected_document != epoch_binding_backup.get("document"):
         raise ValueError("native session binding changed before the EpochReset candidate launched")
-    profile_digest = (codex_session_profile_digest(
-        project=project, codex_bin=str(resolved),
-        home=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser(),
-        model=model, reasoning_effort=reasoning_effort, sandbox=session_sandbox, mcp_server=mcp_server,
-    ) if session_scope == "agent" else None)
-    if binding and profile_digest:
+    profile_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    profile_config = read_codex_user_config(profile_home) if session_scope == "agent" else None
+
+    def digest_profile(config: bytes, sandbox: str) -> str:
+        return codex_session_profile_digest(
+            project=project, codex_bin=resolved, home=profile_home, model=model,
+            reasoning_effort=reasoning_effort, sandbox=sandbox, mcp_server=mcp_server, config_bytes=config,
+        )
+
+    profile_digest = digest_profile(profile_config, session_sandbox) if profile_config is not None else None
+    if binding and profile_config is not None and profile_digest:
         approved_write_resume = (
             session_sandbox == "workspace-write"
-            and binding.get("session_profile_digest") == codex_session_profile_digest(
-                project=project, codex_bin=str(resolved),
-                home=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser(),
-                model=model, reasoning_effort=reasoning_effort, sandbox="read-only",
-                mcp_server=mcp_server,
-            )
+            and binding.get("session_profile_digest") == digest_profile(profile_config, "read-only")
             and approved_codex_workspace_write_resume(
                 registry_path, lineage=lineage, project=project,
             )
@@ -1500,6 +1505,20 @@ def run_codex_cli_host(
         )
     goal_ref = request.get("goal_ref")
     exact_goal_ref = dict(goal_ref) if isinstance(goal_ref, Mapping) else None
+
+    def verify_opened_profile() -> None:
+        nonlocal profile_config, profile_digest
+        assert profile_config is not None
+        opened_config = read_codex_user_config(profile_home)
+        if opened_config == profile_config:
+            return
+        # thread/start may persist trust before it loads a fresh writable
+        # thread's config. Bind what that thread used before sending its prompt.
+        if (session_id is not None or session_sandbox not in {"workspace-write", "danger-full-access"}
+                or not codex_native_start_added_project_trust(project, before=profile_config, after=opened_config)):
+            raise BuiltInHostError("codex_cli_profile_changed_at_open")
+        profile_config = opened_config
+        profile_digest = digest_profile(opened_config, session_sandbox)
 
     # Publish a fresh EpochReset session only after the Turn's validation and settlement.
     # When prefetch is staged, the actual operator is decided by the guarded pre-dispatch read.
@@ -1624,4 +1643,7 @@ def run_codex_cli_host(
         finalize_request=finalize_for_dispatch if finalize_request is not None else None,
         input_text=initial_prompt if finalize_request is None else None,
         verify_oar_binary=oar_client is None,
+        verify_opened_profile=(
+            verify_opened_profile if profile_config is not None and oar_runtime_id == "codex" else None
+        ),
     )
