@@ -308,6 +308,18 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
 
+**Linux coverage at the frozen revision.** At
+[`d402bc22b7`](https://github.com/loopx-project/loopx/commit/d402bc22b761aad7d1e59d189b847e053b819ce3),
+the [original Linux run](https://github.com/loopx-project/loopx/actions/runs/47184913271)
+recorded outcomes for 41,061 of 44,321 collected cases. The
+[supplemental run](https://github.com/loopx-project/loopx/actions/runs/47269218908)
+completed successfully on Linux x86_64 with Python 3.11.18 and reported all
+3,260 cases missing from the first run. The selected and reported case IDs
+had the same digest, with zero overlap with the first run and zero cases left
+without an outcome. This checkpoint qualifies native test coverage for that
+fixed checkout. Linux qualification for later revisions and the installed
+Workbench combination remains open.
+
 The installed Core and Research 2.4.1 composition passed the shared regression
 on File and SQLite. After removal, the saved Turn command and a newly captured
 command paged the same Goal's confirmed and refuted evidence. A stale cursor

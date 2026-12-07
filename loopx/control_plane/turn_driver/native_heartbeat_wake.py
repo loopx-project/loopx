@@ -3,48 +3,93 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import hashlib
-import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 import uuid
 
 
 _WAKE_WRITER_VERSIONS = ("0.162.0-alpha.2", "0.171.0-alpha.13.2")
+_WAKE_PROOF_BYTES = 128 * 1024
+_MAX_WAKE_OBSERVATION_BYTES = 128 * 1024
 
 
-def wake_output_anchor(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
+def observed_root_turn_workdir(
+    stream: BinaryIO, records_start: int, end: int, event: Mapping[str, object],
+) -> bool:
+    """Prove a moved workspace for this wake from Codex's root Turn records."""
+    from .codex_context_history_replay import _mapping_field, _records
+
+    turn, workdir = event.get("turn_id"), event.get("cwd")
+    if not isinstance(turn, str) or not turn or not isinstance(workdir, str) or not workdir:
+        return False
+    start = max(records_start, end - _WAKE_PROOF_BYTES)
+    if start > records_start:
+        stream.seek(start - 1)
+        if stream.read(1) != b"\n":
+            if not stream.readline(end - start).endswith(b"\n"):
+                return False
+            start = stream.tell()
+    root_started = matching_workdir = False
+    for _, record in _records(stream, start, end):
+        kind = record.get("type")
+        payload = _mapping_field(record, "payload")
+        if kind == "event_msg" and payload.get("type") == "task_started":
+            root_started = payload.get("turn_id") == payload.get("root_turn_id") == turn
+            matching_workdir = False
+        elif kind == "event_msg" and payload.get("type") in ("task_complete", "turn_aborted"):
+            root_started = matching_workdir = False
+        elif root_started and kind == "turn_context":
+            if (payload.get("turn_id") != turn or payload.get("root_turn_id") != turn
+                    or payload.get("cwd") != workdir or payload.get("model") != event.get("model")):
+                return False
+            matching_workdir = True
+    return root_started and matching_workdir
+
+
+def wake_output_anchor(
+    event: Mapping[str, Any] | None, state: Mapping[str, Any],
+) -> dict[str, Any] | None:
     from .codex_context_history import _snapshot
 
-    if not event or not event.get("turn_id"):
+    workspace, epoch = state.get("cwd"), state.get("context_epoch")
+    if (not event or not event.get("turn_id") or event.get("session_id") != state.get("session_id")
+            or not isinstance(workspace, str) or not Path(workspace).is_absolute()
+            or event.get("cwd") != workspace or not isinstance(epoch, str) or not epoch):
         return None
     try:
-        with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, _):
-            return {**facts, "turn_id": event["turn_id"]}
+        with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS,
+                       allow_wake_workdir=True) as (facts, _):
+            return {**facts, "turn_id": event["turn_id"], "workspace": workspace, "context_epoch": epoch}
     except (AttributeError, ValueError, OSError, TypeError):
         return None
 
 
 def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
     """Qualify a model-facing response item; an inner shell hook alone is insufficient."""
+    from .codex_context import _context_pages
     from .codex_context_history_replay import _records
     from .codex_context_history import _snapshot
 
-    event = {**anchor, "transcript_path": anchor["path"],
-             "session_id": state["session_id"], "cwd": state["cwd"]}
-    offset = int(anchor["observed_bytes"])
-    eligible_sizes = range(offset, offset + 128 * 1024 + 1)
-    # A path observation can reject an oversized tail. Only the verified
-    # descriptor below can establish presentation, including after a size race.
-    if Path(anchor["path"]).lstat().st_size not in eligible_sizes:
+    workspace = state["cwd"]
+    scoped = "workspace" in anchor or "context_epoch" in anchor
+    if scoped and (anchor.get("workspace") != workspace or anchor.get("context_epoch") != state.get("context_epoch")):
         return False
-    with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, stream):
+    event = {**anchor, "transcript_path": anchor["path"], "session_id": state["session_id"], "cwd": workspace}
+    offset = int(anchor["observed_bytes"])
+    if offset <= 0:
+        return False
+    with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS,
+                   allow_wake_workdir=True, wake_scope_end=offset) as (facts, stream):
         if any(facts[key] != anchor[key] for key in ("device", "inode", "metadata_sha256")):
             return False
-        size = int(facts["observed_bytes"])
-        if size not in eligible_sizes:
+        observed_bytes = facts["observed_bytes"]
+        if not isinstance(observed_bytes, int):
             return False
-        for _, record in _records(stream, offset, size):
+        # Bound the part inspected, rather than rejecting exact output at the
+        # cursor because other tools appended more history after it.
+        end = min(observed_bytes, offset + _MAX_WAKE_OBSERVATION_BYTES)
+        for _, record in _records(stream, offset, end):
             payload = record.get("payload")
             if not isinstance(payload, dict):
                 return False
@@ -63,15 +108,8 @@ def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
             else:
                 continue
             for text in texts:
-                for line in text.splitlines():
-                    if not line.startswith("{"):
-                        continue
-                    try:
-                        packet = json.loads(line)
-                    except ValueError:
-                        continue
-                    if (isinstance(packet, dict) and packet.get("schema_version") == "heartbeat_agent_input_v1"
-                            and packet.get("ok") is True and verified_wake_receipt(state, packet)):
+                for packet in _context_pages(text):
+                    if packet.get("schema_version") == "heartbeat_agent_input_v1" and verified_wake_receipt(state, packet):
                         return True
     return False
 
@@ -109,7 +147,13 @@ def _wake_observation(
                 if wake.get("presentation_verified") is True:
                     return True, wake["nonce"]
                 anchor = wake.get("output_anchor")
-                if isinstance(anchor, dict) and _presented(state, anchor):
+                try:
+                    verified = isinstance(anchor, dict) and _presented(state, anchor)
+                except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+                    # A missing or cut record cannot prove delivery. Keep the
+                    # nonce so this full output can supply a new native anchor.
+                    verified = False
+                if verified:
                     wake["presentation_verified"] = True
                     _save(root, state)
                     return True, wake["nonce"]

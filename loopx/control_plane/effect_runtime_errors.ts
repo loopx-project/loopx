@@ -1,4 +1,5 @@
-import {AuthorityStoreProtocolError} from "./coordination/authority_store_codec.ts";
+/** Provider-neutral validation failure at the authority-store boundary. */
+export class AuthorityStoreProtocolError extends Error {}
 
 export const EFFECT_RUNTIME_ERROR_KINDS = [
   "request_rejected",
@@ -48,12 +49,20 @@ export class EffectRuntimeConflictError extends EffectRuntimeBoundaryError {
   }
 }
 
+export class EffectRuntimeTransientIOError extends EffectRuntimeBoundaryError {
+  readonly kind = "io_transient" as const;
+}
+
 export class EffectRuntimeLockTimeoutError extends EffectRuntimeBoundaryError {
   readonly kind = "lock_timeout" as const;
 
   constructor(message = "Effect runtime mutation lock timed out") {
     super(message, "mutation_lock_timeout");
   }
+}
+
+export class EffectRuntimePermanentIOError extends EffectRuntimeBoundaryError {
+  readonly kind = "io_permanent" as const;
 }
 
 const TRANSIENT_IO_CODES: Readonly<Record<string, string>> = {

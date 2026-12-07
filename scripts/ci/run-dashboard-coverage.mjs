@@ -11,6 +11,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { legacyDashboardRelpath } from "../../examples/legacy-dashboard-paths.mjs";
 
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = resolve(HERE, "../..");
 const REPO_RELATIVE_IMPORT_RE = /^(?:\.\.\/)+(loopx|examples)\/(.+)$/;
 
 function toPosixRelative(fromDir, targetPath) {
@@ -18,7 +20,7 @@ function toPosixRelative(fromDir, targetPath) {
 }
 
 export function resolveDashboardCoverageDir(
-  repoRoot,
+  repoRoot = REPO_ROOT,
   explicitDir = process.env.LOOPX_DASHBOARD_DIR,
 ) {
   const resolvedRoot = resolve(repoRoot);
@@ -48,7 +50,7 @@ export function resolveDashboardCoverageDir(
   return { absDir, relDir };
 }
 
-export function createRepoRootAnchorPlugin(dashboardDir, repoRoot) {
+export function createRepoRootAnchorPlugin(dashboardDir, repoRoot = REPO_ROOT) {
   const resolvedDashboard = resolve(dashboardDir);
   const resolvedRoot = resolve(repoRoot);
   return {
@@ -78,110 +80,129 @@ export function createRepoRootAnchorPlugin(dashboardDir, repoRoot) {
   };
 }
 
-export function buildDashboardCoveragePlan(
-  repoRoot,
+export function buildDashboardCoverageSteps(
+  repoRoot = REPO_ROOT,
   explicitDir = process.env.LOOPX_DASHBOARD_DIR,
 ) {
   const resolvedRoot = resolve(repoRoot);
-  const { absDir: dashboardDir, relDir: dashboardRelDir } =
+  const { absDir: dashboardDir, relDir: dashboardRel } =
     resolveDashboardCoverageDir(resolvedRoot, explicitDir);
-  return {
-    repoRoot: resolvedRoot,
-    dashboardDir,
-    dashboardRelDir,
-    agentFamilyEntry: `${dashboardRelDir}/src/features/personal-workspace/agent-family.ts`,
-    agentFamilyOutDir: `${dashboardRelDir}/node_modules/.cache/loopx-agent-family`,
-    agentFamilyCompiled: `${dashboardRelDir}/node_modules/.cache/loopx-agent-family/agent-family.js`,
-    decisionResearchEntry: "smoke/decision-research-surface-coverage.tsx",
-    decisionResearchOutDir: "node_modules/.cache/loopx-decision-research-coverage",
-    decisionResearchCompiled: `${dashboardRelDir}/node_modules/.cache/loopx-decision-research-coverage/decision-research-surface-coverage.js`,
-    coverageRunner: `${dashboardRelDir}/smoke/dashboard-coverage-runner.mjs`,
-    reportsDir: "coverage/dashboard",
-  };
-}
+  const agentFamilyOut = `${dashboardRel}/node_modules/.cache/loopx-agent-family`;
+  const decisionResearchOut = `${dashboardRel}/node_modules/.cache/loopx-decision-research-coverage`;
 
-function runNodeTool(scriptPath, args, cwd) {
-  if (!existsSync(scriptPath)) {
-    throw new Error(`Required coverage tool is missing: ${scriptPath}`);
-  }
-  const result = spawnSync(process.execPath, [scriptPath, ...args], {
-    cwd,
-    env: process.env,
-    stdio: "inherit",
-  });
-  if (result.error) throw result.error;
-  if ((result.status ?? 1) !== 0) {
-    process.exit(result.status ?? 1);
-  }
+  return [
+    {
+      name: "compile-agent-family",
+      cwd: resolvedRoot,
+      command: "tsc",
+      nodeScript: resolve(resolvedRoot, "node_modules/typescript/bin/tsc"),
+      args: [
+        "--ignoreConfig",
+        "--target",
+        "ES2022",
+        "--module",
+        "ES2022",
+        "--moduleResolution",
+        "Bundler",
+        "--skipLibCheck",
+        "--strict",
+        "--sourceMap",
+        "--inlineSources",
+        "--outDir",
+        agentFamilyOut,
+        `${dashboardRel}/src/features/personal-workspace/agent-family.ts`,
+      ],
+    },
+    {
+      name: "build-decision-research-coverage-ssr",
+      cwd: dashboardDir,
+      command: "npx",
+      viteBuild: {
+        dashboardDir,
+        repoRoot: resolvedRoot,
+        ssr: "smoke/decision-research-surface-coverage.tsx",
+        outDir: "node_modules/.cache/loopx-decision-research-coverage",
+      },
+      args: [
+        "vite",
+        "build",
+        "--ssr",
+        "smoke/decision-research-surface-coverage.tsx",
+        "--outDir",
+        "node_modules/.cache/loopx-decision-research-coverage",
+        "--emptyOutDir",
+        "--sourcemap",
+      ],
+    },
+    {
+      name: "run-c8-dashboard-coverage",
+      cwd: resolvedRoot,
+      command: "c8",
+      nodeScript: resolve(resolvedRoot, "node_modules/c8/bin/c8.js"),
+      args: [
+        "--exclude-node-modules=false",
+        `--include=${agentFamilyOut}/agent-family.js`,
+        `--include=${decisionResearchOut}/decision-research-surface-coverage.js`,
+        "--reporter=lcov",
+        "--reporter=text",
+        "--reports-dir=coverage/dashboard",
+        "node",
+        `${dashboardRel}/smoke/dashboard-coverage-runner.mjs`,
+      ],
+    },
+  ];
 }
 
 export async function runDashboardCoverage({
-  repoRoot = fileURLToPath(new URL("../..", import.meta.url)),
+  repoRoot = REPO_ROOT,
   explicitDir = process.env.LOOPX_DASHBOARD_DIR,
 } = {}) {
-  const plan = buildDashboardCoveragePlan(repoRoot, explicitDir);
+  for (const step of buildDashboardCoverageSteps(repoRoot, explicitDir)) {
+    if (step.viteBuild) {
+      const { dashboardDir, repoRoot: resolvedRoot, ssr, outDir } = step.viteBuild;
+      const viteEntry = resolve(
+        dashboardDir,
+        "node_modules/vite/dist/node/index.js",
+      );
+      if (!existsSync(viteEntry)) {
+        throw new Error(`Dashboard Vite dependency is missing: ${viteEntry}`);
+      }
+      const vite = await import(pathToFileURL(viteEntry).href);
+      await vite.build({
+        root: dashboardDir,
+        configFile: resolve(dashboardDir, "vite.config.ts"),
+        plugins: [createRepoRootAnchorPlugin(dashboardDir, resolvedRoot)],
+        build: {
+          ssr,
+          outDir,
+          emptyOutDir: true,
+          sourcemap: true,
+        },
+      });
+      continue;
+    }
 
-  runNodeTool(
-    resolve(plan.repoRoot, "node_modules/typescript/bin/tsc"),
-    [
-      "--ignoreConfig",
-      "--target",
-      "ES2022",
-      "--module",
-      "ES2022",
-      "--moduleResolution",
-      "Bundler",
-      "--skipLibCheck",
-      "--strict",
-      "--sourceMap",
-      "--inlineSources",
-      "--outDir",
-      plan.agentFamilyOutDir,
-      plan.agentFamilyEntry,
-    ],
-    plan.repoRoot,
-  );
-
-  const viteEntry = resolve(
-    plan.dashboardDir,
-    "node_modules/vite/dist/node/index.js",
-  );
-  if (!existsSync(viteEntry)) {
-    throw new Error(`Dashboard Vite dependency is missing: ${viteEntry}`);
+    const useNodeScript = step.nodeScript && existsSync(step.nodeScript);
+    const executable = useNodeScript ? process.execPath : step.command;
+    const args = useNodeScript ? [step.nodeScript, ...step.args] : step.args;
+    const result = spawnSync(executable, args, {
+      cwd: step.cwd,
+      env: process.env,
+      stdio: "inherit",
+      shell: !useNodeScript && process.platform === "win32",
+    });
+    if (result.error) {
+      throw result.error;
+    }
+    if ((result.status ?? 1) !== 0) {
+      process.exit(result.status ?? 1);
+    }
   }
-  const vite = await import(pathToFileURL(viteEntry).href);
-  await vite.build({
-    root: plan.dashboardDir,
-    configFile: resolve(plan.dashboardDir, "vite.config.ts"),
-    plugins: [createRepoRootAnchorPlugin(plan.dashboardDir, plan.repoRoot)],
-    build: {
-      ssr: plan.decisionResearchEntry,
-      outDir: plan.decisionResearchOutDir,
-      emptyOutDir: true,
-      sourcemap: true,
-    },
-  });
-
-  runNodeTool(
-    resolve(plan.repoRoot, "node_modules/c8/bin/c8.js"),
-    [
-      "--exclude-node-modules=false",
-      `--include=${plan.agentFamilyCompiled}`,
-      `--include=${plan.decisionResearchCompiled}`,
-      "--reporter=lcov",
-      "--reporter=text",
-      `--reports-dir=${plan.reportsDir}`,
-      process.execPath,
-      plan.coverageRunner,
-    ],
-    plan.repoRoot,
-  );
 }
 
-const isMain =
-  process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+) {
   await runDashboardCoverage();
 }

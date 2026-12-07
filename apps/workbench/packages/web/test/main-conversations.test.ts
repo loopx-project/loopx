@@ -1170,9 +1170,27 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     });
     const dualBtn = mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-new-btn' });
     assert.equal(dualBtn.props['aria-haspopup'], 'menu');
-    // Compact 2-segment toggle replaces the noisy filter strip: all 3 displayed rows show by default, and toggling "loop" shows only the loop row.
+    // Compact segment tabs strictly partition ordinary chats and Goal loops so no thread appears in both tabs.
     assert.equal(mergedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-kind-filter-toggle' }).length, 0);
-    assert.equal(mergedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').length, 3);
+    assert.deepEqual(
+      new Set(
+        mergedRenderer.root
+          .findAll((node) => typeof node.props?.['data-thread-id'] === 'string')
+          .map((node) => node.props['data-thread-id']),
+      ),
+      new Set(['remote-chat', 'remote-lead']),
+    );
+    await act(async () => {
+      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(
+      mergedRenderer.root
+        .findAll((node) => typeof node.props?.['data-thread-id'] === 'string')
+        .map((node) => node.props['data-thread-id']),
+      ['local-loop'],
+    );
+    // Clicking the active "loop" segment again keeps "loop" active instead of falling back to "all".
     await act(async () => {
       mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
       await tick();
@@ -1187,7 +1205,14 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
       mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick();
       await tick();
     });
-    assert.equal(mergedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').length, 3);
+    assert.deepEqual(
+      new Set(
+        mergedRenderer.root
+          .findAll((node) => typeof node.props?.['data-thread-id'] === 'string')
+          .map((node) => node.props['data-thread-id']),
+      ),
+      new Set(['remote-chat', 'remote-lead']),
+    );
     mergedRenderer.unmount();
 
     // Default Sidebar groups: need + working + pinned (original semantics) + recent (with projects/sections/+ preserved in recent-activity order), omitting empty groups.
@@ -1280,10 +1305,12 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'working' }).length, 0);
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'recent' }).length, 0);
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-testid': 'sidebar-seg-steward' }).length, 0);
+    assert.doesNotMatch(emptyRenderer.root.findByProps({ 'data-testid': 'sidebar-segment' }).props.className, /sidebar-segment-3/);
     emptyRenderer.unmount();
 
-    // When onOpenSteward is provided, Steward is promoted into the top segmented control alongside Chat and loop.
+    // When onOpenSteward is provided, Steward occupies the 3rd mutually exclusive segment tab and leaves cleanly on Chat/loop clicks.
     let stewardOpened = 0;
+    let stewardLeft = 0;
     let stewardRenderer!: ReactTestRenderer;
     await act(async () => {
       stewardRenderer = create(
@@ -1301,19 +1328,23 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
           onNewSection() {},
           onOpenSettings() {},
           onOpenSteward() { stewardOpened += 1; },
+          onLeaveSteward() { stewardLeft += 1; },
           stewardActive: true,
           needsYouGoals: new Set(['g1']),
         }),
       );
       await tick();
     });
-    const seg = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-segment' });
-    assert.ok(String(seg.props.className).includes('sidebar-segment-3'));
-    const stewardSeg = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' });
-    assert.equal(stewardSeg.props['aria-pressed'], true);
+    assert.match(stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-segment' }).props.className, /sidebar-segment-3/);
+    const stewardTab = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' });
+    assert.equal(stewardTab.props['aria-pressed'], true);
+    assert.equal(stewardTab.findAllByProps({ className: 'sidebar-ws-dot is-waiting' }).length, 1);
     assert.equal(stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], false);
-    await act(async () => { stewardSeg.props.onClick(); });
+    assert.equal(stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], false);
+    await act(async () => { stewardTab.props.onClick(); });
     assert.equal(stewardOpened, 1);
+    await act(async () => { stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
+    assert.equal(stewardLeft, 1);
     stewardRenderer.unmount();
   } finally {
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);

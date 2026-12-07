@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
-import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { registryAuthoritySourceCheck } from "../coordination/authority_source.ts";
 import { EffectRuntimeConflictError, EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
@@ -82,7 +82,7 @@ export async function queueControllerInput(params: JsonObject): Promise<JsonObje
   const registrySource = jsonObject(params.registry_source);
   const registryPath = requireNonEmptyString(registrySource?.path, "registry_source.path");
   const registryDigest = requireNonEmptyString(registrySource?.sha256, "registry_source.sha256");
-  const digest = /^sha256:([a-f0-9]{64})$/u.exec(turnKey)?.[1];
+  const digest = ENVELOPED_SHA256_PATTERN.test(turnKey) ? turnKey.slice(7) : null;
   const sequence = params.worker_sequence;
   const message = params.text;
   if (!digest || !isAbsolute(runtimeRoot) || runtimeRoot.includes("\0")

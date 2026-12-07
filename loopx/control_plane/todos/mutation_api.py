@@ -357,10 +357,6 @@ def update_goal_todo(
         raise ValueError("todo update accepts either blocks_agent or clear_blocks_agent, not both")
     if bound_agent and goal_bound:
         raise ValueError("todo update accepts either bound_agent or goal_bound, not both")
-    if resume_when and clear_resume_when:
-        raise ValueError(
-            "todo update accepts either resume_when or clear_resume_when, not both"
-        )
     if task_lease_expected_version is not None and task_lease_idempotency_key is None:
         raise ValueError(
             "--task-lease-expected-version requires --task-lease-idempotency-key"

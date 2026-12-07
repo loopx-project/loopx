@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -352,6 +352,21 @@ test('the LoopX filter keeps threads and not-yet-imported sessions that belong t
   const goalSession = externalThreadRow({ agent: 'codex', sessionId: 's1', cwd: '/w', title: 'x', updatedAt: null, loopx: { ...info, missing: true } });
   const plainSession = externalThreadRow({ agent: 'codex', sessionId: 's2', cwd: '/w', title: 'y', updatedAt: null });
   assert.deepEqual([goalThread, plainThread, goalSession, plainSession].filter(isLoopxRow).map((r) => r.id), ['t1', 'ext:codex:s1']);
+  const goalFork = thread('t1-fork', { forkGroup: 't1', forkKind: 'handoff' });
+  const plainMember = thread('t2-member', {});
+  const goalChild = thread('t1-child', {});
+  assert.equal(threadSidebarKind('t1', [goalThread, plainThread]), 'main');
+  assert.equal(threadSidebarKind('t2', [goalThread, plainThread]), 'ordinary');
+  assert.equal(threadSidebarKind('t1-fork', [goalThread, plainThread], { forks: new Map([['t1', [{ thread: goalFork }]]]) }), 'main');
+  assert.equal(threadSidebarKind('t2-member', [goalThread, plainThread], { members: new Map([['t2', [plainMember]]]) }), 'ordinary');
+  assert.equal(threadSidebarKind('t1-child', [goalThread, plainThread], { dispatchedChildren: new Map([['t1', [goalChild]]]) }), 'main');
+  assert.equal(threadSidebarKind('missing', [goalThread, plainThread]), null);
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [goalThread, plainThread] }), 'ordinary');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [goalThread] }), 'main');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: 'main', rows: [goalThread, plainThread] }), 'main');
+  assert.equal(resolveSidebarTabKind({ stored: null, mainDraftActive: true, selectedKind: null, rows: [plainThread] }), 'main');
+  assert.equal(resolveSidebarTabKind({ stored: 'ordinary', selectedKind: 'main', rows: [goalThread] }), 'ordinary');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [] }), 'ordinary');
 });
 
 test('a collaboration keeps only its active lead as a top-level row; retired leads and members stay out', () => {
@@ -449,6 +464,25 @@ test('the workspace row shows only the few primary chips that fit and keeps the 
   assert.deepEqual(visibleWorkspaceChips(chips, '/tmp', 2).map((c) => c.key), ['/tmp', '/a'], 'even a secondary folder stays visible while it is the filter');
   assert.deepEqual(visibleWorkspaceChips(chips, '/b', 2).map((c) => c.key), ['/a', '/b'], 'an already visible folder is not moved');
   assert.deepEqual(visibleWorkspaceChips([], null, 2), []);
+  // Selecting a secondary folder must not drop the only primary folder.
+  assert.deepEqual(visibleWorkspaceChips([chips[0]!, chips[4]!], '/tmp', 2).map((c) => c.key), ['/tmp', '/a']);
+
+  // layoutWorkspaceStrip counts only hidden real projects in moreCount while keeping secondary folders reachable.
+  const laid = layoutWorkspaceStrip(chips, null, 2);
+  assert.deepEqual(laid.visible.map((c) => c.key), ['/a', '/b']);
+  assert.deepEqual(laid.hiddenPrimary.map((c) => c.key), ['/c', '/d']);
+  assert.deepEqual(laid.secondary.map((c) => c.key), ['/tmp']);
+  assert.equal(laid.moreCount, 2, 'noise folder does not inflate +N');
+  assert.equal(laid.hasMore, true);
+
+  const onlySecondaryHidden = layoutWorkspaceStrip([chips[0]!, chips[1]!, chips[4]!], null, 2);
+  assert.equal(onlySecondaryHidden.moreCount, 0);
+  assert.equal(onlySecondaryHidden.hasMore, true, 'secondary folder remains reachable via overflow trigger');
+
+  assert.equal(savedKindFilter('main'), 'main');
+  assert.equal(savedKindFilter('ordinary'), 'ordinary');
+  assert.equal(savedKindFilter('all'), null, 'legacy all filter returns null for resolveSidebarTabKind');
+  assert.equal(savedKindFilter(null), null);
 });
 
 test('workspace chips that share a folder name say the shortest tail that tells them apart', () => {

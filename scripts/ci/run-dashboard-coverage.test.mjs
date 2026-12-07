@@ -5,66 +5,82 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 
 import {
-  buildDashboardCoveragePlan,
+  buildDashboardCoverageSteps,
   createRepoRootAnchorPlugin,
   resolveDashboardCoverageDir,
 } from "./run-dashboard-coverage.mjs";
 
-test("buildDashboardCoveragePlan resolves original and relocated dashboard paths consistently", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "loopx-dashboard-cov-plan-"));
+test("dashboard coverage steps resolve legacy apps/presentation/dashboard layout", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "loopx-cov-runner-legacy-"));
   try {
-    const legacy = resolve(root, "apps/presentation/dashboard");
-    await mkdir(legacy, { recursive: true });
-    await writeFile(resolve(legacy, "package.json"), "{}\n", "utf8");
+    const dir = resolve(root, "apps/presentation/dashboard");
+    await mkdir(dir, { recursive: true });
+    await writeFile(resolve(dir, "package.json"), "{}\n");
 
-    const originalPlan = buildDashboardCoveragePlan(root, "");
-    assert.equal(originalPlan.dashboardRelDir, "apps/presentation/dashboard");
-    assert.equal(
-      originalPlan.agentFamilyEntry,
-      "apps/presentation/dashboard/src/features/personal-workspace/agent-family.ts",
+    const steps = buildDashboardCoverageSteps(root, "");
+    assert.equal(steps.length, 3);
+    assert.equal(steps[0].cwd, root);
+    assert.ok(
+      steps[0].args.includes(
+        "apps/presentation/dashboard/src/features/personal-workspace/agent-family.ts",
+      ),
     );
-    assert.equal(
-      originalPlan.agentFamilyCompiled,
-      "apps/presentation/dashboard/node_modules/.cache/loopx-agent-family/agent-family.js",
+    assert.equal(steps[1].cwd, dir);
+    assert.ok(
+      steps[2].args.includes(
+        "apps/presentation/dashboard/smoke/dashboard-coverage-runner.mjs",
+      ),
     );
-    assert.equal(
-      originalPlan.decisionResearchCompiled,
-      "apps/presentation/dashboard/node_modules/.cache/loopx-decision-research-coverage/decision-research-surface-coverage.js",
+    assert.ok(
+      steps[2].args.includes(
+        "--include=apps/presentation/dashboard/node_modules/.cache/loopx-agent-family/agent-family.js",
+      ),
     );
-    assert.equal(
-      originalPlan.coverageRunner,
-      "apps/presentation/dashboard/smoke/dashboard-coverage-runner.mjs",
-    );
-    assert.equal(originalPlan.reportsDir, "coverage/dashboard");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
-    const relocated = resolve(root, "deprecated/dashboard");
-    await mkdir(relocated, { recursive: true });
-    await writeFile(resolve(relocated, "package.json"), "{}\n", "utf8");
+test("dashboard coverage steps prefer deprecated/dashboard once moved and honor LOOPX_DASHBOARD_DIR", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "loopx-cov-runner-deprecated-"));
+  try {
+    const legacyDir = resolve(root, "apps/presentation/dashboard");
+    const deprecatedDir = resolve(root, "deprecated/dashboard");
+    await mkdir(legacyDir, { recursive: true });
+    await writeFile(resolve(legacyDir, "package.json"), "{}\n");
+    await mkdir(deprecatedDir, { recursive: true });
+    await writeFile(resolve(deprecatedDir, "package.json"), "{}\n");
 
-    const relocatedPlan = buildDashboardCoveragePlan(root, "");
-    assert.equal(relocatedPlan.dashboardRelDir, "deprecated/dashboard");
-    assert.equal(
-      relocatedPlan.agentFamilyEntry,
-      "deprecated/dashboard/src/features/personal-workspace/agent-family.ts",
+    const steps = buildDashboardCoverageSteps(root, "");
+    assert.equal(steps.length, 3);
+    assert.equal(steps[0].cwd, root);
+    assert.ok(
+      steps[0].args.includes(
+        "deprecated/dashboard/src/features/personal-workspace/agent-family.ts",
+      ),
     );
-    assert.equal(
-      relocatedPlan.agentFamilyCompiled,
-      "deprecated/dashboard/node_modules/.cache/loopx-agent-family/agent-family.js",
+    assert.equal(steps[1].cwd, deprecatedDir);
+    assert.ok(
+      steps[2].args.includes(
+        "deprecated/dashboard/smoke/dashboard-coverage-runner.mjs",
+      ),
     );
-    assert.equal(
-      relocatedPlan.decisionResearchCompiled,
-      "deprecated/dashboard/node_modules/.cache/loopx-decision-research-coverage/decision-research-surface-coverage.js",
-    );
-    assert.equal(
-      relocatedPlan.coverageRunner,
-      "deprecated/dashboard/smoke/dashboard-coverage-runner.mjs",
+    assert.ok(
+      steps[2].args.includes(
+        "--include=deprecated/dashboard/node_modules/.cache/loopx-agent-family/agent-family.js",
+      ),
     );
 
-    const explicitOriginal = buildDashboardCoveragePlan(
+    const explicitSteps = buildDashboardCoverageSteps(
       root,
       "apps/presentation/dashboard",
     );
-    assert.equal(explicitOriginal.dashboardRelDir, "apps/presentation/dashboard");
+    assert.equal(explicitSteps[1].cwd, legacyDir);
+    assert.ok(
+      explicitSteps[0].args.includes(
+        "apps/presentation/dashboard/src/features/personal-workspace/agent-family.ts",
+      ),
+    );
 
     assert.throws(
       () => resolveDashboardCoverageDir(root, "../outside"),

@@ -139,6 +139,37 @@ test("recorded review source retains its stop clause under the exact selected gu
   }
 });
 
+test("only the selected delegation review can carry a guarded request revision", () => {
+  const details = {semantic_replan_obligation_id: "replan-0000000000000001",
+    semantic_replan_review_kind: "unlinked_incoming_delegation",
+    semantic_replan_review_stop_condition: "Stay in scope."};
+  assert.deepEqual(projectSemanticReplanGuard(details).selected_review_source, {
+    kind: details.semantic_replan_review_kind, stop_condition: details.semantic_replan_review_stop_condition,
+  });
+  const revision = "a".repeat(64) + ":4";
+  const qualified = {...details, semantic_replan_review_frontier_revision: revision};
+  assert.deepEqual(projectSemanticReplanGuard(qualified).selected_review_source, {
+    kind: details.semantic_replan_review_kind, stop_condition: details.semantic_replan_review_stop_condition,
+    frontier_revision: revision,
+  });
+  assert.throws(() => projectSemanticReplanGuard({...qualified, semantic_replan_obligation_id: ""}), /selected obligation/);
+  assert.throws(() => projectSemanticReplanGuard({...qualified, semantic_replan_review_kind: "goal_outcome_uncovered"}),
+    /revision is malformed or mismatched/);
+  const mixed = "vision_acceptance_gap,unlinked_incoming_delegation:" + revision;
+  assert.deepEqual(projectSemanticReplanGuard({
+    ...details,
+    semantic_replan_review_trigger_checkpoints: mixed,
+  }).selected_review_source, {
+    kind: details.semantic_replan_review_kind,
+    stop_condition: details.semantic_replan_review_stop_condition,
+    trigger_checkpoints: mixed,
+  });
+  assert.throws(() => projectSemanticReplanGuard({
+    ...qualified,
+    semantic_replan_review_trigger_checkpoints: mixed,
+  }), /cannot combine solo and mixed/);
+});
+
 test("capability retirement verifies its exact receipt and never erases a committed debit", async () => {
   const obligation = "replan-0000000000000001";
   const guard = {schema_version: "semantic_replan_capability_guard_v0", capability_id: "explore",

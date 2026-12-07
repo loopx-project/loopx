@@ -243,20 +243,26 @@ def original_management_view_flow(
         item_recipient = item["recipient"]
         if not isinstance(item_recipient, Mapping):
             continue
+        request_id = str(item["request_id"])
         results: list[BindingPayload] = []
         statuses = {
             row.get("result_key", row["phase"]): row["status"]
             for row in reply_status_fn(root, item)
         }
-        entry = entry_fn(str(item["request_id"]), item_recipient)
+        entry = entry_fn(request_id, item_recipient)
         queue = core_fn("collaboration.project.continuation", {"entry": entry})
         turn = controller.store.turn_for_client(
             session_id, str(queue["client_turn_id"])
         )
         item["queue_status"] = turn.get("status") if turn else None
-        for path in result_paths(_root(root) / "replies" / str(item["request_id"])):
+        paths = result_paths(_root(root) / "replies" / request_id)
+        if paths:
+            # A result's immutable receipt becomes visible after its revision.
+            # Read the request after listing receipts and keep that list for validation.
+            entry = entry_fn(request_id, item_recipient)
+        for path in paths:
             reply = _read(path)
-            if inspect_result_fn(reply, entry, path):
+            if inspect_result_fn(reply, entry, path, observed_paths=paths):
                 results.append(
                     {
                         "result_key": path.stem,

@@ -198,3 +198,84 @@ test('isolated-origin report sandbox serves verified HTML with strict CSP, fails
   const noPreviewBase = `http://127.0.0.1:${(noPreviewServer.address() as AddressInfo).port}`;
   assert.equal((await fetch(`${noPreviewBase}/api/loopx/report-preview-link?goal_id=goal-alpha&todo_id=todo_rep1`, { headers: auth })).status, 503);
 });
+
+test('preview-link authorizes .local playground HTML in a secondary project root and explicitly referenced single HTML outside browseRoots', async (t) => {
+  const projectRoot = mkdtempSync(join(tmpdir(), 'loochat-preview-proj-'));
+  const worktreeDir = mkdtempSync(join(tmpdir(), 'loochat-preview-wt-'));
+  const externalDir = mkdtempSync(join(tmpdir(), 'loochat-preview-ext-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'loochat-preview-data2-'));
+  t.after(() => {
+    rmSync(projectRoot, { recursive: true, force: true });
+    rmSync(worktreeDir, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  mkdirSync(join(projectRoot, '.local', 'playground'), { recursive: true });
+  const playgroundHtml = join(projectRoot, '.local', 'playground', 'loopx-workbench-playground.html');
+  writeFileSync(playgroundHtml, '<!doctype html><title>Playground</title><link rel="stylesheet" href="./style.css"><p>Proto OK</p>');
+  writeFileSync(join(projectRoot, '.local', 'playground', 'style.css'), 'body { color: #111; }');
+
+  const extHtml = join(externalDir, 'referenced-demo.html');
+  const extSibling = join(externalDir, 'sibling-secret.txt');
+  writeFileSync(extHtml, '<!doctype html><p>Referenced external HTML</p>');
+  writeFileSync(extSibling, 'do not expose sibling');
+
+  const store = new Store(dataDir);
+  const registry = new AgentRegistry(
+    defaultInstances({ claudeCommand: ['true'], piCommand: ['true'], agyCommand: ['true'], traexCommand: ['true'], codexCommand: ['true'] }),
+    null,
+  );
+  const manager = new ThreadManager(store, registry.adapters, [worktreeDir, projectRoot], new AttachmentStore(dataDir));
+  const server = createHttpServer({ manager, registry, token: SECRET, webDir: null, version: 'test', previewPort: 9999 });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const auth = { Authorization: `Bearer ${SECRET}`, 'Content-Type': 'application/json' };
+
+  const thread = (await (await fetch(`${base}/api/threads`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ agent: 'pi', cwd: worktreeDir }),
+  })).json()) as { id: string };
+
+  // 1. Secondary project root (.local/playground/*.html) resolves via __root/<idx>/... both by absolute path and relative path.
+  for (const target of [playgroundHtml, '.local/playground/loopx-workbench-playground.html']) {
+    const linkRes = await fetch(`${base}/api/threads/${thread.id}/preview-link?path=${encodeURIComponent(target)}`, { headers: auth });
+    assert.equal(linkRes.status, 200, `expected 200 for ${target}`);
+    const link = (await linkRes.json()) as { url: string };
+    const cookie = (linkRes.headers.get('set-cookie') ?? '').split(';')[0];
+    const pagePath = new URL(link.url).pathname;
+    assert.match(pagePath, /\/files\/__root\/\d+\/\.local\/playground\/loopx-workbench-playground\.html$/);
+    const page = await fetch(`${base}${pagePath}`, { headers: { Cookie: cookie } });
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /Proto OK/);
+    const cssPath = pagePath.replace('loopx-workbench-playground.html', 'style.css');
+    const css = await fetch(`${base}${cssPath}`, { headers: { Cookie: cookie } });
+    assert.equal(css.status, 200);
+    assert.match(await css.text(), /color: #111/);
+  }
+
+  // 2. External HTML outside browseRoots is rejected until explicitly referenced in the conversation.
+  const unrefRes = await fetch(`${base}/api/threads/${thread.id}/preview-link?path=${encodeURIComponent(extHtml)}`, { headers: auth });
+  assert.equal(unrefRes.status, 404);
+
+  // Once referenced in a thread message, single-file preview via __ref/<hash>/<basename> succeeds,
+  // while sibling files in the same external directory remain blocked.
+  store.appendEvent(thread.id, 'turn-ref', 'turn.started', { text: 'show html' });
+  store.appendEvent(thread.id, 'turn-ref', 'message.delta', { text: `Check ${extHtml}` });
+  store.appendEvent(thread.id, 'turn-ref', 'turn.done', { stopReason: 'end_turn' });
+  const refLinkRes = await fetch(`${base}/api/threads/${thread.id}/preview-link?path=${encodeURIComponent(extHtml)}`, { headers: auth });
+  assert.equal(refLinkRes.status, 200);
+  const refLink = (await refLinkRes.json()) as { url: string };
+  const refCookie = (refLinkRes.headers.get('set-cookie') ?? '').split(';')[0];
+  const refPath = new URL(refLink.url).pathname;
+  assert.match(refPath, /\/files\/__ref\/[0-9a-f]+\/referenced-demo\.html$/);
+  const refPage = await fetch(`${base}${refPath}`, { headers: { Cookie: refCookie } });
+  assert.equal(refPage.status, 200);
+  assert.match(await refPage.text(), /Referenced external HTML/);
+
+  const siblingAttempt = refPath.replace('referenced-demo.html', 'sibling-secret.txt');
+  const sibRes = await fetch(`${base}${siblingAttempt}`, { headers: { Cookie: refCookie } });
+  assert.ok(sibRes.status === 403 || sibRes.status === 404, `expected 403/404 for sibling file, got ${sibRes.status}`);
+});

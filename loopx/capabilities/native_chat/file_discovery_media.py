@@ -139,3 +139,23 @@ def _preparation_image_identity(value: object) -> dict[str, object] | None:
         return {"count": len(images), "sha256": hashlib.sha256(encoded).hexdigest()}
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def strip_turn_attachment_bytes(
+    turn: dict[str, object] | None, *, drop_attachments: bool = False,
+) -> dict[str, object] | None:
+    """Keep attachment presence for control-plane planning without IPC image bytes."""
+    if turn is None:
+        return None
+    if drop_attachments:
+        return {key: value for key, value in turn.items() if key != "attachments"}
+    raw = turn.get("attachments")
+    if not isinstance(raw, list) or not raw:
+        return turn
+    return {
+        **turn,
+        "attachments": [
+            {k: v for k, v in entry.items() if k != "data_url"} if isinstance(entry, dict) else entry
+            for entry in raw
+        ],
+    }
