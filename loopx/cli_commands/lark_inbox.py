@@ -479,6 +479,7 @@ def dispatch_goal_lark_turn_start_hooks(
     goal, project, _ = resolve_goal_project_route(
         registry_path=registry_path,
         goal_id=goal_id,
+        undeclared_runtime_root=Path(runtime_root_arg) if runtime_root_arg is not None else None,
     )
     config_path = _goal_inbox_config(goal, agent_id=agent_id)
     control_plane = (

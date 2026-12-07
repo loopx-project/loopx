@@ -72,6 +72,7 @@ def dispatch_quota_turn_start_hooks(
     if args.quota_command != "should-run":
         return None, False
     preview = bool(getattr(args, "dry_run", False))
+    scheduler_observation = bool(getattr(args, "scheduler_observation", False))
     if preview and not args.agent_id:
         return None, False
     from ..control_plane.capability_hooks import (
@@ -84,14 +85,15 @@ def dispatch_quota_turn_start_hooks(
     reconciled_ids: list[str] = []
     should_reconcile = (
         not preview
-        and not getattr(args, "scheduler_observation", False)
+        and not scheduler_observation
         and bool(getattr(args, "goal_id", None))
     )
     with capability_hook_request_scope():
         # An unregistered Goal owns no turn-start hooks; let should-run report goal_not_found.
         if not args.goal_id or load_goal_from_registry(registry_path, args.goal_id) is None:
             return None, False
-        if not preview and lark_turn_start_hook_dispatcher is not None:
+        # The admitted Turn owns provider synchronization, including cursor writes.
+        if not preview and not scheduler_observation and lark_turn_start_hook_dispatcher is not None:
             dispatch = lark_turn_start_hook_dispatcher(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -143,7 +145,7 @@ def dispatch_quota_turn_start_hooks(
                 )
             # A preview still needs the current local Inbox and preferences. These
             # hooks observe existing context without recording reads or delivery.
-            model_read = not getattr(args, "scheduler_observation", False)
+            model_read = not scheduler_observation
             native_location: tuple[str, str] | None = None
             context_dir: str | None = getattr(args, "codex_context_dir", None)
             context_root: str | None = getattr(args, "codex_context_root", None)

@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from scripts import external_scheduler_worker as worker
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, run_json_cli_inprocess
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count, _spend_run_count, _write_fixture,
 )
@@ -114,3 +114,57 @@ def test_scheduler_observation_preserves_native_wake_context(
         assert payload["selected_todo"]["todo_id"] == TODO_ID
     assert _heartbeat_receipt_count(runtime, turn) == 1
     assert _spend_run_count(runtime) == 0
+
+
+def test_scheduler_observation_leaves_lark_sync_to_the_turn(tmp_path, monkeypatch):
+    from loopx.cli_commands import lark_inbox
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
+    calls = []
+
+    def sync_lark(**scope):
+        calls.append(scope)
+        return {}
+
+    monkeypatch.setattr(lark_inbox, "dispatch_goal_lark_turn_start_hooks", sync_lark)
+    command = ("quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+               "--runtime-profile", "antigravity_app")
+    route = {"registry_path": registry, "runtime_root": runtime, "cwd": project}
+
+    status, observation = run_json_cli_inprocess(*command, "--scheduler-observation", **route)
+    assert status == 0 and observation["should_run"]
+    assert calls == []
+
+    status, turn = run_json_cli_inprocess(*command, "--context-delivery", "off",
+                                        "--turn-instance-id", "wake-after-observation", **route)
+    assert status == 0 and turn["should_run"]
+    assert calls == [{"registry_path": registry, "runtime_root_arg": str(runtime),
+                      "goal_id": GOAL_ID, "agent_id": AGENT_ID}]
+
+
+@pytest.mark.parametrize("mode", ["observation", "turn"])
+def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, mode):
+    from loopx import paths
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
+    payload = json.loads(registry.read_text())
+    payload.pop("common_runtime_root", None)
+    registry.write_text(json.dumps(payload))
+
+    def unavailable_machine_default():
+        raise ValueError("Conflicting machine runtime roots")
+
+    monkeypatch.setattr(paths, "select_default_runtime_root", unavailable_machine_default)
+    mode_args = (
+        ("--scheduler-observation",) if mode == "observation" else
+        ("--context-delivery", "off", "--turn-instance-id", "explicit-runtime-wake")
+    )
+    status, decision = run_json_cli_inprocess(
+        "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--runtime-profile", "antigravity_app", *mode_args,
+        registry_path=registry, runtime_root=runtime, cwd=project,
+    )
+    assert status == 0 and decision["should_run"], decision
+    assert decision["selected_todo"]["todo_id"] == TODO_ID
