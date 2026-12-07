@@ -15974,30 +15974,35 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   pointer-events: none;
 }
 .steward-asks > * { pointer-events: auto; }
-.steward-ask-orb-row { display: flex; justify-content: flex-end; pointer-events: none; }
-.steward-ask-orb {
+.steward-dock-strip { position: relative; min-width: 0; background: var(--bg); }
+.steward-dock-strip::before, .steward-dock-strip::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 20px;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+}
+.steward-dock-strip::before { left: 0; background: linear-gradient(to right, var(--bg), transparent); }
+.steward-dock-strip::after { right: 0; background: linear-gradient(to left, var(--bg), transparent); }
+.steward-dock-strip.has-left::before, .steward-dock-strip.has-right::after { opacity: 1; }
+.steward-ask-orb-row {
+  justify-content: flex-start;
+  padding: 4px 2px;
   pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 0 12px 0 10px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  color: var(--text);
-  font-size: 12px;
-  font-weight: 540;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
+  overscroll-behavior-x: contain;
+  scroll-behavior: smooth;
+  scroll-padding-inline: 20px;
 }
-.steward-ask-orb svg { flex: none; color: var(--muted); }
-.steward-ask-dot { width: 5px; height: 5px; border-radius: var(--radius-pill); background: var(--warn); flex: none; }
-.steward-tray {
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-}
+.steward-ask-orb { pointer-events: auto; }
+.steward-tray.main-dock-tray { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); overflow: hidden; }
+.steward-tray .main-dock-tray-title { font-size: 14px; }
+.steward-tray .main-dock-tray-title .main-dock-count { margin-left: 6px; color: var(--muted); }
+.steward-tray .main-dock-close { width: 36px; height: 36px; border-radius: var(--radius-sm); }
+.steward-tray-body { max-height: min(52dvh, 420px); overflow-y: auto; overscroll-behavior: contain; }
 .steward-tray-list {
-  max-height: min(46vh, 360px);
   margin: 0;
   padding: 0;
   overflow-y: auto;
@@ -16009,10 +16014,10 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: 4px;
   width: 100%;
-  min-height: 40px;
-  padding: 9px 13px;
+  min-height: 52px;
+  padding: 12px 14px;
   border: 0;
   background: none;
   color: var(--text);
@@ -16022,8 +16027,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .steward-tray-row:hover { background: var(--hover); }
 .steward-tray-title {
   max-width: 100%;
-  font-size: 12.5px;
-  font-weight: 560;
+  font-size: 14px;
+  font-weight: 500;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -16090,7 +16095,9 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   .overview-goal-actions .overview-more,
   .overview-goal-actions .goal-lifecycle { min-height: 32px; }
   .steward-composer-slot { padding: 0 12px calc(8px + var(--safe-bottom)); }
-  .steward-ask-orb { min-height: 36px; }
+  .steward-ask-orb { min-height: 40px; }
+  .steward-tray .main-dock-close { width: 44px; height: 44px; }
+  .steward-mention-btn { min-height: 36px; }
   .steward-tray-row, .steward-tray-more { min-height: 42px; }
 }
 
@@ -16162,7 +16169,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   overscroll-behavior: contain;
   /* The column is centred by padding, not by narrowing the box, so the scrollbar is the pane's own.
      Top & bottom clearances let messages sit cleanly below the floating glass topbar and above the composer. */
-  padding: calc(70px + var(--safe-top, 0px)) max(16px, calc((100% - var(--content-w)) / 2)) calc(136px + var(--safe-bottom, 0px));
+  padding: calc(70px + var(--safe-top, 0px)) max(16px, calc((100% - var(--content-w)) / 2)) var(--steward-composer-clearance, calc(136px + var(--safe-bottom, 0px)));
+  scroll-padding-bottom: var(--steward-composer-clearance, calc(136px + var(--safe-bottom, 0px)));
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;

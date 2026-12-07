@@ -588,24 +588,24 @@ test('pending waiting Goals float in a quiet orb chip above the steward composer
         onOpenGoalsOverview: () => { overviewClicks++; },
       }), { createNodeMock: () => ({ scrollIntoView() {} }) });
     });
-    const orb = renderer!.root.findByProps({ className: 'steward-ask-orb' });
+    const orb = renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' });
     assert.equal(orb.props['aria-expanded'], false);
-    assert.equal(renderer!.root.findAllByProps({ className: 'steward-tray' }).length, 0, 'tray stays closed until tapped');
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'tray stays closed until tapped');
 
     await act(async () => orb.props.onClick());
-    assert.equal(renderer!.root.findByProps({ className: 'steward-ask-orb' }).props['aria-expanded'], true);
+    assert.equal(renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props['aria-expanded'], true);
     const rows = renderer!.root.findAllByProps({ className: 'steward-tray-row' });
     assert.equal(rows.length, 5, 'tray caps visible items at 5 with an overview overflow button');
 
     await act(async () => rows[0]!.props.onClick());
     assert.deepEqual(openedThreads, ['thread-bound-1']);
-    assert.equal(renderer!.root.findAllByProps({ className: 'steward-tray' }).length, 0, 'clicking a row closes the tray');
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'clicking a row closes the tray');
 
-    await act(async () => renderer!.root.findByProps({ className: 'steward-ask-orb' }).props.onClick());
+    await act(async () => renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props.onClick());
     await act(async () => renderer!.root.findAllByProps({ className: 'steward-tray-row' })[1]!.props.onClick());
     assert.deepEqual(openedGoals, ['g-2']);
 
-    await act(async () => renderer!.root.findByProps({ className: 'steward-ask-orb' }).props.onClick());
+    await act(async () => renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props.onClick());
     await act(async () => renderer!.root.findByProps({ className: 'steward-tray-more' }).props.onClick());
     assert.equal(overviewClicks, 1);
   } finally {
