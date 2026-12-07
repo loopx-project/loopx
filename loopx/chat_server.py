@@ -1456,7 +1456,8 @@ class ChatRequestHandler(
                 return self._send_json(service.publish(body), status=202)
             if operation == "control" and set(body) == {"requester", "recipient", "request_id", "control", "parameters"}:
                 return self._send_json(service.control(body))
-            if operation == "deliver_report_review" and set(body) == {"requester", "todo_id", "bundle_sha256"}:
+            review_fields = {"requester", "todo_id", "bundle_sha256"}
+            if operation == "deliver_report_review" and set(body) in (review_fields, review_fields | {"cadence_window"}):
                 from .capabilities.periodic_report.review import deliver_report_review
 
                 if not is_loopback_host(str(self.server.server_address[0])):
@@ -1475,6 +1476,8 @@ class ChatRequestHandler(
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/chat/report-review-destination":
+            return self._report_review_destination()
         parts = path.strip("/").split("/")
         if self._dispatch_result_file_read(path):
             return

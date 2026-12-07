@@ -16,6 +16,7 @@ from ...control_plane.digest_envelope import enveloped_sha256, sha256_envelope
 from ...history import collect_history, load_index_snapshot, load_registry
 from ...paths import resolve_runtime_root
 from ...registry import registry_goals
+from .goal_configuration import uses_default_review_destination
 from .machine_defaults import resolve_goal_periodic_report_subscription
 from .machine_store import read_periodic_report_machine_defaults
 
@@ -139,7 +140,7 @@ def periodic_report_post_writeback_hooks_for_goal(
             stacklevel=2,
         )
         return ()
-    if subscription.get("enabled") is not True:
+    if subscription.get("enabled") is not True or uses_default_review_destination(subscription):
         return ()
     preset = str(subscription.get("profile_preset") or "").strip()
     if not preset:

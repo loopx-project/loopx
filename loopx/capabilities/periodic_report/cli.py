@@ -199,12 +199,13 @@ def register_periodic_report_commands(
         "consume-pending",
         help=(
             "Render one pending durable intent to frozen local artifacts and queue "
-            "its configured Goal Channel delivery under the active subscription."
+            "delivery under the active subscription."
         ),
     )
     add_subcommand_format(consume_pending)
     consume_pending.add_argument("--goal-id", required=True)
     consume_pending.add_argument("--agent-id", required=True)
+    consume_pending.add_argument("--chat-url", help="Local native Chat service for the default Steward route.")
     consume_pending.add_argument("--execute", action="store_true")
     consume_pending.add_argument(
         "--extension-state-file",
@@ -620,6 +621,7 @@ def handle_periodic_report_command(
                 agent_id=args.agent_id,
                 execute=bool(args.execute),
                 provider_request_ports=ports,
+                chat_url=getattr(args, "chat_url", None),
             )
         elif args.periodic_report_command in {
             "configure-machine-defaults",

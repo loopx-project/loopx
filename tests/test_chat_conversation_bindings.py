@@ -924,6 +924,182 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
         thread.join(timeout=5)
 
 
+def test_calendar_review_delivers_to_default_steward_and_advances_original_window(steward, tmp_path, monkeypatch):  # noqa: F811
+    import argparse
+    import threading
+    from datetime import datetime
+    from urllib.request import urlopen
+
+    from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
+    from loopx.capabilities.periodic_report.cadence_runtime import extend_cadence_turn_start_dispatch
+    from loopx.capabilities.periodic_report.cli import handle_periodic_report_command
+    from loopx.capabilities.periodic_report.incremental import read_periodic_report_publication_cursor
+    from loopx.capabilities.periodic_report.pending_intent import periodic_report_pending_intent_interaction_hook
+    from loopx.capabilities.periodic_report.post_writeback_hook import periodic_report_post_writeback_hooks_for_goal
+    from loopx.capabilities.periodic_report.review import report_review_inventory, request_steward_delivery
+    from loopx.control_plane.capability_hooks import dispatch_interaction_projection_hooks
+    from loopx.control_plane.quota.live_decision import _apply_pending_capability_intent_precedence
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from tests.capabilities.test_periodic_report_pending_intent import _write_editorial_response
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    store, runtime, provider, transport, binding, capture, workspace = steward
+    root = runtime.coordination_runtime_root
+    state = workspace / "state.md"
+    state.write_text("# Research\n\n## User Todo\n\n## Agent Todo\n")
+    registry = {"common_runtime_root": str(root), "goals": [
+        {"id": "research", "status": "active", "repo": str(workspace), "state_file": state.name,
+         "coordination": {"registered_agents": ["researcher", "observer"]}, "control_plane": {
+             "periodic_report": {"enabled": False, "profile_preset": "weekly-progress", "review_required": True,
+                 "timezone": "Asia/Shanghai", "schedule": {"schedule_id": "morning-review", "timezone": "Asia/Shanghai",
+                     "rrule": "FREQ=DAILY;BYHOUR=8;BYMINUTE=50", "start_date": "2026-07-20"}},
+         }},
+    ]}
+    config = registry["goals"][0]["control_plane"]["periodic_report"]
+    runtime.registry_path.write_text(json.dumps(registry))
+    initialize_canonical_authority(root, "research", build_todo_runtime_shadow_projection(
+        goal_id="research", handoff_mode="soft_claim", todos=[]), state_path=state, provider="sqlite")
+    scope = {"registry_path": runtime.registry_path, "runtime_root": root, "goal_id": "research"}
+
+    def set_enabled(enabled):
+        config["enabled"] = enabled
+        runtime.registry_path.write_text(json.dumps(registry))
+
+    def check_clock(now, agent_id="researcher"):
+        return extend_cadence_turn_start_dispatch({}, **scope, agent_id=agent_id, now=datetime.fromisoformat(now))
+
+    def projected_intent(agent_id="researcher"):
+        hook = periodic_report_pending_intent_interaction_hook(**scope, agent_id=agent_id)
+        return dispatch_interaction_projection_hooks([hook])["projections"].get("pending_capability_intent")
+
+    assert not check_clock("2026-07-20T08:50:00+08:00").get("required_reads")
+    assert read_cadence_journal(runtime_root=root, goal_id="research") is None
+    set_enabled(True)
+    assert not check_clock("2026-07-20T08:49:00+08:00").get("required_reads")
+    assert not check_clock("2026-07-20T08:50:00+08:00", "observer").get("required_reads")
+    assert read_cadence_journal(runtime_root=root, goal_id="research") is None
+    assert projected_intent() is None
+    assert periodic_report_post_writeback_hooks_for_goal(**scope) == ()
+    check_clock("2026-07-20T08:50:00+08:00")
+    assert projected_intent("observer") is None
+    intent = projected_intent()
+    assert intent["generation_authorized"] is True
+    assert intent["agent_read_required"] is True
+    assert intent["external_delivery_authorized"] is False
+    assert "authorized private LoopX Steward" in intent["action_summary"]
+    decision = {
+        "decision": "skip", "effective_action": "terminal_no_followup",
+        "interaction_contract": {"mode": "terminal_no_followup", "agent_channel": {}},
+    }
+    _apply_pending_capability_intent_precedence(decision, intent)
+    assert decision["effective_action"] == "governed_capability_intent"
+    original = read_cadence_journal(runtime_root=root, goal_id="research")["window"]
+    assert original["agent_id"] == "researcher" and original["due_at"] == "2026-07-20T00:50:00Z"
+
+    bindings = transport.bindings
+    bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
+                       executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
+    event = provider.event("steward-app", "scheduled-review", "Check the reports")
+    transport.admit("steward-app", event)
+    request = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
+    sid = request["session_id"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
+    bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
+    before = capture.read_bytes(), store.messages(sid)
+    delivery_time = "2026-07-20T00:51:00Z"
+    monkeypatch.setattr("loopx.chat_store.utc_now", lambda: delivery_time)
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path = runtime.registry_path
+    server.runtime_controller = runtime
+    server.runtime_root_override = str(root)
+    server.verbose = False
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+
+    def consume(*, execute=True):
+        result = {}
+        code = handle_periodic_report_command(argparse.Namespace(command="periodic-report",
+            periodic_report_command="consume-pending", goal_id="research", agent_id="researcher",
+            execute=execute, extension_state_file=None, chat_url=url), runtime_root_arg=str(root),
+            registry_path=runtime.registry_path, output_format=lambda _: "json",
+            print_payload=lambda payload, *_: result.update(payload))
+        assert code == 0, result
+        return result
+
+    def cursor():
+        return read_periodic_report_publication_cursor(runtime_root=root, goal_id="research", agent_id="researcher")
+
+    def destination():
+        with urlopen(f"{url}/api/chat/report-review-destination?goal_id=research", timeout=5) as response:
+            return json.load(response)
+
+    try:
+        assert destination()["available"] is False
+        assert destination()["enabled"] is True
+        prepared = consume()
+        assert prepared["status"] == "editorial_required"
+        _write_editorial_response(prepared)
+        preview = consume(execute=False)
+        assert preview["status"] == "preview" and preview["external_delivery_authorized"] is False
+        assert report_review_inventory(**scope) == []
+        refused = consume()
+        assert refused["status"] == "review_delivery_unavailable"
+        assert cursor() is None and store.messages(sid) == before[1]
+        reviews = report_review_inventory(**scope)
+        assert len(reviews) == 1 and reviews[0]["todo_id"] == refused["review_todo_id"]
+        with pytest.raises(ValueError, match="original scheduled review window changed"):
+            request_steward_delivery(**scope, agent_id="researcher", todo_id=reviews[0]["todo_id"],
+                bundle_sha256=reviews[0]["bundle_sha256"], chat_url=url)
+        set_enabled(False)
+        assert destination()["configured"] is True and destination()["enabled"] is False
+        assert projected_intent() is None
+        assert consume()["status"] == "no_pending_intent"
+        assert cursor() is None and store.messages(sid) == before[1]
+        set_enabled(True)
+        assert read_cadence_journal(runtime_root=root, goal_id="research")["window"] == original
+
+        bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
+                           executor_endpoint_id="codex", context_kind="steward", goal_scope="all_registered")
+        assert destination()["available"] is True
+        from loopx.capabilities.periodic_report import scheduled_review
+        commit = scheduled_review.commit_periodic_report_publication_cursor
+        with monkeypatch.context() as fault:
+            def interrupt_cursor_write(**_):
+                raise OSError("interrupted before cursor commit")
+            fault.setattr(scheduled_review, "commit_periodic_report_publication_cursor", interrupt_cursor_write)
+            with pytest.raises(AssertionError, match="interrupted before cursor commit"):
+                consume()
+        assert scheduled_review.commit_periodic_report_publication_cursor is commit
+        assert len(store.messages(sid)) == len(before[1]) + 1 and cursor() is None
+
+        delivered = consume()
+        assert delivered["status"] == "review_delivered" and delivered["review_todo_id"] == refused["review_todo_id"]
+        assert delivered["delivery"]["message_id"] == store.messages(sid)[-1]["message_id"]
+        assert cursor()["covered_until"] == original["due_at"]
+        assert cursor()["delivered_at"] == delivery_time and delivery_time < "2026-07-20T01:00:00Z"
+        assert consume()["status"] == "no_pending_intent"
+        assert len(store.messages(sid)) == len(before[1]) + 1 and len(report_review_inventory(**scope)) == 1
+
+        check_clock("2026-07-21T08:50:00+08:00")
+        next_window = read_cadence_journal(runtime_root=root, goal_id="research")["window"]
+        assert next_window["window_id"] != original["window_id"]
+        delivery_time = "2026-07-21T00:51:00Z"
+        _write_editorial_response(consume())
+        second = consume()
+        assert second["status"] == "review_delivered" and second["review_todo_id"] != delivered["review_todo_id"]
+        assert cursor()["covered_until"] == next_window["due_at"]
+        assert len(store.messages(sid)) == len(before[1]) + 2 and len(report_review_inventory(**scope)) == 2
+        assert capture.read_bytes() == before[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_app_steward_snapshot_lock_fences_and_nonblocking_discovery(steward):  # noqa: F811
     import threading
     from concurrent.futures import ThreadPoolExecutor

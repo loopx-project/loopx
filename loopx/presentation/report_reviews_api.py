@@ -7,6 +7,33 @@ from ..control_plane.coordination.local_authority import CanonicalAuthorityRequi
 
 
 class ReportReviewsRequestMixin:
+    def _report_review_destination(self) -> None:
+        from datetime import datetime, timezone
+
+        from ..capabilities.periodic_report.cadence import report_cadence_next_due_at
+        from ..capabilities.periodic_report.goal_configuration import configuration_summary, uses_default_review_destination
+        from ..capabilities.periodic_report.review import resolve_default_report_feedback_route
+
+        goal_id = parse_qs(urlparse(self.path).query).get("goal_id", [""])[0]
+        try:
+            if self._goal_result_scope(goal_id) is None:
+                return
+            _, goal = self._registry_and_goal(goal_id)
+            config = configuration_summary(goal) or {}
+            configured = uses_default_review_destination(config)
+            enabled = configured and config.get("enabled") is True
+            bindings = self.server.runtime_controller.project_contexts.conversation_bindings
+            self._send_json({
+                "ok": True,
+                "available": resolve_default_report_feedback_route(goal_id, bindings) is not None,
+                "configured": configured,
+                "enabled": enabled,
+                "next_due_at": report_cadence_next_due_at(config["schedule"], now=datetime.now(timezone.utc))
+                if enabled and config.get("schedule") is not None else None,
+            })
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            self._send_error("The default review destination could not be verified.", status=503)
+
     def _send_report_feedback(self, todo_id: str) -> None:
         from ..capabilities.native_chat.queued_admission import enqueue_report_feedback
         from ..control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
