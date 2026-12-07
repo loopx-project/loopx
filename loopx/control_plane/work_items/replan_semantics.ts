@@ -151,9 +151,12 @@ export function parseMixedReviewCheckpoints(value: unknown): JsonObject[] | null
 function mixedReviewCheckpoints(obligation: JsonObject): string | null {
   if (!Array.isArray(obligation.triggers) || !hasCompleteReceiptTriggers(obligation)) return null;
   const entries = [];
+  let delegationCount = 0;
   for (const value of obligation.triggers) {
     const trigger = object(value);
     if (typeof trigger.kind !== "string" || trigger.kind.includes(",") || trigger.kind.includes(":")) return null;
+    if (trigger.agent_id != null && trigger.agent_id !== obligation.agent_id) return null;
+    if (trigger.kind === INCOMING_DELEGATION_REVIEW_KIND && ++delegationCount > 1) return null;
     const revision = trigger.frontier_revision;
     if (revision !== undefined && (typeof revision !== "string" || revision.includes(","))) return null;
     entries.push(revision === undefined ? trigger.kind : `${trigger.kind}:${revision}`);
@@ -787,7 +790,11 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       obligation.resolution_mode == null && obligation.capability_guard == null &&
       strings(obligation.satisfying_semantic_outcomes).length === 0 &&
       obligation.progress_baseline == null && obligation.progress_window == null &&
-      triggers.every(trigger => object(trigger).progress_baseline == null && object(trigger).progress_window == null) &&
+      triggers.every(trigger => {
+        const row = object(trigger);
+        return (row.agent_id == null || row.agent_id === obligation.agent_id) &&
+          row.progress_baseline == null && row.progress_window == null;
+      }) &&
       typeof obligation.stop_condition === "string" && obligation.stop_condition.trim()
       ? {kind, stop_condition: obligation.stop_condition,
           ...(mixedCheckpoints === null ? {} : {trigger_checkpoints: mixedCheckpoints}),
