@@ -55,6 +55,9 @@ export const AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION =
   "while honoring explicit stops";
 export const AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION =
   "stop this replan path until a compatible reader validates its digest-bound review guard";
+// Bounded anti-spin cooldown (seconds) for unclosed `as_needed` Vision gaps
+// whose `replan_trigger_summary` is prose-only without a typed observable trigger.
+export const AS_NEEDED_PROSE_VISION_ACK_COOLDOWN_SECONDS = 3600;
 const EXTERNAL_REVIEW_TRIGGERS = new Set(["external_progress_review_drift"]);
 export const FRESH_PATH_DISPOSITIONS = new Set(["continue", "no_change", "replan"]);
 const PROGRESS_CLI_ARGS = "--progress-result-class <advanced|blocked|exploration_exhausted|no_followup> --progress-surface-id <surface-id> --progress-hypothesis-id <hypothesis-id> --progress-probe-kind <probe-kind> --progress-evidence-id <evidence-id>";
@@ -580,7 +583,7 @@ export function requiredSemanticOutcomes(obligation: JsonObject): SemanticOutcom
   // after a current evidenced decision, without inventing progress or a Todo.
   // Explicit capability/acceptance outcome restrictions above still apply.
   return requiresStrideDecision(obligation) || kinds.some(kind => kind === "long_todo_chain" ||
-    kind === "periodic_review_due" || EXTERNAL_REVIEW_TRIGGERS.has(kind))
+    kind === "periodic_review_due" || kind === "workspace_guard_stall" || EXTERNAL_REVIEW_TRIGGERS.has(kind))
     ? ["fresh_vision_path_outcome", ...PROGRESS_OUTCOMES] : [...PROGRESS_OUTCOMES];
 }
 
@@ -617,10 +620,22 @@ function writebackProjection(required: SemanticOutcome[], externalReview: boolea
   return {cli_semantic_args: PROGRESS_CLI_ARGS, writeback_contract: {}};
 }
 
+function isProseOnlyAsNeededVisionGap(gap: JsonObject): boolean {
+  if (gap.kind !== "vision_acceptance_gap") return false;
+  if (gap.advancement_policy !== "as_needed") return false;
+  const hasTypedTrigger = gap.typed_trigger != null ||
+    (typeof gap.typed_trigger_kind === "string" && gap.typed_trigger_kind.trim().length > 0) ||
+    (Array.isArray(gap.typed_triggers) && gap.typed_triggers.length > 0);
+  return !hasTypedTrigger;
+}
+
 /** Outcome gaps bind the canonical Agent's complete requirements/work set.
  * Canonical acceptance holds bind their own exact owner-revision checkpoints;
  * a formal accepted obligation covers that same hold after a display edit.
  * Ordinary Vision evidence and legacy hold ACKs retain source timestamps.
+ * Unclosed `as_needed` visions with prose-only trigger summaries use a bounded
+ * anti-spin cooldown when an evaluation clock (`now`/`evaluated_at`) is given,
+ * preventing tight spin loops without silencing open acceptance gaps forever.
  * Every source must be covered independently by the same accepted writeback.
  */
 function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
@@ -632,6 +647,19 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
   const timestamp = (value: unknown): bigint | null => typeof value === "string" &&
     /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? parseTodoTimestampMicros(value) : null;
   const acknowledgedAt = timestamp(ack.generated_at);
+  const evaluatedAt = timestamp(request.now ?? request.evaluated_at);
+  let cooldownSeconds = AS_NEEDED_PROSE_VISION_ACK_COOLDOWN_SECONDS;
+  if (request.as_needed_cooldown_seconds !== undefined && request.as_needed_cooldown_seconds !== null) {
+    if (typeof request.as_needed_cooldown_seconds !== "number" ||
+        !Number.isSafeInteger(request.as_needed_cooldown_seconds) ||
+        request.as_needed_cooldown_seconds <= 0) {
+      throw new EffectRuntimeRequestError("as_needed_cooldown_seconds must be a positive safe integer");
+    }
+    cooldownSeconds = request.as_needed_cooldown_seconds;
+  }
+  const cooldownMicros = BigInt(cooldownSeconds) * 1_000_000n;
+  let cooldownActive = false;
+  let cooldownExpired = false;
   const outcomes = strings(delta.outcomes);
   const satisfying = strings(delta.satisfying_outcomes);
   const checkpoints = Array.isArray(delta.trigger_checkpoints) ? delta.trigger_checkpoints.map(object) : [];
@@ -668,12 +696,26 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
     }
     const observedAt = timestamp(gap.generated_at ?? (gap.kind === "vision_outcome_checkpoint_required" &&
       gap.source === "recent_completed_advancement_todo" ? gap.completed_at : null));
-    return observedAt !== null && acknowledgedAt !== null && observedAt <= acknowledgedAt;
+    if (observedAt === null || acknowledgedAt === null || observedAt > acknowledgedAt) return false;
+    if (isProseOnlyAsNeededVisionGap(gap) && evaluatedAt !== null) {
+      const elapsedMicros = evaluatedAt - acknowledgedAt;
+      if (elapsedMicros >= cooldownMicros) {
+        cooldownExpired = true;
+        return false;
+      }
+      cooldownActive = true;
+    }
+    return true;
   });
-  return {acknowledged: ack.recorded === true && delta.accepted === true &&
+  const acknowledged = ack.recorded === true && delta.accepted === true &&
     outcomes.some(outcome => VISION_OUTCOMES.some(known => known === outcome)) &&
     acknowledgedAt !== null &&
-    gaps.length > 0 && gaps.every(covered => covered)};
+    gaps.length > 0 && gaps.every(covered => covered);
+  return {
+    acknowledged,
+    ...(cooldownExpired ? {cooldown_expired: true, cooldown_seconds: cooldownSeconds} : {}),
+    ...(cooldownActive && !cooldownExpired ? {cooldown_active: true, cooldown_seconds: cooldownSeconds} : {}),
+  };
 }
 
 export function projectReplanWriteback(value: unknown): JsonObject {
