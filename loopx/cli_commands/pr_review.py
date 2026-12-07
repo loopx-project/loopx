@@ -178,7 +178,7 @@ def register_pr_review_command(
         default=None,
         help="Deprecated alias: other-developers-first maps to forward; owner-first maps to reverse (complete actionable queue).",
     )
-    parser.add_argument("--review-order", choices=("forward", "reverse"), help="Override this call's configured review direction. Reverse inverts the complete actionable forward queue.")
+    parser.add_argument("--review-order", choices=("forward", "reverse"), help="Override this call's configured review direction. Reverse inverts the complete actionable forward queue (within each repository priority tier when multiple repositories are configured).")
     parser.add_argument("--agent-id", help="Registered Goal Agent whose capability direction is used; a bound Codex App thread is resolved automatically.")
     parser.add_argument(
         "--since",
@@ -936,6 +936,7 @@ def handle_pr_review_command(
                 review_priority=resolved_review_priority,
                 review_order=selected_order,
                 owner_logins=payload["scheduling_policy"].get("owner_logins", []),
+                repositories=active_repositories,
             )
             payload["autonomous_review"] = autonomous_review
             payload["request"]["autonomous_observation"] = True

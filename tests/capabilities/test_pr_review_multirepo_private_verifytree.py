@@ -227,7 +227,8 @@ def test_multirepo_scan_ordering_collision_and_single_repo_default_off_parity(
         lambda: "loopx-project/loopx",
     )
 
-    # review-a: reverse ordering across both repos (newer repo2 PR #1 first, older repo1 PR #1 second).
+    # review-a: reverse ordering preserves strict repository priority tier
+    # (tier 0 loopx-project/loopx before tier 1 loopx-project/loopx-verify-trees).
     assert (
         main(
             [
@@ -249,25 +250,29 @@ def test_multirepo_scan_ordering_collision_and_single_repo_default_off_parity(
         "loopx-project/loopx-verify-trees",
     ]
     assert [row["repository"] for row in packet_a["review_sequence"]] == [
-        "loopx-project/loopx-verify-trees",
         "loopx-project/loopx",
+        "loopx-project/loopx-verify-trees",
     ]
     assert packet_a["pull_requests"][0]["review_plan"]["target"]["repository"] == (
-        "loopx-project/loopx-verify-trees"
+        "loopx-project/loopx"
     )
     assert packet_a["pull_requests"][0]["review_plan"]["result_template"][
         "target_repository"
-    ] == "loopx-project/loopx-verify-trees"
-    assert "--repo loopx-project/loopx-verify-trees" in packet_a["pull_requests"][0]["evidence_commands"][0]
-    assert packet_a["autonomous_review"]["candidate"]["repository"] == (
+    ] == "loopx-project/loopx"
+    assert "--repo loopx-project/loopx" in packet_a["pull_requests"][0]["evidence_commands"][0]
+    assert packet_a["pull_requests"][1]["review_plan"]["target"]["repository"] == (
         "loopx-project/loopx-verify-trees"
+    )
+    assert "--repo loopx-project/loopx-verify-trees" in packet_a["pull_requests"][1]["evidence_commands"][0]
+    assert packet_a["autonomous_review"]["candidate"]["repository"] == (
+        "loopx-project/loopx"
     )
     assert packet_a["autonomous_review"]["candidate"]["todo_preview"][
         "target_key"
-    ] == f"github-pr-review:loopx-project/loopx-verify-trees#1@{'2' * 40}"
+    ] == f"github-pr-review:loopx-project/loopx#1@{'1' * 40}"
     assert len(packet_a["autonomous_review"]["items"]) == 2
 
-    # review-b: forward ordering across both repos (older repo1 PR #1 first).
+    # review-b: forward ordering across both repos (tier 0 repo1 PR #1 first).
     assert (
         main(
             [
@@ -287,17 +292,18 @@ def test_multirepo_scan_ordering_collision_and_single_repo_default_off_parity(
         "loopx-project/loopx-verify-trees",
     ]
 
-    # Same-number collision observation advances cleanly when repo2 PR #1 is handled.
+    # Same-number collision observation advances cleanly when tier 0 repo1 PR #1 is handled.
     ack = build_pull_request_review_queue_observation(
         repository=packet_a["request"]["repository"],
         pull_requests=packet_a["pull_requests"],
         result_completeness=packet_a["result_completeness"],
         previous_observation=packet_a["autonomous_review"],
-        handled_exact_heads=[f"1@{'2' * 40}"],
+        handled_exact_heads=[f"1@{'1' * 40}"],
         review_order="reverse",
+        repositories=packet_a["request"]["repositories"],
     )
-    assert ack["candidate"]["repository"] == "loopx-project/loopx"
-    assert ack["candidate"]["head_oid"] == "1" * 40
+    assert ack["candidate"]["repository"] == "loopx-project/loopx-verify-trees"
+    assert ack["candidate"]["head_oid"] == "2" * 40
 
     # Explicit --repo overrides multi-repo configuration and keeps single-repo parity.
     scan_calls.clear()
@@ -885,3 +891,210 @@ def test_public_redaction_guard_rejects_leaks_fail_closed() -> None:
     assert "review_body:public_redaction_private_verify_tree_pack_path" in checked_rc["errors"]
 
     assert public_redaction_errors("https://github.com/loopx-project/loopx-verify-trees/pull/1") == []
+
+
+def test_multirepo_strict_repository_tier_priority_forward_reverse_limit_and_parity() -> None:
+    from loopx.pr_review import build_pr_review_packet
+
+    vt_repo = "loopx-project/loopx-verify-trees"
+    core_repo = "loopx-project/loopx"
+
+    def _repo_pr(
+        repo: str,
+        number: int,
+        *,
+        author: str,
+        ready_at: str,
+        head_char: str,
+        is_draft: bool = False,
+    ) -> dict:
+        row = _base_pr(number, author=author, ready_at=ready_at, head_char=head_char)
+        row["repository"] = repo
+        row["url"] = f"https://github.com/{repo}/pull/{number}"
+        row["isDraft"] = is_draft
+        return row
+
+    # Private verify-trees PRs are owner-authored (lower single-repo forward tier)
+    # while public core PRs include external contributors and newer timestamps.
+    vt_old = _repo_pr(vt_repo, 11, author="reviewer", ready_at="2026-09-01T01:00:00Z", head_char="1")
+    vt_new = _repo_pr(vt_repo, 12, author="reviewer", ready_at="2026-09-02T01:00:00Z", head_char="2")
+    vt_draft = _repo_pr(vt_repo, 13, author="other", ready_at="2026-09-01T00:00:00Z", head_char="3", is_draft=True)
+
+    core_ext_old = _repo_pr(core_repo, 101, author="external-a", ready_at="2026-09-01T00:00:00Z", head_char="a")
+    core_ext_new = _repo_pr(core_repo, 102, author="external-b", ready_at="2026-09-03T00:00:00Z", head_char="b")
+    core_owner_new = _repo_pr(core_repo, 103, author="reviewer", ready_at="2026-09-04T00:00:00Z", head_char="c")
+    core_draft = _repo_pr(core_repo, 104, author="external-c", ready_at="2026-09-01T00:00:00Z", head_char="d", is_draft=True)
+
+    all_prs = [core_ext_old, core_ext_new, core_owner_new, core_draft, vt_old, vt_new, vt_draft]
+    private_first = [vt_repo, core_repo]
+    public_first = [core_repo, vt_repo]
+
+    # 1. Forward with private first: private PRs strictly precede public PRs
+    #    (even though public PRs are from external contributors), forward within each repo.
+    pkt_fwd = build_pr_review_packet(
+        pull_requests=all_prs,
+        repository=", ".join(private_first),
+        repositories=private_first,
+        reviewer_login="reviewer",
+        review_order="forward",
+        source="fixture",
+        limit=100,
+    )
+    assert [(row["repository"], row["number"]) for row in pkt_fwd["review_sequence"]] == [
+        (vt_repo, 11),
+        (vt_repo, 12),
+        (core_repo, 101),
+        (core_repo, 102),
+        (core_repo, 103),
+    ]
+    assert [(row["repository"], row["number"]) for row in pkt_fwd["pull_requests"]] == [
+        (vt_repo, 11),
+        (vt_repo, 12),
+        (core_repo, 101),
+        (core_repo, 102),
+        (core_repo, 103),
+        (vt_repo, 13),
+        (core_repo, 104),
+    ]
+    assert pkt_fwd["scheduling_policy"]["repository_priority_order"] == private_first
+
+    # 2. Reverse with private first: private PRs STILL strictly precede public PRs,
+    #    while order WITHIN each repo is reversed (never inverting tier 0 below tier 1).
+    pkt_rev = build_pr_review_packet(
+        pull_requests=all_prs,
+        repository=", ".join(private_first),
+        repositories=private_first,
+        reviewer_login="reviewer",
+        review_order="reverse",
+        source="fixture",
+        limit=100,
+    )
+    assert [(row["repository"], row["number"]) for row in pkt_rev["review_sequence"]] == [
+        (vt_repo, 12),
+        (vt_repo, 11),
+        (core_repo, 103),
+        (core_repo, 102),
+        (core_repo, 101),
+    ]
+    # Inactive drafts stay after all actionable PRs, ordered by repo tier.
+    assert [(row["repository"], row["number"]) for row in pkt_rev["pull_requests"][-2:]] == [
+        (vt_repo, 13),
+        (core_repo, 104),
+    ]
+
+    # 3. Tight --limit (limit=2 with 1 actionable private PR + 2 private drafts + 5 public PRs):
+    #    the 1 private actionable PR is always first + 1 public actionable PR (drafts never crowd out).
+    five_public = [
+        _repo_pr(core_repo, 200 + i, author=f"ext-{i}", ready_at=f"2026-09-0{i + 1}T00:00:00Z", head_char=f"{i + 4}")
+        for i in range(5)
+    ]
+    vt_draft_2 = _repo_pr(vt_repo, 14, author="other", ready_at="2026-09-01T02:00:00Z", head_char="9", is_draft=True)
+    tight_prs = [*five_public, vt_old, vt_draft, vt_draft_2]
+    for order, expected_public in [("forward", 200), ("reverse", 204)]:
+        pkt_tight = build_pr_review_packet(
+            pull_requests=tight_prs,
+            repository=", ".join(private_first),
+            repositories=private_first,
+            reviewer_login="reviewer",
+            review_order=order,
+            source="fixture",
+            limit=2,
+        )
+        assert [(row["repository"], row["number"]) for row in pkt_tight["review_sequence"]] == [
+            (vt_repo, 11),
+            (core_repo, expected_public),
+        ]
+        assert len(pkt_tight["pull_requests"]) == 2
+
+    # 4. Reversing configured repositories flips which repo tier comes first under both orders.
+    pkt_flipped_fwd = build_pr_review_packet(
+        pull_requests=all_prs,
+        repository=", ".join(public_first),
+        repositories=public_first,
+        reviewer_login="reviewer",
+        review_order="forward",
+        source="fixture",
+        limit=100,
+    )
+    assert [(row["repository"], row["number"]) for row in pkt_flipped_fwd["review_sequence"]] == [
+        (core_repo, 101),
+        (core_repo, 102),
+        (core_repo, 103),
+        (vt_repo, 11),
+        (vt_repo, 12),
+    ]
+    pkt_flipped_rev = build_pr_review_packet(
+        pull_requests=all_prs,
+        repository=", ".join(public_first),
+        repositories=public_first,
+        reviewer_login="reviewer",
+        review_order="reverse",
+        source="fixture",
+        limit=100,
+    )
+    assert [(row["repository"], row["number"]) for row in pkt_flipped_rev["review_sequence"]] == [
+        (core_repo, 103),
+        (core_repo, 102),
+        (core_repo, 101),
+        (vt_repo, 12),
+        (vt_repo, 11),
+    ]
+
+    # 5. Autonomous observation follows the same strict repository tier order and detects priority flips.
+    obs_rev = build_pull_request_review_queue_observation(
+        repository=", ".join(private_first),
+        repositories=private_first,
+        pull_requests=pkt_rev["pull_requests"],
+        result_completeness=pkt_rev["result_completeness"],
+        review_order="reverse",
+    )
+    assert obs_rev["candidate"]["repository"] == vt_repo
+    assert obs_rev["candidate"]["number"] == 12
+    obs_next = build_pull_request_review_queue_observation(
+        repository=", ".join(private_first),
+        repositories=private_first,
+        pull_requests=pkt_rev["pull_requests"],
+        result_completeness=pkt_rev["result_completeness"],
+        previous_observation=obs_rev,
+        handled_exact_heads=[f"12@{'2' * 40}"],
+        review_order="reverse",
+    )
+    assert obs_next["candidate"]["repository"] == vt_repo
+    assert obs_next["candidate"]["number"] == 11
+    obs_flipped = build_pull_request_review_queue_observation(
+        repository=", ".join(public_first),
+        repositories=public_first,
+        pull_requests=pkt_flipped_rev["pull_requests"],
+        result_completeness=pkt_flipped_rev["result_completeness"],
+        previous_observation=obs_rev,
+        review_order="reverse",
+    )
+    assert obs_flipped["observation_state"] == "material_transition"
+    assert obs_flipped["candidate"]["repository"] == core_repo
+    assert obs_flipped["candidate"]["number"] == 103
+
+    # 6. Single-repo and empty repositories preserve exact legacy forward & reverse ordering.
+    single_prs = [core_ext_old, core_ext_new, core_owner_new, core_draft]
+    for repos_arg in ((), [core_repo]):
+        legacy_fwd = build_pr_review_packet(
+            pull_requests=single_prs,
+            repository=core_repo,
+            repositories=repos_arg,
+            reviewer_login="reviewer",
+            review_order="forward",
+            source="fixture",
+            limit=100,
+        )
+        legacy_rev = build_pr_review_packet(
+            pull_requests=single_prs,
+            repository=core_repo,
+            repositories=repos_arg,
+            reviewer_login="reviewer",
+            review_order="reverse",
+            source="fixture",
+            limit=100,
+        )
+        assert [row["number"] for row in legacy_fwd["review_sequence"]] == [101, 102, 103]
+        assert [row["number"] for row in legacy_rev["review_sequence"]] == [103, 102, 101]
+        assert "repository_priority_order" not in legacy_fwd["scheduling_policy"]
+        assert "repository_priority_order" not in legacy_rev["scheduling_policy"]

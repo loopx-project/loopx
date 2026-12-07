@@ -348,10 +348,18 @@ def build_pull_request_review_queue_observation(
     review_priority: object = DEFAULT_REVIEW_PRIORITY,
     review_order: str | None = None,
     owner_logins: Sequence[str] = (),
+    repositories: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build one read-only observation and at most one exact-head candidate."""
 
     normalized_repository = str(repository or "").strip()
+    normalized_repositories = list(
+        dict.fromkeys(
+            str(repo).strip().lower()
+            for repo in repositories
+            if str(repo).strip()
+        )
+    )
     normalized_priority = normalize_review_priority(review_priority)
     previous = _previous_observation(previous_observation)
     previous_handled = _previous_handled_exact_heads(
@@ -454,6 +462,7 @@ def build_pull_request_review_queue_observation(
                 review_priority=normalized_priority,
                 review_order=review_order,
                 owner_logins=owner_logins,
+                repositories=repositories,
             ),
             "write_authority_granted": False,
             "external_write_performed": False,
@@ -477,7 +486,9 @@ def build_pull_request_review_queue_observation(
         )
     )
     from .order import order_queue
-    normalized_ranked_items = order_queue(normalized_ranked_items, review_order)
+    normalized_ranked_items = order_queue(
+        normalized_ranked_items, review_order, repositories=repositories
+    )
     ranked_items = [
         {**item, "rank": rank}
         for rank, item in enumerate(normalized_ranked_items, start=1)
@@ -528,6 +539,11 @@ def build_pull_request_review_queue_observation(
             "repository": normalized_repository,
             "review_priority": normalized_priority.value,
             **({"review_order": review_order} if review_order is not None else {}),
+            **(
+                {"repositories": normalized_repositories}
+                if len(normalized_repositories) > 1
+                else {}
+            ),
             "items": queue_items,
         }
     )
@@ -670,6 +686,7 @@ def build_pull_request_review_queue_observation(
             review_priority=normalized_priority,
             review_order=review_order,
             owner_logins=owner_logins,
+            repositories=repositories,
         ),
         "write_authority_granted": False,
         "external_write_performed": False,
