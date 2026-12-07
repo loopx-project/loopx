@@ -7,6 +7,8 @@ Exercises shipped production owners without fake stores or persistence mocks:
 4. Turn settlement and `quota_spend` idempotent replay under identical effect identity on File + SQLite.
 5. Multi-agent deferred-resume presentation-budget independence (no peer starvation) on File + SQLite.
 6. Multi-agent peer-lane isolation against cross-peer unclaimed blocked successors on File + SQLite.
+7. Executable TypeScript VerifyTree spine and anti-drift guard.
+8. Canonical-checkout workspace_guard replan precedence and consecutive agent_workspace_repair bounce escalation on File + SQLite.
 """
 from __future__ import annotations
 
@@ -855,3 +857,150 @@ def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None
     assert report["findings"] == []
     bindings = {b["pack_id"]: b for b in report["externalPackBindings"]}
     assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
+def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Invariant 8: workspace_guard never silences replanning, and consecutive bounces trip workspace_guard_stall."""
+    from loopx.control_plane.quota.decision_summary import resolve_quota_run_decision
+    from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    # Direct precedence check: workspace_guard never suppresses autonomous_replan_required
+    # while keeping normal_delivery_allowed, recovery_delivery_allowed, and workspace_repair_allowed False.
+    direct = resolve_quota_run_decision(
+        normal_delivery_allowed=True,
+        recovery_delivery_allowed=True,
+        self_repair_allowed=False,
+        stall_self_repair=None,
+        state="eligible",
+        quota={"state": "eligible"},
+        reason="eligible",
+        capability_gate=None,
+        capability_monitor_fallback=None,
+        workspace_guard={"reason": "canonical checkout blocks repository edits"},
+        automation_prompt_upgrade=None,
+        automation_prompt_upgrade_required=False,
+        replan_obligation={"required": True, "agent_id": AGENT},
+        goal_health_ok=True,
+        inbox_reply_due=False,
+        inbox_material_review_due=False,
+        agent_frontier_id=AGENT,
+        registered_agent_ids=[AGENT, "peer-b"],
+        goal_frontier_projection=None,
+        task_orchestration_contract=None,
+    )
+    assert direct.should_run is True
+    assert direct.replan_decision_allowed is True
+    assert direct.effective_action == "autonomous_replan_required"
+    assert direct.normal_delivery_allowed is False
+    assert direct.recovery_delivery_allowed is False
+    assert direct.workspace_repair_allowed is False
+
+    # End-to-end production CLI multi-wake bounce test in a canonical git checkout.
+    registry, runtime, state = fixture(tmp_path, with_vision=False)
+    project = state.parents[3]
+    config = json.loads(registry.read_text(encoding="utf-8"))
+    config["goals"][0]["coordination"]["registered_agents"] = [AGENT, "peer-b"]
+    registry.write_text(json.dumps(config), encoding="utf-8")
+
+    prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
+    state.write_text(
+        prefix
+        + "## Agent Todo\n\n"
+        + "- [ ] [P1] Implement scoped feature in independent worktree.\n"
+        + format_todo_metadata_line(
+            todo_id="todo_ws_bounce",
+            status="open",
+            task_class="advancement_task",
+            action_kind="implement",
+            claimed_by=AGENT,
+        )
+        + "\n\n## Completed Work Archive\n",
+        encoding="utf-8",
+    )
+    (project / ".gitignore").write_text(".loopx/\n.codex/\n", encoding="utf-8")
+    (project / "README.md").write_text("# Fixture Repo\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=project, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "verifytree@example.com"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "VerifyTree"], cwd=project, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/example/verifytree-fixture.git"],
+        cwd=project,
+        check=True,
+    )
+    subprocess.run(["git", "add", ".gitignore", "README.md"], cwd=project, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init fixture"], cwd=project, check=True, capture_output=True)
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    def run_guard(turn_id: str) -> dict[str, Any]:
+        from tests.control_plane.test_dated_vision_wait_cli import read_cli_policy_payload
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.entrypoint",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                "quota",
+                "should-run",
+                "--codex-app",
+                "--goal-id",
+                GOAL,
+                "--agent-id",
+                AGENT,
+                "--turn-instance-id",
+                turn_id,
+            ],
+            cwd=project,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "LOOPX_USAGE_PING": "0"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=90,
+        )
+        payload = read_cli_policy_payload(proc.stdout, returncode=proc.returncode)
+        assert proc.returncode == 0, (payload, proc.stderr)
+        return payload
+
+    # Wake 1: first-time workspace_guard behaves cleanly as a workspace relocation prompt.
+    wake1 = run_guard(f"ws-bounce-1-{provider}")
+    assert wake1["effective_action"] == "agent_workspace_repair", wake1
+    assert wake1["workspace_repair_allowed"] is True
+    assert wake1["normal_delivery_allowed"] is False
+    assert wake1["workspace_guard"]["current_workspace"] == "canonical_checkout"
+    assert wake1["heartbeat_receipt"]["stall_observation"] == "not_applicable"
+    assert "workspace_guard_stall" not in wake1
+
+    # Wake 2: second bounce records observable bounce state without tripping threshold=2 yet.
+    wake2 = run_guard(f"ws-bounce-2-{provider}")
+    assert wake2["effective_action"] == "agent_workspace_repair", wake2
+    assert wake2["workspace_repair_allowed"] is True
+    assert wake2["workspace_guard_stall"]["detected"] is False
+    assert wake2["workspace_guard_stall"]["consecutive_bounces"] == 1
+    assert wake2["heartbeat_receipt"]["stall_observation"] == "workspace_guard_bounce_observed"
+
+    # Wake 3: >= 2 consecutive bounces trip workspace_guard_stall and escalate to autonomous replan
+    # while keeping workspace_guard intact and all delivery/repo-edit lanes closed.
+    wake3 = run_guard(f"ws-bounce-3-{provider}")
+    assert wake3["effective_action"] == "autonomous_replan_required", wake3
+    assert wake3["should_run"] is True
+    assert wake3["normal_delivery_allowed"] is False
+    assert wake3["recovery_delivery_allowed"] is False
+    assert wake3["workspace_repair_allowed"] is False
+    assert wake3["workspace_guard"]["current_workspace"] == "canonical_checkout"
+    assert wake3["workspace_guard_stall"]["detected"] is True
+    assert wake3["workspace_guard_stall"]["consecutive_bounces"] == 2
+    assert wake3["heartbeat_receipt"]["stall_observation"] == "workspace_guard_stall_escalated"
+    assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"

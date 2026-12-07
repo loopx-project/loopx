@@ -158,7 +158,7 @@ function quotaEffectiveAction(facts: RunFacts, decision: RunDecision): string {
 function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
   const inboxPriority = facts.inbox_reply_due || facts.inbox_material_review_due;
   const replanSelected = !inboxPriority && facts.replan_required && facts.replan_applies
-    && facts.goal_health_ok && !facts.workspace_guard && !facts.automation_prompt_upgrade_required;
+    && facts.goal_health_ok && !facts.automation_prompt_upgrade_required;
   const quotaExhausted = facts.state === "throttled" || (facts.quota_allowed_slots !== null
     && facts.quota_spent_slots !== null && facts.quota_spent_slots >= facts.quota_allowed_slots);
   const budgetAllowsReplan = !quotaExhausted || facts.replan_execution_pending || facts.replan_settlement_pending;
@@ -182,6 +182,7 @@ function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
     }
     decision.normal_delivery_allowed = false;
     decision.recovery_delivery_allowed = false;
+    decision.workspace_repair_allowed = false;
     decision.should_run = true;
     decision.effective_action = EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
     decision.reason = "autonomous replan obligation is selected before monitor quiet "
