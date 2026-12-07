@@ -155,10 +155,16 @@ def test_missing_interpreter_reports_the_npm_entry_to_rerun(tmp_path):
 def test_npm_entry_uses_the_portable_launcher():
     rel = legacy_dashboard_relpath(ROOT)
     depth = len(Path(rel).parts)
+    dashboard_dir = legacy_dashboard_dir(ROOT)
     scripts = json.loads(
-        (legacy_dashboard_dir(ROOT) / "package.json").read_text(encoding="utf-8")
+        (dashboard_dir / "package.json").read_text(encoding="utf-8")
     )["scripts"]
-    assert scripts["build:chat"] == f"node {'../' * depth}scripts/chat_bundle_launcher.mjs build"
+    anchored_entry = "node repo-root-anchor.mjs build-chat build"
+    relative_entry = f"node {'../' * depth}scripts/chat_bundle_launcher.mjs build"
+    assert scripts["build:chat"] in {anchored_entry, relative_entry}
+    if scripts["build:chat"] == anchored_entry:
+        anchor = (dashboard_dir / "repo-root-anchor.mjs").read_text(encoding="utf-8")
+        assert '"scripts", "chat_bundle_launcher.mjs"' in anchor
     assert "python3" not in scripts["build:chat"]
     assert scripts["build"].endswith("&& npm run build:chat")
     # The launcher only selects an interpreter; build rules stay in the builder.
