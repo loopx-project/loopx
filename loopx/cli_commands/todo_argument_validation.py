@@ -174,7 +174,7 @@ TODO_ACTION_FIELDS = {
                         "task_lease_expected_version", "project", "dry_run", "todo_thin"}),
     "add": _TODO_LIFECYCLE_PATH_FIELDS | frozenset({
         "text", "priority", "operation_id", "replan_obligation_id",
-        "turn_instance_id", "goal_instance_id", "status", "note", "evidence",
+        "turn_instance_id", "goal_instance_id", "status", "note",
         "task_class", "action_kind", "task_domain", "capability_binding_ref",
         "task_repository", "continuation_policy", "required_write_scopes",
         "required_capabilities", "target_capabilities", "capability_gap_status",
@@ -197,7 +197,7 @@ TODO_ACTION_FIELDS = {
         _TODO_LIFECYCLE_PATH_FIELDS | _TODO_SETTLEMENT_FIELDS |
         _TODO_SUCCESSOR_FIELDS | frozenset({"reason"})
     ),
-    "archive-completed": _TODO_LIFECYCLE_PATH_FIELDS | frozenset({
+    "archive-completed": (_TODO_LIFECYCLE_PATH_FIELDS - {"dry_run"}) | frozenset({
         "max_active_done", "execute",
     }),
     "update": frozenset(_TODO_UPDATE_MUTABLE_FIELDS) | frozenset({

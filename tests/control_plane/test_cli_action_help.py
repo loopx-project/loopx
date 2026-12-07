@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from loopx.cli import build_parser
+from loopx.control_plane.testing.canary_harness import run_json_cli_result
+from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,8 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
     (["todo", "add"],
      ["--role", "--text", "--operation-id", "--agent-id", "--replan-obligation-id",
       "--turn-instance-id", "--validation-command", "--resume-when",
-      "--capability-gap-status", "--evidence", "--cadence"],
-     ["--clear-claim", "--self-merged", "--next-agent-todo", "--result-file", "--execute"]),
+      "--capability-gap-status", "--cadence"],
+     ["--clear-claim", "--self-merged", "--next-agent-todo", "--result-file", "--execute", "--evidence"]),
     (["todo", "complete"],
      ["--todo-id", "--note", "--evidence", "--result-file", "--completion-identity-key",
       "--no-follow-up", "--next-agent-todo", "--successor-todo-id", "--capability-gap-status"],
@@ -36,7 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
      ["--no-follow-up", "--decision-outcome", "--claimed-by", "--result-file", "--cadence"]),
     (["todo", "archive-completed"],
      ["--role", "--project", "--state-file", "--max-active-done", "--execute"],
-     ["--todo-id", "--next-agent-todo", "--decision-outcome", "--evidence", "--cadence"]),
+     ["--todo-id", "--next-agent-todo", "--decision-outcome", "--evidence", "--cadence", "--dry-run"]),
     (["todo", "receipt"], ["--operation-id"], ["--todo-id", "--claimed-by"]),
     (["todo", "result-read"], ["--todo-id"], ["--text", "--claimed-by"]),
     (["todo", "plan"], ["--agent-id", "--text"], ["--claimed-by", "--todo-id"]),
@@ -123,3 +125,41 @@ def test_todo_lifecycle_help_is_bounded_without_changing_parser(capsys, monkeypa
         parser.parse_args(["todo", "--help"])
     assert exited.value.code == 0
     assert "--next-agent-todo" in capsys.readouterr().out
+
+
+def test_archive_help_preview_matches_real_state_readback(tmp_path, capsys):
+    registry, runtime, state = promoted_create_fixture(tmp_path, provider="sqlite")
+
+    def cli(*args):
+        code, payload = run_json_cli_result(
+            "todo", *args, "--goal-id", "goal-a",
+            registry_path=registry, runtime_root=runtime,
+        )
+        assert code == 0, payload
+        return payload
+
+    todo_id = cli("add", "--role", "user", "--text", "Completed fixture",
+                  "--task-class", "user_action", "--operation-id", "archive-help")["todo_id"]
+    cli("complete", "--todo-id", todo_id, "--agent-id", "agent-a",
+        "--no-follow-up", "--note", "Accepted fixture")
+    parser = build_parser()
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", "archive-completed", "--help"])
+    assert exited.value.code == 0
+    output = " ".join(capsys.readouterr().out.split())
+    assert "omit --execute to preview without writing" in output
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", "--help"])
+    assert exited.value.code == 0
+    parent = capsys.readouterr().out
+    assert "--dry-run" in parent and "--evidence" in parent
+
+    before = state.read_bytes()
+    args = ("archive-completed", "--role", "user", "--max-active-done", "0")
+    preview = cli(*args)
+    assert preview["dry_run"] is True
+    assert state.read_bytes() == before
+    archived = cli(*args, "--execute")
+    assert archived["dry_run"] is False
+    assert archived["moved_todo_ids"] == [todo_id]
+    assert state.read_bytes() != before
