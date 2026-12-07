@@ -69,9 +69,31 @@ $isNativeSchedulerFollowup = (
     $env:LOOPX_KUNLUNCODE_OUTER_CONTROLLER -ne "1"
 )
 if ($isNativeSchedulerFollowup) {
-    $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -eq $node) {
-        throw "Native scheduler follow-up requires Node.js 24.21.0 or newer"
+    $nodeBin = $null
+    if ($null -ne $env:LOOPX_NODE_BIN -and $env:LOOPX_NODE_BIN.Trim(" `t") -ne "") {
+        $configuredNode = $env:LOOPX_NODE_BIN
+        if ($configuredNode -notmatch '[\r\n]') {
+            $hasPathParent = ($configuredNode -match '[\\/]') -or -not [string]::IsNullOrEmpty((Split-Path -Path $configuredNode -Parent))
+            if ($hasPathParent) {
+                if (Test-Path -LiteralPath $configuredNode -PathType Leaf) {
+                    $nodeBin = $configuredNode
+                }
+            } elseif (-not $configuredNode.StartsWith("-")) {
+                $resolvedNode = Get-Command $configuredNode -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($null -ne $resolvedNode) {
+                    $nodeBin = $resolvedNode.Source
+                }
+            }
+        }
+        if ($null -eq $nodeBin) {
+            throw "Native scheduler follow-up requires Node.js 24.21.0 or newer"
+        }
+    } else {
+        $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $node) {
+            throw "Native scheduler follow-up requires Node.js 24.21.0 or newer"
+        }
+        $nodeBin = $node.Source
     }
     $nativeEntry = Join-Path $releaseRoot "loopx/control_plane/scheduler/heartbeat_followup_cli.ts"
     if (-not (Test-Path -LiteralPath $nativeEntry -PathType Leaf)) {
@@ -79,7 +101,7 @@ if ($isNativeSchedulerFollowup) {
     }
     $env:LOOPX_RELEASE_ROOT = $releaseRoot
     $env:LOOPX_COMMAND_PATH = $PSCommandPath
-    & $node.Source --no-warnings --experimental-strip-types $nativeEntry @args
+    & $nodeBin --no-warnings --experimental-strip-types $nativeEntry @args
     exit $LASTEXITCODE
 }
 

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from typing import Literal, Mapping, Sequence
 
 
@@ -40,6 +41,8 @@ ALL_APPLE_VARS: tuple[str, ...] = CORE_APPLE_SECRETS + OPTIONAL_APPLE_VARS
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$")
 DEVELOPER_ID_AUTHORITY_PATTERN = r"^Authority=Developer ID Application:"
 ADHOC_SIGNATURE_PATTERN = r"^Signature=adhoc$"
+BUNDLED_NODE_REL_PATH = Path("Contents") / "MacOS" / "loopx-node"
+BUNDLED_NODE_ARCHIVE_MEMBER = "LoopX.app/Contents/MacOS/loopx-node"
 
 
 class AppleSigningConfigError(ValueError):
@@ -192,6 +195,38 @@ def notarize_dmg_commands(
     )
 
 
+def _sidecar_verification_commands(
+    signing_mode: SigningMode,
+    sidecar_path: Path,
+) -> tuple[VerificationCheck, ...]:
+    sidecar_str = str(sidecar_path)
+    if signing_mode == "developer_id":
+        pattern = DEVELOPER_ID_AUTHORITY_PATTERN
+    elif signing_mode == "adhoc":
+        pattern = ADHOC_SIGNATURE_PATTERN
+    else:
+        raise AppleSigningConfigError(f"Unsupported signing mode: {signing_mode!r}")
+    return (
+        VerificationCheck(("codesign", "--verify", "--strict", "--verbose=2", sidecar_str)),
+        VerificationCheck(
+            ("codesign", "--display", "--verbose=4", sidecar_str),
+            combine_output=True,
+            required_line_pattern=pattern,
+        ),
+    )
+
+
+def _run_verification_checks(checks: Sequence[VerificationCheck]) -> None:
+    for check in checks:
+        output = _run_checked(check.argv, combine_output=check.combine_output)
+        if check.required_line_pattern is not None:
+            pattern = re.compile(check.required_line_pattern, re.MULTILINE)
+            if not pattern.search(output):
+                raise DesktopMacOSSigningError(
+                    f"Output of {_redact_argv(check.argv)} did not match {check.required_line_pattern!r}"
+                )
+
+
 def verification_commands(
     signing_mode: SigningMode,
     app_path: Path,
@@ -200,6 +235,7 @@ def verification_commands(
     """Build the ordered codesign/Gatekeeper/stapler/disk-image checks."""
 
     app_str = str(app_path)
+    sidecar_checks = _sidecar_verification_commands(signing_mode, app_path / BUNDLED_NODE_REL_PATH)
     if signing_mode == "developer_id":
         checks: list[VerificationCheck] = [
             VerificationCheck(("codesign", "--verify", "--deep", "--strict", "--verbose=2", app_str)),
@@ -208,6 +244,7 @@ def verification_commands(
                 combine_output=True,
                 required_line_pattern=DEVELOPER_ID_AUTHORITY_PATTERN,
             ),
+            *sidecar_checks,
             VerificationCheck(("spctl", "--assess", "--type", "execute", "--verbose=4", app_str)),
             VerificationCheck(("xcrun", "stapler", "validate", app_str)),
         ]
@@ -242,6 +279,7 @@ def verification_commands(
                 combine_output=True,
                 required_line_pattern=ADHOC_SIGNATURE_PATTERN,
             ),
+            *sidecar_checks,
         ]
         if dmg_path is not None:
             checks.append(VerificationCheck(("hdiutil", "verify", str(dmg_path))))
@@ -251,7 +289,7 @@ def verification_commands(
 
 
 def verify_updater_tar_gz(tar_gz_path: Path, signing_mode: SigningMode) -> None:
-    """Verify updater archive presence, `.sig` pair, signature seal, and ticket."""
+    """Verify updater archive presence, `.sig` pair, bundled sidecar signing, seal, and ticket."""
 
     if not tar_gz_path.is_file() or tar_gz_path.stat().st_size <= 0:
         raise DesktopMacOSSigningError(f"Updater archive is missing or empty: {tar_gz_path}")
@@ -259,21 +297,44 @@ def verify_updater_tar_gz(tar_gz_path: Path, signing_mode: SigningMode) -> None:
     if not sig_path.is_file() or sig_path.stat().st_size <= 0:
         raise DesktopMacOSSigningError(f"Updater signature is missing or empty: {sig_path}")
 
-    with tarfile.open(tar_gz_path, "r:gz") as archive:
-        members = {member.name.lstrip("./") for member in archive.getmembers()}
-
     required = {
         "LoopX.app/Contents/Info.plist",
         "LoopX.app/Contents/_CodeSignature/CodeResources",
+        BUNDLED_NODE_ARCHIVE_MEMBER,
     }
     if signing_mode == "developer_id":
         required.add("LoopX.app/Contents/CodeResources")
 
-    missing = sorted(required - members)
-    if missing:
-        raise DesktopMacOSSigningError(
-            f"Updater archive {tar_gz_path} is missing expected bundle files for {signing_mode}: {missing}"
-        )
+    with tarfile.open(tar_gz_path, "r:gz") as archive:
+        members_by_name = {member.name.lstrip("./"): member for member in archive.getmembers()}
+        missing = sorted(required - members_by_name.keys())
+        if missing:
+            raise DesktopMacOSSigningError(
+                f"Updater archive {tar_gz_path} is missing expected bundle files for {signing_mode}: {missing}"
+            )
+
+        sidecar_member = members_by_name[BUNDLED_NODE_ARCHIVE_MEMBER]
+        if not sidecar_member.isfile() or sidecar_member.size <= 0:
+            raise DesktopMacOSSigningError(
+                f"Updater archive {tar_gz_path} has an invalid bundled Node sidecar entry: "
+                f"{BUNDLED_NODE_ARCHIVE_MEMBER}"
+            )
+        if not (sidecar_member.mode & 0o111):
+            raise DesktopMacOSSigningError(
+                f"Updater archive {tar_gz_path} bundled Node sidecar is not executable: "
+                f"{BUNDLED_NODE_ARCHIVE_MEMBER}"
+            )
+        extracted = archive.extractfile(sidecar_member)
+        if extracted is None:
+            raise DesktopMacOSSigningError(
+                f"Updater archive {tar_gz_path} could not extract {BUNDLED_NODE_ARCHIVE_MEMBER}"
+            )
+        with extracted, tempfile.TemporaryDirectory(prefix="loopx-verify-sidecar-") as temp_dir:
+            temp_sidecar = Path(temp_dir) / "loopx-node"
+            with temp_sidecar.open("wb") as stream:
+                shutil.copyfileobj(extracted, stream)
+            temp_sidecar.chmod(0o755)
+            _run_verification_checks(_sidecar_verification_commands(signing_mode, temp_sidecar))
 
 
 def _resolve_single_dmg(dmg: Path | None, dmg_dir: Path | None) -> Path | None:
@@ -409,16 +470,18 @@ def cmd_notarize_dmg(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     if not args.app.is_dir():
         raise DesktopMacOSSigningError(f"macOS app bundle does not exist: {args.app}")
+    sidecar_path = args.app / BUNDLED_NODE_REL_PATH
+    if sidecar_path.is_symlink() or not sidecar_path.is_file() or sidecar_path.stat().st_size <= 0:
+        raise DesktopMacOSSigningError(
+            f"macOS app bundle is missing a regular bundled Node sidecar: {sidecar_path}"
+        )
+    if not os.access(sidecar_path, os.X_OK):
+        raise DesktopMacOSSigningError(
+            f"macOS bundled Node sidecar is not executable: {sidecar_path}"
+        )
     dmg_path = _resolve_single_dmg(args.dmg, args.dmg_dir)
     checks = verification_commands(args.signing_mode, args.app, dmg_path)
-    for check in checks:
-        output = _run_checked(check.argv, combine_output=check.combine_output)
-        if check.required_line_pattern is not None:
-            pattern = re.compile(check.required_line_pattern, re.MULTILINE)
-            if not pattern.search(output):
-                raise DesktopMacOSSigningError(
-                    f"Output of {_redact_argv(check.argv)} did not match {check.required_line_pattern!r}"
-                )
+    _run_verification_checks(checks)
     if args.updater_tar_gz is not None:
         verify_updater_tar_gz(args.updater_tar_gz, args.signing_mode)
     return 0

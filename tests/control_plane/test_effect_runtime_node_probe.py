@@ -127,16 +127,17 @@ def test_node_resolution_checks_python_environment_scripts(tmp_path, monkeypatch
     assert node_probe.resolve_node_executable() == str(script)
 
 
-def test_node_probe_uses_the_existing_bounded_startup_budget(monkeypatch):
+def test_node_probe_uses_the_existing_bounded_startup_budget(monkeypatch, tmp_path):
     observed = []
-    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
+    executable = str(tmp_path / "node")
+    monkeypatch.setattr(node_probe.shutil, "which", lambda _: executable)
 
     def run(*_args, **kwargs):
         observed.append(kwargs["timeout"])
         return SimpleNamespace(returncode=0, stdout="v24.21.0\n")
 
     monkeypatch.setattr(effect_runtime.subprocess, "run", run)
-    assert effect_runtime._node_executable() == "node"
+    assert effect_runtime._node_executable() == executable
     assert observed == [effect_runtime.STARTUP_READY_TIMEOUT_SECONDS]
 
 

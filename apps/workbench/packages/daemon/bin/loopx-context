@@ -1,4 +1,13 @@
-#!/usr/bin/env node
+#!/bin/sh
+':' //; case "${LOOPX_NODE_BIN:-}" in *[![:blank:]]*) node=$LOOPX_NODE_BIN ;; *) node=node ;; esac
+':' //; breaks=$(printf '\r\n.'); breaks=${breaks%.}
+':' //; case "$node" in -*/*) node="./$node" ;; esac
+':' //; case "$node" in -*|*["$breaks"]*) echo "Invalid LOOPX_NODE_BIN" >&2; exit 127 ;; esac
+':' //; found=""; nonexec=0
+':' //; case "$node" in */*) if [ -f "$node" ] && [ -x "$node" ]; then found=$node; elif [ -e "$node" ]; then nonexec=1; fi ;; *) if [ -n "${PATH:-}" ]; then p=$PATH; while :; do d=${p%%:*}; [ -n "$d" ] || d=.; [ "$d" = / ] && c="/$node" || c="$d/$node"; if [ -f "$c" ] && [ -x "$c" ]; then found=$c; break; fi; [ -e "$c" ] && nonexec=1; case "$p" in *:*) p=${p#*:} ;; *) break ;; esac; done; fi ;; esac
+':' //; [ -n "$found" ] || { if [ "$nonexec" -eq 1 ]; then echo "Node executable is not executable" >&2; exit 126; fi; echo "Node executable not found" >&2; exit 127; }
+':' //; exec "$found" "$0" "$@"
+// The shell selects Node when an agent runs this command on PATH. Node also accepts this file directly.
 import './legacy-env.mjs';
 import { personalMain, personalHelp } from './loopx-context-personal.mjs';
 import { readFileSync } from 'node:fs';
