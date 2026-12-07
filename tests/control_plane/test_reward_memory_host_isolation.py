@@ -374,23 +374,49 @@ def test_real_turn_cli_memory_projection_and_settlement(tmp_path: Path, monkeypa
     host = tmp_path / "fixture-codex"
     host.write_text(f"#!{sys.executable}\n" + '''import json, os, pathlib, sys
 args = sys.argv[1:]
-prompt = sys.stdin.read()
-schema = json.loads(pathlib.Path(args[args.index('--output-schema') + 1]).read_text())
-request = json.loads(prompt.split('Turn request:\\n', 1)[1])
-pathlib.Path(os.environ['FIXTURE_HOST_CAPTURE']).write_text(json.dumps({'prompt': prompt, 'schema': schema, 'request': request}))
-result = {'schema_version': 'loopx_turn_result_v0', 'turn_key': request['turn_key'],
- 'result_kind': 'validated_progress', 'completed_phases': ['host_execute', 'typed_result'],
- 'classification': 'fixture_progress', 'recommended_action': 'Continue the original fixture',
- 'next_action': 'Run the next bounded fixture', 'delivery_batch_scale': 'single_surface',
- 'delivery_outcome': 'outcome_progress', 'vision_unchanged_reason': 'The original fixture remains open.',
- 'path_delta_mode': 'unchanged', 'agent_vision_json': '', 'summary': 'Independent fixture validation passed.',
- 'work_evidence': ['artifact:fixture-host-capture'],
- 'validation_evidence': ['check:fixture-independent-validator']}
-# Simulate an older/custom host returning a memory field even when the current
-# result schema does not request it. The real adapter must isolate that input.
-result['reward_memory_reflection_json'] = '{"status":"no_evidence"}'
-pathlib.Path(args[args.index('--output-last-message') + 1]).write_text(json.dumps(result))
-print(json.dumps({'type': 'thread.started', 'thread_id': 'fixture-memory-session'}))
+if '--version' in args:
+    print('codex-cli 0.169.1', flush=True)
+    raise SystemExit(0)
+if 'app-server' in args and '--help' in args:
+    print('Usage: codex app-server [OPTIONS]', flush=True)
+    raise SystemExit(0)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + '\\n')
+    sys.stdout.flush()
+thread_id = 'fixture-memory-session'
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get('method'), msg.get('id'), msg.get('params') or {}
+    if method == 'initialize':
+        _send({'id': req_id, 'result': {'userAgent': 'codex-cli/0.169.1'}})
+    elif method in ('thread/start', 'thread/resume'):
+        thread_id = params.get('threadId') or thread_id
+        _send({'id': req_id, 'result': {'thread': {'id': thread_id, 'cwd': params.get('cwd') or os.getcwd(), 'turns': []}, 'model': params.get('model') or 'fixture-model', 'approvalPolicy': 'never', 'sandbox': {'type': 'readOnly'}}})
+    elif method == 'turn/start':
+        prompt = ''.join(p.get('text', '') for p in (params.get('input') or []) if isinstance(p, dict))
+        schema = params.get('outputSchema') or {}
+        _send({'id': req_id, 'result': {'turn': {'id': 'turn-1', 'status': 'inProgress', 'items': [], 'error': None}}})
+        _send({'method': 'turn/started', 'params': {'threadId': thread_id, 'turn': {'id': 'turn-1', 'status': 'inProgress', 'items': [], 'error': None}}})
+        request = json.loads(prompt.split('Turn request:\\n', 1)[1])
+        pathlib.Path(os.environ['FIXTURE_HOST_CAPTURE']).write_text(json.dumps({'prompt': prompt, 'schema': schema, 'request': request}))
+        result = {'schema_version': 'loopx_turn_result_v0', 'turn_key': request['turn_key'],
+         'result_kind': 'validated_progress', 'completed_phases': ['host_execute', 'typed_result'],
+         'classification': 'fixture_progress', 'recommended_action': 'Continue the original fixture',
+         'next_action': 'Run the next bounded fixture', 'delivery_batch_scale': 'single_surface',
+         'delivery_outcome': 'outcome_progress', 'vision_unchanged_reason': 'The original fixture remains open.',
+         'path_delta_mode': 'unchanged', 'agent_vision_json': '', 'summary': 'Independent fixture validation passed.',
+         'work_evidence': ['artifact:fixture-host-capture'],
+         'validation_evidence': ['check:fixture-independent-validator']}
+        # Simulate an older/custom host returning a memory field even when the current
+        # result schema does not request it. The real adapter must isolate that input.
+        result['reward_memory_reflection_json'] = '{"status":"no_evidence"}'
+        _send({'method': 'item/completed', 'params': {'threadId': thread_id, 'turnId': 'turn-1', 'item': {'id': 'msg-1', 'type': 'agentMessage', 'phase': 'final_answer', 'text': json.dumps(result)}}})
+        _send({'method': 'turn/completed', 'params': {'threadId': thread_id, 'turn': {'id': 'turn-1', 'status': 'completed', 'items': [], 'error': None}}})
+    elif req_id is not None:
+        _send({'id': req_id, 'result': {}})
 ''', encoding="utf-8")
     host.chmod(0o755)
     host_args = ["--host", "codex-cli", "--codex-bin", str(host)]

@@ -578,7 +578,7 @@ along one explicit **Plan B Open-Core split**:
    Stop-Hook benchmark isolation, `loopx pr-review`, `canary`, and the `a+b`
    release evaluation gate.
 4. **Local Workbench & Community Domain Pack Contracts**: local CLI, Desktop,
-   LooChat web surfaces, and `domain_pack_contract_v0` human-gate templates.
+   LoopX Workbench web surfaces, and `domain_pack_contract_v0` human-gate templates.
 
 ### Six Closed-Source Cloud / BYOC Enterprise Moats
 

@@ -201,6 +201,42 @@ assert "REPOSITORY_PATTERN = " in standalone_source()
     assert checked.returncode == 0, (checked.stdout, checked.stderr)
 
 
+def test_installed_core_meters_opt_in_folds_without_tiktoken(core_python, tmp_path):
+    if shutil.which("node") is None:
+        pytest.skip("installed offline fold metering requires Node")
+    script = """
+from importlib.metadata import distribution
+from pathlib import Path
+import sys
+
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.turn_driver.epoch_prefetch import count_verifiable_tokens
+
+sys.modules["tiktoken"] = None
+base = "loopx/control_plane/"
+entries = {str(item) for item in distribution("loopx-core").files or ()}
+for relative in ("measure-worker.cjs", "meter_assets/LICENSE", "meter_assets/data/Unicode-LICENSE.txt"):
+    assert base + relative in entries, relative
+assert count_verifiable_tokens("hello world") is None
+assert not list(Path.cwd().glob("loopx-effect-runtime-*"))
+try:
+    result = count_verifiable_tokens("hello world", allow_fold_fallback=True)
+    assert result == (2, {"name": "gpt-tokenizer", "version": "4.1.2", "encoding": "o200k_base"}), result
+    assert count_verifiable_tokens("x" * (1024 * 1024 + 1), allow_fold_fallback=True) is None
+finally:
+    effect_runtime.restart_effect_runtime(wait_for_exit=True)
+"""
+    env = _environment(core_python, {
+        "LOOPX_EFFECT_RUNTIME_TRANSPORT": "tcp",
+        "TMPDIR": str(tmp_path), "TMP": str(tmp_path), "TEMP": str(tmp_path),
+    })
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=45,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 @pytest.fixture
 def core_python(tmp_path):
     value = os.environ.get("LOOPX_CORE_TEST_PYTHON")
@@ -252,6 +288,46 @@ def _environment(python, overrides=None):
            **(overrides or {}), "LOOPX_USAGE_PING": "0"}
     env.pop("PYTHONPATH", None)
     return env
+
+
+@pytest.mark.parametrize("global_mirror", [False, True])
+def test_installed_core_inspects_remote_authority_without_checkout(core_python, tmp_path, global_mirror):
+    from tests.control_plane.remote_authority_inspection_fixture import (
+        CREDENTIAL, bind_remote_authority, remote_authority_service, write_global_registry_mirror,
+    )
+
+    registry = tmp_path / "projects.json"
+    runtime = tmp_path / "runtime"
+    with remote_authority_service(tmp_path, "fixture-actor") as (config, control):
+        # A synthetic registered binding is all inspection needs; no local task
+        # creation, cloud package, examples tree or editable source installation.
+        registry.write_text(json.dumps({"goals": [{"id": "fixture-goal",
+            "registered_agents": ["fixture-actor"], "remote_authority": config}]}), encoding="utf-8")
+        invoked_registry = write_global_registry_mirror(registry, tmp_path / "shared-runtime") if global_mirror else registry
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        arguments = ["--registry", str(invoked_registry), "--runtime-root", str(runtime),
+                     "remote-authority", "inspect", "--goal-id", "fixture-goal",
+                     "--agent-id", "fixture-actor", "--format", "json"]
+        for mode, reason in (("found", "read_verified"), ("denied", "scope_denied"),
+                             ("http", "http"), ("invalid", "response_invalid")):
+            control["mode"] = mode
+            result = _run(core_python, arguments, tmp_path,
+                environment={"LOOPX_AUTHORITY_CREDENTIAL": CREDENTIAL}, expected=0 if mode == "found" else 1)
+            packet = json.loads(result.stdout)
+            assert packet["reason_code"] == f"remote_authority_{reason}"
+            assert packet["execution_admitted"] is False
+            assert CREDENTIAL not in result.stdout + result.stderr
+            assert config["endpoint"] not in result.stdout + result.stderr
+            assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+            assert not runtime.exists()
+        assert len(control["requests"]) == 4
+        bind_remote_authority(registry, "fixture-goal", {**config, "enabled": False})
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        disabled = _run(core_python, arguments, tmp_path,
+            environment={"LOOPX_AUTHORITY_CREDENTIAL": CREDENTIAL}, expected=1)
+        assert json.loads(disabled.stdout)["reason_code"] == "remote_authority_disabled"
+        assert len(control["requests"]) == 4
+        assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
 
 
 def _run(python, arguments, cwd, *, environment=None, expected=0):
@@ -574,6 +650,33 @@ def test_installed_core_discovers_capabilities_without_benchmark_execution(core_
     if arguments[-1] == "json":
         assert json.loads(result.stdout)["ok"] is True
     assert not list(tmp_path.iterdir())
+
+
+def test_installed_core_applies_only_the_previewed_machine_configuration(core_python, tmp_path):
+    registry, runtime = tmp_path / "registry.json", tmp_path / "runtime"
+    base = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", "machine-config"]
+    catalog = json.loads(_run(core_python, [*base, "describe"], tmp_path).stdout)
+    context = next(item for item in catalog["namespaces"] if item["namespace"] == "context_delivery")
+    assert "context_delivery_machine_defaults_v1" in context["schema_versions"]
+
+    settings = tmp_path / "context.json"
+    policy = {"schema_version": "context_delivery_machine_defaults_v1", "mode": "off", "delta_delivery": "auto"}
+    settings.write_text(json.dumps(policy), encoding="utf-8")
+    arguments = ["--namespace", "context_delivery", "--config-json", str(settings)]
+    preview = json.loads(_run(core_python, [*base, "preview", *arguments], tmp_path).stdout)
+    stored = runtime / "machine/configuration.json"
+    assert not stored.exists() and not registry.exists()
+
+    apply = [*base, "apply", *arguments, "--expected-plan-revision", preview["plan_revision"], "--execute"]
+    applied = json.loads(_run(core_python, apply, tmp_path).stdout)
+    assert applied["readback_verified"] is True
+    before = stored.read_bytes()
+    assert json.loads(before)["namespaces"]["context_delivery"] == policy
+
+    settings.write_text(json.dumps({**policy, "delta_delivery": "off"}), encoding="utf-8")
+    refused = json.loads(_run(core_python, apply, tmp_path, expected=2).stdout)
+    assert refused["ok"] is False
+    assert stored.read_bytes() == before and not registry.exists()
 
 
 def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp_path):
@@ -1119,6 +1222,62 @@ def test_installed_core_reports_the_update_owner_without_replacing_packages(
     assert not operation_root.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="state archive verification requires POSIX")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_installed_core_backs_up_and_verifies_isolated_recovery(core_python, tmp_path, monkeypatch, provider):
+    _, runtime, registry, _ = _prepare_task(tmp_path, monkeypatch, core_python, provider=provider, claim=False)
+    project = registry.parent.parent
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def backup(*arguments, expected=0):
+        return json.loads(_run(core_python, [*route, *arguments], tmp_path, expected=expected).stdout)
+
+    snapshot = tmp_path / "configuration.json"
+    export = ("configuration-backup", "export", "--goal-id", GOAL, "--output", str(snapshot))
+    assert backup(*export)["written"] is False
+    assert not snapshot.exists()
+    assert backup(*export, "--execute")["written"] is True
+
+    archives = tmp_path / "archives"
+    capture = (
+        "backup-state", "--project", str(project), "--output-dir", str(archives),
+        "--current-project-only", "--no-automations", "--no-skills",
+    )
+    assert backup(*capture)["dry_run"] is True
+    assert not archives.exists()
+    saved = backup(*capture, "--execute")
+
+    # Both recovery commands must work using only their exported artifacts.
+    project.rename(tmp_path / "unavailable-project")
+    runtime.rename(tmp_path / "unavailable-runtime")
+    verified = backup("configuration-backup", "verify", "--input", str(snapshot))
+    assert verified["goal_count"] == 1
+    checkpoint = tmp_path / "checkpoint"
+    restore = ("configuration-backup", "restore", "--input", str(snapshot), "--destination", str(checkpoint))
+    rejected = backup(*restore, "--expected-sha256", "changed", "--execute", expected=1)
+    assert rejected["error"] == "reviewed configuration backup digest changed"
+    assert not checkpoint.exists()
+    restored = backup(*restore, "--expected-sha256", verified["sha256"], "--execute")
+    assert restored["readback_verified"] is True
+    assert restored["activation_performed"] is False
+    assert json.loads((checkpoint / "configuration-backup.json").read_bytes()) == json.loads(snapshot.read_bytes())
+
+    destination = tmp_path / "inert"
+    audit = backup(
+        "backup-state", "verify", "--archive", saved["archive_path"], "--manifest", saved["manifest_path"],
+        "--destination", str(destination), "--execute",
+    )
+    assert audit["status"] == "held"
+    assert audit["workspace"] == {"isolation": "inert", "registered": False}
+    assert audit["execution_authority_granted"] is False
+    assert audit["activation_eligible"] is False
+    [authority] = [row for row in audit["components"] if row["owner_kind"] == "coordination_authority"]
+    assert authority["state"] == "readable"
+    assert authority["facts"]["provider"] == provider
+    assert authority["facts"]["todo_count"] == 1
+    assert not (destination / "registry.global.json").exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="this qualification injects a POSIX SIGKILL")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
 @pytest.mark.parametrize("lease_change", [None, "renew", "release"])
@@ -1266,10 +1425,15 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
         "--owner", AGENT, "--idempotency-key", lease["idempotency_key"],
         "--expected-version", str(lease["version"])], workspace)
     binary, log = _fake_codex(tmp_path)
-    binary.write_text(binary.read_text().replace("prompt = sys.stdin.read()",
-        'prompt = sys.stdin.read()\npathlib.Path("worker-prompt.txt").write_text(prompt, encoding="utf-8")'
-    ).replace('output_path = ',
-        'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\noutput_path = '))
+    binary.write_text(binary.read_text().replace(
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'pathlib.Path("worker-prompt.txt").write_text(prompt, encoding="utf-8")\n'
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+    ).replace(
+        'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+        'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\n'
+        'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+    ))
     home = tmp_path / "codex-home"
     home.mkdir()
     prompt_path = tmp_path / "worker-prompt.txt"
@@ -1544,7 +1708,13 @@ assert record['result_kind'] == 'validated_completion'
             "pathlib.Path('reports/total.txt').write_text(str(total))",
         ])
     else:
-        behavior.append("assert args[args.index('--sandbox') + 1] == 'read-only'")
+        behavior.extend([
+            "import tomllib",
+            "settings = tomllib.loads('\\n'.join(args[i+1] for i,a in enumerate(args) if a == '-c'))",
+            "assert settings['sandbox_mode'] == 'read-only' and settings['approval_policy'] == 'never'",
+            "assert os.environ.get('OAR_CODEX_SANDBOX') == 'read-only'",
+            "assert '--sandbox' not in args",
+        ])
     behavior.append(
         "result.update(result_kind='validated_completion', summary=f'Inventory total: {total}', "
         "work_evidence=['artifact:inventory.json'], validation_evidence=['check:inventory-total'])"

@@ -3,6 +3,7 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
+import pytest
 import select
 import socket
 import subprocess
@@ -15,8 +16,25 @@ ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(ROOT / "tests/control_plane"))
 isolate_sqlite_runtime = importlib.import_module("canonical_authority_fixture").isolate_sqlite_runtime
 
+LEGACY_DASHBOARD_CANDIDATES: tuple[str, ...] = (
+    "deprecated/dashboard",
+    "apps/presentation/dashboard",
+)
 
-def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch):
+
+def _legacy_dashboard_dir(repo_root: Path = ROOT) -> Path:
+    for candidate in LEGACY_DASHBOARD_CANDIDATES:
+        if (repo_root / candidate / "package.json").is_file():
+            return repo_root / candidate
+    for candidate in LEGACY_DASHBOARD_CANDIDATES:
+        if (repo_root / candidate).is_dir():
+            return repo_root / candidate
+    return repo_root / LEGACY_DASHBOARD_CANDIDATES[-1]
+
+
+# The second run starts the Goal with a picture, the way the composer sends one.
+@pytest.mark.parametrize("with_picture", [False, True])
+def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch, with_picture):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
@@ -47,7 +65,7 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch)
             "chat", "--host", "localhost", "--port", str(port), "--no-open",
             "--scan-path", str(project), "--scan-root", str(project),
             "--project-workspace-grant", "workspace_read",
-            "--assets-dir", str(ROOT / "apps/presentation/dashboard"),
+            "--assets-dir", str(_legacy_dashboard_dir(ROOT)),
         ], cwd=ROOT, stdout=subprocess.PIPE, stderr=log, text=True)
         try:
             deadline = time.monotonic() + 20
@@ -66,11 +84,13 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch)
                 ["node", str(Path(__file__).with_suffix(".mjs"))], cwd=ROOT / "apps/workbench",
                 input=json.dumps({"root": str(tmp_path), "project": str(project), "home": str(home),
                                   "core": f"http://localhost:{port}", "registry": str(registry),
-                                  "python": sys.executable, "repository": str(ROOT)}),
+                                  "python": sys.executable, "repository": str(ROOT),
+                                  "withPicture": with_picture}),
                 capture_output=True, text=True, timeout=60,
             )
             assert result.returncode == 0, result.stdout + result.stderr + "\n" + core_log.read_text()
             report = json.loads(result.stdout)
+            assert report["withPicture"] == with_picture
             marker = runtime / "authority" / f"provider-{hashlib.sha256(report['goalId'].encode()).hexdigest()}.json"
             assert json.loads(marker.read_text())["provider"] == "sqlite"
             assert report["completedResults"] == 2

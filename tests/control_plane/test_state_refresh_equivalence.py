@@ -138,7 +138,14 @@ def _write_turn_receipt(
     runtime_root: Path,
     *,
     identity: SettlementIdentity,
+    admission_next_action_basis: str | None = None,
 ) -> None:
+    details: dict[str, object] = {
+        "todo_id": identity.todo_id,
+        "settlement_effect_id": identity.effect_id,
+    }
+    if admission_next_action_basis is not None:
+        details["admission_next_action_basis"] = admission_next_action_basis
     path = rollout_event_log_path(runtime_root, identity.goal_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -150,10 +157,7 @@ def _write_turn_receipt(
                 "goal_id": identity.goal_id,
                 "agent_id": identity.agent_id,
                 "run_id": identity.turn_instance_id,
-                "details": {
-                    "todo_id": identity.todo_id,
-                    "settlement_effect_id": identity.effect_id,
-                },
+                "details": details,
             }
         )
         + "\n",
@@ -617,7 +621,48 @@ def test_refresh_state_run_sqlite_next_action_eliminates_redundant_rereads(
         todo_id="todo_agent_a",
         turn_instance_id="turn-sqlite-1",
     )
-    _write_turn_receipt(runtime_root, identity=identity)
+    registry_doc = history_load_registry(registry_path)
+    registry_goal = registry_doc["goals"][0]
+    initial_planning = load_refresh_planning_source(
+        runtime_root,
+        goal_id,
+        state_path,
+        require_display=True,
+        registry_path=registry_path,
+        registry=registry_doc,
+    )
+    initial_agent_todos = initial_planning.todo_fields.get("agent_todos")
+    initial_items = (
+        initial_agent_todos.get("items")
+        if isinstance(initial_agent_todos, Mapping)
+        else []
+    )
+    initial_task = next(
+        dict(item)
+        for item in initial_items
+        if isinstance(item, Mapping) and item.get("todo_id") == identity.todo_id
+    )
+    initial_task["selection_binding"] = "heartbeat_receipt"
+    initial_source_context = recommendation_source_io.recommendation_source_context(
+        registry_goal,
+        initial_planning.state_text,
+        source_registry=registry_path,
+        todo_fields=initial_planning.todo_fields,
+    )
+    admission_basis = str(
+        recommendation_source_io.lane_recommendation_context(
+            initial_source_context,
+            agent_id=identity.agent_id,
+            selected_todo=initial_task,
+            task=initial_task,
+            settlement_identity=identity.as_dict(),
+        )["basis"]
+    )
+    _write_turn_receipt(
+        runtime_root,
+        identity=identity,
+        admission_next_action_basis=admission_basis,
+    )
 
     state_reads: list[Path] = []
     planning_state_reads: list[Path] = []

@@ -38,7 +38,7 @@ before(async () => {
     else { res.statusCode = 502; res.end(JSON.stringify({ error: 'Synthetic Core temporarily unavailable' })); }
   });
   await new Promise(resolve => core.listen(0, '127.0.0.1', resolve));
-  daemon = await startDaemon({ LOOCHAT_LOOPX_CORE_URL: `http://127.0.0.1:${core.address().port}`, LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'pi', adapter: 'pi', command: ['fake-pi'] }] }) });
+  daemon = await startDaemon({ LOOPX_WORKBENCH_LOOPX_CORE_URL: `http://127.0.0.1:${core.address().port}`, LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'pi', adapter: 'pi', command: ['fake-pi'] }] }) });
   console.log(JSON.stringify({ fixture: 'goal-board', daemonPid: daemon.pid, daemonBase: daemon.base, corePort: core.address().port, web: 'packages/web/dist' }));
   const extensions = await (await api(daemon, '/api/extensions')).json();
   assert.equal(extensions.some(state => state.manifest.id === 'loopx' && state.installed), false, 'Goal UI works without the external LoopX extension');
@@ -92,9 +92,9 @@ async function pageFor(t, mobile = false, theme = 'light', bindings = true) {
   return page;
 }
 async function shot(page, name) {
-  if (!process.env.LOOCHAT_E2E_SHOTS_DIR) return;
-  mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-  await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `${name}.png`), animations: 'disabled' });
+  if (!process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) return;
+  mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+  await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `${name}.png`), animations: 'disabled' });
 }
 const noOverflow = async page => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
 

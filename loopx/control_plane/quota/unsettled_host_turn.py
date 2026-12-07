@@ -206,6 +206,33 @@ def _prior_closeout_preflight(
         )
 
 
+def owed_host_turn_recovery(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    goal_ref: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return the recovery the agent's newest unsettled Turn still owes, or None.
+
+    This asks the same read-only, two-stage owner that `quota should-run`
+    consults (closeout preflight, then the typed reducer over the bound Todo
+    facts) without excluding a current Turn. A Turn still in progress is
+    named, while a monitor-poll or lifecycle closeout the reducer accepts is not.
+    """
+    with effect_runtime_request_scope():
+        verdict = _unsettled_host_turn_recovery(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            current_turn_instance_id=None,
+            goal_ref=goal_ref,
+        )
+    return None if verdict is None else dict(verdict["recovery"])
+
+
 def _read_prior_closeout_preflight(
     *,
     runtime_root: Path,
@@ -467,6 +494,7 @@ def apply_receipt_bound_wait_recovery(
     settlement_progress: dict[str, Any] | None = None,
     replay_phase: ReceiptBoundReplayPhase | None = None,
     heartbeat_receipt: Mapping[str, Any] | None = None,
+    prepared_lease: Mapping[str, Any] | None = None,
 ) -> bool:
     """Read full provider facts only when a replay lost its executable binding."""
     from ..todos.list_readback import list_goal_todos
@@ -507,15 +535,35 @@ def apply_receipt_bound_wait_recovery(
     from .settlement_precedence import clear_quota_action_projections
 
     clear_quota_action_projections(payload)
+    recovery_lease_proof = None
+    if prepared_lease and verdict["recovery"].get("repair") == "blocked_writeback":
+        from .execution_preparation import (
+            prepared_task_lease_proof,
+            project_selected_todo_execution_preparation,
+        )
+
+        preparation = project_selected_todo_execution_preparation(
+            runtime_root=runtime_root, goal_id=goal_id, selected_todo={"todo_id": todo_id},
+            agent_id=agent_id, registry_path=registry_path,
+        )
+        recovery_lease_proof = prepared_task_lease_proof(preparation, prepared_lease)
     _apply_recovery_projection(payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
         current_turn_instance_id=turn_instance_id, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context)
+        scheduler_execution_context=scheduler_execution_context, recovery_lease_proof=recovery_lease_proof)
     if verdict["recovery"].get("repair") == "durable_writeback":
         # Resume the original effect through the same composed command as
         # ordinary C1 delivery. Recovery never grants new task execution.
         from ..work_items.action_selection_contract import render_cli_command_prefix
 
         assert settlement_progress is not None
+        if settlement_progress.get("state") == "settled" and settlement_progress.get("checkpoint_recovery_required") is True:
+            # attach_settlement_progress has rendered the exact bound read command.
+            cli = payload["interaction_contract"]["cli_channel"]
+            cli.pop("settlement_plan", None)
+            cli.update(next_cli_actions=[payload["settlement_progress"]["checkpoint_context_command"]],
+                       spend_after_validation=False, spend_allowed_now=False,
+                       spend_policy="The original debit is committed. Only its checkpoint supplement is owed.")
+            return True
         plan = build_turn_scoped_cli_settlement_plan(
             goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
             turn_instance_id=turn_instance_id,
@@ -544,6 +592,7 @@ def _apply_recovery_projection(
     payload: dict[str, Any], *, verdict: Mapping[str, Any], registry_path: Path, runtime_root: Path,
     current_turn_instance_id: str | None, available_capabilities: list[str] | None,
     scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution | None,
+    recovery_lease_proof: dict[str, Any] | None = None,
 ) -> SchedulerArbitration:
     recovery = verdict["recovery"]
     obligation = verdict["obligation"]
@@ -567,10 +616,9 @@ def _apply_recovery_projection(
     payload.pop("selected_todo", None)
     payload.pop("todo_id", None)
     payload.pop("action_portfolio", None)
-    if recovery.get("repair") == "execution_loss_closeout":
-        # Ordinary preparation was built for potential current work. Its
-        # claim must never replace the prior Turn's administrative recovery.
-        payload.pop("execution_preparation", None)
+    # Ordinary preparation belongs to fresh work; neither prior nor settled
+    # Turn recovery may reuse its claim. Only the original bounded recovery is authorized.
+    payload.pop("execution_preparation", None)
     payload.update(
         {
             "decision": "blocked_wait" if attention else "unsettled_host_turn_recovery",
@@ -629,7 +677,6 @@ def _apply_recovery_projection(
     )
     if attention:
         payload["effective_action"] = EffectiveAction.BLOCKED_WAIT.value
-    recovery_lease_proof: dict[str, Any] | None = None
     if not attention and recovery.get("repair") == "monitor_poll":
         from .execution_preparation import project_selected_todo_execution_preparation
 

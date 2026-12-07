@@ -33,6 +33,9 @@ from .capabilities.pr_review_queue.github_source import (
 )
 from .capabilities.pr_review_queue.check_attempts import latest_check_attempts
 from .capabilities.pr_review_queue.scheduling import is_owner_authored
+from .capabilities.pr_review_queue.visual_assessment import (
+    assess_pr_body_visual_evidence,
+)
 from .capabilities.pr_review_queue.review_body import (
     author_owned_review_title_matches,
     check_review_body,
@@ -102,6 +105,8 @@ CODE_EXTENSIONS = (
 
 UI_PREFIXES = (
     "apps/presentation/dashboard/",
+    "deprecated/dashboard/",
+    "apps/workbench/packages/web/",
     "apps/web/",
     "apps/frontend/",
     "apps/site/",
@@ -676,7 +681,15 @@ def _checks(pr: dict[str, Any]) -> dict[str, Any]:
         for item in _as_list(pr.get("statusCheckRollup"))
         if isinstance(item, dict)
     ]
-    items, superseded = latest_check_attempts(raw_items)
+    replaced_urls = {
+        url for url in _as_list(pr.get("superseded_cancelled_check_urls")) if isinstance(url, str)
+    }
+    current_items = [item for item in raw_items if not (
+        item.get("__typename") == "CheckRun" and item.get("conclusion") == "CANCELLED"
+        and isinstance(url := item.get("detailsUrl"), str) and url in replaced_urls
+    )]
+    items, _ = latest_check_attempts(current_items)
+    superseded = len(raw_items) - len(items)
     counts: dict[str, int] = {}
     failures: list[str] = []
     pending: list[str] = []
@@ -1031,6 +1044,11 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        "pr_body_visual_evidence": assess_pr_body_visual_evidence(
+            pr.get("body"),
+            [str(entry.get("path") or "") for entry in files],
+            body_present=("body" in pr),
+        ),
         "commit_headlines": _commit_headlines(pr),
         "checks": checks,
         "wait_for_ci": wait_for_ci,

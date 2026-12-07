@@ -215,6 +215,15 @@ test("scalar and digest review sources exclude evidence windows and restricted d
   assert.deepEqual(projectReplanSemantics({...request, obligation: {...source,
     stop_condition: "s".repeat(241), triggers: [{kind: "periodic_review_due"}]}}), {review_source: {
     kind: "periodic_review_due", stop_condition: "s".repeat(241)}});
+  const repeated = {trigger_count: 3, omitted_trigger_kind_counts: {goal_outcome_uncovered: 2}};
+  assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, ...repeated}}),
+    projectReplanSemantics(request));
+  for (const counts of [{goal_outcome_uncovered: 1}, {goal_outcome_uncovered: -2},
+    {goal_outcome_uncovered: 2.5}, {goal_outcome_uncovered: "2"}, {unknown_kind: 2},
+    {vision_acceptance_gap: 2}, {goal_acceptance_stale: 2}]) {
+    assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, trigger_count: 3,
+      omitted_trigger_kind_counts: counts}}), {review_source: null});
+  }
   for (const patch of [{required: false}, {schema_version: "unknown"}, {agent_id: "another-agent"},
     {triggers: []}, {trigger_count: 2}, {trigger_count: undefined},
     {triggers: [{kind: "goal_outcome_uncovered"}, {kind: "external_progress_review_drift"}]},
@@ -229,6 +238,28 @@ test("scalar and digest review sources exclude evidence windows and restricted d
     {resolution_mode: "todo_lifecycle_settlement"},
     {capability_guard: {schema_version: "semantic_replan_capability_guard_v0"}}]) {
     assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, ...patch}}), {review_source: null});
+  }
+});
+
+test("a delegation-only review retains its admitted revision instead of borrowing the live one", () => {
+  const selected = "replan-0000000000000001";
+  const kind = "unlinked_incoming_delegation";
+  const oldRevision = "a".repeat(64) + ":1";
+  const newRevision = "a".repeat(64) + ":2";
+  const source = {schema_version: "autonomous_replan_obligation_v0", required: true,
+    obligation_id: selected, agent_id: "reviewer", trigger_count: 1,
+    triggers: [{kind, frontier_revision: oldRevision}], stop_condition: "Stay in scope."};
+  const receipt = projectReplanSemantics({operation: "receipt_review_source", agent_id: "reviewer", obligation: source});
+  assert.deepEqual(receipt.review_source, {kind, frontier_revision: oldRevision, stop_condition: source.stop_condition});
+  const live = {...source, obligation_id: "replan-0000000000000002", triggers: [{kind, frontier_revision: newRevision}]};
+  const request = {operation: "receipt_bound_obligation", guard_scoped: true, selected_obligation_id: selected,
+    agent_id: "reviewer", replay_phase: "open", current_obligation: live, transition_candidates: []};
+  const restored = projectReplanSemantics({...request, receipt_review: receipt.review_source});
+  assert.equal((restored.obligation as JsonObject).obligation_id, selected);
+  assert.deepEqual((restored.obligation as JsonObject).triggers, source.triggers);
+  for (const frontier_revision of [undefined, "a".repeat(64) + ":0", "a".repeat(64) + ":9007199254740992"]) {
+    assert.throws(() => projectReplanSemantics({...request,
+      receipt_review: {kind, stop_condition: source.stop_condition, frontier_revision}}), /identity conflicts/);
   }
 });
 

@@ -134,8 +134,8 @@ test('grouped fork keeps same cwd, supports optional firstMessage and forkTag, a
     await h.idle(root.id);
     const rootTurn = h.store.listEvents(root.id, 0, -1).filter((e) => e.type === 'turn.started').at(-1)!;
     const rawPrompt = String(rootTurn.data.text);
-    assert.match(rawPrompt, /<loochat-forks>[\s\S]*\[指标分析\][\s\S]*<\/loochat-forks>/);
-    assert.match(rawPrompt, /<loochat-forks>[\s\S]*\[写代码\][\s\S]*<\/loochat-forks>/);
+    assert.match(rawPrompt, /<loopx-context kind="forks">[\s\S]*\[指标分析\][\s\S]*<\/loopx-context>/);
+    assert.match(rawPrompt, /<loopx-context kind="forks">[\s\S]*\[写代码\][\s\S]*<\/loopx-context>/);
     assert.equal(askedText(rawPrompt), '主线继续');
     assert.equal(h.store.getThread(root.id)!.preview, '主线继续');
 
@@ -169,7 +169,7 @@ test('grouped fork keeps same cwd, supports optional firstMessage and forkTag, a
     await h.manager.startTurn(light.id, { text: '只聊轻量新话题', fromUser: true });
     await h.idle(light.id);
     const lightTurn = h.store.listEventsOfType(light.id, 'turn.started').at(-1)!;
-    assert.match(String(lightTurn.data.text), /<loochat-forks>[\s\S]*主线重构[\s\S]*<\/loochat-forks>/);
+    assert.match(String(lightTurn.data.text), /<loopx-context kind="forks">[\s\S]*主线重构[\s\S]*<\/loopx-context>/);
     const lightReadsRoot = (await h.manager.references.command(light.id, { op: 'history', target: root.id, userInputs: true })) as any;
     assert.ok(Array.isArray(lightReadsRoot.inputs) && lightReadsRoot.inputs.some((i: any) => String(i.text).includes('主线架构方案')));
 
@@ -196,7 +196,7 @@ test('grouped fork keeps same cwd, supports optional firstMessage and forkTag, a
     assert.equal(cross.model, null);
     await h.idle(cross.id);
     const crossTurn = h.store.listEventsOfType(cross.id, 'turn.started').at(-1)!;
-    assert.match(String(crossTurn.data.text), /<loochat-forks>[\s\S]*主线重构[\s\S]*<\/loochat-forks>/);
+    assert.match(String(crossTurn.data.text), /<loopx-context kind="forks">[\s\S]*主线重构[\s\S]*<\/loopx-context>/);
     const crossReadsRoot = (await h.manager.references.command(cross.id, { op: 'history', target: root.id, userInputs: true })) as any;
     assert.ok(Array.isArray(crossReadsRoot.inputs) && crossReadsRoot.inputs.some((i: any) => String(i.text).includes('主线架构方案')));
   } finally {
@@ -244,7 +244,7 @@ test('lightweight fork succeeds while the source thread is running (including be
     assert.equal(h.manager.getThread(root.id).status, 'running');
 
     const bgTurn = h.store.listEventsOfType(bg.id, 'turn.started').at(-1)!;
-    assert.match(String(bgTurn.data.text), /<loochat-forks>[\s\S]*运行中主线[\s\S]*运行中[\s\S]*<\/loochat-forks>/);
+    assert.match(String(bgTurn.data.text), /<loopx-context kind="forks">[\s\S]*运行中主线[\s\S]*运行中[\s\S]*<\/loopx-context>/);
     const bgReadsRoot = (await h.manager.references.command(bg.id, { op: 'history', target: root.id, userInputs: true })) as any;
     assert.ok(Array.isArray(bgReadsRoot.inputs) && bgReadsRoot.inputs.some((i: any) => String(i.text).includes('正在执行长任务')));
 
@@ -301,27 +301,27 @@ test('lightweight fork supports cross-agent continuation with 0-token Arm 2 anch
     const starts = h.store.listEventsOfType(cont.id, 'turn.started');
     assert.equal(starts.length, 1);
     const rawPrompt = String(starts[0].data.text);
-    // Prompt carries 0-token Arm 2 paired last-3-turns Q&A anchor + paired `loochat history --turns 6` pointer.
-    assert.match(rawPrompt, /<loochat-fork-anchor>/);
+    // Prompt carries 0-token Arm 2 paired last-3-turns Q&A anchor + paired `loopx-context history --turns 6` pointer.
+    assert.match(rawPrompt, /<loopx-context kind="fork-anchor">/);
     assert.match(rawPrompt, /共 4 轮/);
     assert.doesNotMatch(rawPrompt, /第1轮问题/, 'anchor keeps only the last 3 turns');
     assert.match(rawPrompt, /第2轮方案A与C/);
     assert.match(rawPrompt, /第3轮确认约束/);
     assert.match(rawPrompt, /第4轮最后进度/);
     assert.match(rawPrompt, /hi there 第4轮最后进度/, 'anchor includes paired assistant answers');
-    assert.match(rawPrompt, new RegExp(`loochat history ${root.id} --turns 6`));
-    // <loochat-forks> also points to paired --turns 6 rather than --user-inputs alone.
-    assert.match(rawPrompt, /<loochat-forks>[\s\S]*--turns 6[\s\S]*<\/loochat-forks>/);
-    // Visible displayText & preview never leak <loochat-fork-anchor>.
+    assert.match(rawPrompt, new RegExp(`loopx-context history ${root.id} --turns 6`));
+    // <loopx-context kind="forks"> also points to paired --turns 6 rather than --user-inputs alone.
+    assert.match(rawPrompt, /<loopx-context kind="forks">[\s\S]*--turns 6[\s\S]*<\/loopx-context>/);
+    // Visible displayText & preview never leak <loopx-context kind="fork-anchor">.
     assert.equal(askedText(rawPrompt), '接着上面的事情继续做');
     assert.equal(String(starts[0].data.displayText ?? ''), '接着上面的事情继续做');
     assert.equal(h.store.getThread(cont.id)!.preview, '接着上面的事情继续做');
 
-    // Turn 2 on the same lightweight fork must NOT re-inject <loochat-fork-anchor>.
+    // Turn 2 on the same lightweight fork must NOT re-inject <loopx-context kind="fork-anchor">.
     await h.manager.startTurn(cont.id, { text: '第二轮追问', fromUser: true });
     await h.idle(cont.id);
     const turn2Prompt = String(h.store.listEventsOfType(cont.id, 'turn.started').at(-1)!.data.text);
-    assert.doesNotMatch(turn2Prompt, /<loochat-fork-anchor>/);
+    assert.doesNotMatch(turn2Prompt, /<loopx-context kind="fork-anchor">/);
 
     // Cross-agent lightweight fork can still read parent history on demand.
     const historyRead = (await h.manager.references.command(cont.id, { op: 'history', target: root.id, turns: 2 })) as any;
@@ -458,7 +458,7 @@ test('lightweight fork accepts images (with text or image-only), validates effor
     const withTextStart = h.store.listEventsOfType(withText.id, 'turn.started')[0];
     assert.ok(withTextStart);
     assert.equal(Array.isArray(withTextStart.data.images) && withTextStart.data.images.length, 1);
-    assert.match(String(withTextStart.data.text), /<loochat-fork-anchor>/);
+    assert.match(String(withTextStart.data.text), /<loopx-context kind="fork-anchor">/);
     assert.equal(String(withTextStart.data.displayText ?? ''), '结合这张图继续定位');
 
     const imageOnlyRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
@@ -475,7 +475,7 @@ test('lightweight fork accepts images (with text or image-only), validates effor
     const imageOnlyStart = h.store.listEventsOfType(imageOnly.id, 'turn.started')[0];
     assert.ok(imageOnlyStart);
     assert.equal(Array.isArray(imageOnlyStart.data.images) && imageOnlyStart.data.images.length, 1);
-    assert.match(String(imageOnlyStart.data.text), /<loochat-fork-anchor>/);
+    assert.match(String(imageOnlyStart.data.text), /<loopx-context kind="fork-anchor">/);
     assert.match(String(imageOnlyStart.data.text), /主线先排查接口/);
     assert.equal(String(imageOnlyStart.data.displayText ?? ''), '');
 

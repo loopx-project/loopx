@@ -103,7 +103,7 @@ def test_feedback_checkpoint_reaches_next_actual_experiment(
     assert not (runtime / "goals" / fixture.GOAL_ID / "runs/index.jsonl").exists()
     if preexisting_feedback:
         guidance = writeback["precondition"]
-        assert "not this Turn's progress; use them to advance the task first" in guidance
+        assert "prior-feedback readback" in guidance and "advance work before claiming progress" in guidance
         repeated = run_probe(command=[sys.executable, str(validator)], candidate_files=[route],
             output=project / "prior-recheck.json", input_revision="graph-v1", planned_method_id="retained-route",
             executed_method_id="retained-route", evidence_ref="probe:prior-recheck", limit_seconds=10)

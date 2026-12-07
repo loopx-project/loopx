@@ -14,8 +14,8 @@
 
 ## 🚀 1. 快速启动与访问
 
-先按[安装指南](installing-loopx.md)准备 LoopX、Python 3.11+ 和 Node.js 22.22.3+
-（推荐 24 LTS）。普通使用不需要克隆源码或启动前端开发服务器。
+先按[安装指南](installing-loopx.md)准备 LoopX、Python 3.11+ 和 Node.js 24.21.0+
+（24 LTS）。普通使用不需要克隆源码或启动前端开发服务器。
 在你要使用的项目目录打开终端，执行：
 
 ```bash
@@ -784,6 +784,14 @@ Async inbox 不要求活跃 Turn，适合后台 Agent 稍后处理。发送一�
 ```bash
 loopx lark-inbox drain --goal-id <goal-id> --agent-id <agent-id>
 ```
+
+查询一条群材料的处置结果，可在「Goal 设置 → 能力 → 飞书事件收件箱 → 查询消息处置」选择收件箱并输入原消息 ID。命令行也可读取同一份回执。
+
+```bash
+loopx lark-inbox material-read --goal-id <goal-id> --agent-id <agent-id> --message-id <message-id>
+```
+
+已提交的回执会显示处置类型和引用。多个信源收录了同一 ID 时，用 `--route-key <route>` 指定来源。
 
 要停用该 Goal 的话题入站，在 Connections 中选择 **Disconnect**。断开只移除这个
 Goal 的 Topic 路由，不删除 Goal、Agent Session、历史 Todo 或其他 Goal 的连接。

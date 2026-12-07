@@ -1,8 +1,8 @@
-"""Read-only usage evidence bound to a native Codex exec Turn."""
+"""Read-only usage evidence for one native Codex exec resume."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -67,42 +67,6 @@ def _revision(stamp: os.stat_result) -> tuple[int, int, int]:
     return stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
 
 
-def _native_home(project: Path) -> Path:
-    return (project / Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()).resolve()
-
-
-def read_fresh_codex_usage(
-    project: Path, session_id: str, prompt: str, terminal: Mapping[str, int],
-) -> dict[str, Any] | None:
-    """Recover the model from the just-started session's single verified Turn."""
-    try:
-        path = indexed_active_codex_rollout(_native_home(project), session_id)
-        if path is None:
-            return None
-        with os.fdopen(open_regular_capture(path), "rb") as stream:
-            stamp = os.fstat(stream.fileno())
-            if not 0 < stamp.st_size <= MAX_REQUEST_BYTES:
-                return None
-            header = json.loads(stream.readline(stamp.st_size))
-            meta = header.get("payload") if isinstance(header, dict) else None
-            if (not isinstance(meta, dict) or header.get("type") != "session_meta"
-                    or meta.get("id") != session_id or meta.get("source") != "exec"
-                    or not isinstance(cwd := meta.get("cwd"), str) or Path(cwd).resolve() != project.resolve()):
-                return None
-            remaining = stamp.st_size - stream.tell()
-            raw = stream.read(remaining + 1)
-            latest = path.lstat()
-            if (len(raw) != remaining or (latest.st_dev, latest.st_ino) != (stamp.st_dev, stamp.st_ino)
-                    or _revision(latest) != _revision(stamp)):
-                return None
-        usage = _attempt_usage(raw, session_id, prompt, terminal)
-        if usage is None or any(usage[key] != terminal[key] for key in _COUNTER_FIELDS):
-            return None
-        return usage
-    except (OSError, ValueError, RuntimeError):
-        return None
-
-
 @dataclass(frozen=True)
 class CodexResumeUsageCapture:
     home: Path
@@ -117,7 +81,7 @@ class CodexResumeUsageCapture:
         cls, project: Path, session_id: str, *, home: Path | None = None,
     ) -> CodexResumeUsageCapture | None:
         try:
-            home = _native_home(project) if home is None else home.resolve()
+            home = (home or project / Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()).resolve()
             path = indexed_active_codex_rollout(home, session_id)
             if path is None:
                 return None
@@ -147,33 +111,61 @@ class CodexResumeUsageCapture:
             return raw
 
     def read_attempt(
-        self, prompt: str, terminal: Mapping[str, int], *, model: str | None = None,
-        expected_turn_id: str | None = None,
+        self, prompt: str, terminal: Mapping[str, Any], *,
+        model: str | None = None, expected_turn_id: str | None = None,
     ) -> dict[str, Any] | None:
         try:
-            return _attempt_usage(self._read_append(), self.session_id, prompt, terminal,
-                                  model=model, expected_turn_id=expected_turn_id)
+            selected_model = model if model is not None else terminal.get("model")
+            turns = _one_completed_turn(self._read_append(), prompt, selected_model)
+            if turns is None or "cache_tokens" not in terminal:
+                return None
+            turn_id, root_id, observed_model, requests, token_counts, compacted_count, stream_events = turns
+            if expected_turn_id is not None and (expected_turn_id != turn_id or not token_counts):
+                return None
+            counters = _reconcile_requests(
+                requests, session=self.session_id, turn_id=turn_id, root_id=root_id,
+                terminal={key: terminal[key] for key in _COUNTER_FIELDS},
+                token_counts=token_counts,
+                compacted_count=compacted_count,
+                stream_events=stream_events,
+                require_distinct_checkpoints=expected_turn_id is not None,
+            )
+            return {**counters, "model": observed_model} if counters is not None else None
         except (OSError, ValueError, RuntimeError):
             return None
 
 
-def _attempt_usage(
-    raw: bytes, session: str, prompt: str, terminal: Mapping[str, int], *, model: str | None = None,
-    expected_turn_id: str | None = None,
-) -> dict[str, Any] | None:
-    require_response_checkpoints = expected_turn_id is not None
-    turn = _one_completed_turn(raw, prompt, model, read_response_checkpoints=require_response_checkpoints)
-    if turn is None or "cache_tokens" not in terminal:
-        return None
-    turn_id, root_id, observed_model, observations = turn
-    if expected_turn_id is not None and turn_id != expected_turn_id:
-        return None
-    counters = _reconcile_requests(
-        observations, session=session, turn_id=turn_id, root_id=root_id,
-        terminal={key: terminal[key] for key in _COUNTER_FIELDS},
-        require_response_checkpoints=require_response_checkpoints,
-    )
-    return {**counters, "model": observed_model} if counters is not None else None
+@dataclass
+class CodexAppAttemptUsage:
+    """Keep legacy App Server observation bound to this native Turn."""
+
+    capture: CodexResumeUsageCapture
+    observer: Callable[[Mapping[str, Any]], None]
+    model: str | None
+    terminal: dict[str, int] | None = None
+
+    @classmethod
+    def open(
+        cls, workspace: Path, thread_id: str, home: Path | None,
+        observer: Callable[[Mapping[str, Any]], None] | None,
+        *, text_only: bool, model: str | None,
+    ) -> CodexAppAttemptUsage | None:
+        if observer is None or home is None or not text_only:
+            return None
+        capture = CodexResumeUsageCapture.before_launch(workspace, thread_id, home=home)
+        return cls(capture, observer, model) if capture is not None else None
+
+    def update(self, params: object, *, same_turn: bool) -> None:
+        if same_turn:
+            self.terminal = codex_app_thread_usage(params)
+
+    def finish(self, *, prompt: str, turn_id: str, completed: bool) -> None:
+        if completed and self.terminal is not None:
+            measured = self.capture.read_attempt(
+                prompt, self.terminal, model=self.model, expected_turn_id=turn_id,
+            )
+            if measured is not None:
+                self.observer(measured)
 
 
 def _prompt_matches(payload: Mapping[str, Any], prompt: str) -> bool:
@@ -188,11 +180,149 @@ def _prompt_matches(payload: Mapping[str, Any], prompt: str) -> bool:
     )
 
 
+def _token_count_pair(payload: Mapping[str, Any]) -> tuple[dict[str, int], dict[str, int]] | None:
+    info = payload.get("info")
+    if not isinstance(info, Mapping):
+        return None
+    total = codex_usage_counts(info.get("total_token_usage"))
+    last = codex_usage_counts(info.get("last_token_usage"))
+    if (
+        total is None
+        or last is None
+        or "cache_tokens" not in total
+        or "cache_tokens" not in last
+        or any(total[key] < last[key] for key in _COUNTER_FIELDS)
+    ):
+        return None
+    return total, last
+
+
+def _reconcile_token_counts(
+    token_counts: list[tuple[dict[str, int], dict[str, int]]],
+    *,
+    terminal: dict[str, int],
+) -> dict[str, int] | None:
+    """Verify monotonic native token_count notifications and return pre-turn baseline."""
+    first_total, first_last = token_counts[0]
+    before = {key: first_total[key] - first_last[key] for key in _COUNTER_FIELDS}
+    prev_total, prev_last = first_total, first_last
+    for cur_total, cur_last in token_counts[1:]:
+        if (cur_total, cur_last) == (prev_total, prev_last):
+            continue
+        if all(cur_last[key] == 0 for key in _COUNTER_FIELDS) and cur_total == prev_total:
+            prev_total, prev_last = cur_total, cur_last
+            continue
+        if {key: prev_total[key] + cur_last[key] for key in _COUNTER_FIELDS} == cur_total:
+            prev_total, prev_last = cur_total, cur_last
+            continue
+        return None
+    return before if prev_total == terminal else None
+
+
+def _latest_record_matches_request(
+    latest_rec: object,
+    request_row: Mapping[str, Any],
+    *,
+    own: dict[str, int],
+    cumulative: dict[str, int],
+    observed_thread: dict[str, int],
+) -> bool:
+    if not isinstance(latest_rec, Mapping):
+        return False
+    for id_field in ("response_id", "session_id", "thread_id", "turn_id", "root_turn_id"):
+        if id_field in latest_rec and latest_rec[id_field] != request_row.get(id_field):
+            return False
+    for counter_field, expected in (
+        ("usage", own),
+        ("turn_token_usage", cumulative),
+        ("thread_token_usage", observed_thread),
+    ):
+        if counter_field in latest_rec:
+            observed = codex_usage_counts(latest_rec[counter_field])
+            if observed is None or "cache_tokens" not in observed or observed != expected:
+                return False
+    return True
+
+
+def _reconcile_stream_attribution(
+    stream_events: list[tuple[str, Any]], *, require_distinct_checkpoints: bool,
+) -> dict[str, int] | None:
+    """Pair every unique request 1-to-1 with either an ordinary token_count delta or a compacted record."""
+    seen_responses: set[str] = set()
+    pending_request: tuple[str, dict[str, int], dict[str, int], dict[str, int], Mapping[str, Any]] | None = None
+    prev_tc: tuple[dict[str, int], dict[str, int]] | None = None
+    compaction_total = dict.fromkeys(_COUNTER_FIELDS, 0)
+    for kind, value in stream_events:
+        if kind == "request":
+            response_id = str(value["response_id"])
+            if response_id in seen_responses:
+                continue
+            seen_responses.add(response_id)
+            if pending_request is not None:
+                return None
+            own = codex_usage_counts(value.get("usage"))
+            cumulative = codex_usage_counts(value.get("turn_token_usage"))
+            observed_thread = codex_usage_counts(value.get("thread_token_usage"))
+            if (
+                own is None
+                or cumulative is None
+                or observed_thread is None
+                or any("cache_tokens" not in c for c in (own, cumulative, observed_thread))
+                or not (own["input_tokens"] or own["output_tokens"])
+            ):
+                return None
+            pending_request = (response_id, own, cumulative, observed_thread, value)
+        elif kind == "compacted":
+            if pending_request is None or not isinstance(value, Mapping):
+                return None
+            req_id, req_own, req_cum, req_thread, req_row = pending_request
+            comp_response_id = value.get("compaction_response_id")
+            if comp_response_id is not None and (
+                not isinstance(comp_response_id, str)
+                or not comp_response_id
+                or comp_response_id != req_id
+            ):
+                return None
+            latest_rec = value.get("latest_token_usage_record")
+            if latest_rec is not None and not _latest_record_matches_request(
+                latest_rec, req_row, own=req_own, cumulative=req_cum, observed_thread=req_thread
+            ):
+                return None
+            compaction_total = {key: compaction_total[key] + req_own[key] for key in _COUNTER_FIELDS}
+            pending_request = None
+        elif kind == "token_count":
+            tot, last = value
+            if prev_tc is not None and (tot, last) == prev_tc:
+                if require_distinct_checkpoints and any(last.values()):
+                    return None
+                continue
+            prev_tc = (tot, last)
+            if all(last[key] == 0 for key in _COUNTER_FIELDS):
+                continue
+            if pending_request is None or pending_request[1] != last:
+                return None
+            pending_request = None
+        else:
+            return None
+    return compaction_total if pending_request is None else None
+
+
 def _one_completed_turn(
-    raw: bytes, prompt: str, model: str | None, *, read_response_checkpoints: bool,
-) -> tuple[str, str, str, list[tuple[str, dict[str, Any]]]] | None:
+    raw: bytes, prompt: str, model: str | None,
+) -> tuple[
+    str,
+    str,
+    str,
+    list[dict[str, Any]],
+    list[tuple[dict[str, int], dict[str, int]]],
+    int,
+    list[tuple[str, Any]],
+] | None:
     marks = []
-    observations = []
+    requests = []
+    token_counts: list[tuple[dict[str, int], dict[str, int]]] = []
+    stream_events: list[tuple[str, Any]] = []
+    compacted_count = 0
     matching_inputs = 0
     observed_model: str | None = None
     with BytesIO(raw) as stream:
@@ -207,11 +337,23 @@ def _one_completed_turn(
             if record_type == "token_usage_record":
                 if len(marks) != 1:
                     return None
-                observations.append(("token_usage_record", payload))
+                requests.append(payload)
+                stream_events.append(("request", payload))
+            if record_type == "compacted":
+                if len(marks) != 1:
+                    return None
+                compacted_count += 1
+                stream_events.append(("compacted", payload))
+            if record_type == "event_msg" and payload.get("type") == "token_count":
+                if len(marks) != 1:
+                    return None
+                pair = _token_count_pair(payload)
+                if pair is None:
+                    return None
+                token_counts.append(pair)
+                stream_events.append(("token_count", pair))
             if len(marks) != 1:
                 continue
-            if read_response_checkpoints and record_type == "event_msg" and payload.get("type") == "token_count":
-                observations.append(("token_count", payload))
             if record_type == "response_item" and _prompt_matches(payload, prompt):
                 matching_inputs += 1
             elif record_type == "turn_context":
@@ -231,29 +373,26 @@ def _one_completed_turn(
             or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
             or end.get("error")):
         return None
-    return turn_id, root_id, observed_model, observations
+    return turn_id, root_id, observed_model, requests, token_counts, compacted_count, stream_events
 
 
 def _reconcile_requests(
-    observations: list[tuple[str, dict[str, Any]]], *, session: str, turn_id: str, root_id: str,
-    terminal: dict[str, int], require_response_checkpoints: bool,
+    requests: list[dict[str, Any]],
+    *,
+    session: str,
+    turn_id: str,
+    root_id: str,
+    terminal: dict[str, int],
+    token_counts: list[tuple[dict[str, int], dict[str, int]]] | None = None,
+    compacted_count: int = 0,
+    stream_events: list[tuple[str, Any]] | None = None,
+    require_distinct_checkpoints: bool = False,
 ) -> dict[str, int] | None:
     seen: dict[str, tuple[dict[str, int], ...]] = {}
     total = dict.fromkeys(_COUNTER_FIELDS, 0)
     thread: dict[str, int] | None = None
-    last_usage: dict[str, int] | None = None
-    checkpointed_responses = 0
-    for kind, row in observations:
-        if kind == "token_count":
-            # The App host can emit a cumulative snapshot after a response
-            # without usage. A repeated total alone cannot account for it.
-            info = row.get("info")
-            if (len(seen) != checkpointed_responses + 1 or not isinstance(info, Mapping)
-                    or codex_usage_counts(info.get("total_token_usage")) != thread
-                    or codex_usage_counts(info.get("last_token_usage")) != last_usage):
-                return None
-            checkpointed_responses = len(seen)
-            continue
+    thread_before: dict[str, int] | None = None
+    for row in requests:
         response = row.get("response_id")
         if (
             not isinstance(response, str) or not response
@@ -273,6 +412,8 @@ def _reconcile_requests(
             if seen[response] != measurement:
                 return None
             continue
+        if thread_before is None:
+            thread_before = {key: observed_thread[key] - own[key] for key in _COUNTER_FIELDS}
         total = {key: total[key] + own[key] for key in _COUNTER_FIELDS}
         if cumulative != total or any(observed_thread[key] < total[key] for key in _COUNTER_FIELDS):
             return None
@@ -280,9 +421,26 @@ def _reconcile_requests(
             return None
         seen[response] = measurement
         thread = observed_thread
-        last_usage = own
-    if require_response_checkpoints and checkpointed_responses != len(seen):
+    if thread is None or thread_before is None or not (total["input_tokens"] or total["output_tokens"]):
         return None
-    if thread == terminal and (total["input_tokens"] or total["output_tokens"]):
+    if not token_counts:
+        return total if compacted_count == 0 and thread == terminal else None
+    tc_before = _reconcile_token_counts(token_counts, terminal=terminal)
+    if tc_before is None:
+        return None
+    prior_gap = {key: thread_before[key] - tc_before[key] for key in _COUNTER_FIELDS}
+    end_gap = {key: thread[key] - terminal[key] for key in _COUNTER_FIELDS}
+    if any(prior_gap[key] < 0 or end_gap[key] < 0 for key in _COUNTER_FIELDS):
+        return None
+    turn_compaction_delta = {key: end_gap[key] - prior_gap[key] for key in _COUNTER_FIELDS}
+    if compacted_count == 0:
+        if any(value != 0 for value in turn_compaction_delta.values()):
+            return None
+    if stream_events is not None:
+        compaction_total = _reconcile_stream_attribution(
+            stream_events, require_distinct_checkpoints=require_distinct_checkpoints,
+        )
+        if compaction_total is None or turn_compaction_delta != compaction_total:
+            return None
         return total
-    return None
+    return total if compacted_count == 0 else None

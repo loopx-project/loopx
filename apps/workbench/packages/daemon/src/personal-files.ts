@@ -8,23 +8,24 @@ import type { TodoNote, TodoRecord } from './store.js';
  * docs/personal-files-design.md). The database stays the source of truth: every add, change,
  * note write and removal also lands as `matters/<id>-<slug>/matter.md`, and a startup
  * `syncAll` reconciles the whole tree. Git keeps local file history (no remote), but only for
- * a repository LoopX initialized itself — proven by the .loochat/git-owned marker; a directory
+ * a repository LoopX initialized itself — proven by the .loopx-workbench/git-owned marker; a directory
  * inside someone else's worktree is never initialized and never committed, and the add is
  * scoped to LoopX's own paths. Nothing here may break the API: every failure is logged and
  * swallowed.
  */
 
 /** Commits as LoopX no matter how git is configured on the machine; never signs. */
-const GIT_IDENTITY = ['-c', 'user.name=LoopX', '-c', 'user.email=loochat@localhost', '-c', 'commit.gpgsign=false'];
+const GIT_IDENTITY = ['-c', 'user.name=LoopX', '-c', 'user.email=loopx-workbench@localhost', '-c', 'commit.gpgsign=false'];
 
 /** The only paths a routine mirror commit may touch: the mirrored files themselves, never a
  *  matter's artifacts (committed by commitArtifacts) and never something the person staged. */
 const OWNED_PATHS = ['matters/*/matter.md', 'AGENTS.md', 'profile.md', '.gitignore'];
 
-/** Marks a repository LoopX initialized itself; lives in the gitignored .loochat/. */
-const OWNERSHIP_MARKER = '.loochat/git-owned';
+/** Marks a repository LoopX initialized itself; lives in the gitignored .loopx-workbench/. */
+const OWNERSHIP_MARKER = '.loopx-workbench/git-owned';
+const LEGACY_OWNERSHIP_MARKER = '.loochat/git-owned';
 
-const GITIGNORE = '.loochat/\n.matter.md.tmp\n';
+const GITIGNORE = '.loopx-workbench/\n.loochat/\n.matter.md.tmp\n';
 
 const AGENTS_MD = `# Personal directory
 
@@ -36,14 +37,14 @@ For agents:
 
 - Read freely. A matter's state is in its \`matter.md\` frontmatter, its continuation note in
   the body.
-- Change matters only through the \`loochat todo\` command (see \`loochat todo --help\`). Never edit
+- Change matters only through the \`loopx-context todo\` command (see \`loopx-context todo --help\`). Never edit
   a matter's \`matter.md\` by hand: LoopX overwrites it from its database, and hand edits are
   lost. A matter's \`artifacts/\` is different — working material (drafts, agendas, one-pagers)
   that LoopX's proactive runs may write there.
 - \`profile.md\` is the person's own notes; do not rewrite it unless asked.
 
 说明（中文）：这是 LoopX 为人维护的私人目录；\`matters/\` 下每个事项的 \`matter.md\` 由 LoopX 从数据库
-镜像生成，事项只能用 \`loochat todo\` 命令修改，不要直接改 \`matter.md\`。事项的 \`artifacts/\` 是工作材料
+镜像生成，事项只能用 \`loopx-context todo\` 命令修改，不要直接改 \`matter.md\`。事项的 \`artifacts/\` 是工作材料
 （草稿、提纲、一页纸），LoopX 的主动准备会写进去；\`profile.md\` 由人自己写。
 `;
 
@@ -290,7 +291,7 @@ export class PersonalFiles {
 
   /**
    * Only a repository LoopX initialized itself is ever committed to: the marker in the
-   * gitignored .loochat/ proves it. A directory inside someone else's worktree is neither
+   * gitignored .loopx-workbench/ (or legacy .loochat/) proves it. A directory inside someone else's worktree is neither
    * initialized nor committed — the person's unrelated work must not be swept into LoopX's
    * commits under LoopX's name.
    */
@@ -300,7 +301,7 @@ export class PersonalFiles {
     try { toplevel = (await this.git(['rev-parse', '--show-toplevel'])).trim() || null; }
     catch { toplevel = null; }
     if (toplevel) {
-      this.gitOwned = real(toplevel) === real(root) && existsSync(join(root, OWNERSHIP_MARKER));
+      this.gitOwned = real(toplevel) === real(root) && (existsSync(join(root, OWNERSHIP_MARKER)) || existsSync(join(root, LEGACY_OWNERSHIP_MARKER)));
       if (!this.gitOwned && !this.foreignLogged) {
         this.foreignLogged = true;
         this.log(`git repository at ${toplevel} was not created by LoopX; mirror files are written but never committed`, '' );
@@ -309,7 +310,7 @@ export class PersonalFiles {
     }
     try {
       await this.git(['init', '--quiet']);
-      mkdirSync(join(root, '.loochat'), { recursive: true });
+      mkdirSync(join(root, '.loopx-workbench'), { recursive: true });
       writeFileSync(join(root, OWNERSHIP_MARKER), '');
       this.gitOwned = true;
     } catch (error) {

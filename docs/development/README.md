@@ -215,19 +215,22 @@ import the detailed procedures: read their linked owner when its task applies.
 
 Codex's default `project_doc_max_bytes` is 32 KiB across discovered instructions,
 and Antigravity caps individual rule files (`AGENTS.md`) at 24,000 bytes (24 KB).
-The root regression checks that `AGENTS.md` fits within the stricter 24,000-byte
-per-file host cap as well as the 32 KiB discovery budget, while ancestor
-instructions, nested files and user overrides still require a host-specific
-loading check. Claude's import/discovery settings have different semantics;
-neither cap is a universal Claude limit. Inspect actual startup context after
-changing the entry or its alias, and distinguish assembled text from model
-compliance and live effects. Existing sessions may retain an older copy.
+The delivery test verifies that every tracked `AGENTS.md` / `AGENTS.override.md`
+fits within the 24,000-byte per-file cap, and that every root-to-nested
+instruction chain leaves at least 4 KiB of headroom inside Codex's 32 KiB
+discovery budget for host/user instructions. Ancestor instructions outside
+the repository and user overrides still require a host-specific loading check.
+Claude's import/discovery settings have different semantics; neither cap is a
+universal Claude limit. Inspect actual startup context after changing the entry
+or its alias, and distinguish assembled text from model compliance and live
+effects. Existing sessions may retain an older copy.
 
 Run `uv run --extra test python -m pytest -q tests/test_repository_instruction_delivery.py`
-for root size, shared import, local routes and existing inbound anchors. Review
-a moved obligation clause by clause: owner, modality, scope, order, exceptions,
-evidence provenance, continuation and stop conditions. Keep operational rules in their existing
-owners rather than adding another parallel policy collection.
+for per-file and combined budgets, shared import, duplicate-free local routes,
+whole-repository inbound anchors, and always-on obligation retention. Review a
+moved obligation clause by clause: owner, modality, scope, order, exceptions,
+evidence provenance, continuation and stop conditions. Keep operational rules in
+their existing owners rather than adding another parallel policy collection.
 
 Design sources and the disposition of the earlier proposal are recorded in
 [the instruction/skill/prompt study](../research/2026-10-17-agent-instruction-skill-prompt-guidance.md).

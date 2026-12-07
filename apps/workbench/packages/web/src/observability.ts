@@ -49,9 +49,17 @@ export function chartLines(series: UsageSeries, agents: Array<Pick<AgentInfo, 'i
   }
   return lines;
 }
+export interface AgentUpdateDiagnostic {
+  status: 'available' | 'current' | 'unavailable';
+  installed?: string;
+  latest?: string;
+  channel?: string;
+  source?: string;
+  reason?: string;
+}
 export interface AgentDiagnostic {
   agent: string; label: string; state: string; message: string; checkedAt: string;
-  version?: string | null; protocol?: string | null; models: ModelOption[]; capabilities: AgentInfo['capabilities'];
+  version?: string | null; protocol?: string | null; update?: AgentUpdateDiagnostic; models: ModelOption[]; capabilities: AgentInfo['capabilities'];
 }
 export const numberLabel = (n: number | null | undefined): string => n == null ? t('common.unknown') : formatNumber(n, { maximumFractionDigits: 0 });
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 3 });

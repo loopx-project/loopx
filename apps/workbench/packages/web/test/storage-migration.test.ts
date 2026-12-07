@@ -34,3 +34,22 @@ test('keys from before the rename carry over once, without overwriting or removi
   migrateStorage(storage);
   assert.equal(storage.getItem('calli.token'), null, 'a key removed since does not come back');
 });
+
+test('loochat.* and loochat-* keys carry over once to loopx-workbench.*, without overwriting or removing anything', () => {
+  const storage = memory({
+    'calli.storageMigrated': '1',
+    'loochat.notify.browser': '1',
+    'loochat-draft': 'hello',
+    'loochat.locale': 'en',
+    'loopx-workbench.locale': 'zh',
+  });
+  migrateStorage(storage);
+  assert.equal(storage.getItem('loopx-workbench.notify.browser'), '1');
+  assert.equal(storage.getItem('loopx-workbench-draft'), 'hello');
+  assert.equal(storage.getItem('loopx-workbench.locale'), 'zh', 'an existing loopx-workbench value wins');
+  assert.equal(storage.getItem('loochat.notify.browser'), '1', 'old keys stay for rollback');
+
+  storage.removeItem('loopx-workbench.notify.browser');
+  migrateStorage(storage);
+  assert.equal(storage.getItem('loopx-workbench.notify.browser'), null, 'a key removed since does not come back');
+});

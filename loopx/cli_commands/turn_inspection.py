@@ -40,6 +40,25 @@ def handle_turn_journal_inspection(
     )
 
     try:
+        identity = (args.goal_id, args.agent_id, args.turn_key)
+        session_id = args.match_codex_controller_session
+        discover = all(value is None for value in identity)
+        if discover:
+            from ..control_plane.turn_driver.journal_store import find_controller_turn
+
+            if not session_id or not session_id.strip() or args.retry_failed_turn or args.watch:
+                raise ValueError("Specify the original Turn, or read it by exact Controller session")
+            original = find_controller_turn(session_id)
+            if original is None:
+                print_payload(
+                    {"ok": True, "schema_version": LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION, "controller_turn": None,
+                     "effects": []},
+                    output_format(args), lambda _payload: "No managed Controller Turn was found.",
+                )
+                return 0
+            args.goal_id, args.agent_id, args.turn_key = (original[key] for key in ("goal_id", "agent_id", "turn_key"))
+        elif not all(identity):
+            raise ValueError("Goal, Agent and Turn key must be specified together")
         registry_path, runtime_root_arg = resolve_goal_command_source(
             registry_path, runtime_root_arg, args.goal_id,
         )
@@ -47,6 +66,11 @@ def handle_turn_journal_inspection(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
+        attachment = {}
+        if session_id is not None:
+            if not session_id.strip() or args.retry_failed_turn:
+                raise ValueError("Controller attachment requires an exact session and ordinary readback")
+            attachment["controller_attachment"] = (registry_path, session_id)
         contract_fields = {}
         scope = "todo"
         session_host = "codex-cli"
@@ -76,7 +100,7 @@ def handle_turn_journal_inspection(
                 )
                 return 1
 
-            previous: tuple[str, tuple[str, ...]] | None = None
+            previous: dict[str, object] | None = None
             try:
                 while True:
                     payload = inspect_loopx_turn_journal(
@@ -84,6 +108,7 @@ def handle_turn_journal_inspection(
                         goal_id=args.goal_id,
                         agent_id=args.agent_id,
                         turn_key=args.turn_key,
+                        **attachment,
                         retry_failed=bool(args.retry_failed_turn),
                         require_decision_capture=True,
                         session_binding_resolver=(
@@ -119,17 +144,19 @@ def handle_turn_journal_inspection(
                         if isinstance(phases, list)
                         else []
                     )
-                    snapshot = (status, tuple(completed_phases))
-                    if snapshot != previous:
-                        event: dict[str, object] = {
-                            "schema_version": TURN_PROGRESS_EVENT_SCHEMA_VERSION,
-                            "goal_id": args.goal_id,
-                            "agent_id": args.agent_id,
-                            "turn_key": args.turn_key,
-                            "journal_status": status,
-                            "completed_phases": completed_phases,
-                            "effects": [],
-                        }
+                    event: dict[str, object] = {
+                        "schema_version": TURN_PROGRESS_EVENT_SCHEMA_VERSION,
+                        "goal_id": args.goal_id,
+                        "agent_id": args.agent_id,
+                        "turn_key": args.turn_key,
+                        "journal_status": status,
+                        "completed_phases": completed_phases,
+                        "effects": [],
+                    }
+                    role_preview = payload.get("codex_role_preview")
+                    if isinstance(role_preview, dict):
+                        event["codex_role_preview"] = role_preview
+                    if event != previous:
                         if fmt == "json":
                             print(
                                 json.dumps(
@@ -148,7 +175,7 @@ def handle_turn_journal_inspection(
                                 render_loopx_turn_journal_progress_markdown(event),
                                 flush=True,
                             )
-                        previous = snapshot
+                        previous = event
                     if status in _TERMINAL_TURN_STATUSES:
                         return 0
                     time.sleep(interval)
@@ -160,6 +187,7 @@ def handle_turn_journal_inspection(
             goal_id=args.goal_id,
             agent_id=args.agent_id,
             turn_key=args.turn_key,
+            **attachment,
             retry_failed=bool(args.retry_failed_turn),
             require_decision_capture=True,
             session_binding_resolver=(
@@ -172,6 +200,8 @@ def handle_turn_journal_inspection(
                 )
             ),
         )
+        if discover:
+            payload["controller_turn"] = original
     except Exception as exc:  # noqa: BLE001 - typed CLI failure boundary
         payload = {
             "ok": False,

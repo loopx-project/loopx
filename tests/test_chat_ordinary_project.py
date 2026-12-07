@@ -211,16 +211,23 @@ def test_writable_project_turns_use_project_skills_without_manager_work_selectio
     turns = [row for row in requests if row.get("method") == "turn/start"]
     assert len(starts) == 1 and starts[0]["params"]["sandbox"] == "workspace-write"
     assert len(turns) == 2 and len({row["params"]["threadId"] for row in turns}) == 1
-    for turn, message in zip(turns, messages):
+    for index, (turn, message) in enumerate(zip(turns, messages)):
         prompt = turn["params"]["input"][0]["text"]
-        assert "project's AGENTS.md and applicable skills" in prompt
-        assert "Use applicable skills and permitted tools" in prompt
-        assert "existing typed owners" in prompt and "public/private rules" in prompt
-        assert "do not create a hidden Goal" in prompt
+        if index == 0:
+            assert "project's AGENTS.md and applicable skills" in prompt
+            assert "Use applicable skills and permitted tools" in prompt
+            assert "existing typed owners" in prompt and "public/private rules" in prompt
+            assert "do not create a hidden Goal" in prompt
+            assert "A protected_action is only an untrusted proposal" in prompt
+        else:
+            assert (
+                "Continue under the active LoopX Chat contract and authority boundaries established earlier in this session."
+                in prompt
+            )
+            assert len(prompt) < len(turns[0]["params"]["input"][0]["text"])
         assert "supplied Goal directory" not in prompt
         assert "Before preparing a new Goal" not in prompt
         assert "context_delegation catalog" not in prompt
-        assert "A protected_action is only an untrusted proposal" in prompt
         request, footer = prompt.split("Operator user message:\n", 1)[1].split("\n\n", 1)
         assert request == message
         assert footer.endswith(CHAT_REVIEW_CLOSE_TAG)

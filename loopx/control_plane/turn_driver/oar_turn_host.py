@@ -1,0 +1,367 @@
+"""Generic OAR-backed Turn host for ``loopx turn run-once --host oar``.
+
+Routes any of LoopX's 16 OAR built-in runtimes (``pi``, ``opencode``,
+``antigravity``, ``kimi``, ``qwen``, ``claude``, ``grok``, ``factory``,
+``devin``, ``codebuddy``, ``qoder``, ``bottega``, ``cursor``, ``pi-durable``,
+``codex``, ``dsh``, plus test-only ``scripted``) through the shared persistent
+``OarSessionHost`` while preserving LoopX's Goal admission, launch fence,
+periodic ``require_running()`` abort watcher, structured result parsing, and
+typed failure taxonomy.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from contextlib import nullcontext
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from ...hosts.capabilities import NativeSessionFile
+from ...hosts.oar_deadline import OarTurnDeadline
+from ...hosts.oar_client import (
+    OarHostError,
+    OarSessionClient,
+    default_oar_client,
+    run_guarded_oar_turn,
+)
+from ..quota.turn_envelope import turn_host_lineage
+from ..goals.first_party_host_admission import (
+    FirstPartyHostGoalAdmission,
+    FirstPartyHostRuntimeRejected,
+)
+from .host_candidate import (
+    assert_turn_host_request_version,
+    build_result as build_host_result,
+    extract_turn_authority,
+    parse_model_json,
+    render_prompt,
+)
+from .codex_sessions import (
+    _select_codex_cli_session_snapshot,
+    _store_codex_cli_session,
+    codex_cli_session_binding,
+)
+from .execution_profile import OAR_TURN_RUNTIME_CHOICES as OAR_TURN_RUNTIME_CHOICES
+from .host_failure import BuiltInHostError, bind_recovery_native_session
+
+_OAR_RUNTIME_ALIASES: dict[str, str] = {
+    "codex-cli": "codex",
+    "claude-code": "claude",
+    "deepseek-harness": "dsh",
+    "opencode2": "opencode",
+    "agy": "antigravity",
+    "droid": "factory",
+    "qodercli": "qoder",
+    "pi_durable": "pi-durable",
+    "cursor-cli": "cursor",
+}
+
+_RUNNING_GOAL_CHECK_SECONDS = 1.0
+
+
+def normalize_oar_turn_runtime_id(raw: str, *, allow_scripted: bool = False) -> str:
+    token = str(raw or "").strip().lower()
+    if not token:
+        raise ValueError("--oar-runtime is required when --host oar is selected")
+    if token == "scripted" and allow_scripted:
+        return "scripted"
+    resolved = _OAR_RUNTIME_ALIASES.get(token, token)
+    if resolved not in OAR_TURN_RUNTIME_CHOICES:
+        raise ValueError(
+            f"Unsupported OAR runtime '{raw}'. Supported runtimes: {', '.join(OAR_TURN_RUNTIME_CHOICES)}"
+        )
+    return resolved
+
+
+def oar_turn_session_file(runtime_id: str) -> NativeSessionFile:
+    resolved = normalize_oar_turn_runtime_id(runtime_id, allow_scripted=True)
+    return NativeSessionFile(f".oar-{resolved}.json", profile_host="oar")
+
+
+def oar_turn_session_binding(
+    runtime_root: Path, *, runtime_id: str, work_contract: Mapping[str, Any],
+    goal_admission: FirstPartyHostGoalAdmission | None = None, read_only: bool = False,
+) -> dict[str, str] | None:
+    """Read OAR conversations through the existing identity and Goal lifetime owner."""
+    return codex_cli_session_binding(
+        runtime_root, work_contract=work_contract, host="oar",
+        goal_admission=goal_admission, session_file=oar_turn_session_file(runtime_id),
+        include_native_session_digest=True, read_only=read_only,
+    )
+
+
+def _require_oar_turn_completed(
+    prompt_result: Mapping[str, Any], runtime_id: str, native_session_id: str,
+) -> None:
+    run_kind = str(prompt_result.get("kind") or "")
+    raw_outcome = prompt_result.get("outcome")
+    outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+    outcome_kind = str(outcome.get("kind") or "")
+    if run_kind == "rejected":
+        reason = str(prompt_result.get("reason") or prompt_result.get("code") or "prompt rejected")
+        raise BuiltInHostError(
+            f"OAR runtime '{runtime_id}' rejected turn prompt: {reason}",
+            failure_kind="contract_rejected",
+        )
+    if run_kind == "interrupted" or outcome_kind in {"aborted", "interrupted"}:
+        timed_out = prompt_result.get("interrupted_by") == "timeout"
+        raise BuiltInHostError(
+            f"OAR runtime '{runtime_id}' turn was interrupted",
+            failure_kind="executor_timeout" if timed_out else "contract_rejected",
+            native_session_id=(native_session_id or None) if timed_out else None,
+        )
+    if outcome_kind == "failed":
+        raw_failure = prompt_result.get("loopx_failure")
+        failure_kind = (
+            str(raw_failure.get("failure_kind") or "unknown")
+            if isinstance(raw_failure, dict)
+            else "unknown"
+        )
+        raise BuiltInHostError(
+            str(outcome.get("reason") or f"OAR runtime '{runtime_id}' turn failed"),
+            failure_kind=failure_kind,
+        )
+    if run_kind != "ended" or outcome_kind != "completed":
+        raise BuiltInHostError(
+            f"OAR runtime '{runtime_id}' turn did not complete",
+            failure_kind="contract_rejected",
+        )
+
+
+def run_oar_turn_host(
+    request: Mapping[str, Any],
+    *,
+    runtime_id: str,
+    runtime_root: Path,
+    project: Path,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    executable_path: str | None = None,
+    permission_mode: str = "workspace_write",
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
+    oar_client: OarSessionClient | None = None,
+    oar_scripted_turns: list[dict[str, Any]] | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Execute one governed LoopX Turn on any OAR runtime via ``OarSessionHost``."""
+    assert_turn_host_request_version(request)
+    if timeout_seconds is not None and (not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
+        raise ValueError("OAR Turn execution deadline must be finite and positive")
+    deadline = OarTurnDeadline(timeout_seconds)
+    resolved_runtime = normalize_oar_turn_runtime_id(
+        runtime_id,
+        allow_scripted=(oar_client is not None),
+    )
+    if permission_mode not in {"read_only", "workspace_write", "unrestricted_explicit"}:
+        raise ValueError(f"Unsupported OAR turn permission_mode: {permission_mode}")
+
+    # Validate the original authority before launching a native process. The
+    # shared owner handles both complete v1 requests and historical envelopes.
+    authority = extract_turn_authority(request)
+    prompt_text = render_prompt(authority)
+    lineage = turn_host_lineage(request)
+    if not all(lineage.get(key) for key in ("goal_id", "agent_id", "todo_id")):
+        raise ValueError("OAR turn request has incomplete session lineage")
+    client = oar_client or default_oar_client()
+    plan = request.get("session") or {}
+    session_action = str(plan.get("action") or "start_new")
+    fresh = (plan.get("context_policy") or {}).get("mode") == "fresh"
+    if session_action not in {"start_new", "resume"}:
+        raise ValueError("OAR turn requires an admitted start_new or resume session")
+    session_file = oar_turn_session_file(resolved_runtime)
+    original, binding = _select_codex_cli_session_snapshot(
+        runtime_root, lineage=lineage, host="oar", session_file=session_file,
+        goal_admission=goal_admission, fresh=fresh,
+    )
+    if session_action == "start_new" and binding is not None:
+        raise BuiltInHostError("OAR session binding changed after planning", failure_kind="contract_rejected")
+    profile_digest = hashlib.sha256(json.dumps({
+        "runtime_id": resolved_runtime, "cwd": str(project.resolve()),
+        "executable": executable_path, "model": model, "effort": reasoning_effort,
+        "permission_mode": permission_mode,
+    }, sort_keys=True).encode()).hexdigest()
+    if session_action == "resume" and (
+        binding is None or binding.get("session_profile_digest") != profile_digest
+    ):
+        raise BuiltInHostError(
+            "OAR session binding is missing or its profile changed; select a fresh iteration",
+            failure_kind="session_missing" if binding is None else "contract_rejected",
+        )
+    resume_id = str(binding["session_id"]) if binding is not None else None
+    request = bind_recovery_native_session(request, resume_id)
+
+    if goal_admission is not None:
+        goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_open")
+
+    open_params: dict[str, object] = {
+        "runtimeId": resolved_runtime,
+        "cwd": str(project.resolve()),
+        "permissionMode": permission_mode,
+    }
+    if executable_path:
+        open_params["executablePath"] = executable_path
+    if model:
+        open_params["model"] = model
+    if reasoning_effort:
+        open_params["effort"] = reasoning_effort
+    if resume_id:
+        open_params["resume"] = resume_id
+    if oar_scripted_turns is not None:
+        open_params["scriptedTurns"] = oar_scripted_turns
+
+    launch_ctx = (
+        (lambda: goal_admission.launch_lifetime(operation=f"oar_{resolved_runtime}_turn_launch"))
+        if goal_admission is not None
+        else nullcontext
+    )
+
+    try:
+        with launch_ctx():
+            opened = deadline.open(client, open_params, startup_timeout=120.0)
+    except FirstPartyHostRuntimeRejected:
+        raise
+    except OarHostError as exc:
+        raise BuiltInHostError(
+            f"OAR runtime '{resolved_runtime}' failed to start session: {exc}",
+            failure_kind=exc.failure_kind or "contract_rejected",
+        ) from exc
+
+    session_key = str(opened["session_key"])
+    observed_id = opened.get("native_session_id")
+    native_session_id = observed_id if isinstance(observed_id, str) else ""
+
+    def store_session(native_id: str) -> None:
+        nonlocal original
+        if not native_id:
+            return
+
+        def commit() -> None:
+            nonlocal original
+            original = _store_codex_cli_session(
+                runtime_root, lineage=lineage, host="oar", session_id=native_id,
+                goal_ref=request.get("goal_ref"), session_profile_digest=profile_digest,
+                session_file=session_file, expected_document=original,
+            )
+
+        if goal_admission is None:
+            commit()
+        else:
+            goal_admission.accept_result(commit)
+
+    check_running_cb: Callable[[], None] | None = (
+        (lambda: goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_running"))
+        if goal_admission is not None
+        else None
+    )
+
+    try:
+        if resume_id and native_session_id != resume_id:
+            raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
+        store_session(native_session_id)
+        prompt: dict[str, object] = {"sessionKey": session_key, "input": prompt_text}
+        if isinstance(client, OarSessionClient):
+            prompt_result = client.run_guarded_turn(
+                session_key,
+                prompt,
+                deadline=deadline,
+                launch_guard=launch_ctx if goal_admission is not None else None,
+                check_running=check_running_cb,
+                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
+                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
+            )
+        else:
+            prompt_result = run_guarded_oar_turn(
+                client,
+                session_key,
+                prompt,
+                deadline=deadline,
+                launch_guard=launch_ctx if goal_admission is not None else None,
+                check_running=check_running_cb,
+                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
+                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
+            )
+    except FirstPartyHostRuntimeRejected:
+        raise
+    except OarHostError as exc:
+        raise BuiltInHostError(
+            f"OAR runtime '{resolved_runtime}' turn failed: {exc}",
+            failure_kind=exc.failure_kind or "unknown",
+            native_session_id=(native_session_id or None) if exc.failure_kind == "executor_timeout" else None,
+        ) from exc
+    finally:
+        try:
+            deadline.close(client, session_key)
+        except Exception:
+            pass
+
+    if goal_admission is not None:
+        goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_complete")
+
+    _require_oar_turn_completed(prompt_result, resolved_runtime, native_session_id)
+    final_id = prompt_result.get("native_session_id")
+    if final_id is not None and (not isinstance(final_id, str) or (native_session_id and final_id != native_session_id)):
+        raise BuiltInHostError("OAR native session identity changed during Turn", failure_kind="contract_rejected")
+    store_session(final_id or native_session_id)
+
+    raw_text = str(prompt_result.get("text") or "")
+    parsed = parse_model_json(raw_text)
+    result = build_host_result(
+        request,
+        parsed,
+        fallback_reason=(
+            f"OAR runtime '{resolved_runtime}' returned no typed JSON result; rerun or inspect the session."
+            if parsed is None
+            else ""
+        ),
+        host_name=f"OAR ({resolved_runtime})",
+    )
+    return result
+
+
+def build_oar_turn_host_runner(
+    args: Any,
+    *,
+    runtime_root: Path,
+    registry_path: Path,
+    project: Path,
+    goal_ref: Mapping[str, Any] | None = None,
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
+    current_launch_decision: Callable[[Path], Mapping[str, Any]] | None = None,
+) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
+    """Create a ``host_runner`` callable for ``loopx turn run-once --host oar``."""
+    raw_runtime = getattr(args, "oar_runtime", None) or ""
+    runtime_id = normalize_oar_turn_runtime_id(raw_runtime)
+    sandbox = str(getattr(args, "oar_sandbox", None) or "workspace-write")
+    permission_mode = "read_only" if sandbox == "read-only" else "workspace_write"
+    model = getattr(args, "oar_model", None)
+    reasoning_effort = getattr(args, "oar_reasoning_effort", None)
+    executable_path = getattr(args, "oar_executable", None)
+    timeout_seconds = getattr(args, "timeout_seconds", None)
+    admission = goal_admission
+    if admission is None and getattr(args, "goal_id", None):
+        admission = FirstPartyHostGoalAdmission.for_plan(
+            registry_path=registry_path,
+            goal_id=str(args.goal_id),
+            planned_goal_ref=goal_ref,
+            agent_id=getattr(args, "agent_id", None),
+        )
+    if admission is not None and current_launch_decision is not None:
+        admission = admission.with_launch_decision(current_launch_decision)
+
+    def _run(request: Mapping[str, Any]) -> dict[str, Any]:
+        return run_oar_turn_host(
+            request,
+            runtime_id=runtime_id,
+            runtime_root=runtime_root,
+            project=project,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            executable_path=executable_path,
+            permission_mode=permission_mode,
+            goal_admission=admission,
+            timeout_seconds=timeout_seconds,
+        )
+
+    return _run

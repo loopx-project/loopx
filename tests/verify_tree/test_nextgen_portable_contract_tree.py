@@ -1,0 +1,769 @@
+"""Next-generation rewrite-portable black-box VerifyTree contract suite.
+
+Exercises external public CLI contracts ONLY via subprocess invocations of
+`LOOPX_VERIFY_BIN` (defaulting to `[sys.executable, "-m", "loopx.cli"]`),
+inspecting public JSON stdout, exit codes, and durable workspace artifacts.
+
+Zero internal `loopx.*` imports, zero monkeypatches, and zero internal prose
+assertions so the exact suite can run unchanged against a next-gen rewrite
+(TypeScript, Rust, or Go).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _cli_executable() -> list[str]:
+    override = os.environ.get("LOOPX_VERIFY_BIN", "").strip()
+    if override:
+        parts = shlex.split(override)
+        if parts:
+            return parts
+    return [sys.executable, "-m", "loopx.cli"]
+
+
+def _isolated_env(home_dir: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env["HOME"] = str(home_dir)
+    env.pop("LOOPX_REGISTRY", None)
+    env.pop("LOOPX_RUNTIME_ROOT", None)
+    return env
+
+
+def _run_cli(
+    *args: str,
+    cwd: Path,
+    home_dir: Path,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*_cli_executable(), *args],
+        cwd=cwd,
+        env=_isolated_env(home_dir),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _run_json(
+    *args: str,
+    cwd: Path,
+    home_dir: Path,
+    timeout: int = 30,
+) -> tuple[int, dict[str, Any], subprocess.CompletedProcess[str]]:
+    proc = _run_cli("--format", "json", *args, cwd=cwd, home_dir=home_dir, timeout=timeout)
+    payload = json.loads(proc.stdout)
+    assert isinstance(payload, dict)
+    return proc.returncode, payload, proc
+
+
+def _bootstrap_isolated_goal(
+    tmp_path: Path,
+    *,
+    goal_id: str = "vt-goal",
+    agents: tuple[str, ...] = ("worker-a",),
+) -> tuple[Path, Path, Path, Path]:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    rc, boot, proc = _run_json(
+        "bootstrap",
+        "--project",
+        str(project_dir),
+        "--goal-id",
+        goal_id,
+        "--objective",
+        "VerifyTree portable external contract",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc == 0, proc.stderr
+    assert boot["storage_selection"]["ok"] is True
+    assert boot["storage_selection"]["handoff_mode"] == "hard_lease"
+
+    registry_path = project_dir / ".loopx" / "registry.json"
+    runtime_root = home_dir / ".loopx"
+    assert registry_path.is_file()
+
+    for agent_id in agents:
+        rc_reg, reg_payload, reg_proc = _run_json(
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "register-agent",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--execute",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_reg == 0, reg_proc.stderr
+        assert reg_payload["ok"] is True
+
+    return project_dir, home_dir, registry_path, runtime_root
+
+
+def test_vt_preflight_01_version_and_isolated_doctor(tmp_path: Path) -> None:
+    """VT-PREFLIGHT-01: `--version` and isolated `doctor` external contract."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    ver = _run_cli("--version", cwd=work_dir, home_dir=home_dir)
+    assert ver.returncode == 0, ver.stderr
+    tokens = ver.stdout.strip().split()
+    assert len(tokens) >= 2
+    assert any(ch.isdigit() for ch in tokens[-1])
+
+    rc, payload, proc = _run_json(
+        "doctor",
+        "--installation-only",
+        cwd=work_dir,
+        home_dir=home_dir,
+    )
+    assert rc == 0, proc.stderr
+    assert payload["scope"] == "installation_only"
+    checks = {item["id"]: item for item in payload["checks"]}
+    assert checks["command_available"]["required"] is True
+    assert checks["command_available"]["ok"] is True
+
+
+def test_vt_boundary_01_public_private_scan_fail_closed(tmp_path: Path) -> None:
+    """VT-BOUNDARY-01: `check --scan-path` rejects leaked paths/tokens and passes clean fixtures."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+
+    clean_file = scan_dir / "clean.md"
+    clean_file.write_text("# Public Contract\n\nNo private paths or credentials.\n", encoding="utf-8")
+
+    rc_clean, clean_payload, clean_proc = _run_json(
+        "check",
+        "--scan-path",
+        str(clean_file),
+        cwd=scan_dir,
+        home_dir=home_dir,
+    )
+    assert rc_clean == 0, clean_proc.stderr
+    assert clean_payload["ok"] is True
+    assert clean_payload["summary"]["errors"] == 0
+    assert clean_payload["error_diagnostics"] == []
+
+    # Construct synthetic leaks dynamically so this test file itself remains clean.
+    synthetic_home = "/" + "Users" + "/synthetic-fixture/" + "Documents/private-notes"
+    synthetic_token = "gh" + "p_" + ("Ab12" * 9)
+
+    leaked_home_file = scan_dir / "leaked_home.md"
+    leaked_home_file.write_text(f"Local path: {synthetic_home}\n", encoding="utf-8")
+    rc_home, home_payload, _ = _run_json(
+        "check",
+        "--scan-path",
+        str(leaked_home_file),
+        cwd=scan_dir,
+        home_dir=home_dir,
+    )
+    assert rc_home != 0
+    assert home_payload["ok"] is False
+    assert home_payload["summary"]["errors"] >= 1
+    assert any(diag["severity"] == "error" for diag in home_payload["error_diagnostics"])
+
+    leaked_token_file = scan_dir / "leaked_token.txt"
+    leaked_token_file.write_text(f"{'tok'}en={synthetic_token}\n", encoding="utf-8")
+    rc_tok, tok_payload, _ = _run_json(
+        "check",
+        "--scan-path",
+        str(leaked_token_file),
+        cwd=scan_dir,
+        home_dir=home_dir,
+    )
+    assert rc_tok != 0
+    assert tok_payload["ok"] is False
+    assert tok_payload["summary"]["errors"] >= 1
+    assert any(diag["severity"] == "error" for diag in tok_payload["error_diagnostics"])
+
+
+def test_vt_todo_01_goal_todo_lifecycle_and_boundary_validation(tmp_path: Path) -> None:
+    """VT-TODO-01: Goal bootstrap + todo add/list/update/complete + invalid text rejection."""
+    project_dir, home_dir, registry_path, runtime_root = _bootstrap_isolated_goal(tmp_path)
+    base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
+
+    # Empty / whitespace-only text must fail closed before mutating state.
+    rc_bad, bad_payload, _ = _run_json(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        "vt-goal",
+        "--role",
+        "agent",
+        "--text",
+        "  \t\u2003\n ",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_bad != 0
+    assert bad_payload["ok"] is False
+
+    rc_add, add_payload, add_proc = _run_json(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        "vt-goal",
+        "--role",
+        "agent",
+        "--text",
+        "  Portable\u2003contract   task  ",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_add == 0, add_proc.stderr
+    assert add_payload["ok"] is True
+    todo_id = add_payload["todo_id"]
+    assert add_payload["todo"]["title"] == "Portable contract task"
+    assert add_payload["todo"]["status"] == "open"
+
+    rc_claim, claim_payload, claim_proc = _run_json(
+        *base_args,
+        "todo",
+        "claim",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "worker-a",
+        "--claimed-by",
+        "worker-a",
+        "--task-lease-idempotency-key",
+        "vt-todo-lease-1",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_claim == 0, claim_proc.stderr
+    assert claim_payload["ok"] is True
+    assert claim_payload["lease"]["version"] == 1
+
+    # Invalid update text must be rejected without mutating existing Todo text.
+    rc_bad_upd, bad_upd, _ = _run_json(
+        *base_args,
+        "todo",
+        "update",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "worker-a",
+        "--text",
+        "   \n\t ",
+        "--update-operation-id",
+        "vt-upd-invalid",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_bad_upd != 0
+    assert bad_upd["ok"] is False
+
+    rc_upd, upd_payload, upd_proc = _run_json(
+        *base_args,
+        "todo",
+        "update",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "worker-a",
+        "--text",
+        "Updated\u2003portable   contract",
+        "--update-operation-id",
+        "vt-upd-1",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_upd == 0, upd_proc.stderr
+    assert upd_payload["ok"] is True
+
+    rc_comp, comp_payload, comp_proc = _run_json(
+        *base_args,
+        "todo",
+        "complete",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "worker-a",
+        "--task-lease-idempotency-key",
+        "vt-todo-lease-1",
+        "--task-lease-expected-version",
+        "1",
+        "--evidence",
+        "Verified via black-box CLI contract",
+        "--next-agent-todo",
+        "Follow-up verification item",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_comp == 0, comp_proc.stderr
+    assert comp_payload["changed"] is True
+
+    rc_list, list_payload, list_proc = _run_json(
+        *base_args,
+        "todo",
+        "list",
+        "--goal-id",
+        "vt-goal",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_list == 0, list_proc.stderr
+    assert list_payload["ok"] is True
+    by_id = {row["todo_id"]: row for row in list_payload["todos"]}
+    assert by_id[todo_id]["done"] is True
+    assert by_id[todo_id]["status"] == "done"
+    assert by_id[todo_id]["title"] == "Updated portable contract"
+    assert any(
+        row["status"] == "open" and row["done"] is False and row["title"] == "Follow-up verification item"
+        for row in list_payload["todos"]
+    )
+    state_md = (project_dir / ".loopx" / "goals" / "vt-goal" / "ACTIVE_GOAL_STATE.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Updated portable contract" in state_md
+    assert "Follow-up verification item" in state_md
+
+
+def test_vt_lease_01_hard_lease_cas_and_owner_isolation(tmp_path: Path) -> None:
+    """VT-LEASE-01: Hard-lease acquire -> CAS/owner rejection -> renew/release readback."""
+    project_dir, home_dir, registry_path, runtime_root = _bootstrap_isolated_goal(
+        tmp_path, agents=("worker-a", "worker-b")
+    )
+    base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
+
+    rc_add, add_payload, add_proc = _run_json(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        "vt-goal",
+        "--role",
+        "agent",
+        "--text",
+        "Lease CAS verification target",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_add == 0, add_proc.stderr
+    todo_id = add_payload["todo_id"]
+
+    rc_acq, acq_payload, acq_proc = _run_json(
+        *base_args,
+        "task-lease",
+        "acquire",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "worker-a",
+        "--idempotency-key",
+        "lease-gen-1",
+        "--ttl-seconds",
+        "600",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_acq == 0, acq_proc.stderr
+    assert acq_payload["changed"] is True
+    assert acq_payload["handoff_mode"] == "hard_lease"
+    assert acq_payload["lease"]["version"] == 1
+    assert acq_payload["lease"]["lease_epoch"] == 1
+    assert acq_payload["lease"]["owner"] == "worker-a"
+    assert acq_payload["lease"]["status"] == "active"
+
+    # Wrong expected version must fail closed without advancing lease version.
+    rc_bad_ver, bad_ver_payload, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "worker-a",
+        "--idempotency-key",
+        "lease-gen-1",
+        "--expected-version",
+        "99",
+        "--ttl-seconds",
+        "600",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_bad_ver != 0
+    assert bad_ver_payload["ok"] is False
+    assert bad_ver_payload["actual_version"] == 1
+
+    # Wrong owner must fail closed even with matching version.
+    rc_bad_owner, bad_owner_payload, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "worker-b",
+        "--idempotency-key",
+        "lease-gen-1",
+        "--expected-version",
+        "1",
+        "--ttl-seconds",
+        "600",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_bad_owner != 0
+    assert bad_owner_payload["ok"] is False
+    assert bad_owner_payload["actual_version"] == 1
+
+    # Matching version + owner renew advances version within same epoch.
+    rc_ren, ren_payload, ren_proc = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "worker-a",
+        "--idempotency-key",
+        "lease-gen-1",
+        "--expected-version",
+        "1",
+        "--ttl-seconds",
+        "600",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_ren == 0, ren_proc.stderr
+    assert ren_payload["ok"] is True
+    assert ren_payload["lease"]["version"] == 2
+    assert ren_payload["lease"]["lease_epoch"] == 1
+
+    # Matching version release transitions lease cleanly; stale version is rejected.
+    rc_rel, rel_payload, rel_proc = _run_json(
+        *base_args,
+        "task-lease",
+        "release",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "worker-a",
+        "--idempotency-key",
+        "lease-gen-1",
+        "--expected-version",
+        "2",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_rel == 0, rel_proc.stderr
+    assert rel_payload["ok"] is True
+    assert rel_payload["lease"]["status"] == "released"
+    assert rel_payload["lease"]["version"] == 2
+
+    rc_insp, insp_payload, insp_proc = _run_json(
+        *base_args,
+        "task-lease",
+        "inspect",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_insp == 0, insp_proc.stderr
+    assert insp_payload["ok"] is True
+    assert insp_payload["active"] is False
+    assert insp_payload["lease"]["status"] == "released"
+    assert insp_payload["lease"]["version"] == 2
+
+    rc_post_rel, post_rel_payload, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "worker-a",
+        "--idempotency-key",
+        "lease-gen-1",
+        "--expected-version",
+        "2",
+        "--ttl-seconds",
+        "600",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_post_rel != 0
+    assert post_rel_payload["ok"] is False
+
+
+def test_vt_turn_01_quota_admission_replay_and_settlement_binding(tmp_path: Path) -> None:
+    """VT-TURN-01: `quota should-run` admission -> idempotent replay -> settlement binding safety."""
+    project_dir, home_dir, registry_path, runtime_root = _bootstrap_isolated_goal(tmp_path)
+    base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
+
+    rc_add, add_payload, add_proc = _run_json(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        "vt-goal",
+        "--role",
+        "agent",
+        "--text",
+        "Turn settlement contract item",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_add == 0, add_proc.stderr
+    todo_id = add_payload["todo_id"]
+
+    rc_claim, claim_payload, claim_proc = _run_json(
+        *base_args,
+        "todo",
+        "claim",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "worker-a",
+        "--claimed-by",
+        "worker-a",
+        "--task-lease-idempotency-key",
+        "vt-turn-lease-1",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_claim == 0, claim_proc.stderr
+    assert claim_payload["ok"] is True
+
+    turn_id = "vt-turn-001"
+    rc_q1, q1_payload, q1_proc = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--goal-id",
+        "vt-goal",
+        "--agent-id",
+        "worker-a",
+        "--runtime-profile",
+        "generic_cli",
+        "--turn-instance-id",
+        turn_id,
+        "--todo-id",
+        todo_id,
+        "--context-delivery",
+        "off",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_q1 == 0, q1_proc.stderr
+    assert q1_payload["ok"] is True
+    assert q1_payload["should_run"] is True
+    r1 = q1_payload["heartbeat_receipt"]
+    assert r1["status"] == "committed"
+    assert r1["turn_instance_id"] == turn_id
+    assert r1["settlement_identity"]["effect_id"] == f"vt-goal:worker-a:{todo_id}:{turn_id}"
+
+    # Replay under identical turn-instance-id must preserve identity without minting a second event.
+    rc_q2, q2_payload, q2_proc = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--goal-id",
+        "vt-goal",
+        "--agent-id",
+        "worker-a",
+        "--runtime-profile",
+        "generic_cli",
+        "--turn-instance-id",
+        turn_id,
+        "--todo-id",
+        todo_id,
+        "--context-delivery",
+        "off",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_q2 == 0, q2_proc.stderr
+    assert q2_payload["ok"] is True
+    r2 = q2_payload["heartbeat_receipt"]
+    assert r2["status"] == "replayed"
+    assert r2["event_id"] == r1["event_id"]
+    assert r2["settlement_identity"] == r1["settlement_identity"]
+
+    # Negative settlement binding: terminal no-follow-up completion before writeback fails closed.
+    rc_pre, pre_payload, _ = _run_json(
+        *base_args,
+        "todo",
+        "complete",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "worker-a",
+        "--task-lease-idempotency-key",
+        "vt-turn-lease-1",
+        "--task-lease-expected-version",
+        "1",
+        "--turn-instance-id",
+        turn_id,
+        "--evidence",
+        "Premature completion before writeback",
+        "--no-follow-up",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_pre != 0
+    assert pre_payload["ok"] is False
+    assert pre_payload["settlement_blocked_completion"] is True
+    assert pre_payload["settlement_result"]["failure"]["kind"] == "writeback_missing"
+
+    # Accountable semantic closeout binds writeback + quota spend to the exact Turn identity.
+    vision_path = tmp_path / "vision.json"
+    vision_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "goal_vision_replan_contract_v0",
+                "state": "no_followup",
+                "vision_patch": {"acceptance_summary": "Verified portable contract item."},
+                "path_delta": {
+                    "schema_version": "goal_path_delta_v0",
+                    "outcome": "continue",
+                    "prior_assumption": "Viable route.",
+                    "observed_reality": "Contract verified.",
+                    "retained": ["Route"],
+                    "evidence_refs": [f"evidence:{turn_id}"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_rs, rs_payload, rs_proc = _run_json(
+        *base_args,
+        "refresh-state",
+        "--goal-id",
+        "vt-goal",
+        "--classification",
+        "Verified portable contract",
+        "--delivery-outcome",
+        "outcome_progress",
+        "--delivery-batch-scale",
+        "implementation",
+        "--progress-result-class",
+        "advanced",
+        "--delivery-boundary",
+        "semantic_closeout",
+        "--todo-id",
+        todo_id,
+        "--turn-instance-id",
+        turn_id,
+        "--agent-id",
+        "worker-a",
+        "--task-lease-idempotency-key",
+        "vt-turn-lease-1",
+        "--task-lease-expected-version",
+        "1",
+        "--agent-vision-json",
+        str(vision_path),
+        "--settle-turn",
+        "--settlement-receipt",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_rs == 0, rs_proc.stderr
+    assert rs_payload["ok"] is True
+    assert rs_payload["appended"] is True
+
+    rc_comp, comp_payload, comp_proc = _run_json(
+        *base_args,
+        "todo",
+        "complete",
+        "--goal-id",
+        "vt-goal",
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "worker-a",
+        "--task-lease-idempotency-key",
+        "vt-turn-lease-1",
+        "--task-lease-expected-version",
+        "1",
+        "--turn-instance-id",
+        turn_id,
+        "--evidence",
+        "Verified portable contract",
+        "--no-follow-up",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_comp == 0, comp_proc.stderr
+    assert comp_payload["changed"] is True
+    assert comp_payload["completion_identity_source"] == "turn_settlement"
+
+    rc_rec, rec_payload, rec_proc = _run_json(
+        *base_args,
+        "quota",
+        "receipt",
+        "--goal-id",
+        "vt-goal",
+        "--agent-id",
+        "worker-a",
+        "--turn-instance-id",
+        turn_id,
+        "--include-settlement",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_rec == 0, rec_proc.stderr
+    assert rec_payload["ok"] is True
+    assert rec_payload["settlement_verified"] is True
+    assert rec_payload["completion_receipt"] is not None
