@@ -383,6 +383,51 @@ test("guard-scoped mixed review recovery keeps original revision checkpoints", (
   }).review_source, null);
 });
 
+test("linking an incoming delegation keeps its original Vision review settleable and rejects malformed witnesses", () => {
+  const delegation = {kind: "unlinked_incoming_delegation", agent_id: "reviewer",
+    frontier_revision: `${"a".repeat(64)}:1`};
+  const source = {schema_version: "autonomous_replan_obligation_v0", required: true,
+    obligation_id: "replan-1111111111111111", agent_id: "reviewer", trigger_count: 2,
+    stop_condition: "Stop at owner-only decisions.",
+    triggers: [{kind: "vision_acceptance_gap"}, delegation]};
+  const request = {operation: "receipt_review_source", agent_id: "reviewer", obligation: source};
+  const review = projectReplanSemantics(request).review_source;
+  assert.deepEqual(review, {
+    kind: "unlinked_incoming_delegation",
+    stop_condition: source.stop_condition,
+    trigger_checkpoints: `vision_acceptance_gap,unlinked_incoming_delegation:${delegation.frontier_revision}`,
+  });
+  const recovery = {operation: "receipt_bound_obligation", guard_scoped: true,
+    replay_phase: "open", selected_obligation_id: source.obligation_id, current_obligation: null,
+    transition_candidates: [], agent_id: "reviewer", receipt_review: review};
+  const recovered = projectReplanSemantics(recovery).obligation as JsonObject;
+  assert.equal(recovered.obligation_id, source.obligation_id);
+  assert.equal(recovered.stop_condition, source.stop_condition);
+  assert.deepEqual(recovered.triggers, [
+    {kind: "vision_acceptance_gap"},
+    {kind: "unlinked_incoming_delegation", frontier_revision: delegation.frontier_revision},
+  ]);
+  assert.deepEqual(requiredSemanticOutcomes(recovered), requiredSemanticOutcomes(source));
+  assert.equal(projectReplanSemantics({operation: "qualify", obligation: recovered}).accepted, false);
+  assert.equal(projectReplanSemantics({operation: "qualify", obligation: recovered,
+    agent_vision: vision}).accepted, true);
+  assert.throws(() => projectReplanSemantics({...recovery, guard_scoped: false}), /identity conflicts/);
+  for (const malformed of [
+    {...delegation, agent_id: "different-agent"},
+    {...delegation, frontier_revision: "unknown"},
+    {...delegation, frontier_revision: `${"a".repeat(64)}:0`},
+  ]) {
+    assert.equal(projectReplanSemantics({...request, obligation: {...source,
+      triggers: [source.triggers[0], malformed]}}).review_source, null);
+    assert.equal(projectReplanSemantics({...request, obligation: {...source,
+      trigger_count: 1, triggers: [malformed]}}).review_source, null);
+  }
+  assert.equal(projectReplanSemantics({...request, obligation: {...source, trigger_count: 3,
+    triggers: [...source.triggers, delegation]}}).review_source, null);
+  assert.equal(projectReplanSemantics({...request, obligation: {...source, trigger_count: 3,
+    triggers: [...source.triggers, {kind: "goal_acceptance_stale"}]}}).review_source, null);
+});
+
 test("Monitor lifecycle changes retain the admitted review without discharging it", () => {
   const kind = "monitor_no_change_streak";
   const source = {schema_version: "autonomous_replan_obligation_v0", required: true,
@@ -749,6 +794,34 @@ test("stride format is unconditional across plain and historical off contexts an
     assert.throws(() => projectReplanSemantics({operation: "requirements", obligation: {
       ...plain, replan_context: {stride_strategy: version}}}), /stride_strategy/);
   }
+});
+
+test("a scoped ACK gives an unbound vision with as-needed or omitted policy a bounded recheck", () => {
+  const at = "2026-08-13T01:00:00.000001Z";
+  const request = {
+    operation: "vision_ack",
+    ack: {agent_id: "agent-a", recorded: true, generated_at: at, semantic_delta: {
+      accepted: true, outcomes: ["fresh_vision_path_outcome"], satisfying_outcomes: ["fresh_vision_path_outcome"],
+      obligation_id: "replan-1111111111111111",
+    }},
+  };
+  const gap = {kind: "vision_acceptance_gap", source: "latest_agent_vision",
+    agent_id: "agent-a", generated_at: at};
+  const deadline = "2026-08-13T02:00:00.000001Z";
+  for (const acceptanceGap of [gap, {...gap, advancement_policy: null}, {...gap, advancement_policy: "as_needed"}]) {
+    const scoped = {...request, acceptance_gaps: [acceptanceGap]};
+    assert.deepEqual(projectReplanSemantics({...scoped, unbound_vision_observed_at: "2026-08-13T02:00:00Z"}), {
+      acknowledged: true, recheck_deadline: {source: "vision_acceptance_gap", identity: "replan-1111111111111111",
+        next_due_at: "2026-08-13T02:00:00.001Z", candidate_count: 1},
+    });
+    assert.deepEqual(projectReplanSemantics({...scoped, unbound_vision_observed_at: deadline}), {acknowledged: false});
+    // The caller only supplies a clock once it has ruled out a causal wait.
+    assert.deepEqual(projectReplanSemantics(scoped), {acknowledged: true});
+    assert.deepEqual(projectReplanSemantics({...scoped, ack: {...request.ack, agent_id: "other-agent"},
+      unbound_vision_observed_at: deadline}), {acknowledged: false});
+  }
+  assert.deepEqual(projectReplanSemantics({...request, unbound_vision_observed_at: deadline,
+    acceptance_gaps: [{...gap, advancement_policy: "repeat_until_closed"}]}), {acknowledged: true});
 });
 
 test("vision ACK freshness covers its durable run, never later gaps or unknown timestamps", () => {

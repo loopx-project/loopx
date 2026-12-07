@@ -1286,7 +1286,15 @@ def _run_codex_via_oar(
             if prepared_input is None:
                 source = finalize_request(request) if finalize_request is not None else request
                 prepared_input = _prepare_codex_cli_prompt(source, **write_context)
-            return {"sessionKey": session_key, "input": prepared_input, "closeOnDisconnect": True}
+            payload: dict[str, object] = {
+                "sessionKey": session_key,
+                "input": prepared_input,
+                "closeOnDisconnect": True,
+            }
+            if runtime_id == "codex":
+                # Only the completed final answer can carry the typed Turn result.
+                payload["codexChatAnswer"] = True
+            return payload
 
         observed_child_count = 0
 
