@@ -136,6 +136,28 @@ def test_unpriced_window_has_no_usd_bound(tmp_path: Path) -> None:
         "unit": "usd", "observed": 0.25, "coverage": "complete"}
 
 
+def test_mixed_usage_rows_are_partial_even_when_one_run_is_measured(tmp_path: Path) -> None:
+    rows = [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=20)),
+        _run("silent", ago=timedelta(hours=2)),
+    ]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 20, "coverage": "partial"}
+    assert _observed_spend(root, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0, "coverage": "partial"}
+
+
+def test_mixed_prices_are_partial_even_when_one_run_is_priced(tmp_path: Path) -> None:
+    rows = [
+        _run("priced", ago=timedelta(hours=1), usage=_usage(input_tokens=20, cost_usd=0.25)),
+        _run("unpriced", ago=timedelta(hours=2), usage=_usage(input_tokens=20)),
+    ]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0.25, "coverage": "partial"}
+
+
 def test_each_rule_reads_its_own_scope_and_window(tmp_path: Path) -> None:
     rows = [
         _run("goal-old", ago=timedelta(days=3), usage=_usage(input_tokens=80)),
@@ -184,6 +206,27 @@ def test_preview_denies_on_the_goal_window_and_rewrites_nothing(tmp_path: Path) 
     assert decision["reason_code"] == "spend_ceiling_exceeded", decision
     assert decision["window"] == "7d", decision
     assert snapshot() == before
+
+
+def test_preview_fails_closed_on_mixed_token_history(tmp_path: Path) -> None:
+    rows = [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=20)),
+        _run("silent", ago=timedelta(hours=2)),
+    ]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [
+        {"agent_id": None, "unit": "tokens", "mode": "hard", "window": "24h", "amount": 1000},
+    ])
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--preview",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-1",
+    ])
+
+    assert rc == 0, payload
+    assert payload["decision"]["decision"] == "deny", payload["decision"]
+    assert payload["decision"]["reason_code"] == "spend_measurement_incomplete", payload["decision"]
 
 
 def test_preview_fails_closed_on_partial_history(tmp_path: Path) -> None:

@@ -7,11 +7,37 @@ from pathlib import Path
 from typing import Any
 
 from ..control_plane.effect_runtime import effect_runtime_result
-from ..control_plane.quota.usage_collector import UsageRowError
+from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
 from ..control_plane.quota.usage_summary import build_usage_summary
-from ..control_plane.runtime.time import parse_timestamp
+from ..control_plane.runtime.time import now_utc, parse_timestamp
 from ..history import load_index_snapshot, load_registry
 from ..paths import resolve_runtime_root
+
+
+def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bool:
+    """Require every run in the rule's window to carry the metric being bounded.
+
+    Aggregates can be non-empty while another run in the same scope and window
+    has no usage row, and a partial aggregate is not a measured upper bound.
+    """
+    from datetime import timedelta
+
+    cutoff = now_utc() - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
+    for record in records:
+        generated_at = parse_timestamp(record.get("generated_at"))
+        if generated_at is None:
+            return False
+        if generated_at < cutoff:
+            continue
+        try:
+            sample = collect_usage_for_run(record)
+        except UsageRowError:
+            return False
+        if sample is None:
+            return False
+        if unit == "usd" and sample.cost_usd is None:
+            return False
+    return True
 
 
 def _observed_spend(
@@ -58,6 +84,7 @@ def _observed_spend(
     except (OSError, ValueError, UsageRowError):
         # A present but illegal usage row is an unmeasured row, never zero.
         return {"unit": unit, "observed": 0, "coverage": "partial"}
+    complete_usage = _usage_coverage(records, window, unit)
     bucket = next(
         (row for row in summary.get("goals") or []
          if str(row.get("goal_id")) == goal_id),
@@ -65,8 +92,8 @@ def _observed_spend(
     )
     if bucket is None:
         return {"unit": unit, "observed": 0,
-                "coverage": "partial" if partial else "complete"}
-    if partial or int(bucket.get(f"unreadable_event_count_{window}") or 0):
+                "coverage": "partial" if partial or not complete_usage else "complete"}
+    if partial or not complete_usage or int(bucket.get(f"unreadable_event_count_{window}") or 0):
         coverage = "partial"
     else:
         coverage = "complete"

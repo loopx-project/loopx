@@ -201,8 +201,16 @@ test("hard mode never warns past unreadable or partial measurement", () => {
     observations: {"": { unit: "tokens", observed: 20, coverage: "partial" }},
     launchBound: null,
   });
-  assert.equal(softPartial.decision, "admit");
-  assert.equal(softPartial.warning, "spend_measurement_incomplete");
+  assert.equal(softPartial.decision, "deny");
+  assert.equal(softPartial.reason_code, "spend_measurement_incomplete");
+  const softWarning = evaluateSpendDecision({
+    goalId: goal, agentId: null,
+    rules: [rule({ mode: "soft", unknown_spend: "admit_with_warning" })],
+    observations: {"": { unit: "tokens", observed: 20, coverage: "partial" }},
+    launchBound: null,
+  });
+  assert.equal(softWarning.decision, "admit");
+  assert.equal(softWarning.warning, "spend_measurement_incomplete");
 });
 
 test("an agent rule cannot relax the Goal rule", () => {

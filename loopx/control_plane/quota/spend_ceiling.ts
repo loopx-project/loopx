@@ -291,8 +291,9 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     if (rule.unit === "usd") {
       return {...base, decision: "deny", reason_code: "spend_price_unknown"};
     }
-    // Partial token coverage has no proven upper bound, so hard mode cannot admit.
-    if (rule.mode === "hard") {
+    // Partial coverage has no proven upper bound. Only a soft rule whose owner
+    // explicitly permits unknown spend may carry the warning.
+    if (rule.mode === "hard" || rule.unknown_spend !== "admit_with_warning") {
       return {...base, decision: "deny", reason_code: "spend_measurement_incomplete"};
     }
     base.warning = "spend_measurement_incomplete";
