@@ -71,6 +71,11 @@ _BUILTIN_NAMESPACES = (
         "loopx.capabilities.steward_memory.machine_defaults",
         "steward_memory_machine_configuration_namespace",
     ),
+    (
+        "verify_tree_packs",
+        "loopx.capabilities.machine_configuration.verify_tree_packs",
+        "verify_tree_packs_machine_configuration_namespace",
+    ),
 )
 
 

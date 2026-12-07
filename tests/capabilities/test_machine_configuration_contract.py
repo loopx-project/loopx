@@ -360,6 +360,7 @@ def test_builtin_catalog_lists_every_owner_in_namespace_order() -> None:
         "steward_executor",
         "steward_memory",
         "todo_replan_cadence",
+        "verify_tree_packs",
     )
     assert [
         descriptor["namespace"]
