@@ -1017,3 +1017,86 @@ def test_canary_premerge_cli_fails_open_on_corrupt_registry_for_optional_advisor
     assert completed_no_rt.returncode == 0, completed_no_rt.stderr
     payload_no_rt = json.loads(completed_no_rt.stdout)
     assert isinstance(payload_no_rt.get("gate"), dict)
+
+
+def test_canary_premerge_cli_preserves_registry_relative_runtime_root_from_other_cwd(
+    tmp_path: Path,
+) -> None:
+    other_cwd = tmp_path / "other-worktree"
+    _init_git_repo(
+        other_cwd,
+        files={
+            "README.md": "# Other Worktree\n",
+            "examples/README.md": "fixture\n",
+            "loopx/control_plane/quota.py": "VALUE = 1\n",
+            "docs/concepts/interaction-pattern-catalog.md": (
+                Path(__file__).resolve().parents[2] / "docs" / "concepts" / "interaction-pattern-catalog.md"
+            ).read_text(encoding="utf-8"),
+        },
+    )
+
+    owner_root = tmp_path / "owner-repo"
+    valid_registry = owner_root / ".loopx" / "registry.json"
+    valid_registry.parent.mkdir(parents=True, exist_ok=True)
+    rel_runtime = "relative-runtime"
+    abs_runtime = owner_root / rel_runtime
+    valid_registry.write_text(
+        json.dumps({"schema_version": "0.1", "goals": [], "common_runtime_root": rel_runtime}),
+        encoding="utf-8",
+    )
+
+    pack_dir = tmp_path / "mounted-pack"
+    _init_git_repo(pack_dir, files={"packs/vt-pack/manifest.json": '{"pack_id":"vt-pack"}\n'})
+    _configure_verify_tree_packs(
+        valid_registry,
+        abs_runtime,
+        tmp_path,
+        [
+            {
+                "pack_id": "vt-pack",
+                "repository": "loopx-project/loopx-private-verify",
+                "local_path": str(pack_dir),
+                "access_mode": "read_write_pr",
+                "tiers": ["L2_private_deep"],
+            }
+        ],
+    )
+
+    def _run_premerge(reg: Path, rt_arg: str) -> dict[str, Any]:
+        completed = subprocess.run(
+            [
+                *loopx_cli_argv(),
+                "--registry",
+                str(reg),
+                "--runtime-root",
+                rt_arg,
+                "canary",
+                "premerge",
+                "--changed-file",
+                "loopx/control_plane/quota.py",
+                "--no-execute",
+                "--format",
+                "json",
+            ],
+            cwd=other_cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert str(pack_dir) not in completed.stdout
+        return json.loads(completed.stdout)
+
+    payload_abs = _run_premerge(valid_registry, str(abs_runtime))
+    payload_rel = _run_premerge(valid_registry, rel_runtime)
+
+    advisory_abs = payload_abs["verify_tree_pack_advisory"]
+    advisory_rel = payload_rel["verify_tree_pack_advisory"]
+    assert advisory_abs["packs"][0]["status"] == "mounted_unverified"
+    assert advisory_rel == advisory_abs
+
+    # Corrupt registry + relative --runtime-root still resolves relative to registry_project_root.
+    corrupt_registry = owner_root / ".loopx" / "corrupt-registry.json"
+    corrupt_registry.write_text("{corrupt-registry-json", encoding="utf-8")
+    payload_corrupt_rel = _run_premerge(corrupt_registry, rel_runtime)
+    assert payload_corrupt_rel["verify_tree_pack_advisory"] == advisory_abs
