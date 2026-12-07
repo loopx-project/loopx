@@ -1834,6 +1834,18 @@ priority owner 移除准确匹配的优先级格式前缀。有限样本改成�
 证明旧 checkpoint 与当前 owner 契约身份相同。来源缺失、不可读、异源或 owner 修改
 契约均不能借此继承 ACK；投影不改写原持久 ACK、receipt、结果或配额扣账。
 
+A Turn admitted for a mixed Vision and incoming delegation review retains the
+original delegation revision and any represented outcome checkpoint in its
+receipt. If returning the delegation result changes the frontier before
+writeback, the original Turn can recover those checkpoints and its original
+stop condition. It still needs a qualifying review outcome. A newly arrived
+delegation or a newer revision remains eligible for its own replan.
+
+Vision 与待承接委派共同触发重规划时，准入收据保留原委派 revision 和已覆盖的结果
+checkpoint。若回传委派结果先改变了 frontier，同一个 Turn 可按收据恢复原
+checkpoint 和停止条件，并继续提交符合要求的重规划结果。新委派或更新的 revision
+仍可独立触发下一次重规划。
+
 The Agent-lane claimed advancement total comes from the evaluated full-source
 frontier index, before bounded claimant/status display. Adding peer Todos or
 reordering the display cannot turn 15 owned commitments into a smaller chain.

@@ -568,14 +568,19 @@ def quota_rollout_details(
             # otherwise lossy sources keep legacy strict recovery.
             try:
                 safe = _safe_details({"semantic_replan_review_kind": review["kind"],
-                    "semantic_replan_review_stop_condition": review["stop_condition"]})
+                    "semantic_replan_review_stop_condition": review["stop_condition"],
+                    **({"semantic_replan_review_trigger_checkpoints": review["trigger_checkpoints"]}
+                       if "trigger_checkpoints" in review else {})})
             except ValueError:
                 safe = {}
             stop_condition = review.get("stop_condition")
-            if safe.get("semantic_replan_review_stop_condition") == stop_condition:
+            checkpoints = review.get("trigger_checkpoints")
+            checkpoints_preserved = safe.get("semantic_replan_review_trigger_checkpoints") == checkpoints
+            if checkpoints_preserved and safe.get("semantic_replan_review_stop_condition") == stop_condition:
                 details.update(safe)
             elif (
-                safe.get("semantic_replan_review_kind") == review.get("kind")
+                checkpoints_preserved
+                and safe.get("semantic_replan_review_kind") == review.get("kind")
                 and isinstance(stop_condition, str)
                 and len(stop_condition) > 240
                 and " ".join(stop_condition.split()) == stop_condition
@@ -597,6 +602,8 @@ def quota_rollout_details(
                     stop_details["semantic_replan_review_stop_contract_id"] = (
                         AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID
                     )
+                if isinstance(checkpoints, str):
+                    stop_details["semantic_replan_review_trigger_checkpoints"] = checkpoints
                 details.update(stop_details)
     receipt = payload.get("heartbeat_receipt")
     capability_guard = (

@@ -320,6 +320,47 @@ test("mixed vision/outcome recovery preserves the dominant policy without discha
   }
 });
 
+test("guard-scoped mixed review recovery keeps original revision checkpoints", () => {
+  const outcome = {kind: "goal_outcome_uncovered", frontier_revision: "a".repeat(64)};
+  const delegation = {kind: "unlinked_incoming_delegation", frontier_revision: "b".repeat(64) + ":1"};
+  const triggers = [{kind: "vision_acceptance_gap"}, outcome, delegation];
+  const obligation = {schema_version: "autonomous_replan_obligation_v0", required: true,
+    obligation_id: "replan-1111111111111111", agent_id: "reviewer", triggers,
+    trigger_count: 4, omitted_trigger_kind_counts: {goal_outcome_uncovered: 1},
+    stop_condition: "Stop at owner-only decisions."};
+  const source = {operation: "receipt_review_source", agent_id: "reviewer", obligation};
+  const checkpoints = [
+    "vision_acceptance_gap", "goal_outcome_uncovered:" + outcome.frontier_revision,
+    "unlinked_incoming_delegation:" + delegation.frontier_revision,
+  ].join(",");
+  const review = {kind: delegation.kind, stop_condition: obligation.stop_condition,
+    trigger_checkpoints: checkpoints};
+  assert.deepEqual(projectReplanSemantics(source).review_source, review);
+  const request = {operation: "receipt_bound_obligation", guard_scoped: true,
+    replay_phase: "open", selected_obligation_id: obligation.obligation_id,
+    transition_candidates: [], agent_id: "reviewer", receipt_review: review,
+    current_obligation: {...obligation, obligation_id: "replan-2222222222222222",
+      triggers: [triggers[0], outcome, {...delegation, frontier_revision: "b".repeat(64) + ":2"}]}};
+  const recovered = projectReplanSemantics(request).obligation as JsonObject;
+  assert.equal(recovered.obligation_id, obligation.obligation_id);
+  assert.equal(recovered.stop_condition, obligation.stop_condition);
+  assert.equal(recovered.selection_binding, "heartbeat_receipt");
+  assert.deepEqual(recovered.triggers, triggers);
+  assert.deepEqual(requiredSemanticOutcomes(recovered), requiredSemanticOutcomes(obligation));
+  assert.equal(recovered.replan_context, undefined);
+  assert.equal(projectReplanSemantics({operation: "qualify", obligation: recovered}).accepted, false);
+  for (const patch of [
+    {guard_scoped: false},
+    {receipt_review: {...review, trigger_checkpoints: checkpoints.replace(/:1$/, ":0")}},
+    {receipt_review: {...review, trigger_checkpoints: checkpoints + ",monitor_no_change_streak"}},
+  ]) {
+    assert.throws(() => projectReplanSemantics({...request, ...patch}), /identity conflicts/);
+  }
+  assert.equal(projectReplanSemantics({...source,
+    obligation: {...obligation, omitted_trigger_kind_counts: {periodic_review_due: 1}},
+  }).review_source, null);
+});
+
 test("Monitor lifecycle changes retain the admitted review without discharging it", () => {
   const kind = "monitor_no_change_streak";
   const source = {schema_version: "autonomous_replan_obligation_v0", required: true,
