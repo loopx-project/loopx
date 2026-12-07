@@ -322,6 +322,8 @@ class ImpactTests(unittest.TestCase):
         full_kind, _ = candidate([Change("M", "deprecated/dashboard/package.json")])
         self.assertEqual(full_kind, "full")
         self.assertTrue(is_full_risk_path("deprecated/dashboard/package.json"))
+        self.assertTrue(is_full_risk_path("deprecated/dashboard/repo-root-anchor.mjs"))
+        self.assertTrue(is_full_risk_path("apps/presentation/dashboard/repo-root-anchor.mjs"))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

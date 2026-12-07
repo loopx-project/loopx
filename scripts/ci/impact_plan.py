@@ -48,9 +48,11 @@ FULL_EXACT_PATHS = {
     "sonar-project.properties",
     "apps/presentation/dashboard/package.json",
     "apps/presentation/dashboard/package-lock.json",
+    "apps/presentation/dashboard/repo-root-anchor.mjs",
     "apps/presentation/dashboard/vite.config.ts",
     "deprecated/dashboard/package.json",
     "deprecated/dashboard/package-lock.json",
+    "deprecated/dashboard/repo-root-anchor.mjs",
     "deprecated/dashboard/vite.config.ts",
 }
 FULL_PREFIXES = (
