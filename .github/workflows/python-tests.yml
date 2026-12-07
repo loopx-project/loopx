@@ -562,6 +562,8 @@ jobs:
       # The coverage merger consumes the unit report from shard 1 only.
       - name: Check Dashboard startup ownership and measure unit coverage once
         if: matrix.shard == 1
+        env:
+          LOOPX_DASHBOARD_DIR: ${{ steps.legacy-dashboard.outputs.dir }}
         run: |
           node --test examples/personal-workspace-browser/server-startup.test.mjs
           npm run test:dashboard:coverage
@@ -609,7 +611,7 @@ jobs:
         with:
           node-version: "24.21.0"
       - run: npm ci --ignore-scripts
-      - run: node --test scripts/ci/merge-dashboard-coverage.test.mjs
+      - run: node --test scripts/ci/merge-dashboard-coverage.test.mjs scripts/ci/run-dashboard-coverage.test.mjs
       - uses: actions/download-artifact@v7
         with:
           pattern: dashboard-coverage-*

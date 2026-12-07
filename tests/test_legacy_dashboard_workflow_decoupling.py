@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -105,3 +106,24 @@ def test_windows_python_exe_rebuild_step_uses_resolved_dashboard_and_npm_entry()
         if step.get("name") == "Verify the Windows-built Chat bundle"
     )
     assert "python scripts/chat_bundle.py verify --source" in verify.get("run", "")
+
+
+def test_dashboard_coverage_workflow_passes_resolved_dir_to_portable_npm_entry():
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "python-tests.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["dashboard-browser"]["steps"]
+    coverage_step = next(
+        step
+        for step in steps
+        if step.get("name") == "Check Dashboard startup ownership and measure unit coverage once"
+    )
+    assert coverage_step.get("env", {}).get("LOOPX_DASHBOARD_DIR") == (
+        "${{ steps.legacy-dashboard.outputs.dir }}"
+    )
+    assert "npm run test:dashboard:coverage" in coverage_step.get("run", "")
+
+    package_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
+    coverage_script = package_json["scripts"]["test:dashboard:coverage"]
+    assert coverage_script == "node scripts/ci/run-dashboard-coverage.mjs"
+    assert "apps/presentation/dashboard" not in coverage_script
