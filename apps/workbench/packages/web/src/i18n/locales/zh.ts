@@ -3060,6 +3060,8 @@ export const zh = {
   'loopx.research.errorUnavailable': (detail: string) => `无法读取研究对比：${detail}`,
   'loopx.research.errorConflict': '研究记录版本或分页游标已过期，请重试刷新。',
   'loopx.tabReports': '战报审阅',
+  'loopx.reports.downloadMarkdown': '下载 Markdown',
+  'loopx.reports.downloadFailed': '下载未能开始，请重试。',
   'loopx.reports.title': '战报审阅',
   'loopx.reports.refresh': '刷新',
   'loopx.reports.loading': '正在读取战报审阅队列…',

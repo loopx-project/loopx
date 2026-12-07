@@ -3062,6 +3062,8 @@ export const en: Messages = {
   'loopx.research.errorUnavailable': (detail: string) => `Unable to load research comparison: ${detail}`,
   'loopx.research.errorConflict': 'Research history cursor or snapshot expired. Retry to reload.',
   'loopx.tabReports': 'Report reviews',
+  'loopx.reports.downloadMarkdown': 'Download Markdown',
+  'loopx.reports.downloadFailed': 'The download could not start. Please retry.',
   'loopx.reports.title': 'Report reviews',
   'loopx.reports.refresh': 'Refresh',
   'loopx.reports.loading': 'Loading report review queue…',

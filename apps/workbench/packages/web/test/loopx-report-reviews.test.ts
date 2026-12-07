@@ -7,6 +7,8 @@ import {
   parseReportReviewPage,
   readReportReview,
   reportRejectMutationKind,
+  reportMarkdownDownload,
+  type ReportReviewDetail,
   selectReportActorAgent,
   type ReportReviewRow,
 } from '../src/loopx/report-reviews';
@@ -23,6 +25,26 @@ const ROW: ReportReviewRow = {
   completedAt: null,
   supersededBy: null,
 };
+
+test('Markdown download preserves the read edition verbatim without changing review state', () => {
+  const detail: ReportReviewDetail = {
+    goalId: 'g', row: { ...ROW }, note: null, sourceSessionId: null, generationId: null,
+    documentTitle: '../Café : weekly.exe', htmlArtifact: null,
+    markdownArtifact: { artifactId: 'md', rendererId: 'markdown_v0', rendererKind: 'markdown',
+      content: '# Café\r\n\r\n未接受 · 0 USD\n', contentDigest: null },
+  };
+  const before = structuredClone(detail);
+  const saved = reportMarkdownDownload(detail)!;
+  assert.equal(saved.text, detail.markdownArtifact!.content);
+  assert.equal(saved.name, 'report-Café-weekly-exe-aaaaaaaaaaaa.md');
+  assert.deepEqual(detail, before);
+  assert.equal(reportMarkdownDownload({ ...detail, markdownArtifact: null }), null);
+  const newer = reportMarkdownDownload({ ...detail, row: { ...ROW, bundleSha256: 'b'.repeat(64) },
+    markdownArtifact: { ...detail.markdownArtifact!, content: '# Revised' } })!;
+  assert.notEqual(newer.name, saved.name);
+  assert.equal(newer.text, '# Revised');
+  assert.ok(reportMarkdownDownload({ ...detail, documentTitle: 'x'.repeat(1000) })!.name.length < 110);
+});
 
 test('parseReportReviewPage handles canonical_authority_required and paginated lists', () => {
   const unavailable = parseReportReviewPage({

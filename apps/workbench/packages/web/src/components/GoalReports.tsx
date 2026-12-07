@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { formatDateTime, t } from '../i18n';
+import { downloadBlob } from '../images';
 import { ActionError } from '../loopx/actions';
 import { goalOverviewHash } from '../loopx/goal-navigation';
 import {
@@ -9,6 +10,7 @@ import {
   fetchReportPreviewLink,
   fetchReportReviews,
   readReportReview,
+  reportMarkdownDownload,
   reportRejectMutationKind,
   selectReportActorAgent,
   type ReportReviewDetail,
@@ -59,6 +61,7 @@ export function GoalReports({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState(false);
 
   const [feedbackByKey, setFeedbackByKey] = useState<Record<string, string>>({});
   const [actionBusy, setActionBusy] = useState(false);
@@ -75,6 +78,7 @@ export function GoalReports({
     const stillCurrent = isCurrent ?? (() => tokenGen === generation.current);
     setBusy(true);
     setError(null);
+    setDownloadError(false);
     setActionError(null);
     setPreviewUrl(null);
     setPreviewFallbackNotice(false);
@@ -151,6 +155,7 @@ export function GoalReports({
     autoOpenedId.current = null;
     setPage(null);
     setDetail(null);
+    setDownloadError(false);
     setActionError(null);
     let active = true;
     void (async () => {
@@ -181,6 +186,7 @@ export function GoalReports({
   }, [goalId]);
 
   const closeReader = () => {
+    setDownloadError(false);
     autoOpenedId.current = null;
     setDetail(null);
     setPreviewUrl(null);
@@ -283,6 +289,17 @@ export function GoalReports({
               {t('loopx.reports.back')}
             </button>
             <div className="goal-report-toolbar-actions">
+              {detail.goalId === goalId && detail.markdownArtifact ? (
+                <button type="button" className="goal-task-btn" disabled={busy || actionBusy} onClick={() => {
+                  setDownloadError(false);
+                  try {
+                    const file = reportMarkdownDownload(detail);
+                    if (file) downloadBlob(new Blob([file.text], { type: 'text/markdown;charset=utf-8' }), file.name);
+                  } catch {
+                    setDownloadError(true);
+                  }
+                }}>{t('loopx.reports.downloadMarkdown')}</button>
+              ) : null}
               {detail.htmlArtifact && previewUrl ? (
                 <>
                   <button
@@ -320,6 +337,7 @@ export function GoalReports({
           </div>
 
           <div className="goal-report-header">
+            {downloadError ? <p className="goal-failure" role="alert">{t('loopx.reports.downloadFailed')}</p> : null}
             <h3>{detail.row.title}</h3>
             <div className="goal-report-badges">
               <span
