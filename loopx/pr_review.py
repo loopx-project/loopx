@@ -935,7 +935,9 @@ def _review_conclusion(
 
 def _review_sequence_entry(item: dict[str, Any], *, rank: int) -> dict[str, Any]:
     main_risk = _as_dict(item.get("main_regression_analysis"))
+    item_repository = str(item.get("repository") or "").strip()
     return {
+        **({"repository": item_repository} if item_repository else {}),
         "rank": rank,
         "number": item.get("number"),
         "title": item.get("title"),
@@ -972,10 +974,13 @@ def _normalize_pr(
     repository: str | None = None,
     owner_authored: bool | None = None,
     reviewer_model_family: str | None = None,
+    private_verify_tree_mount: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     files = _files(pr)
     checks = _checks(pr)
     number = pr.get("number")
+    item_repository = str(pr.get("repository") or "").strip() or None
+    effective_repository = item_repository or repository
     url = pr.get("url") or (f"https://github.com/pull/{number}" if number else "")
     raw_state = str(pr.get("state") or "").upper()
     if not raw_state:
@@ -1000,6 +1005,7 @@ def _normalize_pr(
     independent = conclusion.pop("independent_review", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
     item: dict[str, Any] = {
+        **({"repository": item_repository} if item_repository else {}),
         "number": number,
         "title": _redact_text(pr.get("title"), limit=180),
         "url": _redact_text(url, limit=220),
@@ -1060,9 +1066,10 @@ def _normalize_pr(
             item,
             fresh_audit_exact_heads=fresh_audit_exact_heads,
             readiness_observations=readiness_observations or {},
-            repository=repository,
+            repository=effective_repository,
             review_threads=_as_dict(pr.get("review_thread_summary")),
             cross_model_review_needed=cross_model_review_needed,
+            private_verify_tree_mount=private_verify_tree_mount,
         )
     )
     if owner_authored is not None:
@@ -1097,6 +1104,8 @@ def build_pr_review_packet(
     wait_for_ci: bool = True,
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     reviewer_model_family: str | None = None,
+    repositories: Sequence[str] = (),
+    private_verify_tree_mount: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     normalized_state_filter = normalize_pr_state_filter(state_filter)
     normalized_priority = normalize_review_priority(review_priority)
@@ -1122,6 +1131,7 @@ def build_pr_review_packet(
             repository=repository,
             owner_authored=owner_identity["owner_authored"][index] if owner_identity else None,
             reviewer_model_family=reviewer_model_family,
+            private_verify_tree_mount=private_verify_tree_mount,
         )
         for index, item in enumerate(pull_requests)
     ]
@@ -1303,6 +1313,7 @@ def build_pr_review_packet(
             "command": COMMAND,
             "cli_command": "loopx pr-review [--goal-id GOAL --agent-id AGENT] [--repo owner/repo] [--target-exact-head NUMBER@HEAD_OID] [--state open|merged|all] [--review-order forward|reverse] [--since ISO]",
             "repository": repository,
+            **({"repositories": list(repositories)} if repositories else {}),
             "limit": max(1, limit),
             "state_filter": normalized_state_filter,
             "since": since,
@@ -1464,8 +1475,9 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
             lines.append("- none")
             return
         for item in sequence:
+            repo_prefix = f"[{item.get('repository')}] " if item.get("repository") else ""
             lines.append(
-                f"{item.get('rank')}. [#{item.get('number')} {item.get('title')}]({item.get('url')}) "
+                f"{item.get('rank')}. {repo_prefix}[#{item.get('number')} {item.get('title')}]({item.get('url')}) "
                 f"[{item.get('state')}] - "
                 f"{item.get('review_depth')} / main_risk=`{item.get('main_risk_level')}` "
                 f"/ risk_hint=`{item.get('risk_hint_level')}`: {item.get('why_now')}"
@@ -1479,8 +1491,9 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
     if not sequence:
         lines.append("- none")
     for item in sequence:
+        repo_prefix = f"[{item.get('repository')}] " if item.get("repository") else ""
         lines.append(
-            f"{item.get('rank')}. [#{item.get('number')} {item.get('title')}]({item.get('url')}) "
+            f"{item.get('rank')}. {repo_prefix}[#{item.get('number')} {item.get('title')}]({item.get('url')}) "
             f"[{item.get('state')}] - "
             f"{item.get('review_depth')} / main_risk=`{item.get('main_risk_level')}` "
             f"/ risk_hint=`{item.get('risk_hint_level')}`: {item.get('why_now')}"
@@ -1502,6 +1515,7 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
                 "",
                 row_instruction,
                 "",
+                *( [f"- repository: `{pr.get('repository')}`"] if pr.get("repository") else [] ),
                 f"- url: {pr.get('url')}",
                 f"- state: `{pr.get('state')}`",
                 f"- review action: `{action_kind or 'none'}`",

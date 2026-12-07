@@ -13,6 +13,7 @@ from ..capabilities.pr_review_queue import (
     DEFAULT_REVIEW_PRIORITY,
     build_pull_request_review_queue_observation,
     normalize_fresh_audit_exact_heads,
+    resolve_private_verify_tree_mount,
 )
 from ..capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
@@ -282,6 +283,7 @@ def handle_pr_review_command(
                     raise ValueError("PR review --agent-id conflicts with the current thread binding")
                 review_agent_id = binding["agent_id"]
         review_configuration = resolve_configuration(goal, machine_configuration, review_agent_id)
+        configured_repositories = list(review_configuration.get("repositories") or [])
         wait_for_ci = review_configuration["wait_for_ci"]
         ci_options: dict[str, Any] = {"wait_for_ci": False} if not wait_for_ci else {}
         if getattr(args, "check_approval_closeout", None):
@@ -291,7 +293,11 @@ def handle_pr_review_command(
                     args.previous_observation_json, args.handled_exact_head,
                     args.projected_exact_head, args.since, args.fresh_audit_exact_head, target_exact_heads)):
                 raise ValueError("approval closeout cannot be combined with scan, fixture, result, or readiness options")
-            repository = args.repo or resolve_current_github_repository()
+            repository = args.repo or (
+                configured_repositories[0]
+                if goal_id and len(configured_repositories) == 1
+                else resolve_current_github_repository()
+            )
             if not repository:
                 raise ValueError("approval closeout requires a GitHub repository")
             payload = read_github_approval_closeout(repository=repository, exact_head=args.check_approval_closeout)
@@ -406,15 +412,50 @@ def handle_pr_review_command(
                 )
                 source = "fixture"
             else:
-                repository = repository or resolve_current_github_repository()
-                if not repository:
-                    raise RuntimeError("GitHub repository could not be resolved")
                 reviewer_login = resolve_current_github_login()
-                pull_request = fetch_github_pull_request(
-                    repo=repository,
-                    number=number,
-                    **ci_options,
-                )
+                if not repository and goal_id and configured_repositories:
+                    if len(configured_repositories) == 1:
+                        repository = configured_repositories[0]
+                        pull_request = fetch_github_pull_request(
+                            repo=repository,
+                            number=number,
+                            **ci_options,
+                        )
+                    else:
+                        expected_head = expected_exact_head.split("@", 1)[1]
+                        matched_repo: str | None = None
+                        matched_pr: dict[str, Any] | None = None
+                        for candidate_repo in configured_repositories:
+                            try:
+                                candidate_pr = fetch_github_pull_request(
+                                    repo=candidate_repo,
+                                    number=number,
+                                    **ci_options,
+                                )
+                            except Exception:
+                                continue
+                            if str(candidate_pr.get("headRefOid") or "").strip().lower() == expected_head:
+                                if matched_repo is not None:
+                                    raise ValueError(
+                                        f"merge readiness target {expected_exact_head} matched multiple configured repositories"
+                                    )
+                                matched_repo = candidate_repo
+                                matched_pr = candidate_pr
+                        if matched_repo is None or matched_pr is None:
+                            raise ValueError(
+                                f"merge readiness target {expected_exact_head} was not found in configured repositories"
+                            )
+                        repository = matched_repo
+                        pull_request = matched_pr
+                else:
+                    repository = repository or resolve_current_github_repository()
+                    if not repository:
+                        raise RuntimeError("GitHub repository could not be resolved")
+                    pull_request = fetch_github_pull_request(
+                        repo=repository,
+                        number=number,
+                        **ci_options,
+                    )
                 review_threads = fetch_github_review_thread_summary(
                     repo=repository,
                     number=number,
@@ -517,9 +558,11 @@ def handle_pr_review_command(
                 label="previous observation JSON",
             )
         repository = args.repo
+        active_repositories: list[str] = []
         source = "github_cli"
         reviewer_login = None
         reviewer_model_family = None
+        mount_status = resolve_private_verify_tree_mount(goal=goal)
         if args.fixture:
             repository_from_fixture, pull_requests, reviewer_login = load_pr_fixture(
                 Path(args.fixture).expanduser()
@@ -541,7 +584,11 @@ def handle_pr_review_command(
             source = "fixture"
             source_scan = None
         else:
-            repository = repository or resolve_current_github_repository()
+            if goal_id and not repository and configured_repositories:
+                active_repositories = list(configured_repositories)
+                repository = ", ".join(active_repositories)
+            else:
+                repository = repository or resolve_current_github_repository()
             reviewer_login = resolve_current_github_login()
             if goal_id and review_agent_id and reviewer_login:
                 execution = current_codex_execution_identity()
@@ -552,35 +599,121 @@ def handle_pr_review_command(
                     "authenticated GitHub reviewer identity is required for "
                     "autonomous author-owned scheduling"
                 )
-            if target_exact_heads:
+            if active_repositories:
+                if target_exact_heads:
+                    requested_targets = sorted(
+                        normalize_fresh_audit_exact_heads(target_exact_heads),
+                        key=lambda item: (int(item.split("@", 1)[0]), item),
+                    )
+                    combined_prs: list[dict[str, Any]] = []
+                    for target in requested_targets:
+                        matched_rows: list[dict[str, Any]] = []
+                        for repo_slug in active_repositories:
+                            try:
+                                repo_scan = scan_github_pull_request_targets(
+                                    repository=repo_slug,
+                                    exact_heads=[target],
+                                    **scan_options,
+                                )
+                            except (RuntimeError, ValueError):
+                                continue
+                            for row in repo_scan.get("pull_requests") or []:
+                                if isinstance(row, dict):
+                                    row["repository"] = repo_slug
+                                    matched_rows.append(row)
+                        if not matched_rows:
+                            raise ValueError(
+                                f"target exact head {target} was not found in configured repositories"
+                            )
+                        if len(matched_rows) > 1:
+                            raise ValueError(
+                                f"target exact head {target} matched multiple configured repositories"
+                            )
+                        combined_prs.extend(matched_rows)
+                    source_scan = {
+                        "schema_version": "pr_review_source_scan_v0",
+                        "complete": True,
+                        "mode": "exact_targets",
+                        "repositories": list(active_repositories),
+                        "requested_exact_heads": requested_targets,
+                        "observed_exact_heads": requested_targets,
+                        "pull_requests": combined_prs,
+                        "states": [
+                            {
+                                "state": "exact_targets",
+                                "fetch_limit": len(requested_targets),
+                                "fetched_count": len(combined_prs),
+                                "included_after_window": len(combined_prs),
+                                "detail_read_failures": 0,
+                                "source_saturated": False,
+                                "source_read_valid": True,
+                            }
+                        ],
+                    }
+                    source = "github_cli_exact_targets"
+                    pull_requests = combined_prs
+                else:
+                    combined_prs = []
+                    combined_states: list[dict[str, Any]] = []
+                    repo_complete = True
+                    for repo_slug in active_repositories:
+                        repo_scan = scan_github_pull_requests(
+                            repo=repo_slug,
+                            limit=max(1, args.limit) + 1,
+                            state_filter=resolved_state_filter,
+                            since=args.since,
+                            **scan_options,
+                        )
+                        if repo_scan.get("complete") is not True:
+                            repo_complete = False
+                        for row in repo_scan.get("pull_requests") or []:
+                            if isinstance(row, dict):
+                                row["repository"] = repo_slug
+                                combined_prs.append(row)
+                        for state_row in repo_scan.get("states") or []:
+                            if isinstance(state_row, dict):
+                                combined_states.append(dict(state_row) | {"repository": repo_slug})
+                    source_scan = {
+                        "schema_version": "pr_review_source_scan_v0",
+                        "complete": repo_complete,
+                        "repositories": list(active_repositories),
+                        "pull_requests": combined_prs,
+                        "states": combined_states,
+                    }
+                    pull_requests = combined_prs
+            elif target_exact_heads:
                 if not repository:
                     raise RuntimeError("GitHub repository could not be resolved")
-                source_scan = scan_github_pull_request_targets(
+                target_scan = scan_github_pull_request_targets(
                     repository=repository,
                     exact_heads=target_exact_heads,
                     **scan_options,
                 )
+                source_scan = target_scan
                 source = "github_cli_exact_targets"
+                pull_requests = target_scan["pull_requests"]
             else:
-                source_scan = scan_github_pull_requests(
+                queue_scan = scan_github_pull_requests(
                     repo=repository,
                     limit=max(1, args.limit) + 1,
                     state_filter=resolved_state_filter,
                     since=args.since,
                     **scan_options,
                 )
-            pull_requests = source_scan["pull_requests"]
+                source_scan = queue_scan
+                pull_requests = queue_scan["pull_requests"]
         if readiness_observations:
             observed_rows = []
             for row in pull_requests:
                 observed_number = row.get("number")
                 head_oid = str(row.get("headRefOid") or "").strip().casefold()
+                row_repository = str(row.get("repository") or repository or "").strip()
                 exact_head = (
                     f"{observed_number}@{head_oid}"
                     if isinstance(observed_number, int) and head_oid
                     else ""
                 )
-                if observation_key(str(repository or ""), exact_head) not in readiness_observations:
+                if observation_key(row_repository, exact_head) not in readiness_observations:
                     continue
                 if args.fixture:
                     raw_threads = row.get("review_thread_summary")
@@ -593,17 +726,17 @@ def handle_pr_review_command(
                             "failure_code": "fixture_review_thread_summary_missing",
                         }
                 else:
-                    observed_rows.append(row)
+                    observed_rows.append((row_repository, row))
             if observed_rows:
                 with ThreadPoolExecutor(max_workers=min(8, len(observed_rows))) as pool:
                     summaries = pool.map(
-                        lambda row: fetch_github_review_thread_summary(
-                            repo=str(repository or ""),
-                            number=row["number"],
+                        lambda pair: fetch_github_review_thread_summary(
+                            repo=pair[0],
+                            number=pair[1]["number"],
                         ),
                         observed_rows,
                     )
-                    for row, summary in zip(observed_rows, summaries, strict=True):
+                    for (_row_repo, row), summary in zip(observed_rows, summaries, strict=True):
                         row["review_thread_summary"] = summary
         if checkpoint_path is not None and previous_observation:
             checkpoint_repository = str(
@@ -633,6 +766,8 @@ def handle_pr_review_command(
             wait_for_ci=wait_for_ci,
             readiness_observations=readiness_observations,
             reviewer_model_family=reviewer_model_family,
+            repositories=active_repositories,
+            private_verify_tree_mount=mount_status,
         )
         payload["request"]["goal_id"] = goal_id
         payload["request"]["review_configuration"] = review_configuration
