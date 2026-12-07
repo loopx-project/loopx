@@ -1070,11 +1070,14 @@ class CodexChatAgentSession:
         if self.process.stdin is None:
             raise self._runtime_error("Codex app-server input stream is closed.")
         frame = json.dumps(payload, ensure_ascii=False) + "\n"
+        turn_start = payload.get("method") == "turn/start"
         try:
             if write_guard is not None:
-                self._guarded_write(frame, write_guard, deadline=deadline)
+                self._guarded_write(frame, write_guard, deadline=deadline, turn_start=turn_start)
                 return
             with self._write_lock:
+                if turn_start:
+                    self._first_rollout = None
                 self.process.stdin.write(frame)
                 self.process.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
@@ -1084,7 +1087,7 @@ class CodexChatAgentSession:
 
     def _guarded_write(
         self, frame: str, write_guard: Callable[[], AbstractContextManager[None]], *,
-        deadline: float | None,
+        deadline: float | None, turn_start: bool,
     ) -> None:
         from .extensions.process_runtime import force_terminate_process, write_process_stdin_before_deadline
 
@@ -1106,6 +1109,10 @@ class CodexChatAgentSession:
                         except Exception as error:
                             raise RuntimeError("native input receiver cleanup unconfirmed") from error
                         raise TimeoutError("native input dispatch deadline expired")
+                    # Once a write starts, its delivery can be uncertain. A guard
+                    # rejection before this point leaves the fresh-thread evidence.
+                    if turn_start:
+                        self._first_rollout = None
                     write_process_stdin_before_deadline(
                         process, frame, deadline=dispatch_deadline,
                         cancel_and_reap=lambda: force_terminate_process(
@@ -1676,7 +1683,6 @@ class CodexChatAgentSession:
             request_id = self.next_request_id
             self.next_request_id += 1
             first_rollout = self._first_rollout
-            self._first_rollout = None
         image_dir = None
         if reply_image_turn_id is not None:
             from .capabilities.native_chat.file_discovery import reply_image_directory

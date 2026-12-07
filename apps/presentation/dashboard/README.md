@@ -1,5 +1,7 @@
 # LoopX Dashboard
 
+> **Deprecated**: `apps/workbench/` is now the primary LoopX desktop and browser workspace (`LoopX.app` defaults to Workbench). This legacy package is maintained only for `LOOPX_DESKTOP_SURFACE=legacy` fallback and remaining capability absorption; see [`DEPRECATED.md`](DEPRECATED.md) for the capability matrix and retirement waves.
+
 This is the Personal Workspace and contributor tooling app for LoopX. It renders the
 status data contract with a React/Vite control-plane UI.
 

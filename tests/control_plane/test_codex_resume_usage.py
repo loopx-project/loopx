@@ -153,11 +153,14 @@ def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed
     }
 
 
-@pytest.mark.parametrize("condition", ["first", "other_index_path", "history", "other_turn", "resume"])
+@pytest.mark.parametrize("condition", ["first", "guard_rejected", "other_index_path", "history", "other_turn", "resume"])
 def test_app_send_reconciles_lazily_created_first_rollout(
     tmp_path, indexed_rollout, monkeypatch, condition,
 ):
+    from contextlib import contextmanager, nullcontext
+
     from loopx import chat_agent
+    from loopx.extensions import process_runtime
     from tests.test_chat_agent import _FakeAppServerProcess, _stub_app_server_process
 
     indexed_rollout.unlink()
@@ -175,8 +178,11 @@ def test_app_send_reconciles_lazily_created_first_rollout(
         resume_thread_id=SESSION if condition == "resume" else None,
     )
     session.messages = Queue()
+    native_frames = []
 
-    def write(packet):
+    def write_native_turn(_process, frame, **_kwargs):
+        packet = json.loads(frame)
+        native_frames.append(packet)
         assert packet["method"] == "turn/start" and not indexed_rollout.exists()
         [user_input] = packet["params"]["input"]
         assert user_input["type"] == "text" and PROMPT in user_input["text"]
@@ -209,12 +215,22 @@ def test_app_send_reconciles_lazily_created_first_rollout(
             "threadId": SESSION, "turn": {"id": TURN, "status": "completed"},
         }})
 
+    @contextmanager
+    def reject_before_write():
+        raise ValueError("fixture launch rejected")
+        yield
+
     observed = []
-    monkeypatch.setattr(session, "_write", write)
+    monkeypatch.setattr(process_runtime, "write_process_stdin_before_deadline", write_native_turn)
     with closing(session):
-        session.send(PROMPT, on_usage_observed=observed.append)
+        if condition == "guard_rejected":
+            with pytest.raises(ValueError, match="fixture launch rejected"):
+                session.send(PROMPT, on_usage_observed=observed.append, turn_start_guard=reject_before_write)
+            assert not native_frames and not observed and not indexed_rollout.exists()
+        session.send(PROMPT, on_usage_observed=observed.append, turn_start_guard=nullcontext)
+    assert len(native_frames) == 1
     expected = {"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
-    assert observed == ([expected] if condition == "first" else [])
+    assert observed == ([expected] if condition in {"first", "guard_rejected"} else [])
 
 
 @pytest.mark.parametrize("missing_first", [True, False], ids=["missing-first", "missing-last"])

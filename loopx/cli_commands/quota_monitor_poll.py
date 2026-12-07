@@ -212,7 +212,18 @@ def record_automatic_heartbeat_stall(
     if existing_stall is None and (
         not automatic_wait or not monitor_quiet_stall_observation_required(payload)
     ):
-        return payload, status_payload, cache_metadata, "not_applicable"
+        workspace_stall = payload.get("workspace_guard_stall")
+        observed_stall = (
+            str(workspace_stall.get("stall_observation") or "").strip()
+            if isinstance(workspace_stall, Mapping)
+            else ""
+        )
+        return (
+            payload,
+            status_payload,
+            cache_metadata,
+            observed_stall or "not_applicable",
+        )
     from ..capabilities.explore.composition_frontier import (
         project_live_explore_composition_frontier,
     )

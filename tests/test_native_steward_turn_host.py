@@ -27,7 +27,7 @@ steward = steward_fixture
 
 
 def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validator=True,
-                    validation_argv=None, legacy_command=None):
+                    validation_argv=None, legacy_command=None, candidate=None):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     sid, managed = original(steward)
     storage(steward[1], provider)
@@ -55,7 +55,7 @@ def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validato
         *(["--validation-command", legacy_command] if legacy_command else
           ["--validation-command-json", json.dumps(declaration)] if validator else []), "--execute")
     fake = Path(runtime.codex_bin)
-    candidate = {"result_kind": "validated_completion", "classification": "implementation",
+    candidate = candidate or {"result_kind": "validated_completion", "classification": "implementation",
         "summary": "The synthetic readiness source is ready.", "next_action": "Continue the original authorized work.",
         "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
         "vision_unchanged_reason": "The original task remains the current route.",
@@ -158,7 +158,65 @@ def test_managed_app_attempt_usage_survives_independent_validation(steward, tmp_
     assert inspect_usage() == expected and capture.read_bytes() == original_calls
 
 
-@pytest.mark.parametrize("fault", ["unbound", "changed-checker"])
+@pytest.mark.parametrize("observation", [True, False], ids=["observation", "refuse-completion"])
+def test_managed_task_without_declared_checks_can_investigate_in_original_session(
+    steward, tmp_path, monkeypatch, observation
+):
+    summary = "The readiness source contains one entry."
+    candidate = {"result_kind": "wait", "summary": summary, "classification": "observation",
+                 "next_action": "Check the remaining source."}
+    service, session, actor, todo_id, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, validator=False, candidate=candidate if observation else None)
+    store, runtime, *_ = steward
+    sid = session["session_id"]
+    start = capture.stat().st_size
+    accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="observe", todo_id=todo_id)
+    assert created
+    finished = finish(runtime, accepted)
+    response = finished["response"]
+    native = response["native_loopx"]
+    assert native["status"] == "stopped" and native["result_kind"] == "wait", native
+    assert native["effects"]["host_invoked"]
+    assert not native["effects"]["state_written"] and not native["effects"]["quota_spent"]
+    if observation:
+        assert response["message"] == summary
+    calls = [json.loads(line) for line in capture.read_bytes()[start:].splitlines()]
+    starts = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert len(starts) == 1 and starts[0]["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+    todo = cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", todo_id)["todo"]
+    assert todo["status"] == "open" and not todo["done"]
+    recorded = capture.read_bytes()
+    replay, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="observe", todo_id=todo_id)
+    assert not created and replay["turn_id"] == finished["turn_id"] and recorded == capture.read_bytes()
+    assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
+    other_sessions = [row for row in store.list_sessions() if row["session_id"] != sid]
+    assert other_sessions
+    for other in other_sessions:
+        assert service.inspect(other["session_id"], operation_id="observe")["turn"] is None
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_managed_task_reports_its_observed_blocker_and_next_action(steward, tmp_path, monkeypatch, declared):
+    summary = "The verification input is missing."
+    next_action = "Attach the signed verification input."
+    candidate = {"result_kind": "user_action_required", "classification": "missing_input",
+                 "summary": summary, "next_action": next_action}
+    service, session, actor, todo_id, _, _ = managed_fixture(
+        steward, tmp_path, monkeypatch, validator=declared, candidate=candidate)
+    sid = session["session_id"]
+    turn, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="missing-input", todo_id=todo_id)
+    assert created
+    response = finish(steward[1], turn)["response"]
+    native = response["native_loopx"]
+    assert native["status"] == "stopped" and native["result_kind"] == "user_action_required"
+    assert native["effects"]["host_invoked"] and not native["effects"]["state_written"]
+    assert not native["effects"]["quota_spent"] and response["gate"] is None
+    assert response["message"] == summary + "\n\n" + next_action
+    replay, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="missing-input", todo_id=todo_id)
+    assert not created and replay["response"]["message"] == response["message"]
+
+
+@pytest.mark.parametrize("fault", ["unbound", "changed-checker", "corrupt-required"])
 def test_native_goal_checks_cannot_bypass_unavailable_sources(steward, tmp_path, monkeypatch, fault):
     service, session, actor, todo_id, observation, capture = managed_fixture(steward, tmp_path, monkeypatch)
     runtime = steward[1]
