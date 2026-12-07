@@ -25,6 +25,7 @@ from ...command_invocation import loopx_cli_argv
 from ...entrypoint import pin_utf8_stdio
 from ...file_lock import exclusive_file_lock
 from . import AGY_HOST_CAPABILITIES as AGY_HOST_CAPABILITIES
+from . import AGY_STOP_HOOK_TIMEOUT_SECONDS
 from .launchd_watchdog import (
     DEFAULT_LAUNCHD_INTERVAL_SECONDS,
     DEFAULT_LONG_IDLE_SECONDS,
@@ -38,6 +39,8 @@ MIN_INBOX_WAKE_COOLDOWN_SECONDS = 60
 LS_RESTART_SKEW_SECONDS = 5.0
 _ADMISSION_PROBE_TIMEOUT_SECONDS = 30
 _NATIVE_INPUT_RPC_TIMEOUT_SECONDS = 8.0
+_STOP_REPLY_MARGIN_SECONDS = 2.0
+_RETRY_STATE_LOCK_TIMEOUT_SECONDS = 2.0
 _CONVERSATION_SERVICE_TIMEOUT_SECONDS = 2.5
 _CASCADE_SUMMARY_TIMEOUT_SECONDS = 5.0
 _CONVERSATION_RUN_STATE_TO_CASCADE_STATUS: dict[str, str] = {
@@ -88,14 +91,23 @@ def _core_args(args: argparse.Namespace, command: list[str]) -> list[str]:
     )
 
 
-def _admitted(args: argparse.Namespace) -> bool:
+def _remaining_timeout(deadline: float | None, limit: float) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Antigravity Stop deadline expired")
+    return min(limit, remaining)
+
+
+def _admitted(args: argparse.Namespace, *, deadline: float | None = None) -> bool:
     # The retry gate observes Core. The resumed heartbeat reads its own work.
     read = subprocess.run(
         _core_args(args, ["quota", "should-run", "--scheduler-observation"]),
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=_ADMISSION_PROBE_TIMEOUT_SECONDS,
+        timeout=_remaining_timeout(deadline, _ADMISSION_PROBE_TIMEOUT_SECONDS),
         check=True,
         env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
     )
@@ -157,10 +169,12 @@ def _read_state(args: argparse.Namespace) -> dict[str, Any]:
 
 
 @contextmanager
-def _state(args: argparse.Namespace) -> Iterator[dict[str, Any]]:
+def _state(
+    args: argparse.Namespace, *, timeout_seconds: float = _RETRY_STATE_LOCK_TIMEOUT_SECONDS,
+) -> Iterator[dict[str, Any]]:
     path = _state_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_file_lock(path, timeout_seconds=2):
+    with exclusive_file_lock(path, timeout_seconds=timeout_seconds):
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         yield data
         temporary = path.with_suffix(".tmp")
@@ -181,7 +195,9 @@ def _reserve_retry(state: dict[str, Any], input_key: str) -> bool:
     return True
 
 
-def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] | None:
+def _native_input(
+    args: argparse.Namespace, text: str, *, deadline: float | None = None,
+) -> tuple[str, str, int] | None:
     """Freeze the native input identity, including repeated identical messages."""
     from ...chat_agent import CodexChatAgentError
     from ...capabilities.native_chat.antigravity_adapter import (
@@ -194,7 +210,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
     address = os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_LS_URL")
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
     if not address and not token:
-        endpoint = discover_antigravity_language_server()
+        endpoint = discover_antigravity_language_server(deadline=deadline)
         if endpoint is None:
             return None
         address, token = endpoint["url"], endpoint["csrf_token"]
@@ -208,7 +224,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
             token,
             "GetCascadeTrajectory",
             payload,
-            timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+            timeout=_remaining_timeout(deadline, _NATIVE_INPUT_RPC_TIMEOUT_SECONDS),
         )
         total = before.get("numTotalSteps")
         status = before.get("status")
@@ -229,7 +245,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
                 token,
                 "GetCascadeTrajectorySteps",
                 {**payload, "stepOffset": offset, "startIndex": offset, "endIndex": end},
-                timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+                timeout=_remaining_timeout(deadline, _NATIVE_INPUT_RPC_TIMEOUT_SECONDS),
             ).get("steps")
 
         start = max(0, total - 128)
@@ -257,7 +273,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
             token,
             "GetCascadeTrajectory",
             payload,
-            timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+            timeout=_remaining_timeout(deadline, _NATIVE_INPUT_RPC_TIMEOUT_SECONDS),
         )
     except (ValueError, CodexChatAgentError, OSError):
         return None
@@ -297,14 +313,26 @@ def stop_hook(args: argparse.Namespace, event: dict[str, Any]) -> dict[str, Any]
     text = event.get("lastUserInput")
     if not isinstance(text, str) or not text:
         return {}
-    native = _native_input(args, text)
-    if native is None or not _admitted(args) or _native_input(args, text) != native:
-        return {}
-    with _state(args) as state:
-        if not _reserve_retry(state, native[0]):
+    deadline = time.monotonic() + AGY_STOP_HOOK_TIMEOUT_SECONDS - _STOP_REPLY_MARGIN_SECONDS
+    recheck_deadline = deadline - _RETRY_STATE_LOCK_TIMEOUT_SECONDS
+    # Keep time for both Core observation and a fresh native snapshot before writing a retry.
+    admission_deadline = recheck_deadline - _NATIVE_INPUT_RPC_TIMEOUT_SECONDS
+    initial_deadline = admission_deadline - _NATIVE_INPUT_RPC_TIMEOUT_SECONDS
+    try:
+        native = _native_input(args, text, deadline=initial_deadline)
+        if native is None or not _admitted(args, deadline=admission_deadline):
             return {}
+        if _native_input(args, text, deadline=recheck_deadline) != native:
+            return {}
+        prompt = bootstrap_prompt(args)
+        with _state(args, timeout_seconds=_remaining_timeout(deadline, _RETRY_STATE_LOCK_TIMEOUT_SECONDS)) as state:
+            _remaining_timeout(deadline, _RETRY_STATE_LOCK_TIMEOUT_SECONDS)
+            if not _reserve_retry(state, native[0]):
+                return {}
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return {}
     # Reservation is durable before returning the native continuation decision.
-    return {"decision": "continue", "reason": bootstrap_prompt(args)}
+    return {"decision": "continue", "reason": prompt}
 
 
 def _parse_iso_epoch(raw: object) -> float | None:
