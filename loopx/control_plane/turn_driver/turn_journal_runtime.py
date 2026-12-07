@@ -100,6 +100,17 @@ def _validate_recovery_audit(value: Any) -> bool:
     )
 
 
+def _validate_codex_role_configuration(value: Any) -> bool:
+    return (
+        isinstance(value, Mapping)
+        and set(value) == {"host", "execution_mode", "iteration_context", "operator_input"}
+        and value.get("host") == "codex-cli"
+        and value.get("execution_mode") == "isolated-headless"
+        and value.get("iteration_context") in ("fresh", "resume")
+        and isinstance(value.get("operator_input"), bool)
+    )
+
+
 def interpret_turn_journal_projection(
     journal: Mapping[str, Any],
     *,
@@ -128,7 +139,7 @@ def interpret_turn_journal_projection(
     if tokens:
         request["source_number_tokens"] = tokens
     payload = effect_runtime_result("turn_journal.inspect", request)
-    if not isinstance(payload, dict) or set(payload) != _PROJECTION_KEYS:
+    if not isinstance(payload, dict) or set(payload) - {"codex_role_configuration"} != _PROJECTION_KEYS:
         raise RuntimeError(
             "TypeScript Turn-journal inspection projection shape mismatch"
         )
@@ -149,6 +160,13 @@ def interpret_turn_journal_projection(
         or not all(isinstance(violation, str) for violation in payload["violations"])
         or not _validate_recovery_decision(payload.get("recovery_decision"))
         or not _validate_recovery_audit(payload.get("last_recovery"))
+        or (
+            "codex_role_configuration" in payload
+            and (
+                payload.get("journal_consistent") is not True
+                or not _validate_codex_role_configuration(payload["codex_role_configuration"])
+            )
+        )
         or not isinstance(payload.get("recorded_effects"), dict)
         or set(payload["recorded_effects"]) != {
             "host_invoked", "state_written", "quota_spent", "scheduler_acknowledged",
