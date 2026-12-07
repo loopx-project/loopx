@@ -28,6 +28,7 @@ from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from .readiness import (
     CORE_VIEW_VALIDATORS,
     ResolvedRuntimeEntrypoint,
+    extension_runtime,
     runtime_process_environment,
 )
 from .manifest import validate_extension_id
@@ -369,9 +370,9 @@ def _runtime_presentation_view_validator(
     runtime_entrypoint: ResolvedRuntimeEntrypoint,
     manifest: PayloadView,
 ) -> ViewValidator:
-    runtime = manifest.get("runtime")
-    if not isinstance(runtime, Mapping):
+    if not isinstance(manifest.get("runtime"), Mapping):
         raise ValueError("extension active manifest is incomplete")
+    runtime: PayloadView = extension_runtime(manifest)
     timeout_raw = runtime.get("timeout_seconds")
     if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float, str)):
         raise ValueError("extension active manifest is incomplete")
