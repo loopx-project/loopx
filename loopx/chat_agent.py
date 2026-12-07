@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from .control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
+from .control_plane.turn_driver.native_context_profile import (
+    NATIVE_CONTEXT_STDIO_CONFIG_KEY,
+    private_capture_supported,
+)
 from .presentation.codex_activity import CodexActivitySteps
 from .chat import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -581,6 +585,7 @@ class CodexChatAgentSession:
         _compatibility_catalog_path: Path | None = None,
         has_history_import: bool = False,
         requires_native_turn_options: bool = False,
+        managed_context_reader: bool = False,
         implicit_codex_home: Path | None = None,
         thread_name: str | None = None,
         oar_client: Any = None,
@@ -634,6 +639,10 @@ class CodexChatAgentSession:
             # The native filesystem helper re-executes this binary. A symlink
             # under the user's home must not require opening that directory.
             resolved = str(Path(resolved).resolve())
+        if managed_context_reader:
+            from .control_plane.turn_driver.native_context_profile import native_context_stdio_config
+
+            host_config = native_context_stdio_config(host_config)
         owner_git_write = (project_context is not None and not permissions_profile
             and selected_sandbox == "workspace-write"
             and (root / ".git").is_dir() and not (root / ".git").is_symlink())
@@ -725,6 +734,9 @@ class CodexChatAgentSession:
             session._backend_route = backend_route
             return session
         command = [resolved, "app-server"]
+        if requires_native_turn_options and private_capture_supported():
+            # Managed shell tools read LoopX state inside a read-only sandbox.
+            command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
         if permissions_profile or worker_identity is not None:
             # Keep this native store independent even when the account's
             # default credential backend is a shared OS keychain.
@@ -1053,6 +1065,7 @@ class CodexChatAgentSession:
                     account_runtime_root=account_runtime_root,
                     account_consumer=account_consumer,
                     requires_native_turn_options=requires_native_turn_options,
+                    managed_context_reader=managed_context_reader,
                     _compatibility_catalog_path=catalog_path,
                 )
         except Exception:
@@ -1703,7 +1716,9 @@ class CodexChatAgentSession:
             and not _native_task
             and self._primed_turn_prompt_mode == prompt_mode
         )
-        if output_schema is None:
+        # Native task messages already carry the signed Turn prompt and result
+        # contract. The ordinary Chat review envelope belongs to interactive Chat.
+        if output_schema is None and not _native_task:
             text = _turn_prompt(
                 text,
                 context_summary="" if is_primed else self.context_summary,
@@ -1922,7 +1937,7 @@ class CodexChatAgentSession:
                                         reply_image_turn_id=reply_image_turn_id, reply_documents=reply_documents,
                                         envelope_intents=envelope_intents)
         if output_schema is None and on_event:
-            if (
+            if not _native_task and (
                 CHAT_REVIEW_OPEN_TAG not in raw_response
                 or CHAT_REVIEW_CLOSE_TAG not in raw_response
             ):

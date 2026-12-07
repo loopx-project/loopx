@@ -162,7 +162,7 @@ async function main(): Promise<void> {
   manager.hiddenSessionDirs = config.hiddenSessionDirs;
   localSessions.start();
   machineUsage?.start();
-  manager.recoverInterrupted();
+  const interruptedTurns = manager.recoverInterrupted();
   manager.personal.proactive.recover();
   // Started after recovery: turns a restart cut off are not news from a Worker.
   const workerReports = new WorkerReports(manager);
@@ -196,10 +196,16 @@ async function main(): Promise<void> {
     loopx,
     coreUrl: loopx.coreEndpoint,
     dataDir: config.dataDir,
+    feishuBridge: feishu,
   });
   const stewardSocketServer = stewardServer(stewardLedger);
   if (!await listenPrivate(stewardSocketServer, stewardLedger.socketPath)) throw new Error('Steward socket is already in use');
   manager.mainConversationEnv = (threadId) => stewardLedger.mainConversationEnvironment(threadId);
+  // Queue and reconcile any human queries interrupted by the daemon restart so every query receives a closing reply.
+  stewardLedger.replyRecovery.enqueueInterrupted(interruptedTurns);
+  void stewardLedger.replyRecovery.reconcilePending().catch((err) => {
+    console.warn(`[steward-reply-recovery] startup reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+  });
   // Extensions start after recovery, scheduling and collaboration, and before anything is served,
   // so the first thing they hear is a machine that is ready.
   const extensions = new ExtensionHost({

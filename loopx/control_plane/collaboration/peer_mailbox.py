@@ -169,6 +169,27 @@ def operation(path: Path) -> dict | None:
     return _decode(rows[0][0]) if rows else None
 
 
+def publication_views(operation_path: Path, entry_path: Path) -> tuple[dict | None, dict | None]:
+    """Read the sender and recipient addresses on one SQLite snapshot.
+
+    An operation can already belong to a different recipient. Look up both
+    addresses independently so the caller can detect that conflict.
+    """
+    rows = _read(operation_path.parents[2], """
+        SELECT source.body, COALESCE(target.receiver_override, target.body),
+               CASE WHEN target.receiver_override IS NULL THEN target.delivered_at END
+        FROM (SELECT 1) AS address
+        LEFT JOIN requests AS source ON source.sender_scope=? AND source.operation=?
+        LEFT JOIN requests AS target ON target.receiver_scope=? AND target.request_id=?
+    """, (operation_path.parent.name, operation_path.stem, entry_path.parent.name, entry_path.stem))
+    if not rows:
+        return None, None
+    [(submitted, received, delivered_at)] = rows
+    operation_record = _decode(submitted) if submitted is not None else None
+    receiver_record = _decode_receiver_row((received, delivered_at)) if received is not None else None
+    return operation_record, receiver_record
+
+
 def addresses(root: Path, request_id: str | None):
     query = "SELECT receiver_scope, request_id FROM requests"
     rows = _read(root, query + " WHERE request_id=?", (request_id,)) if request_id else _read(root, query, ())
@@ -198,13 +219,15 @@ def matching_request_ids(root: Path, request_ids: list[str]) -> set[str]:
     return owned
 
 
-def receiver_entry(path: Path) -> dict | None:
-    rows = _read(path.parents[2], _QUERIES["receiver"], (path.parent.name, path.stem))
-    if not rows:
-        return None
-    body, delivered_at = rows[0]
+def _decode_receiver_row(row: tuple[str, str | None]) -> dict:
+    body, delivered_at = row
     entry = _decode(body)
     return entry if delivered_at is None else {**entry, "delivered_at": delivered_at}
+
+
+def receiver_entry(path: Path) -> dict | None:
+    rows = _read(path.parents[2], _QUERIES["receiver"], (path.parent.name, path.stem))
+    return _decode_receiver_row(rows[0]) if rows else None
 
 
 def update_receiver(path: Path, value: dict) -> None:
