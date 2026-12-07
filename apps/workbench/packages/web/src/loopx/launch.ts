@@ -100,6 +100,7 @@ export interface ControllerTurn {
   agentId: string;
   turnKey: string;
   status: string;
+  configuration?: { iterationContext: 'fresh' | 'resume'; operatorInput: boolean };
   inputEnabled?: true;
   executionLost?: true;
   goalActivation?: { state: 'active' | 'stopped'; title: string; sourceFingerprint: string };

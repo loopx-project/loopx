@@ -281,6 +281,11 @@ export function createEffectRuntimeHandlers(
     ["host_failure.record", lazyHandler(() => import("./turn_driver/host_failure.ts"), ({hostFailureRecordRequest}) => hostFailureRecordRequest)],
     ["host_failure.observe", lazyHandler(() => import("./turn_driver/host_failure.ts"), ({hostFailureObservationRequest}) => hostFailureObservationRequest)],
     ["turn.controller", lazyHandler(() => import("./turn_driver/loop_controller.ts"), ({controllerRequest}) => controllerRequest)],
+    ["turn.codex_role_context", lazyHandler(() => import("./turn_driver/turn_journal.ts"),
+      ({resolveCodexRoleIterationContext}) => (params) => {
+        const request = requiredObject(params, "turn.codex_role_context params");
+        return resolveCodexRoleIterationContext(request.predecessor, request.requested);
+      })],
     ["turn_journal.write", lazyHandler(() => import("./turn_driver/turn_journal_effects.ts"), ({commitTurnJournal}) => commitTurnJournal)],
     ["turn_journal.controller_input", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({queueControllerInput}) => queueControllerInput)],
     ["turn_journal.controller_input.advance", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({advanceControllerInput}) => advanceControllerInput)],
@@ -422,6 +427,7 @@ export function createEffectRuntimeHandlers(
     ["turn.measure_ordinary_tokens", lazyHandler(() => import("./measure-adapter.ts"), ({measure}) => measure)],
     ["quota.turn_envelope.evaluate", lazyHandler(() => import("./quota/turn_envelope.ts"), ({evaluateTurnEnvelope}) => evaluateTurnEnvelope)],
     ["quota.run_decision", lazyHandler(() => import("./quota/run_decision.ts"), ({admitQuotaRunDecision}) => admitQuotaRunDecision)],
+    ["quota.workspace_guard_stall.evaluate", lazyHandler(() => import("./quota/workspace_guard_stall.ts"), ({evaluateWorkspaceGuardStall}) => evaluateWorkspaceGuardStall)],
     ["quota.scoped_override.project", lazyHandler(() => import("./quota/scoped_override.ts"), ({projectScopedOverride}) => projectScopedOverride)],
     ["task_lease.acquire.native", lazyHandler(() => import("./work_items/task_lease_acquire.ts"), ({executeTaskLeaseAcquire}) => executeTaskLeaseAcquire)],
     ["task_lease.inspect.native", lazyHandler(() => import("./work_items/task_lease_inspection.ts"), ({inspectTaskLease}) => inspectTaskLease)],
@@ -903,6 +909,18 @@ export function createEffectRuntimeHandlers(
     [
       "verify_tree.frontier.project",
       lazyHandler(() => import("./verify_tree/frontier.ts"), ({projectVerifyTreeFrontierFromRuntime}) => projectVerifyTreeFrontierFromRuntime),
+    ],
+    [
+      "domain_pack.external_event_ledger.apply",
+      lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({applyExternalEventLedgerFromRuntime}) => applyExternalEventLedgerFromRuntime),
+    ],
+    [
+      "domain_pack.external_event_ledger.project",
+      lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({projectExternalEventLedgerFromRuntime}) => projectExternalEventLedgerFromRuntime),
+    ],
+    [
+      "domain_pack.external_event_ledger.verify",
+      lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({verifyExternalEventLedgerFromRuntime}) => verifyExternalEventLedgerFromRuntime),
     ],
   ]);
 }

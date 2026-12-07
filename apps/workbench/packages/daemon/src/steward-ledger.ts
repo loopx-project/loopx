@@ -35,6 +35,10 @@ import {
   type StewardSupervisionOptions,
   type WorkerCloseoutArtifact,
 } from './steward-supervision.js';
+import {
+  StewardReplyRecoveryService,
+  type StewardReplyRecoveryDeps,
+} from './steward-reply-recovery.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 
 const EXTERNAL_HISTORY_CONCURRENCY = 4;
@@ -202,6 +206,10 @@ export interface StewardLedgerDeps {
   coreUrl?: URL | null;
   dataDir: string;
   wakeDebounceMs?: number;
+  wakeNow?: () => number;
+  wakeStartedAtMs?: number;
+  maxWakeStaleAgeMs?: number;
+  feishuBridge?: StewardReplyRecoveryDeps['feishuBridge'];
   supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
 }
 
@@ -413,6 +421,7 @@ export class StewardLedgerService {
   readonly dispatch: StewardDispatchService;
   readonly supervision: StewardSupervisionService;
   readonly inbox: StewardInboxService;
+  readonly replyRecovery: StewardReplyRecoveryService;
   readonly credentialPath: string;
   readonly credentialFile: string;
   readonly socketPath: string;
@@ -441,6 +450,9 @@ export class StewardLedgerService {
       adapters: deps.adapters,
       loopx: deps.loopx,
       wakeDebounceMs: deps.wakeDebounceMs,
+      wakeNow: deps.wakeNow,
+      wakeStartedAtMs: deps.wakeStartedAtMs,
+      maxWakeStaleAgeMs: deps.maxWakeStaleAgeMs,
     });
     this.supervision = new StewardSupervisionService({
       store: deps.store,
@@ -461,6 +473,12 @@ export class StewardLedgerService {
       supervision: this.supervision,
       loopx: deps.loopx,
       coreUrl: this.defaultCoreUrl,
+    });
+    this.replyRecovery = new StewardReplyRecoveryService({
+      store: deps.store,
+      manager: deps.manager,
+      isWorkerChildThread: (threadId) => this.dispatch.latestTaskForThread(threadId) !== null,
+      feishuBridge: deps.feishuBridge ?? null,
     });
     const stewardDir = join(deps.dataDir, 'steward');
     mkdirSync(stewardDir, { recursive: true, mode: 0o700 });
@@ -557,6 +575,7 @@ export class StewardLedgerService {
   }
 
   dispose(): void {
+    this.replyRecovery.dispose();
     this.supervision.dispose();
     this.inbox.dispose();
     this.dispatch.dispose();

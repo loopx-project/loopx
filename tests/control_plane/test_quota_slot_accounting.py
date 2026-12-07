@@ -1088,6 +1088,47 @@ def test_implicit_heartbeat_identity_fails_closed_on_persisted_effect_drift(
     assert preview["settlement_result"]["failure"]["kind"] == "identity_mismatch"
 
 
+@pytest.mark.parametrize("execute", [False, True])
+def test_stale_spend_preview_preserves_verified_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: bool,
+) -> None:
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    runtime = tmp_path / "runtime"
+    todo_id, turn = "todo_original", "original-turn"
+    effect = _write_typed_settlement_fixture(runtime, todo_id=todo_id, turn_instance_id=turn)
+
+    def stale(*args, **kwargs):
+        raise StaleCanonicalQuotaSourceError("private provider detail")
+
+    monkeypatch.setattr("loopx.quota.build_quota_slot_preview", stale)
+    result = spend_quota_slot(
+        {"runtime_root": str(runtime)}, goal_id=GOAL_ID, execute=execute,
+        agent_id=AGENT_A, todo_id=todo_id, turn_instance_id=turn, source="heartbeat",
+    )
+    assert not result["ok"] and not result["appended"]
+    assert result["error_code"] == "quota_canonical_source_changed"
+    assert result["settlement_identity"]["effect_id"] == effect
+    assert result["dry_run"] is (not execute)
+    assert "private provider detail" not in str(result)
+    assert ("settlement_owed" in result["recommended_action"]) is execute
+
+
+def test_post_preview_failure_is_not_reported_as_an_uncommitted_preview(monkeypatch):
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    def fail_after_preview(*args, **kwargs):
+        raise StaleCanonicalQuotaSourceError("outcome unknown")
+
+    monkeypatch.setattr("loopx.quota.build_quota_slot_preview", lambda *a, **kw: {})
+    monkeypatch.setattr(
+        "loopx.control_plane.quota.slot_accounting.record_quota_slot_spend_from_preview",
+        fail_after_preview,
+    )
+    with pytest.raises(StaleCanonicalQuotaSourceError, match="outcome unknown"):
+        spend_quota_slot({}, goal_id=GOAL_ID, execute=True)
+
+
 def test_implicit_heartbeat_spend_replays_exactly_once_after_frontier_moves(
     tmp_path: Path,
 ) -> None:
