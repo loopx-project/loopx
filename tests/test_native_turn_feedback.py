@@ -27,7 +27,7 @@ def test_known_stop_and_deferral_have_distinct_feedback():
     result = {"status": "stopped", "result_kind": "user_action_required",
               "effects": {"host_invoked": True, "state_written": False}}
     feedback = incomplete_turn_feedback(result)
-    assert all(term in feedback for term in ("需要用户操作", "已调用执行器", "未写回"))
+    assert all(term in feedback for term in ("执行器请求协助", "负责人", "已调用执行器", "未写回"))
     assert "任务选择已推迟" in incomplete_turn_feedback({"error_code": "turn_todo_selection_deferred"})
 
 

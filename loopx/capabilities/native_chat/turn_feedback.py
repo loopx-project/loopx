@@ -14,7 +14,7 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     if result.get("status") == "stopped" and kind == "wait":
         return "本轮等待后续执行条件。"
     if result.get("status") == "stopped" and kind == "user_action_required":
-        summary = "本轮已暂停，需要用户操作。"
+        summary = "本轮已暂停，执行器请求协助。具体待办和负责人可在目标的任务列表中查看。"
     elif result.get("error_code") == "turn_todo_selection_deferred":
         summary = "本轮任务选择已推迟。"
     elif result.get("error_code") == "turn_lineage_missing" or (
