@@ -216,7 +216,20 @@ def _handle_turn_command_scoped(
                         raise refusal
                 return prepared_todo
 
+        goal_ref = capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id)
         resume_instance = getattr(args, "resume_turn_instance_id", None)
+        cli_start_sha256 = None
+        cli_start_replay = None
+        if (args.turn_command == "run-once" and args.execute and args.turn_instance_id
+                and not args.resume_turn_key and resume_instance is None and native_host_runner is None):
+            from .turn_replay import read_cli_start_replay
+
+            cli_start_sha256, cli_start_replay = read_cli_start_replay(
+                args, runtime_root=runtime_root, goal_ref=goal_ref,
+            )
+            if cli_start_replay is not None:
+                args.resume_turn_key = cli_start_replay.turn_key
+                args.turn_instance_id = None
         if resume_instance is not None:
             from ..control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
 
@@ -228,13 +241,13 @@ def _handle_turn_command_scoped(
             )
             if args.resume_turn_key is None:
                 raise ValueError("No confirmed journal for the original Turn instance; reconcile before retrying")
-        if getattr(args, "todo_id", None) is not None and (
+        if cli_start_replay is None and getattr(args, "todo_id", None) is not None and (
             getattr(args, "resume_turn_key", None)
             or any(getattr(args, key, None) for key in ("resume_goal_id", "resume_agent_id", "resume_todo_id"))
         ):
             raise ValueError("--todo-id selects fresh work and cannot retarget a resumed Turn or session")
         delegated_context = None
-        if getattr(args, "delegation_context_json", None) is not None:
+        if cli_start_replay is None and getattr(args, "delegation_context_json", None) is not None:
             if getattr(args, "resume_turn_key", None):
                 raise ValueError("--delegation-context-json supplies fresh input; resume uses its original captured context")
             from ..control_plane.collaboration.delegation_context import delegated_turn_context
@@ -245,10 +258,6 @@ def _handle_turn_command_scoped(
                 turn_instance_id=args.turn_instance_id, workspace=Path(args.project),
                 preview=not getattr(args, "execute", False),
             )
-        goal_ref = capture_first_party_host_goal_ref(
-            registry_path=registry_path,
-            goal_id=args.goal_id,
-        )
         goal_admission = FirstPartyHostGoalAdmission.for_plan(
             registry_path=registry_path,
             goal_id=args.goal_id,
@@ -294,7 +303,7 @@ def _handle_turn_command_scoped(
                 raise ValueError(
                     "--resume-turn-key cannot be combined with --turn-instance-id"
                 )
-            if resume_requested:
+            if resume_requested and cli_start_replay is None:
                 raise ValueError(
                     "--resume-turn-key cannot be combined with host session identity flags"
                 )
@@ -302,6 +311,8 @@ def _handle_turn_command_scoped(
                 runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
                 agent_id=args.agent_id, prepare_execution=bool(args.execute),
             )
+            if cli_start_replay is not None:
+                cli_start_replay.require_plan(payload)
             goal_admission = FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path,
                 goal_id=args.goal_id,
@@ -590,6 +601,8 @@ def _handle_turn_command_scoped(
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
 
             def _bind_plan_runtime_metadata(target_payload: dict[str, Any]) -> None:
+                if cli_start_sha256 is not None:
+                    target_payload["cli_start_sha256"] = cli_start_sha256
                 if delegated_context is not None and (
                     getattr(args, "execute", False) or delegated_context.get("request_subject") is not None
                 ):
@@ -721,6 +734,7 @@ def _handle_turn_command_scoped(
                 native_completion_lease_resolver=native_completion_lease_resolver,
                 recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,
+                cli_start_replay=cli_start_replay,
             )
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
