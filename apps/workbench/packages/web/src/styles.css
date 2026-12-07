@@ -15945,8 +15945,16 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   pointer-events: none;
   padding: 0 16px calc(12px + var(--safe-bottom));
 }
+.steward-composer-slot::before {
+  content: '';
+  position: absolute;
+  inset: -40px 0 0;
+  background: linear-gradient(transparent, var(--bg) 40px);
+  pointer-events: none;
+}
 .steward-composer-inner {
   position: relative;
+  z-index: 1;
   width: min(var(--content-w), 100%);
   margin: 0 auto;
   pointer-events: none;
@@ -15963,10 +15971,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 }
 /* Pending Goals float as a quiet frosted thumb chip above the steward composer until tapped. */
 .steward-asks {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 100%;
   display: flex;
   flex-direction: column;
   gap: 6px;

@@ -221,26 +221,34 @@ export function StewardConversation({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, coreDown, deferSessionOpen]);
 
+  const composerUnavailable = coreDown || Boolean(error && !sessionId);
   const measureComposerClearance = () => {
     if (typeof document === 'undefined' || !messagesRef.current || !composerSlotRef.current) return;
-    const top = composerSlotRef.current.querySelector('.steward-dock-strip')?.getBoundingClientRect().top
-      ?? composerSlotRef.current.getBoundingClientRect().top;
-    const clearance = messagesRef.current.getBoundingClientRect().bottom - top + 8;
+    const top = composerSlotRef.current.getBoundingClientRect().top;
+    // Keep readable content above the entire 40px fade, with an 8px gap.
+    const clearance = messagesRef.current.getBoundingClientRect().bottom - top + 48;
     messagesRef.current.style.setProperty('--steward-composer-clearance', `${Math.max(0, clearance)}px`);
   };
   useEffect(() => {
     measureComposerClearance();
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [messages?.length, turn?.steps.length, turn?.answer]);
+  }, [messages?.length, turn?.steps.length, turn?.answer, composerUnavailable]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
     const observer = new ResizeObserver(() => {
+      const messages = messagesRef.current;
+      if (!messages) return;
+      const clearance = parseFloat(messages.style.getPropertyValue('--steward-composer-clearance')) || 0;
+      const atEnd = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 4;
+      const answerBottom = scrollAnchor.current?.getBoundingClientRect().bottom;
+      const followingAnswer = answerBottom !== undefined && Math.abs(answerBottom - (messages.getBoundingClientRect().bottom - clearance)) <= 4;
       measureComposerClearance();
-      scrollAnchor.current?.scrollIntoView({ block: 'end' });
+      if (atEnd) messages.scrollTop = messages.scrollHeight;
+      else if (followingAnswer) scrollAnchor.current?.scrollIntoView({ block: 'end' });
     });
-    observer.observe(composerSlotRef.current);
+    observer.observe(composerSlotRef.current, { box: 'border-box' });
     return () => observer.disconnect();
-  }, []);
+  }, [composerUnavailable]);
 
   useEffect(() => () => {
     attemptRef.current++;

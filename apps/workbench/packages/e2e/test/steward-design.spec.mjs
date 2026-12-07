@@ -91,7 +91,7 @@ async function arrange(page, { empty = false, unavailable = false, historyRounds
     if (route.request().method() !== 'GET' || !/^\/api\/threads(?:\/[^/]+)?$/.test(new URL(route.request().url()).pathname)) return route.continue();
     const response = await route.fetch();
     const value = await response.json();
-    const bind = (t) => t.id === thread.id ? { ...t, loopx: { goalId: 'goal-demo', goalAgentId: 'pi', managedAgentId: null, goalInstanceId: null, workspace: t.cwd, permission: 'read_only' } } : t;
+    const bind = (t) => t.id === thread.id ? { ...t, cwd: 'demo/recovery', loopx: { goalId: 'goal-demo', goalAgentId: 'pi', managedAgentId: null, goalInstanceId: null, workspace: 'demo/recovery', permission: 'read_only' } } : t;
     return json(route, Array.isArray(value) ? value.map(bind) : bind(value));
   });
   await page.route('**/api/steward/tasks/*/supervision/grant', (route) => { requests.push({ path: new URL(route.request().url()).pathname, method: route.request().method() }); return json(route, { error: 'Synthetic grant failure; authorization unchanged.' }, 503); });
@@ -111,7 +111,7 @@ async function arrange(page, { empty = false, unavailable = false, historyRounds
   await openUi(page, daemon);
   await page.goto(daemon.base + '/#/steward');
   await page.locator(unavailable ? '.steward-chat-failure' : '.steward-composer textarea').waitFor();
-  return { data, requests, releaseSlow };
+  return { data, requests, releaseSlow, recover: () => { unavailable = false; }, fail: () => { unavailable = true; } };
 }
 
 async function snap(page, name) {
@@ -309,15 +309,23 @@ test('populated steward keeps work reachable in one row, readers close in contex
 });
 
 test('quiet and unavailable steward retain a readable anchor without invented work', { timeout: 60_000 }, async () => {
-  for (const unavailable of [false, true]) {
-    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce', colorScheme: 'dark' });
+  for (const theme of ['light', 'dark']) for (const unavailable of [false, true]) {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce', colorScheme: theme });
     try {
       const page = await context.newPage();
       await arrange(page, { empty: true, unavailable });
       assert.equal(await page.locator('[data-dock-pill]').count(), 0);
-      if (unavailable) { await page.getByRole('alert').waitFor(); assert.match(await page.getByRole('alert').innerText(), /LoopX/); }
+      if (unavailable) { const alert = page.locator('.steward-chat-failure').getByRole('alert'); await alert.waitFor(); assert.match(await alert.innerText(), /LoopX/); }
       else await page.locator('.steward-greeting h2').waitFor();
-      await snap(page, `390-dark-${unavailable ? 'unavailable' : 'empty'}`);
+      await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
+      await snap(page, `390-${theme}-${unavailable ? 'unavailable' : 'empty'}`);
+      if (!unavailable) {
+        await page.locator('.topbar .menu-btn').click();
+        await page.locator('.app.drawer-open .sidebar').waitFor();
+        // Only the disposable daemon's display path is replaced; never capture the real home.
+        await page.locator('.sidebar .thread-sub').evaluateAll(nodes => nodes.forEach(node => { node.textContent = 'synthetic recovery'; }));
+        await snap(page, `390-${theme}-sidebar`);
+      }
     } finally { await context.close(); }
   }
 });
@@ -367,6 +375,129 @@ test('twenty-round history keeps the latest answer complete above the dock', { t
       await card.locator('button').last().focus();
       await snap(page, `${width}-${theme}-last-card`);
       assert.equal(await page.locator('.steward-messages [data-card-kind="core_action_proposal"]').count(), 3);
+    } finally { await context.close(); }
+  }
+});
+
+test('footer resizing preserves history reading and recovers its observer after an outage', { timeout: 90_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+  try {
+    const page = await context.newPage();
+    const state = await arrange(page, { unavailable: true, historyRounds: 20 });
+    state.recover();
+    await page.locator('.steward-composer textarea').waitFor();
+    await page.locator('[data-dock-pill="monitors"]').waitFor();
+    const reading = () => page.locator('.steward-messages').evaluate(messages => {
+      messages.scrollTop = Math.max(0, messages.scrollTop - 200);
+      return messages.scrollTop;
+    });
+    const position = await reading();
+    await page.locator('.steward-composer textarea').fill('Preserve history while resizing.\n'.repeat(8));
+    await page.waitForFunction(before => {
+      const messages = document.querySelector('.steward-messages');
+      const slot = document.querySelector('.steward-composer-slot').getBoundingClientRect();
+      const clearance = parseFloat(messages.style.getPropertyValue('--steward-composer-clearance'));
+      return Math.abs(clearance - (messages.getBoundingClientRect().bottom - slot.top + 48)) < 1 && Math.abs(messages.scrollTop - before) < 1;
+    }, position);
+    await page.locator('.steward-composer textarea').fill('');
+    await page.locator('[data-dock-pill="ledger"]').click();
+    await page.waitForFunction(before => Math.abs(document.querySelector('.steward-messages').scrollTop - before) < 1, position);
+    await page.locator('.steward-tray').getByRole('button', { name: '收起面板', exact: true }).click();
+    // The same component must clean up on loss and observe the newly mounted slot on recovery.
+    state.fail();
+    await page.locator('.steward-chat-failure').waitFor();
+    state.recover();
+    await page.locator('.steward-composer textarea').waitFor();
+    await page.evaluate(() => document.documentElement.style.setProperty('--safe-bottom', '24px'));
+    await page.waitForFunction(() => {
+      const messages = document.querySelector('.steward-messages');
+      const slot = document.querySelector('.steward-composer-slot').getBoundingClientRect();
+      return Math.abs(parseFloat(messages.style.getPropertyValue('--steward-composer-clearance')) - (messages.getBoundingClientRect().bottom - slot.top + 48)) < 1;
+    });
+    await snap(page, '390-light-recovered-footer');
+  } finally { await context.close(); }
+});
+
+test('floating steward footer hides scrolled card ink and leaves the last card readable', { timeout: 90_000 }, async () => {
+  const observations = [];
+  for (const width of [390, 1280]) for (const theme of ['light', 'dark']) {
+    const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 800 }, reducedMotion: 'reduce', colorScheme: theme });
+    try {
+      const page = await context.newPage();
+      await arrange(page, { historyRounds: 20 });
+      await page.evaluate(theme => {
+        document.documentElement.setAttribute('data-theme', theme);
+        document.documentElement.style.setProperty('--safe-bottom', '24px');
+      }, theme);
+      await page.locator('[data-dock-pill="monitors"]').waitFor();
+      for (const expanded of [false, true]) {
+        if (expanded) await page.locator('[data-dock-pill="ledger"]').click();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const last = page.locator('.steward-messages .steward-card').last();
+        const geometry = await last.evaluate(card => {
+          const messages = card.closest('.steward-messages');
+          messages.scrollTop = messages.scrollHeight;
+          const rect = card.getBoundingClientRect();
+          const slot = document.querySelector('.steward-composer-slot').getBoundingClientRect();
+          return { top: rect.top, bottom: rect.bottom, footerTop: slot.top, topbarBottom: document.querySelector('.topbar').getBoundingClientRect().bottom };
+        });
+        if (!captureOnly) {
+          if (!expanded) assert.ok(geometry.top >= geometry.topbarBottom - 1, JSON.stringify(geometry));
+          assert.ok(geometry.bottom <= geometry.footerTop - 40, `the last card and its final action clear the entire fade: ${JSON.stringify(geometry)}`);
+          if (expanded) {
+            const top = await last.evaluate(card => {
+              const messages = card.closest('.steward-messages');
+              const topbarBottom = document.querySelector('.topbar').getBoundingClientRect().bottom;
+              messages.scrollTop += card.getBoundingClientRect().top - topbarBottom;
+              return card.getBoundingClientRect().top;
+            });
+            assert.ok(top >= geometry.topbarBottom - 1 && top < geometry.footerTop, 'an expanded tray still lets the reader scroll through the entire tall card');
+          }
+        }
+        await snap(page, `${width}-${theme}-footer-${expanded ? 'expanded' : 'collapsed'}-last-card`);
+        const clip = await last.evaluate(card => {
+          const messages = card.closest('.steward-messages');
+          const asks = document.querySelector('.steward-asks').getBoundingClientRect();
+          messages.scrollTop += card.getBoundingClientRect().top - asks.top - 4;
+          const slot = document.querySelector('.steward-composer-slot').getBoundingClientRect();
+          const top = Math.min(asks.top, slot.top);
+          const rect = card.getBoundingClientRect();
+          return { x: Math.ceil(slot.left), y: Math.ceil(top), width: Math.floor(slot.width), height: Math.floor(innerHeight - Math.ceil(top)), cardTop: rect.top, cardBottom: rect.bottom };
+        });
+        assert.ok(clip.cardBottom > clip.y && clip.cardTop < clip.y + clip.height, 'actual card ink is behind the footer');
+        await snap(page, `${width}-${theme}-footer-${expanded ? 'expanded' : 'collapsed'}-scroll`);
+        const { cardTop, cardBottom, ...crop } = clip;
+        const visible = await page.screenshot({ clip: crop, animations: 'disabled' });
+        await page.locator('.steward-messages').evaluate(el => { el.style.visibility = 'hidden'; });
+        const hidden = await page.screenshot({ clip: crop, animations: 'disabled' });
+        if (shots) {
+          writeFileSync(join(shots, `${width}-${theme}-${expanded ? 'expanded' : 'collapsed'}-ink.png`), visible);
+          writeFileSync(join(shots, `${width}-${theme}-${expanded ? 'expanded' : 'collapsed'}-no-ink.png`), hidden);
+        }
+        await page.locator('.steward-messages').evaluate(el => { el.style.visibility = ''; });
+        const foreground = await page.locator('.steward-ask-orb, .steward-tray, .steward-composer .composer-box').evaluateAll(nodes => nodes.map(node => {
+          const r = node.getBoundingClientRect(); return { left: Math.floor(r.left), top: Math.floor(r.top), right: Math.ceil(r.right), bottom: Math.ceil(r.bottom) };
+        }));
+        const changedPixels = await page.evaluate(async ({ frames, foreground, crop }) => {
+          const images = await Promise.all(frames.map(async frame => {
+            const image = new Image(); image.src = 'data:image/png;base64,' + frame; await image.decode(); return image;
+          }));
+          const canvas = document.createElement('canvas'); canvas.width = images[0].width; canvas.height = images[0].height;
+          const ctx = canvas.getContext('2d');
+          const pixels = images.map(image => { ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.drawImage(image, 0, 0); return ctx.getImageData(0, 0, canvas.width, canvas.height).data; });
+          let changed = 0;
+          for (let i = 0; i < pixels[0].length; i += 4) {
+            const x = crop.x + (i / 4) % canvas.width, y = crop.y + Math.floor(i / 4 / canvas.width);
+            // Glass controls can refract ink; the contract here is the uncovered gaps and bottom edge.
+            if (foreground.some(r => x >= r.left && x < r.right && y >= r.top && y < r.bottom)) continue;
+            if ([0, 1, 2].some(c => pixels[0][i + c] !== pixels[1][i + c])) changed++;
+          }
+          return changed;
+        }, { frames: [visible, hidden].map(frame => frame.toString('base64')), foreground, crop });
+        observations.push({ width, theme, expanded, safeBottom: 24, geometry, clip, changedPixels, comparedPixels: crop.width * crop.height });
+        if (shots) writeFileSync(join(shots, 'footer-occlusion.json'), JSON.stringify(observations, null, 2));
+        if (!captureOnly) assert.equal(changedPixels, 0, `no background ink reaches the footer: ${JSON.stringify(observations.at(-1))}`);
+      }
     } finally { await context.close(); }
   }
 });
