@@ -73,7 +73,12 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
   assert.equal(report.externalPackBindings[0]?.pack_id, "loopx-core-deep");
   assert.equal(report.externalPackBindings[0]?.pinned_revision, undefined);
   assert.equal(report.externalPackBindings[0]?.manifest_sha256, undefined);
-  assert.equal(LOOPX_VERIFY_TREE_PACK.relatedOpenPrWatches, undefined);
+  assert.deepEqual(
+    (LOOPX_VERIFY_TREE_PACK.relatedOpenPrWatches ?? [])
+      .map((w) => w.prNumber)
+      .sort((a, b) => a - b),
+    [10247, 10249, 10259],
+  );
 });
 
 test("pending PR reservation auto-promotes cleanly on merge without false-positive failure", () => {
@@ -384,6 +389,63 @@ test("open-PR drift radar distinguishes mapped reservations, watched invariant P
     assert.ok(
       report.findings.some((f) => f.code === "UNMAPPED_OPEN_PR_VERIFY_TREE"),
     );
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+  }
+});
+
+test("default LOOPX_VERIFY_TREE_PACK open-PR radar tracks active open watches (#10247, #10249, #10259) and omits closed snapshots", () => {
+  const tempRepo = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
+  try {
+    const report = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      env: {},
+      failOnUnmappedOpenPrs: true,
+      openPullRequests: [
+        {
+          number: 10247,
+          title: "Quota claim_required Turn settlement after completion",
+          files: ["loopx/control_plane/turn_driver/settlement.ts"],
+        },
+        {
+          number: 10249,
+          title: "Host resource-headroom probe and recovery capture pruning",
+          files: ["loopx/control_plane/host/headroom.ts"],
+        },
+        {
+          number: 10259,
+          title: "Coordination registered-agent closeout on goal-wide User action under hard_lease",
+          files: ["loopx/control_plane/coordination/todo_lifecycle_decision.ts"],
+        },
+        {
+          number: 10261,
+          title: "Merged/closed historical watch should not appear in radar",
+          files: ["docs/architecture/rfcs/loopx-overall-roadmap-v0.md"],
+        },
+        {
+          number: 10270,
+          title: "Merged/closed historical DSH watch should not appear in radar",
+          files: ["loopx/control_plane/context_delivery.ts"],
+        },
+        {
+          number: 9548,
+          title: "Closed historical pagination watch should not appear in radar",
+          files: ["regression/StewardPrSignalPagination.lean"],
+        },
+      ],
+    });
+    assert.equal(report.ok, true, JSON.stringify(report.findings, null, 2));
+    const byPr = new Map(report.openPrRadar.map((r) => [r.prNumber, r]));
+    assert.deepEqual([...byPr.keys()].sort((a, b) => a - b), [10247, 10249, 10259]);
+    assert.equal(byPr.get(10247)?.classification, "mapped_watch");
+    assert.deepEqual(byPr.get(10247)?.mappedTargetIds, ["J04", "SYS-3", "SYS-4"]);
+    assert.equal(byPr.get(10249)?.classification, "mapped_watch");
+    assert.deepEqual(byPr.get(10249)?.mappedTargetIds, ["B01", "B02", "SYS-8"]);
+    assert.equal(byPr.get(10259)?.classification, "mapped_watch");
+    assert.deepEqual(byPr.get(10259)?.mappedTargetIds, ["J03", "J09", "SYS-1", "SYS-2"]);
+    assert.equal(byPr.has(10261), false);
+    assert.equal(byPr.has(10270), false);
+    assert.equal(byPr.has(9548), false);
   } finally {
     rmSync(tempRepo, { recursive: true, force: true });
   }

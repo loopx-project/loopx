@@ -767,4 +767,24 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       manifest_path: "packs/loopx-core-deep/manifest.json",
     },
   ],
+  relatedOpenPrWatches: [
+    {
+      prNumber: 10259,
+      title: "Coordination registered-agent closeout on goal-wide User action under hard_lease",
+      targetNodeIds: ["J03", "J09", "SYS-1", "SYS-2"],
+      rationale: "Refines pure-TS todo_lifecycle_decision.ts under hard_lease goals.",
+    },
+    {
+      prNumber: 10249,
+      title: "Host resource-headroom probe and recovery capture pruning",
+      targetNodeIds: ["B01", "B02", "SYS-8"],
+      rationale: "Adds host resource-headroom gating and recovery capture retention hygiene.",
+    },
+    {
+      prNumber: 10247,
+      title: "Quota claim_required Turn settlement after completion",
+      targetNodeIds: ["J04", "SYS-3", "SYS-4"],
+      rationale: "Closes Turn vs Todo post-completion settlement gap.",
+    },
+  ],
 };
