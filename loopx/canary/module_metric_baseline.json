@@ -182,6 +182,11 @@
       "dict_any_count": 0,
       "lines": 1427
     },
+    "loopx/self_update.py": {
+      "any_count": 0,
+      "dict_any_count": 0,
+      "lines": 1799
+    },
     "loopx/slash_command_install.py": {
       "any_count": 0,
       "dict_any_count": 0
