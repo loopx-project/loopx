@@ -31,10 +31,10 @@ from .native_context_profile import (
     native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
+from ..quota.execution_preparation import native_preparation_workspace, native_workspace_digest
 from .codex_execution_preparation import (
     compact_execution_preparation_request,
     native_claim_operation_id,
-    native_preparation_workspace,
 )
 
 # Native adapter activation reuses scheduler-owned host declarations. These
@@ -235,6 +235,7 @@ def _state(root: Path) -> dict[str, Any]:
 def _save(root: Path, state: dict[str, Any]) -> None:
     if isinstance(prepared := state.get("host_execution_preparation"), dict):
         prepared.pop("settlement_observed", None)  # Retire the old display journal field on its next save.
+        prepared.pop("ready_read_observed", None)  # Old observations did not identify the delivered section.
     write_decision_capture(root / "session.json", state, publish=os.replace)
 
 
@@ -339,7 +340,6 @@ def native_inbox_read_turn(
             or not isinstance(recovery, dict)
             or recovery.get("goal_id") != goal_id
             or recovery.get("agent_id") != agent_id
-            or recovery.get("inbox_workspace") != native_preparation_workspace(Path.cwd())
         ):
             return None
         _, _, guard = read_context_capture_file(recovery["path"], recovery["sha256"], private=True)
@@ -368,20 +368,25 @@ def native_inbox_read_turn(
             "bound", goal_id, agent_id,
         ):
             return None
+        cwd = Path.cwd()
+        directory_observation = native_preparation_workspace(cwd)
         readback = read_heartbeat_settlement(
             runtime_root, registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
             todo_id=todo_id, turn_instance_id=turn_id, include_record_bodies=False,
+            inbox_observed_directory_sha256=native_workspace_digest(directory_observation),
         )
         if (
             readback is None
             or (readback.progress or {}).get("state") != "writeback_required"
             or (readback.heartbeat_receipt or {}).get("event_id") != receipt.get("event_id")
+            or readback.native_inbox_directory_matches is False
+            or (readback.native_inbox_directory_matches is None and recovery.get("inbox_workspace") != directory_observation)
         ):
             return None
         if (readback.prepared_lease_required or readback.prepared_lease is not None) and not (
             active_task_lease_matches_prepared_receipt(
                 runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
-                agent_id=agent_id, prepared_lease=readback.prepared_lease,
+                agent_id=agent_id, prepared_lease=readback.prepared_lease, workspace_path=cwd,
             )
         ):
             return None
@@ -550,7 +555,7 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         checkpoint_native_read(read_state, updated, event, full_pages)
                         observe_completed_native_reread(read_state, updated, event, full_pages)
                         checkpoint_native_selection(state, updated, event, raw_pages, pages)
-                        _mark_ready_read_observed(updated, pages)
+                        _mark_ready_capture_presented(updated, pages)
                     if updated != state:
                         _save(root, updated)
                     before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
@@ -582,15 +587,42 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
         )
 
 
-def _mark_ready_read_observed(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:
+def _mark_ready_capture_presented(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:
     previous = updated.get("host_execution_preparation")
     ready = previous.get("ready_capture") if isinstance(previous, dict) else None
     ready_digest = ready.get("sha256") if isinstance(ready, dict) else None
-    if isinstance(previous, dict) and isinstance(ready_digest, str) and not previous.get("retired_context_readback") and any(
-        page.get("ok") is True and ready_digest in (page.get("sha256"), page.get("source_sha256"))
-        for page in pages
-    ):
-        updated["host_execution_preparation"] = {**previous, "ready_read_observed": True}
+    if not isinstance(previous, dict) or not isinstance(ready_digest, str) or previous.get("retired_context_readback"):
+        return
+    consumed = updated.get("consumed_pointers")
+    for page in pages:
+        if page.get("ok") is not True or ready_digest not in (page.get("sha256"), page.get("source_sha256")):
+            continue
+        if _ready_preparation_page_confirmed(page, consumed):
+            updated["host_execution_preparation"] = {**previous, "ready_presented_sha256": ready_digest}
+            return
+
+
+def _ready_preparation_page_confirmed(page: Mapping[str, Any], consumed: Any) -> bool:
+    sections = page.get("read_sections")
+    if sections is None:
+        return True  # Preserve the verified original-view reader behavior.
+    if not isinstance(sections, Mapping) or not isinstance(consumed, Mapping):
+        return False
+    readiness = (
+        "/execution_preparation",
+        "/interaction_contract/agent_channel/execution_preparation",
+        "/interaction_contract/cli_channel/execution_preparation",
+        "/heartbeat_receipt/settlement_identity",
+        "/interaction_contract/cli_channel/settlement_plan/identity",
+    )
+    # The lifecycle reducer records consumed sections only after all bytes of
+    # the selected view have been observed. A different section of the same
+    # capture or a partial readiness selection cannot retire the recovery tip.
+    return any(
+        isinstance(proof, str) and consumed.get(pointer) == proof
+        and any(path == pointer or path.startswith(pointer + "/") for path in readiness)
+        for pointer, proof in sections.items()
+    )
 
 
 def _resolve_codex_context_hook_output(
@@ -648,13 +680,15 @@ def _resolve_codex_context_hook_output(
 
 def _preparation_readback(action: dict[str, Any], previous: dict[str, Any], *,
                           event_name: str) -> dict[str, Any] | None:
-    if event_name != "SessionStart" and previous.get("ready_read_observed") is True:
+    ready = previous.get("ready_capture")
+    shown = previous.get("ready_presented_sha256")
+    if event_name != "SessionStart" and isinstance(shown, str) and isinstance(ready, dict) and shown == ready.get("sha256"):
         return None
     readback = {**action, "readback_only": True}
     if isinstance(previous.get("claim_operation_id"), str) and previous["claim_operation_id"]:
         readback["claim_operation_id"] = previous["claim_operation_id"]
-    if isinstance(previous.get("ready_capture"), dict):
-        readback["ready_capture"] = dict(previous["ready_capture"])
+    if isinstance(ready, dict):
+        readback["ready_capture"] = dict(ready)
     return readback
 
 
@@ -1164,7 +1198,10 @@ def _commit_native_context_recovery(
         "goal_id": scope["goal_id"], "agent_id": scope["agent_id"],
         "total_bytes": Path(reference["path"]).stat().st_size,
         **({"execution_preparation": preparation} if preparation else {})}
-    if payload.get("normal_delivery_allowed") is True:
+    receipt = payload.get("heartbeat_receipt")
+    if payload.get("normal_delivery_allowed") is True and not (
+        isinstance(receipt, Mapping) and receipt.get("native_inbox_directory_bound") is True
+    ):
         try:
             workspace = (
                 _prepared_inbox_workspace(root, state, session=scope["session_id"], capture_id=capture_id)

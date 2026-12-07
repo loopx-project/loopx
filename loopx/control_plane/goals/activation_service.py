@@ -16,6 +16,8 @@ from ...global_registry import sync_project_registry_to_global
 from ...history import load_registry
 from ...paths import (
     GLOBAL_REGISTRY_FILENAME,
+    RuntimeRouteStatus,
+    default_runtime_route,
     global_registry_path,
     goal_state_file_from_record,
     resolve_runtime_root,
@@ -733,6 +735,19 @@ def render_goal_activation_markdown(payload: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _resolve_known_upgrade_root(
+    registry: dict[str, Any],
+    *,
+    registry_path: Path,
+    explicit_override: str | None,
+) -> Path:
+    if registry.get("common_runtime_root") or not explicit_override:
+        return resolve_runtime_root(registry, registry_path=registry_path).resolve()
+    if default_runtime_route()["status"] == RuntimeRouteStatus.CONFLICT:
+        return Path(explicit_override).expanduser().resolve()
+    return resolve_runtime_root(registry, registry_path=registry_path).resolve()
+
+
 def authority_upgrade_roots(registry_path: Path, runtime_root_arg: str | None,
                             *, all_known: bool) -> list[str]:
     """Bounded discovery from existing registries; never scan arbitrary home paths."""
@@ -741,7 +756,9 @@ def authority_upgrade_roots(registry_path: Path, runtime_root_arg: str | None,
     selected = resolve_runtime_root(registry, override, registry_path=registry_path).resolve()
     roots = {selected}
     if all_known:
-        roots.add(resolve_runtime_root(registry, registry_path=registry_path).resolve())
+        roots.add(_resolve_known_upgrade_root(
+            registry, registry_path=registry_path, explicit_override=override,
+        ))
         common = Path(override).expanduser().resolve() if override else select_default_runtime_root().resolve()
         roots.add(common)
         global_path = global_registry_path(common)
@@ -755,7 +772,9 @@ def authority_upgrade_roots(registry_path: Path, runtime_root_arg: str | None,
                 raise ValueError("Registered source_registry must be absolute for automatic upgrade")
             # A disconnected checkout does not hide the common runtime store.
             if path.exists():
-                roots.add(resolve_runtime_root(read_activation_upgrade_registry(path), registry_path=path).resolve())
+                roots.add(_resolve_known_upgrade_root(
+                    read_activation_upgrade_registry(path), registry_path=path, explicit_override=override,
+                ))
     return sorted(str(root) for root in roots)
 
 

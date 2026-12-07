@@ -183,9 +183,13 @@ def test_expired_reader_without_a_turn_id_leaves_the_next_clients_turn_running(t
         second.close_transport()
 
 
-@pytest.mark.parametrize("failure", [TimeoutError, ConnectionResetError])
-def test_bounded_codex_releases_native_session_when_open_acknowledgement_is_lost(tmp_path: Path, monkeypatch, failure):
-    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+@pytest.mark.parametrize(("failure", "expected_kind", "expected_reason"), [
+    (TimeoutError, "executor_timeout", "codex_cli_timeout"),
+    (ConnectionResetError, "transport_lost", "codex_cli_transport_lost"),
+])
+def test_bounded_codex_releases_native_session_when_open_acknowledgement_is_lost(
+    tmp_path: Path, monkeypatch, failure, expected_kind, expected_reason,
+):
     from tests.test_loopx_turn_codex_cli import _request
 
     client = OarSessionClient(runtime_dir=tmp_path / "daemon", allow_scripted_runtime=True)
@@ -199,11 +203,11 @@ def test_bounded_codex_releases_native_session_when_open_acknowledgement_is_lost
             raise failure("dropped open acknowledgement")
 
         monkeypatch.setattr(client, "_read_line_from", lose_first_reply)
-        with pytest.raises(BuiltInHostError if failure is TimeoutError else ConnectionResetError) as caught:
+        with pytest.raises(BuiltInHostError) as caught:
             run_codex_cli_host(_request(), project=tmp_path, runtime_root=tmp_path / "runtime",
                                oar_client=client, oar_runtime_id="scripted", timeout_seconds=2)
-        if failure is TimeoutError:
-            assert caught.value.failure_kind == "executor_timeout"
+        assert caught.value.failure_kind == expected_kind
+        assert caught.value.reason == expected_reason
         assert client.list_sessions()["active_sessions"] == 0
     finally:
         client.shutdown()

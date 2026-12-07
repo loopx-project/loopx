@@ -6,8 +6,13 @@ from typing import Any, Mapping, Sequence
 
 from ...control_plane.todos.contract import (
     TODO_TASK_CLASS_MONITOR,
+    compact_todo_text,
+    normalize_todo_action_kind,
+    normalize_todo_capability_binding_ref,
     normalize_todo_claimed_by,
     normalize_todo_id,
+    normalize_todo_task_domain,
+    normalize_todo_task_repository,
 )
 from .harness_gate import (
     DEFAULT_TODOS_PER_WORKER_BRANCH,
@@ -39,15 +44,14 @@ from .speculative_scheduler import (
 from .todo_branch_plan import (
     DEFAULT_BRANCH_WIDTH,
     MAX_BRANCH_WIDTH,
-    TOKEN_PATTERN,
     _branch_confidence,
     _branch_expected_evidence_units,
     _branch_score,
     _candidate_readiness,
     _claim_command,
     _compact_text,
-    _frontier_tokens,
     _execution_exclusion,
+    _frontier_node_ids,
     _required_capabilities,
     _required_write_scopes,
     _shared_dependency_capabilities,
@@ -63,54 +67,6 @@ WORKER_BRANCH_PLAN_SCHEMA_VERSION = "loopx_explore_worker_branch_plan_v0"
 # long-horizon calibration run).
 MAX_WORKER_LANES = 16
 BRANCH_FILL_POLICIES = {"bundle-by-affinity", "value-first", "confident-prefix"}
-
-COMMON_TOPIC_TOKENS = {
-    "add",
-    "after",
-    "agent",
-    "against",
-    "and",
-    "audit",
-    "before",
-    "between",
-    "branch",
-    "build",
-    "check",
-    "codex",
-    "continue",
-    "current",
-    "deliver",
-    "existing",
-    "explore",
-    "fix",
-    "from",
-    "goal",
-    "inspect",
-    "into",
-    "latest",
-    "loopx",
-    "new",
-    "next",
-    "one",
-    "p0",
-    "p1",
-    "p2",
-    "recent",
-    "review",
-    "run",
-    "test",
-    "the",
-    "then",
-    "this",
-    "through",
-    "todo",
-    "update",
-    "validate",
-    "when",
-    "while",
-    "with",
-    "without",
-}
 
 
 def _worker_harness_profile(profile: str | None) -> dict[str, Any]:
@@ -155,20 +111,6 @@ def _resolve_todo_bundle_ceiling(
     return max(1, min(MAX_TODOS_PER_WORKER_BRANCH, default_ceiling)), False, "profile_default"
 
 
-def _ordered_topic_tokens(value: Any) -> list[str]:
-    """Return meaningful topic tokens in their original textual order."""
-
-    tokens: list[str] = []
-    seen: set[str] = set()
-    for match in TOKEN_PATTERN.finditer(str(value or "")):
-        token = match.group(0).lower()
-        if token in COMMON_TOPIC_TOKENS or token in seen:
-            continue
-        seen.add(token)
-        tokens.append(token)
-    return tokens
-
-
 def _scope_family(scope: str) -> str:
     clean = str(scope or "").replace("\\", "/").strip()
     for marker in ("/**", "/*"):
@@ -182,20 +124,26 @@ def _scope_family(scope: str) -> str:
     return ""
 
 
-def _affinity_key(candidate: Mapping[str, Any]) -> str:
-    scopes = [scope for scope in candidate.get("required_write_scopes") or [] if str(scope).strip()]
-    if scopes:
-        family = _scope_family(str(scopes[0]))
-        if family:
-            return f"scope:{family}"
-    capabilities = [
-        capability for capability in candidate.get("required_capabilities") or [] if str(capability).strip()
-    ]
+def _affinity_key(
+    item: Mapping[str, Any],
+    *,
+    scopes: Sequence[str],
+    capabilities: Sequence[str],
+) -> str:
+    if scopes and (family := _scope_family(scopes[0])):
+        return f"scope:{family}"
     if capabilities:
-        return f"capability:{str(capabilities[0]).strip()}"
-    tokens = _ordered_topic_tokens(candidate.get("text"))
-    if tokens:
-        return f"topic:{tokens[0]}"
+        return f"capability:{capabilities[0]}"
+    if target := compact_todo_text(item.get("target_key")):
+        return f"target:{target}"
+    if binding := normalize_todo_capability_binding_ref(item.get("capability_binding_ref")):
+        return f"binding:{binding}"
+    if domain := normalize_todo_task_domain(item.get("task_domain")):
+        return f"domain:{domain}"
+    if action := normalize_todo_action_kind(item.get("action_kind")):
+        return f"action:{action}"
+    if repository := normalize_todo_task_repository(item.get("task_repository")):
+        return f"repo:{repository}"
     return "topic:general"
 
 
@@ -225,6 +173,7 @@ def _todo_candidate(
     )
     task_class = todo_item_task_class(dict(item))
     required_capabilities = _required_capabilities(item)
+    required_write_scopes = _required_write_scopes(item)
     candidate = {
         **_candidate_readiness(item),
         "todo_id": todo_id,
@@ -232,7 +181,7 @@ def _todo_candidate(
         "priority": item.get("priority"),
         "task_class": task_class,
         "claimed_by": normalize_todo_claimed_by(item.get("claimed_by")) or "",
-        "required_write_scopes": _required_write_scopes(item),
+        "required_write_scopes": required_write_scopes,
         "required_capabilities": required_capabilities,
         "shared_dependency_capabilities": _shared_dependency_capabilities(item),
         "resource_lane": resource_lane_from_capabilities(required_capabilities),
@@ -249,7 +198,9 @@ def _todo_candidate(
         "claim_bucket": _claim_bucket(item, agent_id=agent_id),
         "source_index": item.get("index"),
     }
-    candidate["affinity_key"] = _affinity_key(candidate)
+    candidate["affinity_key"] = _affinity_key(
+        item, scopes=required_write_scopes, capabilities=required_capabilities
+    )
     return candidate
 
 
@@ -329,7 +280,7 @@ def _branch_candidate(
         "branch_id": branch_id,
         "todo_id": branch_id,
         "affinity_key": affinity_key,
-        "objective_slice": affinity_key.removeprefix("scope:").removeprefix("capability:").removeprefix("topic:"),
+        "objective_slice": affinity_key.partition(":")[2] or affinity_key,
         "todo_ids": todo_ids,
         "todo_bundle": todo_bundle,
         "required_write_scopes": write_scopes,
@@ -446,7 +397,7 @@ def _build_worker_branch_candidates(
     router_state: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     normalized_agent = normalize_todo_claimed_by(agent_id)
-    frontier = _frontier_tokens(projection)
+    frontier = _frontier_node_ids(projection)
     todo_candidates = [
         candidate
         for item in todos

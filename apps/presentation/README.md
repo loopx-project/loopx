@@ -2,8 +2,11 @@
 
 Browser applications that present LoopX state live here.
 
-- `dashboard/`: the React/Vite operator dashboard, frontstage routes, and
-  developer cockpit.
+- `dashboard/`: **deprecated** legacy React/Vite operator dashboard, frontstage
+  routes, and developer cockpit (retained for `LOOPX_DESKTOP_SURFACE=legacy`
+  fallback and `loopx chat` packaging until migration completes; see
+  [`dashboard/DEPRECATED.md`](dashboard/DEPRECATED.md)). New workspace work
+  belongs in `apps/workbench/`.
 - `site/`: the static
   [public homepage](https://loopx-project.github.io/loopx/) published at the
   GitHub Pages root.

@@ -32,6 +32,8 @@ const DELIVERY_ERRORS: ReadonlySet<string> = new Set(deliveryContract.delivery_e
 const RESULT_KEY = /^(?:decision|conclusion)(?:-[0-9]{8})?$/;
 const TURN_INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const INBOX_PAGE_SIZE = 20;
+const PEER_RETURN_RECOVERY =
+  "Recover the unavailable peer result histories from their original receipts. Reopen the result list without a cursor after recovery.";
 const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with items on every page, including pages with no full briefs. " +
   "For an incoming summary, use the unfiltered read command with --request-id for the full current brief before working on or returning it. " +
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
@@ -398,60 +400,122 @@ function peerReturnPage(source: InboxSource, params: JsonObject): PeerReturnPage
   return {scope, afterOperation, afterResult};
 }
 
-async function collectReturns(source: InboxSource, page: PeerReturnPage | null = null):
+async function collectReturns(source: InboxSource, page: PeerReturnPage | null = null, allowPartial = false):
     Promise<{view: JsonObject; deliveries: ReturnDelivery[]}> {
   const items: JsonObject[] = [], deliveries: ReturnDelivery[] = [];
   if (source.recipient) return {view: {items: [], has_more: false}, deliveries};
   let nextCursor: string | undefined;
+  let unavailable = 0;
   const folder = join(source.root, "peer-operations", digest(target(source)));
   for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
-    const operation = readRecord(join(folder, name));
+    const path = join(folder, name);
+    let operation: JsonObject | null;
+    try { operation = peerMessage(path); }
+    catch (error) {
+      // SQLite owns local peer operations. Keep File-owned routes and
+      // database-level failures on their existing strict paths.
+      if (!allowPartial || !(error instanceof EffectRuntimeRequestError)) throw error;
+      unavailable++;
+      continue;
+    }
+    operation ??= readFileRecord(path);
     const conversation = operation.schema_version === CONVERSATION_ENTRY_SCHEMA;
-    let row: JsonObject;
-    try { row = outgoingEntry(source, operation); }
-    catch (error) { if (missing(error)) continue; throw error; }
-    const replies = join(source.root, "replies", String(row.request_id));
-    for (const [resultIndex, key] of resultKeys(replies).entries()) {
-      if (resultIndex > 0 && resultIndex % 128 === 0) await yieldToRuntime();
-      if (key === "decision" || (page?.afterOperation === operationId && key <= page.afterResult)) continue;
-      const reply = readRecord(join(replies, key + ".json")), inspected = inspectResult(source.root, row, key, reply);
-      if (["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "recipient", "requester"].some(field => Object.hasOwn(row, field) && !equal(reply[field], row[field]))
-          || reply.phase !== "conclusion" || !inspected) fail("peer reply identity conflict");
-      const routePath = join(source.root, "roundtrips", String(row.request_id) + ".json");
-      const canonicalRoute = conversation ? null : peerReturnRoute(requestId(row.request_id));
-      const route = canonicalRoute ?? readRecord(routePath);
-      if (canonicalRoute && present(routePath) && !equal(readRecord(routePath), canonicalRoute)) {
-        fail("peer return route identity conflict");
+    const partialPeerReturn = allowPartial && !conversation;
+    try {
+      let row: JsonObject;
+      try { row = outgoingEntry(source, operation); }
+      catch (error) { if (missing(error) && !partialPeerReturn) continue; throw error; }
+      const replies = join(source.root, "replies", String(row.request_id));
+      for (const [resultIndex, key] of resultKeys(replies).entries()) {
+        if (resultIndex > 0 && resultIndex % 128 === 0) await yieldToRuntime();
+        if (key === "decision" || (page?.afterOperation === operationId && key <= page.afterResult)) continue;
+        const reply = readRecord(join(replies, key + ".json")), inspected = inspectResult(source.root, row, key, reply);
+        if (["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "recipient", "requester"].some(field => Object.hasOwn(row, field) && !equal(reply[field], row[field]))
+            || reply.phase !== "conclusion" || !inspected) fail("peer reply identity conflict");
+        const routePath = join(source.root, "roundtrips", String(row.request_id) + ".json");
+        const canonicalRoute = conversation ? null : peerReturnRoute(requestId(row.request_id));
+        const route = canonicalRoute ?? readRecord(routePath);
+        if (canonicalRoute && present(routePath) && !equal(readRecord(routePath), canonicalRoute)) {
+          fail("peer return route identity conflict");
+        }
+        if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
+        if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
+            || returnConsumed(source.root, key, row, reply, source.agent)) continue;
+        items.push({request_id: row.request_id, ...(key !== "conclusion" ? {result_key: key} : {}),
+          ...(conversation ? {recipient: row.recipient} : {agent_id: row.agent_id}), parent_request_id: row.parent_request_id ?? null,
+          brief: inspected.request_brief ?? row.brief,
+          ...(Object.hasOwn(inspected, "request_revision") ? {request_revision: inspected.request_revision,
+            current_request_revision: inspected.current_request_revision} : {}),
+          text: reply.text, ...(reply.remaining_work ? {remaining_work: reply.remaining_work} : {}),
+          decision: reply.decision, created_at: reply.created_at});
+        if (items.length > 20) break;
+        if (page) nextCursor = `1:${page.scope}:${operationId}:${key}`;
+        deliveries.push({key, request: Object.fromEntries(["request_id", "goal_id", "agent_id", "goal_ref", "recipient", "requester"]
+          .filter(field => Object.hasOwn(row, field)).map(field => [field, row[field]])),
+        reply: Object.hasOwn(reply, "result_key") ? {result_key: reply.result_key} : {}});
       }
-      if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
-      if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
-          || returnConsumed(source.root, key, row, reply, source.agent)) continue;
-      items.push({request_id: row.request_id, ...(key !== "conclusion" ? {result_key: key} : {}),
-        ...(conversation ? {recipient: row.recipient} : {agent_id: row.agent_id}), parent_request_id: row.parent_request_id ?? null,
-        brief: inspected.request_brief ?? row.brief,
-        ...(Object.hasOwn(inspected, "request_revision") ? {request_revision: inspected.request_revision,
-          current_request_revision: inspected.current_request_revision} : {}),
-        text: reply.text, ...(reply.remaining_work ? {remaining_work: reply.remaining_work} : {}),
-        decision: reply.decision, created_at: reply.created_at});
-      if (items.length > 20) break;
-      if (page) nextCursor = `1:${page.scope}:${operationId}:${key}`;
-      deliveries.push({key, request: Object.fromEntries(["request_id", "goal_id", "agent_id", "goal_ref", "recipient", "requester"]
-        .filter(field => Object.hasOwn(row, field)).map(field => [field, row[field]])),
-      reply: Object.hasOwn(reply, "result_key") ? {result_key: reply.result_key} : {}});
+    } catch (error) {
+      // Original-conversation returns require strict identity validation.
+      // Database-level errors stay with the mailbox connection's retry path.
+      if (!partialPeerReturn || !recordFailure(error)
+          || (error as NodeJS.ErrnoException)?.code === "ERR_SQLITE_ERROR") throw error;
+      unavailable++;
     }
     if (items.length > 20) break;
   }
   const hasMore = items.length > 20;
   return {view: {items: items.slice(0, 20), has_more: hasMore,
+    ...(unavailable ? {unavailable_count: unavailable, instruction: PEER_RETURN_RECOVERY} : {}),
     ...(hasMore && nextCursor ? {next_cursor: nextCursor} : {})}, deliveries};
 }
 function peerDeliveryScope(row: JsonObject): JsonObject {
   return {status: "delivered",
     ...(row.recipient !== undefined ? {requester: row.requester, recipient: row.recipient}
       : Object.hasOwn(row, "goal_ref") ? {goal_ref: row.goal_ref} : {})};
+}
+
+function planPeerDelivery(stored: JsonObject, key: string, reply: JsonObject, prior: JsonObject | null,
+    turn: string | null, params: JsonObject, issueToken: boolean): {receipt: JsonObject | null; token: string | undefined} {
+  const scope = peerDeliveryScope(stored);
+  const identity = {...scope, request_id: requestId(stored.request_id), result_key: key};
+  const bound = prior !== null && Object.hasOwn(prior, "request_id");
+  const expected = bound ? identity
+    : {...scope, ...(Object.hasOwn(reply, "result_key") || Object.hasOwn(prior ?? {}, "result_key")
+      ? {result_key: key} : {})};
+  if (prior && Object.entries(expected).some(([field, value]) => !equal(prior[field], value))) {
+    fail("peer return delivery receipt scope mismatch");
+  }
+  // An older receipt may come from another request in the same scope.
+  // Bind it on a fresh delivery of this result without inheriting its Turn.
+  const priorTurn = bound ? jsonObject(prior?.model_turn) : null;
+  const sameTurn = turn !== null && priorTurn?.turn_instance_id === turn;
+  const priorToken = sameTurn ? priorTurn?.read_token : undefined;
+  if (priorToken !== undefined && (typeof priorToken !== "string" || !BARE_SHA256_PATTERN.test(priorToken))) {
+    fail("peer return read token is invalid");
+  }
+  // Stamping the Turn can succeed before the Inbox response reaches its caller.
+  // The same result retains its token on reread, including across host restarts.
+  const token = priorToken ?? (turn !== null && issueToken ? randomBytes(32).toString("hex") : undefined);
+  const receipt = !bound || turn !== null && (!sameTurn || token !== priorToken)
+    ? {...identity,
+      delivered_at: (bound ? prior?.delivered_at : null) ?? params.observed_at, kind: "requester_cli_read",
+      ...(turn !== null ? {model_turn: {turn_instance_id: turn,
+        supplied_at: sameTurn ? priorTurn?.supplied_at : params.observed_at,
+        ...(token !== undefined ? {read_token: token} : {})}} : {})} : null;
+  return {receipt, token};
+}
+
+function omitUnavailablePeerReads(view: JsonObject, recorded: JsonObject): void {
+  const unavailable = jsonObject(recorded.unavailable_peer_reads);
+  if (!unavailable) return;
+  const addresses = new Set(unavailable.addresses as string[]);
+  view.items = (view.items as JsonObject[]).filter(
+    item => !addresses.has(`${item.request_id}:${item.result_key ?? "conclusion"}`));
+  view.unavailable_count = Number(view.unavailable_count ?? 0) + addresses.size;
+  view.instruction = unavailable.instruction;
 }
 
 function partialDeliveryMatches(row: JsonObject, key: string, state: JsonObject): boolean {
@@ -650,7 +714,13 @@ async function outgoingSummaryPage(source: InboxSource, scope: string, after: st
 async function turnContext(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   let complete = true, unavailable = 0;
   const batches: JsonObject[] = [], observations: JsonObject[] = [];
-  const flush = () => { if (observations.length) batches.push(projectDelegationTurnItems({observations: observations.splice(0)})); };
+  // The watchdog needs new assessments even when adopted requests fill the ordinary display.
+  const prioritizeAssessments = params.operation === "turn_start" && params.attention_only === true;
+  const flush = () => {
+    if (observations.length) batches.push(projectDelegationTurnItems({
+      observations: observations.splice(0), prioritize_assessments: prioritizeAssessments,
+    }));
+  };
   for (const direction of ["incoming", "outgoing"] as const) {
     const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
     const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
@@ -667,7 +737,8 @@ async function turnContext(source: InboxSource, params: JsonObject): Promise<Jso
   }
   flush();
   return projectDelegationTurnContext({batches, scan_complete: complete, unavailable_count: unavailable,
-    observed_at: params.observed_at, read_command: params.read_command});
+    observed_at: params.observed_at, read_command: params.read_command,
+    prioritize_assessments: prioritizeAssessments});
 }
 async function recordReads(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   const nativeResultIds = params.native_child_result_ids ?? [];
@@ -710,6 +781,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
     }));
   }
   const peerReadTokens: Record<string, string> = {};
+  const unavailablePeerReads: string[] = [];
   for (const raw of params.deliveries) {
     const delivered = requireJsonObject(raw, "supplied peer result"), key = requireNonEmptyString(delivered.key, "result key");
     if (!RESULT_KEY.test(key)) fail("invalid peer result key");
@@ -719,6 +791,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
       || (row.requester as JsonObject)?.agent_id !== source.agent : row.goal_id !== source.goal)
       || Object.hasOwn(reply, "result_key") && reply.result_key !== key) fail("peer return scope mismatch");
     const id = requestId(row.request_id);
+    const address = `${id}:${key}`;
     const path = join(source.root, "replies", id, key + ".delivery.json");
     const lock = source.exact ? join(source.root, "request-locks", id) : join(dirname(path), key + ".lock");
     const readToken = await withFileMutationLock(lock, async () => {
@@ -726,37 +799,21 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
         : entry(source, String(row.request_id), requireNonEmptyString(row.agent_id, "peer Agent"));
       if (stored.source_agent_id !== source.agent) fail("peer return scope mismatch");
       if (!conversation) lifecycle(source, "read_record", stored);
-      const prior = present(path) ? readRecord(path) : null;
-      const scope = peerDeliveryScope(stored);
-      const identity = {...scope, request_id: id, result_key: key};
-      const bound = prior !== null && Object.hasOwn(prior, "request_id");
-      const expected = bound ? identity
-        : {...scope, ...(Object.hasOwn(reply, "result_key") || Object.hasOwn(prior ?? {}, "result_key")
-          ? {result_key: key} : {})};
-      if (prior && Object.entries(expected).some(([field, value]) => !equal(prior[field], value))) {
-        fail("peer return delivery receipt scope mismatch");
+      let plan: ReturnType<typeof planPeerDelivery>;
+      try {
+        plan = planPeerDelivery(stored, key, reply, present(path) ? readRecord(path) : null,
+          turn, params, params.operation === "returns");
+      } catch (error) {
+        // Keep the invalid receipt for recovery. Storage, locking and
+        // original-conversation failures still reject the read operation.
+        if (conversation || turn === null || !(error instanceof EffectRuntimeRequestError)) throw error;
+        unavailablePeerReads.push(address);
+        return undefined;
       }
-      // An older receipt may come from another request in the same scope.
-      // Bind it on a fresh delivery of this result without inheriting its Turn.
-      const priorTurn = bound ? jsonObject(prior?.model_turn) : null;
-      const sameTurn = turn !== null && priorTurn?.turn_instance_id === turn;
-      const priorToken = sameTurn ? priorTurn?.read_token : undefined;
-      if (priorToken !== undefined && (typeof priorToken !== "string" || !BARE_SHA256_PATTERN.test(priorToken))) {
-        fail("peer return read token is invalid");
-      }
-      // Stamping the Turn can succeed before the focused response reaches its caller.
-      // The same result retains its token on reread, including across host restarts.
-      const token = priorToken ?? (turn !== null && params.operation === "returns" ? randomBytes(32).toString("hex") : undefined);
-      if (!bound || turn !== null && (!sameTurn || token !== priorToken)) {
-        await atomicWriteJson(path, {...identity,
-          delivered_at: (bound ? prior?.delivered_at : null) ?? params.observed_at, kind: "requester_cli_read",
-          ...(turn !== null ? {model_turn: {turn_instance_id: turn,
-            supplied_at: sameTurn ? priorTurn?.supplied_at : params.observed_at,
-            ...(token !== undefined ? {read_token: token} : {})}} : {})});
-      }
-      return token;
+      if (plan.receipt) await atomicWriteJson(path, plan.receipt);
+      return plan.token;
     });
-    if (readToken !== undefined) peerReadTokens[`${id}:${key}`] = readToken;
+    if (readToken !== undefined) peerReadTokens[address] = readToken;
   }
   if (nativeResultIds.length) {
     await nativeChildResultInbox({operation: "mark_delivered", runtime_root: params.runtime_root,
@@ -766,6 +823,9 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
   }
   return {read_receipts: receipts, followthrough,
     ...(Object.keys(peerReadTokens).length ? {peer_read_tokens: peerReadTokens} : {}),
+    ...(unavailablePeerReads.length ? {
+      unavailable_peer_reads: {addresses: unavailablePeerReads, instruction: PEER_RETURN_RECOVERY},
+    } : {}),
     ...(params.include_context === true ? {context: await turnContext(source, params)} : {})};
 }
 
@@ -888,9 +948,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   }
   if (operation === "returns" || peerContinuation) {
     const query = peerContinuation ? {...params, operation: "returns", mark_read: true} : params;
-    const offered = await collectReturns(source, peerReturnPage(source, query));
+    const offered = await collectReturns(source, peerReturnPage(source, query), query.mark_read === true);
     if (query.mark_read === true) {
       const recorded = await recordReads(source, {...query, items: [], deliveries: offered.deliveries});
+      omitUnavailablePeerReads(offered.view, recorded);
       if (peerContinuation) return {result: {ok: true, items: [], next_cursor: null,
         has_more: false, peer_returns: offered.view, instruction: TRIAGE},
         completed: true, peer_return_continuation: true, ...recorded};
@@ -919,13 +980,16 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
       ? {completed: true, read_receipts: [], followthrough: [], outgoing_continuation: true} : {})};
   }
   const boundReader = operation === "receiver_read" && params.turn_instance_id != null && !conversation;
+  const allowPartialReturns = !conversation && (operation === "receiver_read"
+    || operation === "turn_start" && params.attention_only === true);
   // Attention request cursors advance only the request pages. Peer results
   // are offered on the opening page and continued by their own cursor above.
   const includeReturns = params.request_id == null && !nativeCursor
     && (params.attention_only !== true || params.cursor == null);
   const returns = includeReturns ? await collectReturns(source,
-    boundReader ? peerReturnPage(source, {...params, cursor: null, mark_read: true}) : null) : {view: {items: []}, deliveries: []};
-  if ((returns.view.items as unknown[]).length) page.peer_returns = returns.view;
+    boundReader ? peerReturnPage(source, {...params, cursor: null, mark_read: true}) : null,
+    allowPartialReturns) : {view: {items: []}, deliveries: []};
+  if ((returns.view.items as unknown[]).length || returns.view.unavailable_count) page.peer_returns = returns.view;
   const nativeResults = params.request_id == null && !conversation
     ? await nativeChildResultInbox({operation: "list", runtime_root: runtime,
       goal_id: source.goal, agent_id: source.agent,
@@ -966,6 +1030,7 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
         native_child_result_ids: nativeResultIds,
         work_observations: work.observations,
         include_context: !conversation && !nativeCursor && !incomingAttentionContinuation && params.request_id == null});
+      omitUnavailablePeerReads(returns.view, final);
       return {result: page, cursor_scope: cursorScope, completed: true, ...continuation, ...final};
     }
   }

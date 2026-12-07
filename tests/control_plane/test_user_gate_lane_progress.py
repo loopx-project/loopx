@@ -368,6 +368,7 @@ def test_blocking_user_gate_backs_off_instead_of_polling_as_active_work() -> Non
 
 def _runtime_recovery_gate_status(
     *,
+    gate_action_kind: str | None = "restore_local_runtime_endpoint",
     decision_scope: str | None = None,
     required_capabilities: list[str] | None = None,
 ) -> dict:
@@ -391,7 +392,7 @@ def _runtime_recovery_gate_status(
         status="open",
         task_class="user_gate",
         text="[P0-user] Restore the local runtime endpoint.",
-        action_kind="restore_local_runtime_endpoint",
+        action_kind=gate_action_kind,
         blocks_agent=AGENT_ID,
         **gate_metadata,
     )
@@ -442,6 +443,26 @@ def test_capability_runnable_runtime_recovery_gate_routes_to_agent_repair() -> N
     }
     assert payload["interaction_contract"]["agent_channel"]["must_attempt"] is True
     assert "response_plan" not in payload["interaction_contract"]
+
+
+@pytest.mark.parametrize(
+    "gate_action_kind",
+    ["approve_benchmark_run", "owner_decision", "acknowledge_invoice", None],
+)
+def test_only_known_runtime_recovery_action_can_repair_an_unscoped_gate(
+    gate_action_kind: str | None,
+) -> None:
+    payload = build_quota_should_run(
+        _runtime_recovery_gate_status(gate_action_kind=gate_action_kind),
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        available_capabilities=["shell", "filesystem_write", "network", "benchmark_runner"],
+        scheduler_execution_context=APP_CONTEXT,
+    )
+
+    assert "stall_self_repair" not in payload
+    assert payload["interaction_contract"]["mode"] == "user_gate"
+    assert payload["interaction_contract"]["user_channel"]["action_required"] is True
 
 
 def test_empty_authoritative_user_source_ignores_stale_summary_gate() -> None:
