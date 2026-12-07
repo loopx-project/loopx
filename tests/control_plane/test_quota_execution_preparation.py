@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -24,6 +25,7 @@ from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.time import now_utc, utc_isoformat
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 from loopx.entrypoint import main as loopx_cli_main
+from loopx.install_contract import powershell_literal
 from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
     active_task_lease_matches_prepared_receipt,
@@ -451,10 +453,27 @@ def test_active_managed_claim_stays_with_its_original_worktree(
     assert "original worktree" in refused["recommended_action"]
     inspect = shlex.split(disagreement["lease_inspect_command"])
     assert inspect[-6:] == ["task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO]
-    inspected_code, inspected = cli(sibling, *inspect[-6:])
-    assert inspected_code == 0 and inspected["active"], inspected
+    inspection = subprocess.run(inspect, cwd=sibling, capture_output=True, text=True, check=True)
+    inspected = json.loads(inspection.stdout)
+    assert inspected["active"], inspected
     assert inspected["lease"]["owner"] == AGENT
     assert inspected["lease"]["lease_epoch"] == before["leases"][0]["lease_epoch"]
+
+    launcher = tmp_path / "owner's LoopX.ps1"
+    launcher.write_text(
+        f"& {powershell_literal(sys.executable)} '-m' 'loopx.entrypoint' @args\n"
+        "exit $LASTEXITCODE\n", encoding="utf-8",
+    )
+    ps_code, ps_refused = cli(sibling, "--cli-bin", str(launcher), *bound_guard)
+    assert ps_code == 1 and ps_refused["heartbeat_receipt"]["status"] == "not_committed"
+    ps_inspect = ps_refused["action_selection_conflict"]["lease_inspect_command"]
+    assert ps_inspect.startswith(f"& {powershell_literal(launcher)} ")
+    if powershell := shutil.which("pwsh"):
+        completed = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", ps_inspect],
+            cwd=sibling, capture_output=True, text=True, check=True,
+        )
+        assert json.loads(completed.stdout)["lease"] == inspected["lease"]
 
     capture_root = tmp_path / "explicit-captures"
     capture_root.mkdir(mode=0o700)

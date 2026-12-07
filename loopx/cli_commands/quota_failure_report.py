@@ -12,7 +12,6 @@ import argparse
 import hashlib
 import json
 import os
-import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +46,7 @@ from ..control_plane.quota.error_codes import (
 )
 from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..file_lock import lock_timeout_error_fields
+from ..install_contract import render_host_cli_command
 
 QUOTA_EVENT_KINDS = {
     "should-run": "quota_should_run",
@@ -262,7 +262,7 @@ def quota_failure_payload(
                     inspect_argv.extend(["--runtime-root", str(inspect_root)])
                 inspect_argv.extend(["task-lease", "inspect", "--goal-id", args.goal_id,
                                      "--todo-id", error.requested_todo_id])
-                selection_conflict["lease_inspect_command"] = shlex.join(inspect_argv)
+                selection_conflict["lease_inspect_command"] = render_host_cli_command(inspect_argv)
         if error.retained_selection:
             selection_conflict["retained_selection"] = True
             selection_conflict["retained_selection_todo_id"] = error.selected_todo_id
