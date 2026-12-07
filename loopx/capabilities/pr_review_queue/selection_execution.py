@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -171,7 +172,7 @@ def materialize_review_execution(
 
     number = item.get("number")
     actionable_item = dict(item) | result
-    repo_flag = f" --repo {item_repository}" if item_repository else ""
+    repo_flag = f" --repo {shlex.quote(item_repository)}" if item_repository else ""
     comparison = normalize_merge_comparison(item.get("merge_comparison"), head_oid=item.get("head_oid"))
     merge_evidence: list[str] = []
     merge_guidance = ""

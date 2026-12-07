@@ -474,6 +474,14 @@ def test_exact_target_reads_merge_comparison_without_scanning_queue(
         assert row["base_oid"] == proposal_base
         assert row["scale"]["changed_files"] == 1
         assert row["review_action_kind"] == "review_pull_request_exact_head"
+        assert row["repository"] == repository
+        assert row["review_plan"]["target"]["repository"] == repository
+        assert row["review_plan"]["result_template"]["target_repository"] == repository
+        proposal_commands = [
+            command for command in row["evidence_commands"] if command.startswith("gh pr ")
+        ]
+        assert len(proposal_commands) == 4
+        assert all(f" --repo {repository} " in command for command in proposal_commands)
         comparison_commands = [command for command in row["evidence_commands"] if "FETCH_HEAD" in command]
         if comparison_state == "current":
             merge_oid = f"e{row['number']:039x}"

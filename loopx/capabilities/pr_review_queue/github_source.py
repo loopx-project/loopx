@@ -771,6 +771,7 @@ def scan_github_pull_request_targets(
         )
         if comparison is not None:
             row["merge_comparison"] = comparison
+        row["repository"] = repository
         pull_requests.append(row)
 
     return {
