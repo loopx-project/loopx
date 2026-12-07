@@ -262,6 +262,21 @@ work-context sources, while the full result text remains behind the existing
 `manager-inbox read` command. This preserves asynchronous pull semantics and
 does not interrupt an active Turn or treat visibility as consumption.
 
+A Turn-bound `manager-inbox read --attention-only` can show a summary for a
+current incoming request that has a verified read and receiver decision. Each
+summary retains its request identity, recorded decision and any pending
+return or remaining work. Follow its exact `manager-inbox read --request-id`
+before relying on the request to assess, change work or report a result.
+A new or changed revision still supplies its complete source for assessment.
+A decision or conclusion delivery that needs reconciliation keeps the complete
+request in the bound attention view. Its `return_replies` show the most recent
+outstanding receipts and direct the worker to `manager-inbox status` for the
+original return. This also applies to a recorded final conclusion with no
+remaining work. The receiver's conclusion stays settled during delivery
+reconciliation. Normally queued or delivered final conclusions stay out of
+the bound work list. The summary preserves the recorded read, decision and
+delivery receipts.
+
 Ordinary peer results may wait for the next work Turn. Cancellation, blocking
 and priority-control paths keep their immediate handling. Use the invocation-bound
 `read_peer_returns` tool when only the peer results need review. It binds each
