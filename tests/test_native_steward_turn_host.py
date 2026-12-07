@@ -151,6 +151,31 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     replay, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="observe", todo_id=todo_id)
     assert not created and replay["turn_id"] == finished["turn_id"] and recorded == capture.read_bytes()
     assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
+    other_sessions = [row for row in store.list_sessions() if row["session_id"] != sid]
+    assert other_sessions
+    for other in other_sessions:
+        assert service.inspect(other["session_id"], operation_id="observe")["turn"] is None
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_managed_task_reports_its_observed_blocker_and_next_action(steward, tmp_path, monkeypatch, declared):
+    summary = "The verification input is missing."
+    next_action = "Attach the signed verification input."
+    candidate = {"result_kind": "user_action_required", "classification": "missing_input",
+                 "summary": summary, "next_action": next_action}
+    service, session, actor, todo_id, _, _ = managed_fixture(
+        steward, tmp_path, monkeypatch, validator=declared, candidate=candidate)
+    sid = session["session_id"]
+    turn, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="missing-input", todo_id=todo_id)
+    assert created
+    response = finish(steward[1], turn)["response"]
+    native = response["native_loopx"]
+    assert native["status"] == "stopped" and native["result_kind"] == "user_action_required"
+    assert native["effects"]["host_invoked"] and not native["effects"]["state_written"]
+    assert not native["effects"]["quota_spent"] and response["gate"] is None
+    assert response["message"] == summary + "\n\n" + next_action
+    replay, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="missing-input", todo_id=todo_id)
+    assert not created and replay["response"]["message"] == response["message"]
 
 
 @pytest.mark.parametrize("fault", ["unbound", "changed-checker", "corrupt-required"])
