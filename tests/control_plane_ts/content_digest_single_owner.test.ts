@@ -146,6 +146,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/coordination/sqlite_authority_store.ts",
   "control_plane/coordination/todo_terminal_lifecycle.ts",
   "control_plane/coordination/todo_update_intent.ts",
+  "control_plane/domain_pack/manifest.ts",
   "control_plane/effect_runtime_snapshot.ts",
   "control_plane/goals/acceptance_authority.ts",
   "control_plane/goals/acceptance_contract.ts",
