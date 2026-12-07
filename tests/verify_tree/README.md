@@ -1,6 +1,6 @@
 # VerifyTree Test Suites (`tests/verify_tree/`)
 
-`tests/verify_tree/` holds the **L0/L1 public core VerifyTree suites** for `loopx-project/loopx`. High-density cross-state-machine private suites (`L2_private_deep`) and held-out evaluations (`L3_held_out`) live in the separate private repository `loopx-project/loopx-verify-trees` and are pinned via optional external pack bindings—never via Git Submodules.
+`tests/verify_tree/` holds the **L0/L1 public core VerifyTree suites** for `loopx-project/loopx`. Deep cross-state-machine private suites (`L2_private_deep`) and held-out evaluations (`L3_private_eval`) live in the separate private repository `loopx-project/loopx-verify-trees` and are declared via optional external pack bindings—never via Git Submodules.
 
 ## 3-Tier Distribution
 
@@ -13,9 +13,10 @@
    - `test_nextgen_coordination_hooks_tree.py` — coordination hook contracts
    - `test_nextgen_projection_output_budget_tree.py` — projection output budget invariants
 2. **L2 Private Deep Suites (`L2_private_deep`, pack `loopx-core-deep`):**
-   - Hosted in `loopx-project/loopx-verify-trees` and pinned by exact git commit SHA (`pinned_revision`) and manifest digest (`manifest_sha256`) in `external_pack_bindings.json`.
+   - Hosted out-of-tree in `loopx-project/loopx-verify-trees` and declared in `external_pack_bindings.json` by pack identity (`pack_id`, `repository`, `tier`, `mount_env_var`, `manifest_relpath`).
+   - `pinned_revision` and `manifest_sha256` are **optional** and omitted from default public bindings so routine iteration in `loopx-project/loopx-verify-trees` does not require lockstep public commits; release lockfiles or attestations may still specify them for strict SHA pinning.
    - Narrow minimal fault/integration counterexamples for public regressions remain in regular `tests/` (for example, Steward crash/lease counterexamples in `tests/test_native_steward_reports.py` and `tests/test_native_steward_monitor.py`).
-3. **L3 Held-Out Evaluation (`L3_held_out`):**
+3. **L3 Held-Out Evaluation (`L3_private_eval`):**
    - Hosted in `loopx-project/loopx-verify-trees` and referenced in public reviews only via public-safe attestation summaries.
 
 ## Running as an Ordinary External Contributor
@@ -38,6 +39,6 @@ LOOPX_PRIVATE_VERIFY_TREES_DIR=/path/to/loopx-verify-trees pytest -q tests/verif
 
 When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is set, the mount contract fails closed unless:
 
-1. The directory exists and is a valid Git repository checkout.
-2. `git rev-parse HEAD` matches `pinned_revision` in `external_pack_bindings.json`.
-3. The SHA-256 digest of `packs/loopx-core-deep/manifest.json` matches `manifest_sha256` in `external_pack_bindings.json`.
+1. The directory exists and is a valid Git repository checkout (reporting observed `HEAD` for provenance).
+2. `packs/loopx-core-deep/manifest.json` exists, parses as a valid JSON object matching `pack_id` and `tier`, and declares a non-empty list of existing suite files (verifying any declared per-suite SHA-256 checksums and reporting observed manifest SHA-256).
+3. If `pinned_revision` and/or `manifest_sha256` are explicitly set on the binding (e.g., in a release lockfile), `git rev-parse HEAD` and/or the manifest SHA-256 digest match those pins exactly.

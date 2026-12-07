@@ -22,8 +22,8 @@ LoopX 全局管家必须在单轮与多轮对话中保持高 Token 效率（消�
 │   │          保持 100% 无损恢复，执行 SHA-256 篡改拒绝、0700/0600 私有权限且零修改原入参字典。
 │   ├── 反例：旧版 native_manager_context 仅卸载 3 个字段，每轮仍在内联中重复倾倒
 │   │        约 26 KB 的 agents[*].todos 副本及约 17 KB 的 goal_lifecycle/deliveries/monitors。
-│   └── 证据：tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s1_*
-│            + tests/test_manager_native_context.py
+│   └── 证据：仓外私有 L2 包（loopx-project/loopx-verify-trees 中的 loopx-core-deep）
+│            + tests/test_manager_native_context.py + 公开 L0/L1 上下文投递套件
 ├── 分支 S2 [必需]：语义增量投递安全与基线提交纪律
 │   ├── 归属：loopx/capabilities/native_chat/manager_context.py（ManagerContextDeltaBaseline）
 │   │        + loopx/capabilities/native_chat/antigravity_adapter.py（_run_turn 换轨/提交）
@@ -38,7 +38,7 @@ LoopX 全局管家必须在单轮与多轮对话中保持高 Token 效率（消�
 │   │     full_offloaded_context + 完整 NATIVE_MANAGER_READ_INSTRUCTION 重新封帧。
 │   ├── 反例：native_manager_context 在 start_turn() 前为 cascade-1 生成了 delta，随后 _run_turn()
 │   │        检测到步数超限换轨至全新 cascade-2——若未在发送前重封帧，cascade-2 会收到缺失基线的 delta。
-│   └── 证据：tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s2_*
+│   └── 证据：仓外私有 L2 包（loopx-project/loopx-verify-trees 中的 loopx-core-deep）+ 公开 L0/L1 上下文投递套件
 ├── 分支 S3 [必需]：源绑定与非受信任数据／提示注入隔离
 │   ├── 归属：loopx/capabilities/native_chat/manager_input.py（manager_turn_input、manager_input_matches）
 │   ├── 不变量：
@@ -46,15 +46,15 @@ LoopX 全局管家必须在单轮与多轮对话中保持高 Token 效率（消�
 │   │   - manager_input_matches(prompt, message=..., request_ref=...) 必须在首轮全量帧与已预热增量帧
 │   │     上均通过，并拒绝错消息、错 source_id、错 schema、引用内伪造帧标记与尾部未绑定文本。
 │   │   - Core 证据持续以非受信任 JSON 数据显式封帧，永不升格为指令。
-│   └── 证据：tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s3_*
-│            + tests/test_antigravity_steward_adapter.py
+│   └── 证据：仓外私有 L2 包（loopx-project/loopx-verify-trees 中的 loopx-core-deep）
+│            + tests/test_antigravity_steward_adapter.py + 公开 L0/L1 上下文投递套件
 ├── 分支 S4 [必需]：权限不升级与诚实 `not_read` 覆盖声明
 │   ├── 归属：manager_context.py + manager_input.py
 │   ├── 不变量：
 │   │   - 所有被卸载区块均显式携带 status="not_read" / todos_status="not_read" /
 │   │     monitors_status="not_read" 或 unchanged_since_snapshot，绝不静默删空冒充无进展。
 │   │   - restricted 配置、_read_only_review 与非 Antigravity 适配器保持原内联等价路径且零私有快照 IO。
-│   └── 证据：tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s4_*
+│   └── 证据：仓外私有 L2 包（loopx-project/loopx-verify-trees 中的 loopx-core-deep）+ 公开 L0/L1 投影与上下文套件
 ├── 分支 S5 [必需]：已预热样板指令消除且零条款流失
 │   ├── 归属：manager_input.py + manager_context.py + antigravity_adapter.py
 │   ├── 不变量：
@@ -62,7 +62,7 @@ LoopX 全局管家必须在单轮与多轮对话中保持高 Token 效率（消�
 │   │     NATIVE_MANAGER_READ_INSTRUCTION（零条款缩水）。
 │   │   - 同 cascade 后续已预热轮次将 990 B 长读取指令收敛为精简 NATIVE_MANAGER_READ_PRIMED_REMINDER
 │   │     （约 135 B），并省去未变更的 context_delegation.instruction（约 1,179 B）。
-│   └── 证据：tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s5_*
+│   └── 证据：仓外私有 L2 包（loopx-project/loopx-verify-trees 中的 loopx-core-deep）+ 公开 L0/L1 上下文投递套件
 └── 分支 S6 [行为门控效率]：可量化 Token 棘轮与关闭开关等价性
     ├── 归属：manager_context.py + context_delivery 机器配置（mode、antigravity_mode、delta_delivery）
     ├── 不变量：
@@ -73,12 +73,12 @@ LoopX 全局管家必须在单轮与多轮对话中保持高 Token 效率（消�
     │       * 单 Goal 变更续轮 Turn 3 线缆字节较旧续轮下降 >= 70%（较原始下降 >= 90%）。
     │   - LOOPX_CONTEXT_DELIVERY=off 与 context_delivery.antigravity_mode=off 原样返回输入对象；
     │     context_delivery.delta_delivery=off 与 LOOPX_MANAGER_DELTA_DELIVERY=off 干净关闭增量省略并保留首轮卸载。
-    └── 证据：tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s6_*
+    └── 证据：仓外私有 L2 包（loopx-project/loopx-verify-trees 中的 loopx-core-deep）+ 公开 L0/L1 上下文与投影套件
 ```
 
 ## 2. 同基线实测对照（优化前 vs 优化后）
 
-基于本机脱敏后的真实 4-Goal 管家快照（同一输入基线，未保留任何私有文本）测得，并由 `tests/verify_tree/test_steward_token_efficiency_verify_tree.py` 中的合成夹具持续锁死防回退：
+基于本机脱敏后的真实 4-Goal 管家快照（同一输入基线，未保留任何私有文本）测得，并由仓外私有 L2 包（`loopx-project/loopx-verify-trees` 中的 `loopx-core-deep`）及公开单测／L0/L1 套件中的合成夹具持续锁死防回退：
 
 | 场景（4-Goal 真实组合） | 原始 `manager_turn_context_v1` | 旧版 3 字段卸载（`origin/main`） | 新版多区块卸载 + 语义增量 | 相对旧版降幅 | 相对原始降幅 |
 | --- | ---: | ---: | ---: | ---: | ---: |
