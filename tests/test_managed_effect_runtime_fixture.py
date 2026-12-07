@@ -191,6 +191,32 @@ def test_pytest_stops_before_fixtures_on_low_disk(tmp_path, nested_pytest_enviro
     assert not list(base.glob("**/effect-runtime*"))
 
 
+@pytest.mark.parametrize("caller_floor", [None, 1536], ids=["smoke-default", "caller-floor"])
+def test_pytest_facade_preserves_explicit_temp_floor(tmp_path, nested_pytest_environment, caller_floor):
+    (tmp_path / "sitecustomize.py").write_text(
+        "import shutil\n"
+        "available = shutil.disk_usage('.')._replace(free=1024 * 1024 * 1024)\n"
+        "shutil.disk_usage = lambda path: available\n",
+        encoding="utf-8",
+    )
+    env = nested_pytest_environment.copy()
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), env["PYTHONPATH"]])
+    env.pop("PYTEST_ADDOPTS", None)
+    if caller_floor is not None:
+        env["PYTEST_ADDOPTS"] = f"--loopx-min-free-tmp-mib={caller_floor}"
+    smoke = Path(__file__).resolve().parents[1] / "examples/canary/pytest-smoke-suite-facade-smoke.py"
+    result = subprocess.run(
+        [sys.executable, str(smoke)], env=env, capture_output=True, text=True, timeout=130,
+    )
+    output = result.stdout + result.stderr
+    if caller_floor is None:
+        assert result.returncode == 0, output
+        assert "pytest-smoke-suite-facade-smoke ok" in output
+    else:
+        assert result.returncode != 0, output
+        assert f"1024 MiB available, {caller_floor} MiB required" in output
+
+
 @pytest.mark.parametrize("warm", [True, False], ids=["warm", "cold-read-only"])
 def test_pytest_preserves_the_callers_tokenizer_cache(tmp_path, nested_pytest_environment, warm):
     pytest.importorskip("xdist")

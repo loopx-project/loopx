@@ -137,6 +137,19 @@ def main() -> int:
     assert tier0["passed"] is True, json.dumps(tier0, indent=2)
     assert tier0["wall_seconds"] < 15.0, tier0["wall_seconds"]
     assert_public_safe_payload(tier0, label="tier0_smoke")
+    m2_rows = [
+        row
+        for row in tier0.get("scenarios", ())
+        if isinstance(row, dict) and row.get("scenario_id") == "m2_epoch_prefetch_semantic_fold"
+    ]
+    assert len(m2_rows) == 1, tier0.get("scenarios")
+    m2_row = m2_rows[0]
+    assert m2_row["passed"] is True, m2_row
+    assert m2_row["source_attribution"]["production_hot_path_covered"] is True, m2_row
+    m2_checks = m2_row["head"]["behavior_constraint"]["checks"]
+    assert m2_checks["production_verifier_gate_turn1_committed_fold"] is True, m2_checks
+    assert m2_checks["production_verifier_gate_turn2_readback_folded"] is True, m2_checks
+    assert m2_checks["production_plain_receipt_keep_raw_zero_obs_spawn"] is True, m2_checks
 
     tier1 = run_tier1_dual_model_suite(
         runners=(
