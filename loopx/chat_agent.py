@@ -20,6 +20,7 @@ from .control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
     private_capture_supported,
 )
+from .hosts.errors import CodexChatAgentError as CodexChatAgentError
 from .presentation.codex_activity import CodexActivitySteps
 from .chat import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -27,17 +28,6 @@ from .chat import (
     VisibleResponseStreamFilter,
     _turn_prompt,
 )
-
-
-class CodexChatAgentError(RuntimeError):
-    def __init__(
-        self, message: str, *, gate: dict[str, str] | None, error_code: str = "host_gate"
-    ) -> None:
-        super().__init__(message)
-        self.gate = gate
-        self.error_code = error_code
-        self.native_error_info: dict[str, Any] | str | None = None
-        self.native_routing_timeout = False
 
 
 class CodexChatTimeoutError(CodexChatAgentError):

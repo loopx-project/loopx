@@ -506,6 +506,223 @@ test("Workbench owner loss disposes a pending native open and status reads avoid
   assert.equal(hub.activeSessionCount, 0);
 });
 
+test("disposing the hub fences a pending native open without waiting for its provider", async t => {
+  const dir = await tempDir(t);
+  const { OarSessionSqliteStore } = await import("../../loopx/control_plane/oar/session_sqlite_store.ts");
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  const runtime = scriptedRuntime({ id: "delayed-open", turn: turn => { turn.say("ok"); } });
+  let markStarted!: () => void;
+  let finishOpen!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const resume = new Promise<void>(resolve => { finishOpen = resolve; });
+  let nativeDisposals = 0;
+  const hub = new OarSessionHub({ sessionStore: store, runtimeResolver: async () => ({
+    ...runtime,
+    session: async (...args: Parameters<typeof runtime.session>) => {
+      markStarted();
+      await resume;
+      const session = await runtime.session(...args);
+      return { ...session, dispose: async () => { nativeDisposals++; await session.dispose(); } };
+    },
+  }) });
+  t.after(async () => { finishOpen(); await hub.disposeAll(); store.close(); });
+  const opening = hub.openSession({ sessionKey: "late", runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit" });
+  await started;
+  assert.equal(await hub.disposeAll(), 0);
+  finishOpen();
+  await assert.rejects(opening, /disposed/);
+  assert.equal(nativeDisposals, 1);
+  assert.equal(hub.activeSessionCount, 0);
+  assert.equal(store.getSession("late"), null);
+});
+
+test("failed event subscriptions preserve partial archives and report the original provider failure", async t => {
+  const dir = await tempDir(t);
+  const { OarSessionSqliteStore } = await import("../../loopx/control_plane/oar/session_sqlite_store.ts");
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  const runtime = scriptedRuntime({ id: "subscription-failure", turn: turn => { turn.say("ok"); } });
+  let replayOne = false;
+  let disposals = 0;
+  const hub = new OarSessionHub({ sessionStore: store, runtimeResolver: async () => ({
+    ...runtime,
+    session: async (...args: Parameters<typeof runtime.session>) => {
+      const session = await runtime.session(...args);
+      return {
+        ...session,
+        rawEvents(observer: Parameters<typeof session.rawEvents>[0]) {
+          if (replayOne) observer({
+            seq: 0, receivedAt: 0, sessionId: session.id, agentPath: [], kind: "frame",
+            body: { type: "frame", native: {}, events: [] },
+          });
+          throw new Error("subscription failed");
+        },
+        dispose() { disposals++; throw new Error("dispose failed synchronously"); },
+      };
+    },
+  }) });
+  t.after(async () => { await hub.disposeAll(); store.close(); });
+  const open = (sessionKey: string) => hub.openSession({
+    sessionKey, runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit",
+  });
+  await assert.rejects(open("empty-open"), /subscription failed/);
+  assert.equal(store.getSession("empty-open"), null);
+  replayOne = true;
+  await assert.rejects(open("partial-open"), /subscription failed/);
+  assert.equal(store.getSession("partial-open")?.status, "closed");
+  assert.equal(store.readRecords("partial-open").records.length, 1);
+  await assert.rejects(open("partial-open"), (e: unknown) => (e as { code?: string }).code === "oar_session_exists");
+  assert.equal(hub.activeSessionCount, 0);
+  assert.equal(disposals, 2);
+});
+
+test("disposeAll keeps fencing concurrent and overlapping opens until disposal drain settles", async t => {
+  const dir = await tempDir(t);
+  const { OarSessionSqliteStore } = await import("../../loopx/control_plane/oar/session_sqlite_store.ts");
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  const runtime = scriptedRuntime({ id: "dispose-drain", turn: turn => { turn.say("ok"); } });
+  let disposeStarted!: () => void;
+  let releaseDispose!: () => void;
+  const disposingFirst = new Promise<void>(resolve => { disposeStarted = resolve; });
+  const finishDispose = new Promise<void>(resolve => { releaseDispose = resolve; });
+  let resolveCount = 0;
+  let blockFirstDispose = true;
+  const hub = new OarSessionHub({
+    sessionStore: store,
+    runtimeResolver: async () => {
+      resolveCount += 1;
+      return {
+        ...runtime,
+        session: async (...args: Parameters<typeof runtime.session>) => {
+          const session = await runtime.session(...args);
+          if (!blockFirstDispose) return session;
+          blockFirstDispose = false;
+          return {
+            ...session,
+            dispose: async () => {
+              disposeStarted();
+              await finishDispose;
+              await session.dispose();
+            },
+          };
+        },
+      };
+    },
+  });
+  t.after(async () => { releaseDispose(); await hub.disposeAll(); store.close(); });
+
+  await hub.openSession({ sessionKey: "s1", runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit" });
+  const resolversBeforeDispose = resolveCount;
+  const firstDispose = hub.disposeAll();
+  await disposingFirst;
+  const secondDispose = hub.disposeAll();
+
+  await assert.rejects(
+    hub.openSession({ sessionKey: "s2", runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit" }),
+    (e: unknown) => (e as { code?: string }).code === "oar_host_unavailable",
+  );
+  await assert.rejects(
+    hub.openSession({ sessionKey: "s1", runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit" }),
+    (e: unknown) => (e as { code?: string }).code === "oar_host_unavailable",
+  );
+  assert.equal(resolveCount, resolversBeforeDispose);
+  assert.equal(store.getSession("s2"), null);
+
+  releaseDispose();
+  const [count1, count2] = await Promise.all([firstDispose, secondDispose]);
+  assert.equal(count1, 1);
+  assert.equal(count2, 0);
+  assert.equal(hub.activeSessionCount, 0);
+
+  // Once all overlapping disposeAll calls finish, fresh opens succeed again.
+  const reopened = await hub.openSession({
+    sessionKey: "after-dispose", runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit",
+  });
+  assert.equal(reopened.session_key, "after-dispose");
+  assert.equal(hub.activeSessionCount, 1);
+});
+
+test("failed open silences leaked rawEvents observers during dispose and across same-key retries", async t => {
+  const dir = await tempDir(t);
+  const { OarSessionSqliteStore } = await import("../../loopx/control_plane/oar/session_sqlite_store.ts");
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  const runtime = scriptedRuntime({ id: "leaked-observer", turn: turn => { turn.say("ok"); } });
+  let mode: "throw_after_register" | "unsub_throw" | "healthy" = "throw_after_register";
+  type RawObserver = Parameters<Awaited<ReturnType<typeof runtime.session>>["rawEvents"]>[0];
+  const leakedObservers: RawObserver[] = [];
+  let disposals = 0;
+  let ownerController = new AbortController();
+  const hub = new OarSessionHub({
+    sessionStore: store,
+    runtimeResolver: async () => ({
+      ...runtime,
+      session: async (...args: Parameters<typeof runtime.session>) => {
+        const session = await runtime.session(...args);
+        if (mode === "healthy") return session;
+        const currentMode = mode;
+        return {
+          ...session,
+          rawEvents(observer: RawObserver) {
+            leakedObservers.push(observer);
+            if (currentMode === "throw_after_register") {
+              throw new Error("rawEvents failed after registering listener");
+            }
+            ownerController.abort(new Error("owner aborted during subscribe"));
+            return () => { throw new Error("unsubscribe failed synchronously"); };
+          },
+          dispose: async () => {
+            disposals += 1;
+            leakedObservers.at(-1)?.({
+              seq: 0, receivedAt: 0, sessionId: session.id, agentPath: [], kind: "frame",
+              body: { type: "shutdown", native: {}, events: [] },
+            });
+            await session.dispose();
+          },
+        };
+      },
+    }),
+  });
+  t.after(async () => { await hub.disposeAll(); store.close(); });
+
+  // 1. rawEvents registers observer then throws; dispose emits a shutdown frame
+  //    which must be ignored so the empty placeholder is still released.
+  await assert.rejects(
+    hub.openSession({ sessionKey: "retry-key", runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit" }),
+    /rawEvents failed after registering listener/,
+  );
+  assert.equal(leakedObservers.length, 1);
+  assert.equal(store.getSession("retry-key"), null);
+  assert.equal(disposals, 1);
+
+  // 2. Owner abort triggers rollback where unsubscribe() itself throws; dispose
+  //    and placeholder release must still run and the original abort error wins.
+  mode = "unsub_throw";
+  ownerController = new AbortController();
+  await assert.rejects(
+    hub.openSession(
+      { sessionKey: "retry-key", runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit" },
+      ownerController.signal,
+    ),
+    /owner aborted during subscribe/,
+  );
+  assert.equal(leakedObservers.length, 2);
+  assert.equal(store.getSession("retry-key"), null);
+  assert.equal(disposals, 2);
+
+  // 3. Same-key retry succeeds; late frames delivered to stale observers from
+  //    failed attempts must not corrupt the new live session's SQLite archive_health.
+  mode = "healthy";
+  await hub.openSession({ sessionKey: "retry-key", runtimeId: runtime.id, cwd: dir, permissionMode: "unrestricted_explicit" });
+  for (const stale of leakedObservers) {
+    stale({
+      seq: 0, receivedAt: 0, sessionId: "stale-native-id", agentPath: [], kind: "frame",
+      body: { type: "late", native: {}, events: [] },
+    });
+  }
+  assert.equal(store.archiveHealth("retry-key"), null);
+  const telemetry = await hub.sessionTelemetry("retry-key");
+  assert.equal((telemetry.persistence as { degraded: unknown }).degraded, false);
+});
+
 test("OarSessionHub runs persistent multi-turn scripted session with live streaming, steering, abort, and telemetry", async () => {
   let turnIndex = 0;
   let releaseSecondTurn!: () => void;
@@ -983,7 +1200,7 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
   const dir = await tempDir(t, "oar-concurrent-open-");
   let createdNative = 0;
   let liveNative = 0;
-  let failMode: "none" | "unavailable" | "session_throw" = "none";
+  let failMode: "none" | "unavailable" | "session_throw" | "records_throw" = "none";
 
   const baseRuntime = scriptedRuntime({
     id: "scripted-concurrent-open",
@@ -1012,6 +1229,9 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
       const origDispose = realSession.dispose.bind(realSession);
       return {
         ...realSession,
+        ...(failMode === "records_throw" ? {
+          records: () => { throw new Error("simulated handshake read failure"); },
+        } : {}),
         dispose: async () => {
           liveNative -= 1;
           await origDispose();
@@ -1088,6 +1308,37 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
   );
   assert.equal(hub.activeSessionCount, 0);
   assert.equal(liveNative, 0);
+
+  // A provider may lose the session while its open reply is being assembled.
+  failMode = "records_throw";
+  await assert.rejects(hub.openSession({
+    sessionKey: "retry-after-fail", runtimeId: "scripted-concurrent-open",
+    cwd: dir, permissionMode: "unrestricted_explicit",
+  }), /simulated handshake read failure/);
+  assert.equal(hub.activeSessionCount, 0);
+  assert.equal(liveNative, 0);
+
+  const { OarSessionSqliteStore } = await import("../../loopx/control_plane/oar/session_sqlite_store.ts");
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  try {
+    const persisted = new OarSessionHub({ runtimeResolver: async () => wrappedRuntime as never, sessionStore: store });
+    await assert.rejects(persisted.openSession({
+      sessionKey: "failed-open", runtimeId: "scripted-concurrent-open",
+      cwd: dir, permissionMode: "unrestricted_explicit",
+    }), /simulated handshake read failure/);
+    assert.equal(store.getSession("failed-open"), null);
+    assert.equal(persisted.activeSessionCount, 0);
+    assert.equal(liveNative, 0);
+    failMode = "none";
+    const retried = await persisted.openSession({
+      sessionKey: "failed-open", runtimeId: "scripted-concurrent-open",
+      cwd: dir, permissionMode: "unrestricted_explicit",
+    });
+    assert.equal(retried.session_key, "failed-open");
+    await persisted.closeSession("failed-open");
+  } finally {
+    store.close();
+  }
 
   failMode = "none";
   const retried = await hub.openSession({

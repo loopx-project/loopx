@@ -1109,6 +1109,8 @@ def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> 
         ["version", "--format", "yaml"],
         ["--for", "json", "version"],
         ["--cli-bin", "", "version"],
+        ["--format", "unknown", "lark-inbox", "drain"],
+        ["--cli-bin", "", "lark-inbox", "drain"],
         ["registry", "--format", "json"],
         ["registry", "--unknown"],
         ["registry-boundary", "--require-not-tr"],

@@ -425,7 +425,18 @@ export interface StewardSurfaceItem {
   doneWhen: string[];
   queuedBehindTaskId: string | null;
   supervisionGrant?: StewardSupervisionGrant | null;
+  reviewStatus?: string | null;
+  reviewSummary?: string | null;
   updatedAt: string;
+}
+
+export interface StewardTaskReviewResult {
+  id?: string;
+  taskId?: string;
+  verdict?: string;
+  summary?: string;
+  blockingCount?: number;
+  findings?: StewardReviewFinding[];
 }
 
 export interface StewardSurfaceSourceHealth {
@@ -1026,8 +1037,25 @@ export type TurnPart = { kind: 'person'; text: string } | { kind: 'lark' | 'work
 /** A turn a channel started on the person's behalf (a batch of Lark signals), not words they wrote. */
 export interface TurnChannel { kind: string; count: number; parts?: TurnPart[] }
 
+export type ChildTaskReportStatus = 'completed' | 'idle' | 'failed' | 'needs_user';
+
+export interface ChildTaskReportEntry {
+  taskId: string;
+  title: string;
+  status: ChildTaskReportStatus;
+  reason?: string;
+  threadId?: string | null;
+}
+
+/** Structured system-origin metadata for Main Conversation wakes triggered by background child tasks. */
+export interface ChildTaskReport {
+  count: number;
+  items: ChildTaskReportEntry[];
+}
+
 export interface QueuedMessage {
   channel?: TurnChannel;
+  childTaskReport?: ChildTaskReport;
   targets?: string[];
   error?: string;
   id: string;
@@ -2030,7 +2058,7 @@ export class Api {
   stewardReviewTask(
     taskId: string,
     body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
-  ): Promise<unknown> {
+  ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
   stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
