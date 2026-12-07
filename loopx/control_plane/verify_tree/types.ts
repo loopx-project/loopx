@@ -153,12 +153,11 @@ export type ExternalPackBindingStatus =
 export interface ExternalPackBinding {
   readonly pack_id: string;
   readonly repository: string;
-  readonly pinned_revision: string;
-  readonly manifest_sha256: string;
+  readonly pinned_revision?: string;
+  readonly manifest_sha256?: string;
   readonly tier: ExternalVerifyTreeTier;
   readonly mount_env_var: string;
   readonly manifest_path?: string;
-  readonly migrated_repo_paths?: readonly string[];
 }
 
 export interface ExternalPackBindingResult {
@@ -166,8 +165,8 @@ export interface ExternalPackBindingResult {
   readonly repository: string;
   readonly tier: ExternalVerifyTreeTier;
   readonly mount_env_var: string;
-  readonly pinned_revision: string;
-  readonly manifest_sha256: string;
+  readonly pinned_revision?: string;
+  readonly manifest_sha256?: string;
   readonly status: ExternalPackBindingStatus;
   readonly actual_revision?: string;
   readonly actual_manifest_sha256?: string;

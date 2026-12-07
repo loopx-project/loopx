@@ -18,54 +18,54 @@ L0 Root North-Star Outcome: Deliver independently verified outcomes within bound
 │   └── M3 [Write-Boundary Isolation]: Solver agents cannot mutate adjudicating verifiers, held-out sets, or public/private boundary scans
 │
 ├── L1 Domain 1: Workbench Chat
-│   ├── L2 J01: Zero-config startup, existing :8767 Core reuse & zero-copy local session import [partial: qualified_on_main + planned_gap]
+│   ├── L2 J01: Zero-config startup, single-daemon loopback Core reuse & pointer-based local session import [partial: qualified_on_main + planned_gap]
 │   │   ├── L3 Product Invariants: loopback single-daemon reuse; read-only pointer import without transcript duplication
 │   │   ├── L3 Shared Refs: -> SYS-1, SYS-6, SYS-8
-│   │   └── L4 Leaves: CLI/Workbench startup probes + session-import replay [qualified_on_main / planned_gap: full packaged E2E]
-│   └── L2 J02: Multi-host streaming chat, in-flight Stop/Steer/Queue & 1-click 0-Token Fork [partial: qualified_on_main + planned_gap]
-│       ├── L3 Product Invariants: exact session/turn fence on Stop; 0-Token Fork shares immutable parent prefix without re-inference
+│   │   └── L4 Leaves: public L0/L1 CLI startup & projection probes [qualified_on_main / planned_gap: full packaged E2E]
+│   └── L2 J02: Multi-host streaming chat, in-flight Stop/Steer/Queue & prefix-preserving Fork [partial: qualified_on_main + planned_gap]
+│       ├── L3 Product Invariants: exact session/turn fence on Stop; prefix-preserving Fork shares immutable parent prefix without unnecessary re-inference
 │       ├── L3 Shared Refs: -> SYS-1, SYS-2, SYS-3, SYS-5
-│       └── L4 Leaves: chat turn-claim recovery + offline fork replay (PR 9923) [qualified_on_main / planned_gap: live multi-host UI E2E]
+│       └── L4 Leaves: public L0/L1 turn-claim & context-delivery probes [qualified_on_main / planned_gap: live multi-host UI E2E]
 │
 ├── L1 Domain 2: Workbench Loop
-│   ├── L2 J03: 1-click promote_attach to Goal-backed loop, supervision bar & 15 inline typed approval cards [partial: qualified_on_main + planned_gap]
-│   │   ├── L3 Product Invariants: zero-loss session-to-Goal promotion; typed approval cards bind exact action/revision authority
+│   ├── L2 J03: Session-to-Goal promotion, supervision bar & inline typed approval gates [partial: qualified_on_main + planned_gap]
+│   │   ├── L3 Product Invariants: zero-loss session-to-Goal promotion; inline approval gates bind exact action/revision authority
 │   │   ├── L3 Shared Refs: -> SYS-1, SYS-2, SYS-4, SYS-6
-│   │   └── L4 Leaves: Goal promotion & typed gate contract checks [qualified_on_main / planned_gap: all 15 inline card E2E paths]
-│   ├── L2 J04: Same (Goal, Agent) original conversation fast-lane chat + slow-lane native_turn + unobstructed /stop [partial: qualified_on_main + planned_gap]
+│   │   └── L4 Leaves: public L0/L1 coordination & typed gate contract probes [qualified_on_main / planned_gap: full inline UI E2E]
+│   ├── L2 J04: Dual-lane foreground chat + background governed native_turn with unobstructed /stop [partial: qualified_on_main + planned_gap]
 │   │   ├── L3 Product Invariants: foreground chat never deadlocks background native_turn; /stop preempts dispatch and fences stale writeback
 │   │   ├── L3 Shared Refs: -> SYS-1, SYS-2, SYS-3, SYS-4, SYS-7
-│   │   └── L4 Leaves: Turn recovery TLA+/File/SQLite suites + dual-lane stop fence probes [qualified_on_main / planned_gap: packaged UI replay]
-│   └── L2 J05: Isolated-Origin CSP sandbox HTML report review (zero read-side mutation) + 6-tuple Explore multi-arm comparison [partial: qualified_on_main + planned_gap]
-│       ├── L3 Product Invariants: sandboxed Origin + strict CSP prevent credential/DOM exfiltration; read-only Explore preserves arm provenance
+│   │   └── L4 Leaves: Turn recovery TLA+/File/SQLite suites + public L0/L1 turn-driver/quota probes [qualified_on_main / planned_gap: packaged UI replay]
+│   └── L2 J05: Sandboxed read-only artifact review (zero read-side mutation) & multi-arm Explore comparison [partial: qualified_on_main + planned_gap]
+│       ├── L3 Product Invariants: isolated Origin + strict CSP prevent credential/DOM exfiltration; read-only Explore preserves arm provenance
 │       ├── L3 Shared Refs: -> SYS-1, SYS-4, SYS-6
-│       └── L4 Leaves: CSP boundary & Explore 6-tuple schema/readback checks [qualified_on_main / planned_gap: browser sandbox visual gate]
+│       └── L4 Leaves: public L0/L1 projection & readback checks [qualified_on_main / planned_gap: browser sandbox visual gate]
 │
 ├── L1 Domain 3: Lark / Feishu Collaboration
-│   ├── L2 J06: Repo-external lark-bridge loopback connect & dual-surface confirmed listening vs. unconfirmed state parity [qualified_on_main / planned_gap: packaged desktop parity]
-│   │   ├── L3 Product Invariants: registration != listening; Workbench and Lark report identical confirmed vs. unconfirmed bridge state (PR 9899)
+│   ├── L2 J06: Repo-external IM bridge loopback connect & dual-surface confirmed listening parity [qualified_on_main / planned_gap: packaged desktop parity]
+│   │   ├── L3 Product Invariants: registration != listening; Workbench and IM surfaces report identical confirmed vs. unconfirmed bridge state
 │   │   ├── L3 Shared Refs: -> SYS-1, SYS-6, SYS-8
-│   │   └── L4 Leaves: test_nextgen_lark_chat_contract_tree.py + loopback bridge readiness probes
-│   ├── L2 J07: 3-tier group binding, flat main-group 3-point low-noise discipline & dual-@ active-worker deduplication [partial: qualified_on_main + planned_gap]
-│   │   ├── L3 Product Invariants: main/topic/DM routing isolation (PR 10072); 3-point milestone-only main-group emission; dual-@ single-dispatch dedup
+│   │   └── L4 Leaves: public L0/L1 CLI/portable probes + external private L2 pack (loopx-core-deep)
+│   ├── L2 J07: Isolated channel/thread routing, low-noise milestone emission & active-worker deduplication [partial: qualified_on_main + planned_gap]
+│   │   ├── L3 Product Invariants: isolated channel/thread/DM routing; concise milestone updates; concurrent mention deduplication on active workers
 │   │   ├── L3 Shared Refs: -> SYS-1, SYS-2, SYS-4, SYS-7
-│   │   └── L4 Leaves: Lark group-binding & mention-dedup contract tests [qualified_on_main / planned_gap: live multi-bot group replay]
-│   └── L2 J08: In-flight steering, one-time claim card gate & post-archive exact-audience original-route return [partial: qualified_on_main + planned_gap]
+│   │   └── L4 Leaves: public L0/L1 coordination/projection probes + external private L2 pack (loopx-core-deep)
+│   └── L2 J08: In-flight steering, single-use claim gate & post-archive exact-audience original-route return [partial: qualified_on_main + planned_gap]
 │       ├── L3 Product Invariants: single-use callback claim token; archived/switched sessions still deliver to exact permitted audience on original route
 │       ├── L3 Shared Refs: -> SYS-2, SYS-3, SYS-4, SYS-6
-│       └── L4 Leaves: OperationDeliveryJournalRoute.lean + callback idempotency & original-route return checks
+│       └── L4 Leaves: OperationDeliveryJournalRoute.lean + public L0/L1 coordination probes + external private L2 pack (loopx-core-deep)
 │
 ├── L1 Domain 4: Global Steward (DOM-D)
-│   ├── L2 J09: Cross-Goal truthful triage (user_gate / user_action / agent_work / unverified_dependency) + <=32 independent (goal_id, agent_id) context_handoff dispatches [qualified_on_main]
+│   ├── L2 J09: Cross-Goal truthful triage (user_gate / user_action / agent_work / unverified_dependency) & scoped handoff dispatches [qualified_on_main]
 │   │   ├── L3 Product Invariants: stale todos never fabricate owner merge/approval asks; per-recipient scoped briefs & independent receipts (no batch completion inference)
-│   │   ├── L3 Subsystem Branches: -> S1..S6 (PR 10290 Steward capture/delta/source-binding/not_read/boilerplate/token ratchet) [qualified_on_main]
+│   │   ├── L3 Subsystem Branches: -> S1..S6 (Steward capture/delta/source-binding/not_read/boilerplate/token ratchet) [qualified_on_main]
 │   │   ├── L3 Shared Refs: -> SYS-1, SYS-4, SYS-6, SYS-7
-│   │   └── L4 Leaves: Steward*.lean (PR 9546; PR 9548 candidate_in_review) + test_nextgen_delegation_replan_tree.py + test_steward_token_efficiency_verify_tree.py + PR 10276 reservation
-│   └── L2 J10: Zero-spend quiet continuous_monitor, [window_start, window_end) periodic report reconciliation & multi-account entitlement / cross-bot loop circuit breakers [partial: qualified_on_main + planned_gap]
-│       ├── L3 Product Invariants: quiet monitor consumes 0 model slots; offset-aware [start, end) pagination pins expected_source_revision; free-plan/loop breakers trip closed
-│       ├── L3 Subsystem Branches: -> S1, S2, S4, S5, S6 (PR 10290) [qualified_on_main]
+│   │   └── L4 Leaves: Steward*.lean + public L0/L1 coordination/context/projection probes + external private L2 pack (loopx-core-deep)
+│   └── L2 J10: Zero-spend quiet continuous_monitor, bounded-window report reconciliation & entitlement / loop circuit breakers [partial: qualified_on_main + planned_gap]
+│       ├── L3 Product Invariants: quiet monitor consumes 0 model slots; bounded-window pagination pins expected_source_revision; entitlement/loop breakers fail closed
+│       ├── L3 Subsystem Branches: -> S1, S2, S4, S5, S6 [qualified_on_main]
 │       ├── L3 Shared Refs: -> SYS-3, SYS-4, SYS-7, SYS-8
-│       └── L4 Leaves: MonitorPollSuccessorIdentity.lean + PR 9525 cadence proof + PR 10267 entitlement health + PR 10276 reservation + P1-2 loop breaker specs [planned_gap: full USD/hop breaker]
+│       └── L4 Leaves: MonitorPollSuccessorIdentity.lean + release/entitlement/quota probes + external private L2 pack (loopx-core-deep) [planned_gap: full USD/hop breaker]
 │
 └── L1 Domain 5: Long-Horizon Effectiveness × Efficiency & RSI Benchmarks (DOM-E)
     ├── L2 B01 (Tier-0 / Tier-1 Microbenchmarks): benchmark/microbench M1–M3 dual-model behavior-gated probes (PR 9508, PR 10292) + S6 [qualified_on_main]
@@ -216,7 +216,7 @@ export interface DomainVerifyTreePack {
 Separating the **domain-neutral VerifyTree engine** from pluggable **`DomainVerifyTreePack`** bundles and optional **`externalPackBindings`** lets LoopX govern its public L0/L1 surface, private L2/L3 deep packs, and customer RSI deployments with identical rigor and zero kernel or submodule pollution:
 
 - **Pack 0 (`loopx-self-host`, public L0/L1):** registers LoopX's 4 product domains, Top-10 journeys (`J01`–`J10`), shared kernel invariants (`SYS-1`–`SYS-8`), `M1`–`M3` microbenchmarks, `FrontierCS-2 / SForge / EdgeBench` harness benchmarks, and the 7 public L0/L1 suites.
-- **External Private Packs (`externalPackBindings`, e.g., `loopx-core-deep` at tier `L2_private_deep` in `loopx-project/loopx-verify-trees`, NO Git Submodule):** binds the 11 migrated L2 suites via pinned `pinned_revision`, `manifest_sha256`, and `mount_env_var` (`LOOPX_PRIVATE_VERIFY_TREES_DIR`). Unmounted public contributors receive `skipped_unmounted_public_contributor` with `ok: true` (never faking `passed`); mounted checkouts fail closed on git `HEAD` or manifest SHA-256 mismatch.
+- **External Private Packs (`externalPackBindings`, e.g., `loopx-core-deep` at tier `L2_private_deep` in `loopx-project/loopx-verify-trees`, NO Git Submodule):** declares out-of-tree deep L2/L3 acceptance specs and private suites via `pack_id`, `repository`, `tier`, `mount_env_var` (`LOOPX_PRIVATE_VERIFY_TREES_DIR`), and `manifest_path`, with **optional** `pinned_revision` and `manifest_sha256` omitted from default public bindings to decouple daily private-repo iteration from public `loopx` PRs. Unmounted public contributors receive `skipped_unmounted_public_contributor` with `ok: true` (never faking `passed`); mounted checkouts fail closed on invalid Git checkouts, malformed/empty manifests, or missing/corrupted suites (reporting observed `HEAD` and manifest SHA-256), and enforce exact git `HEAD` / manifest SHA-256 matching whenever explicit pins are set.
 - **Vertical RSI Customer Domain Packs (BYOC isolated via [PR #9570](https://github.com/loopx-project/loopx/pull/9570), `LOOPX_BYOC_ZERO_EGRESS=1`):** external RSI deployments—such as quantitative signal/strategy research, systems and GPU kernel optimization, EDA/hardware formal verification, and enterprise digital-worker workflows—supply an out-of-tree `DomainVerifyTreePack` declaring:
   1. domain-specific root outcomes and operational journeys;
   2. hard domain, risk, or regulatory compliance invariants (`scope: "domain_compliance"`);
@@ -229,6 +229,6 @@ Vertical packs automatically inherit LoopX's `SYS-1`–`SYS-8` substrate, two-la
 
 | Surface / Artifact | Maturity Status | Verified Scope / Remaining Exit |
 | --- | --- | --- |
-| Executable TypeScript VerifyTree spine & mechanical anti-drift guard (`loopx/control_plane/verify_tree/types.ts`, `pack_loopx.ts`, `drift_guard.ts`, `index.ts`, `examples/control_plane/verify-tree-drift-smoke.py`), `SYS-1`–`SYS-8` core File/SQLite release invariants, Steward `S1`–`S6` VerifyTree ([PR #10290](https://github.com/loopx-project/loopx/pull/10290)), Wave 2 Steward black-box contract tree ([PR #10276](https://github.com/loopx-project/loopx/pull/10276), migrated to `loopx-core-deep` via `externalPackBindings`), Lean 4 `regression/*.lean` ([PR #9523](https://github.com/loopx-project/loopx/pull/9523), [PR #9525](https://github.com/loopx-project/loopx/pull/9525), [PR #9546](https://github.com/loopx-project/loopx/pull/9546), [PR #9805](https://github.com/loopx-project/loopx/pull/9805), [PR #9813](https://github.com/loopx-project/loopx/pull/9813)), Turn TLA+ model, `B01` M1–M3 microbenchmarks ([PR #9508](https://github.com/loopx-project/loopx/pull/9508), [PR #10292](https://github.com/loopx-project/loopx/pull/10292)), BYOC verifier isolation ([PR #9570](https://github.com/loopx-project/loopx/pull/9570)), TS fold consolidation ([PR #9947](https://github.com/loopx-project/loopx/pull/9947)), entitlement health ([PR #10267](https://github.com/loopx-project/loopx/pull/10267)), and bound public L0/L1 `tests/verify_tree/*.py` bridges | `qualified_on_main` | Active and reproducible from current `main`; `drift_guard.ts` fails closed on orphan `tests/verify_tree/*.py` or `ledger/verify-tree-v0/*.md` files, conflicting leaf lifecycles, mounted `externalPackBindings` hash/revision mismatch, and bilingual RFC node-ID drift |
-| Open-PR anti-drift watch entries: cross-generation pagination counterexample ([PR #9548](https://github.com/loopx-project/loopx/pull/9548)), context-policy/DSH delta updates ([PR #10261](https://github.com/loopx-project/loopx/pull/10261), [PR #10270](https://github.com/loopx-project/loopx/pull/10270)), OAR session/framing hardening ([PR #10275](https://github.com/loopx-project/loopx/pull/10275), [PR #10277](https://github.com/loopx-project/loopx/pull/10277)), coordination/replan/quota/benchmark-headroom/skill-lens slices ([PR #10247](https://github.com/loopx-project/loopx/pull/10247), [PR #10249](https://github.com/loopx-project/loopx/pull/10249), [PR #10259](https://github.com/loopx-project/loopx/pull/10259), [PR #10284](https://github.com/loopx-project/loopx/pull/10284), [PR #10289](https://github.com/loopx-project/loopx/pull/10289), [PR #10291](https://github.com/loopx-project/loopx/pull/10291)) | `candidate_in_review` | Tracked in `pack_loopx.ts` so `pending_pr_reservation` paths auto-bind cleanly on merge without claiming unmerged branches as active `main` behavior |
+| Executable TypeScript VerifyTree spine & mechanical anti-drift guard (`loopx/control_plane/verify_tree/types.ts`, `pack_loopx.ts`, `drift_guard.ts`, `index.ts`, `examples/control_plane/verify-tree-drift-smoke.py`), `SYS-1`–`SYS-8` core File/SQLite release invariants, Steward `S1`–`S6` VerifyTree contracts, Lean 4 `regression/*.lean` proofs, Turn TLA+ model, `B01` M1–M3 microbenchmarks, BYOC verifier isolation, TS fold consolidation, entitlement health, optional `externalPackBindings` mount contract (`loopx-core-deep` in `loopx-project/loopx-verify-trees`), and bound public L0/L1 `tests/verify_tree/*.py` bridges | `qualified_on_main` | Active and reproducible from current `main`; `drift_guard.ts` fails closed on orphan `tests/verify_tree/*.py` or `ledger/verify-tree-v0/*.md` files, conflicting leaf lifecycles, invalid/mismatched mounted `externalPackBindings`, and bilingual RFC node-ID drift |
+| In-flight pull requests registering temporary `pending_pr_reservation` leaves or optional open-PR radar watches against canonical VerifyTree nodes | `candidate_in_review` | Only active still-open watches remain tracked in `pack_loopx.ts` (merged/closed PR snapshots are pruned), and unmerged branches are never claimed as shipped `main` behavior |
 | Standalone `@loopx/verify-tree` workspace package extraction, single-source auto-generated Onboarding/Use-Case docs, Workbench interactive VerifyTree UI view, Loop 3 automated runner projection, full packaged UI/Lark E2E leaves across `J01`–`J10`, default live `VerifiedClose` fold cutover, PostgreSQL full recovery matrix, and P1-2 USD/hop circuit breakers | `planned_gap` | Target architecture contracts specified in `verify-tree-v0` and this ledger; not claimed as shipped `main` defaults |
