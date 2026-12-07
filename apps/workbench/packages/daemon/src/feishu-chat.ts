@@ -387,7 +387,7 @@ export class FeishuChat {
     if (!end && !waiting) return;
     const threadId = ev.threadId;
     const started = ev.turnId ? this.store.listEventsOfType(threadId, 'turn.started').find(e => e.turnId === ev.turnId) : undefined;
-    if (started?.data.background) return;
+    if (started?.data.background || ev.data.silent === true) return;
     const origin = turnOrigin(started ?? { data: ev.data });
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
     let target = ev.turnId ? this.bound.get(ev.turnId) : undefined;

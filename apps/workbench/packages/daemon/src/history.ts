@@ -28,6 +28,11 @@ const visibleVoice = (table: string) => `NOT (${table}.type='voice.message' AND 
   SELECT 1 FROM events closed WHERE closed.thread_id=${table}.thread_id AND closed.type='voice.closed'
   AND ${table}.seq BETWEEN json_extract(closed.data, '$.startSeq') AND json_extract(closed.data, '$.endSeq')
 ))`;
+/** Silently digested turns (e.g. child-task reports acknowledged with exact NO_REPLY) are excluded from paging and ruler indexes. */
+const notSilentTurn = (table: string) => `NOT (${table}.turn_id IS NOT NULL AND EXISTS (
+  SELECT 1 FROM events done WHERE done.thread_id=${table}.thread_id AND done.turn_id=${table}.turn_id
+  AND done.type='turn.done' AND json_extract(done.data, '$.silent')=1
+))`;
 const eventOf = (r: Row): HistoryEvent => ({ threadId: r.thread_id, turnId: r.turn_id, seq: r.seq, type: r.type, ts: r.ts, data: JSON.parse(r.data) });
 const isWork = (e: HistoryEvent) => e.type === 'history.thought' || e.type === 'context.compaction' || e.type === 'history.tool.start';
 const isBoundary = (e: HistoryEvent) => ['input.request', 'approval.request', 'plan.delta', 'plan.completed'].includes(e.type);
@@ -408,7 +413,7 @@ export class HistoryStore {
   private starts(thread: string, end: number, after: number, order: 'ASC' | 'DESC'): { seq: number; turn_id: string | null }[] {
     return this.db.prepare(`SELECT e.seq, e.turn_id FROM events e
       WHERE e.thread_id=? AND e.seq<? AND e.seq>? AND e.type IN ('turn.started', 'voice.message', 'voice.closed') AND ${visibleVoice('e')} AND (
-        e.type IN ('turn.started', 'voice.closed') OR e.type='voice.message' AND COALESCE((
+        (e.type='turn.started' AND ${notSilentTurn('e')}) OR e.type='voice.closed' OR e.type='voice.message' AND COALESCE((
           SELECT b.type FROM events b WHERE b.thread_id=e.thread_id AND b.seq<e.seq
           AND b.type IN ('turn.started', 'turn.done', 'turn.error') ORDER BY b.seq DESC LIMIT 1
         ), '')<>'turn.started')
@@ -441,7 +446,7 @@ export class HistoryStore {
     }
     // Read only the indexed turn boundaries, never the message/tool payloads. Paging keeps
     // the initial index; live turn.started events extend it in the client.
-    const turnIds = before === undefined ? (this.db.prepare("SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' AND seq<=? ORDER BY seq")
+    const turnIds = before === undefined ? (this.db.prepare(`SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' AND seq<=? AND ${notSilentTurn('events')} ORDER BY seq`)
       .all(thread, snapshotSeq) as { turn_id: string }[]).map(row => row.turn_id) : undefined;
     if (forward) return { events, snapshotSeq, nextCursor: hasNewer ? end - 1 : null, hasOlder: false, hasNewer, turnIds };
     return { events, snapshotSeq, nextCursor: hasOlder ? start : null, hasOlder, turnIds };

@@ -1155,12 +1155,14 @@ export class StewardSupervisionService {
     events: StoredEvent[];
     replyText: string;
     errorMessage: string | null;
+    errorCode: string | null;
     doneStopReason: string | null;
     ended: boolean;
   } {
     const events = this.opts.store.listTurnEvents(threadId, turnId);
     let replyText = '';
     let errorMessage: string | null = null;
+    let errorCode: string | null = null;
     let doneStopReason: string | null = null;
     let ended = false;
     for (const ev of events) {
@@ -1171,12 +1173,13 @@ export class StewardSupervisionService {
       } else if (ev.type === 'turn.error') {
         ended = true;
         errorMessage = typeof ev.data.message === 'string' ? ev.data.message : 'turn_error';
+        errorCode = typeof ev.data.code === 'string' ? ev.data.code : null;
       } else if (ev.type === 'turn.done') {
         ended = true;
         doneStopReason = typeof ev.data.stopReason === 'string' ? ev.data.stopReason : null;
       }
     }
-    return { events, replyText: replyText.trim(), errorMessage, doneStopReason, ended };
+    return { events, replyText: replyText.trim(), errorMessage, errorCode, doneStopReason, ended };
   }
 
   private hasNativePendingInteraction(threadId: string): boolean {
@@ -1724,7 +1727,7 @@ export class StewardSupervisionService {
         // 2c. Stopped turn with error: auto-retry and error takeover apply ONLY when both
         // global supervision is enabled and the bound Steward task holds an active retry grant.
         // Ordinary Workbench chats and ungranted/revoked tasks retain their original failure state untouched.
-        if (turnInfo.errorMessage && turnInfo.doneStopReason !== 'cancelled') {
+        if (turnInfo.errorMessage && turnInfo.doneStopReason !== 'cancelled' && turnInfo.errorCode !== 'interrupted') {
           const admitted = this.checkAutomaticEffectAdmission(thread, 'retry');
           if (!admitted) {
             continue;
