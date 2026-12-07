@@ -426,13 +426,22 @@ def package_preparation_outputs(steps: list[dict]) -> list[str]:
                     command = command[2:]
                 elif command[:1] == ["--extra=test"]:
                     command = command[1:]
-            if (
-                len(command) < 2
-                or command[0] not in {"python", "python3"}
-                or (ROOT / command[1]).resolve() != prepare_script
-            ):
+            if not command or command[0] not in {"python", "python3"}:
                 continue
-            args = parser.parse_args(command[2:])
+            script_index = next(
+                (
+                    index for index, argument in enumerate(command[1:], 1)
+                    if (ROOT / argument).resolve() == prepare_script
+                ),
+                None,
+            )
+            if script_index is None:
+                continue
+            interpreter_options = command[1:script_index]
+            assert all(option == "-u" for option in interpreter_options), (
+                f"unsupported Python options before package preparation: {interpreter_options}"
+            )
+            args = parser.parse_args(command[script_index + 1:])
             assert args.distribution not in distributions, f"duplicate preparation: {args.distribution}"
             distributions.add(args.distribution)
             outputs.append(args.output)
@@ -460,6 +469,7 @@ def package_smoke_companion_steps() -> list[dict]:
         "uv run --extra=test python packages/loopx-core/prepare.py",
         "LOOPX_USAGE_PING=0 uv run --extra test python packages/loopx-core/prepare.py",
         "uv run --extra test python ./packages/loopx-core/prepare.py",
+        "uv run --extra test python3 -u packages/loopx-core/prepare.py",
     ],
 )
 def test_package_smoke_rejects_equivalent_duplicate_preparations(invocation: str) -> None:
@@ -468,14 +478,15 @@ def test_package_smoke_rejects_equivalent_duplicate_preparations(invocation: str
         package_preparation_outputs([*package_smoke_companion_steps(), {"run": duplicate}])
 
 
-def test_package_smoke_counts_python3_workspace_preparation() -> None:
+@pytest.mark.parametrize("python", ["python3", "python3 -u"])
+def test_package_smoke_counts_python3_workspace_preparation(python: str) -> None:
     steps = package_smoke_companion_steps()
     command = "python packages/loopx-core/prepare.py --distribution loopx-workspace"
     [workspace_step] = [step for step in steps if command in step.get("run", "")]
     python3_step = {
         **workspace_step,
         "run": workspace_step["run"].replace(
-            command, "python3 packages/loopx-core/prepare.py --distribution loopx-workspace", 1
+            command, f"{python} packages/loopx-core/prepare.py --distribution loopx-workspace", 1
         ),
     }
     replaced_steps = [python3_step if step is workspace_step else step for step in steps]
@@ -483,6 +494,12 @@ def test_package_smoke_counts_python3_workspace_preparation() -> None:
     assert package_preparation_outputs(replaced_steps) == package_preparation_outputs(steps)
     with pytest.raises(AssertionError, match="duplicate preparation: loopx-workspace"):
         package_preparation_outputs([*steps, python3_step])
+
+
+def test_package_smoke_rejects_unsupported_prepare_interpreter_options() -> None:
+    step = {"run": "python3 -W ignore packages/loopx-core/prepare.py --output core-source"}
+    with pytest.raises(AssertionError, match="unsupported Python options before package preparation"):
+        package_preparation_outputs([step])
 
 
 def test_package_smoke_prepares_each_distribution_output_once_before_workspace() -> None:
