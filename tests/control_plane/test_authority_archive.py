@@ -3,6 +3,7 @@
 The source is canonical fixture state; promotion itself is qualified separately.
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -201,17 +202,29 @@ def test_all_known_upgrade_roots_are_registry_owned_and_do_not_create_stores(tmp
     assert all(p.read_bytes() == data for p, data in before.items())
     assert not (project / ".loopx/runtime").exists()
     assert not (common / "authority").exists()
+    # When the default runtime is unique (no dual-default conflict), a separate explicit
+    # override still discovers that unique ordinary default runtime for default-rooted projects.
+    explicit_root = tmp_path / "explicit-root"
+    explicit_root.mkdir(parents=True)
+    no_runtime_project = tmp_path / "project-default-runtime"
+    (no_runtime_project / ".loopx").mkdir(parents=True)
+    no_runtime_registry = no_runtime_project / ".loopx" / "registry.json"
+    no_runtime_registry.write_text(json.dumps({"goals": [{"id": "default-rooted"}]}), encoding="utf-8")
+    explicit_global = explicit_root / "registry.global.json"
+    explicit_global.write_text(json.dumps({"goals": [
+        {"id": "default-rooted", "source_registry": str(no_runtime_registry)},
+    ]}), encoding="utf-8")
+    assert authority_archive.authority_upgrade_roots(explicit_global, str(explicit_root), all_known=True) == sorted(
+        map(str, [common, explicit_root])
+    )
     other = current if legacy_runtime else legacy
     other.mkdir(parents=True)
     (other / "registry.global.json").write_text('{"goals": []}', encoding="utf-8")
     with pytest.raises(ValueError, match="Both default LoopX registries exist"):
         authority_archive.authority_upgrade_roots(project_registry, None, all_known=True)
     assert authority_archive.authority_upgrade_roots(project_registry, str(common), all_known=True) == roots
-    # Global or project registries without common_runtime_root still resolve under explicit override.
-    no_runtime_project = tmp_path / "project-default-runtime"
-    (no_runtime_project / ".loopx").mkdir(parents=True)
-    no_runtime_registry = no_runtime_project / ".loopx" / "registry.json"
-    no_runtime_registry.write_text(json.dumps({"goals": [{"id": "default-rooted"}]}), encoding="utf-8")
+    # Global or project registries without common_runtime_root still resolve under explicit override
+    # when dual default registries conflict, while failing closed without override.
     global_registry.write_text(json.dumps({"goals": [
         {"id": "markdown-only", "source_registry": str(project_registry)},
         {"id": "default-rooted", "source_registry": str(no_runtime_registry)},
@@ -219,6 +232,118 @@ def test_all_known_upgrade_roots_are_registry_owned_and_do_not_create_stores(tmp
     with pytest.raises(ValueError, match="Both default LoopX registries exist"):
         authority_archive.authority_upgrade_roots(global_registry, None, all_known=True)
     assert authority_archive.authority_upgrade_roots(global_registry, str(common), all_known=True) == roots
+    assert authority_archive.authority_upgrade_roots(explicit_global, str(explicit_root), all_known=True) == [
+        str(explicit_root)
+    ]
+
+
+def test_all_known_upgrade_preserves_unique_default_runtime_under_explicit_override(tmp_path, monkeypatch):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    default_root = home / ".loopx"
+    default_root.mkdir(parents=True)
+    (default_root / "registry.global.json").write_text('{"goals": []}\n', encoding="utf-8")
+    state = tmp_path / "state.md"
+    state.write_text("# Synthetic state\n", encoding="utf-8")
+    goal = "unique-default-upgrade-goal"
+    initialize_canonical_authority(default_root, goal, {"goal_id": goal, "value": 1}, state_path=state, provider="file")
+    store = next((default_root / "authority" / "file-v0").glob("authority-store-*.json"))
+    document = json.loads(store.read_text(encoding="utf-8"))
+    row = document["committed"][0]
+    row["projection"] = row.pop("state")["projection"]
+    document["schema_version"] = "loopx_file_authority_store_v0"
+    store.write_text(json.dumps(document), encoding="utf-8")
+    before = store.read_bytes()
+
+    explicit_root = tmp_path / "explicit-root"
+    explicit_root.mkdir(parents=True)
+    project = tmp_path / "project"
+    (project / ".loopx").mkdir(parents=True)
+    project_registry = project / ".loopx" / "registry.json"
+    project_registry.write_text(json.dumps({"goals": [{"id": goal}]}), encoding="utf-8")
+    (explicit_root / "registry.global.json").write_text(
+        json.dumps({"goals": [{"id": goal, "source_registry": str(project_registry)}]}),
+        encoding="utf-8",
+    )
+    clean_cwd = tmp_path / "clean-cwd"
+    clean_cwd.mkdir()
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"LOOPX_REGISTRY", "LOOPX_RUNTIME_ROOT"}
+    }
+    env["HOME"] = str(home)
+    env["CODEX_HOME"] = str(home / ".codex")
+
+    explicit_cmd = [
+        sys.executable,
+        "-m",
+        "loopx.cli",
+        "--runtime-root",
+        str(explicit_root),
+        "--format",
+        "json",
+        "authority-archive",
+        "upgrade",
+        "--all-known",
+    ]
+    checked = subprocess.run(
+        [*explicit_cmd, "--require-current"],
+        cwd=clean_cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert checked.returncode == 1, checked.stdout + "\n" + checked.stderr
+    assert store.read_bytes() == before
+
+    executed = subprocess.run(
+        [*explicit_cmd, "--execute"],
+        cwd=clean_cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    result = json.loads(executed.stdout)
+    assert result["status"] == "upgraded", result
+    assert any(
+        item.get("goal_id") == goal
+        and item.get("status") == "migrated"
+        and item.get("to_schema") == "loopx_file_authority_store_v1"
+        and Path(item["backup_directory"]).resolve().is_relative_to(default_root.resolve())
+        for item in result.get("results", [])
+    ), result
+    assert json.loads(store.read_text(encoding="utf-8"))["schema_version"] == "loopx_file_authority_store_v1"
+
+    verified = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--runtime-root",
+            str(default_root),
+            "--format",
+            "json",
+            "authority-archive",
+            "upgrade",
+            "--require-current",
+        ],
+        cwd=clean_cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    verified_payload = json.loads(verified.stdout)
+    assert any(
+        item.get("goal_id") == goal and item.get("status") == "already_current"
+        for item in verified_payload.get("results", [])
+    ), verified_payload
 
 
 @pytest.mark.parametrize("execute", [False, True])
