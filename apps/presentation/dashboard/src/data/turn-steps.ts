@@ -3,9 +3,8 @@ import { z } from "zod";
 // Mirrors loopx/presentation/codex_activity.py. A step is what the executor did, already
 // redacted by the adapter; "completed" means the host item ended, not that a
 // check passed.
-export const TURN_STEP_KINDS = ["reasoning", "command", "tool", "search", "file_change"] as const;
-export const TURN_STEP_STATES = ["running", "completed", "failed"] as const;
-export const TURN_COMMAND_VERBS = ["read", "search", "list", "run"] as const;
+import { TURN_STEP_KINDS, TURN_STEP_STATES, TURN_COMMAND_VERBS, type TurnStep } from './turn-step-contract';
+export { TURN_STEP_KINDS, TURN_STEP_STATES, TURN_COMMAND_VERBS, type TurnStep } from './turn-step-contract';
 const TURN_STEP_LIMIT = 80;
 
 const turnStepSchema = z.object({
@@ -19,9 +18,7 @@ const turnStepSchema = z.object({
   duration_ms: z.number().int().nonnegative().optional(),
   exit_code: z.number().int().optional(),
   count: z.number().int().nonnegative().optional(),
-});
-
-export type TurnStep = z.infer<typeof turnStepSchema>;
+}) satisfies z.ZodType<TurnStep>;
 
 const outcomeSchema = turnStepSchema.pick({ id: true, kind: true, exit_code: true }).extend({
   state: z.enum(["completed", "failed"]),

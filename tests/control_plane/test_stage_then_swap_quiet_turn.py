@@ -171,14 +171,16 @@ def test_default_off_turn_and_hook_have_zero_behavior_drift(
 
 
 @pytest.mark.parametrize(
-    ("provider", "source_change", "inline"),
+    ("provider", "source_change", "inline", "fallback"),
     [
-        ("sqlite", "removed-at-launch", True),
+        ("sqlite", "removed-at-launch", True, "source_digest_mismatch"),
+        ("file", None, True, "incomplete_receipt_facts"),
+        ("sqlite", None, True, "incomplete_receipt_facts"),
     ],
 )
 def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
-    source_change: str | None, inline: bool,
+    source_change: str | None, inline: bool, fallback: str | None,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -276,6 +278,12 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         "replace_exploratory_context": inline,
     }
 
+    overflow = fallback == "incomplete_receipt_facts"
+    if overflow:
+        # These facts exist only in the receipt inputs, never in exploratory_context.
+        epoch_cfg["failure_facts"] = ["f" * 512 + " full failure detail"]
+        epoch_cfg["open_obligations"] = [f"open obligation {index}" for index in range(1, 66)]
+
     turn_args = [
         "turn",
         "run-once",
@@ -313,9 +321,9 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     seen = json.loads(seen_log.read_text(encoding="utf-8"))
     assert len(seen) == 1
     assert seen[0]["turn_key"] == turn_key
-    if source_change is not None:
+    if fallback is not None:
         assert ep["operator"] == "KeepRaw"
-        assert ep["fallback_reason"] == "source_digest_mismatch"
+        assert ep["fallback_reason"] == fallback
         delivered = seen[0]["epoch_prefetch"]
         assert seen[0]["exploratory_context"] == (raw_history if inline else None)
         for observed in (ep, delivered, journal_data["epoch_prefetch"]):
@@ -324,7 +332,8 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
             assert observed.get("hydrated_text") is None
             assert not observed.get("prefetched_output")
             assert observed["preserved_failure_facts"] == epoch_cfg["failure_facts"]
-            assert "preserve regression test coverage" in observed["preserved_open_obligations"]
+            expected_obligations = epoch_cfg["open_obligations"]
+            assert observed["preserved_open_obligations"][:len(expected_obligations)] == expected_obligations
         for observed in (ep, journal_data["epoch_prefetch"]):
             assert observed["bytes_saved"] == observed["net_savings_bytes"] == 0
     else:
@@ -354,7 +363,8 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert sqlite_db.exists()
     with closing(sqlite3.connect(sqlite_db)) as conn:
         rows = conn.execute("SELECT operator, receipt_sha256 FROM epoch_prefetch_records").fetchall()
-    assert rows == [("EpochReset", ep["receipt_sha256"])]
+    stage_operator = "KeepRaw" if overflow else "EpochReset"
+    assert rows == [(stage_operator, ep["receipt_sha256"])]
 
     # Replay the exact Turn via --resume-turn-key (without --turn-instance-id): prefetch_command MUST NEVER execute again.
     replay_args = [
@@ -372,7 +382,7 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert replay["epoch_prefetch"]["operator"] == ep["operator"]
     assert replay["epoch_prefetch"]["hydrated_text"] == ep["hydrated_text"]
     assert len(json.loads(seen_log.read_text(encoding="utf-8"))) == 1
-    if source_change is not None:
+    if fallback is not None:
         assert not replay["epoch_prefetch"]["prefetched_output"]
         return
 

@@ -1007,6 +1007,7 @@ def test_codex_app_server_adapter_start_oar_empty_history_and_direct_fallback_fo
         try:
             assert imported.session._oar_session_key is None
             assert imported.session.process is not None
+            assert not any("LOOPX_EFFECT_RUNTIME_TRANSPORT" in arg for arg in imported.session.process.args)
             assert imported.upstream_thread_id == "direct-thread-1"
         finally:
             imported.close_session()
@@ -1035,6 +1036,9 @@ def test_managed_native_turn_options_reach_the_direct_codex_host(tmp_path: Path)
     )
     policy = {"type": "readOnly", "networkAccess": False}
     try:
+        args = adapter.session.process.args
+        override = 'shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT="stdio"'
+        assert (("-c", override) in zip(args, args[1:])) == (os.name == "posix")
         adapter.session._launch_guard = nullcontext
         reply = adapter.start_native_task_turn("Read the source.", lambda *_: None, policy)
         assert reply["message"] == "Ready."

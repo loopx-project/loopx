@@ -24,12 +24,9 @@ from loopx.extensions.lark.private_delivery_discovery import PrivateDeliveryDisc
 
 
 # Preserved fault/integration counterexamples for Lark Private Conversations.
-
-
-# Core caller-visible contracts (VT-LARK-PRIV-01..05) live in
-
-
-# tests/verify_tree/test_nextgen_lark_private_tree.py.
+# Core caller-visible contracts (VT-LARK-PRIV-01..05) are hosted in the private
+# L2 `loopx-core-deep` pack (`loopx-project/loopx-verify-trees`), pinned in
+# `tests/verify_tree/external_pack_bindings.json`.
 
 
 _CACHED_FAST_CODEX_SOURCE: str | None = None
@@ -937,6 +934,94 @@ def test_original_worker_recovers_native_result_without_replay(tmp_path, languag
         assert store._turn_path(row["session_id"], row["turn_id"]).read_bytes() == failed_bytes
         assert len(list(store._turn_path(row["session_id"], row["turn_id"]).parent.glob("*.json"))) == (2 if historical else 1)
         assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == (2 if historical else 1)
+
+
+@pytest.mark.parametrize("kind,content,error_code,fault", [
+    ("post", "Inspect this diagram\n![Image](img_example)", "server_restarted", None),
+    ("post", "Inspect this diagram\n![Image](img_example)", "upstream_transport_failure", None),
+    ("image", "![Image](img_example)", "server_restarted", None),
+    ("post", "Inspect this diagram\n![Image](img_example)", "server_restarted", "stop"),
+    ("image", "![Image](img_example)", "server_restarted", "source-changed"),
+])
+def test_antigravity_attachment_turn_adopts_verified_native_result_without_replay(
+    tmp_path, language_server, monkeypatch, kind, content, error_code, fault,  # noqa: F811
+):
+    from test_lark_private_images import image_runner
+    from test_native_steward_private import steward
+    from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
+    from loopx.chat_agent import CodexChatAgentError
+    from loopx.control_plane import effect_runtime
+
+    monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
+    monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
+    fixture = steward.__wrapped__(tmp_path)
+    store, runtime, provider, transport, binding, _, _ = next(fixture)
+    with closing(fixture):
+        transport.runner = image_runner(provider)
+        binding = transport.bindings.configure(
+            transport_ref="steward-app", project_ref=binding["project_ref"],
+            executor_endpoint_id="antigravity", context_kind="steward",
+        )
+        original_start = AntigravityAdapter.start_turn
+
+        def lost_core_terminal(adapter, message, event_sink, **kwargs):
+            original_start(adapter, message, event_sink, **kwargs)
+            raise CodexChatAgentError(f"Synthetic {error_code}", gate=None, error_code=error_code)
+
+        monkeypatch.setattr(AntigravityAdapter, "start_turn", lost_core_terminal)
+        event = provider.event("steward-app", f"native-img-{kind}-{error_code}-{fault}", content, kind=kind)
+        transport.admit("steward-app", event)
+        ref = identity_ref(binding["provider_ref"], event["message_id"])
+        row = transport.core.read_request(ref)
+        assert row.get("attachments")
+        failed = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=15)
+        assert failed["status"] == "failed" and failed["error_code"] == error_code
+        assert transport.reconcile_request(transport.root / f"{ref}.json") == 1
+        assert transport.core.context_recovery_candidate(ref) is True
+
+        seen_payloads: list[dict[str, object]] = []
+        real_effect = effect_runtime.effect_runtime_result
+
+        def inspect_effect(method, params, *args, **kwargs):
+            if method == "collaboration.conversation.request" and "context_recovery" in params:
+                seen_payloads.append(params)
+            return real_effect(method, params, *args, **kwargs)
+
+        monkeypatch.setattr(effect_runtime, "effect_runtime_result", inspect_effect)
+        failed_bytes = store._turn_path(row["session_id"], row["turn_id"]).read_bytes()
+        writes = len(provider.writes)
+        monkeypatch.setattr(runtime, "enqueue_turn", lambda **_: pytest.fail("Result adoption enqueued replay"))
+        monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: pytest.fail("Result adoption resumed queue"))
+        if fault == "stop":
+            store.append_event(row["session_id"], row["turn_id"], kind="turn.interrupt_requested", payload={})
+        elif fault == "source-changed":
+            provider.messages[event["message_id"]]["content"] = content + "\nedited"
+
+        restarted = LarkPrivateConversations(
+            controller=runtime, runtime_root=transport.runtime_root, runner=provider, cli_bin="lark-cli",
+        )
+        restarted.reconcile()
+        native = restarted.core.read_request(ref)
+        recovered = native.get("native_result_recovery")
+        assert seen_payloads
+        for payload in seen_payloads:
+            failed_attachments = payload["context_recovery"]["failed_turn"].get("attachments") or []
+            assert failed_attachments and all("data_url" not in item for item in failed_attachments)
+        if fault is not None:
+            assert recovered is None and len(provider.writes) == writes
+        else:
+            assert recovered is not None and recovered["delivery_verified"] is True
+            message = next(
+                item for item in store.messages(row["session_id"])
+                if item["message_id"] == recovered["message_id"]
+            )
+            assert "Argon answer 1" in message["text"]
+            assert len(provider.writes) == writes + 1
+            assert restarted.health()[row["binding_id"]]["pending_count"] == 0
+        assert store._turn_path(row["session_id"], row["turn_id"]).read_bytes() == failed_bytes
+        assert len(list(store._turn_path(row["session_id"], row["turn_id"]).parent.glob("*.json"))) == 1
+        assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 1
+
 
 
 def test_active_original_reply_does_not_wait_for_older_native_result_probes(tmp_path, language_server, monkeypatch):  # noqa: F811

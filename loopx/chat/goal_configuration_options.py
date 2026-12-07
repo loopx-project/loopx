@@ -33,7 +33,7 @@ _ALLOWED_CAPABILITY_FIELDS: dict[str, frozenset[str]] = {
     "peer_task_coordination": frozenset({"coordinator_agent_id"}),
     "explore_graph": frozenset({"enabled"}),
     "explore_harness": frozenset({"mode", "enabled", "profile", "composition_mode", "composition_scope_id"}),
-    "pull_request_review": frozenset({"wait_for_ci", "review_order", "agent_orders", "review_priority", "owner_logins"}),
+    "pull_request_review": frozenset({"wait_for_ci", "review_order", "agent_orders", "review_priority", "owner_logins", "repositories"}),
     "change_quality_qualification": frozenset({"enabled", "safe_fix", "strict_receipt"}),
     "progress_review": frozenset({"mode", "signal", "drift_threshold", "contract_revision"}),
     "local_authority_shadow": frozenset({"enabled"}),

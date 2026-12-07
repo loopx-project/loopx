@@ -67,6 +67,7 @@ from .turn_todo_writeback import (
     materialize_replan_successor_before_refresh,
     publish_settled_replan_successor as publish_settled_replan_successor,
     refresh_turn_candidate,
+    resolve_codex_completion_lease,
     write_turn_validated_completion,
 )
 from .turn_run_once_host_wiring import (
@@ -157,6 +158,10 @@ def execute_turn_run_once(
                     cached_completion_lease = dict(native_completion_lease_resolver())
                 else:
                     proof = execution_context.get("task_lease_proof") or {}
+                    if args.host == "codex-cli" and proof and initial_lease_epoch is not None:
+                        proof = resolve_codex_completion_lease(
+                            runtime_root, settlement_identity, proof, initial_lease_epoch,
+                        )
                     cached_completion_lease = {
                         "task_lease_idempotency_key": proof.get("idempotency_key"),
                         "task_lease_expected_version": proof.get("expected_version"),
