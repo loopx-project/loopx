@@ -50,8 +50,10 @@ def _resolved_launchd_path(
     cli_bin: str | None = None,
     resolve_local_executable: bool = True,
 ) -> str:
-    raw = env_path if isinstance(env_path, str) and env_path.strip() else os.environ.get("PATH")
-    parts = [entry for entry in (raw or "").split(os.pathsep) if entry]
+    raw = env_path
+    if raw is None and resolve_local_executable:
+        raw = os.environ.get("PATH")
+    parts = [entry for entry in (raw or "").split(os.pathsep) if entry.strip()]
     if not parts:
         parts = _DEFAULT_LAUNCHD_PATH.split(os.pathsep)
     if resolve_local_executable:
@@ -168,8 +170,9 @@ def build_antigravity_launchd_plist(
         configured_node = os.environ.get(NODE_BIN_ENV_VAR)
         if configured_node is not None and configured_node.strip(" \t"):
             resolved_node = resolve_node_executable()
-            if resolved_node is not None:
-                env_vars[NODE_BIN_ENV_VAR] = resolved_node
+            if resolved_node is None:
+                raise ValueError(f"{NODE_BIN_ENV_VAR} does not select an executable")
+            env_vars[NODE_BIN_ENV_VAR] = resolved_node
     return {
         "Label": resolved_label,
         "ProgramArguments": program_args,

@@ -64,6 +64,33 @@ test('the shared OAR host gets Core storage and system paths without Workbench o
   assert.deepEqual(env, { HOME: '/core-home', PATH: '/core-bin', LOOPX_OAR_HOST_DIR: '/core-host' });
 });
 
+test('a registered Workbench service supplies its Node to agent tools after relaunch', { skip: process.platform === 'win32' }, t => {
+  const state = mkdtempSync(join(tmpdir(), 'wb-node-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const app = workbenchBuild(state);
+  const cli = fileURLToPath(new URL('../../apps/workbench/packages/daemon/bin/loopx-context', import.meta.url));
+  const runner = fileURLToPath(new URL('../../loopx/control_plane/runtime/workbench_service.ts', import.meta.url));
+  writeFileSync(join(state, 'launch.json'), JSON.stringify({ appDir: app }));
+  writeFileSync(join(state, '.env'), 'LOOPX_WORKBENCH_TOKEN=fixture\n');
+  writeFileSync(join(app, 'packages/daemon/dist/index.js'), [
+    "import { spawnSync } from 'node:child_process';",
+    `const cli = spawnSync(${JSON.stringify(cli)}, ['--help'], { encoding: 'utf8' });`,
+    "console.log(JSON.stringify({ node: process.env.LOOPX_NODE_BIN, ran: cli.stdout.includes('loopx-context agents') }));",
+  ].join('\n'));
+  const emptyPath = join(state, 'no-host-tools');
+  mkdirSync(emptyPath);
+  const plan = servicePlan(state, { runner, home: state, path: emptyPath });
+  const run = (override?: string) => {
+    const env = { ...plan.environment, ...(override === undefined ? {} : { LOOPX_NODE_BIN: override }) };
+    const child = spawnSync(plan.args[0], plan.args.slice(1), { env, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(readFileSync(join(state, 'daemon.log'), 'utf8').trim().split('\n').at(-1)!);
+  };
+  assert.deepEqual(run(), { node: realpathSync(process.execPath), ran: true });
+  const missing = join(state, 'missing node');
+  assert.deepEqual(run(missing), { node: missing, ran: false });
+});
+
 test('managed launch keeps its Core locator across service restarts and Workbench account overrides', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-oar-'));
   try {

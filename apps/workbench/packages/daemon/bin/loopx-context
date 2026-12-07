@@ -1,4 +1,10 @@
-#!/usr/bin/env node
+#!/bin/sh
+':' //; case "${LOOPX_NODE_BIN:-}" in *[![:blank:]]*) node=$LOOPX_NODE_BIN ;; *) node=node ;; esac
+':' //; breaks=$(printf '\r\n.'); breaks=${breaks%.}
+':' //; case "$node" in -*/*) node="./$node" ;; esac
+':' //; case "$node" in -*|*["$breaks"]*) echo "Invalid LOOPX_NODE_BIN" >&2; exit 127 ;; esac
+':' //; exec "$node" "$0" "$@"
+// The shell selects Node when an agent runs this command on PATH. Node also accepts this file directly.
 import './legacy-env.mjs';
 import { personalMain, personalHelp } from './loopx-context-personal.mjs';
 import { readFileSync } from 'node:fs';

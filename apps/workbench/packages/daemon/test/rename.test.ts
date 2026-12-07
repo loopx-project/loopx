@@ -2,12 +2,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { adoptLegacyEnv, homeDirectory, CALLI_SOCKET_IN_HOME, LEGACY_SOCKET_IN_HOME, LOOCHAT_SOCKET_IN_HOME, loadConfig, SOCKET_IN_HOME } from '../src/config.js';
+import { sessionEnvironment } from '../src/adapters/types.js';
 import { progressInstructions } from '../src/progress-report.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -91,4 +92,26 @@ test('loopx-context, loochat and limi all run the CLI, and read the hub address 
     }
   }
   assert.match(await run('loopx-context', { LIMI_URL: 'http://127.0.0.1:9' }), /Set LOOPX_WORKBENCH_TOKEN/);
+});
+
+test('agent shell commands honor the selected Node with no host node on PATH', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-context-launch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const privateNode = join(dir, 'bundled node');
+  symlinkSync(process.execPath, privateNode);
+  const run = (bin: string, node: string) => exec(bin, ['--help'], {
+    env: sessionEnvironment({ PATH: dir, LOOPX_NODE_BIN: node }, { LOOPX_WORKBENCH_BIN_DIR: join(here, '../bin') }),
+  });
+  for (const bin of ['loopx-context', 'loochat', 'limi']) {
+    assert.match((await run(bin, privateNode)).stdout, /loopx-context agents/);
+  }
+  assert.match((await run('loopx-context', 'bundled node')).stdout, /loopx-context agents/);
+  await assert.rejects(run('loopx-context', ''), { code: 127 });
+  symlinkSync(process.execPath, join(dir, 'node'));
+  assert.match((await run('loopx-context', ' \t')).stdout, /loopx-context agents/);
+  await assert.rejects(run('loopx-context', join(dir, 'absent node')), { code: 127 });
+  for (const name of ['node\rname', 'node\nname', '-option']) {
+    symlinkSync(process.execPath, join(dir, name));
+    await assert.rejects(run('loopx-context', name), { code: 127 });
+  }
 });

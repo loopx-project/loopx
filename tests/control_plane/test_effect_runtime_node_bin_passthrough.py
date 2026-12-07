@@ -475,19 +475,16 @@ def test_secondary_python_callers_honor_loopx_node_bin_and_fail_closed(
 
     monkeypatch.setenv("PATH", str(host_dir))
     monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
-    bad_plist = launchd_watchdog.build_antigravity_launchd_plist(
-        goal_id="goal-1",
-        agent_id="agent-1",
-        conversation_id="conv-1",
-        cli_bin="/usr/bin/true",
-        state_dir=str(tmp_path / "state"),
-        log_dir=str(tmp_path / "logs"),
-        env_path="/usr/bin:/bin",
-    )
-    bad_env_vars = bad_plist["EnvironmentVariables"]
-    assert isinstance(bad_env_vars, dict)
-    assert "LOOPX_NODE_BIN" not in bad_env_vars
-    assert str(host_dir) not in str(bad_env_vars["PATH"]).split(os.pathsep)
+    with pytest.raises(ValueError, match="LOOPX_NODE_BIN"):
+        launchd_watchdog.build_antigravity_launchd_plist(
+            goal_id="goal-1",
+            agent_id="agent-1",
+            conversation_id="conv-1",
+            cli_bin="/usr/bin/true",
+            state_dir=str(tmp_path / "state"),
+            log_dir=str(tmp_path / "logs"),
+            env_path="/usr/bin:/bin",
+        )
 
     # 6. DSH native operation runtime pin
     dsh_pkg = tmp_path / "node_modules" / "@deepseek-ai" / "dsh"
