@@ -656,8 +656,9 @@ bucket sweep outside the per-conversation write lock (bounding total bucket
 probes and iterated directory entries, rechecking freshness under each target's
 lock while retaining lock inodes). A listener resumes a partially scanned bucket
 on later sweeps and reserves part of each sweep for other buckets. Each process
-retains at most eight idle directory cursors across runtime roots. Restart or
-eviction drops the partial position; the next bucket is recorded on disk.
+retains at most eight idle directory cursors across runtime roots. Restart,
+eviction, or directory replacement drops the partial position; the next bucket
+is recorded on disk.
 Historical backfill never mutates live loop state; and live verified human
 messages are deduplicated by `message_id` and provider event-time watermarks
 (including events that tripped or hit cooldown) so replayed or delayed human
