@@ -1155,6 +1155,7 @@ class PendingInboxAttentionProbe:
 
     status: Literal["pending", "empty", "unavailable"]
     digest: str | None = None
+    signal_keys: tuple[str, ...] = ()
 
 
 def probe_pending_inbox_attention(
@@ -1255,10 +1256,14 @@ def probe_pending_inbox_attention(
             and not native_results.get("unavailable_count")
         )
         return PendingInboxAttentionProbe(status="empty" if complete else "unavailable")
-    digest_hex = hashlib.sha256(
-        json.dumps(sorted(set(signals)), separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return PendingInboxAttentionProbe(status="pending", digest=digest_hex)
+    unique = sorted(set(signals))
+    digest_hex = hashlib.sha256(json.dumps(unique, separators=(",", ":")).encode("utf-8")).hexdigest()
+    scope = json.dumps(
+        [str(runtime_root.resolve()), str(registry_path.resolve()), goal_id, agent_id, goal_scope.caller_goal_ref],
+        sort_keys=True, separators=(",", ":"),
+    )
+    keys = tuple(hashlib.sha256(f"{scope}\0{signal}".encode("utf-8")).hexdigest() for signal in unique)
+    return PendingInboxAttentionProbe(status="pending", digest=digest_hex, signal_keys=keys)
 
 
 def pending_inbox_attention_digest(

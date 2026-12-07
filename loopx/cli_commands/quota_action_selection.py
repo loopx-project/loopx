@@ -264,6 +264,20 @@ def _requested_quota_action_selection_preflight(
             )
             prior_turn_id = str(recovery.get("prior_turn_instance_id") or "") or None
             repair = str(recovery.get("repair") or "") or None
+            cli_channel = interaction.get("cli_channel") if isinstance(interaction, Mapping) else None
+            preparation = cli_channel.get("execution_preparation") if isinstance(cli_channel, Mapping) else None
+            blocked_preparation = None
+            if (
+                isinstance(preparation, Mapping)
+                and preparation.get("todo_id") == requested_todo_id
+                and preparation.get("state") == "blocked_by_conflict"
+                and preparation.get("delivery_allowed") is False
+            ):
+                reason_code, reason = preparation.get("reason_code"), preparation.get("reason")
+                if isinstance(reason_code, str) and isinstance(reason, str):
+                    blocked_preparation = {
+                        "state": "blocked_by_conflict", "reason_code": reason_code, "reason": reason,
+                    }
             raise QuotaActionSelectionConflictError(
                 QuotaActionSelectionConflictKind.NOT_ADMITTED,
                 requested_todo_id=requested_todo_id,
@@ -273,6 +287,7 @@ def _requested_quota_action_selection_preflight(
                 unsettled_repair=repair,
                 admission_must_attempt=agent_must_attempt,
                 admission_delivery_allowed=agent_delivery_allowed,
+                execution_preparation=blocked_preparation,
             )
         raise QuotaActionSelectionConflictError(
             QuotaActionSelectionConflictKind.CONFLICT,

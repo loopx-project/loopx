@@ -1295,9 +1295,11 @@ read later results even when earlier ones are deferred. Omit the cursor to
 restart the live scan and discover results added before the previous page
 boundary. The full `read_context` response also carries a CLI acknowledgement
 command for each exact delivery. In a managed Codex App work Turn, the standard
-`manager-inbox read` command uses the guard's native context location to verify
-the current admission in the prepared workspace and return the same
-acknowledgement command. If the bound inbox reports `peer_returns.next_cursor`,
+`manager-inbox read` command carries the guard's Turn ID and uses the prepared
+workspace and native context location to verify that admission. A verified read
+returns the same acknowledgement command. A command from an earlier Turn
+can still preview pending peer results. If the bound inbox reports
+`peer_returns.next_cursor`,
 pass that value as `--cursor` on the same inbox read to fetch the next peer
 result page. The top-level `next_cursor` continues the request list. When the result carries
 a `read_token`, that command includes the corresponding `--read-token`:
