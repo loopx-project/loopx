@@ -545,6 +545,11 @@ export class MainConversationWakeRelay {
       const isQueueFull = err instanceof HttpError && err.status === 409 && /messages can wait/i.test(msg);
       if (isQueueFull && !this.disposed) {
         for (const item of validItems) {
+          // This attempt was rejected, so it is no longer in flight. schedule() treats a
+          // matching in-flight fingerprint as already delivered and would drop the retry.
+          if (this.inflightFingerprints.get(item.task.id) === item.fingerprint) {
+            this.inflightFingerprints.delete(item.task.id);
+          }
           const prevEntry = retryMap.get(item.task.id);
           const nextRetries = (prevEntry?.retries ?? 0) + 1;
           if (nextRetries <= MAX_QUEUE_FULL_RETRIES) {
