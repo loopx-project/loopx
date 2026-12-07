@@ -1242,3 +1242,60 @@ test("an admitted lifecycle trigger with a null completion key matches a Todo ro
   assert.throws(() => projectReplanSemantics({...request,
     transition_candidates: [{...candidate, obligation: keyed, source_obligation: keyed}]}), /identity conflicts/);
 });
+
+test("prose-only as_needed vision ACK enforces bounded anti-spin cooldown then re-opens gap", () => {
+  const at = "2026-12-06T09:00:00Z";
+  const ack = {recorded: true, generated_at: at,
+    semantic_delta: {accepted: true, outcomes: ["fresh_vision_path_outcome"]}};
+  const proseAsNeededGap = {
+    kind: "vision_acceptance_gap",
+    source: "latest_agent_vision",
+    state: "vision_patch_proposed",
+    advancement_policy: "as_needed",
+    replan_trigger_summary: "Replan after external benchmark or PR settles.",
+    generated_at: at,
+  };
+  // Same-timestamp and within-cooldown wakes remain quiet (anti-spin preserved).
+  const sameTs = projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: [proseAsNeededGap], now: at,
+  });
+  assert.equal(sameTs.acknowledged, true);
+  assert.equal(sameTs.cooldown_active, true);
+
+  const withinCooldown = projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: [proseAsNeededGap],
+    now: "2026-12-06T09:59:59Z",
+  });
+  assert.equal(withinCooldown.acknowledged, true);
+  assert.equal(withinCooldown.cooldown_active, true);
+
+  // Elapsed cooldown (>= 3600s default) re-opens VISION_ACCEPTANCE_GAP instead of permanent silence.
+  const expired = projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: [proseAsNeededGap],
+    now: "2026-12-06T10:00:00Z",
+  });
+  assert.equal(expired.acknowledged, false);
+  assert.equal(expired.cooldown_expired, true);
+  assert.equal(expired.cooldown_seconds, 3600);
+
+  // Custom positive cooldown window is honored; invalid cooldown rejects.
+  assert.equal(projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: [proseAsNeededGap],
+    now: "2026-12-06T09:04:59Z", as_needed_cooldown_seconds: 300,
+  }).acknowledged, true);
+  assert.equal(projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: [proseAsNeededGap],
+    now: "2026-12-06T09:05:00Z", as_needed_cooldown_seconds: 300,
+  }).acknowledged, false);
+  assert.throws(() => projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: [proseAsNeededGap],
+    now: at, as_needed_cooldown_seconds: 0,
+  }), /positive safe integer/);
+
+  // A typed observable trigger keeps its own typed wake owner and is not expired by prose cooldown.
+  const typedGap = {...proseAsNeededGap, typed_trigger_kind: "pr_merged"};
+  assert.equal(projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: [typedGap],
+    now: "2026-12-07T09:00:00Z",
+  }).acknowledged, true);
+});

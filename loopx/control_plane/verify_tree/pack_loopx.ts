@@ -27,7 +27,7 @@ const RELEASE_INVARIANTS_LEAF: VerifierLeafBinding = {
   path: "tests/control_plane/test_verify_tree_release_invariants.py",
   lifecycle: "active",
   writeBoundaryIsolated: true,
-  summary: "Cross-machine File + SQLite release invariants (Invariants 1-7)",
+  summary: "Cross-machine File + SQLite release invariants (Invariants 1-8)",
 };
 
 const PORTABLE_CLI_TREE_LEAF: VerifierLeafBinding = {
@@ -353,9 +353,9 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       ownerContract: "loopx/control_plane/quota/resume_planning.ts",
       maturity: "qualified_on_main",
       predicateSummary:
-        "Per-agent deferred resume visibility survives global display caps and cross-peer unclaimed blocked successors never park unrelated idle peers.",
+        "Per-agent deferred resume visibility survives global display caps, cross-peer unclaimed blocked successors never park unrelated idle peers, workspace_guard never silences zero-edit control-plane replanning, consecutive agent_workspace_repair bounces escalate via workspace_guard_stall, and prose-only as_needed Vision ACKs use bounded anti-spin cooldowns rather than permanent silence.",
       counterexample:
-        "10 peer deferred todos fill cap=8 and starve peer at slot 11, or unclaimed peer-B wait parks idle peer A.",
+        "10 peer deferred todos fill cap=8 and starve peer at slot 11, canonical-checkout workspace_guard silences autonomous_replan_required or bounces forever with stall_observation=not_applicable, or a same-timestamp as_needed Vision ACK permanently silences an unclosed acceptance gap.",
       leafBindings: [RELEASE_INVARIANTS_LEAF, QUOTA_SETTLEMENT_TREE_LEAF],
       ledgerRefs: [LEDGER_MULTI_AGENT_LIVENESS],
     },

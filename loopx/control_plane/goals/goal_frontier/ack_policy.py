@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TypeGuard, cast
 
-from ...runtime.time import parse_timestamp
+from ...runtime.time import now_utc_iso, parse_timestamp
 from ...todos.contract import (
     TODO_TASK_CLASS_ADVANCEMENT,
     normalize_todo_claimed_by,
@@ -380,5 +380,6 @@ def _vision_gap_acknowledged(
             "operation": "vision_ack",
             "acceptance_gaps": list(acceptance_gaps),
             "ack": latest_replan_ack,
+            "now": now_utc_iso(),
         }
     )["acknowledged"] is True
