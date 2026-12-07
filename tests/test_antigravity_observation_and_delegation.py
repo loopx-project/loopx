@@ -71,6 +71,317 @@ def _write_transcript(
     return transcript
 
 
+def test_watchdog_finds_pending_request_behind_an_adopted_inbox_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration.inbox import _root, acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import request
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    _isolate_env(tmp_path, monkeypatch)
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    goal, sender, receiver = "review", "requester", "reviewer"
+    with source_session_registry_transaction(registry, operation="setup_watchdog_inbox", create=lambda: {
+        "profile_id": "source_session_v1",
+        "goals": [{"id": goal, "repo": str(tmp_path), "status": "active",
+                   "goal_instance_id": "ginst_" + "a" * 32,
+                   "coordination": {"registered_agents": [sender, receiver]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review an independent artifact",
+             "context": "Verify the supplied facts", "constraints": [], "inputs": [],
+             "acceptance": ["Check the artifact"], "return_requirement": "Report the finding"}
+    ids = sorted(request(runtime, registry, goal, sender, receiver, f"review-{index}", brief)["request_id"]
+                 for index in range(24))
+    for request_id in ids[:-1]:
+        acknowledge(runtime, goal, receiver, request_id, "adopt", "Adopt the request", registry=registry)
+
+    def probe() -> PendingInboxAttentionProbe:
+        return probe_pending_inbox_attention(runtime_root=runtime, registry_path=registry,
+                                             goal_id=goal, agent_id=receiver)
+
+    database = _root(runtime) / DATABASE
+    certified = database.read_bytes()
+    pending = probe()
+    assert pending.status == "pending" and pending.digest
+    assert probe() == pending and database.read_bytes() == certified
+    assert not (_root(runtime) / "reads").exists()
+
+    acknowledge(runtime, goal, receiver, ids[-1], "adopt", "Adopt the last request", registry=registry)
+    assert probe().status == "empty"
+    with closing(sqlite3.connect(database)) as db, db:
+        assert db.execute("UPDATE requests SET body=? WHERE request_id=?", ("{damaged", ids[-1])).rowcount == 1
+    assert probe().status == "unavailable"
+
+
+@pytest.mark.parametrize("damage", ["outgoing_request", "result"])
+def test_watchdog_and_bound_inbox_progress_alongside_an_unreadable_sqlite_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+    from loopx.control_plane.collaboration.inbox import _root, acknowledge, read_inbox_transaction
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import consume_return, read_inbox, read_turn_peer_returns, request
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    _isolate_env(tmp_path, monkeypatch)
+    runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    goal, agent, peer = "review", "requester", "reviewer"
+    conversation = "conv-peer-review"
+    with source_session_registry_transaction(registry, operation="setup_watchdog_returns", create=lambda: {
+        "profile_id": "source_session_v1",
+        "goals": [{"id": goal, "repo": str(tmp_path), "status": "active",
+                   "goal_instance_id": "ginst_" + "a" * 32,
+                   "coordination": {"registered_agents": [agent, peer], "thread_agent_bindings": [
+                       {"host_surface": "agy", "thread_id": conversation, "agent_id": agent},
+                   ]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review an independent artifact",
+             "context": "Verify the supplied facts", "constraints": [], "inputs": [],
+             "acceptance": ["Check the artifact"], "return_requirement": "Report the finding"}
+
+    def returned(operation):
+        rid = request(runtime, registry, goal, agent, peer, operation, brief)["request_id"]
+        acknowledge(runtime, goal, peer, rid, "adopt", "Adopt the request", registry=registry)
+        report(runtime, goal, peer, rid, "conclusion", "Verified finding.", registry=registry)
+        return rid
+
+    requests = {"goal_id": goal, "agent_id": agent}
+
+    def probe():
+        return probe_pending_inbox_attention(runtime_root=runtime, registry_path=registry, **requests)
+
+    damaged = returned("damaged")
+    assert probe().status == "pending"
+    database = _root(runtime) / DATABASE
+    select_body, update_body = (
+        ("SELECT body FROM requests WHERE request_id=?", "UPDATE requests SET body=? WHERE request_id=?")
+        if damage == "outgoing_request" else
+        ("SELECT body FROM results WHERE request_id=?", "UPDATE results SET body=? WHERE request_id=?")
+    )
+    with closing(sqlite3.connect(database)) as db, db:
+        original, = db.execute(select_body, (damaged,)).fetchone()
+        assert db.execute(update_body, ("{damaged", damaged)).rowcount == 1
+    assert probe().status == "unavailable"
+    healthy = returned("healthy")
+    incoming = request(runtime, registry, goal, peer, agent, "incoming", brief)["request_id"]
+    with collaboration_goal_scope(registry, goal_id=goal, agents=(agent,)) as scope:
+        with pytest.raises(ValueError, match="invalid peer message body"):
+            read_inbox_transaction(runtime, {"operation": "returns", **requests}, scope=scope)
+        view = read_inbox_transaction(runtime, {
+            "operation": "turn_start", "attention_only": True,
+            "read_command": "loopx manager-inbox read --attention-only", **requests,
+        }, scope=scope)["result"]
+    assert [item["request_id"] for item in view["items"]] == [incoming]
+    assert [item["request_id"] for item in view["peer_returns"]["items"]] == [healthy]
+    assert view["peer_returns"]["unavailable_count"] == 1
+
+    clock = [time.time()]
+    last_turn = clock[0] - 120
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "synthetic", 9001))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _pid: last_turn - 600)
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    wakes: list[str] = []
+    monkeypatch.setattr(host_runtime, "_send_wake_message", lambda _u, _t, cid, _prompt: wakes.append(cid))
+    args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(runtime),
+                     goal_id=goal, agent_id=agent, conversation_id=conversation, state_dir=str(tmp_path / "state"))
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    assert wakes == [conversation]
+
+    turn = "turn-unreadable-return"
+    inbox = read_inbox(runtime, registry, goal, agent, turn_instance_id=turn)
+    assert [item["request_id"] for item in inbox["items"]] == [incoming]
+    assert inbox["peer_returns"]["unavailable_count"] == 1
+    def bound_returns():
+        return read_turn_peer_returns(runtime, registry, goal, agent,
+                                      turn_instance_id=turn, caller_goal_ref=None, cursor=None)
+
+    returns = bound_returns()
+    [result] = returns["items"]
+    assert result["request_id"] == healthy and result["read_token"]
+    assert returns["unavailable_count"] == 1
+    assert bound_returns() == returns
+    assert not (_root(runtime) / "replies" / damaged / "conclusion.delivery.json").exists()
+    consumed = consume_return(runtime, goal, agent, healthy, registry=registry, turn_instance_id=turn,
+                              disposition="accepted", read_token=result["read_token"])
+    assert consumed["status"] == "consumed"
+    with closing(sqlite3.connect(database)) as db, db:
+        assert db.execute(select_body, (damaged,)).fetchone() == ("{damaged",)
+        assert db.execute(update_body, (original, damaged)).rowcount == 1
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    recovered = bound_returns()
+    assert [item["request_id"] for item in recovered["items"]] == [damaged]
+    assert "unavailable_count" not in recovered
+    assert bound_returns() == recovered
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    assert wakes == [conversation, conversation]
+
+
+@pytest.mark.parametrize("damage", ["invalid_json", "wrong_request"])
+def test_bound_inbox_isolates_an_unreadable_peer_delivery_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration.inbox import _root, acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import consume_return, read_inbox, read_turn_peer_returns, request, return_result
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    _isolate_env(tmp_path, monkeypatch)
+    runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    goal, sender, receiver = "review", "requester", "reviewer"
+    with source_session_registry_transaction(registry, operation="setup_receipt_isolation", create=lambda: {
+        "profile_id": "source_session_v1",
+        "goals": [{"id": goal, "repo": str(tmp_path), "status": "active",
+                   "goal_instance_id": "ginst_" + "a" * 32,
+                   "coordination": {"registered_agents": [sender, receiver]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review evidence",
+             "context": "Verify the supplied facts", "constraints": [], "inputs": [],
+             "acceptance": ["Check the artifact"], "return_requirement": "Report the finding"}
+    ids = []
+    for operation in ("first", "second"):
+        rid = request(runtime, registry, goal, sender, receiver, operation, brief)["request_id"]
+        acknowledge(runtime, goal, receiver, rid, "adopt", "Check the evidence", registry=registry)
+        return_result(runtime, goal, receiver, rid, f"Verified {operation}.", registry=registry)
+        ids.append(rid)
+    with closing(sqlite3.connect((_root(runtime) / DATABASE).as_uri() + "?mode=ro", uri=True)) as db:
+        assert {row[0] for row in db.execute("SELECT request_id FROM results")} == set(ids)
+
+    def bound(turn):
+        return read_turn_peer_returns(runtime, registry, goal, sender,
+                                      turn_instance_id=turn, caller_goal_ref=None, cursor=None)
+
+    damaged, healthy = [item["request_id"] for item in bound("receipt-before-damage")["items"]]
+    receipt = _root(runtime) / "replies" / damaged / "conclusion.delivery.json"
+    original = receipt.read_bytes()
+    invalid = b"{unreadable" if damage == "invalid_json" else json.dumps({
+        **json.loads(original), "request_id": healthy,
+    }).encode()
+    receipt.write_bytes(invalid)
+    turn = "receipt-after-damage"
+    inbox = read_inbox(runtime, registry, goal, sender, turn_instance_id=turn)
+    assert inbox["items"] == []
+    assert [item["request_id"] for item in inbox["peer_returns"]["items"]] == [healthy]
+    assert inbox["peer_returns"]["unavailable_count"] == 1
+
+    partial = bound(turn)
+    [result] = partial["items"]
+    assert result["request_id"] == healthy and result["read_token"]
+    assert partial["unavailable_count"] == 1
+    incoming = request(runtime, registry, goal, receiver, sender, "incoming", brief)["request_id"]
+    deferred = read_inbox(runtime, registry, goal, sender, turn_instance_id=turn)
+    assert [item["request_id"] for item in deferred["items"]] == [incoming]
+    [still_healthy] = deferred["peer_returns"]["items"]
+    assert still_healthy["request_id"] == healthy and still_healthy["read_token"] == result["read_token"]
+    assert deferred["peer_returns"]["unavailable_count"] == 1
+    assert bound(turn) == partial
+    assert receipt.read_bytes() == invalid
+    assert consume_return(runtime, goal, sender, healthy, registry=registry, turn_instance_id=turn,
+                          disposition="accepted", read_token=result["read_token"])["status"] == "consumed"
+    receipt.write_bytes(original)
+    recovered = bound(turn)
+    assert [item["request_id"] for item in recovered["items"]] == [damaged]
+    assert recovered["items"][0]["read_token"]
+    assert "unavailable_count" not in recovered
+    assert bound(turn) == recovered
+
+
+def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities.multi_subagent.native_child_receipts import record_native_child
+    from loopx.control_plane.collaboration.inbox import read_inbox_transaction
+    from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+    from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+
+    _isolate_env(tmp_path, monkeypatch)
+    runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    state_dir = tmp_path / "state"
+    goal, agent, turn = "review", "reviewer", "turn-native-review"
+    conversation = "conv-native-review"
+    registry.write_text(json.dumps({"goals": [{
+        "id": goal, "repo": str(tmp_path), "status": "active",
+        "coordination": {"registered_agents": [agent], "thread_agent_bindings": [
+            {"host_surface": "agy", "thread_id": conversation, "agent_id": agent},
+        ]},
+    }]}), encoding="utf-8")
+    append_rollout_event(rollout_event_log_path(runtime, goal), build_rollout_event(
+        goal_id=goal, event_kind="quota_should_run", agent_id=agent,
+        run_id=turn, todo_id="todo_native_review", status="normal_run",
+        details={"todo_id": "todo_native_review", "settlement_effect_id": f"{goal}:{agent}:todo_native_review:{turn}"},
+    ))
+    report = dict(runtime_root=runtime, goal_id=goal, agent_id=agent,
+                  turn_instance_id=turn, operation_id="review-artifact",
+                  configured_limit=1, execute=True, _host_observed=True)
+    record_native_child(**report, stage="decision", operation="spawn",
+                        outcome="started", entrypoint_id="codex_native_tools")
+    record_native_child(**report, stage="result", outcome="completed",
+                        _host_result_text="Independent evidence.\n" * 2_000)
+    query = {
+        "operation": "turn_start", "attention_only": True,
+        "goal_id": goal, "agent_id": agent,
+        "read_command": "loopx manager-inbox read --attention-only",
+    }
+    with collaboration_goal_scope(registry, goal_id=goal, agents=(agent,)) as scope:
+        inbox = read_inbox_transaction(runtime, query, scope=scope)["result"]
+    [result] = inbox["native_child_results"]["items"]
+    content = Path(result["content_file"])
+    original = content.read_bytes()
+
+    clock = [time.time()]
+    last_turn = clock[0] - 120
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "synthetic", 9001))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _pid: last_turn - 600)
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    wakes: list[str] = []
+    monkeypatch.setattr(host_runtime, "_send_wake_message", lambda _u, _t, cid, _prompt: wakes.append(cid))
+    args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(runtime),
+                     goal_id=goal, agent_id=agent, conversation_id=conversation, state_dir=str(state_dir))
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    [state_file] = state_dir.glob("*.json")
+    committed = json.loads(state_file.read_text(encoding="utf-8"))["last_woken_inbox_digest"]
+
+    content.write_bytes(b"damaged result body")
+    with collaboration_goal_scope(registry, goal_id=goal, agents=(agent,)) as scope:
+        unreadable = read_inbox_transaction(runtime, query, scope=scope)
+    assert unreadable["context"]["unfinished_delegations"]["scan_complete"] is True
+    native_results = unreadable["result"]["native_child_results"]
+    assert native_results["scan_complete"] is True
+    assert native_results["unavailable_count"] == 1
+    assert native_results["items"] == []
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    after_damage = json.loads(state_file.read_text(encoding="utf-8"))
+    content.write_bytes(original)
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    assert after_damage["last_woken_inbox_digest"] == committed
+    assert wakes == [conversation]
+
+
 def test_observe_antigravity_threads_local_transcript_and_ls_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1100,11 +1411,21 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         }
     ]
     registry.write_text(json.dumps(configured), encoding="utf-8")
+    repository_bound = scheduler == ["--runtime-profile", "antigravity_app"]
+    origin = "https://github.com/example/inbox-fixture.git"
+    if repository_bound:
+        state = project / configured["goals"][0]["state_file"]
+        state.write_text(state.read_text().replace(
+            "action_kind=validate -->",
+            "action_kind=validate task_domain=code task_repository=git:github.com/example/inbox-fixture -->",
+        ))
     _initialize_fixture_authority(
         project, runtime, provider=backend, handoff_mode="hard_lease"
     )
 
     subprocess.run(["git", "init", "-q", str(project)], check=True)
+    if repository_bound:
+        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", origin], check=True)
     subprocess.run(
         [
             "git",
@@ -1430,6 +1751,11 @@ print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
         AGENT_ID,
     )
     assert claim["ok"] is True
+    lease = run_cli(
+        "task-lease", "inspect", "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
+    )
+    assert lease["ok"] is True
+    assert bool(lease["lease"].get("write_workspace")) is repository_bound
     guard = run_cli(
         "quota",
         "should-run",
@@ -1446,6 +1772,18 @@ print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
         "auto",
     )
     assert guard["ok"] is True
+
+    if repository_bound:
+        remote = ["git", "-C", str(workspace), "remote", "set-url", "origin"]
+        subprocess.run([*remote, "https://github.com/example/other-fixture.git"], check=True)
+        try:
+            changed = run_cli(
+                "manager-inbox", "read", "--attention-only",
+                "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+            )
+            assert "acknowledge_command" not in changed["peer_returns"]["items"][0]
+        finally:
+            subprocess.run([*remote, origin], check=True)
 
     # Bound read in same workspace & same ANTIGRAVITY_CONVERSATION_ID yields acknowledge_command!
     bound_read = run_cli(
@@ -1466,6 +1804,8 @@ print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
         assert "acknowledge_command" not in ret_item
         return
     assert "acknowledge_command" in ret_item
+    journal_path, = (runtime / "context-delivery").glob("*/agy-inbox-turn.json")
+    assert "inbox_workspace" not in json.loads(journal_path.read_text())
 
     # Negative cases: wrong cwd, wrong --turn-instance-id, or foreign ANTIGRAVITY_CONVERSATION_ID refuse binding!
     wrong_cwd = run_cli(
@@ -1479,6 +1819,13 @@ print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
         cwd=project,
     )
     assert "acknowledge_command" not in wrong_cwd["peer_returns"]["items"][0]
+    child = workspace / "subdirectory"
+    child.mkdir()
+    child_read = run_cli(
+        "manager-inbox", "read", "--attention-only",
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, cwd=child,
+    )
+    assert "acknowledge_command" not in child_read["peer_returns"]["items"][0]
 
     wrong_turn = run_cli(
         "manager-inbox",

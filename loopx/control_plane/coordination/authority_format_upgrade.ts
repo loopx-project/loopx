@@ -1,11 +1,10 @@
 /** Upgrade physical formats without changing provider selection or Goal authority.
  * Provider-to-provider movement uses authority_archive's portable logical log. */
-import {copyFile, mkdir, mkdtemp, readFile, readdir, rm} from "node:fs/promises";
+import {copyFile, mkdir, mkdtemp, readdir, rm} from "node:fs/promises";
 import {join} from "node:path";
-import {createHash} from "node:crypto";
 import type {JsonObject} from "../effect_program.ts";
 import {withFileMutationLock} from "../effect_runtime_io.ts";
-import {inspectAuthorityFormat} from "./authority_format_inspection.ts";
+import {backupSourceSha256, inspectAuthorityFormat} from "./authority_format_inspection.ts";
 import {canonicalAuthorityBytes} from "./authority_store_codec.ts";
 import {migrateFileAuthorityStore} from "./file_authority_migration.ts";
 import {FileAuthorityStore, replaceFileAuthorityDurably, syncAuthorityDirectory} from "./file_authority_store.ts";
@@ -49,7 +48,7 @@ async function upgradeSqlite(directory: string, goal: string, execute: boolean):
     const facts = {schema_version: "loopx_authority_format_upgrade_v0", provider: "sqlite",
       goal_id: goal, store_identity: planned.identity!, from_version: 1, to_version: 2,
       sequence_digest: proof.sequence_digest!, backup_directory: backupDirectory,
-      source_sha256: createHash("sha256").update(await readFile(snapshot)).digest("hex")};
+      source_sha256: await backupSourceSha256(snapshot)};
     await replaceFileAuthorityDurably(join(backupDirectory, "manifest.json"), canonicalAuthorityBytes(facts));
     await syncAuthorityDirectory(backupRoot);
     await syncAuthorityDirectory(directory);
