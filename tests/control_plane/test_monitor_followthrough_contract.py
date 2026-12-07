@@ -21,7 +21,6 @@ from loopx.control_plane.scheduler.monitor_todo import (
 )
 from loopx.control_plane.testing.canary_harness import (
     run_json_cli,
-    run_json_cli_result,
     write_fixture_registry,
 )
 from loopx.control_plane.todos.contract import resolve_next_user_task_class
@@ -32,7 +31,6 @@ from loopx.quota import build_quota_should_run, record_quota_monitor_poll
 from loopx.status import collect_status
 from loopx.todos import (
     add_goal_todo,
-    list_goal_todos,
     update_goal_todo,
 )
 
