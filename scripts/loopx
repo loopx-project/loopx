@@ -72,7 +72,21 @@ if [[ "$loopx_command" == "quota" \
   && ! ( "$loopx_subcommand" == "scheduler-ack-current" \
     && "$native_scheduler_host_match" == "1" && "$native_scheduler_non_codex_app" == "0" ) ]]; then
   native_scheduler_entry="$repo_root/loopx/control_plane/scheduler/heartbeat_followup_cli.ts"
-  if ! command -v node >/dev/null 2>&1; then
+  if [[ -n "${LOOPX_NODE_BIN:-}" && -n "${LOOPX_NODE_BIN//[ $'\t']/}" ]]; then
+    node_bin="$LOOPX_NODE_BIN"
+    if [[ "$node_bin" == *$'\n'* || "$node_bin" == *$'\r'* ]]; then
+      echo "loopx runtime error: native scheduler follow-up requires Node.js 24.21.0 or newer" >&2
+      exit 2
+    elif [[ "$node_bin" == */* ]]; then
+      if [[ ! -f "$node_bin" || ! -x "$node_bin" ]]; then
+        echo "loopx runtime error: native scheduler follow-up requires Node.js 24.21.0 or newer" >&2
+        exit 2
+      fi
+    elif [[ "$node_bin" == -* ]] || ! node_bin="$(command -v -- "$node_bin" 2>/dev/null)" || [[ ! -f "$node_bin" || ! -x "$node_bin" ]]; then
+      echo "loopx runtime error: native scheduler follow-up requires Node.js 24.21.0 or newer" >&2
+      exit 2
+    fi
+  elif ! node_bin="$(command -v node 2>/dev/null)"; then
     echo "loopx runtime error: native scheduler follow-up requires Node.js 24.21.0 or newer" >&2
     exit 2
   fi
@@ -85,7 +99,7 @@ if [[ "$loopx_command" == "quota" \
         ;;
     esac
   fi
-  exec node --no-warnings --experimental-strip-types ${node_ts_flags[@]+"${node_ts_flags[@]}"} "$native_scheduler_entry" "$@"
+  exec "$node_bin" --no-warnings --experimental-strip-types ${node_ts_flags[@]+"${node_ts_flags[@]}"} "$native_scheduler_entry" "$@"
 fi
 
 # Codex host-match ACKs need the entrypoint's fresh App read before TS commit.

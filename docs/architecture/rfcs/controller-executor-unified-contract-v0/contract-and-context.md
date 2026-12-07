@@ -496,6 +496,13 @@ not native session capture or a benchmark/model outcome. A matching outer
 source hash alone previously admitted an unsupported version or invalid inner
 binding through `replan-view`; the reader now uses the existing complete-contract
 validator, while unversioned historical reads retain their decoder.
+For a bound periodic replan, the captured review uses the same verified
+outcome navigation as the opening read. It expands related outcomes and gives
+state counts and exact read references for independent outcomes. The original
+capture still supplies every requirement, work link and evidence source. Missing
+or contradictory relationships, changed source revisions, unbound work and
+other replan triggers keep the full review index. This changes review delivery
+and preserves the original action, authoring and settlement contract.
 Successor authoring is now bound to the already-decided Turn before complete
 capture, using the same formatting owner as historical staged reads. The complete
 contract includes original Turn/Goal binding and the obligation to finish the

@@ -644,7 +644,12 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
         page_bytes=page_bytes, output_bytes=output_bytes, reader_argv=reader_argv))
     if mode != "full" and projected.get("continuity_basis") == "captured_file":
         result["continuity_basis"] = "captured_file"
-        result["baseline_reference"] = dict(projected["baseline_reference"])
+        baseline = projected["baseline_reference"]
+        result["baseline_reference"] = {
+            **baseline,
+            **_capture_read_reference(baseline, page_bytes=page_bytes, output_bytes=output_bytes,
+                reader_argv=reader_argv),
+        }
     result["total_bytes"] = total_bytes
     result["index_command"] = context_capture_read_command(current_path, current["sha256"],
         page_bytes=min(page_bytes, 24000), max_page_output_bytes=min(output_bytes, 24000), list_fields=True,

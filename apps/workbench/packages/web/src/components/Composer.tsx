@@ -287,6 +287,12 @@ interface Props {
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
+  /** Manual dispatch entry housed inside the bottom-left '+' popover menu. */
+  onManualDispatch?: (draftText: string) => void;
+  /** Default dispatch preset settings entry housed inside the bottom-left '+' popover menu. */
+  onOpenDispatchPresets?: () => void;
+  /** Compact subtitle summarizing the active default dispatch preset inside the '+' menu. */
+  dispatchPresetHint?: string | null;
   voiceControls?: ReactNode;
   /** The agent's own slash commands. */
   commands: SlashCommand[];
@@ -380,6 +386,9 @@ export function Composer({
   left,
   right,
   composerActions,
+  onManualDispatch,
+  onOpenDispatchPresets,
+  dispatchPresetHint,
   voiceControls,
   commands,
   goal,
@@ -1659,25 +1668,27 @@ export function Composer({
               >
                 <IconPlus size={20} />
               </button>
-            ) : narrow ? <Popover
+            ) : <Popover
               triggerRef={addRef}
               label={t('composer.addAndMode')}
               triggerClassName={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
+              triggerTestId="composer-plus-btn"
               triggerLabel={t('composer.addAndMode')}
               triggerTitle={t('composer.addAndModeHint')}
               panelClassName="composer-add-menu"
-              trigger={surfaceClean ? <IconPaperclip size={16} /> : <IconPlus size={20} />}
+              trigger={<IconPlus size={19} />}
               disabled={disabled || menuBusy || busy}
             >
               {close => <ComposerMenu close={close} commands={commands} planMode={planMode} writingMode={writingMode} goal={goal} running={running}
                 collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
+                onManualDispatch={onManualDispatch ? () => onManualDispatch(draftRef.current.text.trim()) : undefined}
+                onOpenDispatchPresets={onOpenDispatchPresets}
+                dispatchPresetHint={dispatchPresetHint}
                 onReference={referenceSource ? () => openReferences() : undefined}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
-            </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
-              aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
-              onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}>{surfaceClean ? <IconPaperclip size={16} /> : <IconPlus size={20} />}</button>}
+            </Popover>}
             {referenceSource && !surfaceClean && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}

@@ -1,4 +1,5 @@
-import {AuthorityStoreProtocolError} from "./coordination/authority_store_codec.ts";
+/** Provider-neutral validation failure at the authority-store boundary. */
+export class AuthorityStoreProtocolError extends Error {}
 
 export const EFFECT_RUNTIME_ERROR_KINDS = [
   "request_rejected",
