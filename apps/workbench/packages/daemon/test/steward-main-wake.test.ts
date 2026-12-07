@@ -25,8 +25,9 @@ import {
   type ResolvedMainWakeItem,
 } from '../src/steward-main-wake.js';
 import type { StewardTaskRecord } from '../src/steward-dispatch.js';
+import { HttpError } from '../src/errors.js';
 import { Store } from '../src/store.js';
-import { ThreadManager } from '../src/threads.js';
+import { MAX_QUEUED, ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
 
 type TurnHandler = (input: TurnInput, hooks: TurnHooks) => Promise<TurnResult>;
@@ -510,6 +511,187 @@ test('busy Main Conversation queues child wake without interrupting active turn 
     const turn2Text = String(h.turnStartsFor(main.id)[1]!.data.text ?? '');
     assert.ok(turn2Text.includes(child.task.id));
     assert.ok(turn2Text.includes('Child finished while main was busy.'));
+  } finally {
+    await h.close();
+  }
+});
+
+test('full Main Conversation queue rejects the child wake once, then admits it after a slot frees', async () => {
+  const h = await createWakeHarness({ wakeDebounceMs: 0 });
+  try {
+    const main = await h.bindMainThread('goal_queue_full', 'Queue Full Goal');
+    let releaseMainTurn!: () => void;
+    const mainGate = new Promise<void>((resolve) => {
+      releaseMainTurn = resolve;
+    });
+
+    h.mainAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Still answering user...' } });
+      await mainGate;
+      hooks.emit({ type: 'message.delta', data: { text: 'Done answering user.' } });
+      return { stopReason: 'end_turn' };
+    });
+
+    await h.manager.startTurn(main.id, { text: 'User active question', fromUser: true });
+    await waitFor(() => h.store.getThread(main.id)?.status === 'running');
+
+    for (let i = 0; i < MAX_QUEUED; i += 1) {
+      const queued = await h.manager.startTurn(main.id, {
+        text: `waiting note ${i}`,
+        fromUser: true,
+        queue: true,
+      });
+      assert.equal('queued' in queued, true);
+    }
+    assert.equal(h.manager.threadView(main.id).queued.length, MAX_QUEUED);
+
+    const originalStartTurn = h.manager.startTurn.bind(h.manager);
+    let rejectedWakeAttempts = 0;
+    h.manager.startTurn = async (threadId, input, ...rest) => {
+      const text = typeof input?.text === 'string' ? input.text : '';
+      try {
+        return await originalStartTurn(threadId, input, ...rest);
+      } catch (err) {
+        if (
+          threadId === main.id &&
+          text.includes('child-task-report') &&
+          err instanceof HttpError &&
+          err.status === 409 &&
+          /messages can wait/i.test(err.message)
+        ) {
+          rejectedWakeAttempts += 1;
+        }
+        throw err;
+      }
+    };
+
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Queue stayed full but the audit still finished.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const child = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.ws,
+      title: 'Queue Full Audit',
+      objective: 'Finish while the parent queue is full',
+      readonly: true,
+      returnRoute: {
+        channel: 'main_conversation',
+        goalId: 'goal_queue_full',
+        parentThreadId: main.id,
+        originId: main.id,
+      },
+    });
+
+    await waitFor(() => rejectedWakeAttempts === 1);
+    assert.equal(h.manager.threadView(main.id).queued.length, MAX_QUEUED);
+    assert.equal(h.ledger.dispatch.getTask(child.task.id)?.mainWakeFingerprint ?? null, null);
+
+    const held = h.manager.threadView(main.id).queued[0];
+    assert.ok(held);
+    h.manager.removeQueued(main.id, held.id);
+    assert.equal(h.manager.threadView(main.id).queued.length, MAX_QUEUED - 1);
+
+    await waitFor(() => h.ledger.dispatch.getTask(child.task.id)?.mainWakeFingerprint === `idle:${h.ledger.dispatch.getTask(child.task.id)?.lastTurnId}`, 8000);
+    assert.equal(rejectedWakeAttempts, 1, 'the retry must be admitted once a queue slot is free');
+    const queuedAfterRetry = h.manager.threadView(main.id).queued;
+    assert.equal(queuedAfterRetry.length, MAX_QUEUED);
+    assert.equal(queuedAfterRetry.some((item) => item.text.includes('后台子任务回传：Queue Full Audit')), true);
+
+    releaseMainTurn();
+    await waitFor(
+      () => h.turnStartsFor(main.id).some((ev) => String(ev.data.text ?? '').includes(child.task.id)),
+      8000,
+    );
+    const wakeTurn = h.turnStartsFor(main.id).find((ev) => String(ev.data.text ?? '').includes(child.task.id));
+    assert.match(String(wakeTurn?.data.text ?? ''), /Queue stayed full but the audit still finished/);
+    assert.match(String(wakeTurn?.data.displayText ?? ''), /后台子任务回传：Queue Full Audit/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a late queue-full rejection of a waiting report keeps the newer completion report for the same child', async () => {
+  const h = await createWakeHarness({ wakeDebounceMs: 0, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('goal_queue_race', 'Queue Race Goal');
+    let releaseMainTurn!: () => void;
+    const mainGate = new Promise<void>((resolve) => {
+      releaseMainTurn = resolve;
+    });
+    h.mainAdapter.enqueue(async (_input, hooks) => {
+      await mainGate;
+      hooks.emit({ type: 'message.delta', data: { text: 'Done answering user.' } });
+      return { stopReason: 'end_turn' };
+    });
+    await h.manager.startTurn(main.id, { text: 'User active question', fromUser: true });
+    await waitFor(() => h.store.getThread(main.id)?.status === 'running');
+    for (let i = 0; i < MAX_QUEUED; i += 1) {
+      await h.manager.startTurn(main.id, { text: `waiting note ${i}`, fromUser: true, queue: true });
+    }
+
+    // Hold the first rejected report so the child can finish while that attempt is still in flight.
+    let releaseRejection!: () => void;
+    const rejectionGate = new Promise<void>((resolve) => {
+      releaseRejection = resolve;
+    });
+    let heldRejection = false;
+    const originalStartTurn = h.manager.startTurn.bind(h.manager);
+    h.manager.startTurn = async (threadId, input, ...rest) => {
+      const text = typeof input?.text === 'string' ? input.text : '';
+      try {
+        return await originalStartTurn(threadId, input, ...rest);
+      } catch (err) {
+        if (threadId === main.id && text.includes('child-task-report') && err instanceof HttpError && !heldRejection) {
+          heldRejection = true;
+          await rejectionGate;
+        }
+        throw err;
+      }
+    };
+
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      await hooks.requestApproval({
+        title: 'Apply schema change',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        toolCall: {},
+      });
+      hooks.emit({ type: 'message.delta', data: { text: 'Schema change applied after approval.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const child = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.ws,
+      title: 'Schema Change',
+      objective: 'Apply the schema change',
+      permissionMode: 'ask',
+      doneWhen: ['schema changed'],
+      returnRoute: { channel: 'main_conversation', goalId: 'goal_queue_race', parentThreadId: main.id, originId: main.id },
+    });
+
+    await waitFor(() => heldRejection);
+    const pending = h.manager.listPendingApprovals().find((a) => a.threadId === child.threadId)!;
+    assert.equal(h.manager.resolveApproval(pending.approvalId, { optionId: 'allow' }), true);
+    await waitFor(() => h.ledger.dispatch.getTask(child.task.id)?.status === 'idle');
+    await sleep(50);
+
+    h.manager.removeQueued(main.id, h.manager.threadView(main.id).queued[0]!.id);
+    releaseRejection();
+
+    await waitFor(() => {
+      const task = h.ledger.dispatch.getTask(child.task.id);
+      return task?.mainWakeFingerprint === `idle:${task?.lastTurnId}`;
+    }, 8000);
+    const queued = h.manager.threadView(main.id).queued;
+    assert.equal(queued.some((item) => item.text.includes('后台子任务回传：Schema Change（本轮已结束）')), true);
+
+    releaseMainTurn();
+    await waitFor(
+      () => h.turnStartsFor(main.id).some((ev) => /Schema change applied after approval/.test(String(ev.data.text ?? ''))),
+      8000,
+    );
   } finally {
     await h.close();
   }

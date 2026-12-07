@@ -247,8 +247,8 @@ export function approximateUtf8Tokens(text: string): number {
  * Deduplicate and union primary + secondary fact strings, preserving first-seen order.
  */
 export function mergeSemanticUnitFactLists(
-  primary?: readonly unknown[] | null,
-  secondary?: readonly unknown[] | null,
+  primary?: unknown,
+  secondary?: unknown,
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
