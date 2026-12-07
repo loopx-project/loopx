@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react';
 import type { Thread } from '../api';
 import { copyText } from '../clipboard';
 import { t } from '../i18n';
-import { folderName } from '../paths';
+import { threadProjectName } from '../projects';
 import { IconCheck, IconCopy, IconFolder } from './icons';
 import { Popover } from './Popover';
 
@@ -21,7 +21,7 @@ interface Props {
  * opening the full path, agent and the command to continue in a terminal, each one copyable.
  */
 export function ThreadPlace({ thread, agent, host, title }: Props) {
-  const project = thread.scratch ? t('projects.none') : folderName(thread.worktree?.of ?? thread.cwd);
+  const project = thread.scratch ? t('projects.none') : threadProjectName(thread);
   const rows: Array<{ id: string; label: string; value: string; mono?: boolean }> = [
     { id: 'dir', label: t('place.directory'), value: thread.cwdReal || thread.cwd, mono: true },
     ...(thread.worktree ? [{ id: 'branch', label: t('place.branch'), value: thread.worktree.branch, mono: true }] : []),

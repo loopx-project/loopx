@@ -11177,9 +11177,6 @@ div.file-card:hover { background: var(--surface); }
 .topbar-agents.attention .topbar-badge { background: var(--warn); color: var(--on-color); }
 .topbar-team-note { margin-right: 4px; color: var(--faint); font-size: 12.5px; white-space: nowrap; }
 .topbar-team-note.attention { color: var(--warn); }
-/* A member's subtitle names the lead's thread it came from, and goes back there. */
-.topbar-lead-link { display: block; max-width: 100%; padding: 0; border: 0; background: none; font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
-@media (hover: hover) { .topbar-lead-link:hover { color: var(--text); } }
 /* The thread at a glance: one top-bar button opens a narrow panel with the team, the plan, what
    changed, the pictures and the files. Every row is one line, a long group shows its first few and
    keeps the full list on a separate page. The panel reduces previews from three to one when
