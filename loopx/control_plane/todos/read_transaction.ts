@@ -15,6 +15,7 @@ import {sealProjectionEnvelope, PROJECTION_ENVELOPE_SEAL_REQUEST} from "../proje
 import {canonicalAuthoritySha256, canonicalAuthorityJson, requireAuthorityStoreId} from "../coordination/authority_store_codec.ts";
 import {decodeTodoReadSource} from "./read_codec.ts";
 import {projectTodoQuotaPlanning} from "./quota_selection.ts";
+import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
 import {authorityStoreSourceAuthority as sourceAuthorityFor, readAuthoritySnapshot} from "../coordination/authority_store.ts";
 import {canonicalAuthorityRouteFailure, requireCanonicalAuthority} from "../coordination/local_authority_write.ts";
 import {localAuthorityOpenFailure, openRuntimeAuthorityStore as openRuntimeStore,
@@ -402,11 +403,15 @@ export async function readExecutionPreparationSource(input: JsonObject, dependen
   if (canonical.status !== "loaded") return unavailable;
   const todo = originalRecords(canonical.todos).find(row => row.todo_id === todoId);
   if (!todo) return unavailable;
-  const leases = originalRecords(canonical.leases).filter(row => row.todo_id === todoId)
-    .map(({todo_id, schema_version, status, owner, acquired_at, updated_at, expires_at,
-      idempotency_key, version, lease_epoch, write_repository}) =>
+  const workspace = source.workspace_path;
+  const observe = typeof workspace === "string" ? () => observeLeaseWorktree(workspace) : undefined;
+  const leases = await Promise.all(originalRecords(canonical.leases).filter(row => row.todo_id === todoId)
+    .map(async ({todo_id, schema_version, status, owner, acquired_at, updated_at, expires_at,
+      idempotency_key, version, lease_epoch, write_repository, write_workspace}) =>
       ({todo_id, schema_version, status, owner, expires_at, idempotency_key, version, lease_epoch,
-        ...(takeover ? {acquired_at, updated_at, write_repository} : {})}));
+        ...(takeover ? {acquired_at, updated_at, write_repository} : {}),
+        ...(status === "active" && write_workspace != null && observe !== undefined
+          ? {workspace_matches: await matchesObservedLeaseWorkspace(write_workspace, observe)} : {})})));
   return {schema_version: TODO_READ_RESULT, execution_preparation_source: {
     goal_id: goalId, todo_id: todoId, handoff_mode: canonical.handoff_mode,
     source_authority: canonical.source_authority, provider_revision: canonical.provider_revision,
