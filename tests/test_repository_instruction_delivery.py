@@ -217,24 +217,83 @@ def _find_broken_inbound_anchors(root: Path = ROOT) -> list[str]:
     return broken
 
 
+def _render_inline_prose(token: object, *, collapse_breaks: bool = False) -> str:
+    children = getattr(token, "children", None) or ()
+    parts: list[str] = []
+    link_hrefs: list[str] = []
+    for child in children:
+        ctype = child.type
+        if ctype == "html_inline":
+            continue
+        if ctype == "text":
+            parts.append(child.content)
+        elif ctype == "code_inline":
+            parts.append(f"`{child.content}`")
+        elif ctype in {"softbreak", "hardbreak"}:
+            parts.append(" " if collapse_breaks else "\n")
+        elif ctype == "link_open":
+            link_hrefs.append(str(child.attrGet("href") or ""))
+            parts.append("[")
+        elif ctype == "link_close":
+            href = link_hrefs.pop() if link_hrefs else ""
+            parts.append(f"]({href})" if href else "]")
+    return "".join(parts)
+
+
 def _markdown_h2_sections(text: str) -> dict[str, str]:
-    lines = text.splitlines()
     tokens = _MARKDOWN.parse(text)
-    h2_bounds: list[tuple[int, int, str]] = []
+    sections: dict[str, list[str]] = {"": []}
+    current = ""
     blockquote_depth = 0
+    in_h2_heading = False
+    in_table_row = False
+    in_table_cell = False
+    row_cells: list[str] = []
+    cell_parts: list[str] = []
+
     for idx, token in enumerate(tokens):
-        if token.type == "blockquote_open":
+        ttype = token.type
+        if ttype == "blockquote_open":
             blockquote_depth += 1
-        elif token.type == "blockquote_close":
+        elif ttype == "blockquote_close":
             blockquote_depth = max(0, blockquote_depth - 1)
-        elif token.type == "heading_open" and token.tag == "h2" and blockquote_depth == 0 and token.map:
-            inline = tokens[idx + 1] if idx + 1 < len(tokens) else None
-            heading = inline.content.strip() if inline and inline.type == "inline" else ""
-            h2_bounds.append((token.map[0], token.map[1], heading))
-    sections: dict[str, list[str]] = {"": lines[: h2_bounds[0][0]] if h2_bounds else lines}
-    for pos, (_start, body_start, heading) in enumerate(h2_bounds):
-        next_start = h2_bounds[pos + 1][0] if pos + 1 < len(h2_bounds) else len(lines)
-        sections.setdefault(heading, []).extend(lines[body_start:next_start])
+        elif ttype in {"fence", "code_block", "html_block"}:
+            continue
+        elif ttype == "heading_open":
+            if token.tag == "h2" and blockquote_depth == 0:
+                in_h2_heading = True
+                inline = tokens[idx + 1] if idx + 1 < len(tokens) else None
+                heading = (
+                    _render_inline_prose(inline, collapse_breaks=True).strip()
+                    if inline is not None and inline.type == "inline"
+                    else ""
+                )
+                current = heading
+                sections.setdefault(current, [])
+        elif ttype == "heading_close":
+            in_h2_heading = False
+        elif ttype == "tr_open":
+            in_table_row = True
+            row_cells = []
+        elif ttype == "tr_close":
+            in_table_row = False
+            if any(cell.strip() for cell in row_cells):
+                sections[current].append("| " + " | ".join(row_cells) + " |")
+        elif ttype in {"td_open", "th_open"}:
+            in_table_cell = True
+            cell_parts = []
+        elif ttype in {"td_close", "th_close"}:
+            in_table_cell = False
+            row_cells.append(" ".join(cell_parts).strip())
+        elif ttype == "inline":
+            if in_h2_heading:
+                continue
+            rendered = _render_inline_prose(token, collapse_breaks=in_table_row)
+            if in_table_cell:
+                if rendered:
+                    cell_parts.append(rendered)
+            elif rendered.strip():
+                sections[current].append(rendered)
     return {heading: "\n".join(body) for heading, body in sections.items()}
 
 
@@ -530,3 +589,44 @@ def test_markdown_token_parser_ignores_html_comments_blockquotes_and_checks_uppe
     subprocess.run(["git", "add", "AGENTS.md", "UPPER.MD"], cwd=repo, check=True)
     broken = _find_broken_inbound_anchors(repo)
     assert broken == ["UPPER.MD -> AGENTS.md#missing-upper"]
+
+
+def test_obligation_check_rejects_commented_fenced_and_indented_non_prose_bodies() -> None:
+    original = INSTRUCTIONS.read_text(encoding="utf-8")
+    start_marker = "## Precedence & Always-On Invariants\n"
+    end_marker = "\n## Task-Triggered Owner Routing\n"
+    start_idx = original.index(start_marker) + len(start_marker)
+    end_idx = original.index(end_marker)
+    invariants_body = original[start_idx:end_idx]
+
+    # 1. Enclosing the entire always-on invariants body in an HTML comment must fail closed.
+    html_commented = original[:start_idx] + f"\n<!--\n{invariants_body}\n-->\n" + original[end_idx:]
+    assert _missing_always_on_obligations(html_commented) == ["section: Precedence & Always-On Invariants"]
+
+    # 2. Wrapping the always-on invariants body in a fenced code block must also fail closed.
+    fenced_body = original[:start_idx] + f"\n```md\n{invariants_body}\n```\n" + original[end_idx:]
+    assert _missing_always_on_obligations(fenced_body) == ["section: Precedence & Always-On Invariants"]
+
+    # 3. Leaving a dummy paragraph while fencing or commenting all obligations reports all 12 missing.
+    fenced_with_filler = original[:start_idx] + f"\nPlaceholder prose.\n\n```md\n{invariants_body}\n```\n" + original[end_idx:]
+    missing_fenced = _missing_always_on_obligations(fenced_with_filler)
+    assert len(missing_fenced) == 12
+
+    commented_with_filler = original[:start_idx] + f"\nPlaceholder prose.\n\n<!--\n{invariants_body}\n-->\n" + original[end_idx:]
+    missing_commented = _missing_always_on_obligations(commented_with_filler)
+    assert len(missing_commented) == 12
+
+    # 4. Inline HTML comment hiding a single clause must also be caught.
+    inline_commented, count = re.subn(
+        r"never create a parallel Python decision owner",
+        "<!-- never create a parallel Python decision owner -->",
+        original,
+        count=1,
+    )
+    assert count == 1
+    assert "TypeScript-first single authority" in _missing_always_on_obligations(inline_commented)
+
+    # 5. Indented 4-space code block hiding an obligation must also be caught.
+    indented_body = "\n".join(f"    {line}" if line else "" for line in invariants_body.splitlines())
+    indented_with_filler = original[:start_idx] + f"\nPlaceholder prose.\n\n{indented_body}\n" + original[end_idx:]
+    assert len(_missing_always_on_obligations(indented_with_filler)) == 12

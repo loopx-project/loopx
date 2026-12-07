@@ -483,7 +483,10 @@ def stage_sidecar(
                     except OSError:
                         pass
                 else:
-                    binary_path.unlink(missing_ok=True)
+                    try:
+                        binary_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 raise
 
     return binary_path

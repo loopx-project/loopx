@@ -93,21 +93,22 @@ def _markdown_h2_section(text: str, heading: str) -> str:
     fence_char = ""
     fence_len = 0
     lines: list[str] = []
+    # Remove HTML comments before scanning headings/prose so commented-out clauses never count.
+    cleaned_lines: list[str] = []
     for line in text.splitlines():
         stripped = line.lstrip(" ")
         if in_fence:
             if stripped.startswith(fence_char * fence_len) and stripped.rstrip(" ") == fence_char * len(stripped.rstrip(" ")):
                 in_fence = False
-            if capture:
-                lines.append(line)
             continue
         if fence_match := re.match(r"^(`{3,}|~{3,})", stripped):
             in_fence = True
             fence_char = fence_match.group(1)[0]
             fence_len = len(fence_match.group(1))
-            if capture:
-                lines.append(line)
             continue
+        cleaned_lines.append(line)
+    uncommented = re.sub(r"<!--.*?-->", "", "\n".join(cleaned_lines), flags=re.DOTALL)
+    for line in uncommented.splitlines():
         if match := re.match(r"^##\s+(.+?)\s*#*\s*$", line):
             if capture:
                 break
@@ -432,9 +433,17 @@ def test_required_installed_skill_phrases_and_size_budgets_hold() -> None:
 
 
 def test_skill_section_extractor_ignores_fenced_headings_and_catches_modality_inversions() -> None:
-    sample = "## Repair Loop\n```md\n## Example Inside Fence\n```\nAfter fence.\n## Next\n"
+    sample = (
+        "## Repair Loop\n"
+        "```md\n## Example Inside Fence\nfake fenced prose\n```\n"
+        "<!--\n## Example Inside Comment\nfake commented prose\n-->\n"
+        "After fence.\n"
+        "## Next\n"
+    )
     extracted = _markdown_h2_section(sample, "Repair Loop")
     assert "After fence." in extracted
+    assert "fake fenced prose" not in extracted
+    assert "fake commented prose" not in extracted
     assert "## Next" not in extracted
 
     pr_review = (REPO_ROOT / "skills" / "loopx-pr-review" / "SKILL.md").read_text(encoding="utf-8")

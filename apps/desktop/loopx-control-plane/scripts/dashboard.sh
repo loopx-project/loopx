@@ -8,6 +8,7 @@ DASHBOARD_DIR="$(cd "${DESKTOP_DIR}/../../presentation/dashboard" && pwd)"
 
 node_is_supported() {
   "$1" -e '
+if (!/^\d+\.\d+\.\d+$/.test(process.versions.node)) process.exit(1);
 const [major, minor] = process.versions.node.split(".").map(Number);
 const supported = (major === 24 && minor >= 21) || major > 24;
 process.exit(supported ? 0 : 1);

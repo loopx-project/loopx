@@ -66,11 +66,9 @@ fi
 
 step "Checking what LoopX Workbench needs"
 command -v git >/dev/null 2>&1 || die "git is not installed."
-command -v node >/dev/null 2>&1 || die "Node.js 24.21.0 or newer is needed and none is installed. See https://nodejs.org/en/download (or use nvm), then run this again."
-node -e '
-  const [major, minor] = process.versions.node.split(".").map(Number);
-  process.exit(((major === 24 && minor >= 21) || major > 24) ? 0 : 1);
-' || die "Node.js 24.21.0 or newer is needed; this is $(node -v). Update it (https://nodejs.org/en/download or nvm), then run this again."
+command -v node >/dev/null 2>&1 || die "Node.js 22 or newer is needed and none is installed. See https://nodejs.org/en/download (or use nvm), then run this again."
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+[ "$NODE_MAJOR" -ge 22 ] || die "Node.js 22 or newer is needed; this is $(node -v). Update it (https://nodejs.org/en/download or nvm), then run this again."
 command -v npm >/dev/null 2>&1 || die "npm is not installed (it comes with Node.js)."
 say "git, Node.js $(node -v) and npm are here."
 
