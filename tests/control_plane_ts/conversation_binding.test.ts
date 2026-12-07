@@ -2257,4 +2257,101 @@ test("antigravity steward pre-dispatch active-cascade resume_failed after manage
   assert.equal(planBoundConversationRequest({...packet,
     context_recovery: {...packet.context_recovery,
       preparation_observation: {...proof, events: [proof.events[0], proof.events[1], proof.events[2], proof.events[4]]}}}).recovery_candidate, true);
+  // Attachments, later equivalent input, or exhausted 3-attempt lineage disqualify auto-recovery.
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery, attachments_present: true}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery,
+      failed_turn: {...failed, attachments: [{id: "img-1", mime_type: "image/png"}]}}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery, later_equivalent_input_present: true}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    request: {
+      ...packet.request,
+      context_recovery: {
+        version: 23,
+        failed_turn_id: "older-failed",
+        preparation_attempt: 3,
+        client_turn_id: `external-${ref}-recovery-23-preparation-3`,
+      },
+    },
+    context_recovery: {
+      ...packet.context_recovery,
+      failed_turn: {...failed, client_turn_id: `external-${ref}-recovery-23-preparation-3`},
+    },
+  }).recovery_candidate, false);
+});
+
+test("reconcile_steward_executor adopts flexible machine primary endpoint for idle owner steward", () => {
+  const codexBinding = {...row, context_kind: "steward", grant: "portfolio_read", goal_ids: [], executor_endpoint_id: "codex"};
+  const configured = planConversationBinding({...request, binding: codexBinding}).state;
+  const source = {source_ref: "e".repeat(24), sender_ref: row.operator_ref, private_human_message: true};
+  const resolved = resolveBoundConversation({
+    current: configured, binding_id: row.binding_id, observation, available_projects: [project], ...source,
+  });
+  const rev = `sha256:${"a".repeat(64)}`;
+  const defaults = {
+    schema_version: "steward_executor_effective_defaults_v0",
+    status: "ready",
+    source: "machine_configuration",
+    configuration_revision: rev,
+    executor_endpoint: "antigravity",
+    executor_model: "gemini-4-carbon-high",
+    executor_reasoning_effort: "high",
+    selection_policy: "flexible",
+    eligible_endpoints: ["antigravity", "codex"],
+  };
+  const allocation = {
+    schema_version: "manager_executor_allocation_v0",
+    selection_policy: "flexible",
+    allocation_reason: "flexible_primary_available",
+    executor_endpoint: "antigravity",
+    configured_endpoint: "antigravity",
+    eligible_endpoints: ["antigravity", "codex"],
+    configuration_revision: rev,
+    available: true,
+    model: "gemini-4-carbon-high",
+    reasoning_effort: "high",
+  };
+  const session = {
+    session_id: "original",
+    goal_id: "loopx-manager",
+    agent_id: "antigravity",
+    executor_endpoint_id: "antigravity",
+    agent_model_id: "gemini-4-carbon-high",
+    agent_reasoning_effort: "high",
+    session_mode: "managed_runtime",
+    status: "ready",
+    active_turn_id: null,
+    channel_id: resolved.channel_id,
+    steward_context: resolved.context,
+    manager_executor_allocation: allocation,
+  };
+  const reconciled = planConversationBinding({
+    current: configured,
+    expected_revision: configured.revision,
+    operation: "reconcile_steward_executor",
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [project],
+    available_goal_ids: [],
+    machine_defaults: defaults,
+    session,
+    queue_empty: true,
+  });
+  assert.equal(reconciled.changed, true);
+  assert.equal(reconciled.state.bindings[0].executor_endpoint_id, "antigravity");
+
+  assert.throws(() => planConversationBinding({
+    current: configured,
+    expected_revision: configured.revision,
+    operation: "reconcile_steward_executor",
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [project],
+    available_goal_ids: [],
+    machine_defaults: defaults,
+    session: {...session, active_turn_id: "busy-turn"},
+    queue_empty: true,
+  }), /reconciliation requires the idle original steward/);
 });

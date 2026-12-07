@@ -24,15 +24,17 @@ export function readReferences(value: unknown): ContextReference[] {
 }
 
 export function withReferences(references: ContextReference[], body: string): string {
-  return references.length ? `<loochat-references>\n${JSON.stringify(references)}\n</loochat-references>\n\n${body.trim()}`.trim() : body.trim();
+  return references.length ? `<loopx-context kind="references">\n${JSON.stringify(references)}\n</loopx-context>\n\n${body.trim()}`.trim() : body.trim();
 }
+
+const REFERENCES_WIRE = /(?:^|\n\n)(?:<loopx-context kind="references">\n([^\n]*)\n<\/loopx-context>|<(?:loochat|calli)-references>\n([^\n]*)\n<\/(?:loochat|calli)-references>)(?=\n\n|$)/g;
 
 /** Metadata can precede or follow notes in old displays; leave the note blocks unchanged. */
 export function splitReferences(text: string): { references: ContextReference[]; body: string } {
   let references: ContextReference[] = [];
-  const body = text.replace(/(?:^|\n\n)<(?:loochat|calli)-references>\n([^\n]*)\n<\/(?:loochat|calli)-references>(?=\n\n|$)/g, (block, data: string) => {
+  const body = text.replace(REFERENCES_WIRE, (block, nextData: string | undefined, legacyData: string | undefined) => {
     try {
-      const parsed = readReferences(JSON.parse(data));
+      const parsed = readReferences(JSON.parse(nextData ?? legacyData ?? ''));
       if (!parsed.length) return block;
       references = mergeReferences(references, parsed);
       return '';
@@ -111,8 +113,8 @@ export function attachFallbackReference(text: string, reference?: ContextReferen
 
 /** Compact queue/search labels never expose the metadata wire format. */
 export function referencePreview(text: string): string {
-  return text.replace(/(?:^|\n\n)<(?:loochat|calli)-references>\n([^\n]*)\n<\/(?:loochat|calli)-references>(?=\n\n|$)/g, (_, data: string) => {
-    try { return readReferences(JSON.parse(data)).map(r => r.title).join(' · '); }
+  return text.replace(REFERENCES_WIRE, (_, nextData: string | undefined, legacyData: string | undefined) => {
+    try { return readReferences(JSON.parse(nextData ?? legacyData ?? '')).map(r => r.title).join(' · '); }
     catch { return ''; }
   }).replace(/\n\n/g, '\n');
 }

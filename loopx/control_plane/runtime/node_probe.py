@@ -15,8 +15,14 @@ import sys
 from dataclasses import dataclass
 from enum import StrEnum
 
-MINIMUM_NODE_VERSION = (22, 22, 3)
+MINIMUM_NODE_VERSION = (24, 21, 0)
 MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in MINIMUM_NODE_VERSION)
+# Compatibility aliases kept for callers referencing the legacy split names;
+# LoopX enforces one unified Node 24 baseline across Effect, OAR, Workbench, and Desktop.
+EFFECT_MIN_NODE = MINIMUM_NODE_VERSION
+EFFECT_MIN_NODE_TEXT = MINIMUM_NODE_VERSION_TEXT
+OAR_MIN_NODE = MINIMUM_NODE_VERSION
+OAR_MIN_NODE_TEXT = MINIMUM_NODE_VERSION_TEXT
 STARTUP_READY_TIMEOUT_SECONDS = 15.0
 _LINUX_X86_MACHINES = frozenset({"x86_64", "amd64"})
 _LINUX_X86_TYPESCRIPT_V8_FLAGS = (
@@ -29,7 +35,32 @@ HOST_PERMISSION_RECOMMENDATION = (
     "local runtime access; do not enable optional capabilities, replace "
     "authority or spend until the guard succeeds"
 )
-_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(.*?))?(?:\+.*)?$")
+_VERSION_RE = re.compile(
+    r"^v?([0-9]{1,15})\.([0-9]{1,15})\.([0-9]{1,15})"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$",
+    re.ASCII,
+)
+
+
+def _parse_node_version(version_text: str) -> tuple[tuple[int, int, int], str | None] | None:
+    match = _VERSION_RE.fullmatch(version_text.strip(" \t\r\n"))
+    if match is None:
+        return None
+    version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    return version, match.group(4)
+
+
+def _meets_minimum_version(version: tuple[int, int, int], prerelease: str | None) -> bool:
+    return version > MINIMUM_NODE_VERSION or (
+        version == MINIMUM_NODE_VERSION and prerelease is None
+    )
+
+
+def is_supported_node_version(version_text: str) -> bool:
+    """Return whether a version string satisfies ``MINIMUM_NODE_VERSION`` under SemVer precedence."""
+    parsed = _parse_node_version(version_text)
+    return parsed is not None and _meets_minimum_version(*parsed)
 
 
 class NodeProbeOutcome(StrEnum):
@@ -48,8 +79,10 @@ class NodeProbeOutcome(StrEnum):
 _FAILURES = {
     NodeProbeOutcome.MISSING: (
         "node_unavailable",
-        f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH "
-        "or in the current Python environment's scripts directory",
+        (
+            f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH "
+            "or in the current Python environment's scripts directory"
+        ),
     ),
     NodeProbeOutcome.UNSUPPORTED: (
         "node_unavailable", f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer",
@@ -156,19 +189,24 @@ def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
         return NodeProbe(NodeProbeOutcome.LAUNCH_FAILED, executable)
     if completed.returncode != 0:
         return NodeProbe(NodeProbeOutcome.EXIT_FAILED, executable)
-    match = _VERSION_RE.fullmatch(completed.stdout.strip())
-    if match is None:
+    parsed = _parse_node_version(completed.stdout)
+    if parsed is None:
         return NodeProbe(NodeProbeOutcome.INVALID_VERSION, executable)
-    version = tuple(int(part) for part in match.groups()[:3])
-    prerelease = match.group(4)
-    below_minimum = version < MINIMUM_NODE_VERSION or (
-        version == MINIMUM_NODE_VERSION and prerelease is not None
+    version, prerelease = parsed
+    outcome = (
+        NodeProbeOutcome.READY
+        if _meets_minimum_version(version, prerelease)
+        else NodeProbeOutcome.UNSUPPORTED
     )
-    outcome = NodeProbeOutcome.UNSUPPORTED if below_minimum else NodeProbeOutcome.READY
     version_text = ".".join(str(part) for part in version)
     if prerelease is not None:
         version_text += f"-{prerelease}"
     return NodeProbe(outcome, executable, version_text)
+
+
+def probe_oar_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
+    """Compatibility alias for ``probe_node`` on the unified Node 24 floor."""
+    return probe_node(timeout=timeout)
 
 
 def node_typescript_flags(

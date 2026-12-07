@@ -596,6 +596,10 @@ affected Lark surfaces share the same owner without Lark-specific wire
 protocols, while live correction, remote exactly-once, takeover, observer
 quality and intervention retain their dedicated RFC owners.
 
+- **Cross-machine release invariant consolidation:** Executable release checks across File and SQLite backends (`tests/control_plane/test_verify_tree_release_invariants.py`) are consolidated alongside existing Lean 4 proofs (`regression/`) and bounded host-lease/turn-recovery models (`tests/models/`); see [the VerifyTree consolidation checkpoint ledger](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.md) for exact baselines and retained M2/M3 open items.
+- **Multi-agent replan liveness and execution readiness:** Presentation-budget-independent deferred-resume fairness, peer-lane isolation for unclaimed cross-peer blocked successors, the Vision ACK anti-spin vs. liveness rewrite contract, and executor plan-entitlement readiness are pinned in [the multi-agent replan liveness VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-multi-agent-replan-liveness-verify-tree.md) and enforced on real File + SQLite backends in `tests/control_plane/test_verify_tree_release_invariants.py`.
+- **Steward token efficiency and context continuity (`S1`–`S6`):** Lossless multi-section private-capture offload (`agents[*].todos`, `deliveries`, `goal_lifecycle`, `bound_steward.managed_steward.monitors`, `current_todos`, `attention`, `recent_delivery_history`), commit-after-completion semantic delta delivery with cascade-rollover re-framing, source binding (`manager_input_matches`), `not_read` authority honesty, primed boilerplate elimination without Turn-1 clause loss, and behavior-gated token-efficiency ratchets are pinned in [the Steward token efficiency VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-steward-token-efficiency-verify-tree.md) and enforced in `tests/verify_tree/test_steward_token_efficiency_verify_tree.py`.
+
 ## 12. Open decisions
 
 1. **Smallest sufficient M2 exploration bounds:** Domain and testing maintainers
@@ -609,3 +613,11 @@ quality and intervention retain their dedicated RFC owners.
 3. **External-domain proxy calibration:** Define the minimum held-out sample
    size and rank-agreement floor for keeping cheap proxy verifiers active in
    non-LoopX domains.
+
+## Appendix A: Execution ledger
+
+Source checkpoints and subsequent delivery evidence live in
+[`ledger/verify-tree-v0/`](ledger/verify-tree-v0/).
+The directory is the index. Keep historical entries append-only and refine
+the current normative plan here rather than treating a dated checkpoint as a
+permanent execution queue.

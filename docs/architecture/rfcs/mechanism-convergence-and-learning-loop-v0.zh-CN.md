@@ -669,8 +669,16 @@ Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI �
 [原生双角色预览](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
 已接入 C1 内置 Codex 入口。两个角色沿用原 Turn 日志和 Host 尝试绑定，可按原作用域读回。
 独立校验、回执与扣额沿用原 Turn，失败或状态不明时保留原生观察供核对。CLI 接续候选已在
-有原始权威创建回执的 Goal 上验证新准入 Turn 复用原会话对。失去尝试后的自动重连、
-Workbench 安装版接入和完整成本对照仍待验证。
+有原始权威创建回执的 Goal 上验证新准入 Turn 复用原会话对。Workbench 本地构建安装同版
+Core 和 Workspace wheel 后，已在 File 和 SQLite 上接回原生 Controller。
+[C1 产品回归](controller-executor-unified-contract-v0.zh-CN.md#9-验证与验收)中，
+操作者在原 Worker 返回前提交五条补充。daemon 重启后仍按原顺序读回，后续 Controller
+决策采用补充要求，独立校验器验收了修订产物。失去尝试后的自动重连、发行版采用和完整成本对照
+仍待验证。
+
+Core 实装回归也能在 Controller 回应仍等待时读到原 Worker 返回。两种本地后端都先记录
+返回，再完成已接收的补充并评估原产物。这一轮验收操作者直接交流的边界。Router 修订转达
+仍需能执行工作的 Goal 配置和既有精确来源权限。目前精确 Source Session 配置只支持生命周期操作。
 
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)

@@ -15,6 +15,7 @@ import tempfile
 from typing import Any, Protocol
 
 from . import __version__
+from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .paths import _is_redirected_path, select_default_runtime_root
 from .presentation.markdown import markdown_scalar
 from .registry import registry_goals
@@ -141,12 +142,14 @@ def _discover_targets(
     missing: list[dict[str, Any]] = []
     warnings: list[str] = []
     seen_sources: dict[str, str | None] = {}
-    exclude_roots = [_resolved(output_dir)]
+    exclude_roots = [_resolved(output_dir), *OperationDeliveryJournal(runtime_root).retained_roots()]
 
     def add(key: str, source_path: Path, archive_path: str) -> str | None:
         source_key = str(_resolved(source_path))
         if source_key in seen_sources:
             return seen_sources[source_key]
+        if key.startswith("registry_runtime:"):
+            exclude_roots.extend(OperationDeliveryJournal(source_path).retained_roots())
         found, absent, target_warnings = _target(
             key=key,
             source_path=source_path.expanduser(),
@@ -380,6 +383,10 @@ def _discover_targets(
                     "reason": "no loopx-* skills found",
                 }
             )
+    for target in targets:
+        source = _resolved(Path(target["source_path"]))
+        if any(journal.exists() and journal.is_relative_to(source) for journal in exclude_roots[2:]):
+            target["stats"], _ = _path_stats(source, exclude_roots)
     discovery = {
         "enabled": include_registry_projects,
         "global_registry": str(global_registry),
@@ -811,7 +818,13 @@ def execute_state_backup_plan(payload: dict[str, Any]) -> dict[str, Any]:
         if os.path.lexists(path):
             raise _backup_name_conflict(path)
     output_dir.mkdir(parents=True, exist_ok=True)
-    exclude_roots = [_resolved(output_dir)]
+    exclude_roots = [_resolved(output_dir), *OperationDeliveryJournal(Path(payload["runtime_root"])).retained_roots()]
+    exclude_roots.extend(
+        journal
+        for item in included
+        if isinstance(item, dict) and str(item.get("key", "")).startswith("registry_runtime:")
+        for journal in OperationDeliveryJournal(Path(item["source_path"])).retained_roots()
+    )
     updated = dict(payload)
     updated["dry_run"] = False
     updated["execute_requested"] = True

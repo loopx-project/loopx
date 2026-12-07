@@ -6,6 +6,7 @@ The service probes only the explicitly configured temporary executables.
 import json
 import os
 import runpy
+import shutil
 import signal
 import socket
 import sys
@@ -16,6 +17,19 @@ root = Path(sys.argv[1]).resolve()
 home = root / "home"
 home.mkdir(parents=True, exist_ok=True)
 os.environ["HOME"] = str(home)
+if os.name != "nt":
+    # Isolate ambient PATH entries (such as npm's node_modules/.bin/pi or
+    # host-installed agent CLIs) while keeping the host's Node/shell tools
+    # needed by the LoopX TypeScript control-plane runtime.
+    runtime_bins = root / "runtime-bin"
+    runtime_bins.mkdir(parents=True, exist_ok=True)
+    for tool in ("node", "env", "sh", "git"):
+        resolved = shutil.which(tool)
+        if resolved:
+            target = runtime_bins / tool
+            if not target.exists():
+                target.symlink_to(resolved)
+    os.environ["PATH"] = str(runtime_bins)
 tempfile.tempdir = str(root)
 for variable in ("TMPDIR", "TEMP", "TMP"):
     os.environ[variable] = str(root)

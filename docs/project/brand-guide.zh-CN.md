@@ -53,7 +53,9 @@ LoopX 运行在 agent harness 之上。harness 或应用继续执行工作；Loo
 ## 4. Logo 与图形素材
 
 仓库当前的公开素材在 [`docs/assets/`](../assets/)，包括
-[`loopx-logo.png`](../assets/loopx-logo.png)、social preview 和 control-plane 图表。
+[`loopx-logo.svg`](../assets/loopx-logo.svg)、[`loopx-logo.png`](../assets/loopx-logo.png)、
+social preview（[`loopx-social-preview.png`](../assets/loopx-social-preview.png)）和
+control-plane 图表。
 
 展示标识或截图时：
 

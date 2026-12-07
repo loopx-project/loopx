@@ -106,6 +106,13 @@ def build_merge_readiness(
     elif merge_state == "BLOCKED" and wait_for_ci and not author_owned_fallback:
         blockers.append("repository_merge_state_blocked")
 
+    pr_body_visual_evidence = _mapping(item.get("pr_body_visual_evidence"))
+    if (
+        pr_body_visual_evidence.get("required") is True
+        and _text(pr_body_visual_evidence.get("status")) == "missing"
+    ):
+        blockers.append("missing_ui_visual_evidence_in_pr_body")
+
     blockers = list(dict.fromkeys(blockers))
     admin_bypass_overrides_this_gate = not any(
         blocker not in _ADMIN_BYPASS_OVERRIDABLE_BLOCKERS for blocker in blockers
@@ -132,6 +139,11 @@ def build_merge_readiness(
         "review_conclusion": dict(conclusion),
         "checks": dict(checks),
         "review_threads": dict(review_threads),
+        **(
+            {"pr_body_visual_evidence": dict(pr_body_visual_evidence)}
+            if pr_body_visual_evidence
+            else {}
+        ),
         "author_owned_commented_approval": author_owned_fallback,
         "admin_bypass_required": bool(
             (merge_state == "BEHIND" and mergeability == "MERGEABLE")

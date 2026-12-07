@@ -18,6 +18,7 @@ import { withReportScheduleTimezone } from "./periodic-report-schedule-field";
 import {PeriodicReportSessionField} from "./periodic-report-session-field";
 import { localizeCapability, localizedCapabilityFieldCopy } from "./capability-localization";
 import { orderCapabilitiesForPresentation, canEditCapability, CapabilityCatalogNavigation, CapabilityConfigurationSummary, CapabilityDetailHeader, CapabilityEditorStatus, CapabilityConfigurationHelp } from "./capability-workbench";
+import { LarkMaterialLookup } from "./lark-material-lookup";
 import { GoalAutoNotifyToggle } from "./notification-settings-panel";
 import { DecisionContextWorkbench } from "./decision-context-workbench";
 import { rewardMemoryBindingStatus, rewardMemoryScopeDraft, rewardMemoryWriteValue } from "./reward-memory-settings";
@@ -28,6 +29,7 @@ type CapabilityCatalogProps = Readonly<{
   callbacks: PersonalWorkspaceCallbacks;
   catalog: CapabilityConfigurationCatalog;
   goalId: string;
+  registeredAgentIds: readonly string[];
   loading: boolean;
   readbackLoading: boolean;
   onApplied: () => Promise<void>;
@@ -297,7 +299,7 @@ function CapabilityMutationFeedback({ mutationError, onApplied, partialWrite, re
   );
 }
 
-function CapabilityCatalog({ callbacks, catalog, goalId, loading, readbackLoading, notification, onApplied, onNotificationChanged }: CapabilityCatalogProps) {
+function CapabilityCatalog({ callbacks, catalog, goalId, registeredAgentIds, loading, readbackLoading, notification, onApplied, onNotificationChanged }: CapabilityCatalogProps) {
   const { locale, t } = useWorkspaceI18n();
   const orderedCapabilities = useMemo(
     () => orderCapabilitiesForPresentation(
@@ -433,6 +435,10 @@ function CapabilityCatalog({ callbacks, catalog, goalId, loading, readbackLoadin
           </section>
         ) : null}
 
+        {selected.capability_id === "lark_event_inbox" && selected.current?.enabled === true && !loading ? (
+          <LarkMaterialLookup key={goalId} goalId={goalId} agents={registeredAgentIds} />
+        ) : null}
+
         {editorAvailable ? <>
           {editorMode === "json" || !localizedSelected.configuration_editor.fields.some((field) => field.key === "enabled" && field.input_kind === "boolean") || (selected.capability_id === "reward_memory" && !draft.agent_id) ? (
             <div className="personal-capability-editor-mode">
@@ -524,9 +530,10 @@ function CapabilityCatalog({ callbacks, catalog, goalId, loading, readbackLoadin
   );
 }
 
-export function GoalCapabilitySettings({ callbacks, goalId, notification, onChanged }: Readonly<{
+export function GoalCapabilitySettings({ callbacks, goalId, registeredAgentIds = [], notification, onChanged }: Readonly<{
   callbacks: PersonalWorkspaceCallbacks;
   goalId?: string | null;
+  registeredAgentIds?: readonly string[];
   notification?: WorkspaceGoalNotification;
   onChanged: () => void;
 }>) {
@@ -572,6 +579,7 @@ export function GoalCapabilitySettings({ callbacks, goalId, notification, onChan
       <CapabilityCatalog
         callbacks={callbacks}
         catalog={inspection.capability_catalog}
+        registeredAgentIds={registeredAgentIds}
         goalId={goalId}
         loading={loading || Boolean(error)}
         readbackLoading={loading}

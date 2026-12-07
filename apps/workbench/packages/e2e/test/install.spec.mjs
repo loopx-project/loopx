@@ -18,8 +18,8 @@ const git = (cwd, ...args) => {
   return r.stdout.trim();
 };
 
-function fixture(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-install-'));
+function fixture(t, overrides = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-install-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, 'home');
   const state = join(dir, 'state');
@@ -29,29 +29,32 @@ function fixture(t) {
   copyFileSync(join(fakes, 'restart.sh'), join(source, 'apps/workbench/scripts/restart.sh'));
   writeFileSync(join(source, 'apps/workbench/package.json'), '{}');
   writeFileSync(join(source, 'apps/workbench/revision.txt'), 'first');
+  mkdirSync(join(source, 'loopx/control_plane/presentation'), { recursive: true });
+  writeFileSync(join(source, 'loopx/control_plane/presentation/explore_history.ts'), 'export {};');
   mkdirSync(join(source, 'unrelated'));
   writeFileSync(join(source, 'unrelated/keep.txt'), 'not part of Workbench');
   git(source, 'init', '-q', '-b', 'main');
   git(source, '-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.');
-  git(source, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'loochat');
+  git(source, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'loopx-workbench');
   const env = {
     PATH: `${fakes}:${process.env.PATH}`, HOME: home, USER: process.env.USER ?? 'user', SHELL: '/bin/bash',
-    LOOCHAT_REPO: `file://${source}`, LOOCHAT_FAKE_STATE: state, LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:18792',
+    LOOPX_WORKBENCH_REPO: `file://${source}`, LOOPX_WORKBENCH_FAKE_STATE: state, LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://127.0.0.1:18792',
+    ...overrides,
   };
   const run = (...args) => spawnSync('bash', [join(repo, 'install.sh'), ...args], { env, encoding: 'utf8' });
   const read = (name) => existsSync(join(state, name)) ? readFileSync(join(state, name), 'utf8') : '';
   const paths = {
-    checkout: join(home, '.local/share/loochat'),
-    app: join(home, '.local/share/loochat/apps/workbench'),
-    data: join(home, '.local/state/loochat/data'),
-    env: join(home, '.config/loochat/.env'),
-    unit: join(home, '.config/systemd/user/loochat.service'),
+    checkout: join(home, '.local/share/loopx-workbench'),
+    app: join(home, '.local/share/loopx-workbench/apps/workbench'),
+    data: join(home, '.local/state/loopx-workbench/data'),
+    env: join(home, '.config/loopx-workbench/.env'),
+    unit: join(home, '.config/systemd/user/loopx-workbench.service'),
   };
-  const runRef = (ref, ...args) => spawnSync('bash', [join(repo, 'install.sh'), ...args], { env: { ...env, LOOCHAT_REF: ref }, encoding: 'utf8' });
+  const runRef = (ref, ...args) => spawnSync('bash', [join(repo, 'install.sh'), ...args], { env: { ...env, LOOPX_WORKBENCH_REF: ref }, encoding: 'utf8' });
   return { run, runRef, source, read, state, home, paths };
 }
 
-const token = (file) => readFileSync(file, 'utf8').match(/^LOOCHAT_TOKEN=(.*)$/m)?.[1];
+const token = (file) => readFileSync(file, 'utf8').match(/^LOOPX_WORKBENCH_TOKEN=(.*)$/m)?.[1];
 
 test('a first install builds, writes the settings, starts the service and prints address and token', (t) => {
   for (const ports of ['empty', 'unavailable', 'occupied']) {
@@ -61,19 +64,20 @@ test('a first install builds, writes the settings, starts the service and prints
     assert.equal(r.status, 0, r.stdout + r.stderr);
     const env = readFileSync(paths.env, 'utf8');
     assert.match(token(paths.env), /^[0-9a-f]{48}$/);
-    assert.match(env, new RegExp(`^LOOCHAT_DATA_DIR=${home}/.local/state/loochat/data$`, 'm'));
-    assert.match(env, new RegExp(`^LOOCHAT_WORKDIRS=${home}$`, 'm'));
-    assert.deepEqual(read('npm.log').trim().split('\n'), ['install --no-audit --no-fund', 'run build']);
+    assert.match(env, new RegExp(`^LOOPX_WORKBENCH_DATA_DIR=${home}/.local/state/loopx-workbench/data$`, 'm'));
+    assert.ok(env.split('\n').includes(`LOOPX_WORKBENCH_WORKDIRS=${join(paths.data, 'projects')}`));
+    assert.ok(existsSync(join(paths.data, 'projects')));
+    assert.deepEqual(read('npm.log').trim().split('\n'), ['install --no-save --no-audit --no-fund', 'run build']);
     assert.match(readFileSync(paths.unit, 'utf8'), new RegExp(`^WorkingDirectory=${paths.app}$`, 'm'));
-    assert.match(read('systemctl.log'), /restart loochat/);
-    assert.match(r.stdout, /LooChat is running: http:\/\/127\.0\.0\.1:8787\//);
+    assert.match(read('systemctl.log'), /restart loopx-workbench/);
+    assert.match(r.stdout, /LoopX Workbench is running: http:\/\/127\.0\.0\.1:8787\//);
     assert.match(r.stdout, new RegExp(`Token: ${token(paths.env)}`));
     const revision = git(source, 'rev-parse', 'HEAD');
     assert.match(revision, /^[a-f0-9]{40}$/);
     assert.ok(r.stdout.includes(`Installed Workbench revision: ${revision}`));
     assert.ok(r.stdout.includes(`Workbench directory: ${paths.app}`));
     assert.equal(git(paths.checkout, 'rev-parse', 'HEAD'), revision);
-    assert.equal(git(paths.checkout, 'sparse-checkout', 'list'), 'apps/workbench');
+    assert.ok(existsSync(join(paths.checkout, 'loopx/control_plane/presentation/explore_history.ts')));
     assert.equal(existsSync(join(paths.app, 'packages/daemon/dist')), true);
     assert.equal(existsSync(join(paths.checkout, 'packages/daemon/dist')), false);
     assert.equal(existsSync(join(paths.checkout, 'unrelated')), false);
@@ -81,20 +85,24 @@ test('a first install builds, writes the settings, starts the service and prints
     assert.match(read('loginctl.log'), /show-user .* -p Linger --value/);
     if (ports === 'occupied') assert.match(r.stdout, /Port 8787 is held by another process \(PID 12345\)/);
     else assert.doesNotMatch(r.stdout, /Port 8787 is held/);
-    assert.doesNotMatch(r.stdout, /To start LooChat:/);
+    assert.doesNotMatch(r.stdout, /To start LoopX Workbench:/);
   }
   const failed = fixture(t);
   writeFileSync(join(failed.state, 'restart-fails'), '');
   const result = failed.run();
   assert.notEqual(result.status, 0, result.stdout + result.stderr);
-  assert.match(failed.read('systemctl.log'), /restart loochat/);
-  assert.doesNotMatch(result.stdout, /LooChat is running:|To start LooChat:/);
+  assert.match(failed.read('systemctl.log'), /restart loopx-workbench/);
+  assert.doesNotMatch(result.stdout, /LoopX Workbench is running:|To start LoopX Workbench:/);
 });
 
 test('running it again updates in place: same token, and the restart waits for idle threads', (t) => {
   const { run, read, state, paths } = fixture(t);
   assert.equal(run().status, 0);
   const first = token(paths.env);
+  // Earlier installers checked out only the app. Rerunning must restore its shared build source.
+  git(paths.checkout, 'sparse-checkout', 'set', 'apps/workbench');
+  const shared = join(paths.checkout, 'loopx/control_plane/presentation/explore_history.ts');
+  assert.equal(existsSync(shared), false);
   const settings = readFileSync(paths.env, 'utf8');
   mkdirSync(paths.data, { recursive: true });
   const data = join(paths.data, 'saved-thread.json');
@@ -102,6 +110,7 @@ test('running it again updates in place: same token, and the restart waits for i
   const r = run();
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(token(paths.env), first);
+  assert.equal(existsSync(shared), true);
   assert.equal(readFileSync(paths.env, 'utf8'), settings);
   assert.equal(readFileSync(data, 'utf8'), '{"text":"keep this thread"}');
   assert.match(r.stdout, /Already there; kept as it is/);
@@ -109,13 +118,27 @@ test('running it again updates in place: same token, and the restart waits for i
   writeFileSync(join(state, 'restart-fails'), '');
   const failed = run();
   assert.notEqual(failed.status, 0, failed.stdout + failed.stderr);
-  assert.doesNotMatch(failed.stdout, /LooChat is running:|To start LooChat:/);
+  assert.doesNotMatch(failed.stdout, /LoopX Workbench is running:|To start LoopX Workbench:/);
+});
+
+test('fresh install honors explicitly selected workspaces (canonical and legacy env)', (t) => {
+  const { run, paths } = fixture(t, { LOOPX_WORKBENCH_WORKDIRS: '/projects/one,/projects/two' });
+  const result = run('--no-service');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(readFileSync(paths.env, 'utf8').split('\n').includes('LOOPX_WORKBENCH_WORKDIRS=/projects/one,/projects/two'));
+  assert.equal(existsSync(join(paths.data, 'projects')), false);
+
+  const legacy = fixture(t, { LOOCHAT_WORKDIRS: '/legacy/one,/legacy/two' });
+  const legacyResult = legacy.run('--no-service');
+  assert.equal(legacyResult.status, 0, legacyResult.stdout + legacyResult.stderr);
+  assert.ok(readFileSync(legacy.paths.env, 'utf8').split('\n').includes('LOOPX_WORKBENCH_WORKDIRS=/legacy/one,/legacy/two'));
+  assert.equal(existsSync(join(legacy.paths.data, 'projects')), false);
 });
 
 test('setup preserves current and historical tokens without appending a second current key', t => {
   const { run, paths } = fixture(t);
   assert.equal(run().status, 0);
-  for (const key of ['LOOCHAT_TOKEN', 'CALLI_TOKEN', 'RAH_TOKEN']) {
+  for (const key of ['LOOPX_WORKBENCH_TOKEN', 'LOOCHAT_TOKEN', 'CALLI_TOKEN', 'RAH_TOKEN']) {
     writeFileSync(paths.env, `${key}=fixture-existing-token\n`);
     const result = spawnSync(process.execPath, [join(paths.app, 'scripts/setup.mjs'), '--quiet', '--env', paths.env], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -145,12 +168,12 @@ test('a dry run changes nothing', (t) => {
 test('a service that runs another checkout is left alone', (t) => {
   const { run, paths } = fixture(t);
   mkdirSync(dirname(paths.unit), { recursive: true });
-  writeFileSync(paths.unit, '[Service]\nWorkingDirectory=/elsewhere/loochat\n');
+  writeFileSync(paths.unit, '[Service]\nWorkingDirectory=/elsewhere/loopx-workbench\n');
   const r = run();
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /already runs \/elsewhere\/loochat; it was not changed/);
-  assert.match(readFileSync(paths.unit, 'utf8'), /WorkingDirectory=\/elsewhere\/loochat/);
-  assert.match(r.stdout, /To start LooChat:/);
+  assert.match(r.stdout, /already runs \/elsewhere\/loopx-workbench; it was not changed/);
+  assert.match(readFileSync(paths.unit, 'utf8'), /WorkingDirectory=\/elsewhere\/loopx-workbench/);
+  assert.match(r.stdout, /To start LoopX Workbench:/);
 });
 
 test('without systemd it says how to start by hand', (t) => {
@@ -159,7 +182,7 @@ test('without systemd it says how to start by hand', (t) => {
   const r = run();
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /No systemd user session/);
-  assert.match(r.stdout, /LOOCHAT_ENV_FILE=.*npm start -w @loopx\/loochat/);
+  assert.match(r.stdout, /LOOPX_WORKBENCH_ENV_FILE=.*npm start -w @loopx\/workbench-daemon/);
 });
 
 test('a failed dependency install names the build tools to get', (t) => {
@@ -244,5 +267,5 @@ test('--no-service builds and prints a usable command without registering a serv
   assert.equal(read('systemctl.log'), '');
   assert.equal(existsSync(paths.unit), false);
   assert.equal(existsSync(join(paths.app, 'packages/daemon/dist')), true);
-  assert.ok(result.stdout.includes(`cd ${paths.app} && LOOCHAT_ENV_FILE=${paths.env} npm start -w @loopx/loochat`));
+  assert.ok(result.stdout.includes(`cd ${paths.app} && LOOPX_WORKBENCH_ENV_FILE=${paths.env} npm start -w @loopx/workbench-daemon`));
 });

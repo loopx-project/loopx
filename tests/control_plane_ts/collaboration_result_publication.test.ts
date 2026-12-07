@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
-import { planCollaborationResult, collaborationResultDeliveryReady, collaborationResultText, resultAttachmentRefs } from "../../loopx/control_plane/collaboration/result_publication.ts";
+import { planCollaborationResult, collaborationResultDeliveryReady, collaborationResultText, resultAttachmentRefs, returnMessageId } from "../../loopx/control_plane/collaboration/result_publication.ts";
 
 const request = { request_id: "a".repeat(64), goal_id: "delivery", agent_id: "worker", source_id: "chat:original" };
 const initial = { ...request, phase: "conclusion", text: "Waiting for review.", decision: "adopt" };
@@ -32,6 +32,23 @@ test("new results use reader paragraphs while immutable legacy returns keep thei
   assert.equal(collaborationResultText(legacy), original);
   assert.throws(() => planCollaborationResult({...source,
     results: [observation("conclusion", {...value, return_format_version: 999})]}), /return format/);
+});
+
+test("provider identity follows the immutable result key and preserves unkeyed publications", () => {
+  const source = {...input, update_id: null, results: []};
+  const first = planCollaborationResult(source).value as JsonObject;
+  assert.equal(first.provider_delivery_id, returnMessageId(request.request_id, "conclusion"));
+  const historical = {...first};
+  delete historical.provider_delivery_id;
+  const original = observation("conclusion", historical);
+  assert.deepEqual(planCollaborationResult({...source, results: [original]}).value, historical);
+  const later = planCollaborationResult({...input, results: [original]});
+  const update = later.value as JsonObject;
+  assert.equal(update.provider_delivery_id, returnMessageId(request.request_id, String(later.result_key)));
+  assert.notEqual(update.provider_delivery_id, first.provider_delivery_id);
+  assert.throws(() => planCollaborationResult({...source, results: [
+    observation("conclusion", {...historical, provider_delivery_id: update.provider_delivery_id}),
+  ]}), /provider delivery identity conflict/);
 });
 
 for (const symbol of ["证", "😀"]) {

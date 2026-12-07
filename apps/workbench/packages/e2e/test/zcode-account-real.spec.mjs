@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
 
 // Opt-in: discover an installed CLI's signed-in account without sending a paid model request.
-test('real zcode account models are selectable on desktop and phone in both themes', { skip: !process.env.LOOCHAT_ZCODE_REAL_BIN, timeout: 60000 }, async () => {
+test('real zcode account models are selectable on desktop and phone in both themes', { skip: !process.env.LOOPX_WORKBENCH_ZCODE_REAL_BIN, timeout: 60000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loochat-zcode-account-ui-'));
   let daemon;
   let browser;
@@ -14,7 +14,7 @@ test('real zcode account models are selectable on desktop and phone in both them
     daemon = await startDaemon({
       ZCODE_DATA_BASE_DIR: process.env.ZCODE_DATA_BASE_DIR || homedir(),
       ZCODE_STORAGE_DIR: dir, ZCODE_SESSION_DB_PATH: join(dir, 'sessions.db'),
-      LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'zcode', adapter: 'zcode', command: [process.env.LOOCHAT_ZCODE_REAL_BIN] }] }),
+      LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'zcode', adapter: 'zcode', command: [process.env.LOOPX_WORKBENCH_ZCODE_REAL_BIN] }] }),
     });
     const models = await (await api(daemon, '/api/agents/zcode/models')).json();
     assert.ok(Array.isArray(models) && models.length > 0, 'The real account must expose native model options');
@@ -30,10 +30,10 @@ test('real zcode account models are selectable on desktop and phone in both them
         if (await switcher.count()) await switcher.click();
         for (const model of models) await page.getByRole('menuitemradio', { name: model.label, exact: true }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
-        if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-          await mkdir(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
+        if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+          await mkdir(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
           await page.waitForTimeout(300);
-          await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `zcode-account-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
+          await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `zcode-account-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
         }
         const chosen = models.at(-1);
         await page.getByRole('menuitemradio', { name: chosen.label, exact: true }).click();

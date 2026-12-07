@@ -1052,6 +1052,20 @@ def test_ark_sandbox_selfcheck_local_timeout_vs_suite_deadline_preserves_tier1_r
         _shutil.rmtree(tmp_codex_dir, ignore_errors=True)
 
 
+def _advance_clock_during_ark_preparation(monkeypatch, clock, seconds):
+    import benchmark.runtime.control_tax_microbench as ctm
+
+    install = ctm._install_instrumented_loopx_wrapper
+
+    def install_with_delay(*args, **kwargs):
+        result = install(*args, **kwargs)
+        clock["t"] += seconds
+        return result
+
+    # Local wrapper preparation runs before dispatch on both Linux and Darwin.
+    monkeypatch.setattr(ctm, "_install_instrumented_loopx_wrapper", install_with_delay)
+
+
 def test_successful_hook_late_return_and_predispatch_min_timeout_enforcement(monkeypatch):
     import subprocess as sp
 
@@ -1220,36 +1234,31 @@ def test_successful_hook_late_return_and_predispatch_min_timeout_enforcement(mon
             return resp
 
         ark_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=stub_ark_transport)
+        monkeypatch.setattr(ctm, "_verify_ark_os_write_sandbox", lambda **kw: "(allow default)")
         clock_1["t"] = 9500.0
-        monkeypatch.setattr(
-            ctm,
-            "_verify_ark_os_write_sandbox",
-            lambda **kw: (clock_1.__setitem__("t", clock_1["t"] + 2.80) or "(allow default)"),
-        )
-        ark_late_rep = run_tier1_suite(
-            scenarios=[SCENARIO_S4],
-            runners=[ark_runner],
-            per_case_timeout_seconds=45.0,
-            max_total_seconds=3.0,
-            clock=lambda: clock_1["t"],
-        )
+        with monkeypatch.context() as preparation:
+            _advance_clock_during_ark_preparation(preparation, clock_1, 2.80)
+            ark_late_rep = run_tier1_suite(
+                scenarios=[SCENARIO_S4],
+                runners=[ark_runner],
+                per_case_timeout_seconds=45.0,
+                max_total_seconds=3.0,
+                clock=lambda: clock_1["t"],
+            )
         assert ark_seen_timeouts == []
         assert ark_late_rep["budget_exhausted"] is True
         assert ark_late_rep["results"][0]["arms"]["plain_stop_hook_checklist"]["error_code"] == "suite_deadline_exhausted"
 
         clock_1["t"] = 9600.0
-        monkeypatch.setattr(
-            ctm,
-            "_verify_ark_os_write_sandbox",
-            lambda **kw: (clock_1.__setitem__("t", clock_1["t"] + 2.65) or "(allow default)"),
-        )
-        ark_tight_rep = run_tier1_suite(
-            scenarios=[SCENARIO_S2],
-            runners=[ark_runner],
-            per_case_timeout_seconds=45.0,
-            max_total_seconds=3.0,
-            clock=lambda: clock_1["t"],
-        )
+        with monkeypatch.context() as preparation:
+            _advance_clock_during_ark_preparation(preparation, clock_1, 2.65)
+            ark_tight_rep = run_tier1_suite(
+                scenarios=[SCENARIO_S2],
+                runners=[ark_runner],
+                per_case_timeout_seconds=45.0,
+                max_total_seconds=3.0,
+                clock=lambda: clock_1["t"],
+            )
         assert ark_seen_timeouts[0] == pytest.approx(0.10)
         assert ark_tight_rep["results"][0]["arms"]["unseeded_plain"]["status"] == "ok"
     finally:
@@ -1323,18 +1332,16 @@ def test_ark_first_post_suite_timeout_preserves_wake_receipt_vs_zero_post_skip(m
         # 1. Paired positive case: 3.0s suite, prep leaves 250ms -> real HTTP POST reaches loopback server,
         #    _direct_ark_transport raises provider_timeout at ~250ms -> Arm 1 MUST record wake_count=1,
         #    skipped_due_to_budget=False, work_wall_seconds >= 0.2, and unknown (unverified_rollout) usage!
-        monkeypatch.setattr(
-            ctm,
-            "_verify_ark_os_write_sandbox",
-            lambda **kw: (clock.__setitem__("t", clock["t"] + 2.75) or "(allow default)"),
-        )
-        post_timeout_rep = run_tier1_suite(
-            scenarios=[SCENARIO_S4],
-            runners=[ark_runner],
-            per_case_timeout_seconds=45.0,
-            max_total_seconds=3.0,
-            clock=lambda: clock["t"],
-        )
+        monkeypatch.setattr(ctm, "_verify_ark_os_write_sandbox", lambda **kw: "(allow default)")
+        with monkeypatch.context() as preparation:
+            _advance_clock_during_ark_preparation(preparation, clock, 2.75)
+            post_timeout_rep = run_tier1_suite(
+                scenarios=[SCENARIO_S4],
+                runners=[ark_runner],
+                per_case_timeout_seconds=45.0,
+                max_total_seconds=3.0,
+                clock=lambda: clock["t"],
+            )
         assert len(received_posts) == 1
         assert post_timeout_rep["budget_exhausted"] is True
         assert post_timeout_rep["passed"] is False
@@ -1359,18 +1366,15 @@ def test_ark_first_post_suite_timeout_preserves_wake_receipt_vs_zero_post_skip(m
         #    both arms report skipped_due_to_budget=True and wake_count=0!
         received_posts.clear()
         clock["t"] = 11000.0
-        monkeypatch.setattr(
-            ctm,
-            "_verify_ark_os_write_sandbox",
-            lambda **kw: (clock.__setitem__("t", clock["t"] + 3.05) or "(allow default)"),
-        )
-        zero_post_rep = run_tier1_suite(
-            scenarios=[SCENARIO_S4],
-            runners=[ark_runner],
-            per_case_timeout_seconds=45.0,
-            max_total_seconds=3.0,
-            clock=lambda: clock["t"],
-        )
+        with monkeypatch.context() as preparation:
+            _advance_clock_during_ark_preparation(preparation, clock, 3.05)
+            zero_post_rep = run_tier1_suite(
+                scenarios=[SCENARIO_S4],
+                runners=[ark_runner],
+                per_case_timeout_seconds=45.0,
+                max_total_seconds=3.0,
+                clock=lambda: clock["t"],
+            )
         assert received_posts == []
         zero_arms = zero_post_rep["results"][0]["arms"]
         assert zero_arms["plain_stop_hook_checklist"]["behavior"]["skipped_due_to_budget"] is True
@@ -1403,7 +1407,6 @@ def test_ark_first_post_suite_timeout_preserves_wake_receipt_vs_zero_post_skip(m
             raise DoubaoActorTransportError("timed out on step 2", error_code="provider_timeout")
 
         partial_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=partial_two_step_transport)
-        monkeypatch.setattr(ctm, "_verify_ark_os_write_sandbox", lambda **kw: "(allow default)")
         partial_rep = run_tier1_suite(
             scenarios=[SCENARIO_S4],
             runners=[partial_runner],

@@ -34,37 +34,68 @@ submit = checkpoint_fixture.submit
 _PHASE_HOST = r'''import json,os,re,sys,time
 from pathlib import Path
 args=sys.argv[1:]
-prompt=sys.stdin.read()
-request=json.loads(prompt.rsplit("Turn request:\n",1)[1])
-selected=request["turn_envelope"]["action"]["selected_todo"]
-text=request["turn_envelope"]["action"]["recommended_action"]
-phase=re.search(r"Phase (S[12])",text).group(1)
-inputs=json.loads(Path("retained-inputs.json").read_text())
-history=Path("native-history.jsonl")
-if phase=="S2":
-    assert "resume" in args and "retained-phase-session" in args,args
-    old=json.loads(history.read_text().splitlines()[0])
-    assert old["phase"]=="S1" and old["old_deadline"]<float(os.environ["FIXTURE_HOST_NOW"]),old
-    assert int(Path(os.environ["FIXTURE_PHASE_FILE"]).read_text())>float(os.environ["FIXTURE_HOST_NOW"])
-    assert "sum of squares" in text,text
-    value=sum(number*number for number in inputs)
-else:
-    assert "sum of retained inputs" in text,text
-    value=sum(inputs)
-artifact={"phase":phase,"inputs":inputs,"value":value,"consumed_todo_id":selected["todo_id"]}
-Path("probe-"+phase+".json").write_text(json.dumps(artifact)+"\n")
-with history.open("a") as stream:
-    stream.write(json.dumps({"phase":phase,"old_deadline":int(os.environ["FIXTURE_S1_DEADLINE"]),"value":value})+"\n")
-with Path("model-counts.jsonl").open("a") as stream:
-    stream.write(json.dumps({"phase":phase,"D":1,"P":1})+"\n")
-print(json.dumps({"type":"thread.started","thread_id":"retained-phase-session"}),flush=True)
-Path(args[args.index("--output-last-message")+1]).write_text(json.dumps({
-    "schema_version":"loopx_turn_result_v0","turn_key":request["turn_key"],
-    "result_kind":"validated_completion","completed_phases":["host_execute","typed_result"],
-    "classification":"phase_probe_completed","recommended_action":"Read the current Goal after accepting this probe.",
-    "next_action":"Use current independently authorized work.","delivery_batch_scale":"implementation",
-    "delivery_outcome":"outcome_progress","vision_unchanged_reason":"The finite authorized probe remains the accepted scope.",
-    "summary":"The current phase probe executed on the retained inputs."}))
+if "--version" in args:
+    print("codex-cli 0.169.1",flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]",flush=True)
+    raise SystemExit(0)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload)+"\n")
+    sys.stdout.flush()
+thread_id="retained-phase-session"
+is_resume=False
+resumed_id=None
+for raw in sys.stdin:
+    line=raw.strip()
+    if not line:
+        continue
+    msg=json.loads(line)
+    method,req_id,params=msg.get("method"),msg.get("id"),msg.get("params") or {}
+    if method=="initialize":
+        _send({"id":req_id,"result":{"userAgent":"codex-cli/0.169.1"}})
+    elif method in ("thread/start","thread/resume"):
+        is_resume=(method=="thread/resume")
+        resumed_id=params.get("threadId")
+        thread_id=resumed_id or "retained-phase-session"
+        _send({"id":req_id,"result":{"thread":{"id":thread_id,"cwd":params.get("cwd") or os.getcwd(),"turns":[]},"model":params.get("model") or "fixture-model","approvalPolicy":"never","sandbox":{"type":"readOnly"}}})
+    elif method=="turn/start":
+        prompt="".join(p.get("text","") for p in (params.get("input") or []) if isinstance(p,dict))
+        _send({"id":req_id,"result":{"turn":{"id":"turn-1","status":"inProgress","items":[],"error":None}}})
+        _send({"method":"turn/started","params":{"threadId":thread_id,"turn":{"id":"turn-1","status":"inProgress","items":[],"error":None}}})
+        request=json.loads(prompt.rsplit("Turn request:\n",1)[1])
+        selected=request["turn_envelope"]["action"]["selected_todo"]
+        text=request["turn_envelope"]["action"]["recommended_action"]
+        phase=re.search(r"Phase (S[12])",text).group(1)
+        inputs=json.loads(Path("retained-inputs.json").read_text())
+        history=Path("native-history.jsonl")
+        if phase=="S2":
+            assert is_resume and resumed_id=="retained-phase-session",(is_resume,resumed_id)
+            old=json.loads(history.read_text().splitlines()[0])
+            assert old["phase"]=="S1" and old["old_deadline"]<float(os.environ["FIXTURE_HOST_NOW"]),old
+            assert int(Path(os.environ["FIXTURE_PHASE_FILE"]).read_text())>float(os.environ["FIXTURE_HOST_NOW"])
+            assert "sum of squares" in text,text
+            value=sum(number*number for number in inputs)
+        else:
+            assert "sum of retained inputs" in text,text
+            value=sum(inputs)
+        artifact={"phase":phase,"inputs":inputs,"value":value,"consumed_todo_id":selected["todo_id"]}
+        Path("probe-"+phase+".json").write_text(json.dumps(artifact)+"\n")
+        with history.open("a") as stream:
+            stream.write(json.dumps({"phase":phase,"old_deadline":int(os.environ["FIXTURE_S1_DEADLINE"]),"value":value})+"\n")
+        with Path("model-counts.jsonl").open("a") as stream:
+            stream.write(json.dumps({"phase":phase,"D":1,"P":1})+"\n")
+        result={
+            "schema_version":"loopx_turn_result_v0","turn_key":request["turn_key"],
+            "result_kind":"validated_completion","completed_phases":["host_execute","typed_result"],
+            "classification":"phase_probe_completed","recommended_action":"Read the current Goal after accepting this probe.",
+            "next_action":"Use current independently authorized work.","delivery_batch_scale":"implementation",
+            "delivery_outcome":"outcome_progress","vision_unchanged_reason":"The finite authorized probe remains the accepted scope.",
+            "summary":"The current phase probe executed on the retained inputs."}
+        _send({"method":"item/completed","params":{"threadId":thread_id,"turnId":"turn-1","item":{"id":"msg-1","type":"agentMessage","phase":"final_answer","text":json.dumps(result)}}})
+        _send({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":"turn-1","status":"completed","items":[],"error":None}}})
+    elif req_id is not None:
+        _send({"id":req_id,"result":{}})
 '''
 
 

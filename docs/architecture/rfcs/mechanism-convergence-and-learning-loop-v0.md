@@ -850,8 +850,21 @@ attempt in the existing Turn journal and exposes scoped inspection. Independent
 validation and replay use the original result and debit. A failed or unknown
 Host attempt retains its source observations for reconciliation. The CLI
 continuation candidate exercises a new admission with the original role pair on
-canonical Goals. Automatic reconnection of a lost attempt, packaged Workbench
-adoption, and complete-cost qualification remain open.
+canonical Goals. The local Workbench build, with matching Core and Workspace
+wheels, attaches to that native Controller on File and SQLite. In the
+[C1 product regression](controller-executor-unified-contract-v0.md#9-validation-and-acceptance),
+the Owner sent five follow-ups before the original Worker returned. The
+accepted order survived daemon restart, and the next Controller decision
+used the correction to produce an independently validated artifact. Automatic
+reconnection of a lost attempt, release adoption, and complete-cost
+qualification remain open.
+
+The installed Core regression also reads the original Worker return while a
+Controller reply is still pending. Both local providers record the return and
+then finish the accepted follow-ups before assessing the original artifact.
+This qualifies the direct owner's interaction boundary. Router revision
+delivery still needs a running Goal profile with the existing exact source
+authority. The current exact source-session profile is lifecycle-only.
 
 **Source checkpoint: ordinary execution linkage (2026-11-15).** The existing
 [`work Yardstick reader`](../../../loopx/control_plane/work_items/yardstick_decision.ts)

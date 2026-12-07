@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from ..external_connector_runtime import external_event_ref
 from .event_collector import _executable_prefix, load_lark_event_collector_config
 from .event_collector_runtime import (
     _is_profile_self_message,
@@ -145,20 +146,38 @@ def _provider_failure(
             payloads.append(json.loads(raw))
         except (json.JSONDecodeError, TypeError):
             continue
+    # lark-cli can include notices alongside the actual API error.
+    api_errors = [
+        payload.get("error", payload)
+        for payload in payloads
+        if isinstance(payload, Mapping) and payload.get("ok") is not True
+    ]
+    membership_required = any(
+        isinstance(error, Mapping) and str(error.get("code")) == "230002"
+        for error in api_errors
+    )
     codes = {str(_find_nested(payload, "code") or "") for payload in payloads}
     error_types = {str(_find_nested(payload, "type") or "") for payload in payloads}
-    if "230027" in codes:
+    if membership_required:
+        status = "group_history_bot_membership_required"
+    elif "230027" in codes:
         status = "group_history_permission_required"
     elif "auth" in error_types or "authentication" in error_types:
         status = "group_history_authorization_required"
     else:
         status = "group_history_provider_failed"
-    return _failed_receipt(
+    receipt = _failed_receipt(
         route_key=route_key,
         status=status,
         external_read_performed=True,
         provider_exit_code=result.returncode,
     )
+    if membership_required:
+        receipt["recommended_action"] = (
+            "Add the bot for the configured collector profile to this route's chat, "
+            "then retry the same history request."
+        )
+    return receipt
 
 
 def _provider_page(payload: object) -> tuple[list[Mapping[str, Any]], bool, str | None]:
@@ -369,6 +388,10 @@ def _page_digest(events: Sequence[Mapping[str, Any]], page_token: str | None) ->
     return hashlib.sha256("\0".join(values).encode()).hexdigest()[:16]
 
 
+class _InboxContentConflict(ValueError):
+    """The retained message and route match, but their captured text differs."""
+
+
 def _verify_inbox_events(
     route: Mapping[str, Any], events: Sequence[Mapping[str, Any]]
 ) -> int:
@@ -385,9 +408,11 @@ def _verify_inbox_events(
             not isinstance(payload, Mapping)
             or payload.get("message_id") != event["message_id"]
             or payload.get("route_key") != route["route_key"]
-            or payload.get("content") != expected_content
+            or not isinstance(payload.get("content"), str)
         ):
             raise ValueError("Lark group-history inbox readback mismatch")
+        if payload["content"] != expected_content:
+            raise _InboxContentConflict(external_event_ref(str(event["message_id"])))
         verified += 1
     return verified
 
@@ -571,13 +596,16 @@ def catch_up_lark_group_history(
 
     try:
         verified_count = _verify_inbox_events(route, events)
-    except ValueError:
-        return _failed_receipt(
+    except ValueError as error:
+        failure = _failed_receipt(
             route_key=route_key,
             status="group_history_inbox_readback_failed",
             external_read_performed=True,
             inbox_state_mutated=bool(ingest["write_performed"]),
         )
+        if isinstance(error, _InboxContentConflict):
+            failure["readback"]["conflicting_message_ref"] = str(error)
+        return failure
     updated = {
         **state,
         "next_page_token": next_page_token,
