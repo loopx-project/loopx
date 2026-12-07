@@ -1703,7 +1703,9 @@ class CodexChatAgentSession:
             and not _native_task
             and self._primed_turn_prompt_mode == prompt_mode
         )
-        if output_schema is None:
+        # Native task messages already carry the signed Turn prompt and result
+        # contract. The ordinary Chat review envelope belongs to interactive Chat.
+        if output_schema is None and not _native_task:
             text = _turn_prompt(
                 text,
                 context_summary="" if is_primed else self.context_summary,
@@ -1922,7 +1924,7 @@ class CodexChatAgentSession:
                                         reply_image_turn_id=reply_image_turn_id, reply_documents=reply_documents,
                                         envelope_intents=envelope_intents)
         if output_schema is None and on_event:
-            if (
+            if not _native_task and (
                 CHAT_REVIEW_OPEN_TAG not in raw_response
                 or CHAT_REVIEW_CLOSE_TAG not in raw_response
             ):
