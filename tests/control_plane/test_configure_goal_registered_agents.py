@@ -58,3 +58,37 @@ def test_empty_or_delimiter_only_allowed_domains_are_rejected(tmp_path: Path, va
     assert registry.read_bytes() == before and _domains(registry) == ["docs"]
     configure_goal(registry_path=registry, goal_id="selected", clear_allowed_domains=True, execute=True)
     assert _domains(registry) == []
+
+
+def _write_scope(registry: Path) -> list[str]:
+    return json.loads(registry.read_text())["goals"][0].get("coordination", {}).get("write_scope", [])
+
+
+@pytest.mark.parametrize("values", [[""], [","], [" , "]])
+@pytest.mark.parametrize("execute", [False, True])
+def test_empty_or_delimiter_only_replacement_write_scopes_are_rejected(tmp_path: Path, values: list[str], execute: bool) -> None:
+    registry = _registry(tmp_path)
+    configure_goal(
+        registry_path=registry, goal_id="selected",
+        write_scope=["src/"], replace_write_scope=True, execute=True,
+    )
+    assert _write_scope(registry) == ["src/"]
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="--write-scope contained only empty"):
+        configure_goal(
+            registry_path=registry, goal_id="selected",
+            write_scope=values, replace_write_scope=True, execute=execute,
+        )
+    assert registry.read_bytes() == before
+    assert _write_scope(registry) == ["src/"]
+
+
+def test_explicit_clear_write_scope_keeps_working(tmp_path: Path) -> None:
+    registry = _registry(tmp_path)
+    configure_goal(
+        registry_path=registry, goal_id="selected",
+        write_scope=["src/"], replace_write_scope=True, execute=True,
+    )
+    assert _write_scope(registry) == ["src/"]
+    configure_goal(registry_path=registry, goal_id="selected", clear_write_scope=True, execute=True)
+    assert _write_scope(registry) == []
