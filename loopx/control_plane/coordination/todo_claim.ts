@@ -1,4 +1,6 @@
-import {prepareClaimExecution, type ClaimWorkspaceObserver} from "./claim_execution.ts";
+import {ClaimWorkspaceMismatch, prepareClaimExecution, type ClaimWorkspaceObserver} from "./claim_execution.ts";
+import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
+import {matchesObservedLeaseWorkspace} from "../work_items/task_lease_workspace.ts";
 import {retiredHandoffModeRejection, HANDOFF_MODE_RETIRED_REASON,
   EXECUTION_HANDOFF_MODES, type ExecutionHandoffMode} from "./handoff_mode_policy.ts";
 import {AUTHORITY_SOURCE_CHANGED, uncheckedAuthoritySource, type AuthoritySourceCheck} from "./authority_source.ts";
@@ -474,6 +476,13 @@ async function executeClaimAttempt(
         result = await currentLeaseAcquisitionProof(store, {...input, owner: input.claimed_by,
           idempotency_key: key, required_handoff_mode: "hard_lease"}, result,
           (code, reason, detail = {}) => failure(code, reason, detail, "decision_rejection"));
+        if (result.execution_managed === true && (result.status === "replayed" || result.status === "recovered")) {
+          const current = canonicalAuthorityObject(result.lease, "current task lease");
+          if (!await matchesObservedLeaseWorkspace(current.write_workspace, observeWorkspace)) {
+            return failure(LEASE_WORKSPACE_DIVERGENCE.code, LEASE_WORKSPACE_DIVERGENCE.reason,
+              {todo_id: input.todo_id, original_receipt: result.original_receipt}, "decision_rejection");
+          }
+        }
       } catch (error) {
         return failure("invalid_coordination_task_lease", error instanceof Error ? error.message : "invalid canonical task lease",
           {original_receipt: result.original_receipt});
@@ -551,7 +560,8 @@ async function executeClaimAttempt(
     const claim = input.manage_execution && !input.dry_run ? {
       claim_decision: decisionFailure(decisionCode, reason, {goal_id: input.goal_id,
         todo_id: input.todo_id, actor_agent_id: input.actor_agent_id, claim_operation_id: input.operation_id,
-        ...(typeof detail.claim_owner === "string" ? {claim_owner: detail.claim_owner} : {})}),
+        ...(typeof detail.claim_owner === "string" ? {claim_owner: detail.claim_owner} : {}),
+        ...(detail.own_conflicting_lease ? {own_conflicting_lease: detail.own_conflicting_lease} : {})}),
     } : {};
     return failure(code, reason, {...detail, ...claim}, "decision_rejection");
   };
@@ -624,7 +634,8 @@ async function executeClaimAttempt(
       const prepared = await prepareClaimExecution(head.head, input, observeWorkspace);
       if ("conflict" in prepared) return rejectClaim("invalid_coordination_task_lease",
         `Task claim execution rejected: ${prepared.conflict}`,
-        {todo_id: input.todo_id, ...(prepared.holder ? {claim_owner: prepared.holder} : {})}, prepared.conflict);
+        {todo_id: input.todo_id, ...(prepared.holder ? {claim_owner: prepared.holder} : {}),
+          ...(prepared.ownConflictingLease ? {own_conflicting_lease: prepared.ownConflictingLease} : {})}, prepared.conflict);
       lease = prepared.lease;
       leaseChanged = prepared.changed;
       leaseIdempotent = !leaseChanged;
@@ -693,6 +704,8 @@ async function executeClaimAttempt(
       );
     }
   } catch (error) {
+    if (error instanceof ClaimWorkspaceMismatch) return failure(LEASE_WORKSPACE_DIVERGENCE.code, error.message,
+      {todo_id: input.todo_id}, "decision_rejection");
     return failure(
       "invalid_coordination_task_lease",
       error instanceof Error ? error.message : "invalid canonical task lease",

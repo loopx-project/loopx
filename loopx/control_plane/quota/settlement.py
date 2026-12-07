@@ -296,6 +296,7 @@ def attach_auxiliary_monitor_settlement_resume(
     # original receipt's closeout separately; never borrow that selection
     # to construct this Turn's refresh/spend commands.
     from ..agents.capability_gate import runtime_capabilities_for_cli_projection
+    from .execution_preparation import matching_active_task_lease_preparation
 
     readback = read_heartbeat_settlement(
         cast(Path, runtime_root), goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
@@ -313,12 +314,20 @@ def attach_auxiliary_monitor_settlement_resume(
         f" --available-capability {shlex.quote(capability)}"
         for capability in runtime_capabilities_for_cli_projection(available_capabilities)
     )
+    preparation = None
+    if progress["next_step"] == SettlementStepKind.DURABLE_WRITEBACK.value and identity.todo_id and readback.prepared_lease:
+        # The Monitor and any newly selected Todo have their own lease.
+        preparation = matching_active_task_lease_preparation(
+            runtime_root=cast(Path, runtime_root), goal_id=identity.goal_id,
+            todo_id=identity.todo_id, agent_id=identity.agent_id,
+            prepared_lease=readback.prepared_lease,
+        )
     plan = build_turn_scoped_cli_settlement_plan(
         goal_id=identity.goal_id, agent_id=identity.agent_id, todo_id=identity.todo_id,
         turn_instance_id=identity.turn_instance_id, replan_obligation_id=identity.replan_obligation_id,
         command_prefix=prefix, scoped_cli_args=scoped_args, lifecycle_actor_args="",
         quota_spend_source=str(progress["quota_spend_source"]), goal_ref=goal_ref, composed_settlement=True,
-        auxiliary_monitor_poll_committed=True,
+        auxiliary_monitor_poll_committed=True, execution_preparation=preparation,
     )
     ordered_steps = plan.as_dict().get("ordered_steps")
     if not isinstance(ordered_steps, list):

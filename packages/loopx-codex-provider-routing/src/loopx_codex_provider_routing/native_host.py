@@ -38,6 +38,18 @@ class HostError(Exception):
         super().__init__(code)
 
 
+def policy_node() -> str:
+    # The provider also ships independently of LoopX Core.
+    configured = os.environ.get("LOOPX_NODE_BIN", "")
+    name = configured if configured.strip(" \t") else "node"
+    if name.startswith("-") or any(char in name for char in "\r\n\x00"):
+        raise HostError("node_unavailable")
+    executable = shutil.which(name)
+    if not executable:
+        raise HostError("node_unavailable")
+    return os.path.abspath(executable)
+
+
 # Kept only to read recovery intents written before dynamic service discovery.
 # New handoffs discover the actual same-home process tree, not service names.
 CHAT_AGENTS = ("com.loopx.chat", "com.loopx.personal-bots.chat")

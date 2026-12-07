@@ -1780,6 +1780,161 @@ def test_aged_512kib_backlog_inspection_bounds_and_fail_closed_ref_budget(
     assert len(opened_json_paths) <= 32
 
 
+def _run_measured_begin_turn(
+    *,
+    project: Path,
+    registry: Path,
+    runtime: Path,
+    goal_id: str,
+    agent_id: str,
+    todo_id: str,
+    extra_env: dict[str, str],
+    begin_turn: bool = True,
+) -> tuple[dict[str, object], float]:
+    cmd = [
+        sys.executable,
+        "-m",
+        "loopx.entrypoint",
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        goal_id,
+    ]
+    if begin_turn:
+        cmd.extend(["--agent-id", agent_id, "--todo-id", todo_id, "--begin-turn"])
+    probe = (
+        "import json, resource, subprocess, sys;"
+        "p = subprocess.run(sys.argv[1:], capture_output=True, text=True);"
+        "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss;"
+        "mib = rss / (1024 * 1024) if sys.platform == 'darwin' else rss / 1024;"
+        "print(json.dumps({'rc': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr, 'rss_mib': mib}))"
+    )
+    wrapper = subprocess.run(
+        [sys.executable, "-c", probe, *cmd],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT), **extra_env},
+    )
+    measured = json.loads(wrapper.stdout)
+    assert measured["rc"] == 0, measured["stderr"] or measured["stdout"]
+    decoder = json.JSONDecoder()
+    stripped = str(measured["stdout"]).lstrip()
+    payload, end_idx = decoder.raw_decode(stripped)
+    assert not stripped[end_idx:].strip(), f"unexpected extra stdout: {stripped[end_idx:]}"
+    assert isinstance(payload, dict) and payload.get("ok") is True
+    return payload, float(measured["rss_mib"])
+
+
+def test_sqlite_aged_512kib_backlog_peak_rss_bounded_across_should_run(
+    tmp_path: Path,
+) -> None:
+    from tests.control_plane.test_quota_settlement_cli import (
+        AGENT_ID,
+        GOAL_ID,
+        TODO_ID,
+        _write_fixture,
+    )
+
+    project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
+    managed_root = runtime.expanduser().resolve() / "context-delivery"
+    managed_root.mkdir(parents=True, mode=0o700)
+
+    # Create one active unsettled capture that must remain readable across sweeps.
+    active_guard, _ = _run_measured_begin_turn(
+        project=project,
+        registry=registry,
+        runtime=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        extra_env={"LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0"},
+        begin_turn=True,
+    )
+    active_ref = Path(str(active_guard["reference_file"]))
+
+    old_mtime = time.time() - 200_000.0
+    seeded_names: list[str] = []
+    for index in range(192):
+        name = f"decision-backlog-{index:03d}"
+        _make_512kib_dir(managed_root, name, mtime=old_mtime + index)
+        seeded_names.append(name)
+
+    def count_existing_seeded() -> int:
+        return sum(1 for name in seeded_names if (managed_root / name).exists())
+
+    # Baseline with deletion disabled.
+    _, baseline_rss_mib = _run_measured_begin_turn(
+        project=project,
+        registry=registry,
+        runtime=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        extra_env={
+            "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0",
+            "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
+        },
+        begin_turn=True,
+    )
+    assert count_existing_seeded() == 192
+
+    # max_delete=1 drains 1 dir and keeps peak RSS bounded near baseline.
+    _, one_rss_mib = _run_measured_begin_turn(
+        project=project,
+        registry=registry,
+        runtime=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        extra_env={
+            "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "1",
+            "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
+        },
+        begin_turn=True,
+    )
+    assert count_existing_seeded() == 191
+    assert one_rss_mib < baseline_rss_mib + 30.0, (
+        f"max_delete=1 RSS exceeded bound: {one_rss_mib:.1f} MiB vs baseline {baseline_rss_mib:.1f} MiB"
+    )
+    rc_read1, read1 = _run_cli_inprocess(
+        registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
+    )
+    assert rc_read1 == 0 and read1["ok"] is True
+
+    # max_delete=128 drains 1..16 dirs under 8 MiB inspect budget without RSS growth.
+    _, batch_rss_mib = _run_measured_begin_turn(
+        project=project,
+        registry=registry,
+        runtime=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        extra_env={
+            "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "128",
+            "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
+        },
+        begin_turn=True,
+    )
+    deleted_batch = 191 - count_existing_seeded()
+    assert 1 <= deleted_batch <= 16
+    assert batch_rss_mib < baseline_rss_mib + 30.0, (
+        f"max_delete=128 RSS exceeded bound: {batch_rss_mib:.1f} MiB vs baseline {baseline_rss_mib:.1f} MiB"
+    )
+    rc_read2, read2 = _run_cli_inprocess(
+        registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
+    )
+    assert rc_read2 == 0 and read2["ok"] is True
+
+
 def test_oversized_first_aged_dir_skipped_and_checkpoint_security_boundaries(
     tmp_path: Path,
 ) -> None:
@@ -2022,6 +2177,136 @@ def test_sqlite_540_backlog_resumable_checkpoint_and_tamper_protection(
     assert (managed_root / "decision-backlog-000").is_dir()
     assert not checkpoint_path.exists()
     assert sweep2_rss_mib < baseline_rss_mib + 30.0
+    rc_read, read_active = _run_cli_inprocess(
+        registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
+    )
+    assert rc_read == 0 and read_active["ok"] is True
+
+
+def test_sqlite_540_backlog_with_expired_referrer_reclaims_across_5_sweeps(
+    tmp_path: Path,
+) -> None:
+    """Paired 540-capture SQLite 5-sweep repro: Round-2 checkpoint avoids sweep stall."""
+    from loopx.cli_commands.context_delivery_retention import (
+        RETENTION_REFSCAN_CHECKPOINT_NAME,
+    )
+    from tests.control_plane.test_quota_settlement_cli import (
+        AGENT_ID,
+        GOAL_ID,
+        TODO_ID,
+        _write_fixture,
+    )
+
+    # Control case: retention disabled across 5 sweeps keeps all 540 dirs and writes no checkpoint.
+    ctrl_root = tmp_path / "control"
+    ctrl_root.mkdir()
+    ctrl_project, ctrl_runtime, ctrl_registry = _write_fixture(ctrl_root, provider="sqlite")
+    ctrl_managed = ctrl_runtime.expanduser().resolve() / "context-delivery"
+    ctrl_managed.mkdir(parents=True, mode=0o700)
+    old_mtime = time.time() - 200_000.0
+    ctrl_names: list[str] = []
+    for index in range(540):
+        name = f"decision-ctrl-{index:03d}"
+        _make_512kib_dir(ctrl_managed, name, mtime=old_mtime + index)
+        ctrl_names.append(name)
+    for _ in range(5):
+        _run_measured_begin_turn(
+            project=ctrl_project,
+            registry=ctrl_registry,
+            runtime=ctrl_runtime,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            todo_id=TODO_ID,
+            extra_env={
+                "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0",
+                "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
+            },
+            begin_turn=False,
+        )
+    assert sum(1 for name in ctrl_names if (ctrl_managed / name).exists()) == 540
+    assert not (ctrl_managed / RETENTION_REFSCAN_CHECKPOINT_NAME).exists()
+
+    # Experimental case: 540 aged 512 KiB captures where aged capture 020 references 000.
+    exp_root = tmp_path / "experimental"
+    exp_root.mkdir()
+    project, runtime, registry = _write_fixture(exp_root, provider="sqlite")
+    managed_root = runtime.expanduser().resolve() / "context-delivery"
+    managed_root.mkdir(parents=True, mode=0o700)
+
+    active_guard, baseline_rss_mib = _run_measured_begin_turn(
+        project=project,
+        registry=registry,
+        runtime=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        extra_env={"LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0"},
+        begin_turn=True,
+    )
+    active_ref = Path(str(active_guard["reference_file"]))
+
+    seeded_names: list[str] = []
+    for index in range(540):
+        name = f"decision-backlog-{index:03d}"
+        _make_512kib_dir(managed_root, name, mtime=old_mtime + index)
+        seeded_names.append(name)
+
+    ref20_dir = managed_root / "decision-backlog-020"
+    ref20_target = ref20_dir / "decision.json"
+    ref20_digest = _write_owned_json(
+        ref20_target,
+        {
+            "ok": True,
+            "decision": "wait",
+            "decision_capture_path": str(managed_root / "decision-backlog-000" / "decision.json"),
+            "blob": "r" * (512 * 1024),
+        },
+        mtime=old_mtime + 20,
+    )
+    _write_owned_json(
+        ref20_dir / "decision.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(ref20_target),
+            "sha256": ref20_digest,
+        },
+        mtime=old_mtime + 20,
+    )
+    os.utime(ref20_dir, (old_mtime + 20, old_mtime + 20))
+
+    def remaining_seeded() -> int:
+        return sum(1 for name in seeded_names if (managed_root / name).exists())
+
+    checkpoint_path = managed_root / RETENTION_REFSCAN_CHECKPOINT_NAME
+    counts_after_sweep: list[int] = []
+    seen_round2_checkpoint = False
+    for _sweep_idx in range(5):
+        _, sweep_rss_mib = _run_measured_begin_turn(
+            project=project,
+            registry=registry,
+            runtime=runtime,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            todo_id=TODO_ID,
+            extra_env={"LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0"},
+            begin_turn=False,
+        )
+        assert sweep_rss_mib < baseline_rss_mib + 30.0
+        counts_after_sweep.append(remaining_seeded())
+        if checkpoint_path.is_file():
+            payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            assert payload["version"] == 4
+            if payload["seen_frontiers"]:
+                seen_round2_checkpoint = True
+                assert payload["active_frontier"] == ["decision-backlog-020"]
+                assert "decision-backlog-020" in payload["referrer_witnesses"]
+                assert "decision-backlog-020" in payload["referrer_summaries"]
+                assert payload["completed_witnesses"]
+                assert payload["round_witnesses"]
+
+    assert seen_round2_checkpoint
+    assert counts_after_sweep[0] == 540
+    assert counts_after_sweep[-1] <= 480
     rc_read, read_active = _run_cli_inprocess(
         registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
     )

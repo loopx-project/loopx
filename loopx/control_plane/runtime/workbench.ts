@@ -3,9 +3,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, openSync, closeSync, writeFileSync, lstatSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, openSync, closeSync, writeFileSync, lstatSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
 import { WorkbenchAutostart, privateWrite } from './workbench_autostart.ts';
@@ -356,6 +356,52 @@ export function oarHostEnvironment(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return env;
 }
 
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function searchExecutableInPath(name: string, pathEnv: string | undefined, baseDirs: readonly string[]): string | undefined {
+  for (const entry of (pathEnv ?? '').split(delimiter)) {
+    const dirs = entry && isAbsolute(entry)
+      ? [entry]
+      : baseDirs.map(base => (entry ? resolve(base, entry) : base));
+    for (const dir of dirs) {
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/** Resolve an explicit LOOPX_NODE_BIN to an absolute path so daemon children
+ * and agent shells in any working directory address the same executable. */
+function resolveConfiguredNodeBin(
+  configured: string | undefined,
+  fromConfig: boolean,
+  daemonDir: string,
+  pathEnv: string | undefined,
+): string | undefined {
+  if (configured === undefined || !/[^ \t]/.test(configured)) return configured;
+  if (/[\r\n\0]/.test(configured)) return configured;
+  const hasSep = configured.includes('/') || (process.platform === 'win32' && configured.includes('\\'));
+  if (hasSep) {
+    if (isAbsolute(configured)) return configured;
+    if (fromConfig) return resolve(daemonDir, configured);
+    const cwdCandidate = resolve(process.cwd(), configured);
+    if (isExecutableFile(cwdCandidate)) return cwdCandidate;
+    return resolve(daemonDir, configured);
+  }
+  if (configured.startsWith('-')) return configured;
+  const baseDirs = fromConfig ? [daemonDir] : [process.cwd(), daemonDir];
+  return searchExecutableInPath(configured, pathEnv, baseDirs) ?? configured;
+}
+
 /** Keep another Workbench/agent session's runtime wiring out of the new process. */
 export function launchEnvironment(config: NodeJS.ProcessEnv, state: string, app: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -364,12 +410,16 @@ export function launchEnvironment(config: NodeJS.ProcessEnv, state: string, app:
         ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_EXECPATH', 'CLAUDECODE'].includes(key)) delete env[key];
   }
   Object.assign(env, config);
+  const daemonDir = join(app, 'packages/daemon');
+  const nodeFromConfig = Object.prototype.hasOwnProperty.call(config, 'LOOPX_NODE_BIN');
+  const pinnedNode = resolveConfiguredNodeBin(env.LOOPX_NODE_BIN, nodeFromConfig, daemonDir, env.PATH);
+  if (pinnedNode !== undefined) env.LOOPX_NODE_BIN = pinnedNode;
   // Explicit .env settings can retain providers, credentials, ports and data.
   // These paths identify the daemon controlled by this state directory.
   env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET = join(state, 'lifecycle.sock');
   env.LOOPX_WORKBENCH_SOCKET = join(state, 'daemon.sock');
   env.LOOPX_WORKBENCH_WEB_DIR = join(app, 'packages/web/dist');
-  env.LOOPX_WORKBENCH_DATA_DIR = resolve(app, 'packages/daemon', config.LOOPX_WORKBENCH_DATA_DIR || config.LOOCHAT_DATA_DIR || join(state, 'data'));
+  env.LOOPX_WORKBENCH_DATA_DIR = resolve(daemonDir, config.LOOPX_WORKBENCH_DATA_DIR || config.LOOCHAT_DATA_DIR || join(state, 'data'));
   env.LOOPX_WORKBENCH_WORKDIRS = config.LOOPX_WORKBENCH_WORKDIRS || config.LOOCHAT_WORKDIRS || dirname(dirname(app));
   for (const path of [env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET, env.LOOPX_WORKBENCH_SOCKET,
     ...['personal', 'coordination', 'tools', 'steward'].map(name => join(env.LOOPX_WORKBENCH_DATA_DIR!, name, 'calli.sock'))]) {

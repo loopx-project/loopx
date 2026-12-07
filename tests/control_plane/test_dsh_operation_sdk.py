@@ -7,12 +7,14 @@ Confirmation is an authenticated *fixture*, never live transaction authority.
 
 import json
 import hashlib
+import importlib.metadata
 import os
 import shutil
 import threading
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,6 +39,93 @@ from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
     isolate_sqlite_runtime,
 )
+
+
+@pytest.fixture
+def explicit_dsh_entry(tmp_path):
+    package = tmp_path / "node_modules" / "@deepseek-ai" / "dsh"
+    entry = package / "lib" / "bin.js"
+    entry.parent.mkdir(parents=True)
+    (package / "package.json").write_text(
+        json.dumps({"name": "@deepseek-ai/dsh", "version": "0.2.1-alpha.3"}),
+        encoding="utf-8",
+    )
+    entry.write_text(
+        """#!/usr/bin/env node
+const fs = require("node:fs");
+const lines = require("node:readline").createInterface({input: process.stdin});
+lines.on("line", line => {
+  const {id, method} = JSON.parse(line);
+  if (method === "initialize") {
+    fs.writeFileSync(process.env.OBSERVED, JSON.stringify({
+      node: process.execPath, args: process.argv.slice(2), home: process.env.DSH_HOME,
+    }));
+  }
+  console.log(JSON.stringify({jsonrpc: "2.0", id, result: {}}));
+  if (method === "shutdown") lines.close();
+});
+""",
+        encoding="utf-8",
+    )
+    entry.chmod(0o755)
+    return entry
+
+
+def test_explicit_dsh_runtime_rejects_missing_node_before_launch(
+    explicit_dsh_entry, tmp_path, monkeypatch,
+):
+    from loopx.hosts.dsh.native_operation import _sdk_runtime_pin
+
+    monkeypatch.setattr(
+        importlib.metadata, "distribution", lambda name: SimpleNamespace(version="0.2.1a3"),
+    )
+    host_node = tmp_path / "node"
+    host_node.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(tmp_path / "missing-node"))
+    with pytest.raises(ValueError, match="requires Node"):
+        _sdk_runtime_pin(explicit_dsh_entry)
+
+
+@pytest.mark.parametrize("bundled", [True, False], ids=["bundle-only", "host-path"])
+def test_explicit_dsh_sdk_starts_the_pinned_node(
+    explicit_dsh_entry, tmp_path, monkeypatch, bundled,
+):
+    from loopx.control_plane.runtime.node_probe import resolve_node_executable
+    from loopx.hosts.dsh.native_operation import _operation_sdk_harness, _sdk_runtime_pin
+
+    pytest.importorskip("deepseek_harness")
+    if importlib.metadata.version("deepseek-harness-sdk") != "0.2.1a3":
+        pytest.skip("qualified explicit-runtime SDK required")
+    installed_node = resolve_node_executable()
+    if not installed_node:
+        pytest.skip("Node required for the SDK subprocess")
+    if os.name != "posix":
+        pytest.skip("native DSH operation transport requires POSIX")
+    selected = tmp_path / ("loopx-node" if bundled else "node")
+    selected.symlink_to(installed_node)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    if bundled:
+        monkeypatch.setenv("LOOPX_NODE_BIN", str(selected))
+    else:
+        monkeypatch.delenv("LOOPX_NODE_BIN", raising=False)
+
+    pin, launch = _sdk_runtime_pin(explicit_dsh_entry)
+    node = selected.resolve()
+    with node.open("rb") as stream:
+        assert pin["launch_files"][str(node)] == hashlib.file_digest(stream, "sha256").hexdigest()
+    assert launch == (str(node), str(explicit_dsh_entry))
+    home, observed = tmp_path / "dsh home", tmp_path / "observed.json"
+    patches = (str(tmp_path / "operator.yml"), str(tmp_path / "owned.yml"))
+    config = {
+        "dsh_bin": str(explicit_dsh_entry), "dsh_home": str(home), "patches": patches,
+        "profile": "sdk", "env": {"OBSERVED": str(observed)},
+    }
+    with _operation_sdk_harness(config, launch):
+        assert json.loads(observed.read_text(encoding="utf-8")) == {
+            "node": str(node), "args": ["--profile", "sdk", "--patch", patches[0], "--patch", patches[1]],
+            "home": str(home),
+        }
 
 
 def request():

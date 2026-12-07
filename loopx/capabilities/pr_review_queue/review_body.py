@@ -7,6 +7,13 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from ...public_safe_text import (
+    CATEGORY_LOCAL_PATH,
+    TEXT_OWNER_CATEGORIES,
+    classify_private_text,
+    find_public_safe_local_path,
+    mask_http_url_paths,
+)
 from ...reasoning_effort import REASONING_EFFORTS
 
 # Presentation aliases share the existing canonical section ids. They do not
@@ -28,6 +35,49 @@ AUTHOR_OWNED_REQUEST_CHANGES_FALLBACK_TITLE = (
     "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)"
 )
 REVIEWER_DECLARATION_SOURCES = ("runtime_reported", "self_reported")
+_PRIVATE_VERIFY_TREE_PACK_PATH_PATTERN = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.-])"
+    r"(?:loopx-verify-trees[/\\]+packs|private[-_]?verify[-_]?trees[/\\]+packs)"
+    r"[/\\]+[^\s`'\"<>]+"
+)
+_PRIVATE_VERIFY_TREE_MARKER_PATTERN = re.compile(
+    r"(?i)(?:"
+    r"\bheld[-_]?out[-_](?:case|fixture|suite|pack|prompt|eval)s?\b|"
+    r"\bprivate[-_](?:verify[-_]?tree[-_]?(?:fixture|pack|case|suite)|fixture[-_]?(?:path|body|snippet))\b|"
+    r"\bLOOPX_PRIVATE_VERIFY_TREES_DIR\s*[:=]\s*[^\s`'\"<>]+"
+    r")"
+)
+PUBLIC_REDACTION_REMEDIATION = (
+    "Remove private VerifyTree local paths, pack suite paths, and held-out markers "
+    "from review_body; publish generalized public contract invariant descriptions "
+    "and minimal public repro steps instead."
+)
+
+
+def public_redaction_errors(body: str) -> list[str]:
+    """Fail closed when a public review body leaks private paths or VerifyTree pack/held-out details."""
+    if not body:
+        return []
+    reasons: list[str] = []
+    if find_public_safe_local_path(body) is not None:
+        reasons.append("public_redaction_local_path")
+    private_match = classify_private_text(
+        body, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True,
+    )
+    if private_match is not None:
+        reason = (
+            "public_redaction_local_path"
+            if private_match.category == CATEGORY_LOCAL_PATH
+            else "public_redaction_private_text"
+        )
+        if reason not in reasons:
+            reasons.append(reason)
+    masked = mask_http_url_paths(body)
+    if _PRIVATE_VERIFY_TREE_PACK_PATH_PATTERN.search(masked):
+        reasons.append("public_redaction_private_verify_tree_pack_path")
+    if _PRIVATE_VERIFY_TREE_MARKER_PATTERN.search(masked):
+        reasons.append("public_redaction_private_verify_tree_marker")
+    return reasons
 
 
 @dataclass(frozen=True)
