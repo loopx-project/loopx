@@ -924,7 +924,7 @@ def record_antigravity_turn_capture(
     from ...control_plane.turn_driver.native_context_profile import (
         private_capture_supported,
     )
-    from ...control_plane.turn_driver.codex_execution_preparation import (
+    from ...control_plane.quota.execution_preparation import (
         native_preparation_workspace,
     )
     from ...control_plane.turn_driver.decision_capture import write_decision_capture
@@ -986,7 +986,9 @@ def record_antigravity_turn_capture(
                 "session_id": session,
                 "goal_id": goal_id,
                 "agent_id": agent_id,
-                "inbox_workspace": native_preparation_workspace(Path.cwd()),
+                **({} if receipt.get("native_inbox_directory_bound") is True else {
+                    "inbox_workspace": native_preparation_workspace(Path.cwd()),
+                }),
                 "recovery": {
                     "path": str(Path(capture_path).resolve()),
                     "sha256": capture_sha256,
@@ -1013,6 +1015,8 @@ def antigravity_inbox_read_turn(
     """Resolve the live Antigravity work Turn for an ordinary ``manager-inbox read``."""
     from ...control_plane.quota.execution_preparation import (
         active_task_lease_matches_prepared_receipt,
+        native_preparation_workspace,
+        native_workspace_digest,
     )
     from ...control_plane.quota.settlement import read_heartbeat_settlement
     from ...control_plane.turn_driver.codex_context import (
@@ -1021,9 +1025,6 @@ def antigravity_inbox_read_turn(
     )
     from ...control_plane.turn_driver.native_context_profile import (
         private_capture_supported,
-    )
-    from ...control_plane.turn_driver.codex_execution_preparation import (
-        native_preparation_workspace,
     )
     from ...control_plane.turn_driver.decision_capture import read_context_capture_file
     from ...thread_agent_binding import resolve_registry_thread_agent_binding
@@ -1059,7 +1060,6 @@ def antigravity_inbox_read_turn(
             state.get("session_id") != session
             or state.get("goal_id") != goal_id
             or state.get("agent_id") != agent_id
-            or state.get("inbox_workspace") != native_preparation_workspace(Path.cwd())
             or not isinstance(recovery, dict)
             or recovery.get("goal_id") != goal_id
             or recovery.get("agent_id") != agent_id
@@ -1113,6 +1113,8 @@ def antigravity_inbox_read_turn(
             agent_id,
         ):
             return None
+        cwd = Path.cwd()
+        directory_observation = native_preparation_workspace(cwd)
         readback = read_heartbeat_settlement(
             runtime_root,
             registry_path=registry_path,
@@ -1121,11 +1123,14 @@ def antigravity_inbox_read_turn(
             todo_id=todo_id,
             turn_instance_id=turn_id,
             include_record_bodies=False,
+            inbox_observed_directory_sha256=native_workspace_digest(directory_observation),
         )
         if (
             readback is None
             or (readback.progress or {}).get("state") != "writeback_required"
             or (readback.heartbeat_receipt or {}).get("event_id") != receipt.get("event_id")
+            or readback.native_inbox_directory_matches is False
+            or (readback.native_inbox_directory_matches is None and state.get("inbox_workspace") != directory_observation)
         ):
             return None
         if (
@@ -1136,6 +1141,7 @@ def antigravity_inbox_read_turn(
             todo_id=todo_id,
             agent_id=agent_id,
             prepared_lease=readback.prepared_lease,
+            workspace_path=cwd,
         ):
             return None
         return turn_id
@@ -1149,6 +1155,7 @@ class PendingInboxAttentionProbe:
 
     status: Literal["pending", "empty", "unavailable"]
     digest: str | None = None
+    signal_keys: tuple[str, ...] = ()
 
 
 def probe_pending_inbox_attention(
@@ -1223,13 +1230,15 @@ def probe_pending_inbox_attention(
                 digest = row.get("request_digest") or ""
                 signals.append(f"in:{row['request_id']}:{rev}:{digest}")
 
-    for ret in inbox.get("peer_returns", {}).get("items", []):
+    peer_returns = inbox.get("peer_returns", {})
+    for ret in peer_returns.get("items", []):
         if isinstance(ret, dict) and isinstance(ret.get("request_id"), str):
             signals.append(
                 f"ret:{ret['request_id']}:{ret.get('result_key', 'conclusion')}:{ret.get('request_revision', 1)}"
             )
 
-    for child in inbox.get("native_child_results", {}).get("items", []):
+    native_results = inbox.get("native_child_results", {})
+    for child in native_results.get("items", []):
         if isinstance(child, dict) and isinstance(child.get("turn_instance_id"), str):
             signals.append(f"child:{child['turn_instance_id']}")
 
@@ -1238,11 +1247,23 @@ def probe_pending_inbox_attention(
             signals.append(f"op:{op['operation_id']}")
 
     if not signals:
-        return PendingInboxAttentionProbe(status="empty", digest=None)
-    digest_hex = hashlib.sha256(
-        json.dumps(sorted(set(signals)), separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return PendingInboxAttentionProbe(status="pending", digest=digest_hex)
+        complete = (
+            isinstance(agenda, dict)
+            and agenda.get("scan_complete") is True
+            and not inbox.get("unavailable_count")
+            and not peer_returns.get("unavailable_count")
+            and native_results.get("scan_complete") is not False
+            and not native_results.get("unavailable_count")
+        )
+        return PendingInboxAttentionProbe(status="empty" if complete else "unavailable")
+    unique = sorted(set(signals))
+    digest_hex = hashlib.sha256(json.dumps(unique, separators=(",", ":")).encode("utf-8")).hexdigest()
+    scope = json.dumps(
+        [str(runtime_root.resolve()), str(registry_path.resolve()), goal_id, agent_id, goal_scope.caller_goal_ref],
+        sort_keys=True, separators=(",", ":"),
+    )
+    keys = tuple(hashlib.sha256(f"{scope}\0{signal}".encode("utf-8")).hexdigest() for signal in unique)
+    return PendingInboxAttentionProbe(status="pending", digest=digest_hex, signal_keys=keys)
 
 
 def pending_inbox_attention_digest(

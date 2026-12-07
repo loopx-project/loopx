@@ -46,7 +46,7 @@ export function turnOrigin(started: Pick<StoredEvent, 'data'>): TurnOrigin {
   const d = started.data;
   const imported = d.imported === true;
   const fromTerminal = d.fromTerminal === true;
-  const initiator: TurnOrigin['initiator'] = d.coordination
+  const initiator: TurnOrigin['initiator'] = d.coordination || d.childTaskReport
     ? 'coordination'
     : typeof d.handover === 'string' && d.handover
       ? 'handover'
