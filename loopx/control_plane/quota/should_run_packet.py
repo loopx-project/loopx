@@ -686,6 +686,32 @@ class _QuotaDecisionRoute:
     vision_baseline_initialization: bool = False
 
 
+def _vision_recheck_wait(
+    prepared: _QuotaDecisionPreparation,
+    effective_action: str,
+    due_monitor_attempt: bool,
+    agent_lane_next_action: dict[str, Any] | None,
+    heartbeat_recommendation: dict[str, Any],
+) -> tuple[str, str, dict[str, Any]] | None:
+    if (
+        effective_action != EffectiveAction.NORMAL_RUN.value
+        or prepared.receipt_bound_todo_id
+        or due_monitor_attempt
+        or (agent_lane_next_action or {}).get("todo_id")
+        or not isinstance(prepared.goal_frontier_projection.get("vision_recheck_deadline"), dict)
+    ):
+        return None
+    wait_action = EffectiveAction.QUOTA_SKIP.value
+    reason = "the unchanged vision is within its bounded recheck window"
+    return wait_action, reason, {
+        **heartbeat_recommendation,
+        "recommended_mode": wait_action,
+        "notify": "DONT_NOTIFY",
+        "reason": reason,
+        "spend_policy": "no quota spend while waiting for a vision recheck",
+    }
+
+
 def _resolve_quota_should_run_route(
     prepared: _QuotaDecisionPreparation,
 ) -> _QuotaDecisionRoute:
@@ -833,10 +859,7 @@ def _resolve_quota_should_run_route(
         )
     )
     if receipt_bound_monitor_settled:
-        normal_delivery_allowed = False
-        recovery_allowed = False
-        self_repair_allowed = False
-        should_run = False
+        normal_delivery_allowed = recovery_allowed = self_repair_allowed = should_run = False
         effective_action = EffectiveAction.HEARTBEAT_SETTLED_SKIP.value
         reason = (
             "the receipt-bound monitor poll and required settlement receipts are "
@@ -891,8 +914,7 @@ def _resolve_quota_should_run_route(
         and not ready_deferred_resume_candidates
     )
     if monitor_quiet_skip:
-        normal_delivery_allowed = False
-        should_run = False
+        normal_delivery_allowed = should_run = False
         effective_action = EffectiveAction.MONITOR_QUIET_SKIP.value
         reason = str(
             heartbeat_recommendation.get("reason")
@@ -1039,6 +1061,12 @@ def _resolve_quota_should_run_route(
                         "no quota spend while explicit peer coordination is blocked"
                     ),
                 }
+    if vision_wait := _vision_recheck_wait(
+        prepared, effective_action, due_monitor_attempt, agent_lane_next_action, heartbeat_recommendation,
+    ):
+        normal_delivery_allowed = should_run = False
+        effective_action, reason, heartbeat_recommendation = vision_wait
+        selected_recommended_action = reason
     selected_recommended_action, route_hint_override = run_decision.final_route_guidance(
         effective_action, reason, selected_recommended_action
     )
