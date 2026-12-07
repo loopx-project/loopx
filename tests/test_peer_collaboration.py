@@ -43,7 +43,7 @@ from loopx.chat_store import ChatSessionStore
     r"\\?\UNC\server\share\Peer inbox #1%\messages.sqlite3",
     r"\\server\share\Peer inbox #1%\messages.sqlite3",
 ])
-def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
+def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch, tmp_path):
     import sqlite3
     from pathlib import PureWindowsPath
     from types import SimpleNamespace
@@ -52,7 +52,10 @@ def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
     from loopx.control_plane.collaboration import peer_mailbox
 
     path = PureWindowsPath(raw_path)
-    native_database = SimpleNamespace(absolute=lambda: path)
+    native_database = SimpleNamespace(
+        absolute=lambda: path,
+        parents=(tmp_path / peer_mailbox.DATABASE.parent, tmp_path),
+    )
     connect = sqlite3.connect
     addresses = []
 
@@ -69,6 +72,7 @@ def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
     uri = urlsplit(address)
     assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
     assert unquote_to_bytes(uri.path) == os.fsencode(path)
+    assert (tmp_path / peer_mailbox.PROVISIONED).is_file()
 
 
 def test_peer_mailbox_reopen_preserves_mode_and_address(tmp_path):
