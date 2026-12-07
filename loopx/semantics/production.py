@@ -9,13 +9,15 @@ import json
 import os
 from pathlib import Path
 import selectors
-import shutil
 import subprocess
 import threading
 import time
 from typing import Any, Callable
 
-from ..control_plane.runtime.node_probe import node_typescript_flags
+from ..control_plane.runtime.node_probe import (
+    node_typescript_flags,
+    resolve_node_executable as _resolve_node_executable,
+)
 from .inventory import SourceFile
 from .python_production import (
     _TREES as _PYTHON_PRODUCTION_TREES,
@@ -162,7 +164,7 @@ def _typescript_scan(
 
 
 _REPO_SCAN_SCRIPT = Path(__file__).resolve().parents[2] / 'scripts/semantic_production_scan.mjs'
-_DEFAULT_WHICH = shutil.which
+_DEFAULT_NODE_RESOLVER = _resolve_node_executable
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
 _DEFAULT_TS_SCAN_TIMEOUT_SECONDS = 60.0
 _MAX_TS_SERVER_STDERR_BYTES = 65536
@@ -411,17 +413,25 @@ def _invoke_typescript_via_server(
     return parsed.get('result')
 
 
+def _require_node_executable() -> str:
+    node = _resolve_node_executable()
+    if node is None:
+        raise ValueError(
+            'TypeScript semantic scan needs Node.js on PATH or a valid LOOPX_NODE_BIN; '
+            'see the Node.js requirement in CONTRIBUTING.md'
+        )
+    return node
+
+
 def _invoke_typescript_scan(
     root: Path, payload: dict[str, Any], ts_paths: set[str],
     *, timeout: float | None = None,
 ) -> Any:
     """Invoke the Node TypeScript AST scanner with one bounded error boundary."""
-    node = shutil.which('node')
-    if node is None:
-        raise ValueError('TypeScript semantic scan needs Node.js on PATH; see the Node.js requirement in CONTRIBUTING.md')
+    node = _require_node_executable()
     effective_timeout = _DEFAULT_TS_SCAN_TIMEOUT_SECONDS if timeout is None else timeout
     script_path = root / 'scripts/semantic_production_scan.mjs'
-    if (os.name == 'posix' and shutil.which is _DEFAULT_WHICH and subprocess.run is _DEFAULT_SUBPROCESS_RUN
+    if (os.name == 'posix' and _resolve_node_executable is _DEFAULT_NODE_RESOLVER and subprocess.run is _DEFAULT_SUBPROCESS_RUN
             and script_path.resolve() == _REPO_SCAN_SCRIPT.resolve()):
         return _invoke_typescript_via_server(node, script_path, payload, ts_paths, timeout=effective_timeout)
     completed = subprocess.run(
@@ -481,8 +491,7 @@ def submit_typescript_batch_scan(
     if not ts_sources or not requests:
         empty: dict[str, list[dict[str, Any]]] = {str(req['id']): [] for req in requests}
         return lambda: empty
-    if shutil.which('node') is None:
-        raise ValueError('TypeScript semantic scan needs Node.js on PATH; see the Node.js requirement in CONTRIBUTING.md')
+    _require_node_executable()
     executor = ThreadPoolExecutor(max_workers=1)
     future = executor.submit(run_typescript_batch_scan, root, ts_sources, requests)
 
@@ -639,7 +648,7 @@ def probe_settlement_binding_production(vocabulary: dict[str, Any]) -> list[Prod
                  for count in (2, 3) for group in combinations(bindings, count)]
     probes.extend(conflicts)
     completed = subprocess.run(
-        ['node', '--no-warnings', '--experimental-strip-types', *node_typescript_flags(),
+        [_require_node_executable(), '--no-warnings', '--experimental-strip-types', *node_typescript_flags(),
          str(root / 'scripts/settlement_binding_witness.mts')],
         input=json.dumps({'probes': probes}), capture_output=True, text=True,
         encoding='utf-8', check=False,
@@ -684,7 +693,7 @@ def probe_quota_run_decision_production(vocabulary: dict[str, Any]) -> list[Prod
     root = Path(__file__).resolve().parents[2]
     try:
         completed = subprocess.run(
-            ['node', '--no-warnings', '--experimental-strip-types', *node_typescript_flags(),
+            [_require_node_executable(), '--no-warnings', '--experimental-strip-types', *node_typescript_flags(),
              str(root / 'scripts/quota_run_decision_witness.mts')],
             input=json.dumps({'values': vocabulary['values']}), capture_output=True,
             text=True, encoding='utf-8', check=False, timeout=30,

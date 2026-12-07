@@ -381,11 +381,11 @@ def test_typescript_scan_names_the_missing_setup_step(monkeypatch):
     from loopx.semantics import production
 
     source = [SourceFile('loopx/example.ts', '.ts', 'export const x = 1;\n')]
-    monkeypatch.setattr(production.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(production, '_resolve_node_executable', lambda: None)
     with pytest.raises(ValueError, match='needs Node.js on PATH'):
         production.run_typescript_scan(ROOT, source, {})
 
-    monkeypatch.setattr(production.shutil, 'which', lambda name: '/usr/bin/node')
+    monkeypatch.setattr(production, '_resolve_node_executable', lambda: '/usr/bin/node')
     missing = "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'typescript' imported from x.mjs"
     monkeypatch.setattr(
         production.subprocess, 'run',
@@ -395,6 +395,31 @@ def test_typescript_scan_names_the_missing_setup_step(monkeypatch):
         production.run_typescript_scan(ROOT, source, {})
     assert str(raised.value) == production.NPM_DEV_DEPENDENCIES_MISSING
     assert 'x.mjs' not in str(raised.value), 'parser stderr must never reach public diagnostics'
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    ("settlement_binding_kind", "todo"), ("effective_action", "normal_run"),
+])
+def test_executable_witness_uses_the_selected_node(name, expected, tmp_path, monkeypatch):
+    from loopx.control_plane.runtime.node_probe import resolve_node_executable
+    from loopx.semantics import production
+
+    installed = resolve_node_executable()
+    if installed is None:
+        pytest.skip("Node required for the TypeScript witness")
+    vocabulary = json.loads((ROOT / "loopx/semantics/vocabulary_v0.json").read_text())["vocabularies"][name]
+    witness = production.INPUT_WITNESSES[vocabulary["input_producer"]]
+    original_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("LOOPX_NODE_BIN", installed)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    rows = witness(vocabulary)
+    observed = set().union(*(row.values for row in rows))
+    assert expected in observed
+    assert observed <= set(vocabulary["values"])
+    monkeypatch.setenv("PATH", original_path)
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(tmp_path / "missing-node"))
+    with pytest.raises(ValueError, match="needs Node.js"):
+        witness(vocabulary)
 
 
 def test_typescript_batch_scan_matches_single_queries_and_preserves_syntax_boundary():

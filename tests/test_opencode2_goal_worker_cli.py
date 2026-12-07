@@ -142,6 +142,20 @@ def test_worker_reported_failure_keeps_ok_false(monkeypatch) -> None:
     assert payload["error"] == "boom"
 
 
+def test_api_worker_respects_invalid_explicit_node(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(tmp_path / "missing-node"))
+    monkeypatch.setattr(
+        "loopx.cli_commands.opencode2_goal_worker.subprocess.Popen",
+        lambda *_a, **_kw: pytest.fail("the worker must not launch PATH node"),
+    )
+    captured = []
+    code = handle_opencode2_goal_worker_command(
+        _worker_args(), lambda payload, _fmt, _renderer: captured.append(payload),
+    )
+    assert code == 1
+    assert captured[0]["error_kind"] == "node_unavailable"
+
+
 def test_missing_node_is_reported_as_node_unavailable(monkeypatch) -> None:
     def raise_not_found(*args, **kwargs):
         raise FileNotFoundError("node")
