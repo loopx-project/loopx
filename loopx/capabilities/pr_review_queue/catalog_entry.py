@@ -56,7 +56,7 @@ PR_REVIEW_CATALOG_ENTRY: dict[str, Any] = {
         "candidates without repeating handled work or granting external writes."
     ),
     "entry_command": (
-        "loopx pr-review --repo <owner/repo> --state open "
+        "loopx pr-review [--repo <owner/repo>] --state open "
         "--goal-id <goal-id> --agent-id <agent-id> "
         "--autonomous-observation --format json"
     ),
@@ -73,16 +73,16 @@ PR_REVIEW_CATALOG_ENTRY: dict[str, Any] = {
         },
         {
             "command": (
-                "loopx pr-review --repo <owner/repo> --state open "
+                "loopx pr-review [--repo <owner/repo>] --state open "
                 "--goal-id <goal-id> --agent-id <agent-id> "
                 "--autonomous-observation --format json"
             ),
-            "purpose": "Observe one complete public PR queue and emit at most one exact-head candidate.",
+            "purpose": "Observe one complete public PR queue (or Goal-configured multi-repository tiers when --repo is omitted) and emit at most one exact-head candidate.",
             "write_boundary": "public GitHub metadata read only; no review, comment, todo, push, or merge write",
         },
         {
             "command": (
-                "loopx pr-review --repo <owner/repo> --state open "
+                "loopx pr-review [--repo <owner/repo>] --state open "
                 "--goal-id <goal-id> --agent-id <agent-id> "
                 "--autonomous-observation --previous-observation-json "
                 "<previous.json> [--projected-exact-head NUMBER@HEAD_OID] "
@@ -94,7 +94,7 @@ PR_REVIEW_CATALOG_ENTRY: dict[str, Any] = {
         },
         {
             "command": (
-                "loopx pr-review --repo <owner/repo> --state open "
+                "loopx pr-review [--repo <owner/repo>] --state open "
                 "--goal-id <goal-id> --agent-id <agent-id> "
                 "--autonomous-observation --observation-state-file "
                 "<ignored-local-checkpoint.json> "

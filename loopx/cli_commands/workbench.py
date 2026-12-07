@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ..control_plane.runtime.node_probe import node_typescript_flags, probe_node
+from ..control_plane.runtime.node_probe import NODE_BIN_ENV_VAR, node_typescript_flags, probe_node
 from ..paths import global_registry_path
 
 
@@ -107,7 +107,8 @@ def handle_workbench_command(args, *, print_payload, output_format, explicit_reg
                     str(entry),
                 ],
                 input=json.dumps(request), capture_output=True, text=True, encoding="utf-8",
-                timeout=65, env=os.environ.copy(), check=False,
+                # Core changes cwd and Workbench accounts can replace PATH.
+                env={**os.environ, NODE_BIN_ENV_VAR: probe.executable}, timeout=65, check=False,
             )
             payload = json.loads(result.stdout)
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:

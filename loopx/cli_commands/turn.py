@@ -218,6 +218,15 @@ def _handle_turn_command_scoped(
 
         goal_ref = capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id)
         resume_instance = getattr(args, "resume_turn_instance_id", None)
+        if getattr(args, "codex_controller_worker_preview", None) is None:
+            if args.iteration_context is None:
+                args.iteration_context = "resume"
+        elif not args.resume_turn_key and resume_instance is None:
+            from .turn_host_request import codex_role_iteration_context
+
+            args.iteration_context = codex_role_iteration_context(
+                args.iteration_context, args.codex_controller_worker_continue_from,
+            )
         cli_start_sha256 = None
         cli_start_replay = None
         if (args.turn_command == "run-once" and args.execute and args.turn_instance_id
@@ -394,10 +403,20 @@ def _handle_turn_command_scoped(
             from ..capabilities.decision_context.turn_start_hook import (
                 extend_turn_start_dispatch as extend_decision_context,
             )
+            from ..capabilities.machine_configuration.verify_tree_packs import (
+                extend_turn_start_dispatch as extend_verify_tree_packs,
+            )
             from ..capabilities.semantic_preference.agent_preferences import extend_turn_start_dispatch as extend_preferences
             turn_start_hook_dispatch = extend_preferences(turn_start_hook_dispatch, runtime_root=runtime_root,
                 registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id)
             turn_start_hook_dispatch = extend_decision_context(
+                turn_start_hook_dispatch,
+                runtime_root=runtime_root,
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+            )
+            turn_start_hook_dispatch = extend_verify_tree_packs(
                 turn_start_hook_dispatch,
                 runtime_root=runtime_root,
                 registry_path=registry_path,

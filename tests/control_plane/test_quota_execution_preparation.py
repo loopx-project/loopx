@@ -662,6 +662,21 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     if location == "root":
         assert list(root.iterdir()) == [native]
     read = shlex.split(ready["recovery"]["command"])
+    unrelated = subprocess.run([*read, "--select", "/reason"], cwd=tmp_path,
+        capture_output=True, text=True, check=True, timeout=30)
+    unrelated_page = json.loads(unrelated.stdout)
+    assert unrelated_page["ok"] and unrelated_page["eof"]
+    journal_path = native / "session.json"
+    partial = subprocess.run([*read, "--select", "/interaction_contract/cli_channel", "--page-bytes", "1000"],
+        cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+    partial_page = json.loads(partial.stdout)
+    assert partial_page["ok"] and not partial_page["eof"]
+    for observation in (unrelated_page, partial_page):
+        subprocess.run(hook, input=json.dumps({**hook_event, "tool_response": observation}), env=hook_env,
+            cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+        prepared_journal = json.loads(journal_path.read_text())["host_execution_preparation"]
+        assert "ready_read_observed" not in prepared_journal
+        assert "ready_presented_sha256" not in prepared_journal
     runtime_capabilities = "/agent_identity/runtime_available_capabilities"
     pointers = ["/execution_preparation", "/selected_todo", "/heartbeat_receipt", "/interaction_contract/cli_channel",
         runtime_capabilities,
@@ -726,6 +741,13 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     # Simulate a Host losing the successful Hook output and presenting its
     # original pre-claim capture again in the same session.
     assert _present_saved_guard(tmp_path, native, capture, scenario, "preparation-turn") == digest
+    journal_path = native / "session.json"
+    journal = json.loads(journal_path.read_bytes())
+    # Older journals can retain an observation which the current authority
+    # does not confirm. It must never suppress recovery of an unsettled Turn.
+    journal["host_execution_preparation"]["settlement_observed"] = True
+    journal["host_execution_preparation"]["ready_read_observed"] = True
+    journal_path.write_text(json.dumps(journal), encoding="utf-8")
     lost_output = subprocess.run(hook, input=json.dumps(hook_event), env=hook_env, cwd=tmp_path,
         capture_output=True, text=True, timeout=30)
     assert lost_output.returncode == 0, lost_output.stderr
@@ -753,6 +775,10 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
             env=hook_env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
         assert shown.returncode == 0, shown.stderr
         assert ("host_execution_preparation_readback_required" in shown.stdout) is should_repeat, shown.stdout
+    prepared_journal = json.loads(journal_path.read_bytes())["host_execution_preparation"]
+    assert "settlement_observed" not in prepared_journal
+    assert "ready_read_observed" not in prepared_journal
+    assert prepared_journal["ready_presented_sha256"] == prepared_journal["ready_capture"]["sha256"]
     assert log.read_bytes() == events
 
     source = Path(source)

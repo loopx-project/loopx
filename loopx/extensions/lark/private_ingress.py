@@ -60,16 +60,19 @@ def recovery_source_matches(record: Mapping[str, Any], source: Mapping[str, Any]
     message_type = record["event"].get("message_type")
     if source.get("msg_type", source.get("message_type")) != message_type:
         return False
-    if message_type == "post":
-        # Posts froze their rendering at intake. Text-only input must also equal
-        # the admitted text. For image input Core separately verifies the saved
-        # attachment bytes against the original Turn.
+    if message_type in {"image", "post"}:
+        # Posts and image messages froze their rendering at intake. Text-only
+        # posts must also equal the admitted text. For image input Core
+        # separately verifies the saved attachment bytes against the original Turn.
         frozen = record.get("source_content")
         images = record.get("attachments")
         frozen_images = (isinstance(images, list) and bool(images)
-            and images == native.get("attachments") and record.get("message") == native.get("message"))
+            and images == native.get("attachments")
+            and record.get("message") == expected
+            and record.get("reply_context_message", record.get("message")) == native.get("message"))
         if (record.get("attachment_notice") or not isinstance(frozen, str)
-                or (not frozen_images and (images != [] or native.get("attachments")
+                or (not frozen_images and (message_type == "image" or images != []
+                                          or native.get("attachments")
                                           or frozen.strip() != expected))):
             return False
         expected = frozen
