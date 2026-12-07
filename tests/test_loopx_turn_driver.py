@@ -1176,6 +1176,74 @@ def _write_live_fixture(
     return project, runtime, registry
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, monkeypatch, provider):
+    from benchmark.runtime.codex import Execution
+    from benchmark.runtime.sessions import BenchmarkSessionWake
+    from tests.test_loopx_turn_codex_cli import _fake_codex
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, extra_agent_todo_lines=(
+        "- [ ] [P1] Complete the successor fixture.",
+        "  <!-- loopx:todo todo_id=todo_fixture0002 status=open task_class=advancement_task "
+        "action_kind=fixture claimed_by=codex-fixture priority=P1 -->",
+    ))
+    binary, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    # A planning exec observes the native ID before either Todo is executed.
+    env = {"LOOPX_RUNTIME_ROOT": str(runtime), "LOOPX_REGISTRY": str(registry),
+           "LOOPX_GOAL_ID": "loopx-turn-fixture", "LOOPX_AGENT_ID": "codex-fixture",
+           "LOOPX_PROJECT": str(project), "CODEX_HOME": str(home), "CODEX_BIN": str(binary),
+           "MODEL_NAME": "fixture-model", "REASONING_EFFORT": "high"}
+    wake = BenchmarkSessionWake(env, Execution(context="resume", sandbox="read-only"), {})
+    observed = tmp_path / "planning-stream.jsonl"
+    observed.write_text('{"type":"thread.started","thread_id":"session-fixture-0001"}\n')
+    wake.observe(observed)
+    binary.write_text(binary.read_text().replace('"validated_progress"', '"validated_completion"').replace(
+        'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+        'pathlib.Path("completed-todo.txt").write_text("complete")\nresult.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+    ))
+    cli_route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    host_selection = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+                      "--host", "codex-cli", "--execution-mode", "isolated-headless"]
+    argv = [*cli_route, "turn", "run-once", *host_selection, "--project", str(project),
+            "--codex-bin", str(binary), "--codex-model", "fixture-model",
+            "--codex-reasoning-effort", "high", "--codex-sandbox", "read-only",
+            "--no-global-sync", "--validation-command-json",
+            json.dumps([sys.executable, "-c", "from pathlib import Path; assert Path('completed-todo.txt').read_text() == 'complete'"]),
+            "--execute"]
+    results = []
+    for number in range(2):
+        instance = ["--turn-instance-id", f"completion-{number}"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli_main([*cli_route, "turn", "plan", *host_selection, *instance,
+                             "--include-transaction-detail"])
+        plan = json.loads(output.getvalue())
+        assert code == 0, plan
+        assert plan["session"]["action"] == "resume"
+        assert not any(plan["effects"].values())
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli_main([*argv, *instance])
+        result = json.loads(output.getvalue())
+        assert code == 0, result
+        assert result["status"] == "committed", result
+        assert result["resume_turn_key"] == plan["transaction"]["turn_key"]
+        results.append(result)
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(calls) == 2 and all("resume" in call and "session-fixture-0001" in call for call in calls)
+    assert results[0]["resume_turn_key"] != results[1]["resume_turn_key"]
+    journals = [json.loads(path.read_text()) for path in (runtime / "goals/loopx-turn-fixture/turns").glob("*.json")]
+    assert {journal["writeback"]["completion"]["todo_id"] for journal in journals} == {
+        "todo_fixture0001", "todo_fixture0002",
+    }
+
+
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch, provider):
     from types import SimpleNamespace
