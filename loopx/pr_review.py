@@ -1149,7 +1149,9 @@ def build_pr_review_packet(
         )
     )
     from .capabilities.pr_review_queue.order import order_queue
-    normalized_all = order_queue(normalized_all, review_order)
+    normalized_all = order_queue(
+        normalized_all, review_order, repositories=repositories
+    )
     packet_limit = len(requested_targets) if requested_targets else max(1, limit)
     unmerged_all = [item for item in normalized_all if str(item.get("state") or "").upper() != "MERGED"]
     merged_all = [item for item in normalized_all if str(item.get("state") or "").upper() == "MERGED"]
@@ -1366,6 +1368,7 @@ def build_pr_review_packet(
             review_priority=normalized_priority,
             review_order=review_order,
             owner_logins=owner_identity["owner_logins"] if owner_identity else (),
+            repositories=repositories,
         ),
         "review_sequence": review_sequence,
         "review_groups": review_groups,

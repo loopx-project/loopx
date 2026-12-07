@@ -1,10 +1,10 @@
 /*
- * LoopX Workbench minimal visual surface + 3D Sculptural Mobius LoopX motion contract.
+ * LoopX Workbench minimal visual surface + orbital infinity motion contract.
  *
  * Loaded after styles.css, liquid-glass.css, and loopx.css to enforce:
  * - Pure #FFFFFF light / #1B1A1F dark canvas with zero card drop shadows and zero glass haze.
  * - Single 1px vertical hairline separating #F8F8F7 sidebar from the main canvas; zero inner rules.
- * - Unobstructed centered conversation column (max-width: 760px) with 36px right-edge icon rail
+ * - Unobstructed centered conversation column (max-width: var(--content-w)) with 36px right-edge icon rail
  *   and on-demand slide-out overlay drawer instead of a permanent 364px right squeeze.
  * - Borderless single-line subtask summaries + ONE pure-white 1px numbered inline decision card
  *   (1 / 2 / 3 (esc)) directly above the composer + quiet 11.5px footer status strip underneath.
@@ -12,208 +12,65 @@
  */
 
 /* ==========================================================================
-   1. 3D Sculptural Mobius LoopCycleIcon Tokens & Zero-Seam Parallax Motion
+   1. Orbital Infinity Brand & State Motion
    ========================================================================== */
 .loop-cycle-icon {
   display: inline-block;
   flex: none;
   vertical-align: middle;
   overflow: visible;
-  /* Default idle / settled sculpted graphite-silver material (light) */
-  --loop-3d-edge: #7b7b86;
-  --loop-3d-back-core: #464650;
-  --loop-3d-front-crest: #bfc0ca;
-  --loop-3d-vert-top: rgba(255, 255, 255, 0.52);
-  --loop-3d-vert-bot: rgba(22, 22, 30, 0.32);
-  --loop-3d-rim: rgba(255, 255, 255, 0.84);
-  --loop-3d-back-rim: rgba(232, 232, 240, 0.34);
-  --loop-3d-shade: rgba(24, 24, 32, 0.30);
-  --loop-3d-ao: rgba(18, 18, 26, 0.58);
-  --loop-3d-gap: rgba(255, 255, 255, 0.52);
-  --loop-3d-pulse-tail: #9bc8ff;
-  --loop-3d-pulse-core: #ffffff;
-  --loop-3d-back-pulse-tail: #73a6ee;
-  --loop-3d-back-pulse-core: #e6f2ff;
-  --loop-3d-needs-dot: #fff9ee;
-}
-
-.loop-cycle-icon.is-running {
-  --loop-3d-edge: #3b6ec0;
-  --loop-3d-back-core: #1c396b;
-  --loop-3d-front-crest: #7eb2f7;
-  --loop-3d-vert-top: rgba(225, 240, 255, 0.52);
-  --loop-3d-vert-bot: rgba(16, 36, 74, 0.40);
-  --loop-3d-rim: rgba(244, 250, 255, 0.86);
-  --loop-3d-back-rim: rgba(190, 220, 255, 0.40);
-  --loop-3d-shade: rgba(16, 36, 74, 0.38);
-  --loop-3d-ao: rgba(10, 24, 52, 0.68);
-}
-
-.loop-cycle-icon.is-needs_you {
-  --loop-3d-edge: #c07428;
-  --loop-3d-back-core: #6b3d12;
-  --loop-3d-front-crest: #f2b86e;
-  --loop-3d-vert-top: rgba(255, 242, 218, 0.50);
-  --loop-3d-vert-bot: rgba(58, 28, 6, 0.36);
-  --loop-3d-rim: rgba(255, 248, 235, 0.84);
-  --loop-3d-back-rim: rgba(248, 212, 162, 0.36);
-  --loop-3d-shade: rgba(60, 29, 6, 0.36);
-  --loop-3d-ao: rgba(46, 20, 4, 0.62);
+  --loop-orbit-start: #38bdf8;
+  --loop-orbit-mid: #6366f1;
+  --loop-orbit-end: #8b5cf6;
+  --loop-orbit-flow: #ffffff;
+  --loop-node-center: #4338ca;
+  --loop-node-start: #0ea5e9;
+  --loop-node-end: #7c3aed;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .loop-cycle-icon {
-    --loop-3d-edge: #7f7f8c;
-    --loop-3d-back-core: #3a3a44;
-    --loop-3d-front-crest: #cbcbd6;
-    --loop-3d-vert-top: rgba(245, 245, 252, 0.34);
-    --loop-3d-vert-bot: rgba(10, 10, 16, 0.52);
-    --loop-3d-rim: rgba(246, 246, 252, 0.60);
-    --loop-3d-back-rim: rgba(204, 204, 216, 0.24);
-    --loop-3d-shade: rgba(10, 10, 16, 0.52);
-    --loop-3d-ao: rgba(6, 6, 10, 0.80);
-    --loop-3d-gap: rgba(12, 12, 16, 0.65);
-    --loop-3d-needs-dot: #fff6e3;
-  }
-  :root:not([data-theme='light']) .loop-cycle-icon.is-running {
-    --loop-3d-edge: #4c82ca;
-    --loop-3d-back-core: #1a345b;
-    --loop-3d-front-crest: #9bc8ff;
-    --loop-3d-vert-top: rgba(218, 238, 255, 0.42);
-    --loop-3d-vert-bot: rgba(10, 22, 44, 0.52);
-    --loop-3d-rim: rgba(235, 246, 255, 0.76);
-    --loop-3d-back-rim: rgba(176, 214, 255, 0.34);
-    --loop-3d-shade: rgba(9, 18, 36, 0.54);
-    --loop-3d-ao: rgba(5, 10, 22, 0.84);
-    --loop-3d-pulse-tail: #8ac0ff;
-    --loop-3d-pulse-core: #f5faff;
-    --loop-3d-back-pulse-tail: #5f96df;
-    --loop-3d-back-pulse-core: #cfe6ff;
-  }
-  :root:not([data-theme='light']) .loop-cycle-icon.is-needs_you {
-    --loop-3d-edge: #c57a2e;
-    --loop-3d-back-core: #5d350f;
-    --loop-3d-front-crest: #fcd396;
-    --loop-3d-vert-top: rgba(255, 238, 206, 0.42);
-    --loop-3d-vert-bot: rgba(38, 18, 4, 0.50);
-    --loop-3d-rim: rgba(255, 246, 228, 0.80);
-    --loop-3d-back-rim: rgba(252, 212, 152, 0.32);
-    --loop-3d-shade: rgba(42, 20, 4, 0.50);
-    --loop-3d-ao: rgba(22, 10, 2, 0.80);
+    --loop-orbit-mid: #818cf8;
+    --loop-orbit-end: #a78bfa;
+    --loop-node-center: #e0e7ff;
+    --loop-node-start: #7dd3fc;
+    --loop-node-end: #c4b5fd;
   }
 }
 
-:root[data-theme='dark'] .loop-cycle-icon,
 [data-theme='dark'] .loop-cycle-icon {
-  --loop-3d-edge: #7f7f8c;
-  --loop-3d-back-core: #3a3a44;
-  --loop-3d-front-crest: #cbcbd6;
-  --loop-3d-vert-top: rgba(245, 245, 252, 0.34);
-  --loop-3d-vert-bot: rgba(10, 10, 16, 0.52);
-  --loop-3d-rim: rgba(246, 246, 252, 0.60);
-  --loop-3d-back-rim: rgba(204, 204, 216, 0.24);
-  --loop-3d-shade: rgba(10, 10, 16, 0.52);
-  --loop-3d-ao: rgba(6, 6, 10, 0.80);
-  --loop-3d-gap: rgba(12, 12, 16, 0.65);
-  --loop-3d-needs-dot: #fff6e3;
+  --loop-orbit-mid: #818cf8;
+  --loop-orbit-end: #a78bfa;
+  --loop-node-center: #e0e7ff;
+  --loop-node-start: #7dd3fc;
+  --loop-node-end: #c4b5fd;
 }
 
-:root[data-theme='dark'] .loop-cycle-icon.is-running,
-[data-theme='dark'] .loop-cycle-icon.is-running {
-  --loop-3d-edge: #4c82ca;
-  --loop-3d-back-core: #1a345b;
-  --loop-3d-front-crest: #9bc8ff;
-  --loop-3d-vert-top: rgba(218, 238, 255, 0.42);
-  --loop-3d-vert-bot: rgba(10, 22, 44, 0.52);
-  --loop-3d-rim: rgba(235, 246, 255, 0.76);
-  --loop-3d-back-rim: rgba(176, 214, 255, 0.34);
-  --loop-3d-shade: rgba(9, 18, 36, 0.54);
-  --loop-3d-ao: rgba(5, 10, 22, 0.84);
-  --loop-3d-pulse-tail: #8ac0ff;
-  --loop-3d-pulse-core: #f5faff;
-  --loop-3d-back-pulse-tail: #5f96df;
-  --loop-3d-back-pulse-core: #cfe6ff;
-}
-
-:root[data-theme='dark'] .loop-cycle-icon.is-needs_you,
-[data-theme='dark'] .loop-cycle-icon.is-needs_you {
-  --loop-3d-edge: #c57a2e;
-  --loop-3d-back-core: #5d350f;
-  --loop-3d-front-crest: #fcd396;
-  --loop-3d-vert-top: rgba(255, 238, 206, 0.42);
-  --loop-3d-vert-bot: rgba(38, 18, 4, 0.50);
-  --loop-3d-rim: rgba(255, 246, 228, 0.80);
-  --loop-3d-back-rim: rgba(252, 212, 152, 0.32);
-  --loop-3d-shade: rgba(42, 20, 4, 0.50);
-  --loop-3d-ao: rgba(22, 10, 2, 0.80);
-}
-
-/* Synchronized 100-unit closed-loop parallax comet across back (0..50) and front (50..100) strands */
-.loop-cycle-back-flow {
-  stroke-dasharray: 28 72;
-  opacity: 0.66;
-  animation: loop-mobius-back-tail 2s linear infinite;
-}
-
-.loop-cycle-front-flow {
-  stroke-dasharray: 28 72;
-  opacity: 0.76;
-  animation: loop-mobius-front-tail 2s linear infinite;
-}
-
-.loop-cycle-back-core {
-  stroke-dasharray: 9 91;
-  opacity: 0.90;
-  animation: loop-mobius-back-core 2s linear infinite;
-}
-
-.loop-cycle-front-core {
-  stroke-dasharray: 9 91;
-  opacity: 0.98;
-  animation: loop-mobius-front-core 2s linear infinite;
+.loop-cycle-flow {
+  stroke-dasharray: 22 78;
+  animation: loop-orbit-flow 2s linear infinite;
 }
 
 .loop-cycle-pause-dot {
-  animation: loop-mobius-breath 2.6s ease-in-out infinite;
+  animation: loop-orbit-breath 2.6s ease-in-out infinite;
 }
 
-@keyframes loop-mobius-back-tail {
-  from { stroke-dashoffset: 28; }
-  to { stroke-dashoffset: -72; }
+@keyframes loop-orbit-flow {
+  from { stroke-dashoffset: 12; }
+  to { stroke-dashoffset: -88; }
 }
 
-@keyframes loop-mobius-front-tail {
-  from { stroke-dashoffset: 78; }
-  to { stroke-dashoffset: -22; }
-}
-
-@keyframes loop-mobius-back-core {
-  from { stroke-dashoffset: 9; }
-  to { stroke-dashoffset: -91; }
-}
-
-@keyframes loop-mobius-front-core {
-  from { stroke-dashoffset: 59; }
-  to { stroke-dashoffset: -41; }
-}
-
-@keyframes loop-mobius-breath {
+@keyframes loop-orbit-breath {
   0%, 100% { opacity: 0.94; }
   50% { opacity: 0.52; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .loop-cycle-back-flow,
-  .loop-cycle-front-flow,
-  .loop-cycle-back-core,
-  .loop-cycle-front-core,
+  .loop-cycle-flow,
   .loop-cycle-pause-dot {
     animation: none;
   }
-  .loop-cycle-back-flow { stroke-dashoffset: 4; }
-  .loop-cycle-front-flow { stroke-dashoffset: 4; }
-  .loop-cycle-back-core { stroke-dashoffset: -15; }
-  .loop-cycle-front-core { stroke-dashoffset: -15; }
+  .loop-cycle-flow { stroke-dashoffset: 4; }
   .loop-cycle-pause-dot { opacity: 0.92; }
 }
 
@@ -319,23 +176,26 @@
     --column-shift: 0px;
     --lean-shift: 0px;
   }
-  /* The panel stands 44px further in than it did (the rail has the edge), so the room it needs
-     is 408px. The column moves left by as much of that as its own centring does not already
-     free, up to the 218px that leaves 12px between text and panel at the narrowest window that
-     offers the dock. With the list put away the column is centred and simply clears half the
-     column plus the panel. */
-  .main.lean.overview-room {
-    --column-shift: max(var(--lean-shift, 0px), clamp(0px, calc((1544px - var(--main-w, 0px)) / 2), 218px));
+  /* Keep the reading column clear of the floating right-edge tool rail (36px + 14px = 50px;
+     22px when collapsed) whenever no docked side panel already sits between .main and the rail. */
+  .shell:has(> .wb-right-rail:not(.is-collapsed)):not(:has(> .files-panel, > .git-panel, > .trace-side, > .agent-panel)) > .main.lean:not(.overview-room) {
+    --column-shift: clamp(0px, calc(var(--content-w) / 2 + 60px - var(--main-w, 0px) / 2), 18px);
+  }
+  .shell:has(> .wb-right-rail.is-collapsed):not(:has(> .files-panel, > .git-panel, > .trace-side, > .agent-panel)) > .main.lean:not(.overview-room) {
+    --column-shift: clamp(0px, calc(var(--content-w) / 2 + 32px - var(--main-w, 0px) / 2), 4px);
+  }
+  /* The standing overview dock (340px) sits 60px off the right edge beside the expanded rail
+     (400px -> 412px with a 12px gap; cap (412 - 24) / 2 = 194px) or 30px beside the collapsed
+     rail (370px -> 382px with a 12px gap; cap (382 - 24) / 2 = 179px). Deriving shift from
+     --content-w keeps clearance exact across widened desktop columns and sidebar states. */
+  .main.lean.overview-room,
+  .app.sidebar-hidden .main.lean.overview-room {
+    --column-shift: clamp(0px, calc(var(--content-w) / 2 + 412px - var(--main-w, 0px) / 2), 194px);
     --column-extra: 0px;
   }
-  .shell:has(> .wb-right-rail.is-collapsed) > .main.lean.overview-room {
-    --column-shift: max(var(--lean-shift, 0px), clamp(0px, calc((1488px - var(--main-w, 0px)) / 2), 190px));
-  }
-  .app.sidebar-hidden .main.lean.overview-room {
-    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 408px - var(--main-w, 0px) / 2));
-  }
+  .shell:has(> .wb-right-rail.is-collapsed) > .main.lean.overview-room,
   .app.sidebar-hidden .shell:has(> .wb-right-rail.is-collapsed) > .main.lean.overview-room {
-    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 380px - var(--main-w, 0px) / 2));
+    --column-shift: clamp(0px, calc(var(--content-w) / 2 + 382px - var(--main-w, 0px) / 2), 179px);
   }
   .main.overview-room .steward-page.is-chat {
     width: calc(100% - 408px);
@@ -508,7 +368,7 @@
   color: var(--text);
 }
 
-.brand-mobius {
+.brand-orbital {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -927,6 +787,39 @@
   --shadow-card: none;
   --radius-lg: 14px;
   --radius-xl: 18px;
+}
+
+/* Widen the desktop conversation document & composer frame to 840px while keeping mobile (< 900px) untouched. */
+@media (min-width: 900px) {
+  :root {
+    --content-w: 840px;
+  }
+
+  /* Match .scroller's 24px desktop horizontal inset so composer and bars stay flush when narrowed. */
+  .composer-slot > .composer {
+    max-width: calc(var(--content-w) + 48px);
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+
+  .banner,
+  .demo-bar,
+  .notice-row,
+  .agent-login-recovery {
+    width: min(var(--content-w), calc(100% - 48px));
+  }
+
+  /* Proportionally widen user prompt bubbles alongside the 840px desktop reading column. */
+  .bubble,
+  .bubble-quote,
+  .sent-images {
+    max-width: min(82%, 680px);
+  }
+
+  .message-edit,
+  .sent-notes {
+    width: min(82%, 680px);
+  }
 }
 
 /* Flat, borderless sub-conversation & handoff-branch drawer directly on the sidebar canvas:
@@ -2920,12 +2813,19 @@
   }
 }
 
-/* Align inline decision card width pixel-for-pixel with composer-box (760px) */
+/* Align inline decision card width pixel-for-pixel with composer-box (var(--content-w)) */
 .main-dock.is-inline {
   width: 100%;
   max-width: calc(var(--content-w, 760px) + 32px);
   margin: 0 auto;
   padding: 0 16px;
+}
+
+@media (min-width: 900px) {
+  .main-dock.is-inline {
+    max-width: calc(var(--content-w) + 48px);
+    padding: 0 24px;
+  }
 }
 
 .main-dock.is-inline .main-dock-tray {
@@ -3097,7 +2997,7 @@
   color: var(--text);
 }
 
-/* 4th Discovery pill: pure white with restrained mist-blue 1px hairline + 3D Mobius */
+/* 4th Discovery pill: pure white with restrained mist-blue 1px hairline + orbital infinity */
 .loop-starter-card.loop-starter-discover {
   background: var(--surface) !important;
   border-color: var(--wb-accent-border) !important;
