@@ -177,6 +177,9 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 "share/loopx/skills/loopx-pr-review/agents" = [
   "skills/loopx-pr-review/agents/openai.yaml",
 ]
+"share/loopx/skills/loopx-pr-review/references" = [
+  "skills/loopx-pr-review/references/adversarial-review-lenses.md",
+]
 "share/loopx/skills/loopx-doc-registry" = [
   "skills/loopx-doc-registry/SKILL.md",
   "skills/loopx-doc-registry/.loopx-skill-scope",

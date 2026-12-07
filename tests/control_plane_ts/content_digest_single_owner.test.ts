@@ -191,6 +191,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/work_items/operation_agent_handoff.ts",
   "control_plane/work_items/goal_context_source.ts",
   "control_plane/work_items/interaction_contract.ts",
+  "control_plane/work_items/meta_goal_measurements.ts",
   "control_plane/work_items/pending_capability_intent.ts",
   "control_plane/work_items/progress_review_evidence.ts",
   "control_plane/work_items/replan_context.ts",

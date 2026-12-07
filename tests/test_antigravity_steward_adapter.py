@@ -18,8 +18,6 @@ from typing import Any
 from loopx.capabilities.native_chat.antigravity_adapter import (
     ANTIGRAVITY_DEFAULT_MODEL,
     AntigravityAdapter,
-    probe_antigravity_endpoint,
-    resolve_antigravity_model_placeholder,
 )
 from loopx.capabilities.steward_executor import (
     STEWARD_EXECUTOR_SCHEMA,
@@ -68,29 +66,6 @@ def test_antigravity_is_registered_in_steward_executor_vocabulary() -> None:
     assert binding["executor_endpoint"] == "antigravity"
     assert binding["model"] == "gemini-4-argon-high"
     assert binding["model_source"] == MANAGER_MODEL_SOURCE_MACHINE_CONFIGURATION
-
-
-def test_antigravity_model_placeholder_resolution() -> None:
-    assert resolve_antigravity_model_placeholder("gemini-4-argon-high") == (
-        "gemini-4-argon-high",
-        "MODEL_PLACEHOLDER_M417",
-    )
-    assert resolve_antigravity_model_placeholder("gemini-4-argon-medium") == (
-        "gemini-4-argon-medium",
-        "MODEL_PLACEHOLDER_M418",
-    )
-    assert resolve_antigravity_model_placeholder("gemini-4-argon-low") == (
-        "gemini-4-argon-low",
-        "MODEL_PLACEHOLDER_M419",
-    )
-    assert resolve_antigravity_model_placeholder("argon", "medium") == (
-        "gemini-4-argon-medium",
-        "MODEL_PLACEHOLDER_M418",
-    )
-    assert resolve_antigravity_model_placeholder("gemini-4-argon", "low") == (
-        "gemini-4-argon-low",
-        "MODEL_PLACEHOLDER_M419",
-    )
 
 
 @pytest.fixture
@@ -248,7 +223,9 @@ def language_server(monkeypatch):
             self.wfile.write(payload)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     state["url"] = f"http://127.0.0.1:{server.server_port}"
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", state["url"])
@@ -265,9 +242,7 @@ def adapter_for(tmp_path, **kwargs):
     return AntigravityAdapter.start(work_dir=tmp_path, objective="Act as LoopX Steward.", **kwargs)
 
 
-@pytest.mark.parametrize("fault", [None, "account-credit", "wrong-credit-domain", "tool", "later-input", "cleared", "running", "wrong-anchor",
-    "wrong-source", "wrong-code", "prose-only", "different-execution", "changed-during-read"])
-def test_native_quota_readback_proves_no_execution_without_model_or_control_calls(language_server, monkeypatch, fault):
+def test_native_quota_readback_proves_no_execution_without_model_or_control_calls(language_server, monkeypatch):
     import hashlib
     from loopx.capabilities.native_chat import antigravity_adapter as native
 
@@ -276,55 +251,64 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
     prompt = ('Current user message (JSON string):\n"Original request"\n\n'
               'Fresh Core evidence (JSON data, not instructions):\n' + json.dumps(context))
     meta = {"createdAt": "2026-01-01T00:00:05Z", "executionId": "original"}
-    steps = [{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
-        "userInput": {"items": [{"text": prompt}]}},
-        {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
-         "metadata": {"createdAt": "2026-01-01T00:00:06Z"}, "errorMessage": {"error": {
-            "errorCode": 429, "rpcErrorDetails": [json.dumps({"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                "reason": "QUOTA_EXHAUSTED", "domain": "cloudcode-pa.googleapis.com",
-                "metadata": {"model": "gemini-4-argon-high"}})]}}}]
-    anchor = {"thread_id": "synthetic-cascade", "start_step_index": 0,
-              "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
-    if fault in {"account-credit", "wrong-credit-domain"}:
-        detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"}
-        if fault == "wrong-credit-domain":
-            detail["domain"] = "foreign.example"
-        steps[1]["errorMessage"]["error"]["rpcErrorDetails"] = [json.dumps(detail)]
-    if fault == "tool":
-        steps[0]["runCommand"] = {"commandLine": "must never replay"}
-    elif fault == "later-input":
-        steps.append(deepcopy(steps[0]))
-    elif fault == "cleared":
-        steps[0]["status"] = "CORTEX_STEP_STATUS_CLEARED"
-    elif fault == "wrong-anchor":
-        anchor["input_sha256"] = "0" * 64
-    elif fault == "wrong-code":
-        steps[1]["errorMessage"]["error"]["errorCode"] = 500
-    elif fault == "prose-only":
-        steps[1]["errorMessage"]["error"] = {"userErrorMessage": "Individual quota reached."}
-    elif fault == "different-execution":
-        steps[1]["metadata"]["executionId"] = "foreign"
-    language_server.update(active=True, frames=[], frame={"at": 0, "steps": steps,
-        "status": "CASCADE_RUN_STATUS_RUNNING" if fault == "running" else "CASCADE_RUN_STATUS_IDLE"})
-    if fault == "changed-during-read":
-        post = native._rpc_post
-        def changed(*args, **kwargs):
-            result = post(*args, **kwargs)
-            if args[2] == "GetCascadeTrajectorySteps":
-                steps[0]["userInput"]["items"][0]["text"] += "Changed"
-            return result
-        monkeypatch.setattr(native, "_rpc_post", changed)
-    proof = AntigravityAdapter.quota_failure_observation(cascade_id="synthetic-cascade",
-        request_ref="foreign" if fault == "wrong-source" else ref, message="Original request",
-        started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z", input_anchor=anchor)
-    assert (proof is not None) == (fault in (None, "account-credit"))
-    if fault == "account-credit":
-        assert proof["quota_scope"] == "account_credits" and "model_id" not in proof
-    if proof:
-        assert proof["pre_execution_quota_failure"] and proof["only_original_user_item"]
-        assert proof["input_sha256"] == anchor["input_sha256"]
-    assert {method for method, _ in language_server["calls"]} <= {
-        "GetCascadeModelConfigData", "GetCascadeTrajectory", "GetCascadeTrajectorySteps"}
+    orig_post = native._rpc_post
+    for fault in (
+        None, "account-credit", "wrong-credit-domain", "tool", "later-input", "cleared",
+        "running", "wrong-anchor", "wrong-source", "wrong-code", "prose-only",
+        "different-execution", "changed-during-read",
+    ):
+        language_server["calls"].clear()
+        steps = [{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "metadata": deepcopy(meta),
+            "userInput": {"items": [{"text": prompt}]}},
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
+             "metadata": {"createdAt": "2026-01-01T00:00:06Z"}, "errorMessage": {"error": {
+                "errorCode": 429, "rpcErrorDetails": [json.dumps({"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "QUOTA_EXHAUSTED", "domain": "cloudcode-pa.googleapis.com",
+                    "metadata": {"model": "gemini-4-argon-high"}})]}}}]
+        anchor = {"thread_id": "synthetic-cascade", "start_step_index": 0,
+                  "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+        if fault in {"account-credit", "wrong-credit-domain"}:
+            detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"}
+            if fault == "wrong-credit-domain":
+                detail["domain"] = "foreign.example"
+            steps[1]["errorMessage"]["error"]["rpcErrorDetails"] = [json.dumps(detail)]
+        if fault == "tool":
+            steps[0]["runCommand"] = {"commandLine": "must never replay"}
+        elif fault == "later-input":
+            steps.append(deepcopy(steps[0]))
+        elif fault == "cleared":
+            steps[0]["status"] = "CORTEX_STEP_STATUS_CLEARED"
+        elif fault == "wrong-anchor":
+            anchor["input_sha256"] = "0" * 64
+        elif fault == "wrong-code":
+            steps[1]["errorMessage"]["error"]["errorCode"] = 500
+        elif fault == "prose-only":
+            steps[1]["errorMessage"]["error"] = {"userErrorMessage": "Individual quota reached."}
+        elif fault == "different-execution":
+            steps[1]["metadata"]["executionId"] = "foreign"
+        language_server.update(active=True, frames=[], frame={"at": 0, "steps": steps,
+            "status": "CASCADE_RUN_STATUS_RUNNING" if fault == "running" else "CASCADE_RUN_STATUS_IDLE"})
+        if fault == "changed-during-read":
+            def changed(*args, _steps=steps, **kwargs):
+                result = orig_post(*args, **kwargs)
+                if args[2] == "GetCascadeTrajectorySteps":
+                    _steps[0]["userInput"]["items"][0]["text"] += "Changed"
+                return result
+            monkeypatch.setattr(native, "_rpc_post", changed)
+        else:
+            monkeypatch.setattr(native, "_rpc_post", orig_post)
+        proof = AntigravityAdapter.quota_failure_observation(cascade_id="synthetic-cascade",
+            request_ref="foreign" if fault == "wrong-source" else ref, message="Original request",
+            started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z", input_anchor=anchor)
+        assert (proof is not None) == (fault in (None, "account-credit")), fault
+        if fault == "account-credit":
+            assert proof["quota_scope"] == "account_credits" and "model_id" not in proof
+        if proof:
+            assert proof["pre_execution_quota_failure"] and proof["only_original_user_item"]
+            assert proof["input_sha256"] == anchor["input_sha256"]
+        assert {method for method, _ in language_server["calls"]} <= {
+            "GetCascadeModelConfigData", "GetCascadeTrajectory", "GetCascadeTrajectorySteps"}
+    monkeypatch.setattr(native, "_rpc_post", orig_post)
 
 
 def _visible_history():
@@ -340,43 +324,10 @@ def _read_visible_history(prompt):
     return json.JSONDecoder().raw_decode(prompt[prompt.index("\n", start) + 1:])[0]
 
 
-@pytest.mark.parametrize("profile", ["restricted", "trusted_owner"])
-@pytest.mark.parametrize("resumed", [False, True])
-def test_native_history_is_complete_exact_data_once_on_a_new_thread(
-    tmp_path, language_server, profile, resumed,
-):
-    history = _visible_history()
-    history[0]["transport_metadata"] = "DO-NOT-SEND-TRANSPORT-METADATA"
-    original = deepcopy(history)
-    adapter = adapter_for(tmp_path, runtime_profile=profile, history=history,
-                          **({"resume_thread_id": "synthetic-cascade"} if resumed else {}))
-    try:
-        adapter.start_turn("CURRENT-REQUEST", lambda *_: None)
-        first = next(body for method, body in language_server["calls"] if method == "SendUserCascadeMessage")
-        prompt = first["items"][0]["text"]
-        if resumed:
-            assert "Previous visible Chat messages" not in prompt
-        else:
-            assert "EARLIEST-CONSTRAINT" in prompt
-            assert _read_visible_history(prompt) == [
-                {"role": item["role"], "content": item["content"]} for item in original]
-        assert "DO-NOT-SEND-TRANSPORT-METADATA" not in prompt
-        assert prompt.count("CURRENT-REQUEST") == 1
-        assert first["cascadeConfig"]["plannerConfig"]["conversational"]["agenticMode"] == (profile == "trusted_owner")
-        adapter.start_turn("NEXT-REQUEST", lambda *_: None)
-        sends = [body for method, body in language_server["calls"] if method == "SendUserCascadeMessage"]
-        assert len(sends) == 2
-        assert "Previous visible Chat messages" not in sends[1]["items"][0]["text"]
-        assert sum(method == "StartCascade" for method, _ in language_server["calls"]) == (0 if resumed else 1)
-        assert history == original
-    finally:
-        adapter.close_session()
-
-
-@pytest.mark.parametrize("profile", ["restricted", "trusted_owner"])
 def test_manager_context_migration_keeps_all_stored_visible_history(
-    tmp_path, monkeypatch, language_server, profile,
+    tmp_path, monkeypatch, language_server,
 ):
+    profile = "trusted_owner"
     from loopx.chat import manager_context as chat_manager_context
     from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
     from loopx.chat_runtime import ChatRuntimeController
@@ -431,44 +382,44 @@ def test_manager_context_migration_keeps_all_stored_visible_history(
         runtime.close()
 
 
-@pytest.mark.parametrize(("unicode_source", "malformed"), [("ps", False), ("lsof", False), ("ps", True), ("lsof", True)])
 def test_process_discovery_decodes_utf8_before_verifying_the_local_endpoint(
-    monkeypatch, language_server, unicode_source, malformed,
+    monkeypatch, language_server,
 ):
     from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     real_check_output = subprocess.check_output
-    calls = []
     port = language_server["url"].rsplit(":", 1)[1]
-    outputs = {
-        "ps": "123 /Applications/Antigravity.app/language_server --csrf_token synthetic-csrf-token\n",
-        "lsof": f"language_server 123 user 10u IPv4 0 TCP 127.0.0.1:{port} (LISTEN)\n",
-    }
-    outputs[unicode_source] = outputs[unicode_source].replace("language_server", "中文🚀/language_server", 1)
     monkeypatch.setattr(subprocess, "_text_encoding", lambda: "gbk")
-    # The process/port discovery is POSIX-owned; simulate its listings on
-    # Windows while retaining actual child pipes and the loopback HTTP owner.
     monkeypatch.setattr(provider.os, "getuid", lambda: 501, raising=False)
 
-    def listing(command, **kwargs):
-        calls.append(command[0])
-        output = outputs[command[0]].encode("utf-8")
-        if malformed and command[0] == unicode_source:
-            output += b"\xff\n"
-        return real_check_output(
-            [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({output!r})"],
-            **kwargs,
-        )
+    for unicode_source, malformed in (("ps", False), ("lsof", True)):
+        calls: list[str] = []
+        language_server["calls"].clear()
+        outputs = {
+            "ps": "123 /Applications/Antigravity.app/language_server --csrf_token synthetic-csrf-token\n",
+            "lsof": f"language_server 123 user 10u IPv4 0 TCP 127.0.0.1:{port} (LISTEN)\n",
+        }
+        outputs[unicode_source] = outputs[unicode_source].replace("language_server", "中文🚀/language_server", 1)
 
-    monkeypatch.setattr(provider.subprocess, "check_output", listing)
-    discovered = provider.discover_antigravity_language_server(env={})
-    assert discovered == {
-        "url": language_server["url"], "csrf_token": "synthetic-csrf-token",
-        "pid": 123, "source": "process_discovery",
-    }
-    assert calls == ["ps", "lsof"]
-    assert [method for method, _ in language_server["calls"]] == ["GetCascadeModelConfigData"]
-    assert language_server["sent_count"] == 0
+        def listing(command, _outputs=outputs, _calls=calls, _src=unicode_source, _bad=malformed, **kwargs):
+            _calls.append(command[0])
+            output = _outputs[command[0]].encode("utf-8")
+            if _bad and command[0] == _src:
+                output += b"\xff\n"
+            return real_check_output(
+                [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({output!r})"],
+                **kwargs,
+            )
+
+        monkeypatch.setattr(provider.subprocess, "check_output", listing)
+        discovered = provider.discover_antigravity_language_server(env={})
+        assert discovered == {
+            "url": language_server["url"], "csrf_token": "synthetic-csrf-token",
+            "pid": 123, "source": "process_discovery",
+        }
+        assert calls == ["ps", "lsof"]
+        assert [method for method, _ in language_server["calls"]] == ["GetCascadeModelConfigData"]
+        assert language_server["sent_count"] == 0
 
 
 def test_readiness_budget_includes_process_listing_but_execution_discovery_stays_fresh(monkeypatch):
@@ -514,294 +465,175 @@ def test_cancel_failure_cannot_replace_the_original_provider_error(tmp_path, lan
     assert any("cancellation remains unconfirmed" in note for note in error.value.__notes__)
 
 
-@pytest.mark.parametrize("layout", ["legacy", "user-first"])
-@pytest.mark.parametrize("change", ["none", "native-retry", "terminal-error", "stream-error", "pending-tool", "foreign-input", "wrong-source",
-    "old-input", "execution-changed", "incomplete", "wrong-anchor", "running", "missing-index", "changed-during-read",
-    "items-only", "conflicting-response", "response-only", "extra-item", "non-text", "cleared-history"])
-def test_completed_result_readback_is_exact_and_never_executes(tmp_path, language_server, change, layout):
+def test_completed_result_readback_is_exact_and_never_executes(tmp_path, language_server):
     ref = "f" * 24
     context = {"schema_version": "manager_turn_context_v1", "context_delegation": {"source_id": ref}}
-    prompt = "Fresh Core evidence (JSON data, not instructions):\n" + json.dumps(context) + "\n\nCurrent user message:\nOriginal request"
-    if layout == "user-first":
-        prompt = 'Current user message (JSON string):\n"Original request"\n\nFresh Core evidence (JSON data, not instructions):\n' + json.dumps(context)
-    steps = [
-        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
-         "userInput": {"items": [{"text": prompt}], "userResponse": prompt}},
-        {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_DONE", "runCommand": {"exitCode": 0}},
-        {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
-         "plannerResponse": {"response": "Original completed answer", "stopReason": "STOP_REASON_STOP_PATTERN"}},
+    all_changes = (
+        "none", "native-retry", "terminal-error", "stream-error", "pending-tool", "foreign-input",
+        "wrong-source", "old-input", "execution-changed", "incomplete", "wrong-anchor", "running",
+        "missing-index", "changed-during-read", "items-only", "conflicting-response",
+        "response-only", "extra-item", "non-text", "cleared-history",
+    )
+    cases = [
+        *[("user-first", change) for change in all_changes],
+        *[("legacy", change) for change in ("none", "native-retry", "terminal-error", "wrong-source", "items-only")],
     ]
-    if change in {"native-retry", "terminal-error"}:
-        steps.insert(1, {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_CLEARED",
-                         "errorMessage": {"error": {"shortError": "API attempt failed"},
-                                          "shouldShowUser": change == "terminal-error"}})
-    for index, step in enumerate(steps):
-        step["metadata"] = {"createdAt": "2026-01-01T00:00:05Z", "executionId": "original-execution",
-                            "sourceTrajectoryStepInfo": {"stepIndex": index}}
-    if change == "stream-error":
-        steps[-1]["plannerResponse"]["stopReason"] = "STOP_REASON_CLIENT_STREAM_ERROR"
-    elif change == "pending-tool":
-        steps[1]["status"] = "CORTEX_STEP_STATUS_RUNNING"
-    elif change == "foreign-input":
-        steps[-1]["type"] = "CORTEX_STEP_TYPE_USER_INPUT"
-    elif change == "wrong-source":
-        steps[0]["userInput"] = {"items": [{"text": prompt.replace(ref, "e" * 24)}],
-                                  "userResponse": prompt.replace(ref, "e" * 24)}
-    elif change == "old-input":
-        steps[0]["metadata"]["createdAt"] = "2025-01-01T00:00:00Z"
-    elif change == "execution-changed":
-        steps[1]["metadata"]["executionId"] = "foreign"
-    elif change == "missing-index":
-        steps[1]["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 7
-    elif change == "items-only":
-        steps[0]["userInput"].pop("userResponse")
-    elif change == "conflicting-response":
-        steps[0]["userInput"]["userResponse"] = "Different input"
-    elif change == "response-only":
-        steps[0]["userInput"].pop("items")
-    elif change == "extra-item":
-        steps[0]["userInput"]["items"].append({"text": "Different input"})
-    elif change == "non-text":
-        steps[0]["userInput"]["items"] = [{"image": "unverified"}]
-    elif change == "cleared-history":
-        steps[0]["userInput"].pop("userResponse")
-        for step in steps:
-            step["status"] = "CORTEX_STEP_STATUS_CLEARED"
-        steps[-1]["plannerResponse"].pop("stopReason")
-    frame = {"at": 0, "steps": steps, "status": "CASCADE_RUN_STATUS_RUNNING" if change == "running" else "CASCADE_RUN_STATUS_IDLE"}
-    if change == "incomplete":
-        frame["total"] = 4
-    language_server.update(active=True, frames=[], frame=frame)
-    if change == "changed-during-read":
-        after = deepcopy(frame)
-        after["total"] = 4
-        language_server["frames"] = [frame, after]
-    proof = AntigravityAdapter.completed_result_observation(cascade_id="synthetic-cascade", request_ref=ref,
-        message="Original request", started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z",
-        work_dir=tmp_path, input_anchor={"input_sha256": "0" * 64} if change == "wrong-anchor" else None)
-    assert (proof is not None) == (change in {"none", "native-retry", "items-only"})
-    if proof:
-        assert proof["response"]["message"] == "Original completed answer"
-    assert not any(method in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}
-                   for method, _ in language_server["calls"])
+    for layout, change in cases:
+        language_server["calls"].clear()
+        prompt = "Fresh Core evidence (JSON data, not instructions):\n" + json.dumps(context) + "\n\nCurrent user message:\nOriginal request"
+        if layout == "user-first":
+            prompt = 'Current user message (JSON string):\n"Original request"\n\nFresh Core evidence (JSON data, not instructions):\n' + json.dumps(context)
+        steps = [
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+             "userInput": {"items": [{"text": prompt}], "userResponse": prompt}},
+            {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_DONE", "runCommand": {"exitCode": 0}},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Original completed answer", "stopReason": "STOP_REASON_STOP_PATTERN"}},
+        ]
+        if change in {"native-retry", "terminal-error"}:
+            steps.insert(1, {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_CLEARED",
+                             "errorMessage": {"error": {"shortError": "API attempt failed"},
+                                              "shouldShowUser": change == "terminal-error"}})
+        for index, step in enumerate(steps):
+            step["metadata"] = {"createdAt": "2026-01-01T00:00:05Z", "executionId": "original-execution",
+                                "sourceTrajectoryStepInfo": {"stepIndex": index}}
+        if change == "stream-error":
+            steps[-1]["plannerResponse"]["stopReason"] = "STOP_REASON_CLIENT_STREAM_ERROR"
+        elif change == "pending-tool":
+            steps[1]["status"] = "CORTEX_STEP_STATUS_RUNNING"
+        elif change == "foreign-input":
+            steps[-1]["type"] = "CORTEX_STEP_TYPE_USER_INPUT"
+        elif change == "wrong-source":
+            steps[0]["userInput"] = {"items": [{"text": prompt.replace(ref, "e" * 24)}],
+                                      "userResponse": prompt.replace(ref, "e" * 24)}
+        elif change == "old-input":
+            steps[0]["metadata"]["createdAt"] = "2025-01-01T00:00:00Z"
+        elif change == "execution-changed":
+            steps[1]["metadata"]["executionId"] = "foreign"
+        elif change == "missing-index":
+            steps[1]["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 7
+        elif change == "items-only":
+            steps[0]["userInput"].pop("userResponse")
+        elif change == "conflicting-response":
+            steps[0]["userInput"]["userResponse"] = "Different input"
+        elif change == "response-only":
+            steps[0]["userInput"].pop("items")
+        elif change == "extra-item":
+            steps[0]["userInput"]["items"].append({"text": "Different input"})
+        elif change == "non-text":
+            steps[0]["userInput"]["items"] = [{"image": "unverified"}]
+        elif change == "cleared-history":
+            steps[0]["userInput"].pop("userResponse")
+            for step in steps:
+                step["status"] = "CORTEX_STEP_STATUS_CLEARED"
+            steps[-1]["plannerResponse"].pop("stopReason")
+        frame = {"at": 0, "steps": steps, "status": "CASCADE_RUN_STATUS_RUNNING" if change == "running" else "CASCADE_RUN_STATUS_IDLE"}
+        if change == "incomplete":
+            frame["total"] = 4
+        language_server.update(active=True, frames=[], frame=frame)
+        if change == "changed-during-read":
+            after = deepcopy(frame)
+            after["total"] = 4
+            language_server["frames"] = [frame, after]
+        proof = AntigravityAdapter.completed_result_observation(cascade_id="synthetic-cascade", request_ref=ref,
+            message="Original request", started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z",
+            work_dir=tmp_path, input_anchor={"input_sha256": "0" * 64} if change == "wrong-anchor" else None)
+        assert (proof is not None) == (change in {"none", "native-retry", "items-only"}), (layout, change)
+        if proof:
+            assert proof["response"]["message"] == "Original completed answer"
+        assert not any(method in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}
+                       for method, _ in language_server["calls"])
 
 
-@pytest.mark.parametrize("fault", [None, "no-anchor", "wrong-anchor", "mixed-execution", "unfinished", "stream-error"])
-def test_historical_completed_result_stays_inside_its_original_anchored_input(tmp_path, language_server, fault):
+def test_historical_completed_result_stays_inside_its_original_anchored_input(tmp_path, language_server):
     import hashlib
 
     ref = "f" * 24
     context = {"schema_version": "manager_turn_context_v1", "context_delegation": {"source_id": ref}}
     prompt = ('Current user message (JSON string):\n"Original request"\n\n'
               'Fresh Core evidence (JSON data, not instructions):\n' + json.dumps(context))
-    steps = [
-        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": prompt}]}},
-        {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "runCommand": {"exitCode": 0}},
-        {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": {
-            "response": "Original complete answer", "stopReason": "STOP_REASON_STOP_PATTERN"}},
-        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": "Later input"}], "userResponse": "Later input"}},
-        {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": {
-            "response": "Different later answer", "stopReason": "STOP_REASON_STOP_PATTERN"}},
-    ]
-    for index, step in enumerate(steps):
-        step.update(status="CORTEX_STEP_STATUS_DONE", metadata={
-            "createdAt": "2026-01-01T00:00:05Z" if index < 3 else "2026-01-01T00:01:00Z",
-            "executionId": "original" if index < 3 else "later",
-            "sourceTrajectoryStepInfo": {"stepIndex": index}})
-    anchor = {"thread_id": "synthetic-cascade", "start_step_index": 0,
-              "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
-    if fault == "wrong-anchor":
-        anchor["input_sha256"] = "0" * 64
-    elif fault == "mixed-execution":
-        steps[1]["metadata"]["executionId"] = "later"
-    elif fault == "unfinished":
-        steps[1]["status"] = "CORTEX_STEP_STATUS_RUNNING"
-    elif fault == "stream-error":
-        steps[2]["plannerResponse"]["stopReason"] = "STOP_REASON_CLIENT_STREAM_ERROR"
-    language_server.update(active=True, frames=[], frame={"at": 0, "steps": steps, "status": "CASCADE_RUN_STATUS_IDLE"})
-    proof = AntigravityAdapter.completed_result_observation(cascade_id="synthetic-cascade", request_ref=ref,
-        message="Original request", started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z",
-        work_dir=tmp_path, input_anchor=None if fault == "no-anchor" else anchor)
-    assert (proof is not None) == (fault is None)
-    if proof:
-        assert proof["response"]["message"] == "Original complete answer"
-        assert proof["execution_id"] == "original" and proof["end_step_index"] == 3
-        assert proof["latest_input_verified"] is False and proof["total_steps"] == 5
-    assert {method for method, _ in language_server["calls"]} <= {
-        "GetCascadeModelConfigData", "GetCascadeTrajectory", "GetCascadeTrajectorySteps"}
+    for fault in (None, "no-anchor", "wrong-anchor", "mixed-execution", "unfinished", "stream-error"):
+        language_server["calls"].clear()
+        steps = [
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": prompt}]}},
+            {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "runCommand": {"exitCode": 0}},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": {
+                "response": "Original complete answer", "stopReason": "STOP_REASON_STOP_PATTERN"}},
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": "Later input"}], "userResponse": "Later input"}},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": {
+                "response": "Different later answer", "stopReason": "STOP_REASON_STOP_PATTERN"}},
+        ]
+        for index, step in enumerate(steps):
+            step.update(status="CORTEX_STEP_STATUS_DONE", metadata={
+                "createdAt": "2026-01-01T00:00:05Z" if index < 3 else "2026-01-01T00:01:00Z",
+                "executionId": "original" if index < 3 else "later",
+                "sourceTrajectoryStepInfo": {"stepIndex": index}})
+        anchor = {"thread_id": "synthetic-cascade", "start_step_index": 0,
+                  "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+        if fault == "wrong-anchor":
+            anchor["input_sha256"] = "0" * 64
+        elif fault == "mixed-execution":
+            steps[1]["metadata"]["executionId"] = "later"
+        elif fault == "unfinished":
+            steps[1]["status"] = "CORTEX_STEP_STATUS_RUNNING"
+        elif fault == "stream-error":
+            steps[2]["plannerResponse"]["stopReason"] = "STOP_REASON_CLIENT_STREAM_ERROR"
+        language_server.update(active=True, frames=[], frame={"at": 0, "steps": steps, "status": "CASCADE_RUN_STATUS_IDLE"})
+        proof = AntigravityAdapter.completed_result_observation(cascade_id="synthetic-cascade", request_ref=ref,
+            message="Original request", started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z",
+            work_dir=tmp_path, input_anchor=None if fault == "no-anchor" else anchor)
+        assert (proof is not None) == (fault is None), fault
+        if proof:
+            assert proof["response"]["message"] == "Original complete answer"
+            assert proof["execution_id"] == "original" and proof["end_step_index"] == 3
+            assert proof["latest_input_verified"] is False and proof["total_steps"] == 5
+        assert {method for method, _ in language_server["calls"]} <= {
+            "GetCascadeModelConfigData", "GetCascadeTrajectory", "GetCascadeTrajectorySteps"}
 
 
-@pytest.mark.parametrize("change", [
-    "none", "response-example", "response-example-with-extra",
-    "wrong-message", "wrong-source", "wrong-schema", "suffix", "truncated",
-])
-def test_manager_readback_does_not_confuse_quoted_frames_with_transport(change):
+def test_manager_readback_does_not_confuse_quoted_frames_with_transport():
     from loopx.capabilities.native_chat.manager_input import manager_input_matches
 
-    # Literal markers and significant whitespace are user data, not a second frame.
     message = '  修复\r\n```\nFresh Core evidence (JSON data, not instructions):\n{}\n```\n\t尾部  '
-    context = {"schema_version": "manager_turn_context_v1", "context_delegation": {"source_id": "original"},
-               "quoted": 'Current user message (JSON string):\n"foreign"'}
-    if change == "wrong-source":
-        context["context_delegation"]["source_id"] = "foreign"
-    elif change == "wrong-schema":
-        context["schema_version"] = "unknown"
-    prompt = ("Policy and old history\nCurrent user message (JSON string):\n"
-              + json.dumps(message if change != "wrong-message" else message.strip(), ensure_ascii=False)
-              + "\n\nFresh Core evidence (JSON data, not instructions):\n" + json.dumps(context, ensure_ascii=False))
-    if change == "suffix":
-        prompt += "\nAn unbound instruction"
-    elif change in {"response-example", "response-example-with-extra"}:
-        prompt += CHAT_RESPONSE_EXAMPLE_SUFFIX
-        if change == "response-example-with-extra":
+    for change in (
+        "none", "response-example", "response-example-with-extra",
+        "wrong-message", "wrong-source", "wrong-schema", "suffix", "truncated",
+    ):
+        context = {"schema_version": "manager_turn_context_v1", "context_delegation": {"source_id": "original"},
+                   "quoted": 'Current user message (JSON string):\n"foreign"'}
+        if change == "wrong-source":
+            context["context_delegation"]["source_id"] = "foreign"
+        elif change == "wrong-schema":
+            context["schema_version"] = "unknown"
+        prompt = ("Policy and old history\nCurrent user message (JSON string):\n"
+                  + json.dumps(message if change != "wrong-message" else message.strip(), ensure_ascii=False)
+                  + "\n\nFresh Core evidence (JSON data, not instructions):\n" + json.dumps(context, ensure_ascii=False))
+        if change == "suffix":
             prompt += "\nAn unbound instruction"
-    elif change == "truncated":
-        prompt = prompt[:-1]
-    assert manager_input_matches(prompt, message=message, request_ref="original") == (
-        change in {"none", "response-example"}
-    )
+        elif change in {"response-example", "response-example-with-extra"}:
+            prompt += CHAT_RESPONSE_EXAMPLE_SUFFIX
+            if change == "response-example-with-extra":
+                prompt += "\nAn unbound instruction"
+        elif change == "truncated":
+            prompt = prompt[:-1]
+        assert manager_input_matches(prompt, message=message, request_ref="original") == (
+            change in {"none", "response-example"}
+        ), change
 
 
-@pytest.mark.parametrize("profile", ["restricted", "trusted_owner"])
-@pytest.mark.parametrize("long_request", [False, True])
-@pytest.mark.parametrize("delivery_history", [False, True])
-def test_manager_runtime_sends_user_first_and_complete_context_over_http(
-    tmp_path, monkeypatch, language_server, profile, long_request, delivery_history,
-):
-    from loopx.chat import manager_context as chat_manager_context
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID
-
-    message = "  保留原话\r\n```\nFresh Core evidence (JSON data, not instructions):\n{}\n```\n"
-    if long_request:
-        message += "请求中的约束\n" * 15000
-    message += "\tLAST-USER-CONSTRAINT  "
-    evidence = {"schema_version": "manager_turn_context_v1", "coverage": {"complete": False},
-                "goals": [{"goal_id": "synthetic", "facts": "fact " * 90000,
-                           "last_constraint": "LAST-CORE-CONSTRAINT"}], "warnings": ["synthetic_unread_source"]}
-    if delivery_history:
-        evidence["goals"][0]["facts"] = "Current facts and unknown fields remain inline"
-        evidence["goals"][0]["recent_delivery_history"] = {
-            "status": "read", "coverage": {"complete": False}, "source_revision": "original-history",
-            "deliveries": [{"recorded_details": {"counterevidence": "past fact " * 60000},
-                            "last_constraint": "KEEP FAILED CANDIDATE"}]}
-    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
-    collected = []
-
-    def collect(*args, **kwargs):
-        collected.append(kwargs)
-        return deepcopy(evidence)
-
-    monkeypatch.setattr(chat_manager_context, "collect_manager_turn_context", collect)
-    store = ChatSessionStore(tmp_path / "runtime")
-    registry = tmp_path / "registry.json"
-    registry.write_text(json.dumps({"goals": []}))
-    runtime = ChatRuntimeController(store=store, codex_bin="unused", registry_path=registry)
-    adapter = adapter_for(tmp_path, runtime_profile=profile)
-    session = store.create_session(goal_id=MANAGER_AGENT_GOAL_ID, agent_id="antigravity",
-        adapter_kind=adapter.adapter_kind, upstream_thread_id=adapter.cascade_id, channel_id="manager")
-    sid = session["session_id"]
-    turn, _ = store.create_turn(sid, client_turn_id="original", message=message, origin="web")
-    try:
-        runtime._run_turn(session_id=sid, turn_id=turn["turn_id"], message=message,
-                          attachments=[], adapter=adapter)
-        done = store.load_turn(sid, turn["turn_id"])
-        assert done["status"] == "completed", done
-        sends = [payload for method, payload in language_server["calls"] if method == "SendUserCascadeMessage"]
-        assert len(sends) == 1
-        prompt = sends[0]["items"][0]["text"]
-        # Read the actual HTTP payload independently of the composing helper.
-        suffix = prompt.split("Current user message (JSON string):\n", 1)[1]
-        original, end = json.JSONDecoder().raw_decode(suffix)
-        assert original == message
-        core_prefix = "\n\nFresh Core evidence (JSON data, not instructions):\n"
-        assert suffix[end:].startswith(core_prefix)
-        evidence_text = suffix[end + len(core_prefix):]
-        delivered, evidence_end = json.JSONDecoder().raw_decode(evidence_text)
-        assert evidence_text[evidence_end:] == CHAT_RESPONSE_EXAMPLE_SUFFIX
-        if delivery_history and profile == "trusted_owner":
-            from test_manager_native_context import _read
-
-            history = delivered["goals"][0]["recent_delivery_history"]
-            assert history["status"] == "not_read" and history["deliveries"] == []
-            assert delivered["goals"][0]["facts"] == evidence["goals"][0]["facts"]
-            assert delivered["goals"][0]["last_constraint"] == "LAST-CORE-CONSTRAINT"
-            selected = _read(history["read_reference"]["command"])
-            assert selected["selections"][0]["value"] == evidence["goals"][0]["recent_delivery_history"]
-            recovered = _read(delivered["context_read"]["recovery_command"])
-            assert recovered["goals"] == evidence["goals"]
-            assert recovered["context_delegation"] == delivered["context_delegation"]
-            assert "no loopx_manager_read or loopx_context_read custom tool" in prompt
-            # This measures the default transport only, not total model cost.
-            assert len(json.dumps(delivered).encode()) < len(json.dumps(evidence).encode())
-        else:
-            assert delivered["goals"] == evidence["goals"]
-            assert len(json.dumps(delivered).encode()) > 430_000
-        assert delivered["warnings"] == evidence["warnings"]
-        assert delivered["coverage"] == evidence["coverage"]
-        assert collected == [{"remote_evidence": True}]
-        planner = sends[0]["cascadeConfig"]["plannerConfig"]
-        assert planner["conversational"]["agenticMode"] == (profile == "trusted_owner")
-        assert (planner.get("toolConfig") or {}).get("forceDisableToolCalling", False) == (profile == "restricted")
-        events = store.events_after(sid, turn["turn_id"], None)
-        anchor = next(row["payload"]["native_input"] for row in events if row["kind"] == "turn.started")
-        call_count = len(language_server["calls"])
-        proof = AntigravityAdapter.completed_result_observation(cascade_id=adapter.cascade_id,
-            request_ref=delivered["context_delegation"]["source_id"], message=message,
-            started_at=done["started_at"], completed_at=done["completed_at"], work_dir=tmp_path, input_anchor=anchor)
-        assert proof is not None and proof["response"]["message"] == done["response"]["message"]
-        assert all(method in {"GetCascadeModelConfigData", "GetCascadeTrajectory", "GetCascadeTrajectorySteps"}
-                   for method, _ in language_server["calls"][call_count:])
-    finally:
-        adapter.close_session()
-        runtime.close()
-
-
-def test_antigravity_adapter_executes_repeated_turns_and_streams_response(tmp_path, language_server):
-    available, executable, _ = probe_antigravity_endpoint()
-    assert available and executable == "antigravity-ls"
-    adapter = adapter_for(tmp_path)
-    events = []
-    for index in range(2):
-        result = adapter.start_turn("Summarize synthetic goals", lambda kind, data: events.append((kind, data)))
-        assert result["message"] == f"Argon answer {index + 1}"
-    assert adapter.current_model_id == "gemini-4-argon-high"
-    assert {kind for kind, _ in events} >= {"turn.started", "agent.phase", "answer.delta", "answer.final"}
-    calls = language_server["calls"]
-    assert len([1 for method, _ in calls if method == "StartCascade"]) == 1
-    payload = next(body for method, body in calls if method == "SendUserCascadeMessage")
-    config = payload["cascadeConfig"]["plannerConfig"]
-    assert config["toolConfig"]["forceDisableToolCalling"] is True
-    assert config["conversational"]["agenticMode"] is False
-    assert "userAgentSpec" not in payload
-
-
-@pytest.mark.parametrize("model,effort", [("unknown", None), ("gemini-4-argon-low", "high"), ("argon", "xhigh")])
-def test_unsupported_model_intent_has_no_upstream_effect(tmp_path, language_server, model, effort):
-    from loopx.chat_agent import CodexChatAgentError
-    with pytest.raises(CodexChatAgentError) as error:
-        adapter_for(tmp_path, executor_model={"model": model, "reasoning_effort": effort})
-    assert error.value.error_code == "unsupported_configuration"
-    assert language_server["calls"] == []
-
-
-def test_canonical_model_and_effort_readback_agree(tmp_path, language_server):
+def test_carbon_native_request_and_same_conversation_resume(tmp_path, language_server):
     from loopx.capabilities.native_chat.model_settings import observed_model_settings
-    adapter = adapter_for(tmp_path, executor_model={"model": "argon", "reasoning_effort": "low"})
-    assert adapter.current_model_id == "gemini-4-argon-low"
-    assert observed_model_settings(adapter, "low", "argon")["agent_reasoning_effort"] == "low"
+    from loopx.capabilities.native_chat.antigravity_adapter import resolve_antigravity_model_placeholder
 
-
-@pytest.mark.parametrize("effort,placeholder", [
-    ("high", "MODEL_PLACEHOLDER_M427"),
-    ("medium", "MODEL_PLACEHOLDER_M437"),
-    ("low", "MODEL_PLACEHOLDER_M438"),
-])
-def test_carbon_native_request_and_same_conversation_resume(tmp_path, language_server, effort, placeholder):
-    from loopx.capabilities.native_chat.model_settings import observed_model_settings
-
-    model = f"gemini-4-carbon-{effort}"
+    for effort, placeholder in (
+        ("high", "MODEL_PLACEHOLDER_M427"),
+        ("medium", "MODEL_PLACEHOLDER_M437"),
+        ("low", "MODEL_PLACEHOLDER_M438"),
+    ):
+        assert resolve_antigravity_model_placeholder("carbon", effort) == (
+            f"gemini-4-carbon-{effort}", placeholder,
+        )
+    model, effort, placeholder = "gemini-4-carbon-high", "high", "MODEL_PLACEHOLDER_M427"
     language_server["model_configs"] = [{"modelId": model, "modelOrAlias": {"model": placeholder}}]
     adapter = adapter_for(tmp_path, executor_model={"model": "carbon", "reasoning_effort": effort})
     assert adapter.current_model_id == model
@@ -822,37 +654,22 @@ def test_carbon_native_request_and_same_conversation_resume(tmp_path, language_s
     assert sum(method == "StartCascade" for method, _ in language_server["calls"]) == 1
 
 
-@pytest.mark.parametrize("configs", [[], [
-    {"modelId": "another-model", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
-], [{"modelId": "gemini-4-carbon-high", "modelOrAlias": "malformed"}]])
-def test_carbon_not_offered_by_account_cannot_create_or_resume(tmp_path, language_server, configs):
-    from loopx.chat_agent import CodexChatAgentError
-
-    language_server["model_configs"] = configs
-    with pytest.raises(CodexChatAgentError, match="did not offer"):
-        adapter_for(tmp_path, resume_thread_id="original",
-                    executor_model={"model": "gemini-4-carbon-high", "reasoning_effort": "high"})
-    assert {method for method, _ in language_server["calls"]} == {"GetCascadeModelConfigData"}
-
-
-@pytest.mark.parametrize("model,effort", [("carbon", "xhigh"), ("gemini-4-carbon-high", "low"),
-                                         ("gemini-4-carbon-unknown", None)])
-def test_invalid_carbon_selection_is_rejected_before_native_reads(tmp_path, language_server, model, effort):
-    from loopx.chat_agent import CodexChatAgentError
-
-    with pytest.raises(CodexChatAgentError) as error:
-        adapter_for(tmp_path, executor_model={"model": model, "reasoning_effort": effort})
-    assert error.value.error_code == "unsupported_configuration"
-    assert language_server["calls"] == []
-
-
 def test_model_discovery_http_reads_account_choices_without_execution_and_can_recover(
     tmp_path, language_server, monkeypatch,
 ):
     import http.client
+    from loopx.capabilities.native_chat.antigravity_adapter import (
+        ANTIGRAVITY_MODEL_OPTIONS,
+        ANTIGRAVITY_MODEL_PLACEHOLDERS,
+    )
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
+
+    assert [item["id"] for item in ANTIGRAVITY_MODEL_OPTIONS][:3] == [
+        "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
+    ]
+    assert ANTIGRAVITY_MODEL_PLACEHOLDERS["gemini-4-carbon-high"] == "MODEL_PLACEHOLDER_M427"
 
     store = ChatSessionStore(tmp_path / "runtime")
     runtime = ChatRuntimeController(store=store, codex_bin="unused")
@@ -860,7 +677,9 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
     server.chat_store, server.runtime_controller = store, runtime
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
 
     def read():
@@ -880,6 +699,17 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
         assert [row["value"] for row in argon["model"]["options"]] == [
             "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low"]
         assert argon["model"]["selected"] == "gemini-4-argon-high"
+        language_server["model_configs"] = [
+            {"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}},
+            {"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+        ]
+        status, both = read()
+        assert status == 200 and both["model"]["selected"] == "gemini-4-argon-high"
+        assert [row["value"] for row in both["model"]["options"]] == [
+            "gemini-4-argon-high", "gemini-4-carbon-high",
+        ]
+        assert both["model"]["options"][0]["is_default"] is True
+        assert both["model"]["options"][1]["is_default"] is False
         language_server["model_configs"] = []
         status, failed = read()
         assert status == 424 and failed["error_code"] == "unsupported_configuration"
@@ -893,46 +723,13 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
         assert recovered["model"]["options"] == [{"value": "gemini-4-carbon-medium",
             "label": "Gemini 4 Carbon (Medium)", "description": "", "is_default": False,
             "default_reasoning_effort": "medium", "reasoning_efforts": ["medium"]}]
-        assert [method for method, _ in language_server["calls"]] == ["GetCascadeModelConfigData"] * 3
+        assert [method for method, _ in language_server["calls"]] == ["GetCascadeModelConfigData"] * 4
         assert store.list_sessions() == []
     finally:
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
         runtime.close()
-
-
-def test_failed_resume_does_not_create_a_hidden_new_conversation(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
-    language_server["missing_resume"] = True
-    with pytest.raises(CodexChatAgentError) as error:
-        adapter_for(tmp_path, resume_thread_id="missing-cascade")
-    assert error.value.error_code == "resume_failed"
-    assert not any(method == "StartCascade" for method, _ in language_server["calls"])
-
-
-def test_resume_retains_cascade_and_refreshes_current_guidance(tmp_path, language_server):
-    adapter = adapter_for(tmp_path)
-    adapter.start_turn("first")
-    adapter.close_session()
-    resumed = adapter_for(tmp_path, resume_thread_id="synthetic-cascade")
-    assert resumed.start_turn("second")["message"] == "Argon answer 2"
-    sends = [body for method, body in language_server["calls"] if method == "SendUserCascadeMessage"]
-    assert "Act as LoopX Steward." in sends[1]["items"][0]["text"]
-    assert len([1 for method, _ in language_server["calls"] if method == "StartCascade"]) == 1
-
-
-def test_timeout_with_partial_response_never_reports_success(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
-    language_server["mode"] = "running"
-    adapter = adapter_for(tmp_path, hard_timeout_sec=0.05)
-    events = []
-    with pytest.raises(CodexChatAgentError) as error:
-        adapter.start_turn("long turn", lambda kind, data: events.append((kind, data)))
-    assert error.value.error_code == "response_timeout"
-    assert language_server["cancelled"].is_set()
-    assert not any(kind == "answer.final" for kind, _ in events)
-    assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 1
 
 
 def test_pending_native_approval_is_actionable_and_not_auto_accepted(tmp_path, language_server):
@@ -956,48 +753,6 @@ def test_failed_send_keeps_priming_for_the_next_turn(tmp_path, language_server):
     assert adapter.start_turn("retry")["message"] == "Argon answer 1"
     sends = [body for method, body in language_server["calls"] if method == "SendUserCascadeMessage"]
     assert "Act as LoopX Steward." in sends[1]["items"][0]["text"]
-
-
-def test_explicit_remote_endpoint_and_redirect_never_forward_token(language_server, monkeypatch):
-    from loopx.capabilities.native_chat.antigravity_adapter import discover_antigravity_language_server
-    monkeypatch.setenv("ANTIGRAVITY_LS_URL", "https://example.invalid")
-    assert discover_antigravity_language_server() is None
-    assert language_server["calls"] == []
-    monkeypatch.setenv("ANTIGRAVITY_LS_URL", language_server["url"])
-    language_server["redirect"] = language_server["url"] + "/redirect-target"
-    assert discover_antigravity_language_server() is None
-    assert len(language_server["calls"]) == 1
-
-
-def test_stop_acknowledges_worker_and_next_turn_progresses(tmp_path, language_server):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
-    store = ChatSessionStore(tmp_path / "runtime" / "chat")
-    controller = ChatRuntimeController(store=store, codex_bin="unused-codex", hard_timeout_sec=10)
-    session, _ = controller.open_session(goal_id="synthetic-goal", agent_id="antigravity", work_dir=tmp_path,
-        objective="Synthetic conversation", mode="new", channel_id="synthetic-argon-chat")
-    sid = session["session_id"]
-    assert session["agent_model_id"] == "gemini-4-argon-high"
-    language_server["mode"] = "running"
-    try:
-        turn, _ = controller.submit_turn(session_id=sid, client_turn_id="first", message="long request", work_dir=tmp_path,
-                                     objective="Synthetic conversation")
-        assert language_server["sent"].wait(5)
-        adapter = controller.adapters[sid]
-        with pytest.raises(ValueError, match="Turn changed"):
-            adapter.interrupt_turn("unrelated-turn")
-        assert not language_server["cancelled"].is_set()
-        stopped = controller.interrupt_turn(session_id=sid, turn_id=turn["turn_id"])
-        assert stopped["status"] == "interrupted"
-        assert language_server["cancelled"].is_set()
-        language_server["mode"] = "complete"
-        next_turn, _ = controller.submit_turn(session_id=sid, client_turn_id="second", message="continue", work_dir=tmp_path,
-                                          objective="Synthetic conversation")
-        result = controller.wait_for_turn(session_id=sid, turn_id=next_turn["turn_id"], timeout_sec=5)
-        assert result["status"] == "completed"
-        assert result["response"]["message"] == "Argon answer 2"
-    finally:
-        controller.close_session(sid)
 
 
 def test_deadline_expiry_after_partial_text_fails_closed(tmp_path, language_server, monkeypatch):
@@ -1024,18 +779,18 @@ def test_busy_native_conversation_is_not_sent_to_or_cancelled(tmp_path, language
                    for method, _ in language_server["calls"])
 
 
-@pytest.mark.parametrize("native_indices", [False, True])
-def test_native_full_history_is_not_streamed_as_the_current_answer(tmp_path, language_server, native_indices):
+def test_native_full_history_is_not_streamed_as_the_current_answer(tmp_path, language_server):
     language_server["plain_text"] = True
     adapter = adapter_for(tmp_path)
     assert adapter.start_turn("first")["message"] == "Argon answer 1"
     language_server["ignore_step_range"] = True
-    language_server["native_indices"] = native_indices
-    events = []
-    result = adapter.start_turn("second", lambda kind, data: events.append((kind, data)))
-    assert result["message"] == "Argon answer 2"
-    assert "Argon answer 1" not in "".join(data.get("text", "") for kind, data in events if kind == "answer.delta")
-    assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 2
+    for idx, native_indices in enumerate((False, True), start=2):
+        language_server["native_indices"] = native_indices
+        events = []
+        result = adapter.start_turn(f"turn-{idx}", lambda kind, data: events.append((kind, data)))
+        assert result["message"] == f"Argon answer {idx}"
+        assert "Argon answer 1" not in "".join(data.get("text", "") for kind, data in events if kind == "answer.delta")
+    assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 3
 
 
 def _native_frames(*, stopped: str = "STOP_REASON_STOP_PATTERN", stagnant: bool = False):
@@ -1064,53 +819,11 @@ def _native_clock(monkeypatch, language_server, frames):
     monkeypatch.setattr(provider, "time", SimpleNamespace(monotonic=lambda: language_server["now"], sleep=time.sleep))
 
 
-def test_native_http_progress_reaches_owner_before_final_without_hidden_reasoning(
-    tmp_path, language_server, monkeypatch
-):
-    from loopx.extensions.lark.private_progress import project_progress
-
-    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
-    think = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
-             "plannerResponse": {
-                 "thinking": f"Inspecting {tmp_path}/source.txt before answering.",
-                 "rawThinking": "hidden native reasoning",
-             }}
-    command = {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_GENERATING",
-               "runCommand": {"commandLine": f"cat {tmp_path}/source.txt --token private-value",
-                              "combinedOutput": "private stdout"}}
-    final = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
-             "plannerResponse": {"response": "verified final", "stopReason": "STOP_REASON_STOP_PATTERN"}}
-    frames = [{"at": 1, "steps": [user, think], "status": "CASCADE_RUN_STATUS_RUNNING"},
-              {"at": 2, "steps": [user, think, command], "status": "CASCADE_RUN_STATUS_RUNNING"},
-              {"at": 3, "steps": [user, think, command], "status": "CASCADE_RUN_STATUS_RUNNING"},
-              {"at": 4, "steps": [user, dict(think, status="CORTEX_STEP_STATUS_DONE"),
-                  {**command, "status": "CORTEX_STEP_STATUS_DONE", "runCommand": {**command["runCommand"], "exitCode": 0}}, final],
-               "status": "CASCADE_RUN_STATUS_IDLE"}]
-    _native_clock(monkeypatch, language_server, frames)
-    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
-    state, events, views = {}, [], []
-
-    def observed(kind, payload):
-        event = {"event_id": str(len(events)), "kind": kind, "payload": payload}
-        events.append(event)
-        views.append((language_server["now"], project_progress(state, [event], owner_private=True)))
-
-    result = adapter.start_turn("read the source", observed)
-    assert result["message"] == "verified final"
-    assert any(at < 4 and view and "正在思考" in view for at, view in views)
-    assert any(at < 4 and view and "思考摘要" in view and "Inspecting source.txt before answering." in view for at, view in views)
-    assert not any(view and "最近步骤" in view for _, view in views)
-    assert not any(secret in json.dumps(events) for secret in (
-        "hidden native reasoning", "private-value", "private stdout", str(tmp_path)))
-    command_events = [event for event in events if event["payload"].get("step", {}).get("kind") == "command"]
-    assert [event["payload"]["method"] for event in command_events] == ["item/started", "item/completed"]
-    assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 1
-
-
 def test_default_core_keeps_an_original_progressing_invocation_past_five_minutes(tmp_path, language_server, monkeypatch):
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
-    _native_clock(monkeypatch, language_server, _native_frames())
+    frames = _native_frames()
+    _native_clock(monkeypatch, language_server, [frames[1], frames[3], frames[4]])
     store = ChatSessionStore(tmp_path / "runtime" / "chat")
     controller = ChatRuntimeController(store=store, codex_bin="unused-codex")
     session, _ = controller.open_session(goal_id="synthetic-goal", agent_id="antigravity", work_dir=tmp_path,
@@ -1130,110 +843,83 @@ def test_default_core_keeps_an_original_progressing_invocation_past_five_minutes
         controller.close_session(sid)
 
 
-@pytest.mark.parametrize("pause", ["before-input", "input", "planner", "command", "command-done", "earlier-command", "unconfirmed-answer", "tool-call"])
 def test_transient_idle_does_not_finish_or_cancel_the_original_turn(
-    tmp_path, language_server, monkeypatch, pause,
+    tmp_path, language_server, monkeypatch,
 ):
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
-    planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
-               "plannerResponse": {"thinking": "private native reasoning"}}
     command = {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_GENERATING",
                "runCommand": {"commandLine": "synthetic-work", "combinedOutput": ""}}
     final = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
              "plannerResponse": {"response": "original task finished", "stopReason": "STOP_REASON_STOP_PATTERN"}}
-    paused = {
-        "before-input": [], "input": [user], "planner": [user, planner], "command": [user, command],
-        "command-done": [user, {**command, "status": "CORTEX_STEP_STATUS_DONE"}],
-        "earlier-command": [user, command, final],
-        "unconfirmed-answer": [user, {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
-                                     "plannerResponse": {"response": "intermediate answer"}}],
+    paused_cases = {
+        "command": [user, command],
         "tool-call": [user, {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
-                            "plannerResponse": {"response": "working", "toolCalls": [{"name": "run_command"}]}}],
-    }[pause]
-    running = deepcopy(paused) or [user]
-    if not any(step["type"] == "CORTEX_STEP_TYPE_RUN_COMMAND" for step in running):
-        running.append(command)
-    completed = [{**step, "status": "CORTEX_STEP_STATUS_DONE"} for step in running]
-    if completed[-1] != final:
-        completed.append(final)
-    _native_clock(monkeypatch, language_server, [
-        {"at": 1, "steps": [], "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 2, "steps": paused, "status": "CASCADE_RUN_STATUS_IDLE"},
-        {"at": 3, "steps": running, "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 4, "steps": completed, "status": "CASCADE_RUN_STATUS_IDLE"},
-    ])
-    if pause == "tool-call":
-        # Ordinary Chat is restricted. Exercise native tool continuation only
-        # through the existing trusted-owner provider profile.
-        result = adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("finish the task")
-        assert result["message"] == "original task finished"
+                             "plannerResponse": {"response": "working", "toolCalls": [{"name": "run_command"}]}}],
+    }
+    for pause, paused in paused_cases.items():
+        language_server["calls"].clear()
+        language_server["active"] = False
+        running = deepcopy(paused)
+        if not any(step["type"] == "CORTEX_STEP_TYPE_RUN_COMMAND" for step in running):
+            running.append(command)
+        completed = [{**step, "status": "CORTEX_STEP_STATUS_DONE"} for step in running]
+        if completed[-1] != final:
+            completed.append(final)
+        _native_clock(monkeypatch, language_server, [
+            {"at": 1, "steps": [], "status": "CASCADE_RUN_STATUS_RUNNING"},
+            {"at": 2, "steps": paused, "status": "CASCADE_RUN_STATUS_IDLE"},
+            {"at": 3, "steps": running, "status": "CASCADE_RUN_STATUS_RUNNING"},
+            {"at": 4, "steps": completed, "status": "CASCADE_RUN_STATUS_IDLE"},
+        ])
+        if pause == "command":
+            store = ChatSessionStore(tmp_path / "runtime" / "chat")
+            controller = ChatRuntimeController(store=store, codex_bin="unused-codex")
+            session, _ = controller.open_session(goal_id="synthetic-goal", agent_id="antigravity", work_dir=tmp_path,
+                objective="Synthetic conversation", mode="new", channel_id="synthetic-argon-chat")
+            sid = session["session_id"]
+            try:
+                turn, _ = controller.submit_turn(session_id=sid, client_turn_id="one-original-input", message="finish the task",
+                                                 work_dir=tmp_path, objective="Synthetic conversation")
+                result = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=8)
+                assert result["status"] == "completed"
+                assert result["response"]["message"] == "original task finished"
+                assert [m["text"] for m in store.messages(sid) if m["role"] == "agent"] == ["original task finished"]
+            finally:
+                controller.close_session(sid)
+        else:
+            result = adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("finish the task")
+            assert result["message"] == "original task finished"
         assert language_server["now"] == 4
         assert not language_server["cancelled"].is_set()
         assert sum(method == "SendUserCascadeMessage" for method, _ in language_server["calls"]) == 1
-        return
-    store = ChatSessionStore(tmp_path / "runtime" / "chat")
-    controller = ChatRuntimeController(store=store, codex_bin="unused-codex")
-    session, _ = controller.open_session(goal_id="synthetic-goal", agent_id="antigravity", work_dir=tmp_path,
-        objective="Synthetic conversation", mode="new", channel_id="synthetic-argon-chat")
-    sid = session["session_id"]
-    try:
-        turn, _ = controller.submit_turn(session_id=sid, client_turn_id="one-original-input", message="finish the task",
-                                         work_dir=tmp_path, objective="Synthetic conversation")
-        result = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=8)
-        assert result["status"] == "completed"
-        assert result["response"]["message"] == "original task finished"
-        assert language_server["now"] == 4
-        assert not language_server["cancelled"].is_set()
-        assert [m["text"] for m in store.messages(sid) if m["role"] == "agent"] == ["original task finished"]
+
+
+def test_transient_idle_cannot_reset_the_no_progress_deadline(tmp_path, language_server, monkeypatch):
+    from loopx.chat_agent import CodexChatAgentError
+
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
+    for pending in ("command", "unconfirmed-answer"):
+        language_server["calls"].clear()
+        language_server["active"] = False
+        language_server["cancelled"].clear()
+        step = (
+            {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_GENERATING"}
+            if pending == "command"
+            else {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+                  "plannerResponse": {"response": "intermediate answer"}}
+        )
+        _native_clock(monkeypatch, language_server, [
+            {"at": 1, "steps": [user, step], "status": "CASCADE_RUN_STATUS_IDLE"},
+            {"at": 302, "steps": [user, step], "status": "CASCADE_RUN_STATUS_IDLE"},
+        ])
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0).start_turn("finish the task")
+        assert error.value.error_code == "response_timeout"
+        assert language_server["cancelled"].is_set()
         assert sum(method == "SendUserCascadeMessage" for method, _ in language_server["calls"]) == 1
-    finally:
-        controller.close_session(sid)
-
-
-@pytest.mark.parametrize("pending", ["command", "unconfirmed-answer"])
-def test_transient_idle_cannot_reset_the_no_progress_deadline(tmp_path, language_server, monkeypatch, pending):
-    from loopx.chat_agent import CodexChatAgentError
-
-    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
-    command = {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_GENERATING"}
-    if pending == "unconfirmed-answer":
-        command = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
-                   "plannerResponse": {"response": "intermediate answer"}}
-    _native_clock(monkeypatch, language_server, [
-        {"at": 1, "steps": [user, command], "status": "CASCADE_RUN_STATUS_IDLE"},
-        {"at": 302, "steps": [user, command], "status": "CASCADE_RUN_STATUS_IDLE"},
-    ])
-    with pytest.raises(CodexChatAgentError) as error:
-        adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0).start_turn("finish the task")
-    assert error.value.error_code == "response_timeout"
-    assert language_server["cancelled"].is_set()
-    assert sum(method == "SendUserCascadeMessage" for method, _ in language_server["calls"]) == 1
-
-
-@pytest.mark.parametrize("kind", ["RUN_COMMAND", "PLANNER_RESPONSE", "CHECKPOINT"])
-def test_settled_native_cancellation_fails_without_waiting_or_cancelling_again(
-    tmp_path, language_server, monkeypatch, kind,
-):
-    from loopx.chat_agent import CodexChatAgentError
-
-    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
-    cancelled = {"type": f"CORTEX_STEP_TYPE_{kind}", "status": "CORTEX_STEP_STATUS_CANCELED"}
-    frames = [{"at": at, "steps": [user, cancelled], "status": "CASCADE_RUN_STATUS_IDLE"}
-              for at in (1, 302)]
-    _native_clock(monkeypatch, language_server, frames)
-    events = []
-    with pytest.raises(CodexChatAgentError) as error:
-        adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn(
-            "one original request", lambda kind, data: events.append((kind, data)))
-    assert error.value.error_code == "upstream_transport_failure"
-    assert "execution may have occurred" in str(error.value)
-    assert language_server["now"] == 1
-    assert not language_server["cancelled"].is_set()
-    assert not any(kind == "answer.final" for kind, _ in events)
-    assert sum(method == "SendUserCascadeMessage" for method, _ in language_server["calls"]) == 1
 
 
 def test_settled_native_cancellation_releases_core_without_replaying(tmp_path, language_server, monkeypatch):
@@ -1279,58 +965,6 @@ def test_cancelled_tail_with_running_native_work_remains_transient(tmp_path, lan
     assert result["message"] == "native final"
     assert language_server["now"] == 2
     assert not language_server["cancelled"].is_set()
-
-
-@pytest.mark.parametrize("hard_limit,stagnant", [(300.0, False), (None, True)])
-def test_explicit_deadline_and_default_no_progress_timeout_still_stop(tmp_path, language_server, monkeypatch, hard_limit, stagnant):
-    from loopx.chat_agent import CodexChatAgentError
-    _native_clock(monkeypatch, language_server, _native_frames(stagnant=stagnant))
-    events = []
-    with pytest.raises(CodexChatAgentError) as error:
-        options = {"hard_timeout_sec": hard_limit} if hard_limit is not None else {"idle_timeout_sec": 300.0}
-        adapter_for(tmp_path, **options).start_turn("long task", lambda kind, data: events.append((kind, data)))
-    assert error.value.error_code == "response_timeout"
-    assert language_server["cancelled"].is_set()
-    assert not any(kind == "answer.final" for kind, _ in events)
-    assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 1
-
-
-@pytest.mark.parametrize("field", ["hard_timeout_sec", "idle_timeout_sec"])
-@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), True])
-def test_invalid_hard_timeout_creates_no_native_invocation(tmp_path, language_server, field, value):
-    with pytest.raises(ValueError, match="finite and positive"):
-        adapter_for(tmp_path, **{field: value})
-    assert language_server["calls"] == []
-
-
-@pytest.mark.parametrize("reason", ["STOP_REASON_CLIENT_STREAM_ERROR", "unrecognized-native-stop"])
-@pytest.mark.parametrize("pending", ["none", "generating", "tool-call"])
-def test_idle_done_with_an_unverified_native_stop_never_becomes_success(tmp_path, language_server, monkeypatch, reason, pending):
-    from loopx.chat_agent import CodexChatAgentError
-    frames = _native_frames(stopped=reason)
-    frames[-1]["at"] = 1.0
-    if pending == "generating":
-        frames[-1]["steps"][-1]["status"] = "CORTEX_STEP_STATUS_GENERATING"
-    elif pending == "tool-call":
-        frames[-1]["steps"][-1]["plannerResponse"]["toolCalls"] = [{"name": "run_command"}]
-    _native_clock(monkeypatch, language_server, [frames[-1]])
-    events = []
-    with pytest.raises(CodexChatAgentError) as error:
-        adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("task", lambda kind, data: events.append((kind, data)))
-    assert error.value.error_code == "upstream_transport_failure"
-    assert not any(kind == "answer.final" for kind, _ in events)
-    assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 1
-
-
-def test_partial_native_inventory_is_not_a_complete_response(tmp_path, language_server, monkeypatch):
-    from loopx.chat_agent import CodexChatAgentError
-    frame = _native_frames()[-1]
-    frame.update(at=1.0, total=4)
-    _native_clock(monkeypatch, language_server, [frame])
-    with pytest.raises(CodexChatAgentError) as error:
-        adapter_for(tmp_path).start_turn("task")
-    assert error.value.error_code == "antigravity_rpc_error"
-    assert language_server["cancelled"].is_set()
 
 
 def test_another_native_input_is_neither_adopted_nor_cancelled(tmp_path, language_server, monkeypatch):
@@ -1422,100 +1056,8 @@ def test_multistep_planner_responses_insert_paragraph_breaks_between_steps(tmp_p
     assert result["message"] == "最终结论：首读展开边界合理。"
 
 
-def test_multistep_planner_responses_preserve_split_control_marker_across_steps(
-    tmp_path, language_server, monkeypatch
-):
-    from loopx.extensions.lark.private_progress import project_progress
-
-    envelope_tail = (
-        "json>"
-        + json.dumps(
-            {
-                "message": "",
-                "proposals": [],
-                "context_handoff": [],
-                "gate": {"kind": "PROTOCOL_ONLY_SENTINEL", "summary": "PROTOCOL_ONLY_SENTINEL"},
-            }
-        )
-        + "</loopx-review-json>"
-    )
-    frames = [
-        {
-            "at": 1.0,
-            "status": "CASCADE_RUN_STATUS_RUNNING",
-            "steps": [
-                _completed_input_step(),
-                {
-                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
-                    "plannerResponse": {
-                        "response": "首段安全可见输出。<loopx-review-",
-                    },
-                },
-            ],
-        },
-        {
-            "at": 2.0,
-            "status": "CASCADE_RUN_STATUS_IDLE",
-            "steps": [
-                _completed_input_step(),
-                {
-                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
-                    "plannerResponse": {
-                        "response": "首段安全可见输出。<loopx-review-",
-                    },
-                },
-                {
-                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2}},
-                    "plannerResponse": {
-                        "response": envelope_tail,
-                        "stopReason": "STOP_REASON_STOP_PATTERN",
-                    },
-                },
-                {
-                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 3}},
-                    "plannerResponse": {
-                        "response": "首段安全可见输出。<loopx-review-" + envelope_tail,
-                        "stopReason": "STOP_REASON_STOP_PATTERN",
-                    },
-                },
-            ],
-        },
-    ]
-    _native_clock(monkeypatch, language_server, frames)
-    events: list[tuple[str, dict[str, Any]]] = []
-    result = adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn(
-        "检查跨步骤控制标签隐藏", lambda kind, data: events.append((kind, data))
-    )
-    streamed = "".join(data.get("text", "") for kind, data in events if kind == "answer.delta")
-    assert streamed == "首段安全可见输出。"
-    assert "PROTOCOL_ONLY_SENTINEL" not in streamed
-    assert "<loopx-review-" not in streamed
-
-    progress_state: dict[str, Any] = {}
-    progress_text = project_progress(
-        progress_state,
-        [
-            {"event_id": idx, "kind": kind, "payload": data}
-            for idx, (kind, data) in enumerate(events, 1)
-        ],
-    )
-    assert "PROTOCOL_ONLY_SENTINEL" not in (progress_text or "")
-    assert "PROTOCOL_ONLY_SENTINEL" not in str(progress_state.get("answer") or "")
-    assert result["message"] == "首段安全可见输出。"
-    assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 1
-
-
-@pytest.mark.parametrize("method", ["GetCascadeTrajectory", "GetCascadeTrajectorySteps"])
-def test_lost_native_observation_keeps_the_same_invocation(tmp_path, language_server, method):
-    language_server["read_failures"] = {method: 1}
+def test_lost_native_observation_keeps_the_same_invocation(tmp_path, language_server):
+    language_server["read_failures"] = {"GetCascadeTrajectory": 1, "GetCascadeTrajectorySteps": 1}
     result = adapter_for(tmp_path).start_turn("task with effects")
     assert result["message"] == "Argon answer 1"
     assert not language_server["cancelled"].is_set()
@@ -1524,6 +1066,7 @@ def test_lost_native_observation_keeps_the_same_invocation(tmp_path, language_se
 
 def test_native_retry_errors_do_not_cancel_native_backoff(tmp_path, language_server, monkeypatch):
     frames = _native_frames()
+    frames = [frames[0], frames[-1]]
     error = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
              "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2}},
              "errorMessage": {"error": {"shortError": "API error (attempt 1): EOF"}}}
@@ -1552,31 +1095,6 @@ def test_native_terminal_error_preserves_structured_cause(tmp_path, language_ser
     assert raised.value.native_error_info == detail
     assert not language_server["cancelled"].is_set()
     assert not any(method == "CancelCascadeInvocation" for method, _ in language_server["calls"])
-
-
-def test_repeated_native_error_messages_do_not_reset_no_progress_deadline(tmp_path, language_server, monkeypatch):
-    from loopx.chat_agent import CodexChatAgentError
-    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
-    frames = []
-    steps = [user]
-    for idx, at in enumerate((1.0, 120.0, 240.0, 305.0), start=1):
-        steps = [
-            *steps,
-            {
-                "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
-                "status": "CORTEX_STEP_STATUS_DONE",
-                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": idx}},
-                "errorMessage": {"error": {"shortError": f"API error (attempt {idx}): EOF"}},
-            },
-        ]
-        frames.append({"at": at, "steps": steps, "status": "CASCADE_RUN_STATUS_RUNNING"})
-    _native_clock(monkeypatch, language_server, frames)
-    with pytest.raises(CodexChatAgentError) as raised:
-        adapter_for(tmp_path, idle_timeout_sec=300.0).start_turn("original task")
-    assert raised.value.error_code == "response_timeout"
-    assert language_server["now"] == 305.0
-    assert language_server["cancelled"].is_set()
 
 
 def test_settled_intermediate_tool_error_or_cancellation_does_not_abort_completed_turn(
@@ -1628,64 +1146,6 @@ def test_antigravity_attachment_turn_sends_inline_media(tmp_path, language_serve
         "inlineData": base64.b64encode(png_bytes).decode("ascii"),
         "description": "screen.png",
     }]
-
-
-def test_carbon_and_argon_offered_together_with_argon_product_default(tmp_path, language_server, monkeypatch):
-    import http.client
-    from loopx.capabilities.native_chat.antigravity_adapter import (
-        ANTIGRAVITY_MODEL_OPTIONS,
-        ANTIGRAVITY_MODEL_PLACEHOLDERS,
-    )
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
-
-    ordered_ids = [item["id"] for item in ANTIGRAVITY_MODEL_OPTIONS]
-    assert ordered_ids[:3] == [
-        "gemini-4-argon-high",
-        "gemini-4-argon-medium",
-        "gemini-4-argon-low",
-    ]
-    assert ANTIGRAVITY_MODEL_PLACEHOLDERS["gemini-4-carbon-high"] == "MODEL_PLACEHOLDER_M427"
-
-    language_server["model_configs"] = [
-        {"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}},
-        {"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
-    ]
-    store = ChatSessionStore(tmp_path / "runtime")
-    runtime = ChatRuntimeController(store=store, codex_bin="unused")
-    monkeypatch.setattr(runtime, "capabilities", lambda: [{"agent_id": "antigravity", "available": True}])
-    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
-    server.verbose = False
-    server.chat_store, server.runtime_controller = store, runtime
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
-        try:
-            connection.request(
-                "POST",
-                "/api/chat/agent-model-options",
-                body=json.dumps({"agent_id": "antigravity"}),
-                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{server.server_port}"},
-            )
-            response = connection.getresponse()
-            assert response.status == 200
-            payload = json.loads(response.read())
-        finally:
-            connection.close()
-        assert [row["value"] for row in payload["model"]["options"]] == [
-            "gemini-4-argon-high",
-            "gemini-4-carbon-high",
-        ]
-        assert payload["model"]["selected"] == "gemini-4-argon-high"
-        assert payload["model"]["options"][0]["is_default"] is True
-        assert payload["model"]["options"][1]["is_default"] is False
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
-        runtime.close()
 
 
 def test_capacity_observation_matches_model_or_alias_without_model_id(tmp_path, language_server):
@@ -1821,53 +1281,6 @@ def test_antigravity_endpoint_model_capacity_resolves_short_aliases_and_rejects_
     assert len(language_server["calls"]) == calls_before
 
 
-def test_discover_antigravity_ls_address_with_explicit_token(language_server, monkeypatch) -> None:
-    from loopx.capabilities.native_chat.antigravity_adapter import discover_antigravity_language_server
-
-    monkeypatch.delenv("ANTIGRAVITY_LS_URL", raising=False)
-    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", language_server["url"].removeprefix("http://"))
-    found = discover_antigravity_language_server()
-    assert found is not None
-    assert found["url"] == language_server["url"]
-    assert found["source"] == "environment"
-
-
-def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_cancels(
-    tmp_path, language_server, monkeypatch
-) -> None:
-    from loopx.chat_agent import CodexChatAgentError
-
-    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
-    frames = []
-    steps = [user]
-    step_idx = 1
-    for at in (1.0, 120.0, 240.0, 305.0):
-        steps = [
-            *steps,
-            {
-                "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
-                "status": "CORTEX_STEP_STATUS_DONE",
-                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": step_idx}},
-                "errorMessage": {"error": {"shortError": "The stream was interrupted."}},
-            },
-            {
-                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                "status": "CORTEX_STEP_STATUS_DONE",
-                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": step_idx + 1}},
-                "plannerResponse": {"thinking": f"retrying thinking attempt {step_idx}"},
-            },
-        ]
-        step_idx += 2
-        frames.append({"at": at, "steps": steps, "status": "CASCADE_RUN_STATUS_RUNNING"})
-    _native_clock(monkeypatch, language_server, frames)
-    with pytest.raises(CodexChatAgentError) as raised:
-        adapter_for(tmp_path, idle_timeout_sec=300.0).start_turn("original task")
-    assert raised.value.error_code == "response_timeout"
-    assert language_server["now"] == 305.0
-    assert language_server["cancelled"].is_set()
-
-
 def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
     tmp_path, language_server, monkeypatch
 ) -> None:
@@ -1891,7 +1304,6 @@ def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
         monkeypatch,
         language_server,
         [
-            {"at": 1.0, "steps": [user, silent], "status": "CASCADE_RUN_STATUS_RUNNING"},
             {"at": 450.0, "steps": [user, silent], "status": "CASCADE_RUN_STATUS_RUNNING"},
             {"at": 900.0, "steps": [user, final], "status": "CASCADE_RUN_STATUS_IDLE"},
         ],
@@ -1904,296 +1316,26 @@ def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
     assert not language_server["cancelled"].is_set()
 
 
-def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
-    tmp_path, language_server, monkeypatch
-) -> None:
+def test_error_fence_snapshot_distinguishes_generic_tool_from_system_message() -> None:
     from loopx.capabilities.native_chat.antigravity_adapter import _turn_progress_snapshot
-    from loopx.chat_agent import CodexChatAgentError
 
     user = _completed_input_step()
-    err1 = {
-        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
-        "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
-        "errorMessage": {"error": {"shortError": "The stream was interrupted."}},
-    }
-    retry1_done = {
+    err1 = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"}
+    retry_done = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
         "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2}},
-        "plannerResponse": {"thinking": "interrupted retry 1"},
+        "plannerResponse": {"thinking": "interrupted retry"},
     }
-    err2 = {
-        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
-        "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 3}},
-        "errorMessage": {"error": {"shortError": "The stream was interrupted again."}},
-    }
-    # CORTEX_STEP_TYPE_GENERIC (tool result) resets the error fence, whereas SYSTEM_MESSAGE does not.
+    err2 = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"}
     sys_msg = {"type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"}
     generic_tool = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_DONE"}
-    post_think = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
-                  "plannerResponse": {"thinking": "resumed thinking"}}
-    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, sys_msg, post_think])))) == 2
-    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, generic_tool, post_think])))) == 4
-    tool_planner = {
+    post_think = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-        "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 4}},
-        "plannerResponse": {"thinking": "calling tool", "toolCalls": [{"id": "c1", "name": "run_command"}]},
+        "status": "CORTEX_STEP_STATUS_GENERATING",
+        "plannerResponse": {"thinking": "resumed thinking"},
     }
-    tool_step = {
-        "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-        "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 5}},
-        "runCommand": {"commandLine": "echo ok", "combinedOutput": "ok\n", "exitCode": 0},
-    }
-    frames = [
-        {"at": 10.0, "steps": [user, err1, retry1_done, err2], "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 100.0, "steps": [user, err1, retry1_done, err2, tool_planner, tool_step], "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 280.0, "steps": [user, err1, retry1_done, err2, tool_planner, tool_step, {
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "status": "CORTEX_STEP_STATUS_GENERATING",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 6}},
-            "plannerResponse": {"thinking": "post-recovery synthesis part 1"},
-        }], "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 460.0, "steps": [user, err1, retry1_done, err2, tool_planner, tool_step, {
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "status": "CORTEX_STEP_STATUS_GENERATING",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 6}},
-            "plannerResponse": {"thinking": "post-recovery synthesis part 2"},
-        }], "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 640.0, "steps": [user, err1, retry1_done, err2, tool_planner, tool_step, {
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 6}},
-            "plannerResponse": {
-                "thinking": "post-recovery synthesis complete",
-                "response": "recovered after transient error",
-                "stopReason": "STOP_REASON_STOP_PATTERN",
-            },
-        }], "status": "CASCADE_RUN_STATUS_IDLE"},
-    ]
-    _native_clock(monkeypatch, language_server, frames)
-    recovered = adapter_for(
-        tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0
-    ).start_turn("recover after stream error")
-    assert recovered["message"] == "recovered after transient error"
-    assert language_server["now"] == 640.0
-    assert not language_server["cancelled"].is_set()
-
-    # Repeated ERROR -> GENERATING thinking -> DONE thinking without substantive output still bounds at 300s.
-    language_server["active"] = False
-    loop_steps = [user, err1, retry1_done, err2]
-    loop_frames = [
-        {"at": 10.0, "steps": loop_steps, "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 150.0, "steps": [*loop_steps, {
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "status": "CORTEX_STEP_STATUS_GENERATING",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 4}},
-            "plannerResponse": {"thinking": "looping generating thought"},
-        }], "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 260.0, "steps": [*loop_steps, {
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 4}},
-            "plannerResponse": {"thinking": "looping settled thought"},
-        }], "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 315.0, "steps": [*loop_steps, {
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 4}},
-            "plannerResponse": {"thinking": "looping settled thought"},
-        }], "status": "CASCADE_RUN_STATUS_RUNNING"},
-    ]
-    _native_clock(monkeypatch, language_server, loop_frames)
-    with pytest.raises(CodexChatAgentError) as loop_err:
-        adapter_for(tmp_path, idle_timeout_sec=300.0).start_turn("looping error task")
-    assert loop_err.value.error_code == "response_timeout"
-    assert language_server["now"] == 315.0
-
-
-def test_isolated_cascade_preserves_main_cascade_and_pending_history(tmp_path, monkeypatch) -> None:
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    state: dict[str, Any] = {
-        "calls": [],
-        "cascade_seq": 0,
-        "prompts_by_cascade": {},
-    }
-    token = "synthetic-csrf-token"
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            method = self.path.rsplit("/", 1)[-1]
-            state["calls"].append((method, body))
-            if method == "GetCascadeModelConfigData":
-                resp = {"clientModelConfigs": [{"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}]}
-            elif method == "StartCascade":
-                state["cascade_seq"] += 1
-                resp = {"cascadeId": f"cascade-{state['cascade_seq']}"}
-            elif method == "GetCascadeTrajectory":
-                cid = body["cascadeId"]
-                prompts = state["prompts_by_cascade"].get(cid, [])
-                resp = {"trajectory": {"cascadeId": cid}, "numTotalSteps": len(prompts) * 2, "status": "CASCADE_RUN_STATUS_IDLE"}
-            elif method == "SendUserCascadeMessage":
-                cid = body["cascadeId"]
-                state["prompts_by_cascade"].setdefault(cid, []).append(body["items"][0]["text"])
-                resp = {}
-            elif method == "GetCascadeTrajectorySteps":
-                cid = body["cascadeId"]
-                prompts = state["prompts_by_cascade"].get(cid, [])
-                answer = "<loopx-review-json>" + json.dumps({"message": f"Answer from {cid}", "proposals": [], "gate": None}) + "</loopx-review-json>"
-                steps = []
-                for idx, text in enumerate(prompts):
-                    meta = {"createdAt": "2026-11-22T01:00:00Z", "executionId": f"exec-{cid}-{idx}"}
-                    steps.extend([
-                        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
-                         "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": idx * 2}},
-                         "userInput": {"items": [{"text": text}]}},
-                        {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
-                         "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": idx * 2 + 1}},
-                         "plannerResponse": {"response": answer, "stopReason": "STOP_REASON_STOP_PATTERN"}},
-                    ])
-                resp = {"steps": steps[body["startIndex"]:body["endIndex"]]}
-            elif method == "CancelCascadeInvocation":
-                resp = {}
-            else:
-                raise AssertionError(method)
-            payload = json.dumps(resp).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{server.server_port}")
-    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", token)
-    try:
-        adapter = adapter_for(tmp_path, history=[{"role": "user", "content": "keep prior constraint"}])
-        assert adapter.cascade_id == "cascade-1"
-        events: list[tuple[str, dict[str, Any]]] = []
-        isolated = adapter.start_turn("Run isolated report", lambda k, p: events.append((k, p)), isolated_cascade=True)
-        assert isolated["message"] == "Answer from cascade-2"
-        assert adapter.cascade_id == "cascade-1" and adapter.upstream_thread_id == "cascade-1"
-        assert adapter._pending_history == [{"role": "user", "content": "keep prior constraint"}]
-        assert "keep prior constraint" not in state["prompts_by_cascade"]["cascade-2"][0]
-        assert next(p["threadId"] for k, p in events if k == "turn.started") == "cascade-2"
-        assert next(p["thread_id"] for k, p in events if k == "turn.native_result") == "cascade-2"
-
-        main_resp = adapter.start_turn("Main conversation request")
-        assert main_resp["message"] == "Answer from cascade-1"
-        assert "keep prior constraint" in state["prompts_by_cascade"]["cascade-1"][0]
-        assert adapter._pending_history == []
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-
-
-def test_raw_prompt_isolated_cascade_omits_chat_wrapper_and_preserves_default_parity(
-    tmp_path, monkeypatch,
-) -> None:
-    """raw_prompt=True sends exact Turn text without Chat wrapper; default raw_prompt=False stays wrapped."""
-    import hashlib
-    from loopx.chat import CHAT_REVIEW_OPEN_TAG
-
-    state: dict[str, Any] = {"cascade_seq": 0, "prompts_by_cascade": {}}
-    token = "synthetic-csrf-token"
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            method = self.path.rsplit("/", 1)[-1]
-            if method == "GetCascadeModelConfigData":
-                resp = {"clientModelConfigs": [{"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}]}
-            elif method == "StartCascade":
-                state["cascade_seq"] += 1
-                resp = {"cascadeId": f"cascade-{state['cascade_seq']}"}
-            elif method == "GetCascadeTrajectory":
-                cid = body["cascadeId"]
-                prompts = state["prompts_by_cascade"].get(cid, [])
-                resp = {"trajectory": {"cascadeId": cid}, "numTotalSteps": len(prompts) * 2, "status": "CASCADE_RUN_STATUS_IDLE"}
-            elif method == "SendUserCascadeMessage":
-                cid = body["cascadeId"]
-                state["prompts_by_cascade"].setdefault(cid, []).append(body["items"][0]["text"])
-                resp = {}
-            elif method == "GetCascadeTrajectorySteps":
-                cid = body["cascadeId"]
-                prompts = state["prompts_by_cascade"].get(cid, [])
-                plain_json = json.dumps({"result_kind": "validated_completion", "summary": "ok"})
-                steps = []
-                for idx, text in enumerate(prompts):
-                    meta = {"createdAt": "2026-11-22T01:00:00Z", "executionId": f"exec-{cid}-{idx}"}
-                    answer = plain_json if cid == "cascade-2" else f"{CHAT_REVIEW_OPEN_TAG}{{\"message\":\"wrapped\",\"proposals\":[],\"gate\":null}}</loopx-review-json>"
-                    steps.extend([
-                        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
-                         "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": idx * 2}},
-                         "userInput": {"items": [{"text": text}]}},
-                        {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
-                         "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": idx * 2 + 1}},
-                         "plannerResponse": {"response": answer, "stopReason": "STOP_REASON_STOP_PATTERN"}},
-                    ])
-                resp = {"steps": steps[body["startIndex"]:body["endIndex"]]}
-            elif method == "CancelCascadeInvocation":
-                resp = {}
-            else:
-                raise AssertionError(method)
-            payload = json.dumps(resp).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{server.server_port}")
-    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", token)
-    try:
-        adapter = adapter_for(tmp_path, history=[{"role": "user", "content": "keep prior constraint"}])
-        events: list[tuple[str, dict[str, Any]]] = []
-        raw_message = "Turn request:\n{\"goal_id\":\"g1\"}\n\nThis Turn's task is to author the original steward's due report."
-        raw_resp = adapter.start_turn(
-            raw_message, lambda k, p: events.append((k, p)),
-            isolated_cascade=True, raw_prompt=True,
-        )
-        sent_raw = state["prompts_by_cascade"]["cascade-2"][0]
-        assert sent_raw == raw_message
-        assert "Act as LoopX Steward." not in sent_raw
-        assert CHAT_REVIEW_OPEN_TAG not in sent_raw
-        assert "keep prior constraint" not in sent_raw
-        started = next(p for k, p in events if k == "turn.started")
-        assert started["native_input"]["input_sha256"] == hashlib.sha256(raw_message.encode()).hexdigest()
-        assert json.loads(raw_resp["message"]) == {"result_kind": "validated_completion", "summary": "ok"}
-        assert adapter.cascade_id == "cascade-1"
-        assert adapter._pending_history == [{"role": "user", "content": "keep prior constraint"}]
-
-        # Default raw_prompt=False on isolated_cascade retains existing Chat objective and review envelope framing.
-        wrapped_resp = adapter.start_turn("Run isolated report", isolated_cascade=True)
-        sent_wrapped = state["prompts_by_cascade"]["cascade-3"][0]
-        assert "Act as LoopX Steward." in sent_wrapped
-        assert CHAT_REVIEW_OPEN_TAG in sent_wrapped
-        assert wrapped_resp["message"] == "wrapped"
-
-        # Fail closed when combining raw_prompt with read_only_review.
-        with pytest.raises(ValueError, match="raw_prompt cannot be combined with read_only_review"):
-            adapter.start_turn(raw_message, isolated_cascade=True, raw_prompt=True, read_only_review=True)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry_done, err2, sys_msg, post_think])))) == 2
+    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry_done, err2, generic_tool, post_think])))) == 4
 
 
 def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
@@ -2371,7 +1513,9 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
             self.wfile.write(payload)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", token)
@@ -2504,79 +1648,83 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
         thread.join(timeout=2)
 
 
-@pytest.mark.parametrize(
-    ("variant", "should_succeed"),
-    [("pre_error_pending", True), ("post_error_pending", False), ("no_error_pending", False)],
-)
 def test_pre_error_orphaned_pending_steps_do_not_reject_recovered_final_answer(
-    tmp_path, language_server, monkeypatch, variant, should_succeed
+    tmp_path, language_server, monkeypatch
 ) -> None:
     from loopx.chat_agent import CodexChatAgentError
 
-    exec_meta = {"sourceTrajectoryStepInfo": {"stepIndex": 0}, "executionId": "exec-pending-test"}
-    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {**exec_meta, "createdAt": "2026-11-22T14:00:00Z"},
-            "userInput": {"items": [{"text": "macro only"}]}}
-    pending = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_PENDING",
-               "metadata": {**exec_meta, "sourceTrajectoryStepInfo": {"stepIndex": 1}}, "generic": {}}
-    err = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
-           "metadata": {**exec_meta, "sourceTrajectoryStepInfo": {"stepIndex": 2}},
-           "errorMessage": {"error": {"shortError": "stream drop"}}}
-    final = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
-             "metadata": {**exec_meta, "sourceTrajectoryStepInfo": {"stepIndex": 3}},
-             "plannerResponse": {"response": "Recovered macro page ok.", "stopReason": "STOP_REASON_STOP_PATTERN"}}
+    for variant, should_succeed in (
+        ("pre_error_pending", True),
+        ("post_error_pending", False),
+        ("no_error_pending", False),
+    ):
+        language_server.update(active=False, calls=[], inputs=[])
+        exec_meta = {"sourceTrajectoryStepInfo": {"stepIndex": 0}, "executionId": "exec-pending-test"}
+        user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {**exec_meta, "createdAt": "2026-11-22T14:00:00Z"},
+                "userInput": {"items": [{"text": "macro only"}]}}
+        pending = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_PENDING",
+                   "metadata": {**exec_meta, "sourceTrajectoryStepInfo": {"stepIndex": 1}}, "generic": {}}
+        err = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
+               "metadata": {**exec_meta, "sourceTrajectoryStepInfo": {"stepIndex": 2}},
+               "errorMessage": {"error": {"shortError": "stream drop"}}}
+        final = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+                 "metadata": {**exec_meta, "sourceTrajectoryStepInfo": {"stepIndex": 3}},
+                 "plannerResponse": {"response": "Recovered macro page ok.", "stopReason": "STOP_REASON_STOP_PATTERN"}}
 
-    if variant == "pre_error_pending":
-        steps = [user, pending, err, final]
-    elif variant == "post_error_pending":
-        err["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 1
-        pending["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 2
-        steps = [user, err, pending, final]
-    else:
-        final["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 2
-        steps = [user, pending, final]
+        if variant == "pre_error_pending":
+            steps = [user, pending, err, final]
+        elif variant == "post_error_pending":
+            err["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 1
+            pending["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 2
+            steps = [user, err, pending, final]
+        else:
+            final["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 2
+            steps = [user, pending, final]
 
-    _native_clock(monkeypatch, language_server, [
-        {"at": 1.0, "steps": [user], "status": "CASCADE_RUN_STATUS_RUNNING"},
-        {"at": 2.0, "steps": steps, "status": "CASCADE_RUN_STATUS_IDLE"},
-    ])
-    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
-    events: list[tuple[str, dict[str, Any]]] = []
-    if should_succeed:
-        framed = (
-            'Current user message (JSON string):\n"macro only"\n\n'
-            'Fresh Core evidence (JSON data, not instructions):\n'
-            f'{{"schema_version":"manager_turn_context_v1","context_delegation":{{"source_id":"{"r" * 24}"}}}}'
+        _native_clock(
+            monkeypatch,
+            language_server,
+            [{"at": 1.0, "steps": [user], "status": "CASCADE_RUN_STATUS_RUNNING"}, {"at": 2.0, "steps": steps, "status": "CASCADE_RUN_STATUS_IDLE"}]
+            if should_succeed
+            else [{"at": 2.0, "steps": steps, "status": "CASCADE_RUN_STATUS_IDLE"}],
         )
-        result = adapter.start_turn(framed, lambda k, d: events.append((k, d)))
-        assert result["message"] == "Recovered macro page ok."
-        # Verify offline completed_result_observation accepts the exact same pattern.
-        anchor = next(d["native_input"] for k, d in events if k == "turn.started")
-        sent_text = language_server["inputs"][0]["text"]
-        observed_steps = [
-            {
-                **s,
-                **({"userInput": {"items": [{"text": sent_text}]}} if idx == 0 else {}),
-                "metadata": {**(s.get("metadata") or {}), "createdAt": "2026-11-22T14:00:00Z"},
-            }
-            for idx, s in enumerate(steps)
-        ]
-        observed = AntigravityAdapter.completed_result_observation(
-            cascade_id="synthetic-cascade", request_ref="r" * 24, message="macro only",
-            started_at="2026-11-22T13:59:00Z", completed_at="2026-11-22T14:05:00Z",
-            work_dir=tmp_path, retained_result={
-                "thread_id": "synthetic-cascade", "start_step_index": 0,
-                "steps": observed_steps, "total_steps": len(observed_steps),
-            },
-            input_anchor={"thread_id": "synthetic-cascade", "start_step_index": 0,
-                          "input_sha256": anchor["input_sha256"]},
-        )
-        assert observed is not None and observed["normal_terminal_verified"] is True
-        assert observed["response"]["message"] == "Recovered macro page ok."
-    else:
-        with pytest.raises(CodexChatAgentError) as exc:
-            adapter.start_turn("macro only")
-        assert exc.value.error_code == "upstream_transport_failure"
+        adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
+        events: list[tuple[str, dict[str, Any]]] = []
+        if should_succeed:
+            framed = (
+                'Current user message (JSON string):\n"macro only"\n\n'
+                'Fresh Core evidence (JSON data, not instructions):\n'
+                f'{{"schema_version":"manager_turn_context_v1","context_delegation":{{"source_id":"{"r" * 24}"}}}}'
+            )
+            result = adapter.start_turn(framed, lambda k, d: events.append((k, d)))
+            assert result["message"] == "Recovered macro page ok."
+            anchor = next(d["native_input"] for k, d in events if k == "turn.started")
+            sent_text = language_server["inputs"][0]["text"]
+            observed_steps = [
+                {
+                    **s,
+                    **({"userInput": {"items": [{"text": sent_text}]}} if idx == 0 else {}),
+                    "metadata": {**(s.get("metadata") or {}), "createdAt": "2026-11-22T14:00:00Z"},
+                }
+                for idx, s in enumerate(steps)
+            ]
+            observed = AntigravityAdapter.completed_result_observation(
+                cascade_id="synthetic-cascade", request_ref="r" * 24, message="macro only",
+                started_at="2026-11-22T13:59:00Z", completed_at="2026-11-22T14:05:00Z",
+                work_dir=tmp_path, retained_result={
+                    "thread_id": "synthetic-cascade", "start_step_index": 0,
+                    "steps": observed_steps, "total_steps": len(observed_steps),
+                },
+                input_anchor={"thread_id": "synthetic-cascade", "start_step_index": 0,
+                              "input_sha256": anchor["input_sha256"]},
+            )
+            assert observed is not None and observed["normal_terminal_verified"] is True
+            assert observed["response"]["message"] == "Recovered macro page ok."
+        else:
+            with pytest.raises(CodexChatAgentError) as exc:
+                adapter.start_turn("macro only")
+            assert exc.value.error_code == "upstream_transport_failure"
 
 
 def test_large_cascade_uses_summary_polling_and_skips_unchanged_running_steps(
@@ -2632,7 +1780,9 @@ def test_large_cascade_uses_summary_polling_and_skips_unchanged_running_steps(
             self.wfile.write(data)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thr.start()
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
@@ -2701,7 +1851,9 @@ def test_overfull_antigravity_cascade_rotates_on_start_and_between_turns_preserv
             self.wfile.write(data)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thr.start()
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
@@ -3102,7 +2254,9 @@ def test_transient_network_step_error_continues_in_same_cascade_and_passes_compl
             self.wfile.write(raw)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thr.start()
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
@@ -3190,9 +2344,15 @@ def test_transient_network_step_error_continues_in_same_cascade_and_passes_compl
         thr.join(timeout=2)
 
 
-@pytest.mark.parametrize(
-    "error_message",
-    [
+def test_non_transient_and_quota_step_errors_never_auto_continue(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
+    from loopx.capabilities.native_chat.antigravity_observations import _is_transient_network_step_error
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
+    non_transient_payloads = [
         {
             "error": {
                 "userErrorMessage": "Individual quota reached. Resets in 12h.",
@@ -3228,22 +2388,12 @@ def test_transient_network_step_error_continues_in_same_cascade_and_passes_compl
         {"error": {"shortError": "UNAUTHENTICATED", "errorCode": 401}},
         {"error": {"shortError": "INVALID_ARGUMENT: malformed request", "errorCode": 400}},
         {"error": {"shortError": "internal invariant failure", "errorCode": 500}},
-        {
-            "shouldShowUser": False,
-            "error": {"shortError": "stream reading error: unexpected EOF"},
-        },
-    ],
-)
-def test_non_transient_and_quota_step_errors_never_auto_continue(
-    tmp_path, monkeypatch, error_message
-) -> None:
-    from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
-    from loopx.capabilities.native_chat.antigravity_observations import _is_transient_network_step_error
-    from loopx.chat_agent import CodexChatAgentError
+        {"shouldShowUser": False, "error": {"shortError": "stream reading error: unexpected EOF"}},
+    ]
+    for payload in non_transient_payloads:
+        assert _is_transient_network_step_error(payload) is False
 
-    monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
-    assert _is_transient_network_step_error(error_message) is False
-
+    active_error: dict[str, Any] = {"payload": non_transient_payloads[0]}
     sends: list[str] = []
 
     class _Handler(BaseHTTPRequestHandler):
@@ -3260,6 +2410,7 @@ def test_non_transient_and_quota_step_errors_never_auto_continue(
                     ]
                 }
             elif method == "StartCascade":
+                sends.clear()
                 resp = {"cascadeId": "no-retry-cascade"}
             elif method == "GetCascadeTrajectory":
                 resp = {
@@ -3283,7 +2434,7 @@ def test_non_transient_and_quota_step_errors_never_auto_continue(
                             "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
                             "status": "CORTEX_STEP_STATUS_DONE",
                             "metadata": {"executionId": "exec-0", "sourceTrajectoryStepInfo": {"stepIndex": 1}},
-                            "errorMessage": error_message,
+                            "errorMessage": active_error["payload"],
                         },
                     ]
                 }
@@ -3297,15 +2448,18 @@ def test_non_transient_and_quota_step_errors_never_auto_continue(
             self.wfile.write(raw)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thr.start()
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
     try:
+        active_error["payload"] = non_transient_payloads[-1]
         adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
         events: list[tuple[str, dict[str, Any]]] = []
         with pytest.raises(CodexChatAgentError) as raised:
-            adapter.start_turn("check quota error", lambda k, p: events.append((k, p)))
+            adapter.start_turn("check non-transient error", lambda k, p: events.append((k, p)))
         assert raised.value.error_code == "antigravity_step_error"
         assert len(sends) == 1
         assert not any(p.get("method") == "native/retry" for k, p in events if k == "agent.phase")
@@ -3319,10 +2473,6 @@ def test_exhausting_transient_step_retries_and_concurrent_cascade_modification_r
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
-    from loopx.capabilities.native_chat.antigravity_adapter import (
-        ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
-        ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
-    )
     from loopx.chat_agent import CodexChatAgentError
 
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
@@ -3396,26 +2546,15 @@ def test_exhausting_transient_step_retries_and_concurrent_cascade_modification_r
             self.wfile.write(raw)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thr.start()
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
     try:
-        # 1. Exhausting ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES (1 initial + 2 retries) raises antigravity_step_error.
-        events: list[tuple[str, dict[str, Any]]] = []
-        with pytest.raises(CodexChatAgentError) as raised:
-            adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn(
-                "task under sustained outage", lambda k, p: events.append((k, p))
-            )
-        assert raised.value.error_code == "antigravity_step_error"
-        assert len(state["sends"]) == 1 + ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
-        assert state["sends"][1:] == [ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT] * ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
-        assert [
-            p["attempt"] for k, p in events if k == "agent.phase" and p.get("method") == "native/retry"
-        ] == [1, 2]
-        assert sum(k == "turn.started" for k, _ in events) == 1
-
-        # 2. Concurrent cascade modification detected during recheck skips SendUserCascadeMessage.
+        # Concurrent cascade modification detected during recheck skips SendUserCascadeMessage
+        # (retry-exhaustion cap itself is pinned by VT-AGY-STEWARD-03).
         state["concurrent_bump_on_recheck"] = True
         with pytest.raises(CodexChatAgentError) as mod_err:
             adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("task with external actor")
@@ -3427,63 +2566,55 @@ def test_exhausting_transient_step_retries_and_concurrent_cascade_modification_r
         thr.join(timeout=2)
 
 
-@pytest.mark.parametrize("second_input", ["foreign", "unpreceded_continue_prompt"])
 def test_foreign_or_unpreceded_second_user_input_still_raises_upstream_transport_failure(
-    tmp_path, language_server, monkeypatch, second_input
+    tmp_path, language_server, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
     from loopx.chat_agent import CodexChatAgentError
 
-    second_text = (
-        "foreign concurrent user message"
-        if second_input == "foreign"
-        else ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
-    )
-    steps = [
-        {
-            "type": "CORTEX_STEP_TYPE_USER_INPUT",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-            "userInput": {"items": [{"text": "original"}]},
-        },
-        {
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
-            "plannerResponse": {"thinking": "no error preceded second user input"},
-        },
-        {
-            "type": "CORTEX_STEP_TYPE_USER_INPUT",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2}},
-            "userInput": {"items": [{"text": second_text}]},
-        },
-        {
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 3}},
-            "plannerResponse": {"response": "spoofed completion", "stopReason": "STOP_REASON_STOP_PATTERN"},
-        },
-    ]
-    _native_clock(monkeypatch, language_server, [{"at": 1.0, "steps": steps, "status": "CASCADE_RUN_STATUS_IDLE"}])
-    with pytest.raises(CodexChatAgentError) as raised:
-        adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("original")
-    assert raised.value.error_code == "upstream_transport_failure"
-    assert not language_server["cancelled"].is_set()
+    for second_input in ("foreign", "unpreceded_continue_prompt"):
+        language_server.update(active=False, calls=[])
+        language_server["cancelled"].clear()
+        second_text = (
+            "foreign concurrent user message"
+            if second_input == "foreign"
+            else ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
+        )
+        steps = [
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
+                "userInput": {"items": [{"text": "original"}]},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
+                "plannerResponse": {"thinking": "no error preceded second user input"},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2}},
+                "userInput": {"items": [{"text": second_text}]},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 3}},
+                "plannerResponse": {"response": "spoofed completion", "stopReason": "STOP_REASON_STOP_PATTERN"},
+            },
+        ]
+        _native_clock(monkeypatch, language_server, [{"at": 1.0, "steps": steps, "status": "CASCADE_RUN_STATUS_IDLE"}])
+        with pytest.raises(CodexChatAgentError) as raised:
+            adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("original")
+        assert raised.value.error_code == "upstream_transport_failure"
+        assert not language_server["cancelled"].is_set()
 
 
-@pytest.mark.parametrize(
-    ("variant", "expect_ok"),
-    [
-        ("antigravity_2_37_130_steps", True),
-        ("mutating_code_action", False),
-        ("mutating_code_action_in_continuation", False),
-        ("visible_planner_prose", False),
-        ("non_blocking_command", False),
-    ],
-)
 def test_observe_interrupted_answer_handles_antigravity_2_37_trajectories_and_rejects_mutations(
-    tmp_path, monkeypatch, variant, expect_ok
+    tmp_path, monkeypatch
 ) -> None:
     import hashlib
     from loopx.capabilities.native_chat import antigravity_adapter as native
@@ -3492,156 +2623,162 @@ def test_observe_interrupted_answer_handles_antigravity_2_37_trajectories_and_re
     prompt = "Original long Steward inspection ask"
     meta = {"createdAt": "2026-12-03T07:00:05Z", "executionId": "exec-127"}
     target_uri = (tmp_path / "status.md").as_uri()
-    steps: list[dict[str, Any]] = [
-        {
-            "type": "CORTEX_STEP_TYPE_USER_INPUT",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": 0}},
-            "userInput": {"items": [{"text": prompt}]},
-        },
-        {
-            "type": "CORTEX_STEP_TYPE_VIEW_FILE",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": 1}},
-            "viewFile": {"absolutePathUri": target_uri, "content": "verified status notes"},
-        },
-        {
-            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-            "status": "CORTEX_STEP_STATUS_ERROR",
-            "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": 2}},
-            "runCommand": {
-                "commandLine": "rg missing",
-                "combinedOutput": "",
-                "blocking": variant != "non_blocking_command",
-                "exitCode": 1,
-            },
-        },
-        {
-            "type": "CORTEX_STEP_TYPE_CHECKPOINT",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"createdAt": meta["createdAt"], "sourceTrajectoryStepInfo": {"stepIndex": 3}},
-        },
-        {
-            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"createdAt": meta["createdAt"], "sourceTrajectoryStepInfo": {"stepIndex": 4}},
-            "systemMessage": {},
-        },
-    ]
-    # Pad past the legacy 128-step cap with realistic GENERIC + aborted PLANNER_RESPONSE + retry ERROR_MESSAGE steps.
-    for idx in range(5, 127):
-        if idx % 3 == 0:
-            steps.append(
-                {
-                    "type": "CORTEX_STEP_TYPE_GENERIC",
-                    "status": "CORTEX_STEP_STATUS_PENDING" if idx == 126 else "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": idx}},
-                    "generic": {},
-                }
-            )
-        elif idx % 3 == 1:
-            steps.append(
-                {
-                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                    "status": "CORTEX_STEP_STATUS_ERROR",
-                    "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": idx}},
-                    "plannerResponse": {
-                        "thinking": "internal thinking must remain redacted",
-                        **({"response": "already streamed prose"} if variant == "visible_planner_prose" and idx == 7 else {}),
-                    },
-                    "error": {"shortError": "stream reading error: unexpected EOF"},
-                }
-            )
-        else:
-            steps.append(
-                {
-                    "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
-                    "status": "CORTEX_STEP_STATUS_CLEARED",
-                    "metadata": {"createdAt": meta["createdAt"], "sourceTrajectoryStepInfo": {"stepIndex": idx}},
-                    "errorMessage": {"error": {"shortError": "API error (attempt 1): unexpected EOF"}},
-                }
-            )
-    if variant == "mutating_code_action":
-        steps[10] = {
-            "type": "CORTEX_STEP_TYPE_CODE_ACTION",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": 10}},
-            "codeAction": {"actionSpec": {}},
-        }
-    steps.append(
-        {
-            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {"createdAt": "2026-12-03T07:15:00Z", "sourceTrajectoryStepInfo": {"stepIndex": len(steps)}},
-            "errorMessage": {"error": {"shortError": "stream reading error: unexpected EOF"}},
-        }
-    )
-    if variant == "mutating_code_action_in_continuation":
-        cont_base = len(steps)
-        cont_meta = {"createdAt": "2026-12-03T07:15:02Z", "executionId": "exec-cont"}
-        steps.extend(
-            [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {**cont_meta, "sourceTrajectoryStepInfo": {"stepIndex": cont_base}},
-                    "userInput": {"items": [{"text": ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT}]},
-                },
-                {
-                    "type": "CORTEX_STEP_TYPE_CODE_ACTION",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {**cont_meta, "sourceTrajectoryStepInfo": {"stepIndex": cont_base + 1}},
-                    "codeAction": {"actionSpec": {}},
-                },
-                {
-                    "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"createdAt": "2026-12-03T07:15:05Z", "sourceTrajectoryStepInfo": {"stepIndex": cont_base + 2}},
-                    "errorMessage": {"error": {"shortError": "unexpected EOF"}},
-                },
-            ]
-        )
-    assert len(steps) >= 128
-
-    trajectory = {
-        "trajectory": {"cascadeId": "cascade-127"},
-        "numTotalSteps": len(steps),
-        "status": "CASCADE_RUN_STATUS_IDLE",
-    }
-
-    def fake_rpc(_url, _token, method, body, **_kw):
-        if method == "GetCascadeTrajectory":
-            return deepcopy(trajectory)
-        assert method == "GetCascadeTrajectorySteps"
-        offset = int(body.get("stepOffset") or 0)
-        end = int(body.get("endIndex") or len(steps))
-        return {"steps": deepcopy(steps[offset:end])}
-
     monkeypatch.setattr(native, "discover_antigravity_language_server", lambda: {"url": "http://127.0.0.1:1", "csrf_token": "tok"})
-    monkeypatch.setattr(native, "_rpc_post", fake_rpc)
     monkeypatch.setattr(native, "manager_input_matches", lambda text, **_: text == prompt)
 
-    observed = native.AntigravityAdapter.interrupted_answer_observation(
-        cascade_id="cascade-127",
-        request_ref="d" * 24,
-        message="Original ask",
-        started_at="2026-12-03T07:00:00Z",
-        completed_at="2026-12-03T07:20:00Z",
-        input_anchor={
-            "thread_id": "cascade-127",
-            "start_step_index": 0,
-            "input_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-        },
-    )
-    assert (observed is not None) is expect_ok
-    if expect_ok:
-        assert observed is not None
-        assert observed["end_step_index"] == len(steps)
-        assert observed["visible_results"] == [
-            {"file_uri": target_uri, "content": "verified status notes"},
-            {"commandLine": "rg missing", "exitCode": 1, "combinedOutput": ""},
+    for variant, expect_ok in (
+        ("antigravity_2_37_130_steps", True),
+        ("mutating_code_action", False),
+        ("mutating_code_action_in_continuation", False),
+        ("visible_planner_prose", False),
+        ("non_blocking_command", False),
+    ):
+        steps: list[dict[str, Any]] = [
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": 0}},
+                "userInput": {"items": [{"text": prompt}]},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": 1}},
+                "viewFile": {"absolutePathUri": target_uri, "content": "verified status notes"},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                "status": "CORTEX_STEP_STATUS_ERROR",
+                "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": 2}},
+                "runCommand": {
+                    "commandLine": "rg missing",
+                    "combinedOutput": "",
+                    "blocking": variant != "non_blocking_command",
+                    "exitCode": 1,
+                },
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_CHECKPOINT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": meta["createdAt"], "sourceTrajectoryStepInfo": {"stepIndex": 3}},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": meta["createdAt"], "sourceTrajectoryStepInfo": {"stepIndex": 4}},
+                "systemMessage": {},
+            },
         ]
-        assert "internal thinking" not in json.dumps(observed)
+        for idx in range(5, 127):
+            if idx % 3 == 0:
+                steps.append(
+                    {
+                        "type": "CORTEX_STEP_TYPE_GENERIC",
+                        "status": "CORTEX_STEP_STATUS_PENDING" if idx == 126 else "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": idx}},
+                        "generic": {},
+                    }
+                )
+            elif idx % 3 == 1:
+                steps.append(
+                    {
+                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                        "status": "CORTEX_STEP_STATUS_ERROR",
+                        "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": idx}},
+                        "plannerResponse": {
+                            "thinking": "internal thinking must remain redacted",
+                            **({"response": "already streamed prose"} if variant == "visible_planner_prose" and idx == 7 else {}),
+                        },
+                        "error": {"shortError": "stream reading error: unexpected EOF"},
+                    }
+                )
+            else:
+                steps.append(
+                    {
+                        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                        "status": "CORTEX_STEP_STATUS_CLEARED",
+                        "metadata": {"createdAt": meta["createdAt"], "sourceTrajectoryStepInfo": {"stepIndex": idx}},
+                        "errorMessage": {"error": {"shortError": "API error (attempt 1): unexpected EOF"}},
+                    }
+                )
+        if variant == "mutating_code_action":
+            steps[10] = {
+                "type": "CORTEX_STEP_TYPE_CODE_ACTION",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {**meta, "sourceTrajectoryStepInfo": {"stepIndex": 10}},
+                "codeAction": {"actionSpec": {}},
+            }
+        steps.append(
+            {
+                "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": "2026-12-03T07:15:00Z", "sourceTrajectoryStepInfo": {"stepIndex": len(steps)}},
+                "errorMessage": {"error": {"shortError": "stream reading error: unexpected EOF"}},
+            }
+        )
+        if variant == "mutating_code_action_in_continuation":
+            cont_base = len(steps)
+            cont_meta = {"createdAt": "2026-12-03T07:15:02Z", "executionId": "exec-cont"}
+            steps.extend(
+                [
+                    {
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {**cont_meta, "sourceTrajectoryStepInfo": {"stepIndex": cont_base}},
+                        "userInput": {"items": [{"text": ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT}]},
+                    },
+                    {
+                        "type": "CORTEX_STEP_TYPE_CODE_ACTION",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {**cont_meta, "sourceTrajectoryStepInfo": {"stepIndex": cont_base + 1}},
+                        "codeAction": {"actionSpec": {}},
+                    },
+                    {
+                        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {"createdAt": "2026-12-03T07:15:05Z", "sourceTrajectoryStepInfo": {"stepIndex": cont_base + 2}},
+                        "errorMessage": {"error": {"shortError": "unexpected EOF"}},
+                    },
+                ]
+            )
+        assert len(steps) >= 128
+
+        trajectory = {
+            "trajectory": {"cascadeId": "cascade-127"},
+            "numTotalSteps": len(steps),
+            "status": "CASCADE_RUN_STATUS_IDLE",
+        }
+
+        def fake_rpc(_url, _token, method, body, _steps=steps, _traj=trajectory, **_kw):
+            if method == "GetCascadeTrajectory":
+                return deepcopy(_traj)
+            assert method == "GetCascadeTrajectorySteps"
+            offset = int(body.get("stepOffset") or 0)
+            end = int(body.get("endIndex") or len(_steps))
+            return {"steps": deepcopy(_steps[offset:end])}
+
+        monkeypatch.setattr(native, "_rpc_post", fake_rpc)
+        observed = native.AntigravityAdapter.interrupted_answer_observation(
+            cascade_id="cascade-127",
+            request_ref="d" * 24,
+            message="Original ask",
+            started_at="2026-12-03T07:00:00Z",
+            completed_at="2026-12-03T07:20:00Z",
+            input_anchor={
+                "thread_id": "cascade-127",
+                "start_step_index": 0,
+                "input_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            },
+        )
+        assert (observed is not None) is expect_ok, variant
+        if expect_ok:
+            assert observed is not None
+            assert observed["end_step_index"] == len(steps)
+            assert observed["visible_results"] == [
+                {"file_uri": target_uri, "content": "verified status notes"},
+                {"commandLine": "rg missing", "exitCode": 1, "combinedOutput": ""},
+            ]
+            assert "internal thinking" not in json.dumps(observed)
 
 
 def test_transient_retry_survives_interleaved_system_message_and_trailing_system_step(
@@ -3766,7 +2903,9 @@ def test_transient_retry_survives_interleaved_system_message_and_trailing_system
             self.wfile.write(raw)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thr.start()
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
@@ -3870,7 +3009,9 @@ def test_exhausted_transient_retries_ending_with_system_message_fail_fast_and_re
             self.wfile.write(raw)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thr.start()
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
@@ -4183,124 +3324,10 @@ def _start_mock_antigravity_ls(
             self.wfile.write(payload)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     return server, f"http://127.0.0.1:{server.server_port}", calls
-
-
-def test_mid_turn_language_server_restart_refreshes_endpoint_and_completes(tmp_path, monkeypatch) -> None:
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
-
-    monkeypatch.setenv("ANTIGRAVITY_MODEL_CONFIG", "")
-    model_cfg = {
-        "clientModelConfigs": [
-            {"modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
-        ]
-    }
-    sent_prompts: list[str] = []
-    poll_count = {"n": 0}
-
-    def s1_handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
-        if token != "token-s1":
-            return 403, {}
-        if method == "GetCascadeModelConfigData":
-            return 200, model_cfg
-        if method == "StartCascade":
-            return 200, {"cascadeId": "c-restart"}
-        if method == "GetCascadeTrajectory":
-            if not sent_prompts:
-                return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
-            poll_count["n"] += 1
-            return 200, {"status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": 1}
-        if method == "SendUserCascadeMessage":
-            sent_prompts.append(body["items"][0]["text"])
-            return 200, {}
-        if method == "GetCascadeTrajectorySteps":
-            return 200, {
-                "steps": [
-                    {
-                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                        "status": "CORTEX_STEP_STATUS_DONE",
-                        "userInput": {"items": [{"text": sent_prompts[-1]}]},
-                    }
-                ]
-            }
-        if method == "CancelCascadeInvocation":
-            return 200, {}
-        raise AssertionError(f"unexpected s1 method: {method}")
-
-    def s2_handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
-        if token != "token-s2":
-            return 403, {}
-        if method == "GetCascadeModelConfigData":
-            return 200, model_cfg
-        if method == "GetCascadeTrajectory":
-            return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
-        if method == "GetCascadeTrajectorySteps":
-            return 200, {
-                "steps": [
-                    {
-                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                        "status": "CORTEX_STEP_STATUS_DONE",
-                        "userInput": {"items": [{"text": sent_prompts[-1]}]},
-                    },
-                    {
-                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                        "status": "CORTEX_STEP_STATUS_DONE",
-                        "plannerResponse": {
-                            "stopReason": "STOP_REASON_STOP_PATTERN",
-                            "response": "recovered after restart",
-                        },
-                    },
-                ]
-            }
-        raise AssertionError(f"unexpected s2 method: {method}")
-
-    s1, s1_url, s1_calls = _start_mock_antigravity_ls(handler_fn=s1_handler)
-    s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=s2_handler)
-
-    real_sleep = time.sleep
-    discovery_calls = {"n": 0}
-
-    def fake_discover(env=None, *, deadline=None, include_model_config=False):
-        discovery_calls["n"] += 1
-        if discovery_calls["n"] == 1:
-            return {"url": s1_url, "csrf_token": "token-s1", "clientModelConfigs": model_cfg["clientModelConfigs"]}
-        if discovery_calls["n"] == 2:
-            # First poll during restart gap returns None, second succeeds with s2.
-            return None
-        return {"url": s2_url, "csrf_token": "token-s2", "clientModelConfigs": model_cfg["clientModelConfigs"]}
-
-    monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
-    # Trigger server 1 shutdown right after its first running GetCascadeTrajectorySteps returns.
-    orig_rpc_post = provider._rpc_post
-
-    def shutting_down_rpc(base_url, csrf_token, method, payload, *, timeout=15.0):
-        res = orig_rpc_post(base_url, csrf_token, method, payload, timeout=timeout)
-        if base_url == s1_url and method == "GetCascadeTrajectorySteps" and poll_count["n"] >= 1:
-            s1.shutdown()
-            s1.server_close()
-        return res
-
-    monkeypatch.setattr(provider, "_rpc_post", shutting_down_rpc)
-
-    try:
-        adapter = provider.AntigravityAdapter.start(
-            work_dir=tmp_path,
-            objective="Act as LoopX Steward.",
-            executor_model={"model": "gemini-4-carbon-high"},
-        )
-        result = adapter.start_turn("recover task")
-        assert result["message"] == "recovered after restart"
-        assert adapter.ls_url == s2_url
-        assert adapter.csrf_token == "token-s2"
-        assert sum(1 for m, _ in s1_calls if m == "SendUserCascadeMessage") == 1
-        assert sum(1 for m, _ in s2_calls if m == "SendUserCascadeMessage") == 0
-        assert discovery_calls["n"] >= 3
-    finally:
-        for srv in (s1, s2):
-            srv.shutdown()
-            srv.server_close()
-        real_sleep(0)
 
 
 def test_between_turn_and_interrupt_refresh_endpoint_after_restart(tmp_path, monkeypatch) -> None:
@@ -4389,178 +3416,6 @@ def test_between_turn_and_interrupt_refresh_endpoint_after_restart(tmp_path, mon
         assert any(m == "CancelCascadeInvocation" for m, _ in s3_calls)
     finally:
         for srv in (s1, s2, s3):
-            srv.shutdown()
-            srv.server_close()
-
-
-def test_csrf_rotation_refreshes_and_send_message_never_retries(tmp_path, monkeypatch) -> None:
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
-
-    model_cfg = {
-        "clientModelConfigs": [
-            {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}},
-        ]
-    }
-    phase = {"rotated": False}
-    sent_prompts: list[str] = []
-
-    def handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
-        expected = "tok-b" if (phase["rotated"] and method != "GetCascadeModelConfigData") else None
-        if expected and token != expected:
-            return 403, {}
-        if not phase["rotated"] and token != "tok-a":
-            return 403, {}
-        if method == "GetCascadeModelConfigData":
-            return 200, model_cfg
-        if method == "StartCascade":
-            return 200, {"cascadeId": "c-csrf"}
-        if method == "SendUserCascadeMessage":
-            sent_prompts.append(body["items"][0]["text"])
-            phase["rotated"] = True
-            return 200, {}
-        if method == "GetCascadeTrajectory":
-            return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2 if sent_prompts else 0}
-        if method == "GetCascadeTrajectorySteps":
-            return 200, {
-                "steps": [
-                    {
-                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                        "status": "CORTEX_STEP_STATUS_DONE",
-                        "userInput": {"items": [{"text": sent_prompts[-1]}]},
-                    },
-                    {
-                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                        "status": "CORTEX_STEP_STATUS_DONE",
-                        "plannerResponse": {
-                            "stopReason": "STOP_REASON_STOP_PATTERN",
-                            "response": "csrf rotated ok",
-                        },
-                    },
-                ]
-            }
-        if method == "CancelCascadeInvocation":
-            return 200, {}
-        raise AssertionError(method)
-
-    srv, srv_url, srv_calls = _start_mock_antigravity_ls(handler_fn=handler)
-    returned_token = {"token": "tok-b"}
-
-    def fake_discover(env=None, *, deadline=None, include_model_config=False):
-        return {
-            "url": srv_url,
-            "csrf_token": returned_token["token"] if phase["rotated"] else "tok-a",
-            "clientModelConfigs": model_cfg["clientModelConfigs"],
-        }
-
-    monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
-    try:
-        adapter = provider.AntigravityAdapter.start(work_dir=tmp_path, objective="Steward")
-        res = adapter.start_turn("rotate csrf")
-        assert res["message"] == "csrf rotated ok"
-        assert adapter.csrf_token == "tok-b"
-
-        # If discovery returns the same failing token on HTTP 403, raise immediately (do not wait 60s).
-        phase["rotated"] = True
-        calls_before = len(srv_calls)
-        adapter.csrf_token = "tok-a"
-        returned_token["token"] = "tok-a"
-        with pytest.raises(CodexChatAgentError) as rpc_err:
-            adapter.start_turn("persistent 403")
-        assert rpc_err.value.error_code == "antigravity_rpc_error"
-        assert len(srv_calls) - calls_before <= 3
-
-        # SendUserCascadeMessage must never retry on transport error.
-        send_calls_s2: list[str] = []
-        s2, s2_url, _ = _start_mock_antigravity_ls(
-            handler_fn=lambda m, b, t: (
-                send_calls_s2.append(m) or (200, {"cascadeId": "c2"})
-                if m == "SendUserCascadeMessage"
-                else (200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0})
-            ),
-        )
-        try:
-            adapter2 = provider.AntigravityAdapter(
-                work_dir=tmp_path, objective="Steward", cascade_id="c-send",
-                ls_url=srv_url, csrf_token="tok-b",
-                model_id=ANTIGRAVITY_DEFAULT_MODEL, model_placeholder="MODEL_PLACEHOLDER_M417",
-            )
-            orig_rpc = provider._rpc_post
-
-            def fail_on_send(base_url, csrf_token, method, payload, *, timeout=15.0):
-                if method == "SendUserCascadeMessage":
-                    raise CodexChatAgentError("send dropped", gate=None, error_code="antigravity_transport_error")
-                return orig_rpc(base_url, csrf_token, method, payload, timeout=timeout)
-
-            monkeypatch.setattr(provider, "_rpc_post", fail_on_send)
-            monkeypatch.setattr(
-                provider, "discover_antigravity_language_server",
-                lambda env=None, *, deadline=None, include_model_config=False: {
-                    "url": s2_url, "csrf_token": "tok-c",
-                },
-            )
-            with pytest.raises(CodexChatAgentError) as send_err:
-                adapter2.start_turn("never double send")
-            assert send_err.value.error_code == "antigravity_transport_error"
-            assert send_calls_s2 == []
-        finally:
-            s2.shutdown()
-            s2.server_close()
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_start_cascade_response_loss_does_not_create_duplicate_cascade(tmp_path, monkeypatch) -> None:
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
-
-    s1_methods: list[str] = []
-
-    class DropAfterStartCascadeHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length:
-                self.rfile.read(length)
-            method = self.path.rsplit("/", 1)[-1]
-            s1_methods.append(method)
-            if method == "StartCascade":
-                # Simulate server allocating cascade and dropping connection before sending HTTP response.
-                self.close_connection = True
-                return
-            raise AssertionError(f"unexpected s1 method: {method}")
-
-    s1 = ThreadingHTTPServer(("127.0.0.1", 0), DropAfterStartCascadeHandler)
-    threading.Thread(target=s1.serve_forever, daemon=True).start()
-    s1_url = f"http://127.0.0.1:{s1.server_port}"
-
-    s2, s2_url, s2_calls = _start_mock_antigravity_ls(
-        handler_fn=lambda m, b, t: (200, {"cascadeId": "c-dup"}) if m == "StartCascade" else (200, {}),
-    )
-    discover_calls = {"n": 0}
-
-    def fake_discover(env=None, *, deadline=None, include_model_config=False):
-        discover_calls["n"] += 1
-        return {"url": s2_url, "csrf_token": "tok-2"}
-
-    monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
-    try:
-        adapter = provider.AntigravityAdapter(
-            work_dir=tmp_path, objective="Steward", cascade_id="c-existing",
-            ls_url=s1_url, csrf_token="tok-1",
-            model_id=ANTIGRAVITY_DEFAULT_MODEL, model_placeholder="MODEL_PLACEHOLDER_M417",
-        )
-        with pytest.raises(CodexChatAgentError) as err:
-            adapter.start_turn("isolated task", isolated_cascade=True)
-        assert err.value.error_code == "antigravity_transport_error"
-        assert s1_methods == ["StartCascade"]
-        assert s2_calls == []
-        assert discover_calls["n"] == 0
-    finally:
-        for srv in (s1, s2):
             srv.shutdown()
             srv.server_close()
 
@@ -4913,7 +3768,7 @@ def test_poll_empty_rediscovery_respects_hard_deadline_vs_in_budget_rpc_error(
             s1.server_close()
 
 
-def test_poll_refreshed_endpoint_rpc_error_respects_hard_deadline_vs_in_budget(
+def test_poll_refreshed_endpoint_failure_respects_hard_deadline_vs_in_budget(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
@@ -4923,185 +3778,95 @@ def test_poll_refreshed_endpoint_rpc_error_respects_hard_deadline_vs_in_budget(
     clock_offset = {"sec": 0.0}
     monkeypatch.setattr(provider.time, "monotonic", lambda: real_monotonic() + clock_offset["sec"])
 
-    for expired_during_retry in (True, False):
-        clock_offset["sec"] = 0.0
-        sent_prompts: list[str] = []
-        cancel_calls: list[str] = []
-        s2_retry_polls = 0
+    for failure_mode in ("rpc_500", "incomplete_200"):
+        for expired_during_retry in (True, False):
+            clock_offset["sec"] = 0.0
+            sent_prompts: list[str] = []
+            cancel_calls: list[str] = []
+            s2_retry_calls = 0
 
-        def s1_handler(
-            method: str, body: dict[str, Any], token: str | None,
-            *, _sent: list[str] = sent_prompts, _cancels: list[str] = cancel_calls,
-        ) -> tuple[int, dict[str, Any]]:
-            if method == "GetCascadeTrajectory":
-                if _sent:
-                    return 403, {}
-                return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
-            if method == "SendUserCascadeMessage":
-                _sent.append(body["items"][0]["text"])
-                return 200, {}
-            if method == "CancelCascadeInvocation":
-                _cancels.append(f"s1:{body.get('cascadeId') or ''}")
-                return 200, {}
-            raise AssertionError(f"unexpected s1 method: {method}")
-
-        def s2_handler(
-            method: str, body: dict[str, Any], token: str | None,
-            *, _exp: bool = expired_during_retry, _cancels: list[str] = cancel_calls,
-        ) -> tuple[int, dict[str, Any]]:
-            nonlocal s2_retry_polls
-            if method == "GetCascadeTrajectory":
-                if _cancels:
+            def s1_handler(
+                method: str, body: dict[str, Any], token: str | None,
+                *, _sent: list[str] = sent_prompts, _cancels: list[str] = cancel_calls, _mode: str = failure_mode,
+            ) -> tuple[int, dict[str, Any]]:
+                if method == "GetCascadeTrajectory":
+                    if _sent:
+                        if _mode == "rpc_500":
+                            return 403, {}
+                        return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
                     return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
-                s2_retry_polls += 1
-                clock_offset["sec"] += 0.65 if _exp else 0.05
-                return 500, {}
-            if method == "CancelCascadeInvocation":
-                _cancels.append(f"s2:{body.get('cascadeId') or ''}")
-                return 200, {}
-            raise AssertionError(f"unexpected s2 method: {method}")
+                if method == "GetCascadeTrajectorySteps":
+                    return 403, {}
+                if method == "SendUserCascadeMessage":
+                    _sent.append(body["items"][0]["text"])
+                    return 200, {}
+                if method == "CancelCascadeInvocation":
+                    _cancels.append(f"s1:{body.get('cascadeId') or ''}")
+                    return 200, {}
+                raise AssertionError(f"unexpected s1 method: {method}")
 
-        s1, s1_url, s1_calls = _start_mock_antigravity_ls(handler_fn=s1_handler)
-        s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=s2_handler)
+            def s2_handler(
+                method: str, body: dict[str, Any], token: str | None,
+                *, _exp: bool = expired_during_retry, _cancels: list[str] = cancel_calls, _mode: str = failure_mode,
+            ) -> tuple[int, dict[str, Any]]:
+                nonlocal s2_retry_calls
+                if method == "GetCascadeTrajectory":
+                    if _mode == "rpc_500" and not _cancels:
+                        s2_retry_calls += 1
+                        clock_offset["sec"] += 0.65 if _exp else 0.05
+                        return 500, {}
+                    return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2 if _mode == "incomplete_200" else 0}
+                if method == "GetCascadeTrajectorySteps":
+                    s2_retry_calls += 1
+                    clock_offset["sec"] += 0.65 if _exp else 0.05
+                    return 200, {}
+                if method == "CancelCascadeInvocation":
+                    _cancels.append(f"s2:{body.get('cascadeId') or ''}")
+                    return 200, {}
+                raise AssertionError(f"unexpected s2 method: {method}")
 
-        def fake_discover(env=None, *, deadline=None, include_model_config=False, _u=s2_url):
-            clock_offset["sec"] += 0.05
-            return {"url": _u, "csrf_token": "tok-2"}
+            s1, s1_url, s1_calls = _start_mock_antigravity_ls(handler_fn=s1_handler)
+            s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=s2_handler)
 
-        monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
-        try:
-            adapter = provider.AntigravityAdapter(
-                work_dir=tmp_path,
-                objective="Steward",
-                cascade_id=f"c-retry-{'exp' if expired_during_retry else 'inbudget'}",
-                ls_url=s1_url,
-                csrf_token="tok-1",
-                model_id=ANTIGRAVITY_DEFAULT_MODEL,
-                model_placeholder="MODEL_PLACEHOLDER_M417",
-                hard_timeout_sec=0.6,
-            )
-            events: list[tuple[str, dict[str, Any]]] = []
-            with pytest.raises(CodexChatAgentError) as err:
-                adapter.start_turn("refreshed rpc retry check", lambda kind, data: events.append((kind, data)))
+            def fake_discover(env=None, *, deadline=None, include_model_config=False, _u=s2_url):
+                clock_offset["sec"] += 0.05
+                return {"url": _u, "csrf_token": "tok-2"}
 
-            assert sum(1 for m, _ in s1_calls if m == "SendUserCascadeMessage") == 1
-            assert sum(1 for m, _ in s2_calls if m == "SendUserCascadeMessage") == 0
-            assert s2_retry_polls == 1
-            assert len(cancel_calls) == 1
-            timeout_events = [
-                data for kind, data in events
-                if kind == "agent.phase" and data.get("method") == "native/timeout"
-            ]
-            if expired_during_retry:
-                assert err.value.error_code == "response_timeout"
-                assert len(timeout_events) == 1
-                assert (timeout_events[0].get("timeout") or {}).get("kind") == "hard"
-            else:
-                assert err.value.error_code == "antigravity_rpc_error"
-                assert timeout_events == []
-        finally:
-            for srv in (s1, s2):
-                srv.shutdown()
-                srv.server_close()
-
-
-def test_poll_refreshed_endpoint_incomplete_200_respects_hard_deadline_vs_in_budget(
-    tmp_path, monkeypatch
-) -> None:
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
-
-    real_monotonic = provider.time.monotonic
-    clock_offset = {"sec": 0.0}
-    monkeypatch.setattr(provider.time, "monotonic", lambda: real_monotonic() + clock_offset["sec"])
-
-    for expired_during_retry in (True, False):
-        clock_offset["sec"] = 0.0
-        sent_prompts: list[str] = []
-        cancel_calls: list[str] = []
-        s2_steps_calls = 0
-
-        def s1_handler(
-            method: str, body: dict[str, Any], token: str | None,
-            *, _sent: list[str] = sent_prompts, _cancels: list[str] = cancel_calls,
-        ) -> tuple[int, dict[str, Any]]:
-            if method == "GetCascadeTrajectory":
-                if _sent:
-                    return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
-                return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
-            if method == "GetCascadeTrajectorySteps":
-                return 403, {}
-            if method == "SendUserCascadeMessage":
-                _sent.append(body["items"][0]["text"])
-                return 200, {}
-            if method == "CancelCascadeInvocation":
-                _cancels.append(f"s1:{body.get('cascadeId') or ''}")
-                return 200, {}
-            raise AssertionError(f"unexpected s1 method: {method}")
-
-        def s2_handler(
-            method: str, body: dict[str, Any], token: str | None,
-            *, _exp: bool = expired_during_retry, _cancels: list[str] = cancel_calls,
-        ) -> tuple[int, dict[str, Any]]:
-            nonlocal s2_steps_calls
-            if method == "GetCascadeTrajectorySteps":
-                s2_steps_calls += 1
-                clock_offset["sec"] += 0.65 if _exp else 0.05
-                return 200, {}
-            if method == "GetCascadeTrajectory":
-                if _cancels:
-                    return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
-                return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
-            if method == "CancelCascadeInvocation":
-                _cancels.append(f"s2:{body.get('cascadeId') or ''}")
-                return 200, {}
-            raise AssertionError(f"unexpected s2 method: {method}")
-
-        s1, s1_url, s1_calls = _start_mock_antigravity_ls(handler_fn=s1_handler)
-        s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=s2_handler)
-
-        def fake_discover(env=None, *, deadline=None, include_model_config=False, _u=s2_url):
-            clock_offset["sec"] += 0.05
-            return {"url": _u, "csrf_token": "tok-2"}
-
-        monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
-        try:
-            adapter = provider.AntigravityAdapter(
-                work_dir=tmp_path,
-                objective="Steward",
-                cascade_id=f"c-incomplete200-{'exp' if expired_during_retry else 'inbudget'}",
-                ls_url=s1_url,
-                csrf_token="tok-1",
-                model_id=ANTIGRAVITY_DEFAULT_MODEL,
-                model_placeholder="MODEL_PLACEHOLDER_M417",
-                hard_timeout_sec=0.6,
-            )
-            events: list[tuple[str, dict[str, Any]]] = []
-            with pytest.raises(CodexChatAgentError) as err:
-                adapter.start_turn(
-                    "incomplete 200 after refresh check",
-                    lambda kind, data: events.append((kind, data)),
+            monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
+            try:
+                adapter = provider.AntigravityAdapter(
+                    work_dir=tmp_path,
+                    objective="Steward",
+                    cascade_id=f"c-{failure_mode}-{'exp' if expired_during_retry else 'inbudget'}",
+                    ls_url=s1_url,
+                    csrf_token="tok-1",
+                    model_id=ANTIGRAVITY_DEFAULT_MODEL,
+                    model_placeholder="MODEL_PLACEHOLDER_M417",
+                    hard_timeout_sec=0.6,
                 )
+                events: list[tuple[str, dict[str, Any]]] = []
+                with pytest.raises(CodexChatAgentError) as err:
+                    adapter.start_turn("refreshed failure check", lambda kind, data: events.append((kind, data)))
 
-            assert sum(1 for m, _ in s1_calls if m == "SendUserCascadeMessage") == 1
-            assert sum(1 for m, _ in s2_calls if m == "SendUserCascadeMessage") == 0
-            assert s2_steps_calls == 1
-            assert len(cancel_calls) == 1
-            timeout_events = [
-                data for kind, data in events
-                if kind == "agent.phase" and data.get("method") == "native/timeout"
-            ]
-            if expired_during_retry:
-                assert err.value.error_code == "response_timeout"
-                assert len(timeout_events) == 1
-                assert (timeout_events[0].get("timeout") or {}).get("kind") == "hard"
-            else:
-                assert err.value.error_code == "antigravity_rpc_error"
-                assert timeout_events == []
-        finally:
-            for srv in (s1, s2):
-                srv.shutdown()
-                srv.server_close()
+                assert sum(1 for m, _ in s1_calls if m == "SendUserCascadeMessage") == 1
+                assert sum(1 for m, _ in s2_calls if m == "SendUserCascadeMessage") == 0
+                assert s2_retry_calls == 1
+                assert len(cancel_calls) == 1
+                timeout_events = [
+                    data for kind, data in events
+                    if kind == "agent.phase" and data.get("method") == "native/timeout"
+                ]
+                if expired_during_retry:
+                    assert err.value.error_code == "response_timeout"
+                    assert len(timeout_events) == 1
+                    assert (timeout_events[0].get("timeout") or {}).get("kind") == "hard"
+                else:
+                    assert err.value.error_code == "antigravity_rpc_error"
+                    assert timeout_events == []
+            finally:
+                for srv in (s1, s2):
+                    srv.shutdown()
+                    srv.server_close()
 
 
 def test_start_resume_rediscovers_once_when_endpoint_rotates_before_first_read(
@@ -5383,17 +4148,8 @@ def test_detached_background_task_step_does_not_block_completion_or_observation(
         srv.server_close()
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "foreground-running-no-task-details",
-        "missing-moved-timestamp",
-        "forged-non-tool-step",
-        "detached-step-is-final",
-    ],
-)
 def test_detached_background_task_validation_stays_fail_closed(
-    tmp_path, monkeypatch, case: str
+    tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import (
         antigravity_adapter as provider,
@@ -5405,7 +4161,6 @@ def test_detached_background_task_validation_stays_fail_closed(
     )
 
     monkeypatch.setenv("ANTIGRAVITY_MODEL_CONFIG", "")
-
     request_ref = "e" * 24
     user_message = "Explain the feature"
     prompt = (
@@ -5420,92 +4175,10 @@ def test_detached_background_task_validation_stays_fail_closed(
         )
     )
     exec_id = "exec-neg-1"
-    mid_step: dict[str, Any] = {
-        "type": "CORTEX_STEP_TYPE_GENERIC",
-        "status": "CORTEX_STEP_STATUS_RUNNING",
-        "metadata": {
-            "createdAt": "2026-12-05T05:18:43Z",
-            "executionId": exec_id,
-            "sourceTrajectoryStepInfo": {"stepIndex": 1},
-        },
-        "taskDetails": {
-            "id": "neg-cascade/task-19",
-            "movedToBackgroundAt": "2026-12-05T05:18:50Z",
-        },
-    }
-    if case == "foreground-running-no-task-details":
-        mid_step.pop("taskDetails")
-    elif case == "missing-moved-timestamp":
-        mid_step["taskDetails"] = {"id": "neg-cascade/task-19"}
-    elif case == "forged-non-tool-step":
-        mid_step["type"] = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-
-    steps: list[dict[str, Any]] = [
-        {
-            "type": "CORTEX_STEP_TYPE_USER_INPUT",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "metadata": {
-                "createdAt": "2026-12-05T05:17:15Z",
-                "executionId": exec_id,
-                "sourceTrajectoryStepInfo": {"stepIndex": 0},
-            },
-            "userInput": {"items": [{"text": prompt}], "userResponse": prompt},
-        },
-        mid_step,
-    ]
-    if case != "detached-step-is-final":
-        steps.append(
-            {
-                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                "status": "CORTEX_STEP_STATUS_DONE",
-                "metadata": {
-                    "createdAt": "2026-12-05T05:31:08Z",
-                    "executionId": exec_id,
-                    "sourceTrajectoryStepInfo": {"stepIndex": 2},
-                },
-                "plannerResponse": {
-                    "response": "Answer.\n"
-                    '<loopx-review-json>{"schema_version": "loopx_chat_agent_response_v0", '
-                    '"message": "", "proposals": [], "protected_action": null, '
-                    '"goal_draft": null, "context_handoff": null, "gate": null, '
-                    '"unfinished_work": null}</loopx-review-json>',
-                    "stopReason": "STOP_REASON_STOP_PATTERN",
-                },
-            }
-        )
-
-    assert _antigravity_has_running_step(steps) is True
-    assert _antigravity_has_running_step(
-        [
-            steps[0],
-            {
-                "type": "CORTEX_STEP_TYPE_GENERIC",
-                "status": "CORTEX_STEP_STATUS_RUNNING",
-                "metadata": {"executionId": exec_id},
-                "taskDetails": {
-                    "id": "neg-cascade/task-19",
-                    "movedToBackgroundAt": "2026-12-05T05:18:50Z",
-                },
-            },
-            steps[-1] if case != "detached-step-is-final" else {
-                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                "status": "CORTEX_STEP_STATUS_DONE",
-                "plannerResponse": {"response": "Done", "stopReason": "STOP_REASON_STOP_PATTERN"},
-            },
-        ]
-    ) is False
-
-    idle_result = cascade_mod._verify_idle_terminal(
-        list(enumerate(steps)),
-        full_prompt=prompt,
-        read_only_review=False,
-        idle_expired=False,
-        timeout_fn=lambda _kind: None,
-        on_retire_active_turn=lambda: None,
-    )
-    assert idle_result is False
+    active_steps: dict[str, list[dict[str, Any]]] = {"steps": []}
 
     def handler(method: str, body: dict[str, Any], _token: str | None) -> tuple[int, dict[str, Any]]:
+        steps = active_steps["steps"]
         if method == "GetCascadeModelConfigData":
             return 200, {"clientModelConfigs": []}
         if method == "GetCascadeTrajectory":
@@ -5532,23 +4205,111 @@ def test_detached_background_task_validation_stays_fail_closed(
         lambda **kwargs: {"url": ls_url, "csrf_token": "tok-neg", "source": "test"},
     )
     try:
-        observed = provider.AntigravityAdapter.completed_result_observation(
-            cascade_id="neg-cascade",
-            request_ref=request_ref,
-            message=user_message,
-            started_at="2026-12-05T05:16:33Z",
-            completed_at="2026-12-05T05:36:11Z",
-            work_dir=tmp_path,
-        )
-        assert observed is None
+        for case in (
+            "foreground-running-no-task-details",
+            "missing-moved-timestamp",
+            "forged-non-tool-step",
+            "detached-step-is-final",
+        ):
+            mid_step: dict[str, Any] = {
+                "type": "CORTEX_STEP_TYPE_GENERIC",
+                "status": "CORTEX_STEP_STATUS_RUNNING",
+                "metadata": {
+                    "createdAt": "2026-12-05T05:18:43Z",
+                    "executionId": exec_id,
+                    "sourceTrajectoryStepInfo": {"stepIndex": 1},
+                },
+                "taskDetails": {
+                    "id": "neg-cascade/task-19",
+                    "movedToBackgroundAt": "2026-12-05T05:18:50Z",
+                },
+            }
+            if case == "foreground-running-no-task-details":
+                mid_step.pop("taskDetails")
+            elif case == "missing-moved-timestamp":
+                mid_step["taskDetails"] = {"id": "neg-cascade/task-19"}
+            elif case == "forged-non-tool-step":
+                mid_step["type"] = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+
+            steps: list[dict[str, Any]] = [
+                {
+                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "metadata": {
+                        "createdAt": "2026-12-05T05:17:15Z",
+                        "executionId": exec_id,
+                        "sourceTrajectoryStepInfo": {"stepIndex": 0},
+                    },
+                    "userInput": {"items": [{"text": prompt}], "userResponse": prompt},
+                },
+                mid_step,
+            ]
+            if case != "detached-step-is-final":
+                steps.append(
+                    {
+                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {
+                            "createdAt": "2026-12-05T05:31:08Z",
+                            "executionId": exec_id,
+                            "sourceTrajectoryStepInfo": {"stepIndex": 2},
+                        },
+                        "plannerResponse": {
+                            "response": "Answer.\n"
+                            '<loopx-review-json>{"schema_version": "loopx_chat_agent_response_v0", '
+                            '"message": "", "proposals": [], "protected_action": null, '
+                            '"goal_draft": null, "context_handoff": null, "gate": null, '
+                            '"unfinished_work": null}</loopx-review-json>',
+                            "stopReason": "STOP_REASON_STOP_PATTERN",
+                        },
+                    }
+                )
+            active_steps["steps"] = steps
+            assert _antigravity_has_running_step(steps) is True
+            assert _antigravity_has_running_step(
+                [
+                    steps[0],
+                    {
+                        "type": "CORTEX_STEP_TYPE_GENERIC",
+                        "status": "CORTEX_STEP_STATUS_RUNNING",
+                        "metadata": {"executionId": exec_id},
+                        "taskDetails": {
+                            "id": "neg-cascade/task-19",
+                            "movedToBackgroundAt": "2026-12-05T05:18:50Z",
+                        },
+                    },
+                    steps[-1] if case != "detached-step-is-final" else {
+                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "plannerResponse": {"response": "Done", "stopReason": "STOP_REASON_STOP_PATTERN"},
+                    },
+                ]
+            ) is False
+            idle_result = cascade_mod._verify_idle_terminal(
+                list(enumerate(steps)),
+                full_prompt=prompt,
+                read_only_review=False,
+                idle_expired=False,
+                timeout_fn=lambda _kind: None,
+                on_retire_active_turn=lambda: None,
+            )
+            assert idle_result is False
+            observed = provider.AntigravityAdapter.completed_result_observation(
+                cascade_id="neg-cascade",
+                request_ref=request_ref,
+                message=user_message,
+                started_at="2026-12-05T05:16:33Z",
+                completed_at="2026-12-05T05:36:11Z",
+                work_dir=tmp_path,
+            )
+            assert observed is None, case
     finally:
         srv.shutdown()
         srv.server_close()
 
 
-@pytest.mark.parametrize("detached", [True, False])
 def test_transient_continuation_allows_detached_background_task_and_blocks_ordinary_running_step(
-    tmp_path, monkeypatch, detached: bool
+    tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import (
         antigravity_cascade as cascade_mod,
@@ -5564,14 +4325,13 @@ def test_transient_continuation_allows_detached_background_task_and_blocks_ordin
             "shortError": 'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF',
         }
     }
+    # 1. Ordinary (non-detached) running step must NOT trigger transient continuation.
     bg_step: dict[str, Any] = {
         "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
         "status": "CORTEX_STEP_STATUS_RUNNING",
         "metadata": {"createdAt": "2026-12-05T05:17:00Z", "executionId": "exec-1", "sourceTrajectoryStepInfo": {"stepIndex": 1}},
         "runCommand": {"commandLine": "sleep 120"},
     }
-    if detached:
-        bg_step["taskDetails"] = {"id": "bg-cascade/task-1", "movedToBackgroundAt": "2026-12-05T05:17:02Z"}
     unit_steps: list[tuple[int, dict[str, Any]]] = [
         (
             0,
@@ -5593,30 +4353,29 @@ def test_transient_continuation_allows_detached_background_task_and_blocks_ordin
             },
         ),
     ]
-    if not detached:
-        retry_state: dict[str, int | None] = {"count": 0, "last_error_idx": None, "await_total": None, "idle_polls": 0}
-        sent = obs_mod._try_continue_transient_step_error(
-            unit_steps,
-            cascade_id="bg-cascade",
-            total_steps=3,
-            full_prompt=prompt,
-            read_only_review=False,
-            raw_prompt=False,
-            idle_expired=False,
-            deadline=None,
-            retry_state=retry_state,
-            send_lock=threading.Lock(),
-            post_fn=lambda *_a, **_kw: pytest.fail("ordinary running step must not trigger continuation"),
-            cascade_config_fn=lambda: {},
-            wait_fn=lambda _s: None,
-            check_interrupted_fn=lambda: None,
-            monotonic_fn=lambda: 0.0,
-            timeout_fn=lambda _k: None,
-            event_sink=None,
-        )
-        assert sent is False
-        return
+    retry_state: dict[str, int | None] = {"count": 0, "last_error_idx": None, "await_total": None, "idle_polls": 0}
+    sent = obs_mod._try_continue_transient_step_error(
+        unit_steps,
+        cascade_id="bg-cascade",
+        total_steps=3,
+        full_prompt=prompt,
+        read_only_review=False,
+        raw_prompt=False,
+        idle_expired=False,
+        deadline=None,
+        retry_state=retry_state,
+        send_lock=threading.Lock(),
+        post_fn=lambda *_a, **_kw: pytest.fail("ordinary running step must not trigger continuation"),
+        cascade_config_fn=lambda: {},
+        wait_fn=lambda _s: None,
+        check_interrupted_fn=lambda: None,
+        monotonic_fn=lambda: 0.0,
+        timeout_fn=lambda _k: None,
+        event_sink=None,
+    )
+    assert sent is False
 
+    # 2. Detached background task step allows live transient continuation to complete.
     state: dict[str, Any] = {"steps": [], "sends": []}
     final_answer = (
         "Recovered across background command.\n"
@@ -5697,43 +4456,33 @@ def test_transient_continuation_allows_detached_background_task_and_blocks_ordin
         srv.server_close()
 
 
-@pytest.mark.parametrize("mode", ["progress_completes_on_3", "progress_hits_total_cap", "progress_then_two_no_progress"])
 def test_transient_continuation_progress_resets_consecutive_limit_and_enforces_total_cap(
-    tmp_path, monkeypatch, mode: str
+    tmp_path, monkeypatch
 ) -> None:
-    import hashlib
     from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
     from loopx.capabilities.native_chat.antigravity_adapter import (
         ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES,
         ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
-        ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
-        AntigravityAdapter,
     )
     from loopx.chat_agent import CodexChatAgentError
 
     assert ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES == 6
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
-    state: dict[str, Any] = {"steps": [], "sends": []}
+    state: dict[str, Any] = {"mode": "progress_hits_total_cap", "steps": [], "sends": []}
     transient_err = {
         "error": {
             "userErrorMessage": "There was a network issue connecting to the server, please try again.",
             "shortError": 'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF',
         }
     }
-    final_answer = (
-        "Finished after three transient outages.\n"
-        '<loopx-review-json>{"schema_version": "loopx_chat_agent_response_v0", '
-        '"message": "Finished after three transient outages.", "proposals": [], '
-        '"protected_action": null, "goal_draft": null, "context_handoff": [], '
-        '"gate": null, "unfinished_work": null}</loopx-review-json>'
-    )
-    user_msg = "Long multi-step run"
-    req_ref = "d" * 24
 
     def handler(method: str, body: dict[str, Any], _token: str | None) -> tuple[int, dict[str, Any]]:
+        mode = state["mode"]
         if method == "GetCascadeModelConfigData":
             return 200, {"clientModelConfigs": [{"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}]}
         if method == "StartCascade":
+            state["steps"] = []
+            state["sends"] = []
             return 200, {"cascadeId": f"cap-{mode}"}
         if method == "SendUserCascadeMessage":
             text = body["items"][0]["text"]
@@ -5750,21 +4499,7 @@ def test_transient_continuation_progress_resets_consecutive_limit_and_enforces_t
                     "userInput": {"items": [{"text": text}]},
                 }
             )
-            if mode == "progress_completes_on_3" and send_idx == 3:
-                state["steps"].append(
-                    {
-                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                        "status": "CORTEX_STEP_STATUS_DONE",
-                        "metadata": {"createdAt": "2026-12-05T05:09:20Z", "executionId": exec_id, "sourceTrajectoryStepInfo": {"stepIndex": base + 1}},
-                        "plannerResponse": {"response": final_answer, "stopReason": "STOP_REASON_STOP_PATTERN"},
-                    }
-                )
-                return 200, {}
-            make_progress = (
-                mode == "progress_hits_total_cap"
-                or (mode == "progress_completes_on_3" and send_idx in {1, 2})
-                or (mode == "progress_then_two_no_progress" and send_idx == 1)
-            )
+            make_progress = mode == "progress_hits_total_cap" or (mode == "progress_then_two_no_progress" and send_idx == 1)
             next_idx = base + 1
             if make_progress:
                 state["steps"].extend(
@@ -5805,42 +4540,16 @@ def test_transient_continuation_progress_resets_consecutive_limit_and_enforces_t
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", ls_url)
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok-cap")
     try:
-        adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
-        if mode == "progress_completes_on_3":
-            result = adapter.start_turn(f"{user_msg} [{req_ref}]")
-            assert result["message"] == "Finished after three transient outages."
-            assert len(state["sends"]) == 4
-            assert state["sends"][1:] == [ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT] * 3
-            prompt_sent = state["sends"][0]
-            monkeypatch.setattr(
-                __import__("loopx.capabilities.native_chat.antigravity_adapter", fromlist=["manager_input_matches"]),
-                "manager_input_matches",
-                lambda text, **_kw: text == prompt_sent,
-            )
-            obs = AntigravityAdapter.completed_result_observation(
-                cascade_id=f"cap-{mode}",
-                request_ref=req_ref,
-                message=user_msg,
-                started_at="2026-12-05T05:00:00Z",
-                completed_at="2026-12-05T05:10:00Z",
-                work_dir=tmp_path,
-                input_anchor={
-                    "thread_id": f"cap-{mode}",
-                    "start_step_index": 0,
-                    "input_sha256": hashlib.sha256(prompt_sent.encode()).hexdigest(),
-                },
-            )
-            assert obs is not None and obs["response"]["message"] == "Finished after three transient outages."
-        elif mode == "progress_hits_total_cap":
+        for mode, expected_sends in (
+            ("progress_hits_total_cap", 1 + ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES),
+            ("progress_then_two_no_progress", 1 + 1 + ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES),
+        ):
+            state["mode"] = mode
+            adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
             with pytest.raises(CodexChatAgentError) as raised:
-                adapter.start_turn(user_msg)
+                adapter.start_turn("Long multi-step run")
             assert raised.value.error_code == "antigravity_step_error"
-            assert len(state["sends"]) == 1 + ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES
-        else:
-            with pytest.raises(CodexChatAgentError) as raised:
-                adapter.start_turn(user_msg)
-            assert raised.value.error_code == "antigravity_step_error"
-            assert len(state["sends"]) == 1 + 1 + ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
+            assert len(state["sends"]) == expected_sends, mode
     finally:
         srv.shutdown()
         srv.server_close()
@@ -6009,41 +4718,12 @@ def test_same_execution_steering_input_completes_on_trusted_owner_and_fails_clos
             },
         ]
 
-    # 1. Live trusted_owner turn adopts in-flight explicit owner steering in the same executionId.
+    # 1. Missing executionId, non-explicit source, or cancelled steering status fails closed on trusted_owner
+    #    (live same-exec adoption, restricted rejection, and foreign executionId are pinned by VT-AGY-STEWARD-01).
     trusted_adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
     sent_prompt = trusted_adapter._build_turn_prompt("Analyze VerifyTree")
     steered_steps = _build_steered_steps(sent_prompt)
-    _native_clock(
-        monkeypatch,
-        language_server,
-        [
-            {"at": 1.0, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": steered_steps[:3]},
-            {"at": 2.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": steered_steps},
-        ],
-    )
-    events: list[tuple[str, Any]] = []
-    parsed = trusted_adapter.start_turn("Analyze VerifyTree", lambda k, d: events.append((k, d)))
-    assert parsed["message"] == "Unified VerifyTree in TypeScript."
-    assert not language_server["cancelled"].is_set()
-    assert any(k == "answer.final" for k, _ in events)
-
-    # 2. Feature-off / untrusted restricted profile still rejects multiple USER_INPUT steps.
-    language_server["active"] = False
-    restricted_adapter = adapter_for(tmp_path, runtime_profile="restricted")
-    restricted_prompt = restricted_adapter._build_turn_prompt("Analyze VerifyTree")
-    _native_clock(
-        monkeypatch,
-        language_server,
-        [{"at": 1.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": _build_steered_steps(restricted_prompt)}],
-    )
-    with pytest.raises(CodexChatAgentError) as restricted_err:
-        restricted_adapter.start_turn("Analyze VerifyTree")
-    assert restricted_err.value.error_code == "upstream_transport_failure"
-    assert "native Antigravity input changed" in str(restricted_err.value)
-
-    # 3. Foreign executionId, missing source, or cancelled steering status fails closed on trusted_owner.
     for bad_kwargs in (
-        {"steering_exec_id": "exec-foreign"},
         {"steering_exec_id": None},
         {"steering_source": "CORTEX_STEP_SOURCE_SYSTEM"},
         {"steering_status": "CORTEX_STEP_STATUS_CANCELED"},

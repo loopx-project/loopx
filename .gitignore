@@ -3,6 +3,7 @@
 .idea
 node_modules/
 apps/presentation/dashboard/public/*.local.json
+deprecated/dashboard/public/*.local.json
 __pycache__/
 *.pyc
 *.tsbuildinfo

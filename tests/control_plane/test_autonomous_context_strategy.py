@@ -1420,3 +1420,131 @@ for raw in sys.stdin:
     )
     assert "last_settled_epoch_reset" not in state_after_t3
     assert state_after_t3["last_invalidated_epoch_reset"]["status"] == "discarded_stale_source"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("decision", ["accept", "reject", "concurrent"])
+def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, decision: str,
+) -> None:
+    import contextlib
+    import io
+
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.control_plane.turn_driver.codex_sessions import _session_path, select_codex_cli_session
+    from loopx.hosts.dsh import turn_host_adapter
+    from loopx.hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
+    from tests.test_loopx_turn_driver import _turn_journal, _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-dsh-session-condition")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
+    goal, agent, todo = "loopx-turn-fixture", "codex-fixture", "todo_fixture0001"
+    lineage = {"goal_id": goal, "agent_id": agent, "todo_id": todo}
+    binding_file = _session_path(runtime, lineage, session_file=DSH_SDK_SESSION_FILE)
+    opens: list[dict[str, object]] = []
+    prompts: list[str] = []
+
+    class FixtureOarClient:
+        def open_session(self, params):
+            opens.append(dict(params))
+            return {
+                "session_key": "test-handle",
+                "native_session_id": params.get("resume") or f"native-session-{len(opens)}",
+            }
+
+        def prompt_stream(self, payload, *, timeout):
+            prompts.append(payload["input"])
+            if decision == "concurrent" and len(prompts) == 2:
+                prior = read_binding()
+                _store_codex_cli_session(
+                    runtime, lineage=lineage, host="dsh", session_id="concurrent-session",
+                    session_profile_digest=prior["session_profile_digest"], goal_ref=prior.get("goal_ref"),
+                    session_file=DSH_SDK_SESSION_FILE,
+                )
+            return {"outcome": {"kind": "completed"}, "text": json.dumps({
+                "result_kind": "validated_progress",
+                "classification": "fixture_progress",
+                "summary": "Made verified progress on the current Todo.",
+                "next_action": "Continue the current Todo.",
+                "work_evidence": ["fixture result"],
+                "validation_evidence": ["fixture validation command"],
+                "delivery_outcome": "outcome_progress",
+                "delivery_batch_scale": "single_surface",
+                "vision_unchanged_reason": "Current Todo still matches the Goal.",
+                "path_delta_mode": "unchanged",
+            })}
+
+        def close_session(self, _session_key):
+            pass
+
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", FixtureOarClient)
+
+    def read_binding():
+        return select_codex_cli_session(
+            runtime, lineage=lineage, host="dsh", session_file=DSH_SDK_SESSION_FILE,
+        )
+
+    def run(turn_id, mode, validation, expected_during_validation=None):
+        validator = f"raise SystemExit({validation})"
+        if expected_during_validation is not None:
+            validator = (
+                "import json; from pathlib import Path; "
+                f"assert json.loads(Path({str(binding_file)!r}).read_bytes())['session_id'] "
+                f"== {expected_during_validation!r}; {validator}"
+            )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = cli_main([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "turn", "run-once", "--host", "dsh", "--goal-id", goal, "--agent-id", agent,
+                "--project", str(project), "--session-scope", "todo", "--iteration-context", "resume",
+                "--turn-instance-id", turn_id, "--context-strategy-mode", mode,
+                "--validation-command-json", json.dumps([sys.executable, "-c", validator]),
+                "--validation-command-scope", "selected_todo", "--no-global-sync", "--execute",
+            ])
+        return rc, json.loads(output.getvalue())
+
+    rc, original = run("dsh-epoch-original", "off", 0)
+    assert rc == 0 and original["status"] == "committed", original
+    assert read_binding()["session_id"] == "native-session-1"
+    staged = evaluate_and_commit_turn_context_strategy(
+        plan={
+            "host": {"kind": "dsh"}, "route": {"selected_todo": {"todo_id": todo}},
+            "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "todo"}},
+            "transaction": {"turn_key": _turn_journal(runtime)["turn_key"]},
+        },
+        result={
+            "result_kind": "validated_progress", "summary": "The original segment settled.",
+            "context_strategy_proposal_json": _proposal_json(
+                operator="EpochReset", boundary="replan_checkpoint",
+                failure_facts=["retain the original epoch finding"],
+                open_obligations=["continue the selected Todo"],
+            ),
+        },
+        evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+        runtime_root=runtime, goal_id=goal, agent_id=agent, project=project,
+        strategy_config={
+            "mode": "auto", "supported_capabilities_override": ["epoch_reset"],
+            "exploratory_history_text": "prior failed approach and measured outcome. " * 250,
+        },
+    )
+    assert staged["core_adoption"]["status"] == "staged_for_next_turn", staged
+
+    previous = "concurrent-session" if decision == "concurrent" else "native-session-1"
+    rc, candidate = run("dsh-epoch-candidate", "auto", int(decision == "reject"), previous)
+    assert len(opens) == 2 and "resume" not in opens[1], candidate
+    assert "retain the original epoch finding" in prompts[1]
+    expected = "native-session-2" if decision == "accept" else previous
+    assert read_binding()["session_id"] == expected, candidate
+    if decision == "reject":
+        assert candidate["effects"]["state_written"] is False, candidate
+        assert candidate["effects"]["quota_spent"] is False, candidate
+    else:
+        assert rc == 0 and candidate["status"] == "committed", candidate
+        rc, next_turn = run("dsh-epoch-next", "off", 0)
+        assert rc == 0 and next_turn["status"] == "committed", next_turn
+        assert opens[-1]["resume"] == expected

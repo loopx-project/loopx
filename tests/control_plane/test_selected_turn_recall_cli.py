@@ -204,6 +204,38 @@ def test_native_selected_packet_recall_and_rejection_boundaries(
     assert rc == 0 and conflict["status"] == "not_available", conflict
     assert conflict["provider_call_count"] == 0 and conflict["context"]["guidance"] == []
     assert conflict["context"]["situation"]["conflict_state"] == "unresolved"
+    # The receipt for this same Turn is replayed without a provider call or a
+    # write, but the agent must see the decision it is blocked on now: the
+    # warning is re-projected from this packet, not copied from the receipt.
+    assert conflict["context"]["situation"]["freshness_detail"] == {
+        "rebase_required_count": 1
+    }
+    conflict_persisted = receipt.read_bytes()
+    selected["decision_freshness_warning"] = {
+        "rebase_required_count": 1,
+        "items": [
+            {
+                "decision_kind": "operator_gate",
+                "freshness_state": "rebase_required",
+                "decision_at": "2026-01-01T00:00:00+00:00",
+                "age_days": 2.0,
+                "newer_event_count_7d": 1,
+                "reason": "operator gate changed after the sampled decision",
+            }
+        ],
+    }
+    packet.write_text(json.dumps(selected), encoding="utf-8")
+    rc, replayed = _run_cli(registry, runtime, *recall, "--execute")
+    assert rc == 0 and replayed["status"] == "deduplicated", replayed
+    assert replayed["same_turn_receipt_reused"] is True
+    assert replayed["provider_call_count"] == 0
+    assert replayed["turn_recall_id"] == conflict["turn_recall_id"]
+    assert replayed["context"]["guidance"] == conflict["context"]["guidance"]
+    replayed_item = replayed["context"]["situation"]["freshness_detail"]["items"][0]
+    assert replayed_item["decision_kind"] == "operator_gate"
+    assert replayed_item["freshness_state"] == "rebase_required"
+    assert replayed_item["age_days"] == 2.0
+    assert receipt.read_bytes() == conflict_persisted
     assert searches.read_text().splitlines() == ["search"]
     assert _heartbeat_receipt_count(runtime, turn) == 2
     assert _spend_run_count(runtime) == 0

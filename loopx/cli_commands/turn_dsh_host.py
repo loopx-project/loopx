@@ -14,12 +14,17 @@ from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.turn_driver.codex_sessions import (
     _lineage,
+    _select_codex_cli_session_snapshot,
     _session_path,
     _store_codex_cli_session,
     select_codex_cli_session,
 )
 from ..control_plane.turn_driver.execution_profile import managed_execution_profile
-from ..control_plane.turn_driver.host_binding import dsh_operation_module_path, dsh_output_token_budget
+from ..control_plane.turn_driver.host_binding import (
+    HostResultWithSessionCandidate,
+    dsh_operation_module_path,
+    dsh_output_token_budget,
+)
 from ..control_plane.turn_driver.host_failure import BuiltInHostError
 from ..control_plane.effect_program import SettlementBindingKind
 from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
@@ -65,14 +70,22 @@ def _prepare_dsh_session(
     arguments: Mapping[str, Any],
     *,
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    on_epoch_candidate: Callable[[dict[str, Any]], None] | None = None,
 ) -> DshSession | None:
     plan = request.get("session") or {}
     action = plan.get("action")
     context = plan.get("context_policy") or {}
     session_scope = str(context.get("binding_scope") or "todo")
+    strategy = request.get("context_strategy_contract")
+    handoff = strategy.get("handoff_receipt") if isinstance(strategy, Mapping) else None
+    replacing = (
+        context.get("mode") == "fresh" and action == "start_new"
+        and isinstance(handoff, Mapping) and handoff.get("adopted_operator") == "EpochReset"
+        and on_epoch_candidate is not None
+    )
     if (
         "work_contract" not in request
-        or context.get("mode") != "resume"
+        or (context.get("mode") != "resume" and not replacing)
         or action not in {"start_new", "resume"}
         or session_scope not in {"todo", "agent"}
         or (session_scope == "todo" and not identity.get("todo_id"))
@@ -117,6 +130,45 @@ def _prepare_dsh_session(
                 raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
 
         return DshSession(session_id=native_id, confirm_resume=confirm_resume)
+
+    if replacing:
+        from ..capabilities.context_strategy.turn_hooks import read_context_strategy_state
+
+        state = read_context_strategy_state(
+            runtime_root, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"],
+            todo_id=lineage["todo_id"], session_scope=session_scope,
+        )
+        pending = state.get("pending_handoff") or {}
+        backup = state.get("prior_session_binding_backup") or {}
+        prior, binding = _select_codex_cli_session_snapshot(
+            runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
+            goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
+        )
+        if (
+            state.get("state_conflict") is True
+            or pending.get("status") != "staged_for_next_turn"
+            or not handoff.get("handoff_sha256")
+            or pending.get("handoff_sha256") != handoff.get("handoff_sha256")
+            or (backup and backup.get("candidate_turn_key") != request.get("turn_key"))
+            or backup.get("document") != prior
+            or (prior is not None and (
+                binding is None or binding.get("session_profile_digest") != profile_digest
+                or binding.get("goal_ref") != request.get("goal_ref")
+            ))
+        ):
+            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+
+        def capture_candidate(native_id: str) -> None:
+            on_epoch_candidate({
+                "lineage": lineage,
+                "session_scope": session_scope,
+                "session_id": native_id,
+                "goal_ref": request.get("goal_ref"),
+                "session_profile_digest": profile_digest,
+                "previous_binding": prior,
+            })
+
+        return DshSession(session_id=None, store_created=capture_candidate)
 
     binding_path = _session_path(
         runtime_root, lineage, session_scope=session_scope, session_file=DSH_SDK_SESSION_FILE,
@@ -199,15 +251,18 @@ def build_dsh_host_runner(
     def run(request: Mapping[str, Any]) -> dict[str, Any]:
         if config.dsh_runner is not None:
             return run_dsh_host(request, config=config)
-        return run_dsh_host(
+        candidate: dict[str, Any] = {}
+        result = run_dsh_host(
             request,
             config=config,
             prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
                 runtime_root, goal_admission, req, identity, arguments,
                 on_session_stored=on_session_stored,
+                on_epoch_candidate=candidate.update,
             ),
             before_prompt=before_prompt,
         )
+        return HostResultWithSessionCandidate(result, candidate) if candidate else result
 
     return run
 

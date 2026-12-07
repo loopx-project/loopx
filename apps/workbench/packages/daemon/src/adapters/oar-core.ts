@@ -388,12 +388,3 @@ export class CoreOarHostBackend implements OarSessionBackend {
     return session;
   }
 }
-
-export async function openCoreOarSession(
-  config: CoreOarHostConfig,
-  params: OarOpenSessionRequest,
-  timeouts?: CoreOarSessionTimeouts,
-): Promise<CoreOarSession> {
-  const backend = new CoreOarHostBackend(sharedCoreOarHostClient(config), timeouts);
-  return backend.openSession(params);
-}

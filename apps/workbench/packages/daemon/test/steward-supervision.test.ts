@@ -138,6 +138,7 @@ async function createSupervisionHarness(opts: {
   startTimer?: boolean;
   autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
+  periodicSummaryIntervalMs?: number;
   independentReviewer?: ConstructorParameters<typeof StewardLedgerService>[0]['supervision'] extends infer S
     ? S extends { independentReviewer?: infer R }
       ? R
@@ -159,6 +160,7 @@ async function createSupervisionHarness(opts: {
     startTimer: opts.startTimer ?? false,
     autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
     noProgressThreshold: opts.noProgressThreshold ?? 5,
+    ...(opts.periodicSummaryIntervalMs !== undefined ? { periodicSummaryIntervalMs: opts.periodicSummaryIntervalMs } : {}),
     now: () => clockMs,
     ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
   };
@@ -1147,4 +1149,81 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
   await runScenario('user_turn');
   await runScenario('manual_accept');
   await runScenario('none');
+});
+
+test('periodic patrol summary reports settled/blocked loop tasks once in Chinese when main thread is idle, deduplicates, and stays silent when nothing needs attention', async () => {
+  const h = await createSupervisionHarness({
+    autoReviewOnIdle: false,
+    periodicSummaryIntervalMs: 60_000,
+  });
+  try {
+    const mainThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.workdir,
+      title: 'Main Loop',
+      worktree: false,
+    });
+
+    // 1. No child tasks yet -> completely silent.
+    const emptyTick = await h.ledger.supervision.tick();
+    assert.equal(emptyTick.patrolSummariesSent, 0);
+
+    // 2. Dispatch a child task bound to this main conversation and let it finish into idle (unaccepted).
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Finished draft implementation.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Build image gallery lightbox',
+          objective: 'Implement multi-image gallery',
+          cwd: h.workdir,
+          readonly: true,
+        },
+      ],
+      returnRoute: {
+        channel: 'main_conversation',
+        goalId: 'goal-patrol-summary',
+        parentThreadId: mainThread.id,
+        originId: mainThread.id,
+      },
+    });
+    const childTask = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(childTask.id)?.status === 'idle');
+
+    // First tick emits one concise Chinese periodic summary into the idle main thread.
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: '已收到巡检汇报。' } });
+      return { stopReason: 'end_turn' };
+    });
+    const firstTick = await h.ledger.supervision.tick();
+    assert.equal(firstTick.patrolSummariesSent, 1);
+
+    await waitFor(() => h.store.getThread(mainThread.id)?.status === 'idle');
+    const summaryEvent = h.store.db
+      .prepare(`SELECT kind, detail FROM steward_supervision_events WHERE thread_id = ? AND kind = 'periodic_patrol_summary' ORDER BY id DESC LIMIT 1`)
+      .get(mainThread.id) as { kind: string; detail: string } | undefined;
+    assert.ok(summaryEvent, 'expected periodic_patrol_summary event on main thread');
+    assert.match(summaryEvent.detail, /巡检汇总/);
+    assert.match(summaryEvent.detail, /Build image gallery lightbox/);
+
+    // Second tick with identical state does NOT duplicate even after interval advances.
+    h.advanceMs(120_000);
+    const dupTick = await h.ledger.supervision.tick();
+    assert.equal(dupTick.patrolSummariesSent, 0);
+
+    // Pause loop supervision -> silent even if another task settles.
+    h.ledger.supervision.setLoopAutoSupervision({
+      goalId: 'goal-patrol-summary',
+      parentThreadId: mainThread.id,
+      enabled: false,
+      reason: 'test_pause',
+    });
+    h.advanceMs(120_000);
+    const pausedTick = await h.ledger.supervision.tick();
+    assert.equal(pausedTick.patrolSummariesSent, 0);
+  } finally {
+    await h.cleanup();
+  }
 });
