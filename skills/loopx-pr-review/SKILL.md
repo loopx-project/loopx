@@ -168,18 +168,7 @@ Do not approve from a passing smoke or a public-safe artifact alone.
 
 ## Autonomous Queue
 
-For Goal-managed recurring observation (`--goal-id GOAL`), keep one ignored scope-bound
-checkpoint and omit `--repo` when the Goal configures `pull_request_review.repositories` so
-multi-repository priority tiers (e.g., private VerifyTree pack repo ahead of public core repo)
-are scanned and ordered automatically: `loopx --format json pr-review --goal-id GOAL --state open --autonomous-observation --observation-state-file .local/pr-review-monitor.json`
-with the projected or handled exact-head flags when those durable receipts exist. Pass `--repo owner/repo`
-only for single-repository filtering, standalone (non-Goal) runs, or disambiguating `--target-exact-head` / `--check-merge-readiness`.
-Reordering the same configured repository set reuses that checkpoint; changing repository
-membership (such as migrating an existing single-repository monitor to a multi-repository
-Goal queue) is rejected on the old checkpoint by design—start a new scope-bound
-`--observation-state-file` path, preserve the prior checkpoint file instead of deleting it,
-and carry over `--projected-exact-head` / `--handled-exact-head` only from verified
-same-repository, same-head receipts.
+For Goal-managed recurring observation (`--goal-id GOAL`), keep one ignored scope-bound checkpoint and omit `--repo` when the Goal configures `pull_request_review.repositories` so multi-repository priority tiers (e.g., private VerifyTree pack repo ahead of public core repo) are scanned and ordered automatically: `loopx --format json pr-review --goal-id GOAL --state open --autonomous-observation --observation-state-file .local/pr-review-monitor.json` with the projected or handled exact-head flags when those durable receipts exist. Pass `--repo owner/repo` only for single-repository filtering, standalone (non-Goal) runs, or disambiguating `--target-exact-head` / `--check-merge-readiness`. Reordering the same configured repository set reuses that checkpoint; changing repository membership (such as migrating a single-repository monitor to a multi-repository Goal queue) is rejected on the old checkpoint by design—start a new scope-bound `--observation-state-file` path, preserve the prior checkpoint file instead of deleting it, and carry over `--projected-exact-head` / `--handled-exact-head` only from verified same-repository, same-head receipts.
 
 Treat `candidate` as a preview, not a durable projection. Follow this order: durable
 Todo target-key readback -> `--projected-exact-head` -> exact-head review/comment
