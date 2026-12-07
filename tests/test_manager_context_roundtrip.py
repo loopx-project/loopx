@@ -742,7 +742,8 @@ def test_single_request_returns_to_original_transcript_without_second_model_turn
 
 
 @pytest.mark.parametrize(
-    "condition", ["committed", "incomplete", "ambiguous", "ambiguous_legacy", "receipt_mismatch"],
+    "condition", ["committed", "incomplete", "ambiguous", "ambiguous_legacy", "receipt_mismatch",
+                  "legacy_committed", "legacy_untruncated", "legacy_copied_turn", "legacy_corrupt_journal"],
 )
 def test_original_return_uses_only_unique_committed_archived_turn(flow, condition):
     root, registry, store, create = flow
@@ -755,6 +756,24 @@ def test_original_return_uses_only_unique_committed_archived_turn(flow, conditio
     assert store.turn_for_client(session_id, turn["client_turn_id"]) is None
     archives = store._session_dir(session_id) / "archives"
     published = archives / archive["archive_id"]
+    if condition.startswith("legacy_"):
+        route_path = _root(root) / "roundtrips" / f"{request['request_id']}.json"
+        route = json.loads(route_path.read_bytes())
+        del route["turn_id"], route["source_message_id"]
+        _write(route_path, route)
+        manifest_path = published / "manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        del manifest["commit_phase"], manifest["archived_turn_ids"]
+        _write(manifest_path, manifest)
+        journal = published / "messages.archived.jsonl"
+        live_dir = store._session_dir(session_id)
+        if condition == "legacy_untruncated":
+            (live_dir / "messages.jsonl").write_bytes(journal.read_bytes())
+        if condition == "legacy_copied_turn":
+            name = f"{turn['turn_id']}.json"
+            shutil.copyfile(published / "turns" / name, live_dir / "turns" / name)
+        if condition == "legacy_corrupt_journal":
+            journal.write_bytes(journal.read_bytes() + b"corrupt\n")
     if condition == "incomplete":
         manifest = published / "manifest.json"
         _write(manifest, json.loads(manifest.read_bytes()) | {"commit_phase": "messages_truncated"})
@@ -783,7 +802,7 @@ def test_original_return_uses_only_unique_committed_archived_turn(flow, conditio
     drain(root, registry, ChatSessionStore(root), sender)
     drain(root, registry, ChatSessionStore(root), sender)
     returned = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
-    if condition == "committed":
+    if condition in {"committed", "legacy_committed"}:
         assert len(sent) == len(returned) == 1
         assert sent[0][:3] == (session_id, session_id, turn["turn_id"])
         assert "Verified result." in sent[0][3]
@@ -796,7 +815,8 @@ def test_original_return_uses_only_unique_committed_archived_turn(flow, conditio
             assert status["error"] == "initial_delivery_receipt_unavailable"
         else:
             assert status["status"] == "queued"
-    assert store.turn_for_client(session_id, turn["client_turn_id"]) is None
+    if condition != "legacy_copied_turn":
+        assert store.turn_for_client(session_id, turn["client_turn_id"]) is None
 
 
 @pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
@@ -859,7 +879,7 @@ def test_original_return_disambiguates_client_turn_reuse(
 
 
 @pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
-@pytest.mark.parametrize("damage", ["journal", "manifest", "incomplete"])
+@pytest.mark.parametrize("damage", ["journal", "manifest", "manifest_shape", "incomplete"])
 @pytest.mark.parametrize(("legacy_route", "source_message_live"), [
     (False, True), (True, True), (True, False),
 ], ids=["pinned", "unpinned", "unpinned-archived-source"])
@@ -880,6 +900,8 @@ def test_fresh_live_return_isolated_from_older_archive_damage(
     if damage == "incomplete":
         manifest = archive_dir / filename
         _write(manifest, json.loads(manifest.read_bytes()) | {"commit_phase": "messages_truncated"})
+    elif damage == "manifest_shape":
+        _write(archive_dir / filename, {})
     else:
         (archive_dir / filename).write_bytes(b"damaged\n")
     turn, created = store.create_turn(session_id, client_turn_id="fresh-question", message="Fresh question")

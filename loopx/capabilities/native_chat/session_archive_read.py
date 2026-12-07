@@ -40,15 +40,68 @@ def _committed_archives(
             raise
         if (not isinstance(manifest, dict)
                 or manifest.get("schema_version") != CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION
-                or manifest.get("session_id") != session_id
-                or manifest.get("archive_id") != directory.name):
+                or not isinstance(manifest.get("session_id"), str)
+                or not isinstance(manifest.get("archive_id"), str)):
+            if verified_live_origin:
+                continue
+            raise ValueError("session archive manifest is unavailable")
+        if manifest["session_id"] != session_id or manifest["archive_id"] != directory.name:
             raise ValueError("session archive manifest does not match this session")
+        if "commit_phase" not in manifest and "archived_turn_ids" not in manifest:
+            try:
+                turn_ids = _legacy_archive_inventory(session_dir, directory, manifest)
+            except (OSError, ValueError):
+                if verified_live_origin:
+                    continue
+                raise
+            yield directory, {**manifest, "archived_turn_ids": turn_ids}
+            continue
         phase = manifest.get("commit_phase")
         if phase != "committed":
             if verified_live_origin and isinstance(phase, str) and phase in _RESUMABLE_COMMIT_PHASES:
                 continue
             raise ValueError("session archive is not committed")
         yield directory, manifest
+
+
+def _legacy_archive_inventory(session_dir: Path, directory: Path, manifest: dict[str, Any]) -> list[str]:
+    """Verify that the pre-marker writer finished removing its archived prefix."""
+    turns = directory / "turns"
+    if turns.is_symlink() or not turns.is_dir():
+        raise ValueError("invalid legacy archive Turn directory")
+    turn_files = sorted(turns.glob("*.json"))
+    turn_count = manifest.get("archived_turn_count")
+    if type(turn_count) is not int or len(turn_files) != turn_count:
+        raise ValueError("invalid legacy archive Turn count")
+    live_turns = session_dir / "turns"
+    for path in (*turn_files, *turns.glob("*.events.jsonl")):
+        live = live_turns / path.name
+        if path.is_symlink() or not path.is_file() or live.exists() or live.is_symlink():
+            raise ValueError("legacy archive Turn cleanup is incomplete")
+
+    # The historical writer published the directory before truncating the live
+    # journal. A surviving prefix proves that publication alone was incomplete.
+    count = manifest.get("archived_message_count")
+    size = manifest.get("archived_message_bytes")
+    if type(count) is not int or type(size) is not int or count < 0 or size < 0 or bool(count) != bool(size):
+        raise ValueError("invalid legacy archive message inventory")
+    if count:
+        archived = directory / "messages.archived.jsonl"
+        live = session_dir / "messages.jsonl"
+        if archived.is_symlink() or live.is_symlink():
+            raise ValueError("invalid legacy archive message journal")
+        with archived.open("rb") as archived_rows, live.open("rb") as live_rows:
+            first_archived = json.loads(archived_rows.readline())
+            first_live = live_rows.readline()
+        original_id = first_archived.get("message_id") if isinstance(first_archived, dict) else None
+        if not isinstance(original_id, str) or not original_id:
+            raise ValueError("invalid legacy archive message prefix")
+        if first_live:
+            live_row = json.loads(first_live)
+            live_id = live_row.get("message_id") if isinstance(live_row, dict) else None
+            if not isinstance(live_id, str) or not live_id or live_id == original_id:
+                raise ValueError("legacy archive message truncation is incomplete")
+    return [path.stem for path in turn_files]
 
 
 def _archived_turn_candidates(
@@ -81,6 +134,8 @@ def _archived_turn_candidates(
                     or turn.get("status") not in TERMINAL_TURN_STATES):
                 raise ValueError("archived Turn does not match its manifest")
             if turn.get("client_turn_id") == client_turn_id:
+                if "commit_phase" not in manifest:
+                    _read_archived_journal(directory, manifest)
                 yield turn
 
 
@@ -96,30 +151,42 @@ def archived_turn(
     return match
 
 
+def _read_archived_journal(
+    directory: Path, manifest: dict[str, Any], message_id: str | None = None,
+) -> dict[str, Any] | None:
+    path = directory / "messages.archived.jsonl"
+    if path.is_symlink():
+        raise ValueError("invalid archived message file")
+    match = None
+    needle = message_id.encode("ascii") if message_id is not None else None
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as rows:
+        for line in rows:
+            digest.update(line)
+            size += len(line)
+            if needle is None or needle not in line:
+                continue
+            row = json.loads(line)
+            if isinstance(row, dict) and row.get("message_id") == message_id:
+                if match is not None:
+                    raise ValueError("original message is ambiguous across session archives")
+                match = row
+    if (size != manifest.get("archived_message_bytes")
+            or digest.hexdigest() != manifest.get("messages_archived_sha256")):
+        raise ValueError("archived message journal does not match its manifest")
+    return match
+
+
 def archived_message(session_dir: Path, session_id: str, message_id: str) -> dict[str, Any] | None:
     """Read a unique original message, verifying each archived journal's digest."""
     match = None
-    needle = message_id.encode("ascii")  # Chat message ids are validated opaque tokens.
     for directory, manifest in _committed_archives(session_dir, session_id):
-        path = directory / "messages.archived.jsonl"
-        if path.is_symlink():
-            raise ValueError("invalid archived message file")
-        digest = hashlib.sha256()
-        size = 0
-        with path.open("rb") as rows:
-            for line in rows:
-                digest.update(line)
-                size += len(line)
-                if needle not in line:
-                    continue
-                row = json.loads(line)
-                if isinstance(row, dict) and row.get("message_id") == message_id:
-                    if match is not None:
-                        raise ValueError("original message is ambiguous across session archives")
-                    match = row
-        if (size != manifest.get("archived_message_bytes")
-                or digest.hexdigest() != manifest.get("messages_archived_sha256")):
-            raise ValueError("archived message journal does not match its manifest")
+        candidate = _read_archived_journal(directory, manifest, message_id)
+        if candidate is not None:
+            if match is not None:
+                raise ValueError("original message is ambiguous across session archives")
+            match = candidate
     return match
 
 
