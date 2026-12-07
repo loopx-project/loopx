@@ -51,8 +51,9 @@ from .runtime_observation import (
     reconcile_normalized_benchmark_experiment_board_rows,
 )
 from .cost_attribution import (
-    COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS,
     COST_ATTRIBUTION_EFFORT_INT_FIELDS,
+    COST_ATTRIBUTION_NON_NEGATIVE_EFFORT_FLOAT_FIELDS,
+    COST_ATTRIBUTION_SIGNED_EFFORT_FLOAT_FIELDS,
 )
 from .token_capacity import (
     CONTEXT_POLICY_EFFORT_TELEMETRY_FIELDS,
@@ -108,25 +109,38 @@ def _effort(value: object) -> Payload:
         *CONTEXT_POLICY_EFFORT_TELEMETRY_FIELDS,
         *COST_ATTRIBUTION_EFFORT_INT_FIELDS,
     )
-    float_fields = (
+    non_negative_float_fields = (
         "estimated_cost_usd",
-        *COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS,
+        *COST_ATTRIBUTION_NON_NEGATIVE_EFFORT_FLOAT_FIELDS,
     )
+    signed_float_fields = COST_ATTRIBUTION_SIGNED_EFFORT_FLOAT_FIELDS
     _reject_unknown_fields(
         view,
-        allowed={*int_fields, *float_fields, "operator_counts"},
+        allowed={
+            *int_fields,
+            *non_negative_float_fields,
+            *signed_float_fields,
+            "operator_counts",
+        },
         field="effort",
     )
     result: Payload = {}
     for field in int_fields:
         if field in view:
             result[field] = _non_negative_int(view[field], field=f"effort.{field}")
-    for field in float_fields:
+    for field in non_negative_float_fields:
         if field in view:
             result[field] = _finite_number(
                 view[field],
                 field=f"effort.{field}",
                 non_negative=True,
+            )
+    for field in signed_float_fields:
+        if field in view:
+            result[field] = _finite_number(
+                view[field],
+                field=f"effort.{field}",
+                non_negative=False,
             )
     if "operator_counts" in view:
         result["operator_counts"] = normalize_operator_counts(

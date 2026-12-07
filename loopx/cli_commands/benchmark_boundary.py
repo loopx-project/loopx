@@ -169,6 +169,8 @@ def _render_cost_attribution(payload: dict[str, object]) -> str:
     paired_lines = ""
     if isinstance(paired, dict):
         paired_lines = (
+            "- Paired billing window resolution: "
+            f"`{paired.get('billing_window_resolution')}`\n"
             f"- Cost delta: `{paired.get('cost_delta')}` `{payload.get('currency')}`\n"
             "- Direction-adjusted metric gain: "
             f"`{paired.get('direction_adjusted_metric_gain')}`\n"
@@ -178,7 +180,7 @@ def _render_cost_attribution(payload: dict[str, object]) -> str:
     return (
         "# Benchmark Cost Attribution\n\n"
         f"- Model: `{payload.get('resolved_model_id')}`\n"
-        f"- Billing window: `{payload.get('billing_window')}`\n"
+        f"- Billing window: `{payload.get('billing_window')}` (`{payload.get('billing_window_source')}`)\n"
         f"- Input accounting: `{payload.get('input_accounting')}`\n"
         f"- Total prompt tokens: `{payload.get('total_prompt_tokens')}`\n"
         f"- Cache read tokens: `{payload.get('cache_read_tokens')}`\n"
@@ -334,6 +336,13 @@ def register_benchmark_boundary_commands(
     cost_parser.add_argument(
         "--baseline-usage-json",
         help="Optional baseline compact token-usage JSON path for paired comparison.",
+    )
+    cost_parser.add_argument(
+        "--baseline-observed-at",
+        help=(
+            "Optional baseline ISO-8601 timestamp with timezone for "
+            "--billing-window auto when not embedded in --baseline-usage-json."
+        ),
     )
     cost_parser.add_argument("--baseline-metric", type=float)
     cost_parser.add_argument("--treatment-metric", type=float)
@@ -774,10 +783,12 @@ def handle_benchmark_boundary_command(
                 observed_at=args.observed_at,
                 pricing_catalog=catalog_obj,
                 baseline_usage=baseline_usage_obj,
+                baseline_observed_at=args.baseline_observed_at,
                 baseline_metric=args.baseline_metric,
                 treatment_metric=args.treatment_metric,
                 higher_is_better=args.metric_direction != "lower",
             )
+            json.dumps(payload, allow_nan=False)
         except BenchmarkCostAttributionError as exc:
             payload = _invalid_cost_attribution_input(exc.reason_code)
         except (OSError, UnicodeError, TypeError, ValueError):

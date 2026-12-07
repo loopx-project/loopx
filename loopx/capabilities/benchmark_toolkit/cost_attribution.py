@@ -6,6 +6,7 @@ import copy
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import json
 import math
 import re
 import statistics
@@ -19,11 +20,25 @@ DEFAULT_BENCHMARK_PRICING_CATALOG_VERSION = "2026-12-07"
 INPUT_ACCOUNTING_MODES = ("cache_miss_only", "total_prompt")
 BILLING_WINDOWS = ("peak", "off_peak", "standard")
 BILLING_WINDOW_SELECTORS = (*BILLING_WINDOWS, "auto")
+BILLING_WINDOW_SOURCES = (
+    "catalog_default_window",
+    "explicit_window",
+    "explicit_shared_window",
+    "per_arm_explicit_window",
+    "per_arm_observed_at",
+    "per_arm_mixed",
+)
 
-COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS = (
+COST_ATTRIBUTION_NON_NEGATIVE_EFFORT_FLOAT_FIELDS = (
     "billed_cost_cny",
     "uncached_counterfactual_cost_cny",
+)
+COST_ATTRIBUTION_SIGNED_EFFORT_FLOAT_FIELDS = (
     "cache_discount_savings_cny",
+)
+COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS = (
+    *COST_ATTRIBUTION_NON_NEGATIVE_EFFORT_FLOAT_FIELDS,
+    *COST_ATTRIBUTION_SIGNED_EFFORT_FLOAT_FIELDS,
 )
 COST_ATTRIBUTION_EFFORT_INT_FIELDS = (
     "cache_miss_tokens",
@@ -145,6 +160,33 @@ def _validate_finite_metric_decimal(
     if not dec.is_finite():
         raise BenchmarkCostAttributionError(reason_code)
     return dec
+
+
+def _decimal_to_finite_float(
+    value: Decimal,
+    *,
+    reason_code: str = "cost_value_overflow",
+) -> float:
+    if not value.is_finite():
+        raise BenchmarkCostAttributionError(reason_code)
+    try:
+        as_float = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise BenchmarkCostAttributionError(reason_code) from exc
+    if not math.isfinite(as_float):
+        raise BenchmarkCostAttributionError(reason_code)
+    return as_float
+
+
+def _assert_rfc8259_json_safe(
+    payload: Mapping[str, Any],
+    *,
+    reason_code: str = "cost_value_overflow",
+) -> None:
+    try:
+        json.dumps(payload, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise BenchmarkCostAttributionError(reason_code) from exc
 
 
 def _validate_input_accounting(
@@ -642,6 +684,8 @@ def _compute_single_cost(
     billing_window: str | None,
     observed_at: str | None,
     resolved_catalog: Mapping[str, Any],
+    explicit_window_source: str = "explicit_window",
+    missing_auto_timestamp_reason: str = "auto_billing_window_requires_observed_at",
 ) -> tuple[dict[str, Any], Decimal, Decimal]:
     requested_model = _validate_model_token(model, reason_code="model_invalid")
     checked_input = _validate_token_int(
@@ -673,6 +717,7 @@ def _compute_single_cost(
 
     if billing_window is None:
         selected_window = str(model_entry["default_billing_window"])
+        billing_window_source = "catalog_default_window"
     else:
         checked_selector = _validate_billing_window_selector(
             billing_window, allow_auto=True
@@ -680,11 +725,13 @@ def _compute_single_cost(
         if checked_selector == "auto":
             if auto_window is None:
                 raise BenchmarkCostAttributionError(
-                    "auto_billing_window_requires_observed_at"
+                    missing_auto_timestamp_reason
                 )
             selected_window = auto_window
+            billing_window_source = "per_arm_observed_at"
         else:
             selected_window = checked_selector
+            billing_window_source = explicit_window_source
 
     windows = model_entry["billing_windows"]
     if selected_window not in windows:
@@ -737,7 +784,10 @@ def _compute_single_cost(
     )
     savings_dec = uncached_cost_dec - billed_cost_dec
     cache_savings_ratio = (
-        float(savings_dec / uncached_cost_dec)
+        _decimal_to_finite_float(
+            savings_dec / uncached_cost_dec,
+            reason_code="cost_value_overflow",
+        )
         if uncached_cost_dec > 0
         else None
     )
@@ -746,13 +796,22 @@ def _compute_single_cost(
         "requested_model": requested_model,
         "resolved_model_id": model_entry["model_id"],
         "billing_window": selected_window,
+        "billing_window_source": billing_window_source,
         "currency": model_entry["currency"],
         "input_accounting": accounting,
         "unit_rates_per_1m": {
-            "cache_hit_per_1m": float(hit_rate),
-            "cache_miss_per_1m": float(miss_rate),
-            "cache_write_per_1m": float(write_rate),
-            "output_per_1m": float(out_rate),
+            "cache_hit_per_1m": _decimal_to_finite_float(
+                hit_rate, reason_code="pricing_rate_value_invalid"
+            ),
+            "cache_miss_per_1m": _decimal_to_finite_float(
+                miss_rate, reason_code="pricing_rate_value_invalid"
+            ),
+            "cache_write_per_1m": _decimal_to_finite_float(
+                write_rate, reason_code="pricing_rate_value_invalid"
+            ),
+            "output_per_1m": _decimal_to_finite_float(
+                out_rate, reason_code="pricing_rate_value_invalid"
+            ),
         },
         "cache_miss_tokens": cache_miss_tokens,
         "cache_read_tokens": checked_cache_read,
@@ -762,14 +821,16 @@ def _compute_single_cost(
         "total_tokens": total_tokens,
         "cache_hit_ratio": cache_hit_ratio,
         "cost_components": {
-            "cache_read_cost": float(cache_read_cost_dec),
-            "cache_miss_cost": float(cache_miss_cost_dec),
-            "cache_write_cost": float(cache_write_cost_dec),
-            "output_cost": float(output_cost_dec),
+            "cache_read_cost": _decimal_to_finite_float(cache_read_cost_dec),
+            "cache_miss_cost": _decimal_to_finite_float(cache_miss_cost_dec),
+            "cache_write_cost": _decimal_to_finite_float(cache_write_cost_dec),
+            "output_cost": _decimal_to_finite_float(output_cost_dec),
         },
-        "billed_cost": float(billed_cost_dec),
-        "uncached_counterfactual_cost": float(uncached_cost_dec),
-        "cache_discount_savings": float(savings_dec),
+        "billed_cost": _decimal_to_finite_float(billed_cost_dec),
+        "uncached_counterfactual_cost": _decimal_to_finite_float(
+            uncached_cost_dec
+        ),
+        "cache_discount_savings": _decimal_to_finite_float(savings_dec),
         "cache_savings_ratio": cache_savings_ratio,
     }
     return summary, billed_cost_dec, uncached_cost_dec
@@ -817,18 +878,33 @@ def compute_paired_metric_cost_efficiency(
     raw_delta_dec = treat_metric_dec - base_metric_dec
     gain_dec = raw_delta_dec if higher_is_better else -raw_delta_dec
     marginal_cost = (
-        float(cost_delta_dec / gain_dec) if gain_dec > 0 else None
+        _decimal_to_finite_float(
+            cost_delta_dec / gain_dec,
+            reason_code="cost_value_overflow",
+        )
+        if gain_dec > 0
+        else None
     )
-    return {
+    result = {
         "higher_is_better": higher_is_better,
-        "baseline_metric": float(base_metric_dec),
-        "treatment_metric": float(treat_metric_dec),
-        "raw_metric_delta": float(raw_delta_dec),
-        "direction_adjusted_metric_gain": float(gain_dec),
-        "cost_delta": float(cost_delta_dec),
+        "baseline_metric": _decimal_to_finite_float(
+            base_metric_dec, reason_code="paired_metric_overflow"
+        ),
+        "treatment_metric": _decimal_to_finite_float(
+            treat_metric_dec, reason_code="paired_metric_overflow"
+        ),
+        "raw_metric_delta": _decimal_to_finite_float(
+            raw_delta_dec, reason_code="paired_metric_overflow"
+        ),
+        "direction_adjusted_metric_gain": _decimal_to_finite_float(
+            gain_dec, reason_code="paired_metric_overflow"
+        ),
+        "cost_delta": _decimal_to_finite_float(cost_delta_dec),
         "marginal_cost_per_metric_gain": marginal_cost,
         "dominates_baseline": bool(gain_dec > 0 and cost_delta_dec <= 0),
     }
+    _assert_rfc8259_json_safe(result)
+    return result
 
 
 def build_benchmark_cost_attribution(
@@ -844,6 +920,7 @@ def build_benchmark_cost_attribution(
     observed_at: str | None = None,
     pricing_catalog: Mapping[str, Any] | None = None,
     baseline_usage: Mapping[str, Any] | None = None,
+    baseline_observed_at: str | None = None,
     baseline_metric: int | float | None = None,
     treatment_metric: int | float | None = None,
     higher_is_better: bool = True,
@@ -856,6 +933,10 @@ def build_benchmark_cost_attribution(
     if usage is not None and input_tokens is not None:
         raise BenchmarkCostAttributionError("usage_source_ambiguous")
 
+    shared_window_arg = billing_window
+    shared_accounting_arg = input_accounting
+    primary_usage_has_own_window = False
+
     if usage is not None:
         normalized_usage = normalize_benchmark_cost_usage(usage)
         resolved_model = (
@@ -863,22 +944,43 @@ def build_benchmark_cost_attribution(
         )
         if resolved_model is None:
             raise BenchmarkCostAttributionError("model_missing")
+        if observed_at is not None:
+            if not isinstance(observed_at, str):
+                raise BenchmarkCostAttributionError("observed_at_invalid")
+            if (
+                "observed_at" in normalized_usage
+                and observed_at.strip() != normalized_usage["observed_at"]
+            ):
+                raise BenchmarkCostAttributionError(
+                    "observed_at_source_ambiguous"
+                )
+        primary_usage_has_own_window = "billing_window" in normalized_usage
+        if (
+            shared_window_arg is not None
+            and shared_window_arg != "auto"
+            and primary_usage_has_own_window
+            and normalized_usage["billing_window"] != shared_window_arg
+        ):
+            raise BenchmarkCostAttributionError(
+                "billing_window_source_ambiguous"
+            )
         resolved_input = int(normalized_usage["input_tokens"])
         resolved_cache_read = int(normalized_usage["cache_read_tokens"])
         resolved_cache_write = int(normalized_usage["cache_write_tokens"])
         resolved_output = int(normalized_usage["output_tokens"])
         resolved_accounting = (
-            input_accounting
-            if input_accounting is not None
+            shared_accounting_arg
+            if shared_accounting_arg is not None
             else normalized_usage.get("input_accounting")
         )
-        resolved_window = (
-            billing_window
-            if billing_window is not None
-            else normalized_usage.get("billing_window")
-        )
+        if primary_usage_has_own_window and (
+            shared_window_arg is None or shared_window_arg == "auto"
+        ):
+            resolved_window = normalized_usage.get("billing_window")
+        else:
+            resolved_window = shared_window_arg
         resolved_observed_at = (
-            observed_at
+            observed_at.strip()
             if observed_at is not None
             else normalized_usage.get("observed_at")
         )
@@ -892,12 +994,14 @@ def build_benchmark_cost_attribution(
         resolved_cache_read = cache_read_tokens
         resolved_cache_write = cache_write_tokens
         resolved_output = output_tokens
-        resolved_accounting = input_accounting
-        resolved_window = billing_window
+        resolved_accounting = shared_accounting_arg
+        resolved_window = shared_window_arg
         resolved_observed_at = observed_at
 
     if (baseline_metric is None) != (treatment_metric is None):
         raise BenchmarkCostAttributionError("paired_metric_incomplete")
+    if baseline_observed_at is not None and baseline_usage is None:
+        raise BenchmarkCostAttributionError("paired_baseline_usage_missing")
     if baseline_metric is not None and baseline_usage is None:
         raise BenchmarkCostAttributionError("paired_baseline_usage_missing")
 
@@ -911,6 +1015,29 @@ def build_benchmark_cost_attribution(
         )
         catalog_source = "custom_override"
 
+    normalized_baseline: dict[str, Any] | None = None
+    baseline_has_own_window = False
+    if baseline_usage is not None:
+        normalized_baseline = normalize_benchmark_cost_usage(baseline_usage)
+        baseline_has_own_window = "billing_window" in normalized_baseline
+
+    shared_explicit_window = bool(
+        baseline_usage is not None
+        and shared_window_arg is not None
+        and shared_window_arg != "auto"
+        and not baseline_has_own_window
+        and not primary_usage_has_own_window
+    )
+    primary_explicit_source = (
+        "explicit_shared_window"
+        if shared_explicit_window
+        else (
+            "per_arm_explicit_window"
+            if baseline_usage is not None
+            else "explicit_window"
+        )
+    )
+
     primary_summary, primary_billed_dec, primary_uncached_dec = (
         _compute_single_cost(
             model=resolved_model,
@@ -922,27 +1049,46 @@ def build_benchmark_cost_attribution(
             billing_window=resolved_window,
             observed_at=resolved_observed_at,
             resolved_catalog=effective_catalog,
+            explicit_window_source=primary_explicit_source,
         )
     )
 
     paired_comparison: dict[str, Any] | None = None
-    if baseline_usage is not None:
-        normalized_baseline = normalize_benchmark_cost_usage(baseline_usage)
+    if normalized_baseline is not None:
+        if baseline_observed_at is not None:
+            if not isinstance(baseline_observed_at, str):
+                raise BenchmarkCostAttributionError(
+                    "baseline_observed_at_invalid"
+                )
+            resolve_beijing_billing_window(baseline_observed_at)
+            if (
+                "observed_at" in normalized_baseline
+                and baseline_observed_at.strip()
+                != normalized_baseline["observed_at"]
+            ):
+                raise BenchmarkCostAttributionError(
+                    "baseline_observed_at_source_ambiguous"
+                )
+            base_observed_at: str | None = baseline_observed_at.strip()
+        else:
+            # Never inherit treatment observed_at across paired arms.
+            base_observed_at = normalized_baseline.get("observed_at")
+
         base_model = str(normalized_baseline.get("model") or resolved_model)
         base_accounting = (
             normalized_baseline.get("input_accounting")
             if "input_accounting" in normalized_baseline
-            else resolved_accounting
+            else shared_accounting_arg
         )
         base_window = (
             normalized_baseline.get("billing_window")
-            if "billing_window" in normalized_baseline
-            else resolved_window
+            if baseline_has_own_window
+            else shared_window_arg
         )
-        base_observed_at = (
-            normalized_baseline.get("observed_at")
-            if "observed_at" in normalized_baseline
-            else resolved_observed_at
+        base_explicit_source = (
+            "explicit_shared_window"
+            if shared_explicit_window
+            else "per_arm_explicit_window"
         )
         base_summary, base_billed_dec, base_uncached_dec = _compute_single_cost(
             model=base_model,
@@ -954,17 +1100,31 @@ def build_benchmark_cost_attribution(
             billing_window=base_window,
             observed_at=base_observed_at,
             resolved_catalog=effective_catalog,
+            explicit_window_source=base_explicit_source,
+            missing_auto_timestamp_reason=(
+                "paired_baseline_auto_billing_window_requires_observed_at"
+            ),
         )
         if base_summary["currency"] != primary_summary["currency"]:
             raise BenchmarkCostAttributionError("paired_currency_mismatch")
+
+        primary_source = str(primary_summary["billing_window_source"])
+        base_source = str(base_summary["billing_window_source"])
+        if primary_source == base_source:
+            paired_window_resolution = primary_source
+        else:
+            paired_window_resolution = "per_arm_mixed"
 
         cost_delta_dec = primary_billed_dec - base_billed_dec
         uncached_delta_dec = primary_uncached_dec - base_uncached_dec
         paired_comparison = {
             "currency": primary_summary["currency"],
+            "billing_window_resolution": paired_window_resolution,
             "baseline": base_summary,
-            "cost_delta": float(cost_delta_dec),
-            "uncached_counterfactual_cost_delta": float(uncached_delta_dec),
+            "cost_delta": _decimal_to_finite_float(cost_delta_dec),
+            "uncached_counterfactual_cost_delta": _decimal_to_finite_float(
+                uncached_delta_dec
+            ),
             "token_delta": (
                 int(primary_summary["total_tokens"])
                 - int(base_summary["total_tokens"])
@@ -987,7 +1147,7 @@ def build_benchmark_cost_attribution(
             )
             paired_comparison.update(efficiency)
 
-    return {
+    receipt = {
         "ok": True,
         "schema_version": BENCHMARK_COST_ATTRIBUTION_SCHEMA_VERSION,
         "pricing_catalog_schema_version": BENCHMARK_PRICING_CATALOG_SCHEMA_VERSION,
@@ -1002,12 +1162,14 @@ def build_benchmark_cost_attribution(
         },
         "write_performed": False,
     }
+    _assert_rfc8259_json_safe(receipt)
+    return receipt
 
 
 def build_cost_attribution_effort_fields(
     receipt: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Project a CNY cost-attribution receipt into experiment-board effort fields."""
+    """Project a CNY or USD cost-attribution receipt into experiment-board effort fields."""
 
     if (
         not isinstance(receipt, Mapping)
@@ -1041,29 +1203,35 @@ def build_cost_attribution_effort_fields(
         ),
     }
     if receipt.get("currency") == "CNY":
-        projected["billed_cost_cny"] = float(
+        projected["billed_cost_cny"] = _decimal_to_finite_float(
             _validate_non_negative_rate_decimal(
                 receipt.get("billed_cost"), reason_code="billed_cost_invalid"
-            )
+            ),
+            reason_code="billed_cost_invalid",
         )
-        projected["uncached_counterfactual_cost_cny"] = float(
+        projected["uncached_counterfactual_cost_cny"] = _decimal_to_finite_float(
             _validate_non_negative_rate_decimal(
                 receipt.get("uncached_counterfactual_cost"),
                 reason_code="uncached_counterfactual_cost_invalid",
-            )
+            ),
+            reason_code="uncached_counterfactual_cost_invalid",
         )
-        projected["cache_discount_savings_cny"] = float(
-            _validate_non_negative_rate_decimal(
+        # Savings can be negative when cache-write surcharges exceed cache-miss rates.
+        projected["cache_discount_savings_cny"] = _decimal_to_finite_float(
+            _validate_finite_metric_decimal(
                 receipt.get("cache_discount_savings"),
                 reason_code="cache_discount_savings_invalid",
-            )
+            ),
+            reason_code="cache_discount_savings_invalid",
         )
     elif receipt.get("currency") == "USD":
-        projected["estimated_cost_usd"] = float(
+        projected["estimated_cost_usd"] = _decimal_to_finite_float(
             _validate_non_negative_rate_decimal(
                 receipt.get("billed_cost"), reason_code="billed_cost_invalid"
-            )
+            ),
+            reason_code="billed_cost_invalid",
         )
+    _assert_rfc8259_json_safe(projected)
     return projected
 
 
@@ -1086,10 +1254,20 @@ def aggregate_cost_attribution_effort(
             and math.isfinite(float(val))
         ]
         if values:
+            try:
+                raw_sum = sum(values)
+                finite_sum = raw_sum if math.isfinite(raw_sum) else None
+            except OverflowError:
+                finite_sum = None
+            try:
+                raw_mean = statistics.fmean(values)
+                finite_mean = raw_mean if math.isfinite(raw_mean) else None
+            except OverflowError:
+                finite_mean = None
             output[field] = {
                 "denominator": len(values),
-                "sum": sum(values),
-                "mean": statistics.fmean(values),
+                "sum": finite_sum,
+                "mean": finite_mean,
                 "median": statistics.median(values),
             }
     return output

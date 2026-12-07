@@ -191,7 +191,16 @@ as `off_peak`) for `deepseek-official/deepseek-flash`,
 code. Add `--baseline-usage-json`, `--baseline-metric`, `--treatment-metric`, and
 `--higher-is-better` / `--lower-is-better` to compute paired `cost_delta`,
 `direction_adjusted_metric_gain`, and `marginal_cost_per_metric_gain` (`null`
-whenever `direction_adjusted_metric_gain <= 0`).
+whenever `direction_adjusted_metric_gain <= 0`). Under `--billing-window auto`,
+each paired arm must supply its own `observed_at` timestamp (in its usage JSON or
+via `--observed-at` / `--baseline-observed-at`); to price both arms under a
+shared window without per-arm timestamps, select `--billing-window peak`,
+`off_peak`, or `standard` explicitly (disclosed via `billing_window_source` and
+`paired_comparison.billing_window_resolution`). Signed `cache_discount_savings`
+(such as negative savings when a cache-write surcharge exceeds the cache-miss
+rate) are preserved across `build_cost_attribution_effort_fields`,
+`experiment_board`, and `study_effort`, and any rate/token product that overflows
+finite IEEE-754 numbers fails closed instead of emitting non-standard JSON.
 
 ## Native Codex Goal runtime
 

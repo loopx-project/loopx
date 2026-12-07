@@ -13,14 +13,19 @@ from loopx.capabilities.benchmark_toolkit import (
     BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION,
     BENCHMARK_PRICING_CATALOG_SCHEMA_VERSION,
     BENCHMARK_SOURCE_REVISION_FENCE_SCHEMA_VERSION,
+    BENCHMARK_STUDY_MANIFEST_SCHEMA_VERSION,
     BenchmarkCostAttributionError,
     BenchmarkSourceRevisionFenceError,
     build_benchmark_cost_attribution,
+    build_benchmark_study_dashboard,
+    build_benchmark_upload_envelope,
     build_cost_attribution_effort_fields,
     compact_benchmark_source_revision_fence_receipt,
     inspect_benchmark_source_revision_fence,
     normalize_benchmark_experiment_board_row,
+    read_benchmark_local_upload_records,
     resolve_beijing_billing_window,
+    simulate_benchmark_upload,
 )
 from loopx.capabilities.benchmark_toolkit import study_effort
 
@@ -654,3 +659,377 @@ def test_cost_attribution_cli_custom_catalog_paired_efficiency_and_study_effort(
         "measured_run_count": 1,
         "observed_sum": 3.0,
     }
+
+
+def test_negative_cache_discount_savings_preserved_through_board_and_study_summary(
+    tmp_path: Path,
+) -> None:
+    surcharge_catalog = tmp_path / "surcharge-catalog.json"
+    surcharge_catalog.write_text(
+        json.dumps(
+            {
+                "schema_version": BENCHMARK_PRICING_CATALOG_SCHEMA_VERSION,
+                "catalog_version": "2026-12-07-write-surcharge",
+                "models": [
+                    {
+                        "model_id": "custom/write-surcharge",
+                        "currency": "CNY",
+                        "default_input_accounting": "cache_miss_only",
+                        "cache_hit_per_1m": 0.20,
+                        "cache_miss_per_1m": 2.00,
+                        "cache_write_per_1m": 4.00,
+                        "output_per_1m": 4.00,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cli_completed = _run_cli(
+        "--format",
+        "json",
+        "benchmark",
+        "cost-attribution",
+        "--model",
+        "custom/write-surcharge",
+        "--input-tokens",
+        "0",
+        "--cache-write-tokens",
+        "1000000",
+        "--output-tokens",
+        "0",
+        "--pricing-catalog-json",
+        str(surcharge_catalog),
+    )
+    assert cli_completed.returncode == 0
+    receipt = json.loads(cli_completed.stdout)
+    assert receipt["billed_cost"] == pytest.approx(4.0)
+    assert receipt["uncached_counterfactual_cost"] == pytest.approx(2.0)
+    assert receipt["cache_discount_savings"] == pytest.approx(-2.0)
+    assert receipt["cache_savings_ratio"] == pytest.approx(-1.0)
+
+    effort_fields = build_cost_attribution_effort_fields(receipt)
+    assert effort_fields["billed_cost_cny"] == pytest.approx(4.0)
+    assert effort_fields["uncached_counterfactual_cost_cny"] == pytest.approx(2.0)
+    assert effort_fields["cache_discount_savings_cny"] == pytest.approx(-2.0)
+
+    baseline_row = normalize_benchmark_experiment_board_row(
+        {
+            "schema_version": BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION,
+            "benchmark_id": "heldout-bench",
+            "study_id": "cache-write-study",
+            "case_id": "case-1",
+            "run_id": "base-run-1",
+            "arm_id": "goal_plain",
+            "arm_role": "baseline",
+            "attempt": 1,
+            "status": "completed",
+            "observed_at": "2026-12-07T17:00:00+08:00",
+            "model_id": "write-surcharge",
+            "protocol_id": "proto-v1",
+            "comparison_protocol_id": "proto-v1",
+            "claim_scope": "matched_study",
+            "primary_metric": "score",
+            "metrics": {"score": {"value": 10, "higher_is_better": True}},
+            "countability": {
+                "integrity_qualified": True,
+                "official_result_present": True,
+                "score_countable": True,
+            },
+            "treatment_fidelity": "not_applicable",
+            "effort": {"duration_ms": 5000, **effort_fields},
+            "insight": {"status": "pending"},
+        }
+    )
+    row_effort = baseline_row["effort"]
+    assert isinstance(row_effort, dict)
+    assert row_effort["cache_discount_savings_cny"] == pytest.approx(-2.0)
+
+    # Unsigned billed and uncached counterfactual costs remain strictly non-negative.
+    with pytest.raises(ValueError, match="non-negative"):
+        normalize_benchmark_experiment_board_row(
+            {
+                **baseline_row,
+                "effort": {**row_effort, "billed_cost_cny": -0.01},
+            }
+        )
+
+    manifest: dict[str, object] = {
+        "schema_version": BENCHMARK_STUDY_MANIFEST_SCHEMA_VERSION,
+        "benchmark_id": "heldout-bench",
+        "study_id": "cache-write-study",
+        "protocol_id": "proto-v1",
+        "comparison_protocol_id": "proto-v1",
+        "case_set": {"case_set_id": "set-1", "case_ids": ["case-1"]},
+        "factors": [{"factor_id": "loopx", "levels": ["off", "on"]}],
+        "arms": [
+            {
+                "arm_id": "goal_plain",
+                "arm_role": "baseline",
+                "factor_assignments": {"loopx": "off"},
+            },
+            {
+                "arm_id": "loopx_plain",
+                "arm_role": "treatment",
+                "factor_assignments": {"loopx": "on"},
+            },
+        ],
+        "baseline_arm_id": "goal_plain",
+        "metrics": [
+            {
+                "metric_name": "score",
+                "role": "primary",
+                "binary": False,
+                "higher_is_better": True,
+            }
+        ],
+        "source_revisions": [{"component": "runner", "revision": "a" * 40}],
+        "privacy_classification": "public_safe",
+    }
+    store_path = tmp_path / "study-uploads.jsonl"
+    row_envelope = build_benchmark_upload_envelope(
+        record_kind="experiment_board_row",
+        payload=baseline_row,
+        producer_id="adapter-test",
+        producer_version="1.0.0",
+        benchmark_id="heldout-bench",
+        study_id="cache-write-study",
+        idempotency_key="base-run-1-v1",
+        observed_at="2026-12-07T17:01:00+08:00",
+        source_revision="a" * 40,
+    )
+    simulate_benchmark_upload(store_path, row_envelope, execute=True)
+    dashboard = build_benchmark_study_dashboard(
+        manifest,
+        read_benchmark_local_upload_records(store_path),
+    )
+    arms = dashboard["arms"]
+    assert isinstance(arms, list)
+    base_arm = arms[0]
+    assert isinstance(base_arm, dict)
+    base_effort = base_arm["effort"]
+    base_terminal_effort = base_arm["terminal_effort"]
+    assert isinstance(base_effort, dict)
+    assert isinstance(base_terminal_effort, dict)
+    assert base_effort["cache_discount_savings_cny"] == {
+        "denominator": 1,
+        "sum": -2.0,
+        "mean": -2.0,
+        "median": -2.0,
+    }
+    assert base_terminal_effort["cache_discount_savings_cny"] == {
+        "measured_run_count": 1,
+        "observed_sum": -2.0,
+    }
+
+
+def test_paired_auto_billing_window_requires_per_arm_timestamps_or_explicit_shared_window(
+    tmp_path: Path,
+) -> None:
+    catalog_path = tmp_path / "peak-offpeak-catalog.json"
+    catalog_path.write_text(
+        json.dumps(
+            {
+                "schema_version": BENCHMARK_PRICING_CATALOG_SCHEMA_VERSION,
+                "catalog_version": "2026-12-07-window-test",
+                "models": [
+                    {
+                        "model_id": "custom/windowed-model",
+                        "currency": "CNY",
+                        "default_input_accounting": "cache_miss_only",
+                        "default_billing_window": "peak",
+                        "billing_windows": {
+                            "peak": {
+                                "cache_hit_per_1m": 0.20,
+                                "cache_miss_per_1m": 2.00,
+                                "cache_write_per_1m": 2.00,
+                                "output_per_1m": 2.00,
+                            },
+                            "off_peak": {
+                                "cache_hit_per_1m": 0.10,
+                                "cache_miss_per_1m": 1.00,
+                                "cache_write_per_1m": 1.00,
+                                "output_per_1m": 1.00,
+                            },
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    baseline_no_ts = tmp_path / "baseline-no-ts.json"
+    baseline_no_ts.write_text(
+        json.dumps({"input_tokens": 1_000_000, "output_tokens": 0}),
+        encoding="utf-8",
+    )
+
+    # (a) --billing-window auto with missing baseline observed_at must fail closed
+    missing_ts_cli = _run_cli(
+        "--format",
+        "json",
+        "benchmark",
+        "cost-attribution",
+        "--model",
+        "custom/windowed-model",
+        "--input-tokens",
+        "1000000",
+        "--output-tokens",
+        "0",
+        "--billing-window",
+        "auto",
+        "--observed-at",
+        "2026-12-07T10:00:00+08:00",
+        "--pricing-catalog-json",
+        str(catalog_path),
+        "--baseline-usage-json",
+        str(baseline_no_ts),
+        "--baseline-metric",
+        "10",
+        "--treatment-metric",
+        "11",
+    )
+    assert missing_ts_cli.returncode == 1
+    missing_ts_payload = json.loads(missing_ts_cli.stdout)
+    assert missing_ts_payload["ok"] is False
+    assert (
+        missing_ts_payload["reason_code"]
+        == "paired_baseline_auto_billing_window_requires_observed_at"
+    )
+
+    # (b) --billing-window auto with independent per-arm timestamps (21:00 off_peak vs 10:00 peak)
+    baseline_offpeak = tmp_path / "baseline-2100.json"
+    baseline_offpeak.write_text(
+        json.dumps(
+            {
+                "input_tokens": 1_000_000,
+                "output_tokens": 0,
+                "observed_at": "2026-12-07T21:00:00+08:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    independent_ts_cli = _run_cli(
+        "--format",
+        "json",
+        "benchmark",
+        "cost-attribution",
+        "--model",
+        "custom/windowed-model",
+        "--input-tokens",
+        "1000000",
+        "--output-tokens",
+        "0",
+        "--billing-window",
+        "auto",
+        "--observed-at",
+        "2026-12-07T10:00:00+08:00",
+        "--pricing-catalog-json",
+        str(catalog_path),
+        "--baseline-usage-json",
+        str(baseline_offpeak),
+        "--baseline-metric",
+        "10",
+        "--treatment-metric",
+        "11",
+    )
+    assert independent_ts_cli.returncode == 0
+    indep_payload = json.loads(independent_ts_cli.stdout)
+    assert indep_payload["billing_window"] == "peak"
+    assert indep_payload["billing_window_source"] == "per_arm_observed_at"
+    indep_paired = indep_payload["paired_comparison"]
+    assert indep_paired["billing_window_resolution"] == "per_arm_observed_at"
+    assert indep_paired["baseline"]["billing_window"] == "off_peak"
+    assert indep_paired["cost_delta"] == pytest.approx(1.0)
+    assert indep_paired["dominates_baseline"] is False
+
+    # (c) Explicit shared billing window succeeds without observed_at and discloses shared source
+    shared_window_cli = _run_cli(
+        "--format",
+        "json",
+        "benchmark",
+        "cost-attribution",
+        "--model",
+        "custom/windowed-model",
+        "--input-tokens",
+        "1000000",
+        "--output-tokens",
+        "0",
+        "--billing-window",
+        "peak",
+        "--pricing-catalog-json",
+        str(catalog_path),
+        "--baseline-usage-json",
+        str(baseline_no_ts),
+        "--baseline-metric",
+        "10",
+        "--treatment-metric",
+        "11",
+    )
+    assert shared_window_cli.returncode == 0
+    shared_payload = json.loads(shared_window_cli.stdout)
+    assert shared_payload["billing_window"] == "peak"
+    assert shared_payload["billing_window_source"] == "explicit_shared_window"
+    shared_paired = shared_payload["paired_comparison"]
+    assert shared_paired["billing_window_resolution"] == "explicit_shared_window"
+    assert (
+        shared_paired["baseline"]["billing_window_source"]
+        == "explicit_shared_window"
+    )
+    assert shared_paired["cost_delta"] == pytest.approx(0.0)
+    assert shared_paired["dominates_baseline"] is True
+
+
+def test_extreme_finite_rate_overflow_emits_strict_rfc8259_json_error(
+    tmp_path: Path,
+) -> None:
+    extreme_catalog = tmp_path / "extreme-rate.json"
+    extreme_catalog.write_text(
+        json.dumps(
+            {
+                "schema_version": BENCHMARK_PRICING_CATALOG_SCHEMA_VERSION,
+                "catalog_version": "2026-12-07-extreme",
+                "models": [
+                    {
+                        "model_id": "custom/extreme-model",
+                        "currency": "CNY",
+                        "default_input_accounting": "cache_miss_only",
+                        "cache_hit_per_1m": 0.0,
+                        "cache_miss_per_1m": 1e308,
+                        "cache_write_per_1m": 0.0,
+                        "output_per_1m": 0.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    overflow_cli = _run_cli(
+        "--format",
+        "json",
+        "benchmark",
+        "cost-attribution",
+        "--model",
+        "custom/extreme-model",
+        "--input-tokens",
+        "2000000",
+        "--output-tokens",
+        "0",
+        "--pricing-catalog-json",
+        str(extreme_catalog),
+    )
+
+    def _reject_non_finite_constant(token: str) -> object:
+        raise AssertionError(f"Non-RFC8259 JSON token emitted: {token}")
+
+    strict_payload = json.loads(
+        overflow_cli.stdout,
+        parse_constant=_reject_non_finite_constant,
+    )
+    assert overflow_cli.returncode == 1
+    assert strict_payload["ok"] is False
+    assert strict_payload["reason_code"] == "cost_value_overflow"
+    assert str(extreme_catalog) not in overflow_cli.stdout
