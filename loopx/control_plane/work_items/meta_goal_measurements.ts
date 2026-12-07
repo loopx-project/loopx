@@ -83,6 +83,13 @@ export function settledMetaGoalVerification(
   writeback: JsonObject, questionRef: string, basis: MetaGoalMeasurementBasis,
   readExecutedMeasurements?: typeof executedCandidateMeasurements,
 ): MetaGoalVerification | undefined {
+  return settledMetaGoalVerificationEvidence(writeback, questionRef, basis, readExecutedMeasurements)?.result;
+}
+
+export function settledMetaGoalVerificationEvidence(
+  writeback: JsonObject, questionRef: string, basis: MetaGoalMeasurementBasis,
+  readExecutedMeasurements?: typeof executedCandidateMeasurements,
+): {result: MetaGoalVerification; replayKey: string} | undefined {
   const attachment = jsonObject(writeback.explore_result);
   if (!readExecutedMeasurements || !basis.verification || attachment?.schema_version !== EXPLORE_RESULT_ATTACHMENT_SCHEMA
       || attachment.status !== "confirmed" || !Array.isArray(attachment.evidence_refs)
@@ -96,18 +103,31 @@ export function settledMetaGoalVerification(
     const profile = {...basis.authoritative, evaluation_ref: basis.verification.evaluation_ref};
     const measured = points.find(row => matchesWorkYardstickProfile(row, profile));
     if (!measured) return undefined;
-    return {candidate_ref: candidateRef, planned_method_id: execution.planned_method_id, executed_method_id: execution.executed_method_id,
-      ...(execution.change_reason ? {change_reason: execution.change_reason} : {}), result_ref: resultRef,
-      value: measured.value, ...(execution.exit_code == null ? {} : {exit_code: execution.exit_code})};
+    const {evidence_refs: _supportingRefs, verification_evidence: verification, ...executionIdentity} = execution;
+    const {evidence_ref: _resultLabel, ...measurementIdentity} = measured;
+    // Separate retained reports can contain identical bytes. Preserve their
+    // exact source identities when folding result aliases and extra citations.
+    const sourceIdentity = verification?.source ?? executionIdentity;
+    return {
+      result: {candidate_ref: candidateRef, planned_method_id: execution.planned_method_id,
+        executed_method_id: execution.executed_method_id, ...(execution.change_reason ? {change_reason: execution.change_reason} : {}),
+        result_ref: resultRef, value: measured.value, ...(execution.exit_code == null ? {} : {exit_code: execution.exit_code})},
+      replayKey: JSON.stringify([sourceIdentity, execution.exit_code ?? null, measurementIdentity]),
+    };
   } catch (error) {
     if (!(error instanceof EffectRuntimeRequestError)) throw error;
     return undefined;
   }
 }
 
+export function hasMetaGoalVerificationValue(result: MetaGoalVerification): result is MetaGoalVerification & {value: number} {
+  return result.value !== null && Number.isFinite(result.value)
+    && (!Number.isInteger(result.value) || Number.isSafeInteger(result.value))
+    && (result.exit_code === undefined || result.exit_code === 0);
+}
+
 export function passesMetaGoalVerification(result: MetaGoalVerification, basis: MetaGoalMeasurementBasis): boolean {
-  if (!basis.verification || result.value === null || (result.exit_code !== undefined && result.exit_code !== 0)
-      || Number.isInteger(result.value) && !Number.isSafeInteger(result.value)) return false;
+  if (!basis.verification || !hasMetaGoalVerificationValue(result)) return false;
   return basis.authoritative.higher_is_better
     ? result.value >= basis.verification.threshold : result.value <= basis.verification.threshold;
 }
