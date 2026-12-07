@@ -107,8 +107,9 @@ def test_turn_envelope_semantic_unit_anchor_and_fold_contract(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("hook_name", ["PreCompact", "PostCompact"])
+@pytest.mark.parametrize("already_observed", [False, True])
 def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_name: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_name: str, already_observed: bool,
 ) -> None:
     ctx_dir = tmp_path / f"codex-{hook_name}"
     ctx_dir.mkdir(mode=0o700)
@@ -160,6 +161,13 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
 
     monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
 
+    observation: dict[str, object] = {
+        "command": ["cat", str(obs_target)],
+        "max_output_bytes": 4096,
+    }
+    if already_observed:
+        observation.update(output=obs_target.read_text(), exit_code=0)
+
     fold_event = {
         "session_id": "s1",
         "cwd": str(tmp_path),
@@ -182,7 +190,7 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
                 "open_obligations": ["run final canary"],
                 "source_ref": source_ref,
             },
-            "obs_next_cmd": {"command": ["cat", str(obs_target)], "max_output_bytes": 4096},
+            "obs_next_cmd": observation,
         },
     }
     res1 = codex_context.codex_context_hook(str(ctx_dir), fold_event)
@@ -191,10 +199,10 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
     assert fold_out1["status"] == "committed"
     assert fold_out1["preserves_prefix_kv"] is True
     assert fold_out1["reclaim_range"] == [2, 9]
-    assert fold_out1["executed"] is True
+    assert fold_out1["executed"] is not already_observed
     assert fold_out1["replayed"] is False
     assert "NEXT_OBS=ready" in res1["hookSpecificOutput"]["additionalContext"]
-    assert len(exec_calls) == 1
+    assert len(exec_calls) == (0 if already_observed else 1)
 
     # Duplicate hook delivery MUST replay committed receipt without re-spawning obs_next_cmd.
     res2 = codex_context.codex_context_hook(str(ctx_dir), fold_event)
@@ -202,12 +210,20 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
     assert fold_out2["operator"] == "FoldToReceipt"
     assert fold_out2["replayed"] is True
     assert fold_out2["executed"] is False
-    assert len(exec_calls) == 1
+    assert len(exec_calls) == (0 if already_observed else 1)
 
 
 @pytest.mark.parametrize(
     "case_name",
-    ["command_error", "missing_executable", "negative_savings"],
+    [
+        "command_error",
+        "missing_executable",
+        "negative_savings",
+        "zero_savings",
+        "unavailable_baseline",
+        "empty_tokenizer",
+        "mismatched_tokenizer",
+    ],
 )
 def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_name: str,
@@ -291,6 +307,20 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
         obs_cmd["command"] = ["cat", str(tmp_path / "missing-obs-file.txt")]
     elif case_name == "negative_savings":
         fold_spec["baseline_text"] = "short"
+    elif case_name == "zero_savings":
+        fold_spec.update(
+            baseline_tokens=100,
+            replacement_tokens=100,
+            tokenizer={"name": "fixture", "encoding": "o200k_base"},
+        )
+    elif case_name == "unavailable_baseline":
+        monkeypatch.setattr(hook_mod, "count_verifiable_tokens", lambda *args, **kwargs: None)
+    elif case_name in {"empty_tokenizer", "mismatched_tokenizer"}:
+        fold_spec.update(
+            baseline_tokens=1000,
+            replacement_tokens=100,
+            tokenizer={} if case_name == "empty_tokenizer" else {"name": "fixture", "encoding": "cl100k_base"},
+        )
     elif case_name == "prefix_mismatch":
         fold_spec["prefix_digest"] = "9" * 64
 
@@ -309,6 +339,16 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
         assert len(obs_spawns) == 1
         assert fold_out["executed"] is False
         assert fold_out["fallback_reason"] == "command_error"
+    if case_name == "zero_savings":
+        assert fold_out["fallback_reason"] == "negative_net_savings"
+        assert fold_out["baseline_tokens"] == fold_out["replacement_tokens"] == 100
+        assert fold_out["net_savings_tokens"] == 0
+    if case_name in {"unavailable_baseline", "empty_tokenizer", "mismatched_tokenizer"}:
+        assert fold_out["fallback_reason"] == "token_estimation_unavailable"
+        assert fold_out["net_savings_tokens"] is None
+        assert fold_out["bytes_saved"] == 0
+        assert obs_spawns == []
+        assert fold_out["executed"] is False
     saved_state = codex_context._state(ctx_dir)
     assert "todo_fail_1" in saved_state["semantic_unit_anchors"]
     assert not saved_state.get("semantic_unit_folds")
