@@ -1416,7 +1416,15 @@ class LarkPrivateConversations(
             return manager_failure_reply(turn, phase_events=events, preparation_recovery=preparation_recovery)[1] + " 原会话已保留。", False, None
         if turn["status"] == "completed":
             turn_response = _mapping(turn.get("response"))
-            response = self.core.todo_confirmation_reply(_str_field(record, "request_ref"), dict(turn_response))
+            terminal = _mapping(_mapping(record["deliveries"]).get(presentation_phase(record, "terminal")))
+            response = self.core.todo_confirmation_reply(
+                _str_field(record, "request_ref"),
+                dict(turn_response),
+                terminal_delivery_started=bool(
+                    terminal.get("started") or terminal.get("attempt") is not None or terminal.get("verified")
+                    or _mapping(record.get("answer_images")).get("answer_sha256")
+                ),
+            )
             raw_plan = turn_response.get("answer_image_plan")
             plan = cast("Sequence[str | PayloadView | None] | None", raw_plan if isinstance(raw_plan, list) else None)
             return response, True, plan
