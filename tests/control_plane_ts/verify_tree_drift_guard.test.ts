@@ -921,3 +921,156 @@ test("externalPackBindings returns structured EXTERNAL_PACK_MOUNT_ERROR when man
     rmSync(dirSuiteMount, { recursive: true, force: true });
   }
 });
+
+test("externalPackBindings treats suite.sha256: null as omitted (pinned & unpinned) and fails closed on invalid non-null sha256", () => {
+  const tempRepo = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
+  const createdDirs: string[] = [];
+
+  const createPackMount = (suiteShaValue: unknown): {
+    dir: string;
+    headRev: string;
+    manifestSha: string;
+    suiteSha: string;
+  } => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verify-tree-ext-sha-"));
+    createdDirs.push(dir);
+    const suiteRel = "suites/test_private_l2_suite.py";
+    const packDir = path.join(dir, "packs/loopx-core-deep");
+    mkdirSync(path.join(packDir, "suites"), { recursive: true });
+    const suiteContent = "# private L2 suite\n";
+    writeFileSync(path.join(packDir, suiteRel), suiteContent, "utf-8");
+    const suiteSha = createHash("sha256").update(suiteContent).digest("hex");
+
+    const manifestContent = JSON.stringify(
+      {
+        schema_version: "domain_verify_tree_pack_manifest_v1",
+        pack_id: "loopx-core-deep",
+        tier: "L2_private_deep",
+        suites: [
+          {
+            id: "private_l2_suite",
+            path: suiteRel,
+            sha256: suiteShaValue,
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    writeFileSync(path.join(packDir, "manifest.json"), manifestContent, "utf-8");
+    const manifestSha = createHash("sha256")
+      .update(manifestContent)
+      .digest("hex");
+
+    execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "ci@example.com"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "CI"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init sha test fixture"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    const headRev = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: dir,
+      encoding: "utf-8",
+    }).trim();
+    return { dir, headRev, manifestSha, suiteSha };
+  };
+
+  try {
+    // 1. suite.sha256: null passes for both unpinned and pinned manifests.
+    const nullFixture = createPackMount(null);
+    const unpinnedNullPack: DomainVerifyTreePack = {
+      ...LOOPX_VERIFY_TREE_PACK,
+      externalPackBindings: [
+        {
+          pack_id: "loopx-core-deep",
+          repository: "loopx-project/loopx-verify-trees",
+          tier: "L2_private_deep",
+          mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+          manifest_path: "packs/loopx-core-deep/manifest.json",
+        },
+      ],
+    };
+    const unpinnedNullReport = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: unpinnedNullPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: nullFixture.dir },
+    });
+    assert.equal(
+      unpinnedNullReport.ok,
+      true,
+      JSON.stringify(unpinnedNullReport.findings),
+    );
+    assert.equal(unpinnedNullReport.externalPackBindings[0]?.status, "passed");
+    assert.equal(unpinnedNullReport.externalPackBindings[0]?.suite_count, 1);
+
+    const pinnedNullPack: DomainVerifyTreePack = {
+      ...LOOPX_VERIFY_TREE_PACK,
+      externalPackBindings: [
+        {
+          pack_id: "loopx-core-deep",
+          repository: "loopx-project/loopx-verify-trees",
+          pinned_revision: nullFixture.headRev,
+          manifest_sha256: nullFixture.manifestSha,
+          tier: "L2_private_deep",
+          mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+          manifest_path: "packs/loopx-core-deep/manifest.json",
+        },
+      ],
+    };
+    const pinnedNullReport = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: pinnedNullPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: nullFixture.dir },
+    });
+    assert.equal(
+      pinnedNullReport.ok,
+      true,
+      JSON.stringify(pinnedNullReport.findings),
+    );
+    assert.equal(pinnedNullReport.externalPackBindings[0]?.status, "passed");
+    assert.equal(pinnedNullReport.externalPackBindings[0]?.suite_count, 1);
+
+    // 2. Invalid non-null suite.sha256 values (including uppercase hex & wrong hash) fail closed.
+    const invalidValues: readonly { label: string; value: unknown }[] = [
+      { label: "empty-string", value: "" },
+      { label: "number", value: 123 },
+      { label: "object", value: {} },
+      { label: "non-hex", value: "not-hex" },
+      { label: "uppercase-hex", value: nullFixture.suiteSha.toUpperCase() },
+      { label: "wrong-hash", value: "0".repeat(64) },
+    ];
+    for (const item of invalidValues) {
+      const badFixture = createPackMount(item.value);
+      const badReport = evaluateVerifyTreeDrift({
+        repoRoot: tempRepo,
+        pack: unpinnedNullPack,
+        env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: badFixture.dir },
+      });
+      assert.equal(
+        badReport.ok,
+        false,
+        `Expected fail-closed for invalid suite.sha256 (${item.label})`,
+      );
+      assert.equal(badReport.externalPackBindings[0]?.status, "failed");
+      assert.ok(
+        badReport.findings.some(
+          (f) => f.code === "EXTERNAL_PACK_MANIFEST_MISMATCH",
+        ),
+        `Expected EXTERNAL_PACK_MANIFEST_MISMATCH for ${item.label}: ${JSON.stringify(badReport.findings)}`,
+      );
+    }
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+    for (const dir of createdDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

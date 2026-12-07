@@ -190,6 +190,8 @@ function isSafeRelativeSubpath(relPath: string): boolean {
   return parts.every((segment) => segment !== "" && segment !== "." && segment !== "..");
 }
 
+const SHA256_LOWERCASE_HEX_RE = /^[0-9a-f]{64}$/;
+
 function sha256Hex(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
 }
@@ -446,9 +448,12 @@ function evaluateSingleExternalPackBinding(
               });
               continue;
             }
+            const declaredSuiteSha = suite.sha256;
             if (
-              suite.sha256 !== undefined &&
-              (typeof suite.sha256 !== "string" || suite.sha256.length === 0)
+              declaredSuiteSha !== undefined &&
+              declaredSuiteSha !== null &&
+              (typeof declaredSuiteSha !== "string" ||
+                !SHA256_LOWERCASE_HEX_RE.test(declaredSuiteSha))
             ) {
               failed = true;
               findings.push({
@@ -473,7 +478,7 @@ function evaluateSingleExternalPackBinding(
                 });
                 continue;
               }
-              if (typeof suite.sha256 === "string" && suite.sha256.length > 0) {
+              if (typeof declaredSuiteSha === "string") {
                 suiteBytes = readFileSync(suiteAbs);
               }
             } catch (err) {
@@ -497,13 +502,13 @@ function evaluateSingleExternalPackBinding(
             }
             if (suiteBytes !== undefined) {
               const actualSuiteHash = sha256Hex(suiteBytes);
-              if (actualSuiteHash !== suite.sha256) {
+              if (actualSuiteHash !== declaredSuiteSha) {
                 failed = true;
                 findings.push({
                   code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
                   severity: "error",
                   subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' SHA-256 '${actualSuiteHash}' mismatches manifest '${suite.sha256}'.`,
+                  message: `External pack '${binding.pack_id}' suite '${suite.path}' SHA-256 '${actualSuiteHash}' mismatches manifest '${String(declaredSuiteSha)}'.`,
                 });
               }
             }
