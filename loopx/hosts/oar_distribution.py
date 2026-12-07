@@ -112,7 +112,7 @@ def validate_oar_bundle(root: Path, directory: Path | None = None) -> Path:
 
 
 @contextmanager
-def prepared_oar_bundle(root: Path) -> Iterator[Path | None]:
+def prepared_oar_bundle(root: Path, *, staging_parent: Path | None = None) -> Iterator[Path | None]:
     """Reuse a verified sdist bundle, or prepare one in an isolated build tree."""
     if not (root / OAR_DIRECTORY / "session_host_server.ts").is_file():
         yield None  # Small non-OAR distributions retain their existing build behavior.
@@ -127,7 +127,7 @@ def prepared_oar_bundle(root: Path) -> Iterator[Path | None]:
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if npm is None:
         raise RuntimeError("Building OAR from a checkout requires Node.js and npm; install a wheel to use its bundled runtime")
-    with tempfile.TemporaryDirectory(prefix="loopx-oar-build-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="loopx-oar-build-", dir=staging_parent) as temporary:
         staging = Path(temporary)
         install = staging / "install"
         install.mkdir()
@@ -193,9 +193,21 @@ def stage_installed_oar(root: Path, destination: Path, *, prebuilt: bool) -> Non
     target = destination / OAR_DIRECTORY
     if prebuilt or (target / BUNDLE_MANIFEST).exists() or (target / "node_modules").exists():
         validate_oar_bundle(destination)
-    else:
-        with prepared_oar_bundle(destination) as bundle:
-            copy_oar_bundle(bundle, destination)
+        return
+
+    # The source installer owns this candidate. Prepare the verified tree on
+    # the same filesystem so it can be moved into place without another copy.
+    with prepared_oar_bundle(destination, staging_parent=target) as bundle:
+        if bundle is None or bundle == target:
+            return
+        prepared_modules = bundle / "node_modules"
+        installed_modules = target / "node_modules"
+        prepared_modules.rename(installed_modules)
+        try:
+            (bundle / BUNDLE_MANIFEST).rename(target / BUNDLE_MANIFEST)
+        except OSError:
+            installed_modules.rename(prepared_modules)
+            raise
 
 
 if __name__ == "__main__":
