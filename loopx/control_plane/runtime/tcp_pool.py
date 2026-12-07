@@ -56,6 +56,7 @@ _MAX_IDLE_PER_ENDPOINT = 8
 _MAX_ENDPOINTS = 16
 _DEFAULT_MAX_IDLE_AGE_SECONDS = 30.0
 _MIN_SERVER_IDLE_MS_FOR_POOL = 2_000
+_MAX_SERVER_IDLE_MS = 2**31 - 1  # Node timer limit enforced by effect_runtime_server.ts
 _DEFAULT_CREATE_CONNECTION = socket.create_connection
 
 _EndpointKey = tuple[str, int, str]
@@ -67,10 +68,13 @@ def _max_idle_age_seconds() -> float:
     raw = os.environ.get("LOOPX_EFFECT_RUNTIME_IDLE_MS")
     if raw is None:
         return _DEFAULT_MAX_IDLE_AGE_SECONDS
-    if not raw.isdigit():
+    # The server accepts ASCII decimals with any number of leading zeroes.
+    # Bound significant digits before conversion, including on a warm daemon.
+    digits = raw.lstrip("0")
+    if not 1 <= len(digits) <= 10 or not digits.isascii() or not digits.isdecimal():
         return 0.0
-    idle_ms = int(raw)
-    if idle_ms < _MIN_SERVER_IDLE_MS_FOR_POOL:
+    idle_ms = int(digits)
+    if not _MIN_SERVER_IDLE_MS_FOR_POOL <= idle_ms <= _MAX_SERVER_IDLE_MS:
         return 0.0
     return min(_DEFAULT_MAX_IDLE_AGE_SECONDS, idle_ms / 4_000.0)
 
