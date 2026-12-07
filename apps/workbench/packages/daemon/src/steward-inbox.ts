@@ -381,6 +381,8 @@ export interface StewardSurfaceItem {
   doneWhen: string[];
   queuedBehindTaskId: string | null;
   supervisionGrant?: StewardSupervisionGrant | null;
+  reviewStatus?: string | null;
+  reviewSummary?: string | null;
   updatedAt: string;
 }
 
@@ -1223,6 +1225,13 @@ export class StewardInboxService {
         if (!thread?.doneAt && !thread?.archivedAt) {
           if (task.threadId) seenThreads.add(task.threadId);
           const closeout = task.threadId ? this.deps.supervision?.getCloseoutForThread(task.threadId) : null;
+          const reviewState = this.deps.supervision?.getTaskReviewState(task.id) ?? null;
+          const latestTurnId = task.threadId
+            ? (this.deps.store.listTurns(task.threadId).at(-1)?.turnId ?? task.lastTurnId)
+            : task.lastTurnId;
+          const reviewMatchesTurn =
+            reviewState !== null &&
+            (!latestTurnId || !reviewState.lastReviewedTurnId || reviewState.lastReviewedTurnId === latestTurnId);
           stewardReviewing.push({
             id: `task:${task.id}`,
             kind: 'task',
@@ -1239,6 +1248,9 @@ export class StewardInboxService {
             doneWhen: task.doneWhen,
             queuedBehindTaskId: null,
             supervisionGrant: this.deps.supervision?.getTaskGrant(task.id) ?? null,
+            ...(reviewMatchesTurn && reviewState
+              ? { reviewStatus: reviewState.reviewStatus, reviewSummary: reviewState.lastSummary }
+              : {}),
             updatedAt: task.updatedAt,
           });
         }
@@ -1277,6 +1289,11 @@ export class StewardInboxService {
           updatedAt: thread.updatedAt,
         });
       } else if (thread.report?.stage === 'review' && !thread.doneAt) {
+        const reviewState = linked ? (this.deps.supervision?.getTaskReviewState(linked.id) ?? null) : null;
+        const latestTurnId = this.deps.store.listTurns(thread.id).at(-1)?.turnId ?? linked?.lastTurnId ?? null;
+        const reviewMatchesTurn =
+          reviewState !== null &&
+          (!latestTurnId || !reviewState.lastReviewedTurnId || reviewState.lastReviewedTurnId === latestTurnId);
         stewardReviewing.push({
           id: `thread:${thread.id}`,
           kind: 'thread',
@@ -1290,6 +1307,9 @@ export class StewardInboxService {
           doneWhen: linked?.doneWhen ?? [],
           queuedBehindTaskId: null,
           supervisionGrant: linked ? (this.deps.supervision?.getTaskGrant(linked.id) ?? null) : null,
+          ...(reviewMatchesTurn && reviewState
+            ? { reviewStatus: reviewState.reviewStatus, reviewSummary: reviewState.lastSummary }
+            : {}),
           updatedAt: thread.updatedAt,
         });
       }

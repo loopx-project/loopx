@@ -206,6 +206,9 @@ export interface StewardLedgerDeps {
   coreUrl?: URL | null;
   dataDir: string;
   wakeDebounceMs?: number;
+  wakeNow?: () => number;
+  wakeStartedAtMs?: number;
+  maxWakeStaleAgeMs?: number;
   feishuBridge?: StewardReplyRecoveryDeps['feishuBridge'];
   supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
 }
@@ -447,6 +450,9 @@ export class StewardLedgerService {
       adapters: deps.adapters,
       loopx: deps.loopx,
       wakeDebounceMs: deps.wakeDebounceMs,
+      wakeNow: deps.wakeNow,
+      wakeStartedAtMs: deps.wakeStartedAtMs,
+      maxWakeStaleAgeMs: deps.maxWakeStaleAgeMs,
     });
     this.supervision = new StewardSupervisionService({
       store: deps.store,

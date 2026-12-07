@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .decision_capture import read_context_read_reference, write_initial_context_read_reference
+from .native_context_profile import NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
 
 
 def observed_first_read_reference(directory: str, target: dict[str, Any], recovery: dict[str, Any],
@@ -38,7 +39,7 @@ def observed_first_read_reference(directory: str, target: dict[str, Any], recove
 def observed_remaining_read_reference(directory: str, target: dict[str, Any], recovery: dict[str, Any],
                                       context: dict[str, Any], opening: dict[str, Any],
                                       ordinary_remaining: dict[str, Any]) -> Path | None:
-    """Bind the smaller remainder to the original observation and fallback."""
+    """Bind the observed remainder and pack repeated pointers on large reads."""
     remaining, reused = opening["remaining"], opening["reused"]
     if "text_append" in opening and "text_append" not in remaining:
         reused = {pointer: proof for pointer, proof in reused.items()
@@ -47,7 +48,8 @@ def observed_remaining_read_reference(directory: str, target: dict[str, Any], re
         return None
     pinned = _pin_observed_selection(directory, target, recovery, context,
         {**remaining, "reused": reused}, ordinary_remaining,
-        opening_context_instruction=opening.get("opening_context_instruction"))
+        opening_context_instruction=opening.get("opening_context_instruction"),
+        prefix_layout_minimum_bytes=NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES)
     return Path(pinned[0]["path"]) if pinned is not None else None
 
 

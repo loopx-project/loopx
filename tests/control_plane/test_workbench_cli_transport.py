@@ -12,6 +12,7 @@ def test_workbench_cli_uses_node_probe_and_typescript_flags(monkeypatch):
         NodeProbeOutcome,
     )
 
+    monkeypatch.setenv("LOOPX_NODE_BIN", "./project-tools/node")
     captured_cmd: list[str] = []
     printed: list[dict] = []
 
@@ -32,6 +33,7 @@ def test_workbench_cli_uses_node_probe_and_typescript_flags(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         captured_cmd[:] = cmd
+        assert kwargs["env"]["LOOPX_NODE_BIN"] == cmd[0]
         return SimpleNamespace(
             stdout=json.dumps({"ok": True, "state": "stopped"}), returncode=0
         )
