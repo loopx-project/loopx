@@ -29,12 +29,19 @@ def source(tmp_path, monkeypatch):
     (tmp_path / "apps/presentation/dashboard/package.json").write_text("{}")
     monkeypatch.setattr(builder, "ROOT", tmp_path)
     monkeypatch.setattr(builder, "OUTPUT", tmp_path / "loopx/web/chat")
-    monkeypatch.setattr(builder.shutil, "which", lambda _: "npm")
+    resolve_executable = builder.shutil.which
+    monkeypatch.setattr(
+        builder.shutil, "which",
+        lambda name: "npm" if name in {"npm", "npm.cmd"} else resolve_executable(name),
+    )
     generation = {"name": "one", "fail": False}
+    run_process = subprocess.run
 
     def run(command, **kwargs):
         if command[0] == "git":
             return subprocess.CompletedProcess(command, 0, stdout="a" * 40 + "\n")
+        if command[0] != "npm":
+            return run_process(command, **kwargs)
         if command[1] == "ci":
             return subprocess.CompletedProcess(command, 0)
         output = Path(kwargs["env"]["LOOPX_CHAT_OUT_DIR"])
