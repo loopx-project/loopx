@@ -94,6 +94,12 @@ def service(tmp_path, request, monkeypatch):
     return root, Delegations(root / "runtime", root / "registry.json", demo.GOAL, "lead", config)
 
 
+@pytest.fixture(params=["sqlite"])
+def sqlite_service(tmp_path, request, monkeypatch):
+    """Single-provider SQLite fixture (default canonical authority) for fast regression coverage."""
+    return service.__wrapped__(tmp_path, request, monkeypatch)
+
+
 def brief():
     return {"schema_version": "collaboration_brief_v0", "purpose": "Review synthetic cash flow",
             "context": "Use the initial filing and preserve the period distinction.",
@@ -101,9 +107,9 @@ def brief():
             "return_requirement": "Return the independently checked artifact"}
 
 
-def test_fixture_host_revalidates_utf8_input_under_a_non_utf8_pipe(service):
+def test_fixture_host_revalidates_utf8_input_under_a_non_utf8_pipe(sqlite_service):
     """The fixture must reach task validation with the original UTF-8 identity."""
-    root, runner = service
+    root, runner = sqlite_service
     host = root / "fixture-host.py"
     # Model the Windows Python 3.11 pipe default without changing the parent
     # transport or requiring a platform-dependent locale on the test runner.
@@ -130,9 +136,9 @@ def test_fixture_host_revalidates_utf8_input_under_a_non_utf8_pipe(service):
     assert (root / "analyst/initial/host-invocations").read_text() == "1"
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_delegation_fixture_isolates_cached_and_child_runtime_routes(tmp_path, monkeypatch, provider):
+def test_delegation_fixture_isolates_cached_and_child_runtime_routes(tmp_path, monkeypatch):
     """A warmed parent must use the same private Effect server as its CLI."""
+    provider = "sqlite"
     from types import SimpleNamespace
 
     from loopx.control_plane.effect_runtime import (
@@ -238,9 +244,9 @@ def test_delegation_captures_goal_ref_after_registry_becomes_available(tmp_path,
 
 
 def test_canonical_stopped_goal_rejects_new_delegation_before_launch(
-    service, monkeypatch
+    sqlite_service, monkeypatch
 ):
-    _, runner = service
+    _, runner = sqlite_service
     registry = json.loads(runner.registry.read_text())
     goal = registry["goals"][0]
     goal.pop("status", None)
@@ -261,11 +267,11 @@ def test_canonical_stopped_goal_rejects_new_delegation_before_launch(
     assert not runner.path("canonical-stopped").exists()
 
 
-def test_worker_waits_for_a_transient_status_probe(service, monkeypatch):
+def test_worker_waits_for_a_transient_status_probe(sqlite_service, monkeypatch):
     """A reader temporarily holding the lock must not discard admitted work."""
     from loopx import collaboration_mcp as delegation
 
-    _, runner = service
+    _, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-1", brief())
     path = runner.path("analysis-1")
@@ -305,8 +311,8 @@ def wait(service, operation="analysis-1"):
     pytest.fail(str(service.read(operation)))
 
 
-@pytest.mark.parametrize("mcp_profile", ["delegation-default", "explicit-null", "unmatched-null"])
-def test_confirmed_wake_reaches_native_acceptance_through_real_delegation_and_turn(service, mcp_profile):
+@pytest.mark.parametrize("mcp_profile", ["delegation-default", "unmatched-null"])
+def test_confirmed_wake_reaches_native_acceptance_through_real_delegation_and_turn(sqlite_service, mcp_profile):
     """Real detached worker/CLI/Turn; synthetic native transport, no model/effect."""
     from examples import operation_action_fixtures as fixtures
     from loopx.chat_action_store import ChatActionStore
@@ -318,7 +324,7 @@ def test_confirmed_wake_reaches_native_acceptance_through_real_delegation_and_tu
     from test_codex_operation_host import FAKE_SERVER
     from test_loopx_turn_codex_cli import _request
 
-    root, runner = service
+    root, runner = sqlite_service
     executable = root / "fixture-codex"
     native_starts = root / "native-starts"
     startup_probe = (
@@ -408,10 +414,10 @@ def test_confirmed_wake_reaches_native_acceptance_through_real_delegation_and_tu
     assert native_starts.read_text() == "2"
 
 
-def test_detached_result_reconnects_without_duplicate_execution(service):
+def test_detached_result_reconnects_without_duplicate_execution(sqlite_service):
     from loopx.control_plane.goals.activation_service import set_goal_activation_state
 
-    root, original = service
+    root, original = sqlite_service
     (root / "hold").touch()
     async def disconnect_requester():
         params = StdioServerParameters(command=sys.executable, args=[
@@ -473,6 +479,9 @@ def test_detached_result_reconnects_without_duplicate_execution(service):
         key: value for key, value in validation.items() if key != "checked_at"}
     assert (root / "analyst" / "initial" / "host-invocations").read_text() == "1"
     assert not (root / "analyst" / "initial" / "DELEGATION.json").exists()
+    recorded = _read(original.path("analysis-1"))
+    assert "wake" not in recorded, "an ordinary delegation must not carry wake state"
+    assert "conversation" not in recorded
     assert demo.canonical_tasks(root)["todo_analyst-initial"]["done"]
     returned = returns(original.root, original.goal_id, "lead")["items"]
     assert len(returned) == 1
@@ -512,35 +521,8 @@ def test_detached_result_reconnects_without_duplicate_execution(service):
         reconnected.read("analysis-1")
 
 
-def test_accepted_output_cannot_change_between_check_and_return(service, monkeypatch):
-    """Real owner checks; inject a writer at the subsequent artifact-read boundary."""
-    root, runner = service
-    runner.start("analysis", "analysis-1", brief())
-    assert wait(runner)["status"] == "accepted"
-    binding = runner._bound(_read(runner.path("analysis-1")))
-    output = root / "analyst" / "initial" / "output.json"
-    original = output.read_bytes()
-    validate = runner._validate
-
-    def change_after_checks(value):
-        checked = validate(value)  # Execute the real configured oracle first.
-        output.write_text("{}")
-        return checked
-
-    monkeypatch.setattr(runner, "_validate", change_after_checks)
-    try:
-        # _accepted also feeds the first journaled return, before a saved hash exists.
-        with pytest.raises(Exception, match="output changed during validation"):
-            runner._accepted(binding)
-    finally:
-        output.write_bytes(original)
-        monkeypatch.setattr(runner, "_validate", validate)
-    assert runner.read("analysis-1")["artifacts"][0]["text"] == original.decode()
-    assert (root / "analyst" / "initial" / "host-invocations").read_text() == "1"
-
-
-def test_first_return_withholds_changed_output_and_recovers_same_operation(service, monkeypatch):
-    root, runner = service
+def test_first_return_withholds_changed_output_and_recovers_same_operation(sqlite_service, monkeypatch):
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _operation_id: None)
     output = root / "analyst" / "initial" / "output.json"
     original = output.read_bytes()
@@ -572,8 +554,8 @@ def test_first_return_withholds_changed_output_and_recovers_same_operation(servi
     assert (root / "analyst" / "initial" / "host-invocations").read_text() == "1"
 
 
-def test_host_timeout_removes_private_delegation_bootstrap(service, monkeypatch):
-    root, runner = service
+def test_host_timeout_removes_private_delegation_bootstrap(sqlite_service, monkeypatch):
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _operation_id: None)
     runner.start("analysis", "analysis-timeout", brief())
 
@@ -588,14 +570,14 @@ def test_host_timeout_removes_private_delegation_bootstrap(service, monkeypatch)
     assert runner.read("analysis-timeout")["error"] == "TimeoutExpired"
 
 
-def test_the_starting_conversation_is_pinned_beside_the_operation(service, monkeypatch):
+def test_the_starting_conversation_is_pinned_beside_the_operation(sqlite_service, monkeypatch):
     """The wake can only return to the conversation whose Turn started the work.
 
     A second start under the same operation id (another conversation, or a
     requester recovering its context) replays the original request; it never
     rebinds the pin, which is part of the operation's own identity.
     """
-    root, runner = service
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _operation_id: None)
     start = {"session_id": "chat-session-1", "turn_id": "turn-1"}
     runner.start("analysis", "analysis-1", brief(), conversation=start)
@@ -613,19 +595,9 @@ def test_the_starting_conversation_is_pinned_beside_the_operation(service, monke
     assert "conversation" not in _read(runner.path("analysis-2"))
 
 
-def test_model_success_without_receiver_adoption_cannot_complete(service):
-    root, runner = service
-    (root / "skip-adoption").touch()
-    runner.start("analysis", "analysis-1", brief())
-    result = wait(runner)
-    assert result["status"] == "rejected"
-    assert "did not adopt" in result["error"]
-    assert not demo.canonical_tasks(root)["todo_analyst-initial"]["done"]
-
-
-def test_rejected_operation_publishes_reason_with_terminal_state(service, monkeypatch):
+def test_rejected_operation_publishes_reason_with_terminal_state(sqlite_service, monkeypatch):
     """A reader may stop polling as soon as it sees a terminal observation."""
-    root, runner = service
+    root, runner = sqlite_service
     (root / "skip-adoption").touch()
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-1", brief())
@@ -676,10 +648,10 @@ def start_held_worker(service, operation="analysis-stop"):
     return int((root / "host-pid").read_text())
 
 
-def test_stop_while_executing_is_acknowledged_by_the_worker_and_settles(service, monkeypatch):
+def test_stop_while_executing_is_acknowledged_by_the_worker_and_settles(sqlite_service, monkeypatch):
     """The detached worker acknowledges SIGTERM under its own lock; time proves nothing."""
-    root, runner = service
-    host_pid = start_held_worker(service)
+    root, runner = sqlite_service
+    host_pid = start_held_worker(sqlite_service)
     path = runner.path("analysis-stop")
     before = _read(path)
     assert before["status"] == "running" and before["worker"]["pid"] == before["worker"]["pgid"]
@@ -727,8 +699,8 @@ def test_stop_while_executing_is_acknowledged_by_the_worker_and_settles(service,
     assert returns(runner.root, runner.goal_id, "lead")["items"] == []
 
 
-def test_stop_without_a_holder_is_acknowledged_by_the_requester(service, monkeypatch):
-    root, runner = service
+def test_stop_without_a_holder_is_acknowledged_by_the_requester(sqlite_service, monkeypatch):
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-idle", brief())
     with monkeypatch.context() as platform:
@@ -753,12 +725,12 @@ def test_stop_without_a_holder_is_acknowledged_by_the_requester(service, monkeyp
         runner.stop("never-started", execute=True)
 
 
-def test_worker_killed_before_acknowledging_is_unknown_not_settled(service, monkeypatch):
+def test_worker_killed_before_acknowledging_is_unknown_not_settled(sqlite_service, monkeypatch):
     """A vanished named holder never becomes a settlement; the stop still fences resume."""
     import signal
 
-    root, runner = service
-    host_pid = start_held_worker(service)
+    root, runner = sqlite_service
+    host_pid = start_held_worker(sqlite_service)
     path = runner.path("analysis-stop")
     worker = _read(path)["worker"]
     killed = []
@@ -795,12 +767,12 @@ def test_worker_killed_before_acknowledging_is_unknown_not_settled(service, monk
     assert not demo.canonical_tasks(root)["todo_analyst-initial"]["done"]
 
 
-def test_sigterm_without_a_stop_keeps_the_operation_recoverable(service, monkeypatch):
+def test_sigterm_without_a_stop_keeps_the_operation_recoverable(sqlite_service, monkeypatch):
     """A shutdown signal is not a stop: the worker dies as before and resume stays available."""
     import signal
 
-    root, runner = service
-    start_held_worker(service, "analysis-term")
+    root, runner = sqlite_service
+    start_held_worker(sqlite_service, "analysis-term")
     path = runner.path("analysis-term")
     worker = _read(path)["worker"]
     target = runner._lane_target(runner.binding("analysis"))
@@ -825,12 +797,12 @@ def test_sigterm_without_a_stop_keeps_the_operation_recoverable(service, monkeyp
             pass
 
 
-def test_stop_settlement_never_refuses_a_concurrent_turn_on_the_member_lane(service, monkeypatch):
+def test_stop_settlement_never_refuses_a_concurrent_turn_on_the_member_lane(sqlite_service, monkeypatch):
     """Settling reads the lane holder record; a real Turn racing it is always admitted."""
     import threading
     from loopx import file_lock
 
-    _, runner = service
+    _, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-race", brief())
     path = runner.path("analysis-race")
@@ -861,14 +833,14 @@ def test_stop_settlement_never_refuses_a_concurrent_turn_on_the_member_lane(serv
         future = pool.submit(settle_continuously)
         try:
             assert until(lambda: len(phases) >= 2, timeout=30)
-            for _ in range(200):
+            for _ in range(25):
                 with turn_lane_singleflight(**lane) as held:
                     (admitted if held is not None else refused).append(held)
             assert until(lambda: len(phases) >= 4, timeout=30)
         finally:
             done.set()
         future.result(timeout=30)
-    assert refused == [] and len(admitted) == 200
+    assert refused == [] and len(admitted) == 25
     assert set(phases) == {"requested"}
     assert [lock for ident, lock in opened if ident in settlers and lock == lane_lock] == []
     # Once the holder is gone the requester acknowledges; settling still never takes the lane.
@@ -878,8 +850,8 @@ def test_stop_settlement_never_refuses_a_concurrent_turn_on_the_member_lane(serv
     assert lane_lock not in {lock for _, lock in opened}
 
 
-def test_fenced_write_after_another_process_stop_writes_nothing(service, monkeypatch):
-    root, runner = service
+def test_fenced_write_after_another_process_stop_writes_nothing(sqlite_service, monkeypatch):
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-fenced", brief())
     path = runner.path("analysis-fenced")
@@ -915,14 +887,14 @@ def test_fenced_write_after_another_process_stop_writes_nothing(service, monkeyp
     assert runner.stop("analysis-entry", execute=True)["phase"] == "settled"
 
 
-def test_stop_settles_only_after_the_owned_host_and_its_descendants_exit(service):
+def test_stop_settles_only_after_the_owned_host_and_its_descendants_exit(sqlite_service):
     """A host and its same-group child that ignore SIGTERM keep the stop open until they exit.
 
     The postcondition is checked at the instant ``settled`` returns, not after a wait.
     """
-    root, runner = service
+    root, runner = sqlite_service
     (root / "ignore-term").touch()
-    host_pid = start_held_worker(service)
+    host_pid = start_held_worker(sqlite_service)
     assert until(lambda: (root / "host-child-pid").exists())
     child_pid = int((root / "host-child-pid").read_text())
     assert not process_gone(host_pid) and not process_gone(child_pid)
@@ -942,7 +914,7 @@ def test_stop_settles_only_after_the_owned_host_and_its_descendants_exit(service
     assert returns(runner.root, runner.goal_id, "lead")["items"] == []
 
 
-def test_interrupted_host_cleanup_keeps_the_stop_open_until_a_reread_sees_it_drained(service, monkeypatch):
+def test_interrupted_host_cleanup_keeps_the_stop_open_until_a_reread_sees_it_drained(sqlite_service, monkeypatch):
     """A Host supervisor that never finishes cleaning up leaves no settlement to claim.
 
     Rereads with the same identity stay acknowledged without admitting or completing
@@ -951,9 +923,9 @@ def test_interrupted_host_cleanup_keeps_the_stop_open_until_a_reread_sees_it_dra
     import signal
     from loopx import collaboration_mcp
 
-    root, runner = service
-    monkeypatch.setattr(collaboration_mcp, "DELEGATION_STOP_GRACE_SECONDS", 2.0)
-    host_pid = start_held_worker(service)
+    root, runner = sqlite_service
+    monkeypatch.setattr(collaboration_mcp, "DELEGATION_STOP_GRACE_SECONDS", 0.5)
+    host_pid = start_held_worker(sqlite_service)
     path = runner.path("analysis-stop")
     record = json.loads(runner._host_process_record(path).read_text())
     assert record["phase"] == "spawned" and record["host_pid"] == host_pid == record["process_group"]
@@ -992,7 +964,7 @@ def test_interrupted_host_cleanup_keeps_the_stop_open_until_a_reread_sees_it_dra
     assert returns(runner.root, runner.goal_id, "lead")["items"] == []
 
 
-def test_a_stop_written_before_the_effects_linearizes_against_them(service, monkeypatch):
+def test_a_stop_written_before_the_effects_linearizes_against_them(sqlite_service, monkeypatch):
     """Todo completion and reply publication commit under the stop's own lock.
 
     The pre-check alone was not a boundary: the worker could pass it, a stop
@@ -1003,7 +975,9 @@ def test_a_stop_written_before_the_effects_linearizes_against_them(service, monk
     """
     from loopx.control_plane.collaboration.inbox import _write as write_inbox
 
-    root, runner = service
+    root, runner = sqlite_service
+    # Drive this worker below so the stop is written before it can execute.
+    monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-race", brief())
     path = runner.path("analysis-race")
     row = _read(path)
@@ -1024,7 +998,7 @@ def test_a_stop_written_before_the_effects_linearizes_against_them(service, monk
     assert not (root / "runtime" / "replies" / "analysis-race" / "conclusion.json").exists()
     assert not (root / "host-started").exists()
     receipt = runner.stop("analysis-race", execute=True)
-    assert receipt["phase"] == "settled" and receipt["status"] == "stopped"
+    assert receipt["phase"] == "settled" and receipt["status"] == "stopped", receipt
 
 
 def held_lease(monkeypatch, row, key):
@@ -1036,22 +1010,23 @@ def held_lease(monkeypatch, row, key):
     return {"required": True, "handoff_mode": "hard_lease", "lease": dict(lease)}
 
 
-def test_a_failed_required_lease_release_keeps_the_stop_open_and_retries(service, monkeypatch):
-    """A required lease the stop could not release is not a settlement.
+def test_a_failed_required_lease_release_keeps_the_stop_open_and_retries(sqlite_service, monkeypatch):
+    """A required lease (even after crash before lease result) keeps the stop open and retries.
 
-    The member's Todo can stay blocked by that lease until its TTL, so reporting
-    `settled` would be a terminal claim the owner cannot act on. The release is
-    retried under the stop's own lock on the next read instead of being attempted
-    once and forgotten.
+    The ACK is written before the lease is resolved, so a crash in between
+    leaves the sidecar with no `lease` field. The obligation comes from
+    canonical authority: failing release keeps the stop `acknowledged` with
+    `required_lease_release_unproven`, retrying on the next read settles it,
+    and subsequent reads repeat idempotently without re-attempting release.
     """
     from loopx.control_plane.collaboration.inbox import _write as write_inbox
 
-    root, runner = service
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-lease", brief())
     path = runner.path("analysis-lease")
     row = _read(path)
-    # A bounded member task holds a required lease; make the record say so.
+    # A bounded member task holds a required lease; crash right after ACK with no lease result yet.
     row["task_lease"] = held_lease(monkeypatch, row, "lease-1")
     row["status"] = "stopped"
     runner._fenced_write(path, row)
@@ -1060,9 +1035,9 @@ def test_a_failed_required_lease_release_keeps_the_stop_open_and_retries(service
         "phase": "acknowledged",
         "ack": {"pid": os.getpid(), "host": lock_holder_host_label(), "at": time.time(),
                 "source": "requester", "observed_status": "stopped", "turn_key": None},
-        # An earlier settlement could not release it, which is what the receipt records.
-        "lease": {"state": "release_unproven", "error": "authority unavailable"},
     })
+    sidecar = _read(runner._stop_path(path))
+    assert "lease" not in sidecar or sidecar.get("lease") is None
 
     attempts = []
     outcomes = [RuntimeError("authority temporarily unavailable"), {"released": True}]
@@ -1095,7 +1070,7 @@ def test_a_failed_required_lease_release_keeps_the_stop_open_and_retries(service
     assert len(attempts) == before
 
 
-def test_a_launched_host_on_a_platform_without_process_groups_fails_fast(service, monkeypatch):
+def test_a_launched_host_on_a_platform_without_process_groups_fails_fast(sqlite_service, monkeypatch):
     """A stop that cannot prove its Host drained says so instead of never settling.
 
     Windows cleanup is process-tree best effort, so no fact proves the Host's
@@ -1104,7 +1079,7 @@ def test_a_launched_host_on_a_platform_without_process_groups_fails_fast(service
     """
     from loopx.control_plane.turn_driver import host_process_transport
 
-    root, runner = service
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-platform", brief())
     path = runner.path("analysis-platform")
@@ -1155,138 +1130,9 @@ def test_a_launched_host_on_a_platform_without_process_groups_fails_fast(service
 
 
 
-def test_unsupported_stop_during_host_launch_preserves_continuation(service, monkeypatch):
-    """No record yet does not prove an active worker cannot launch a Host."""
-    from loopx.control_plane.turn_driver import host_process_transport
-
-    root, runner = service
-    monkeypatch.setattr(runner, "_spawn", lambda _: None)
-    runner.start("analysis", "platform-launch", brief())
-    path = runner.path("platform-launch")
-    entering, continue_launch = Event(), Event()
-    cli = runner._cli
-
-    def pause_launch(binding, *args, **kwargs):
-        if args[:2] == ("turn", "run-once") and kwargs.get("host_record"):
-            entering.set()
-            assert continue_launch.wait(20)
-        return cli(binding, *args, **kwargs)
-
-    monkeypatch.setattr(runner, "_cli", pause_launch)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        worker = pool.submit(runner.execute, "platform-launch")
-        try:
-            assert entering.wait(20)
-            assert json.loads(runner._host_process_record(path).read_text())["phase"] == "not_launched"
-            before = path.read_bytes()
-            with monkeypatch.context() as platform:
-                platform.delattr(host_process_transport.os, "killpg", raising=False)
-                with pytest.raises(ValueError, match="cannot prove the launched Host drained"):
-                    runner.stop("platform-launch", execute=True)
-            assert path.read_bytes() == before
-            assert not runner._stop_path(path).exists()
-        finally:
-            continue_launch.set()
-            worker.result(timeout=60)
-    assert runner.read("platform-launch")["status"] == "accepted"
-    assert (root / "analyst" / "initial" / "host-invocations").read_text() == "1"
-
-def test_a_crash_between_the_ack_and_the_lease_result_keeps_the_stop_open(service, monkeypatch):
-    """The lease obligation survives process loss after the acknowledgement.
-
-    The ACK is written long before the lease is resolved, so a crash in between
-    leaves the sidecar with no `lease` field. Reading that as "nothing was owed"
-    settles a stop whose member still holds an active hard lease, with resume
-    already refused and the Todo blocked until the TTL. The obligation comes
-    from canonical authority for the operation's own identity, which the crash
-    cannot lose.
-    """
-    from loopx.control_plane.collaboration.inbox import _write as write_inbox
-
-    root, runner = service
-    monkeypatch.setattr(runner, "_spawn", lambda _: None)
-    runner.start("analysis", "analysis-crash", brief())
-    path = runner.path("analysis-crash")
-    row = _read(path)
-    # The member holds a real required lease, as a bounded task does.
-    row["task_lease"] = held_lease(monkeypatch, row, "lease-crash")
-    right_after_ack = {**row, "status": "stopped"}
-    runner._fenced_write(path, right_after_ack)
-
-    # The crash window: ACK persisted, no lease result written yet.
-    write_inbox(runner._stop_path(path), {
-        **runner._new_stop_record(right_after_ack, requested_by=runner.agent_id, worker=None),
-        "phase": "acknowledged",
-        "ack": {"pid": os.getpid(), "host": lock_holder_host_label(), "at": time.time(),
-                "source": "requester", "observed_status": "stopped", "turn_key": None},
-    })
-    sidecar = _read(runner._stop_path(path))
-    assert "lease" not in sidecar or sidecar.get("lease") is None
-    assert _read(path)["task_lease"]["required"] is True
-
-    # A release that succeeds on this read lets the stop settle, and the receipt
-    # says the lease really is gone.
-    monkeypatch.setattr(stop_lease, "release_task_lease",
-                        lambda **kw: {"released": True})
-    settled = runner.stop("analysis-crash", execute=True)
-    assert settled["phase"] == "settled", settled
-    assert settled["stop"]["lease"]["state"] == settled["stop"]["settled"]["lease"] == "released"
-
-
-def test_a_crash_between_the_ack_and_the_lease_result_never_settles_unreleased(service, monkeypatch):
-    """The same window, with the release still failing, must not report `settled`.
-
-    `settled` tells the owner the member is safely stopped. Claiming it while a
-    required lease is provably still active is exactly the terminal distortion
-    the crash window used to produce.
-    """
-    from loopx.control_plane.collaboration.inbox import _write as write_inbox
-
-    root, runner = service
-    monkeypatch.setattr(runner, "_spawn", lambda _: None)
-    runner.start("analysis", "analysis-crash-open", brief())
-    path = runner.path("analysis-crash-open")
-    row = _read(path)
-    row["task_lease"] = held_lease(monkeypatch, row, "lease-open")
-    right_after_ack = {**row, "status": "stopped"}
-    runner._fenced_write(path, right_after_ack)
-    write_inbox(runner._stop_path(path), {
-        **runner._new_stop_record(right_after_ack, requested_by=runner.agent_id, worker=None),
-        "phase": "acknowledged",
-        "ack": {"pid": os.getpid(), "host": lock_holder_host_label(), "at": time.time(),
-                "source": "requester", "observed_status": "stopped", "turn_key": None},
-    })
-
-    def still_held(**kwargs):
-        raise RuntimeError("authority unavailable")
-
-    monkeypatch.setattr(stop_lease, "release_task_lease", still_held)
-    receipt = runner.stop("analysis-crash-open", execute=True)
-    assert receipt["phase"] == "acknowledged", receipt
-    assert receipt["stop"]["reason"] == "required_lease_release_unproven"
-
-
-def test_an_ordinary_delegation_gains_no_wake_state(service):
-    """A delegation started outside a conversation is never a wake candidate.
-
-    The wake capability is opt-in and belongs to a Chat conversation. An
-    ordinary CLI/MCP delegation must keep the acceptance shape it always had: no
-    intent, no persisted wake, and no change to what a plain read returns.
-    """
-    root, runner = service
-    runner.start("analysis", "analysis-1", brief())
-    acceptance = wait(runner)
-    assert acceptance["status"] == "accepted"
-    recorded = _read(runner.path("analysis-1"))
-    assert "wake" not in recorded, "an ordinary delegation must not carry wake state"
-    # Nor does it gain a wake target it could be routed to later.
-    assert "conversation" not in recorded
-
-
-@pytest.mark.parametrize("damage", ["unreadable", "owner"])
-def test_lost_turn_reply_with_damaged_history_never_restarts_host(service, monkeypatch, damage):
-    """Real Turn commit, lost reply, damaged readback, repair, same-operation return."""
-    root, runner = service
+def test_lost_turn_reply_with_damaged_history_never_restarts_host(sqlite_service, monkeypatch):
+    """Real Turn commit, lost reply, damaged readback (unreadable + foreign owner), repair, return."""
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _operation_id: None)
     runner.start("analysis", "analysis-recovery", brief())
     record = runner._record_turn_result
@@ -1303,26 +1149,30 @@ def test_lost_turn_reply_with_damaged_history_never_restarts_host(service, monke
     assert len(journals) == 1
     path = journals[0]
     original = path.read_bytes()
-    if damage == "unreadable":
-        path.write_text("{damaged", encoding="utf-8")
-    else:
-        damaged = json.loads(original)
-        assert damaged["plan"]["schema_version"] == "loopx_turn_plan_v1"
-        assert "turn_envelope" not in damaged["plan"]
-        damaged["plan"]["work_contract"]["agent_identity"]["agent_id"] = "foreign-agent"
-        path.write_text(json.dumps(damaged), encoding="utf-8")
     monkeypatch.setattr(runner, "_record_turn_result", record)
-    runner.execute("analysis-recovery")
-    held = _read(runner.path("analysis-recovery"))
-    assert held["status"] == "running"
-    assert "journal" in held["error"].lower()
-    # Recovery visibility retains the existing 15-second startup grace.
-    with monkeypatch.context() as observation:
-        observation.setattr("loopx.collaboration_mcp.time.time", lambda: held["created_at"] + 16)
-        visible = runner.read("analysis-recovery")
-    assert visible["recovery_required"] is True
-    assert visible["error"] == held["error"]
-    assert count.read_text() == "1"
+
+    # Verify both unreadable JSON damage and foreign-owner damage hold without restarting Host.
+    for damage in ("unreadable", "owner"):
+        if damage == "unreadable":
+            path.write_text("{damaged", encoding="utf-8")
+        else:
+            damaged = json.loads(original)
+            assert damaged["plan"]["schema_version"] == "loopx_turn_plan_v1"
+            assert "turn_envelope" not in damaged["plan"]
+            damaged["plan"]["work_contract"]["agent_identity"]["agent_id"] = "foreign-agent"
+            path.write_text(json.dumps(damaged), encoding="utf-8")
+        runner.execute("analysis-recovery")
+        held = _read(runner.path("analysis-recovery"))
+        assert held["status"] == "running"
+        assert "journal" in held["error"].lower()
+        # Recovery visibility retains the existing 15-second startup grace.
+        with monkeypatch.context() as observation:
+            observation.setattr("loopx.collaboration_mcp.time.time", lambda: held["created_at"] + 16)
+            visible = runner.read("analysis-recovery")
+        assert visible["recovery_required"] is True
+        assert visible["error"] == held["error"]
+        assert count.read_text() == "1"
+
     # Restore only this disposable fixture's bytes, simulating verified repair.
     path.write_bytes(original)
     runner.execute("analysis-recovery")

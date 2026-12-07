@@ -825,6 +825,18 @@ def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
     assert "signal_scope" not in snap
     assert snap["repository_snapshot"]["items"] == [{"number": 11}, {"number": 12}]
 
+    original_snapshot = snap_path.read_bytes()
+
+    def unreadable_inbox(*_args, **_kwargs):
+        raise OSError("fixture read failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("loopx.control_plane.collaboration.inbox.pending", unreadable_inbox)
+        with pytest.raises(RuntimeError, match="inbox signal temporarily unavailable"):
+            monitor._collect_signal_monitor(actor, {}, todo)
+        assert snap_path.read_bytes() == original_snapshot
+        assert todo_read_count == 0
+
     saved_scope = write_steward_monitor_scope(
         controller.coordination_runtime_root, "steward-agent-b2", "repo-prs",
         {"schema_version": "steward_signal_monitor_scope_v0"},
@@ -1811,3 +1823,126 @@ def test_registry_goal_witness_cache_reuses_snapshot_across_four_bindings(
     steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
     assert len(reg_read_bytes) == 1
     assert load_calls[before_idle:] == [corrupt_sids[2]]
+
+
+def test_per_task_witness_backoff_invalidated_by_sqlite_cadence_and_snapshot_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loopx.capabilities.native_chat import steward_reports as reports_mod
+    from loopx.capabilities.native_chat import steward_turn as turn_mod
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(steward_monitor_pump.time, "monotonic", lambda: clock["now"])
+
+    bindings = _StubBindings(tmp_path / "bindings.json", bindings_rows=[])
+    ctrl = _StubController(tmp_path, bindings=bindings)
+    store = ctrl.store
+    monkeypatch.setattr(store, "list_sessions", lambda: [])
+
+    gid = "steward-agent-b-task"
+    created = store.create_session(
+        goal_id=gid, agent_id="steward", adapter_kind="codex-app-server",
+        upstream_thread_id="th-per-task",
+    )
+    sid = str(created["session_id"])
+    bindings.bindings_rows = [{
+        "binding_id": "b-task",
+        "enabled": True,
+        "managed_actor": {"goal_id": gid, "agent_id": "steward", "session_id": sid},
+    }]
+    _write_test_registry_envelope(ctrl.registry_path, [{"id": gid, "description": "task-v1"}])
+
+    coord_root = ctrl.coordination_runtime_root
+    goal_sha = hashlib.sha256(gid.encode("utf-8")).hexdigest()
+    sqlite_v0 = coord_root / "authority" / "sqlite-v0" / f"authority-{goal_sha}.sqlite"
+    cadence_path = coord_root / "goals" / gid / "periodic_reports" / "cadence.json"
+    mon_dir = coord_root / "steward-monitors" / gid
+    snap_a = mon_dir / "todo-a.latest.json"
+    snap_b = mon_dir / "todo-b.latest.json"
+    scope_a = mon_dir / "scopes" / "steward-pr-a.json"
+    for p, text in [
+        (sqlite_v0, "sqlite-v1"),
+        (cadence_path, "{}"),
+        (snap_a, '{"v":1}'),
+        (snap_b, '{"v":1}'),
+        (scope_a, '{"v":1}'),
+    ]:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    monkeypatch.setattr(
+        steward_monitor_pump,
+        "native_goal_periodic_report_config",
+        lambda _c, _g: {"enabled": True, "profile_preset": "portfolio-progress"},
+    )
+    todo_a: StewardTodoRecord = {
+        "todo_id": "todo-a", "task_class": "continuous_monitor", "status": "open",
+        "target_key": "steward-pr-a", "next_due_at": "2020-01-01T00:00:00Z",
+    }
+    todo_b: StewardTodoRecord = {
+        "todo_id": "todo-b", "task_class": "continuous_monitor", "status": "open",
+        "target_key": "steward-pr-b", "next_due_at": "2020-01-01T00:00:00Z",
+    }
+    monkeypatch.setattr(StewardMonitor, "todos", lambda _s, _a: [todo_a, todo_b])
+    monkeypatch.setattr(StewardMonitor, "due_monitors", lambda _s, _a, *, todos=None: [todo_a, todo_b])
+    monkeypatch.setattr(StewardMonitor, "runnable_advancement_todos", lambda _s, _a, *, todos=None: [])
+
+    report_calls: list[float] = []
+    submitted: list[str] = []
+
+    class FakeReports:
+        def __init__(self, _ctrl: object) -> None:
+            pass
+
+        def frontier(self, _binding: Mapping[str, object]) -> tuple[dict[str, object] | None, bool]:
+            report_calls.append(clock["now"])
+            raise RuntimeError("report-unavailable")
+
+    orig_bg_sid = turn_mod.StewardTurnHost.background_session_id
+
+    class FakeTurnHost:
+        background_session_id = staticmethod(orig_bg_sid)
+
+        def __init__(self, _ctrl: object) -> None:
+            pass
+
+        def submit(self, _bid: str, **kw: object) -> tuple[dict[str, object], bool]:
+            tid = str(kw.get("todo_id") or "")
+            submitted.append(tid)
+            if tid == "todo-a":
+                raise RuntimeError("monitor-a-unavailable")
+            return {"turn_id": f"turn-{tid}", "status": "queued"}, False
+
+    monkeypatch.setattr(reports_mod, "StewardReports", FakeReports)
+    monkeypatch.setattr(turn_mod, "StewardTurnHost", FakeTurnHost)
+
+    # t=1000, 1061, 1182: 3 consecutive failures move report & todo-a to 240s backoff (until t=1422).
+    steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
+    clock["now"] = 1061.0
+    steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
+    clock["now"] = 1182.0
+    steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
+    assert report_calls == [1000.0, 1061.0, 1182.0]
+    assert submitted == ["todo-a", "todo-b", "todo-a", "todo-b", "todo-a", "todo-b"]
+
+    # t=1243 (inside 240s task backoff, past 60s outer binding throttle): mutating todo-b wakes neither report nor todo-a.
+    snap_b.write_text('{"v":2}', encoding="utf-8")
+    clock["now"] = 1243.0
+    steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
+    assert report_calls == [1000.0, 1061.0, 1182.0]
+    assert submitted == ["todo-a", "todo-b", "todo-a", "todo-b", "todo-a", "todo-b", "todo-b"]
+
+    # t=1304 (still inside report's 1422 backoff): mutating snap_a wakes ONLY todo-a, leaving report backed off.
+    snap_a.write_text('{"v":2}', encoding="utf-8")
+    clock["now"] = 1304.0
+    steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
+    assert report_calls == [1000.0, 1061.0, 1182.0]
+    assert submitted[-2:] == ["todo-a", "todo-b"]
+
+    # t=1365 (still inside 1422 backoff): cadence.json wakes report; sqlite_v0 wakes todo-a.
+    cadence_path.write_text('{"window":{"id":1}}', encoding="utf-8")
+    sqlite_v0.write_text("sqlite-v2", encoding="utf-8")
+    clock["now"] = 1365.0
+    steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
+    assert report_calls == [1000.0, 1061.0, 1182.0, 1365.0]
+    assert submitted[-2:] == ["todo-a", "todo-b"]

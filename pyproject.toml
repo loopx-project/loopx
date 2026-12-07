@@ -4,16 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopx"
-version = "2.4.1"
-description = "A Loop Engineering control plane for long-running agent goals (requires Node.js 22.22.3+)."
+version = "2.4.2"
+description = "A Loop Engineering control plane for long-running agent goals (requires Node.js 24.21.0+)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "LICENSE-MIT"]
 authors = [{ name = "LoopX contributors" }]
 # Windows does not supply the IANA database used by zoneinfo for schedules.
-# The TypeScript control plane also needs system Node.js >= 22.22.3
-# (MINIMUM_NODE_VERSION); pip cannot install it.
+# The TypeScript control plane and OAR runtime require system Node.js >= 24.21.0
+# (MINIMUM_NODE_VERSION); pip cannot install Node.js.
 dependencies = ["tzdata; sys_platform == 'win32'"]
 
 [project.urls]
@@ -47,6 +47,7 @@ test-core = [
   "pytest>=9.0.3,<10",
 ]
 test = [
+  "markdown-it-py>=3,<5",
   "hypothesis==6.142.4",
   "tiktoken==0.12.0",
   "distlib>=0.3.9,<1; sys_platform == 'win32'",
@@ -75,6 +76,7 @@ loopx-openviking-semantic-preference = "loopx.extensions.openviking_semantic_pre
 
 [tool.setuptools.packages.find]
 include = ["loopx*"]
+exclude = ["loopx.control_plane.oar.node_modules*"]
 
 [tool.setuptools.exclude-package-data]
 "loopx.semantics" = ["project_registry_io_manifest_v1.json"]
@@ -82,7 +84,11 @@ include = ["loopx*"]
 [tool.setuptools.package-data]
 "loopx" = ["web/chat/*.html", "web/chat/*.json", "web/chat/assets/*", "web/chat/manifest.webmanifest", "web/chat/pwa/*"]
 "loopx.cli_commands" = ["public_default_contract.json"]
-"loopx.control_plane" = ["*.json", "*.ts", "hosts/*.ts", "presentation/*.ts"]
+"loopx.control_plane" = [
+  "*.json", "*.ts", "hosts/*.ts", "presentation/*.ts", "measure-worker.cjs",
+  "meter_assets/LICENSE", "meter_assets/data/Unicode-LICENSE.txt", "meter_assets/cjs/package.json",
+  "meter_assets/cjs/*.js", "meter_assets/cjs/*/*.js", "meter_assets/cjs/_virtual/_rolldown/*.js",
+]
 "loopx.semantics" = ["*.json"]
 "loopx.control_plane.agents" = ["*.ts"]
 "loopx.control_plane.capabilities" = ["*.ts"]
@@ -90,6 +96,7 @@ include = ["loopx*"]
 "loopx.control_plane.coordination" = ["*.ts", "*.json"]
 "loopx.control_plane.goals" = ["*.ts"]
 "loopx.control_plane.goals.goal_frontier" = ["*.ts"]
+"loopx.control_plane.oar" = ["*.ts", "npm-runtime-manifest.json"]
 "loopx.control_plane.quota" = ["*.ts"]
 "loopx.control_plane.runtime" = ["*.ts"]
 "loopx.control_plane.scheduler" = ["*.ts"]
@@ -169,6 +176,9 @@ include = ["loopx*"]
 ]
 "share/loopx/skills/loopx-pr-review/agents" = [
   "skills/loopx-pr-review/agents/openai.yaml",
+]
+"share/loopx/skills/loopx-pr-review/references" = [
+  "skills/loopx-pr-review/references/adversarial-review-lenses.md",
 ]
 "share/loopx/skills/loopx-doc-registry" = [
   "skills/loopx-doc-registry/SKILL.md",

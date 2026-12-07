@@ -761,13 +761,13 @@ def read_inbox(
         child_result["acknowledge_command"] = render_host_cli_command(command)
 
     if not snapshot.get("completed"):
-        work = receiver_work_observations(root, registry, result["items"])
         # Input hashing remains outside Goal lifetime admission.
         for item in result["items"]:
             if item.get("brief"):
                 item["input_readiness"] = _input_readiness_for_goal(
                     registry, goal_id, observed_goal, item["brief"], workspace=workspace,
                 )
+        work = receiver_work_observations(root, registry, result["items"])
         with collaboration_goal_scope(
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
         ) as goal_scope:
@@ -810,7 +810,7 @@ def read_inbox(
                 peer_result["read_token"] = read_token
                 command.extend(["--read-token", read_token])
             peer_result["acknowledge_command"] = render_host_cli_command(command)
-    if request_id is None and not native_continuation and not outgoing_continuation:
+    if request_id is None and not native_continuation and not outgoing_continuation and not snapshot.get("peer_return_continuation"):
         result["unfinished_delegations"] = final["context"]["unfinished_delegations"]
     result["followthrough"] = (
         "Use each request's receiver_followthrough to reconcile it with actual Core work. "
@@ -835,6 +835,11 @@ def read_inbox(
                 " Peer conclusions stay pending after this read. In a bound work Turn, use "
                 "read_peer_returns and then consume_peer_result with each evaluated result's read_token."
             )
+    if result.get("peer_returns", {}).get("next_cursor"):
+        result["followthrough"] += (
+            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read in this Turn "
+            "to review later peer results."
+        )
     if result.get("native_child_results", {}).get("items"):
         result["followthrough"] += (
             " For each native_child_result, inspect the result and its evidence, then run native-child "

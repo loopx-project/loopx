@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { renamedPath } from './config.js';
 
 /** Only the channel can attach these to an input; JSON sent to the public turns endpoint cannot. */
 export const routerSignalKeys = Symbol('Router signal keys');
@@ -9,8 +10,14 @@ export const routerSignalKeys = Symbol('Router signal keys');
 type DeliveryState = 'queued' | 'started' | 'withdrawn';
 const interruptedTurn = "(type='turn.error' OR (type='turn.done' AND json_extract(data,'$.stopReason')='cancelled'))";
 const unsettledReceipt = "state='started' AND todo_id IS NULL AND todo_withdrawn=0";
-const routedSignal = "json_extract(disposition,'$.outcome') IN ('router','delivered')";
-const holdSignal = "'$.outcome','unconfirmed','$.reason','router-turn-interrupted','$.pending',json('false')";
+const workerIn = (state: 'queued' | 'unconfirmed') => `EXISTS (SELECT 1 FROM json_each(disposition,'$.workerStates') w WHERE json_extract(w.value,'$.state')='${state}')`;
+const workerQueued = workerIn('queued');
+const workerHeld = workerIn('unconfirmed');
+const workerPending = `json(CASE WHEN ${workerQueued} THEN 'true' ELSE 'false' END)`;
+const routedSignal = `(json_extract(disposition,'$.outcome') IN ('router','delivered','queued') OR ${workerHeld})`;
+const holdSignal = `'$.outcome','unconfirmed','$.reason','router-turn-interrupted','$.pending',${workerPending}`;
+const withdrawnOutcome = `CASE WHEN ${workerHeld} THEN 'unconfirmed' WHEN json_array_length(disposition,'$.deliveries') > 0 THEN 'delivered'
+  WHEN ${workerQueued} THEN 'queued' ELSE 'withdrawn' END`;
 
 interface RouterIntake {
   scope: string;
@@ -34,11 +41,15 @@ export function routerSourceRef(key: string): string {
 
 // Kept beside the collector cursor, independently of a restored hub database. The empty marker
 // means an attempt may have begun; only the receiver can prove the turn or its business result.
-const witnessDir = (directory: string) => join(directory, '.loochat', 'router-receipts');
+const witnessDir = (directory: string) => renamedPath(join(directory, '.loopx-workbench', 'router-receipts'), join(directory, '.loochat', 'router-receipts'));
 
 export function routerAttemptExists(directory: string, key: string): boolean {
-  try { lstatSync(join(witnessDir(directory), routerSourceRef(key))); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+  const ref = routerSourceRef(key);
+  for (const dir of [join(directory, '.loopx-workbench', 'router-receipts'), join(directory, '.loochat', 'router-receipts')]) {
+    try { lstatSync(join(dir, ref)); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+  return false;
 }
 
 function syncDirectory(path: string): void {
@@ -49,7 +60,8 @@ function syncDirectory(path: string): void {
 
 function witnessAttempts(directory: string, keys: readonly string[], withdrawing = false): void {
   const root = witnessDir(directory);
-  for (const [parent, child] of [[directory, join(directory, '.loochat')], [join(directory, '.loochat'), root]]) {
+  const metaDir = dirname(root);
+  for (const [parent, child] of [[directory, metaDir], [metaDir, root]]) {
     try { mkdirSync(child, { mode: 0o700 }); syncDirectory(parent); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !lstatSync(child).isDirectory()) throw error;
@@ -102,7 +114,7 @@ export class RouterSignalReceipts {
       VALUES (?, ?, ?, ?) ON CONFLICT(signal_key) DO UPDATE SET turn_id=excluded.turn_id, state=excluded.state
       WHERE router_signal_receipts.state='queued' AND router_signal_receipts.thread_id=excluded.thread_id`);
     const checkpoint = this.db.prepare(`UPDATE signals SET router_intake=json_set(router_intake,'$.threadId',?,'$.turnId',?),
-      disposition=json_set(disposition,'$.pending',json(?)) WHERE key=?`);
+      disposition=json_set(disposition,'$.pending',json(CASE WHEN ${workerQueued} THEN 'true' ELSE ? END)) WHERE key=?`);
     for (const key of keys) {
       if (!bind.run(key, threadId, turnId, state).changes) throw new RouterSignalConflict(key);
       checkpoint.run(threadId, turnId, state === 'queued' ? 'true' : 'false', key);
@@ -123,7 +135,8 @@ export class RouterSignalReceipts {
     const withdrawn = keys.filter(key => cancel.run(key, threadId, queueId ?? null, queueId ?? null).changes);
     if (withdrawn.length) {
       witnessAttempts(directory, withdrawn, true);
-      const archive = this.db.prepare("UPDATE signals SET disposition=json_set(disposition,'$.outcome','withdrawn','$.pending',json('false'),'$.threadId',?) WHERE key=?");
+      const archive = this.db.prepare(`UPDATE signals SET disposition=json_set(json_remove(disposition,'$.reason'),
+        '$.outcome',${withdrawnOutcome},'$.pending',${workerPending},'$.threadId',COALESCE(json_extract(disposition,'$.deliveries[0].threadId'),?)) WHERE key=?`);
       for (const key of withdrawn) archive.run(threadId, key);
     }
   }
@@ -177,8 +190,9 @@ export class RouterSignalReceipts {
 
   withdrewProposal(todoId: string): void {
     const changed = this.db.prepare('UPDATE router_signal_receipts SET todo_withdrawn=1 WHERE todo_id=?').run(todoId);
-    if (changed.changes) this.db.prepare(`UPDATE signals SET disposition=json_set(disposition,'$.outcome','withdrawn',
-      '$.reason','original-proposal-withdrawn','$.pending',json('false'))
+    if (changed.changes) this.db.prepare(`UPDATE signals SET disposition=json_set(
+      CASE WHEN ${workerHeld} THEN json_remove(disposition,'$.reason') ELSE json_set(disposition,'$.reason','original-proposal-withdrawn') END,
+      '$.outcome',${withdrawnOutcome},'$.pending',${workerPending})
       WHERE key IN (SELECT signal_key FROM router_signal_receipts WHERE todo_id=?)`).run(todoId);
   }
 

@@ -529,6 +529,25 @@ test('surface() aggregates actionable Core TypedActions into needsYou and fails 
               context: { kind: 'goal', goal_id: 'goal-alpha' },
               normalized_parameters: {},
             },
+            {
+              proposal_id: 'proposal-expired-context',
+              action_kind: 'todo.create',
+              summary: 'Ancient expired proposal',
+              status: 'preview_ready',
+              context: { kind: 'manager', goal_id: 'goal-alpha', expires_at: '2020-01-01T00:00:00Z' },
+              normalized_parameters: { goal_id: 'goal-alpha', text: 'Expired' },
+              created_at: '2020-01-01T00:00:00Z',
+            },
+            {
+              proposal_id: 'proposal-monitor-superseded',
+              action_kind: 'monitor.update',
+              summary: 'Superseded monitor edit',
+              status: 'stale',
+              stale: { reason: 'target_todo_updated', todo_id: 'todo_123' },
+              context: { kind: 'manager', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha', todo_id: 'todo_123', operation: 'edit' },
+              created_at: '2026-11-30T18:28:39Z',
+            },
           ],
         }),
       );
@@ -576,6 +595,17 @@ test('surface() aggregates actionable Core TypedActions into needsYou and fails 
     assert.equal(mergeCard.actionKind, 'pr.merge');
     assert.equal(mergeCard.riskLevel, 'high');
     assert.equal(mergeCard.goalId, 'goal-alpha');
+    assert.equal(mergeCard.contextKind, 'goal');
+    assert.equal(
+      coreCards.some((c: { proposalId: string }) => c.proposalId === 'proposal-expired-context'),
+      false,
+      'expired proposals (context.expires_at <= now) must be auto-filtered',
+    );
+    assert.equal(
+      coreCards.some((c: { proposalId: string }) => c.proposalId === 'proposal-monitor-superseded'),
+      false,
+      'monitor.update proposals invalidated by target_todo_updated must be auto-filtered',
+    );
     assert.equal(mergeCard.parameters.pr_number, 9401);
     assert.equal(mergeCard.parameters.api_key, undefined, 'sensitive parameter keys must be stripped');
     assert.equal(mergeCard.parameters.auth_token, undefined, 'sensitive parameter keys must be stripped');

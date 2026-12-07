@@ -8,8 +8,9 @@ DASHBOARD_DIR="$(cd "${DESKTOP_DIR}/../../presentation/dashboard" && pwd)"
 
 node_is_supported() {
   "$1" -e '
+if (!/^\d+\.\d+\.\d+$/.test(process.versions.node)) process.exit(1);
 const [major, minor] = process.versions.node.split(".").map(Number);
-const supported = (major === 20 && minor >= 19) || (major === 22 && minor >= 12) || major > 22;
+const supported = (major === 24 && minor >= 21) || major > 24;
 process.exit(supported ? 0 : 1);
 ' 2>/dev/null
 }
@@ -35,7 +36,7 @@ select_node_runtime() {
     fi
   done
 
-  echo "LoopX desktop build requires Node.js 20.19+ or 22.12+." >&2
+  echo "LoopX desktop build requires Node.js 24.21.0+." >&2
   return 1
 }
 

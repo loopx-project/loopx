@@ -2,10 +2,10 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, api, launchBrowser, startNewThread } from '../harness.mjs';
 
 let daemon, browser;
-const shots = process.env.LOOCHAT_E2E_SHOTS_DIR;
+const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR;
 
 before(async () => {
   daemon = await startDaemon();
@@ -43,7 +43,7 @@ for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark'])
       };
       const newThread = async () => {
         await sidebar();
-        await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+        await startNewThread(page);
         await page.locator('.composer .composer-context').waitFor();
       };
       const steward = async () => {

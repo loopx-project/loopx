@@ -52,7 +52,6 @@ from .control_plane.quota.scheduler_ack import (
 )
 from .control_plane.quota.settlement import (
     attach_auxiliary_monitor_settlement_resume,
-    read_heartbeat_settlement as read_heartbeat_settlement,
     read_quota_spend_precheck,
     settlement_result_payload,
 )

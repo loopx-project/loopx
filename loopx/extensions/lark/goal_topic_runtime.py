@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
 import re
 import subprocess
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,9 +16,11 @@ from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 from ...chat_manager import MANAGER_AGENT_OBJECTIVE
 from ...control_plane.collaboration import conversation_reply_context
+from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
 from .manager_routing import (
-    has_manager_binding,
+    canonical_topic_event as _canonical_topic_event,
+    group_peer_worker_identities as _group_peer_worker_identities,
     invalid_manager_authority_result,
     manager_session_requires_executor_rebind,
     manager_turn_executor,
@@ -33,17 +34,25 @@ from ..external_connector_runtime import (
     build_external_event_response_receipt,
     decide_external_event_ack,
 )
+from .bot_loop_guard import (
+    bot_loop_recipient_key as _bot_loop_recipient_key,
+    evaluate_lark_bot_loop_guard as _evaluate_lark_bot_loop_guard,
+    gate_worker_bot_loop_ingress as _gate_worker_bot_loop_ingress,
+    sync_bot_loop_inbox_markers as _sync_bot_loop_inbox_markers,
+)
 from .event_collector_runtime import EVENT_DIAGNOSTIC_PREFIX, EVENT_READY_PREFIX
 from .event_inbox import (
     LarkTopicInput,
     acknowledge_lark_event_inbox,
+    existing_lark_event_inbox_bot_loop_guard,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
+    is_lark_event_inbox_processed,
+    promote_lark_event_inbox_co_addressed_item,
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN as MESSAGE_ID_PATTERN
 from .goal_channel_contracts import (
     LarkTopicEventDecisionReason,
-    bindings_for_goal,
     normalize_lark_topic_event_rejection_reason,
 )
 from .goal_channel_targets import goal_channel_target_for_name
@@ -57,6 +66,19 @@ from .goal_topic_dispatch import (
     profile_can_reserve_mention_worker,
     topic_inbox_key,
     topic_intake_route,
+)
+from .goal_topic_profile import (
+    _active_group_profile_configs as _active_group_profile_configs,
+    _active_profile_configs as _active_profile_configs,
+    _as_mapping,
+    _native_profile_event,
+    _profile_event_route,
+    _str_field,
+    _target_for_profile_chat as _target_for_profile_chat,
+    completed_worker_co_addressed as _completed_worker_co_addressed,
+    load_source_handling as _load_source_handling,
+    record_source_assignment as _record_source_assignment,
+    record_source_completion as _record_source_completion,
 )
 from .goal_topic_routing import IngressMode
 from .inbox_reply import CommandRunner, reply_lark_event_inbox
@@ -139,7 +161,7 @@ _EVENT_PROJECTION = (
     "sender_id:(.sender_id.open_id? // .sender_id // .sender.id // .sender.sender_id.open_id? // .sender.sender_id "
     "// .event.sender.sender_id.open_id? // .event.sender.sender_id // .event.sender.id),"
     "sender_type:(.sender_type // .sender.sender_type // .event.sender.sender_type),"
-    "chat_id:(.chat_id // .message.chat_id // .event.message.chat_id),chat_type:(.chat_type // .message.chat_type // .event.message.chat_type),"
+    "chat_id:(.chat_id // .message.chat_id // .event.message.chat_id),chat_type:(.chat_type // .message.chat_type // .event.message.chat_type),chat_mode:(.chat_mode // .message.chat_mode // .event.message.chat_mode),"
     "message_type:(.message_type // .msg_type // .message.message_type // .event.message.message_type),"
     "root_id:(.root_id // .message.root_id // .event.message.root_id),"
     "parent_id:(.parent_id // .reply_to // .message.parent_id // .message.reply_to "
@@ -151,16 +173,8 @@ _EVENT_PROJECTION = (
 _EVENT_EXIT_REASON = re.compile(r"\(reason: (limit|timeout|signal)\)$")
 
 
-def _as_mapping(value: object) -> Mapping[str, object]:
-    return value if isinstance(value, Mapping) else {}
-
-
 def _as_dict(value: object) -> dict[str, object]:
     return {str(k): v for k, v in value.items()} if isinstance(value, Mapping) else {}
-
-
-def _str_field(mapping: Mapping[str, object], key: str, default: str = "") -> str:
-    return str(mapping.get(key) or default)
 
 
 def _int_field(mapping: Mapping[str, object], key: str, default: int = 0) -> int:
@@ -181,17 +195,6 @@ def _dict_list(value: object) -> list[dict[str, object]]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         return []
     return [_as_dict(item) for item in value if isinstance(item, Mapping)]
-
-
-def _iter_enabled_bindings(
-    binding_payloads: Mapping[str, object],
-) -> Iterator[tuple[str, Mapping[str, object], Mapping[str, object]]]:
-    for goal_id, payload in binding_payloads.items():
-        if not isinstance(payload, Mapping):
-            continue
-        for binding in bindings_for_goal(payload, str(goal_id)):
-            if binding.get("enabled") is True:
-                yield str(goal_id), payload, binding
 
 
 def _event_consume_args(
@@ -227,63 +230,6 @@ def _persist_delivery(path: Path, state: dict[str, object], **updates: object) -
     _write_manager_delivery(path, state)
 
 
-def _active_group_profile_configs(snapshot: Mapping[str, object]) -> dict[str, dict[str, str]]:
-    target_payload = _as_mapping(snapshot.get("target_payload"))
-    binding_payloads = _as_mapping(snapshot.get("binding_payloads"))
-    profiles: dict[str, dict[str, str]] = {}
-    for _goal_id, _payload, binding in _iter_enabled_bindings(binding_payloads):
-        target = goal_channel_target_for_name(target_payload, _str_field(binding, "target_ref"))
-        if target is None or target.get("enabled") is not True:
-            continue
-        identity = _as_mapping(target.get("identity"))
-        profile = _str_field(identity, "sender_profile").strip()
-        if profile:
-            profiles.setdefault(
-                profile,
-                {
-                    "cli_bin": _str_field(identity, "cli_bin", "lark-cli"),
-                    "bot_app_id": _str_field(identity, "bot_app_id"),
-                },
-            )
-    return profiles
-
-
-def _active_profile_configs(snapshot: Mapping[str, object]) -> dict[str, dict[str, str]]:
-    from .conversation_identity import identity_ref
-
-    profiles = _active_group_profile_configs(snapshot)
-    for profile, raw_config in _as_mapping(snapshot.get("private_profiles")).items():
-        config = dict(raw_config) if isinstance(raw_config, Mapping) else {}
-        if profile in profiles:
-            stored_app_id = profiles[profile].get("bot_app_id")
-            app_id = stored_app_id or config.get("bot_app_id")
-            if (config.get("audience", "owner") != "owner" or not app_id
-                    or identity_ref(str(app_id)) != config.get("provider_ref")):
-                raise ValueError("shared listener requires the same verified App and separate audiences")
-            profiles[str(profile)] = {**profiles[profile], **config}
-            if not stored_app_id:
-                # Keep the pre-upgrade group lease until its original owner
-                # exits. Verified private discovery supplies identity, not a
-                # reason to start a second consumer under a new App key.
-                profiles[str(profile)]["consumer_ref"] = hashlib.sha256(str(profile).encode("utf-8")).hexdigest()[:32]
-        else:
-            profiles[str(profile)] = config
-    return profiles
-
-
-def _native_profile_event(snapshot: Mapping[str, object], profile: str, event: Mapping[str, object]) -> bool:
-    """Select a transport lane only; its original owner still admits the input.
-
-    An owner-private binding may share one consumer with legacy group routes.
-    A private rejection never falls through to a group authority or vice versa.
-    """
-    config = _as_mapping(snapshot.get("private_profiles")).get(profile)
-    return isinstance(config, Mapping) and not (
-        config.get("audience", "owner") == "owner" and event.get("chat_type") == "group"
-        and profile in _active_group_profile_configs(snapshot)
-    )
-
-
 def _default_simple_runner(args: Sequence[str]) -> Mapping[str, object]:
     try:
         completed = subprocess.run(
@@ -302,78 +248,6 @@ def _default_process_factory(args: list[str]) -> subprocess.Popen[str]:
     )
 
 
-def _target_for_profile_chat(
-    target_payload: Mapping[str, object],
-    *,
-    profile: str,
-    chat_id: str,
-    bot_app_id: str = "",
-    active_target_refs: set[str] | None = None,
-    root_id: str = "",
-    binding_payloads: Mapping[str, object] | None = None,
-) -> tuple[str, Mapping[str, object]] | None:
-    targets = _as_mapping(target_payload.get("targets"))
-    candidates: list[tuple[str, Mapping[str, object]]] = []
-    for target_ref, target in targets.items():
-        if active_target_refs is not None and str(target_ref) not in active_target_refs:
-            continue
-        if not isinstance(target, Mapping) or target.get("enabled") is not True:
-            continue
-        channel = _as_mapping(target.get("channel"))
-        identity = _as_mapping(target.get("identity"))
-        same_app = bool(bot_app_id) and _str_field(identity, "bot_app_id") == bot_app_id
-        if _str_field(channel, "chat_id") == chat_id and (
-            same_app or _str_field(identity, "sender_profile") == profile
-        ):
-            candidates.append((str(target_ref), target))
-    if len(candidates) == 1:
-        return candidates[0]
-    bindings = _as_mapping(binding_payloads)
-    if root_id:
-        rooted = [c for c in candidates if root_id in _topic_roots_for_target(bindings, target_ref=c[0])]
-        if len(rooted) == 1:
-            return rooted[0]
-        if rooted:
-            return None
-    managers = [c for c in candidates if has_manager_binding(bindings, c[0])]
-    return managers[0] if len(managers) == 1 else None
-
-
-def _topic_roots_for_target(binding_payloads: Mapping[str, object], *, target_ref: str) -> list[str]:
-    roots: list[str] = []
-    for goal_id, payload in binding_payloads.items():
-        if isinstance(payload, Mapping):
-            roots.extend(_topic_roots_for_bindings(bindings_for_goal(payload, str(goal_id)), target_ref=target_ref))
-    return roots
-
-
-def _topic_roots_for_bindings(
-    bindings: Sequence[Mapping[str, object]], *, target_ref: str
-) -> list[str]:
-    roots: list[str] = []
-    for binding in bindings:
-        if binding.get("enabled") is not True or _str_field(binding, "target_ref") != target_ref:
-            continue
-        root_id = str(
-            _as_mapping(binding.get("topic")).get("root_message_id")
-            or _as_mapping(binding.get("channel")).get("pinned_message_id")
-            or ""
-        )
-        if MESSAGE_ID_PATTERN.fullmatch(root_id):
-            roots.append(root_id)
-    return roots
-
-
-def _binding_payloads_for_target(
-    binding_payloads: Mapping[str, object], *, target_ref: str
-) -> dict[str, Mapping[str, object]]:
-    return {
-        goal_id: payload
-        for goal_id, payload, binding in _iter_enabled_bindings(binding_payloads)
-        if _str_field(binding, "target_ref") == target_ref
-    }
-
-
 def _event_payloads(stdout: object) -> list[Mapping[str, object]]:
     events: list[Mapping[str, object]] = []
     for line in str(stdout or "").splitlines():
@@ -386,45 +260,6 @@ def _event_payloads(stdout: object) -> list[Mapping[str, object]]:
         elif isinstance(payload, list):
             events.extend(item for item in payload if isinstance(item, Mapping))
     return events
-
-
-def _profile_event_route(
-    *,
-    profile: str,
-    snapshot: Mapping[str, object],
-    event: Mapping[str, object],
-) -> tuple[
-    tuple[Mapping[str, object], dict[str, Mapping[str, object]], dict[str, object]] | None, str
-]:
-    """Select the existing profile/target/Topic scope; never grant turn authority."""
-
-    profile_config = _active_profile_configs(snapshot).get(profile)
-    if profile_config is None:
-        return None, "inactive"
-    target_payload = _as_mapping(snapshot.get("target_payload"))
-    binding_payloads = _as_mapping(snapshot.get("binding_payloads"))
-    active_target_refs = {
-        _str_field(binding, "target_ref") for _, _, binding in _iter_enabled_bindings(binding_payloads)
-    }
-    target_match = _target_for_profile_chat(
-        target_payload, profile=profile, chat_id=_str_field(event, "chat_id"),
-        bot_app_id=str(profile_config.get("bot_app_id") or ""),
-        active_target_refs=active_target_refs, root_id=_str_field(event, "root_id"),
-        binding_payloads=binding_payloads,
-    )
-    if target_match is None:
-        return None, "target_unmatched"
-    target_ref, _target = target_match
-    routed_event = dict(event)
-    root_id = _str_field(routed_event, "root_id")
-    if not MESSAGE_ID_PATTERN.fullmatch(root_id) and not has_manager_binding(binding_payloads, target_ref):
-        candidate_roots = _topic_roots_for_target(binding_payloads, target_ref=target_ref)
-        if len(candidate_roots) > 1:
-            return None, "topic_context_ambiguous"
-        if not candidate_roots:
-            return None, "topic_context_missing"
-        routed_event["root_id"] = candidate_roots[0]
-    return (target_payload, _binding_payloads_for_target(binding_payloads, target_ref=target_ref), routed_event), "matched"
 
 
 @overload
@@ -482,9 +317,11 @@ def _profile_event_lane(
     scoped, _status = _profile_event_route(profile=profile, snapshot=snapshot, event=event)
     if scoped is not None:
         targets, bindings, routed_event = scoped
+        peers = _group_peer_worker_identities(snapshot, profile=profile, event=event)
         decision = decide_lark_topic_event(
             target_payload=targets, binding_payloads=bindings,
             event=routed_event, runtime_root=runtime_root,
+            **({"peer_worker_identities": peers} if peers else {}),
         )
         route = _as_mapping(decision.get("route"))
         if route:
@@ -545,37 +382,44 @@ def poll_lark_goal_topic_profile_once(
     replied_count = 0
     event_statuses: list[str] = []
     event_reasons: list[str | None] = []
-    for event in events:
-        if _native_profile_event(snapshot, profile, event):
-            private_result = (
-                private_admitter(profile, dict(event))
-                if private_admitter
-                else {"status": "private_admission_unavailable"}
-            )
-            event_statuses.append(_str_field(private_result, "status", "unknown"))
-            event_reasons.append(None)
-            continue
-        scoped, rejection = _profile_event_route(profile=profile, snapshot=snapshot, event=event)
-        if scoped is None:
-            event_statuses.append(rejection)
-            event_reasons.append(None)
-            continue
-        target_payload, binding_payloads, routed_event = scoped
-        try:
-            event_result = process_lark_goal_topic_event(
-                target_payload=target_payload, binding_payloads=binding_payloads, event=routed_event,
-                runtime_root=runtime_root, goal_contexts=goal_contexts, answer=answer,
-                reply_runner=reply_runner, provider_runner=provider_runner,
-                proposal_deliverer=proposal_deliverer, mention_capture=mention_capture,
-                live_turn_capture=live_turn_capture,
-            )
-        except Exception:
-            event_statuses.append("processing_failed")
-            event_reasons.append(None)
-            continue
-        event_statuses.append(_str_field(event_result, "status", "unknown"))
-        event_reasons.append(_str_field(event_result, "reason") or None)
-        replied_count += int(event_result.get("status") == "replied_and_acknowledged")
+    with effect_runtime_request_scope():
+        for event in events:
+            if _native_profile_event(snapshot, profile, event):
+                private_result = (
+                    private_admitter(profile, dict(event))
+                    if private_admitter
+                    else {"status": "private_admission_unavailable"}
+                )
+                event_statuses.append(_str_field(private_result, "status", "unknown"))
+                event_reasons.append(None)
+                continue
+            scoped, rejection = _profile_event_route(profile=profile, snapshot=snapshot, event=event)
+            if scoped is None:
+                event_statuses.append(rejection)
+                event_reasons.append(None)
+                continue
+            target_payload, binding_payloads, routed_event = scoped
+            peers = _group_peer_worker_identities(snapshot, profile=profile, event=event)
+            try:
+                # Persist the raw provider event, never the root inferred only for binding lookup.
+                decision = decide_lark_topic_event(
+                    target_payload=target_payload, binding_payloads=binding_payloads, event=routed_event,
+                    runtime_root=runtime_root, **({"peer_worker_identities": peers} if peers else {}),
+                )
+                event_result = _dispatch_topic_decision(
+                    target_payload=target_payload, decision=decision, event=event,
+                    runtime_root=runtime_root, goal_contexts=goal_contexts, answer=answer,
+                    reply_runner=reply_runner, provider_runner=provider_runner,
+                    proposal_deliverer=proposal_deliverer, mention_capture=mention_capture,
+                    live_turn_capture=live_turn_capture,
+                )
+            except Exception:
+                event_statuses.append("processing_failed")
+                event_reasons.append(None)
+                continue
+            event_statuses.append(_str_field(event_result, "status", "unknown"))
+            event_reasons.append(_str_field(event_result, "reason") or None)
+            replied_count += int(event_result.get("status") == "replied_and_acknowledged")
     return {
         "ok": True, "status": "polled", "event_count": len(events), "replied_count": replied_count,
         "event_statuses": event_statuses, "event_reasons": event_reasons,
@@ -1178,19 +1022,39 @@ def process_lark_goal_topic_event(
     proposal_deliverer: ProposalDeliverer | None = None,
     mention_capture: Mapping[str, object] | None = None,
     live_turn_capture: Mapping[str, object] | None = None,
+    peer_worker_identities: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Single-flight a manager or live mention through ingress, reply and ACK.
+    """Process one provider event against its supplied Goal bindings."""
 
-    The inbox and delivery receipt make sequential retries safe, but two
-    listeners can otherwise both observe an absent receipt and generate two
-    different answers before either writes it. The lock is per source message
-    and spans the entire effect, including provider readback and inbox ACK.
-    """
+    with effect_runtime_request_scope():
+        decision = decide_lark_topic_event(
+            target_payload=target_payload, binding_payloads=binding_payloads,
+            event=event, runtime_root=runtime_root,
+            **({"peer_worker_identities": peer_worker_identities} if peer_worker_identities else {}),
+        )
+        return _dispatch_topic_decision(
+            target_payload=target_payload, decision=decision, event=event, runtime_root=runtime_root,
+            goal_contexts=goal_contexts, answer=answer, reply_runner=reply_runner, provider_runner=provider_runner,
+            proposal_deliverer=proposal_deliverer, mention_capture=mention_capture, live_turn_capture=live_turn_capture,
+        )
 
-    decision = decide_lark_topic_event(
-        target_payload=target_payload, binding_payloads=binding_payloads,
-        event=event, runtime_root=runtime_root,
-    )
+
+def _dispatch_topic_decision(
+    *,
+    target_payload: Mapping[str, object],
+    decision: Mapping[str, object],
+    event: Mapping[str, object],
+    runtime_root: str | Path,
+    goal_contexts: Mapping[str, Mapping[str, object]] | None,
+    answer: Answer,
+    reply_runner: CommandRunner,
+    provider_runner: ProviderRunner | None,
+    proposal_deliverer: ProposalDeliverer | None,
+    mention_capture: Mapping[str, object] | None,
+    live_turn_capture: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Single-flight a matched manager or worker event through ingress, reply and ACK."""
+
     raw_route = decision.get("route")
     route = dict(raw_route) if isinstance(raw_route, Mapping) else None
     native_mention = route is not None and _route_native_mention(event, route, target_payload)
@@ -1210,19 +1074,19 @@ def process_lark_goal_topic_event(
         }
         decision = {**decision, "route": route}
     lock: AbstractContextManager[object] = nullcontext()
-    if route is not None and (
-        native_mention or (
-            route.get("conversation_kind") == "manager"
-            and route.get("authority_mode") == ManagerAuthorityMode.TURN_AUTHORIZED.value
-        )
-    ):
+    if route is not None:
         message_id = _str_field(route, "message_id")
         if not MESSAGE_ID_PATTERN.fullmatch(message_id):
-            raise ValueError("manager route has an invalid message id")
-        lock_dir = Path(runtime_root).expanduser().resolve() / ".loopx/locks/lark-manager"
-        lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(lock_dir, 0o700)
-        lock = exclusive_file_lock(lock_dir / message_id, timeout_seconds=960, operation="lark_manager_message")
+            if (
+                route.get("conversation_kind") == "manager"
+                and route.get("authority_mode") == ManagerAuthorityMode.TURN_AUTHORIZED.value
+            ):
+                raise ValueError("manager route has an invalid message id")
+        else:
+            lock_dir = Path(runtime_root).expanduser().resolve() / ".loopx/locks/lark-manager"
+            lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(lock_dir, 0o700)
+            lock = exclusive_file_lock(lock_dir / message_id, timeout_seconds=960, operation="lark_manager_message")
     with lock:
         return _process_lark_goal_topic_event(
             target_payload=target_payload, event=event, runtime_root=runtime_root,
@@ -1266,38 +1130,128 @@ def _process_lark_goal_topic_event(
     else:
         root = Path(runtime_root).expanduser().resolve()
         config_path, config_ref = _inbox_config(runtime_root=root, route=route, target_payload=target_payload)
-    canonical: dict[str, object] = {
-        "schema_version": "lark_event_inbox_event_v0",
-        "event_id": str(event.get("event_id") or event.get("message_id") or ""),
-        "message_id": _str_field(event, "message_id"),
-        "create_time": _str_field(event, "create_time"),
-        "content": _str_field(event, "content"),
-        "sender_type": _str_field(event, "sender_type"),
-        "sender_id": _str_field(event, "sender_id"),
-        "root_id": _str_field(event, "root_id"),
-        "thread_id": _str_field(event, "thread_id"),
-        "thread_context": event.get("thread_context"),
-        "parent_id": _str_field(event, "parent_id"),
-        "mentions": event.get("mentions") if isinstance(event.get("mentions"), list) else [],
-        "reply_context_verified": event.get("reply_context_verified") is True,
-        "reply_to_bot": event.get("reply_to_bot") is True,
-        "reply_context": event.get("reply_context"),
-    }
-    ingest = ingest_lark_event_inbox(project=root, config_path=config_path, events=[canonical], execute=True)
+    canonical = _canonical_topic_event(event)
     manager = route.get("conversation_kind") == "manager"
     authority_mode = parse_manager_authority_mode(route.get("authority_mode")) if manager else None
     if manager and authority_mode is None:
         return invalid_manager_authority_result(route, inbox_config_ref=config_ref)
+    chat_id = _str_field(event, "chat_id")
+    source_message_id = _str_field(canonical, "message_id")
+    co_addressed = LarkTopicEventDecisionReason.WORKER_CO_ADDRESSED.value
+    trigger_reason = route.get("trigger_reason")
+    source_state = (
+        _load_source_handling(root, chat_id=chat_id, message_id=source_message_id)
+        if ingress_mode != "async_inbox"
+        else None
+    )
+    shared_runtime_root = Path(runtime_root).expanduser().resolve()
+    existing_delivery: Mapping[str, object] | None = None
+    if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
+        try:
+            _, existing_delivery = _load_manager_delivery(project=root, config_path=config_path, event=canonical)
+        except (OSError, ValueError):
+            existing_delivery = None
+        if (
+            (existing_delivery is None or existing_delivery.get("status") != "sent_verified")
+            and _completed_worker_co_addressed(
+                source_state, event=event, turn_trigger=_str_field(route, "turn_trigger", "addressed"),
+            )
+        ):
+            authority_mode = ManagerAuthorityMode.CONTEXT_ONLY
+            trigger_reason = co_addressed
+    elif not manager and ingress_mode != "async_inbox" and source_state is not None and source_state.get("manager_completed") is True:
+        ingest_lark_event_inbox(project=root, config_path=config_path, events=[canonical], execute=True)
+        acknowledge_lark_event_inbox(project=root, config_path=config_path, message_ids=[source_message_id], execute=True)
+        return {"ok": True, "status": "already_acknowledged", "goal_id": goal_id, "inbox_config_ref": config_ref}
+
+    recipient_key = _bot_loop_recipient_key(route)
+    if manager:
+        prior_guard_reason = (
+            existing_lark_event_inbox_bot_loop_guard(
+                project=root, config_path=config_path, message_id=source_message_id,
+            )
+            if authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED
+            else None
+        )
+        if prior_guard_reason is not None:
+            authority_mode = ManagerAuthorityMode.CONTEXT_ONLY
+            trigger_reason = prior_guard_reason
+            canonical["bot_loop_guarded"] = True
+            canonical["bot_loop_guard_reason"] = prior_guard_reason
+        elif existing_delivery is None and not is_lark_event_inbox_processed(
+            project=root, config_path=config_path, message_id=source_message_id,
+        ):
+            loop_guard = _evaluate_lark_bot_loop_guard(
+                shared_runtime_root,
+                event=event,
+                message_id=source_message_id,
+                turn_authorized=authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED,
+                turn_trigger=_str_field(route, "turn_trigger", "addressed"),
+                recipient_key=recipient_key,
+            )
+            if authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED and not loop_guard["allowed"]:
+                authority_mode = ManagerAuthorityMode.CONTEXT_ONLY
+                trigger_reason = str(loop_guard["reason"])
+                canonical["bot_loop_guarded"] = True
+                canonical["bot_loop_guard_reason"] = trigger_reason
+    else:
+        worker_gate_result = _gate_worker_bot_loop_ingress(
+            shared_runtime_root,
+            project=root,
+            config_path=config_path,
+            config_ref=config_ref,
+            goal_id=goal_id,
+            route=route,
+            event=event,
+            canonical=canonical,
+            message_id=source_message_id,
+            ingress_mode=ingress_mode,
+            recipient_key=recipient_key,
+        )
+        if worker_gate_result is not None:
+            return worker_gate_result
+
+    if manager and trigger_reason == co_addressed:
+        canonical[co_addressed] = True
+        _record_source_assignment(
+            root, chat_id=chat_id, message_id=source_message_id,
+            owner_kind="worker", goal_id=str(goal_id), target_ref=_str_field(route, "target_ref"),
+        )
+    ingest = ingest_lark_event_inbox(project=root, config_path=config_path, events=[canonical], execute=True)
+    if not _int_field(ingest, "accepted_count"):
+        _sync_bot_loop_inbox_markers(
+            project=root,
+            config_path=config_path,
+            message_id=source_message_id,
+            canonical=canonical,
+            manager=manager,
+            ingress_mode=ingress_mode,
+            recipient_key=recipient_key,
+            trigger_reason=trigger_reason,
+        )
+    if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
+        promote_lark_event_inbox_co_addressed_item(
+            project=root, config_path=config_path, message_id=source_message_id,
+        )
+        _record_source_assignment(
+            root, chat_id=chat_id, message_id=source_message_id,
+            owner_kind="manager", goal_id=str(goal_id), target_ref=_str_field(route, "target_ref"),
+        )
+    elif not manager and ingress_mode != "async_inbox":
+        _record_source_assignment(
+            root, chat_id=chat_id, message_id=source_message_id,
+            owner_kind="worker", goal_id=str(goal_id), target_ref=_str_field(route, "target_ref"),
+        )
     retention = {"discarded_count": 0, "expired_count": 0, "overflow_count": 0}
     if manager:
         _, retention = manager_context_projection(
-            project=root, config_path=config_path, current_message_id=_str_field(canonical, "message_id"),
+            project=root, config_path=config_path, current_message_id=source_message_id,
         )
     if authority_mode is ManagerAuthorityMode.CONTEXT_ONLY:
         return {
             "ok": True,
             "status": "context_only_captured" if _int_field(ingest, "accepted_count") else "context_only_already_captured",
-            "reason": normalize_lark_topic_event_rejection_reason(route.get("trigger_reason")) or LarkTopicEventDecisionReason.NOT_ADDRESSED.value,
+            "reason": normalize_lark_topic_event_rejection_reason(trigger_reason) or LarkTopicEventDecisionReason.NOT_ADDRESSED.value,
             "goal_id": goal_id,
             "inbox_config_ref": config_ref,
             "turn_authorized": False,
@@ -1511,6 +1465,22 @@ def _process_lark_goal_topic_event(
         content_format = str(reply["content_format"])
     if manager and delivery_state is not None:
         delivery_state.update(manager_part_delivery_readback(reply))
+    reply_delivered = bool(
+        reply.get("ok") is True
+        or reply.get("external_write_performed") is True
+        or reply.get("reply_verified") is True
+    )
+    if reply_delivered and (not manager or failure_code is None):
+        target_doc = goal_channel_target_for_name(target_payload, _str_field(route, "target_ref"))
+        _record_source_completion(
+            root,
+            chat_id=chat_id,
+            message_id=message_id,
+            owner_kind="manager" if manager else "worker",
+            goal_id=str(goal_id),
+            target_ref=_str_field(route, "target_ref"),
+            identity=_as_mapping(_as_mapping(target_doc).get("identity")),
+        )
     if not reply.get("ok"):
         reply_status = _str_field(reply, "status", "reply_failed")
         if manager:

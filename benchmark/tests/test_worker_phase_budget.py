@@ -553,7 +553,7 @@ def test_turn_confirmed_phase_timeout_sets_budget_exhausted_and_stops_scheduler_
         cli_advance_clock_seconds=25.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     direct_receipt = _receipt(env)
     assert direct_receipt["ok"] is False
     assert direct_receipt["budget_exhausted"] is True
@@ -593,7 +593,7 @@ def test_turn_stop_unconfirmed_at_deadline_preserves_failure_and_replan_unknown(
         cli_advance_clock_seconds=29.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     direct_receipt = _receipt(env)
     assert direct_receipt["ok"] is False
     assert not direct_receipt.get("budget_exhausted")
@@ -654,7 +654,7 @@ def test_turn_unregistered_or_invalid_host_failure_exits_1_without_budget_exhaus
         cli_advance_clock_seconds=29.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -676,7 +676,7 @@ def test_turn_timeout_needs_evidence_of_current_host_attempt(
         cli_advance_clock_seconds=60.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -694,7 +694,7 @@ def test_turn_independent_earlier_timeout_does_not_set_budget_exhausted(
         cli_advance_clock_seconds=10.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 1
     receipt = _receipt(env)
     assert not receipt.get("budget_exhausted")
@@ -735,7 +735,7 @@ def test_turn_early_non_budget_failures_exit_1_without_budget_exhausted(
         cli_advance_clock_seconds=0.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 1
     receipt = _receipt(env)
     assert not receipt.get("budget_exhausted")
@@ -770,7 +770,7 @@ def test_turn_fresh_wake_exhausting_phase_budget_during_pending_turn_unlinks_and
 
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -815,7 +815,7 @@ def test_turn_existing_pending_exhausting_phase_budget_during_pending_turn_prese
 
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -849,7 +849,7 @@ def test_turn_before_popen_guard_rolls_back_new_pending_without_spawning_child(
 
     monkeypatch.setattr(worker, "child_process", slow_pre_popen)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -903,7 +903,7 @@ def test_turn_reduced_post_pending_budget_rebuilds_timeout_and_preserves_stop_un
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "native_child_process", slow_child)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -937,15 +937,107 @@ def test_turn_positive_shrink_reclamps_real_cli_timeout_before_popen(
     codex = write_python_host_fixture(
         tmp_path / "slow-codex",
         f"""#!{sys.executable}
-import json, pathlib, re, sys, time
+import json, os, pathlib, re, sys, threading, time
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+def _sandbox_readback(cwd_val):
+    for entry in args:
+        if 'sandbox_mode="read-only"' in entry:
+            return {{"type": "readOnly"}}
+        if 'sandbox_mode="workspace-write"' in entry:
+            return {{"type": "workspaceWrite", "writableRoots": [cwd_val]}}
+        if "permissions.loopx_" in entry:
+            return {{"type": "readOnly"}}
+    return {{"type": "dangerFullAccess"}}
+
+thread_id = "thr-shrink"
+prompt = ""
+turn_started = False
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method == "initialized":
+        continue
+    elif method in ("thread/start", "thread/resume"):
+        cwd_val = params.get("cwd") or os.getcwd()
+        cfg = params.get("config") or {{}}
+        effort = cfg.get("model_reasoning_effort")
+        thread_id = params.get("threadId") or "thr-shrink"
+        reply = {{
+            "thread": {{"id": thread_id, "cwd": cwd_val, "turns": []}},
+            "model": params.get("model") or "fixture-model",
+            "approvalPolicy": "never",
+            "sandbox": _sandbox_readback(cwd_val),
+        }}
+        if effort:
+            reply["reasoningEffort"] = effort
+        _send({{"id": req_id, "result": reply}})
+    elif method == "thread/settings/update":
+        effort = params.get("reasoningEffort") or params.get("effort")
+        _send({{"id": req_id, "result": {{}}}})
+        _send({{"method": "thread/settings/updated", "params": {{"threadId": thread_id, "threadSettings": {{"reasoningEffort": effort}}}}}})
+    elif method == "thread/name/set":
+        _send({{"id": req_id, "result": {{}}}})
+    elif method == "turn/start":
+        prompt = "".join(part.get("text", "") for part in (params.get("input") or []) if isinstance(part, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        turn_started = True
+        break
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+
+if not turn_started:
+    raise SystemExit(0)
+
+interrupted = threading.Event()
+def _control_reader():
+    try:
+        for raw in sys.stdin:
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                ctrl = json.loads(text)
+            except Exception:
+                continue
+            if ctrl.get("method") == "turn/interrupt":
+                if ctrl.get("id") is not None:
+                    _send({{"id": ctrl["id"], "result": {{}}}})
+                interrupted.set()
+                return
+    finally:
+        interrupted.set()
+
+threading.Thread(target=_control_reader, daemon=True).start()
+
 turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
-print(json.dumps({{"type": "thread.started", "thread_id": "thr-shrink"}}), flush=True)
-time.sleep(5.5)
+if interrupted.wait(5.5):
+    _send({{
+        "method": "turn/completed",
+        "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "interrupted", "items": [], "error": None}}}},
+    }})
+    time.sleep(0.05)
+    raise SystemExit(0)
 pathlib.Path({str(done_marker)!r}).write_text("completed")
-out_path = pathlib.Path(args[args.index("--output-last-message") + 1])
-out_path.write_text(json.dumps({{
+result = {{
     "schema_version": "loopx_turn_result_v0",
     "turn_key": turn_key,
     "result_kind": "validated_progress",
@@ -959,7 +1051,20 @@ out_path.write_text(json.dumps({{
     "summary": "Should not run past 1s reclamped timeout.",
     "work_evidence": ["artifact:shrink"],
     "validation_evidence": ["check:shrink"],
-}}), encoding="utf-8")
+}}
+_send({{
+    "method": "item/completed",
+    "params": {{
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result, ensure_ascii=False)}},
+    }},
+}})
+_send({{
+    "method": "turn/completed",
+    "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}},
+}})
+interrupted.wait(5)
 """,
     )
     cli = write_python_host_fixture(
@@ -984,7 +1089,8 @@ out_path.write_text(json.dumps({{
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        popen_commands.append(list(cmd))
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+            popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
     monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
@@ -1022,8 +1128,7 @@ out_path.write_text(json.dumps({{
     }
     monkeypatch.setenv("HOME", env["HOME"])
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
-    assert rc == 1
+    rc = worker.main([])
     assert len(popen_commands) == 1
     recorded_argv = popen_commands[0]
     timeout_arg = float(recorded_argv[recorded_argv.index("--timeout-seconds") + 1])
@@ -1031,9 +1136,15 @@ out_path.write_text(json.dumps({{
     assert not done_marker.exists()
     receipt = _receipt(env)
     assert receipt["ok"] is False
-    assert not receipt.get("budget_exhausted")
     assert receipt["turn_execution"]["result_kind"] == "host_failure"
-    assert receipt["turn_execution"]["reason"] in {"codex_cli_timeout", "codex_cli_stop_unconfirmed"}
+    reason = receipt["turn_execution"]["reason"]
+    assert reason in {"codex_cli_timeout", "codex_cli_stop_unconfirmed"}
+    if reason == "codex_cli_timeout":
+        assert receipt.get("budget_exhausted") is True
+        assert rc == 75
+    else:
+        assert not receipt.get("budget_exhausted")
+        assert rc == 1
     pending_path = runtime / "benchmark-pending-turn.json"
     assert pending_path.exists()
     assert json.loads(pending_path.read_text(encoding="utf-8")).get("resume_turn_key") == (
@@ -1056,7 +1167,8 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        popen_commands.append(list(cmd))
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+            popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
     monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
@@ -1079,7 +1191,7 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     monkeypatch.setattr(worker, "child_process", shrink_before_popen)
     monkeypatch.setattr(worker, "native_child_process", run_to_deadline)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     assert len(popen_commands) == 1
     recorded_argv = popen_commands[0]
     timeout_arg = float(recorded_argv[recorded_argv.index("--timeout-seconds") + 1])
@@ -1122,7 +1234,7 @@ def test_turn_entry_subsecond_phase_budget_exits_75_and_preserves_existing_pendi
             encoding="utf-8",
         )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -1235,7 +1347,8 @@ out_path.write_text(json.dumps({{
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        popen_commands.append(list(cmd))
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+            popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
     monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
@@ -1273,7 +1386,7 @@ out_path.write_text(json.dumps({{
     }
     monkeypatch.setenv("HOME", env["HOME"])
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 75
     assert len(popen_commands) == 0
     assert not committed_marker.exists()
@@ -1505,11 +1618,99 @@ def _write_lease_releasing_codex(root: Path, *, marker_name: str, marker_prefix:
     return write_python_host_fixture(
         root / "release-codex",
         f"""#!{sys.executable}
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys, threading
 from loopx.control_plane.work_items.task_lease import acquire_task_lease, release_task_lease
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+def _sandbox_readback(cwd_val):
+    for entry in args:
+        if 'sandbox_mode="read-only"' in entry:
+            return {{"type": "readOnly"}}
+        if 'sandbox_mode="workspace-write"' in entry:
+            return {{"type": "workspaceWrite", "writableRoots": [cwd_val]}}
+        if "permissions.loopx_" in entry:
+            return {{"type": "readOnly"}}
+    return {{"type": "dangerFullAccess"}}
+
+thread_id = "session-fixture-0001"
+prompt = ""
+turn_started = False
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method == "initialized":
+        continue
+    elif method in ("thread/start", "thread/resume"):
+        cwd_val = params.get("cwd") or os.getcwd()
+        cfg = params.get("config") or {{}}
+        effort = cfg.get("model_reasoning_effort")
+        thread_id = params.get("threadId") or "session-fixture-0001"
+        reply = {{
+            "thread": {{"id": thread_id, "cwd": cwd_val, "turns": []}},
+            "model": params.get("model") or "fixture-model",
+            "approvalPolicy": "never",
+            "sandbox": _sandbox_readback(cwd_val),
+        }}
+        if effort:
+            reply["reasoningEffort"] = effort
+        _send({{"id": req_id, "result": reply}})
+    elif method == "thread/settings/update":
+        effort = params.get("reasoningEffort") or params.get("effort")
+        _send({{"id": req_id, "result": {{}}}})
+        _send({{"method": "thread/settings/updated", "params": {{"threadId": thread_id, "threadSettings": {{"reasoningEffort": effort}}}}}})
+    elif method == "thread/name/set":
+        _send({{"id": req_id, "result": {{}}}})
+    elif method == "turn/start":
+        prompt = "".join(part.get("text", "") for part in (params.get("input") or []) if isinstance(part, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        turn_started = True
+        break
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+
+if not turn_started:
+    raise SystemExit(0)
+
+interrupted = threading.Event()
+def _control_reader():
+    try:
+        for raw in sys.stdin:
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                ctrl = json.loads(text)
+            except Exception:
+                continue
+            if ctrl.get("method") == "turn/interrupt":
+                if ctrl.get("id") is not None:
+                    _send({{"id": ctrl["id"], "result": {{}}}})
+                interrupted.set()
+                return
+    finally:
+        interrupted.set()
+
+threading.Thread(target=_control_reader, daemon=True).start()
+
 turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
 marker = pathlib.Path({marker_name!r})
 turn_number = 1
@@ -1532,9 +1733,7 @@ if turn_number == 1:
         goal_id={goal!r}, todo_id={todo_id!r}, owner={agent!r},
         idempotency_key="lease-frozen-wb-epoch2", write_scopes=["docs/**"], ttl_seconds=120,
     )
-print(json.dumps({{"type": "thread.started", "thread_id": "session-fixture-0001"}}), flush=True)
-output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
-output_path.write_text(json.dumps({{
+result = {{
     "schema_version": "loopx_turn_result_v0", "turn_key": turn_key,
     "result_kind": "validated_progress", "completed_phases": ["host_execute", "typed_result"],
     "classification": f"real_cli_e2e_step_{{turn_number}}_progress",
@@ -1544,7 +1743,20 @@ output_path.write_text(json.dumps({{
     "vision_unchanged_reason": "The fixture objective remains unchanged.",
     "summary": f"The isolated public marker reached step {{turn_number}}.",
     "work_evidence": ["artifact:turn-e2e-marker"], "validation_evidence": ["check:marker-file-readback"],
-}}), encoding="utf-8")
+}}
+_send({{
+    "method": "item/completed",
+    "params": {{
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result, ensure_ascii=False)}},
+    }},
+}})
+_send({{
+    "method": "turn/completed",
+    "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}},
+}})
+interrupted.wait(5)
 """,
     )
 
@@ -1700,3 +1912,431 @@ print(json.dumps({{"ok": True, "turn_instance_id": "turn-wb"}}))
     assert receipt["ok"] is False, receipt
     assert receipt.get("pending_turn_retired_reason") == "frozen_writeback_failed"
     assert not pending.exists()
+
+
+def _run_turn_execute_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_payload: dict[str, object],
+) -> tuple[dict[str, object], Path]:
+    env, project, runtime, *_ = _phase_worker(tmp_path, monkeypatch, work_seconds=300)
+    monkeypatch.setenv("LOOPX_EXECUTION_MODE", "turn")
+    env.pop("LOOPX_PHASE_DEADLINE_EPOCH", None)
+    env.update(
+        LOOPX_EXECUTION_MODE="turn",
+        LOOPX_TASK_STAGE="execute",
+        LOOPX_TASK_ENTRY="loopx-planned",
+        LOOPX_VALIDATION_COMMAND_JSON=json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+    )
+    Path(env["LOOPX_CLI"]).write_text(
+        f"#!{sys.executable}\n"
+        f"import json, sys\n"
+        f"print(json.dumps({cli_payload!r}))\n"
+        f"raise SystemExit(0 if {bool(cli_payload.get('ok'))!r} else 1)\n",
+        encoding="utf-8",
+    )
+    os.chmod(env["LOOPX_CLI"], 0o755)
+    receipt = worker.run_once(env)
+    return receipt, runtime / "benchmark-pending-turn.json"
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    ["goal_launch_not_allowed", "current_turn_selection_changed", "current_turn_work_changed"],
+)
+def test_turn_predispatch_superseded_rejection_retires_pending_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_code: str,
+) -> None:
+    turn_key = "sha256:" + "a" * 64
+    payload = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "mode": "run_once",
+        "error_code": error_code,
+        "error": f"first-party Host runtime rejected: {error_code}",
+        "resume_turn_key": turn_key,
+        "effects": {
+            "host_invoked": False,
+            "state_written": True,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+        "journal_observation": {
+            "scope": "original_turn",
+            "status": "observed",
+            "journal_consistent": True,
+            "recorded_effects": {
+                "host_invoked": False,
+                "state_written": False,
+                "quota_spent": False,
+                "scheduler_acknowledged": False,
+            },
+        },
+    }
+    receipt, pending_path = _run_turn_execute_worker(tmp_path, monkeypatch, payload)
+    assert receipt["ok"] is False
+    assert receipt["pending_turn_retired_reason"] == error_code
+    assert not pending_path.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "validation_failed",
+        "host_invoked_true",
+        "durable_writeback_recorded",
+        "journal_missing",
+        "journal_unavailable",
+        "journal_available_false",
+        "journal_inconsistent",
+        "recorded_host_invoked_none",
+        "recorded_state_written_none",
+        "recorded_quota_spent_missing",
+    ],
+)
+def test_turn_ordinary_or_postdispatch_failure_retains_pending_resume_turn_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    turn_key = "sha256:" + "b" * 64
+    recorded_effects: dict[str, object] = {
+        "host_invoked": None if case == "recorded_host_invoked_none" else False,
+        "state_written": None if case == "recorded_state_written_none" else (case == "durable_writeback_recorded"),
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+    if case == "recorded_quota_spent_missing":
+        recorded_effects.pop("quota_spent")
+    journal_obs: dict[str, object] | None
+    if case == "journal_missing":
+        journal_obs = None
+    elif case == "journal_unavailable":
+        journal_obs = {"scope": "original_turn", "status": "unavailable"}
+    elif case == "journal_available_false":
+        journal_obs = {
+            "scope": "original_turn",
+            "status": "observed",
+            "available": False,
+            "recorded_effects": recorded_effects,
+        }
+    else:
+        journal_obs = {
+            "scope": "original_turn",
+            "status": "observed",
+            "journal_consistent": case != "journal_inconsistent",
+            "recorded_effects": recorded_effects,
+        }
+    payload: dict[str, object] = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "mode": "run_once",
+        "status": "failed",
+        "resume_turn_key": turn_key,
+        "effects": {
+            "host_invoked": case == "host_invoked_true",
+            "state_written": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+    }
+    if journal_obs is not None:
+        payload["journal_observation"] = journal_obs
+    if case != "validation_failed":
+        payload["error_code"] = "goal_launch_not_allowed"
+    receipt, pending_path = _run_turn_execute_worker(tmp_path, monkeypatch, payload)
+    assert receipt["ok"] is False
+    assert "pending_turn_retired_reason" not in receipt
+    assert pending_path.exists()
+    assert json.loads(pending_path.read_text())["resume_turn_key"] == turn_key
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_turn_real_cli_predispatch_rejection_unavailable_vs_confirmed_zero_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    import runpy
+    from loopx.control_plane.coordination.runtime_shadow import (
+        build_todo_runtime_shadow_projection,
+    )
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from tests.control_plane.canonical_authority_fixture import (
+        advance_canonical_fixture_authority,
+        initialize_canonical_source_fixture,
+        read_fixture_todos,
+    )
+
+    src = Path(__file__).resolve().parents[2]
+    fixture_mod = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    goal, agent = fixture_mod["GOAL_ID"], fixture_mod["AGENT_ID"]
+
+    def setup_case(case_dir: Path) -> tuple[dict[str, str], Path, str]:
+        project, runtime, _, registry = fixture_mod["_write_fixture"](case_dir, turn_count=2)
+        state_path = project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md"
+        initialize_canonical_source_fixture(runtime, goal, state_path=state_path, provider=provider)
+        # Failing host binary (auth_failed, zero durable state written).
+        codex = write_python_host_fixture(
+            case_dir / "fake-codex",
+            f"#!{sys.executable}\nimport json, sys\n"
+            "print(json.dumps({'type': 'turn.failed', 'error': {'code': 'invalid_api_key'}}), flush=True)\n"
+            "raise SystemExit(1)\n",
+        )
+        cli = write_python_host_fixture(
+            case_dir / "loopx",
+            f"#!{sys.executable}\nfrom loopx.cli import main\nraise SystemExit(main())\n",
+        )
+        skills = case_dir / "skills"
+        skills.mkdir()
+        wake_logs = case_dir / "logs" / "wakes"
+        env = worker_env(project) | {
+            "HOME": str(case_dir / "isolated-home"),
+            "PYTHONPATH": str(src),
+            "LOOPX_CLI": str(cli),
+            "LOOPX_GOAL_ID": goal,
+            "LOOPX_AGENT_ID": agent,
+            "LOOPX_REGISTRY": str(registry),
+            "LOOPX_RUNTIME_ROOT": str(runtime),
+            "LOOPX_EXECUTION_MODE": "turn",
+            "LOOPX_TASK_ENTRY": "loopx-planned",
+            "LOOPX_ITERATION_CONTEXT": "resume",
+            "LOOPX_TASK_STAGE": "execute",
+            "LOOPX_VALIDATION_COMMAND_JSON": json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+            "LOOPX_CODEX_HOME": str(case_dir / "codex-home"),
+            "LOOPX_SHARED_SKILLS": str(skills),
+            "LOOPX_WAKE_LOG_DIR": str(wake_logs),
+            "LOOPX_CODEX_SANDBOX": "workspace-write",
+            "CODEX_BIN": str(codex),
+            "LOOPX_USAGE_PING": "0",
+        }
+        monkeypatch.setenv("HOME", env["HOME"])
+        first = worker.run_once(env)
+        assert first["ok"] is False
+        pending = runtime / "benchmark-pending-turn.json"
+        turn_key = json.loads(pending.read_text())["resume_turn_key"]
+        # Mark the original Todo done in canonical authority so the next wake hits
+        # a genuine real-CLI pre-dispatch goal_launch_not_allowed rejection.
+        todos = read_fixture_todos(state_path)
+        todos[0]["status"] = "done"
+        advance_canonical_fixture_authority(
+            runtime,
+            goal,
+            build_todo_runtime_shadow_projection(goal_id=goal, todos=todos, handoff_mode="soft_claim"),
+            operation_id=f"done-todo-{case_dir.name}",
+        )
+        return env, runtime, turn_key
+
+    # 1. Counterfactual: keep the original journal readable for plan loading, but simulate
+    # an unavailable post-rejection journal readback in the real CLI boundary so the CLI
+    # emits a real goal_launch_not_allowed rejection with status="unavailable".
+    env_unavail, runtime_unavail, turn_key_unavail = setup_case(tmp_path / f"{provider}-unavailable")
+    jpath_unavail = turn_journal_path(runtime_unavail, goal_id=goal, turn_key=turn_key_unavail)
+    assert jpath_unavail.is_file(), f"expected original turn journal at {jpath_unavail}"
+    write_python_host_fixture(
+        Path(env_unavail["LOOPX_CLI"]),
+        f"""#!{sys.executable}
+from loopx.cli import main
+from loopx.cli_commands import turn_run_once
+
+def _unavailable_journal_readback(*args, **kwargs):
+    raise OSError("injected journal readback unavailable")
+
+turn_run_once.inspect_loopx_turn_journal = _unavailable_journal_readback
+raise SystemExit(main())
+""",
+    )
+    receipt_unavail = worker.run_once(env_unavail)
+    assert receipt_unavail["ok"] is False
+    assert receipt_unavail["turn_execution"]["error_code"] == "goal_launch_not_allowed"
+    assert receipt_unavail["turn_execution"]["journal_observation"] == {
+        "scope": "original_turn",
+        "status": "unavailable",
+    }
+    assert "pending_turn_retired_reason" not in receipt_unavail
+    pending_unavail = runtime_unavail / "benchmark-pending-turn.json"
+    assert pending_unavail.exists()
+    assert json.loads(pending_unavail.read_text())["resume_turn_key"] == turn_key_unavail
+
+    # 2. Observed non-false counterfactual (real unmodified CLI): when the journal already
+    # has host_attempt_count >= 1, recorded_effects.host_invoked is None (uncertain), so
+    # worker must preserve pending.
+    env_uncertain, runtime_uncertain, turn_key_uncertain = setup_case(
+        tmp_path / f"{provider}-uncertain-observed"
+    )
+    receipt_uncertain = worker.run_once(env_uncertain)
+    assert receipt_uncertain["ok"] is False
+    assert receipt_uncertain["turn_execution"]["error_code"] == "goal_launch_not_allowed"
+    assert receipt_uncertain["turn_execution"]["journal_observation"]["status"] == "observed"
+    assert (
+        receipt_uncertain["turn_execution"]["journal_observation"]["recorded_effects"][
+            "host_invoked"
+        ]
+        is None
+    )
+    assert "pending_turn_retired_reason" not in receipt_uncertain
+    pending_uncertain = runtime_uncertain / "benchmark-pending-turn.json"
+    assert pending_uncertain.exists()
+    assert json.loads(pending_uncertain.read_text())["resume_turn_key"] == turn_key_uncertain
+
+    # 3. Confirmed zero-effect counterfactual: pre-attempt rejection via
+    # FirstPartyHostGoalAdmission.require_current before host_attempt_count increments,
+    # leaving recorded_effects == {False, False, False, False} on observed journal.
+    env_zero, runtime_zero, turn_key_zero = setup_case(tmp_path / f"{provider}-zero-effect")
+    jpath_zero = turn_journal_path(runtime_zero, goal_id=goal, turn_key=turn_key_zero)
+    assert jpath_zero.is_file(), f"expected original turn journal at {jpath_zero}"
+    payload = json.loads(jpath_zero.read_text(encoding="utf-8"))
+    payload["completed_phases"] = []
+    payload["host_attempt_count"] = 0
+    payload["host_session_id"] = None
+    payload["host_result"] = None
+    payload.pop("host_failure", None)
+    payload["effects"] = {
+        "host_invoked": False,
+        "state_written": False,
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+    jpath_zero.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    write_python_host_fixture(
+        Path(env_zero["LOOPX_CLI"]),
+        f"""#!{sys.executable}
+from loopx.cli import main
+from loopx.control_plane.goals.first_party_host_admission import (
+    FirstPartyHostGoalAdmission,
+    FirstPartyHostRuntimeRejected,
+)
+
+def _reject_before_attempt(self):
+    raise FirstPartyHostRuntimeRejected("goal_launch_not_allowed")
+
+FirstPartyHostGoalAdmission.require_current = _reject_before_attempt
+raise SystemExit(main())
+""",
+    )
+    receipt_zero = worker.run_once(env_zero)
+    assert receipt_zero["ok"] is False
+    assert receipt_zero["turn_execution"]["error_code"] == "goal_launch_not_allowed"
+    assert receipt_zero["turn_execution"]["journal_observation"]["status"] == "observed"
+    assert receipt_zero["turn_execution"]["journal_observation"]["recorded_effects"] == {
+        "host_invoked": False,
+        "state_written": False,
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+    assert receipt_zero.get("pending_turn_retired_reason") == "goal_launch_not_allowed"
+    assert not (runtime_zero / "benchmark-pending-turn.json").exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_turn_real_cli_predispatch_work_changed_retires_pending_unless_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    import runpy
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+        read_fixture_todos,
+    )
+
+    src = Path(__file__).resolve().parents[2]
+    fixture_mod = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    goal, agent = fixture_mod["GOAL_ID"], fixture_mod["AGENT_ID"]
+
+    def setup_work_changed_case(case_dir: Path, *, inject_unavailable: bool) -> tuple[dict[str, str], Path]:
+        project, runtime, _, registry = fixture_mod["_write_fixture"](case_dir, turn_count=2)
+        state_path = project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md"
+        initialize_canonical_source_fixture(runtime, goal, state_path=state_path, provider=provider)
+        todo_id = read_fixture_todos(state_path)[0]["todo_id"]
+        codex_log = case_dir / "codex-invocations.log"
+        codex = write_python_host_fixture(
+            case_dir / "fake-codex",
+            f"#!{sys.executable}\nfrom pathlib import Path\n"
+            f"Path({str(codex_log)!r}).write_text('invoked')\n"
+            "raise SystemExit(1)\n",
+        )
+        cli = write_python_host_fixture(
+            case_dir / "loopx",
+            f"""#!{sys.executable}
+from contextlib import redirect_stdout
+import io
+from loopx.cli import main
+from loopx.cli_commands import turn_run_once
+from loopx.control_plane.turn_driver import codex_cli
+
+orig_prepare = codex_cli.prepare_codex_cli_input
+edited = False
+
+def _mutate_todo_before_launch(request):
+    global edited
+    if not edited:
+        edited = True
+        with redirect_stdout(io.StringIO()):
+            rc = main([
+                "--registry", {str(registry)!r},
+                "--runtime-root", {str(runtime)!r},
+                "--format", "json",
+                "todo", "update",
+                "--goal-id", {goal!r},
+                "--agent-id", {agent!r},
+                "--todo-id", {todo_id!r},
+                "--text", "[P0] Verify replacement work after planning.",
+            ])
+        assert rc == 0
+    return orig_prepare(request)
+
+codex_cli.prepare_codex_cli_input = _mutate_todo_before_launch
+if {inject_unavailable!r}:
+    def _unavailable_journal_readback(*args, **kwargs):
+        raise OSError("injected journal readback unavailable")
+    turn_run_once.inspect_loopx_turn_journal = _unavailable_journal_readback
+raise SystemExit(main())
+""",
+        )
+        skills = case_dir / "skills"
+        skills.mkdir()
+        env = worker_env(project) | {
+            "HOME": str(case_dir / "isolated-home"),
+            "PYTHONPATH": str(src),
+            "LOOPX_CLI": str(cli),
+            "LOOPX_GOAL_ID": goal,
+            "LOOPX_AGENT_ID": agent,
+            "LOOPX_REGISTRY": str(registry),
+            "LOOPX_RUNTIME_ROOT": str(runtime),
+            "LOOPX_EXECUTION_MODE": "turn",
+            "LOOPX_TASK_ENTRY": "loopx-planned",
+            "LOOPX_ITERATION_CONTEXT": "resume",
+            "LOOPX_TASK_STAGE": "execute",
+            "LOOPX_VALIDATION_COMMAND_JSON": json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+            "LOOPX_CODEX_HOME": str(case_dir / "codex-home"),
+            "LOOPX_SHARED_SKILLS": str(skills),
+            "LOOPX_WAKE_LOG_DIR": str(case_dir / "logs" / "wakes"),
+            "LOOPX_CODEX_SANDBOX": "workspace-write",
+            "CODEX_BIN": str(codex),
+            "LOOPX_USAGE_PING": "0",
+        }
+        monkeypatch.setenv("HOME", env["HOME"])
+        return env, runtime
+
+    # 1. Real CLI observed current_turn_work_changed retires pending cleanly.
+    env_obs, runtime_obs = setup_work_changed_case(tmp_path / f"{provider}-work-changed-observed", inject_unavailable=False)
+    receipt_obs = worker.run_once(env_obs)
+    assert receipt_obs["ok"] is False
+    turn_obs = receipt_obs["turn_execution"]
+    assert turn_obs["error_code"] == "current_turn_work_changed"
+    assert turn_obs["journal_observation"]["status"] == "observed"
+    assert turn_obs["journal_observation"]["completed_phases"] == []
+    assert turn_obs["journal_observation"]["recorded_effects"]["state_written"] is False
+    assert turn_obs["journal_observation"]["recorded_effects"]["quota_spent"] is False
+    assert turn_obs["effects"]["host_invoked"] is False
+    assert turn_obs["host_failure"]["kind"] == "contract_rejected"
+    assert turn_obs["host_failure"]["attempt"] == 1
+    assert receipt_obs.get("pending_turn_retired_reason") == "current_turn_work_changed"
+    assert not (runtime_obs / "benchmark-pending-turn.json").exists()
+    assert not (tmp_path / f"{provider}-work-changed-observed" / "codex-invocations.log").exists()
+
+    # 2. Unavailable journal readback counterfactual preserves pending with resume_turn_key.
+    env_unavail, runtime_unavail = setup_work_changed_case(tmp_path / f"{provider}-work-changed-unavailable", inject_unavailable=True)
+    receipt_unavail = worker.run_once(env_unavail)
+    assert receipt_unavail["ok"] is False
+    turn_unavail = receipt_unavail["turn_execution"]
+    assert turn_unavail["error_code"] == "current_turn_work_changed"
+    assert turn_unavail["journal_observation"] == {"scope": "original_turn", "status": "unavailable"}
+    assert "pending_turn_retired_reason" not in receipt_unavail
+    pending_unavail = runtime_unavail / "benchmark-pending-turn.json"
+    assert pending_unavail.exists()
+    assert json.loads(pending_unavail.read_text())["resume_turn_key"] == turn_unavail["resume_turn_key"]
+    assert not (tmp_path / f"{provider}-work-changed-unavailable" / "codex-invocations.log").exists()

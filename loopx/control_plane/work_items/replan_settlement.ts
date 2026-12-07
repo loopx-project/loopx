@@ -5,9 +5,11 @@ import {
   REPLAN_SETTLEMENT_REQUEST_SCHEMA as GENERATED_REPLAN_SETTLEMENT_REQUEST_SCHEMA,
   REPLAN_SETTLEMENT_RESULT_SCHEMA,
 } from "../coordination/coordination_state_contract.generated.ts";
+import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   optionalNonEmptyString,
+  requireBoolean,
   requireJsonObject,
   requireNonEmptyString,
 } from "../runtime_decode.ts";
@@ -205,7 +207,19 @@ export function projectReplanSettlementContract(
     request.semantic_replan_obligation_id,
     "semantic_replan_obligation_id",
   );
-  if (selectedTodoId !== null) {
+  // The native selector supplies an admitted Todo. A controller also sees
+  // frontier recommendations, which cannot displace a required planning Turn.
+  const observation = request.turn_observation === undefined
+    ? null : requireJsonObject(request.turn_observation, "turn_observation");
+  const receiptTodoId = optionalNonEmptyString(observation?.receipt_bound_todo_id, "receipt_bound_todo_id");
+  if (receiptTodoId !== null && receiptTodoId !== selectedTodoId) {
+    throw new EffectRuntimeRequestError("Selected Todo does not match the original replan receipt");
+  }
+  const planningOnly = observation !== null &&
+    requireNonEmptyString(observation.effective_action, "turn_observation.effective_action") === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED &&
+    requireBoolean(observation.must_attempt, "turn_observation.must_attempt") &&
+    !requireBoolean(observation.delivery_allowed, "turn_observation.delivery_allowed");
+  if (selectedTodoId !== null && (receiptTodoId !== null || !planningOnly)) {
     return {
       schema_version: REPLAN_SETTLEMENT_CONTRACT_SCHEMA,
       single_binding_required: true,

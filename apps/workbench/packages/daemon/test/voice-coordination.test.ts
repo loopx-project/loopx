@@ -72,7 +72,7 @@ test('native voice prepares collaboration, delegates to Pi and relays its asynch
   assert.match(state.messages.find(m => m.kind === 'message')!.result, /loochat-ready:true/);
   assert.equal(signals.filter(s => s.type === 'transcript' && s.text.includes('已收到成员结果')).length, 1);
   const request = h.calls().find(c => c.method === 'thread/realtime/start');
-  assert.match(request.params.realtimeStartInstructions, /loochat spawn/);
+  assert.match(request.params.realtimeStartInstructions, /loopx-context spawn/);
   assert.equal(request.params.clientManagedHandoffs, true);
   assert.equal(h.calls().filter(c => c.method === 'thread/realtime/appendSpeech').length, 2);
   assert.equal(h.calls().filter(c => c.method === 'turn/start').length, 1, 'only the result starts a prompted lead turn');
@@ -103,7 +103,7 @@ for (const target of ['worker', 'reviewer', 'terminal', 'alternate', 'z-worker']
     assert.equal(h.store.listEventsOfType(h.thread.id, 'voice.message').filter(e => e.data.role === 'assistant').length, 2);
     const instructions = h.calls().find(c => c.method === 'thread/realtime/start').params.realtimeStartInstructions;
     assert.match(instructions, /existing conversation/);
-    assert.match(instructions, new RegExp(`loochat send ${h.thread.id}`));
+    assert.match(instructions, new RegExp(`loopx-context send ${h.thread.id}`));
     await assert.rejects(h.team.command(coordinator.id, { op: 'spawn', name: 'unexpected', agent: target, text: 'x', requestId: 'bad' }), /绑定/);
     await voice.stop(); voice.dispose();
     const reopened = h.open(); t.after(() => reopened.voice.dispose()); await reopened.start();

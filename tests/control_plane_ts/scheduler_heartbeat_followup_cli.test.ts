@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { isSupportedNodeVersion } from "../../loopx/control_plane/runtime/node_version.ts";
+import { isSupportedNodeVersion, isSupportedOarNodeVersion } from "../../loopx/control_plane/runtime/node_version.ts";
 
 type CleanupContext = {
   after(callback: () => void | Promise<void>): void;
@@ -23,11 +23,41 @@ const agentId = "agent-followup-cli";
 const turnId = "turn-followup-cli";
 
 test("heartbeat follow-up CLI applies minimum Node prerelease precedence", () => {
-  assert.equal(isSupportedNodeVersion("22.22.2"), false);
-  assert.equal(isSupportedNodeVersion("22.22.3-rc.1"), false);
-  assert.equal(isSupportedNodeVersion("22.22.3"), true);
-  assert.equal(isSupportedNodeVersion("22.22.4-rc.1"), true);
-  assert.equal(isSupportedNodeVersion("22.22.3+build.1"), true);
+  const cases: Array<[string, boolean]> = [
+    ["22.22.3", false],
+    ["24.20.9", false],
+    ["24.21.0-rc.1", false],
+    ["v24.21.0-0+build.1", false],
+    ["24.21.0", true],
+    [" v24.21.0\n", true],
+    ["24.21.1-rc.1", true],
+    ["24.21.0+build.1", true],
+    ["24.21.0+build-5.0", true],
+    ["25.0.0-alpha.1", true],
+    ["", false],
+    ["v24.21.0-", false],
+    ["v24.22.0-", false],
+    ["v24.21.0+", false],
+    ["v24.21.0+bad space!", false],
+    ["v24.21.0+a+b", false],
+    ["v24.22.0-rc 1", false],
+    ["v24.22.0-rc..1", false],
+    ["v24.22.0-.rc", false],
+    ["v24.22.0-rc.", false],
+    ["v24.21.0+..", false],
+    ["v24.21.0+.a", false],
+    ["v24.21.0+a.", false],
+    ["v+24.21.0", false],
+    ["V24.21.0", false],
+    ["v\u0662\u0664.\u0662\u0661.\u0660", false],
+    ["\ufeffv24.21.0", false],
+    ["\x85v24.21.0", false],
+    ["\u00a0v24.21.0", false],
+  ];
+  for (const [version, expected] of cases) {
+    assert.equal(isSupportedNodeVersion(version), expected, `isSupportedNodeVersion(${JSON.stringify(version)})`);
+    assert.equal(isSupportedOarNodeVersion(version), expected, `isSupportedOarNodeVersion(${JSON.stringify(version)})`);
+  }
 });
 
 async function tempRuntime(t: CleanupContext): Promise<string> {

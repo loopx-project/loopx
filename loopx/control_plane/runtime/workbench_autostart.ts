@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, 
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { nodeTypescriptFlags } from './node_version.ts';
 
 type CommandResult = { code: number; stdout: string };
 export type ServiceRun = (command: string, args: string[]) => Promise<CommandResult>;
@@ -32,9 +33,10 @@ export function privateWrite(file: string, content: string): void {
   finally { rmSync(temporary, { force: true }); }
 }
 
-export function servicePlan(state: string, options: { platform?: string; home?: string; configHome?: string;
+export function servicePlan(state: string, options: { platform?: string; arch?: string; home?: string; configHome?: string;
   node?: string; runner?: string; path?: string; host?: string } = {}): ServicePlan {
   const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
   if (platform !== 'darwin' && platform !== 'linux') throw new Error('Autostart requires macOS launchd or Linux systemd --user.');
   state = existsSync(state) ? realpathSync(state) : resolve(state);
   const home = options.home ?? homedir();
@@ -43,6 +45,7 @@ export function servicePlan(state: string, options: { platform?: string; home?: 
   const file = platform === 'darwin' ? join(home, 'Library/LaunchAgents', `${label}.plist`)
     : join(options.configHome ?? process.env.XDG_CONFIG_HOME ?? join(home, '.config'), 'systemd/user', label);
   const args = [options.node ?? realpathSync(process.execPath), '--no-warnings', '--experimental-strip-types',
+    ...nodeTypescriptFlags(platform, arch),
     options.runner ?? fileURLToPath(new URL('./workbench_service.ts', import.meta.url)), state];
   const environment = { HOME: home, PATH: options.path ?? process.env.PATH ?? '/usr/bin:/bin', WORKBENCH_HOST: options.host ?? '127.0.0.1' };
   [state, file, ...args, ...Object.values(environment)].forEach(validateText);
@@ -120,8 +123,9 @@ export class WorkbenchAutostart {
   private owned(): ServicePlan | null {
     if (!this.registered()) return null;
     const record = JSON.parse(readFileSync(this.recordFile(), 'utf8')) as ServicePlan;
-    if (!Array.isArray(record.args) || record.args.length !== 5 || !record.environment) throw new Error('Autostart registration is unreadable; no service changed.');
-    const expected = servicePlan(this.state, { ...this.options, node: record.args[0], runner: record.args[3],
+    if (!Array.isArray(record.args) || record.args.length < 5 || !record.environment) throw new Error('Autostart registration is unreadable; no service changed.');
+    const runner = record.args[record.args.length - 2];
+    const expected = servicePlan(this.state, { ...this.options, node: record.args[0], runner,
       home: record.environment.HOME, path: record.environment.PATH, host: record.environment.WORKBENCH_HOST });
     const location = this.plan();
     if (record.file !== location.file || record.label !== location.label || record.platform !== location.platform ||
