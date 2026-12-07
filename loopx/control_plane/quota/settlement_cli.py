@@ -568,7 +568,9 @@ def quota_rollout_details(
             # otherwise lossy sources keep legacy strict recovery.
             try:
                 safe = _safe_details({"semantic_replan_review_kind": review["kind"],
-                    "semantic_replan_review_stop_condition": review["stop_condition"]})
+                    "semantic_replan_review_stop_condition": review["stop_condition"],
+                    **({"semantic_replan_review_frontier_revision": review["frontier_revision"]}
+                       if "frontier_revision" in review else {})})
             except ValueError:
                 safe = {}
             stop_condition = review.get("stop_condition")
@@ -592,6 +594,9 @@ def quota_rollout_details(
                     "semantic_replan_review_stop_condition_sha256": hashlib.sha256(
                         stop_condition.encode("utf-8")
                     ).hexdigest(),
+                    **({"semantic_replan_review_frontier_revision":
+                        safe["semantic_replan_review_frontier_revision"]}
+                       if "semantic_replan_review_frontier_revision" in safe else {}),
                 }
                 if stop_condition == AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION:
                     stop_details["semantic_replan_review_stop_contract_id"] = (
