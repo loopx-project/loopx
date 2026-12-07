@@ -216,7 +216,7 @@ function makeRelease(
 export function acquireSqliteAuthorityHandle(
   path: string,
   mode: SqliteAuthorityHandleMode,
-  openFresh: () => DatabaseSync | null,
+  openFresh: (captureAfterCreate: (identity?: { dev: bigint; ino: bigint }) => void) => DatabaseSync | null,
 ): SqliteAuthorityPooledHandle | null {
   const resolvedPath = resolve(path);
   const key = `${mode}:${resolvedPath}`;
@@ -246,11 +246,14 @@ export function acquireSqliteAuthorityHandle(
   }
   // Capture the existing inode BEFORE openFresh() so a path rename between open
   // and stat cannot tag a handle open on the old inode with the replacement inode.
-  const preOpenInode = statInode(resolvedPath);
-  const db = openFresh();
+  let borrowedInode = config.enabled ? statInode(resolvedPath) : null;
+  const db = openFresh((identity) => {
+    // The store can reserve a missing database inside openFresh. Capture that
+    // reservation before SQLite opens it. A later pathname cannot identify a handle.
+    if (config.enabled && !borrowedInode) borrowedInode = identity ?? statInode(resolvedPath);
+  });
   if (!db) return null;
   if (config.enabled) misses += 1;
-  const borrowedInode = preOpenInode ?? statInode(resolvedPath);
   return {
     db,
     reused: false,

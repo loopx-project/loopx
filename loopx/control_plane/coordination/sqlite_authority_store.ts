@@ -198,7 +198,6 @@ function checkSymlinkTarget(dbPath: string): void {
  * `dbPath` so no POSIX `fcntl` lock is ever released by closing a duplicate fd.
  */
 function ensurePrivateAuthorityDbFile(dbPath: string): void {
-  if (process.platform === "win32") return;
   let existing;
   try {
     existing = lstatSync(dbPath, { throwIfNoEntry: false });
@@ -943,7 +942,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
       } catch (error) { db.close(); throw error; }
     };
 
-    const handle = acquireSqliteAuthorityHandle(this.path, "rw", () => {
+    const handle = acquireSqliteAuthorityHandle(this.path, "rw", (captureAfterCreate) => {
       const {driver: sqlite} = sqliteAuthorityRuntime();
       if (this.existingOnly) {
         if (!existsSync(this.path)) protocol("Selected SQLite authority database is missing");
@@ -979,6 +978,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
       ensureAuthorityDirectory(dirname(this.path));
       ensurePrivateAuthorityDbFile(this.path);
       const preOpen = capturePreOpenTargetStat(this.path);
+      captureAfterCreate(preOpen?.ok ? preOpen : undefined);
       // On POSIX (after 0600 pre-create), open with URI mode=rw (no SQLITE_OPEN_CREATE)
       // so SQLite can never create a file outside the explicit private creation step.
       const openLocation =
