@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -19,6 +21,10 @@ TaskValidator = Callable[
     [Mapping[str, Any], Mapping[str, Any]],
     Mapping[str, Any],
 ]
+
+
+class CodexRoleValidatorUnavailable(ValueError):
+    """The scoped role's declared validator executable cannot be located."""
 
 
 def _normalize_argv(value: Sequence[str], *, label: str) -> list[str]:
@@ -105,12 +111,27 @@ def normalize_reward_memory_reflection_validation(
     }
 
 
+def _resolve_role_validator_executable(executable: str, project: Path, role_workspace: Path) -> Path:
+    if os.path.dirname(executable):
+        resolved = shutil.which(str(project / executable))
+    else:
+        search_path = os.pathsep.join(str(project / entry) for entry in os.get_exec_path())
+        resolved = shutil.which(executable, path=search_path)
+    if resolved is None:
+        raise CodexRoleValidatorUnavailable("Codex role validator executable is unavailable")
+    path = Path(resolved).resolve()
+    if path.is_relative_to(role_workspace) or path.is_relative_to(role_workspace.resolve()):
+        raise ValueError("Codex role validator executable must be outside the role workspace")
+    return path
+
+
 def build_loopx_turn_command_validator(
     argv: Sequence[str],
     *,
     project: Path,
     timeout_seconds: float,
     failure_recovery_kind: str = LoopXTurnResultKind.REPAIR_REQUIRED.value,
+    role_workspace: Path | None = None,
 ) -> TaskValidator:
     """Build a trusted argv-only postcondition validator for one Turn workspace."""
 
@@ -123,6 +144,12 @@ def build_loopx_turn_command_validator(
             "task validator failure recovery must be repair_required or replan_required"
         )
 
+    command = normalized
+    if role_workspace is not None:
+        role_workspace = role_workspace.resolve()
+        executable = _resolve_role_validator_executable(normalized[0], project, role_workspace)
+        command = [str(executable), *normalized[1:]]
+
     def validate(
         _plan: Mapping[str, Any],
         result: Mapping[str, Any],
@@ -130,8 +157,12 @@ def build_loopx_turn_command_validator(
         from ...extensions.process_runtime import no_console_creationflags
 
         try:
+            if role_workspace is not None and _resolve_role_validator_executable(
+                normalized[0], project, role_workspace,
+            ) != Path(command[0]):
+                raise ValueError("Codex role validator executable changed after admission")
             completed = subprocess.run(
-                normalized,
+                command,
                 cwd=project,
                 input=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
                 text=True, encoding="utf-8", errors="replace",
@@ -141,7 +172,7 @@ def build_loopx_turn_command_validator(
                 check=False,
                 creationflags=no_console_creationflags(),
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             return {
                 "status": "inconclusive",
                 "validator_kind": "command",

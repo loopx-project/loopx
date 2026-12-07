@@ -88,6 +88,7 @@ from .host_failure import (
 )
 from .journal_store import (
     LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+    TURN_KEY_RE,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
     record_host_attempt_runtime,
@@ -227,6 +228,18 @@ def _build_staged_dispatch_request(plan: Mapping[str, Any]) -> dict[str, Any]:
     return _complete_loopx_turn_host_request(request)
 
 
+def _native_role_write_scope(
+    request: Mapping[str, Any], runner: HostRunner | None,
+) -> str | None:
+    if not isinstance(runner, JournaledRoleHostRunner):
+        return None
+    from ...extensions.codex_native_child import configured_native_child_limit
+
+    if configured_native_child_limit(request) is not None:
+        raise ValueError("Codex role preview cannot reuse an admitted native-child topology")
+    return runner.write_scope
+
+
 def _prepare_host_dispatch(
     request: dict[str, Any], plan: Mapping[str, Any], *, journal_path: Path,
     journal: Mapping[str, Any] | None, decision: Mapping[str, Any] | None,
@@ -252,15 +265,8 @@ def _prepare_host_dispatch(
             if reason is not None:
                 return capture, prepared, reason
         request = prepared
-    required_write_scope = None
-    if isinstance(runner, JournaledRoleHostRunner):
-        from ...extensions.codex_native_child import configured_native_child_limit
-
-        if configured_native_child_limit(request) is not None:
-            raise ValueError("Codex role preview cannot reuse an admitted native-child topology")
-        required_write_scope = runner.write_scope
     complete_turn_host_source(
-        request, operation="host_dispatch_context", required_write_scope=required_write_scope,
+        request, operation="host_dispatch_context", required_write_scope=_native_role_write_scope(request, runner),
     )
     if isinstance(runner, JournaledRoleHostRunner) and runner.prepare is not None:
         runner.prepare(request)
@@ -1574,6 +1580,48 @@ def _read_retained_turn_result(
     return payload
 
 
+def _role_preview_without_work(
+    plan: Mapping[str, Any], runner: HostRunner | None, transaction: Mapping[str, Any],
+) -> bool:
+    route = plan.get("route")
+    boundary = plan.get("boundary")
+    turn_key = transaction.get("turn_key")
+    return (
+        isinstance(runner, JournaledRoleHostRunner)
+        and plan.get("ok") is True
+        and isinstance(boundary, Mapping) and boundary.get("inspection_only") is not True
+        and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key) is not None
+        and isinstance(route, Mapping) and route.get("kind") in ("blocked", "wait")
+        and route.get("would_invoke_host") is False and route.get("selected_todo") is None
+    )
+
+
+def _preview_turn_execution(
+    plan: Mapping[str, Any], transaction: Mapping[str, Any], *,
+    host_runner: HostRunner | None, resume_existing_turn: bool,
+    host_projection: Mapping[str, Any], effects: Mapping[str, bool],
+) -> dict[str, Any]:
+    if resume_existing_turn or not _role_preview_without_work(plan, host_runner, transaction):
+        request = TurnHostReplayRequest(explicit_replay=False).initial(plan)
+        route = plan.get("route")
+        if (
+            isinstance(host_runner, JournaledRoleHostRunner)
+            and isinstance(route, Mapping) and route.get("would_invoke_host") is True
+        ):
+            from ..quota.turn_envelope import complete_turn_host_source
+
+            complete_turn_host_source(request, required_write_scope=_native_role_write_scope(request, host_runner))
+    preview = {
+        "schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+        "status": "preview",
+        "host": host_projection,
+        "result_kind": None,
+        "receipt": None,
+        "scheduler": {"disposition": "not_evaluated"},
+    }
+    return execution_payload(plan, preview, execute=False, replayed=False, effects=effects)
+
+
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1627,6 +1675,17 @@ def run_loopx_turn_once(
         "host": "generic-cli" if argv is not None else str(planned_host.get("kind") or ""),
         "host_input_renderer": host_input_renderer,
     }
+    empty_effects = {
+        "host_invoked": False,
+        "state_written": False,
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+    if not execute:
+        return _preview_turn_execution(
+            plan, transaction_plan, host_runner=host_runner, resume_existing_turn=resume_existing_turn,
+            host_projection=host_projection, effects=empty_effects,
+        )
     request_builder = TurnHostReplayRequest(explicit_replay=execute and explicit_replay)
     request, turn_key = resolve_turn_request_or_quiet_wait(
         plan=plan, transaction_plan=transaction_plan, execute=execute,
@@ -1634,12 +1693,6 @@ def run_loopx_turn_once(
         decision_capture_payload=decision_capture_payload,
         journal_path_fn=turn_journal_path, request_builder=request_builder.initial,
     )
-    empty_effects = {
-        "host_invoked": False,
-        "state_written": False,
-        "quota_spent": False,
-        "scheduler_acknowledged": False,
-    }
     fail_closed = managed_executor_unavailable_payload(
         plan, execute=execute, host_projection=host_projection
     )
@@ -1647,22 +1700,6 @@ def run_loopx_turn_once(
         # Refuse before journal/host/quota when the planned executor cannot launch.
         return execution_payload(
             plan, fail_closed, execute=True, replayed=False, effects=empty_effects
-        )
-    if not execute:
-        preview = {
-            "schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
-            "status": "preview",
-            "host": host_projection,
-            "result_kind": None,
-            "receipt": None,
-            "scheduler": {"disposition": "not_evaluated"},
-        }
-        return execution_payload(
-            plan,
-            preview,
-            execute=False,
-            replayed=False,
-            effects=empty_effects,
         )
     if writeback is None or spend is None or scheduler is None:
         raise ValueError(

@@ -100,8 +100,11 @@ export async function startDaemon(env = {}, opts = {}) {
   const port = await freePort();
   let previewPort = await freePort();
   while (previewPort === port) previewPort = await freePort();
+  const inheritedEnv = { ...process.env };
+  // A host Codex profile overrides the isolated home. Keep only explicit fixture overrides.
+  delete inheritedEnv.CODEX_HOME;
   const daemonEnv = {
-    ...process.env,
+    ...inheritedEnv,
     HOME: homeDir,
     // A host Codex profile takes precedence over HOME for transcript discovery.
     CODEX_HOME: join(env.HOME ?? homeDir, '.codex'),
