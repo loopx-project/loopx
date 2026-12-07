@@ -535,6 +535,15 @@ def capability_configuration_editor(
                 "binding in Lark settings or through the capability CLI."
             ),
         },
+        "verify_tree_packs": {
+            "supported_scopes": ["machine"],
+            "writable_scopes": [],
+            "fields": [],
+            "read_only_reason": (
+                "Local VerifyTree pack paths are machine-private. Configure them "
+                "with the local `loopx machine-config` CLI, never through the Dashboard."
+            ),
+        },
     }
     definition = definitions.get(capability_id)
     if definition is None:

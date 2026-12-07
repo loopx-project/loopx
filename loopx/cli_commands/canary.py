@@ -781,6 +781,14 @@ def handle_canary_command(
                 lambda value: str(value["error"]) + "\n",
             )
             return 1
+        premerge_runtime_root: Path | None = None
+        if runtime_root_arg or registry_path is not None:
+            resolved_reg = load_registry(registry_path) if registry_path is not None else {}
+            premerge_runtime_root = resolve_runtime_root(
+                resolved_reg,
+                runtime_root_arg,
+                registry_path=registry_path,
+            )
         payload = build_premerge_validation_gate(
             catalog_path=catalog_path,
             changed_files=changed_files,
@@ -792,6 +800,7 @@ def handle_canary_command(
             include_deep_checks=bool(args.include_deep_checks),
             parallel_jobs=args.jobs,
             repo_root=target_repo_root,
+            runtime_root=premerge_runtime_root,
             progress_callback=(
                 None
                 if bool(args.no_execute) or bool(args.no_progress)
