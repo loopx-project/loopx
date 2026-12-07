@@ -20,16 +20,35 @@ from typing import Any
 
 
 def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
-    """Select the existing distribution, or the standalone core when absent.
+    """Select the distribution delivering the runtime for this installation.
 
     Callers still verify that its RECORD owns their actual imported file.
     Missing metadata, redirected records and content checks keep their original
     failure behavior.
     """
     try:
-        return lookup("loopx")
+        installed = lookup("loopx")
     except PackageNotFoundError:
         return lookup("loopx-core")
+
+    # The split release's loopx wheel contains only metadata and pins its Core
+    # owner. A full loopx wheel or an editable source install owns its own code.
+    try:
+        requires = getattr(installed, "requires", None) or ()
+        if not any(requirement.replace(" ", "") == f"loopx-core=={installed.version}" for requirement in requires):
+            return installed
+        info = Path(f"loopx-{installed.version}.dist-info")
+        records = distribution_recorded_files(installed)
+        if not records or any(
+            not Path(path).is_relative_to(info) or ".." in Path(path).parts or Path(path) == info / "entry_points.txt"
+            for path, _ in records
+        ):
+            return installed
+        core = lookup("loopx-core")
+        return core if core.name == "loopx-core" and core.version == installed.version else installed
+    except (PackageNotFoundError, OSError, ValueError):
+        # Missing dependencies or unreadable metadata cannot establish ownership.
+        return installed
 
 
 def distribution_record_path(item: PackagePath) -> Path:
@@ -144,9 +163,17 @@ def inspect_builtin_capability_distribution(
         core_version: str | None = distribution("loopx-core").version
     except PackageNotFoundError:
         core_version = None
+    metadata_unreadable = False
     try:
         implementation = distribution(distribution_name)
     except PackageNotFoundError:
+        implementation = None
+    except (OSError, UnicodeError):
+        # Python 3.15 can read metadata while selecting a distribution.
+        # Discovery confirms installation without requiring readable metadata.
+        implementation = next(iter(Distribution.discover(name=distribution_name)), None)
+        metadata_unreadable = True
+    if implementation is None:
         return {
             "distribution": distribution_name,
             "installed": False,
@@ -161,8 +188,14 @@ def inspect_builtin_capability_distribution(
             "unowned_resources": [],
         }
 
+    version = None
+    if not metadata_unreadable:
+        try:
+            version = implementation.metadata.get("Version") or None
+        except (OSError, UnicodeError):
+            pass
     editable_flag = read_editable_direct_url(implementation)
-    invalid_metadata = editable_flag is None
+    invalid_metadata = version is None or editable_flag is None
     editable = bool(editable_flag)
     entries = distribution_recorded_files(implementation)
     package_parent = Path(__file__).resolve().parent.parent
@@ -204,7 +237,7 @@ def inspect_builtin_capability_distribution(
     reasons: list[str] = []
     if core_version is None:
         reasons.append("core_distribution_missing")
-    elif implementation.version != core_version:
+    elif version is not None and version != core_version:
         reasons.append("version_mismatch")
     if invalid_metadata:
         reasons.append("invalid_companion_metadata")
@@ -218,7 +251,7 @@ def inspect_builtin_capability_distribution(
         "distribution": distribution_name,
         "installed": True,
         "ready": not reasons,
-        "version": implementation.version,
+        "version": version,
         "core_version": core_version,
         "reason": reasons[0] if reasons else None,
         "reasons": reasons,

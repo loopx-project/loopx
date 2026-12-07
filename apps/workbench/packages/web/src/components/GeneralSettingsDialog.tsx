@@ -30,8 +30,8 @@ export function GeneralSettingsDialog({ api, onSave, onClose }: {
     const next = { ...value, ...patch };
     const prevCapture = value.ledgerCapture !== false;
     const nextCapture = next.ledgerCapture !== false;
-    const prevSupervision = value.supervisionEnabled === true;
-    const nextSupervision = next.supervisionEnabled === true;
+    const prevSupervision = value.supervisionEnabled !== false;
+    const nextSupervision = next.supervisionEnabled !== false;
     if (
       next.startupPage === value.startupPage &&
       next.autoArchiveDays === value.autoArchiveDays &&
@@ -105,11 +105,11 @@ export function GeneralSettingsDialog({ api, onSave, onClose }: {
             <span>{t('general.supervisionEnabled')}</span>
             <Popover label={t('general.supervisionEnabled')} triggerLabel={t('general.supervisionEnabled')} placement="below" align="end"
               triggerClassName="context-btn general-select" panelClassName="general-startup-menu" disabled={saving}
-              trigger={<>{t(value.supervisionEnabled === true ? 'general.supervisionEnabledOn' : 'general.supervisionEnabledOff')}<IconChevron size={12} open /></>}>
+              trigger={<>{t(value.supervisionEnabled !== false ? 'general.supervisionEnabledOn' : 'general.supervisionEnabledOff')}<IconChevron size={12} open /></>}>
               {close => [true, false].map(supervisionEnabled => <button key={String(supervisionEnabled)} type="button" className="pop-item compact"
-                role="menuitemradio" aria-checked={(value.supervisionEnabled === true) === supervisionEnabled} onClick={() => { close(); save({ supervisionEnabled }); }}>
+                role="menuitemradio" aria-checked={(value.supervisionEnabled !== false) === supervisionEnabled} onClick={() => { close(); save({ supervisionEnabled }); }}>
                 <span className="pop-item-label">{t(supervisionEnabled ? 'general.supervisionEnabledOn' : 'general.supervisionEnabledOff')}</span>
-                <span className="pop-item-check">{(value.supervisionEnabled === true) === supervisionEnabled && <IconCheck size={14} />}</span>
+                <span className="pop-item-check">{(value.supervisionEnabled !== false) === supervisionEnabled && <IconCheck size={14} />}</span>
               </button>)}
             </Popover>
           </div>

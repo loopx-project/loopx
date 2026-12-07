@@ -33,7 +33,7 @@ async function setup(mode = 'success') {
   const server = borrowingServer(service); await listenPrivate(server, socket);
   const root = await manager.createThread({ agent: 'research-account', cwd });
   const env = { ...process.env, ...service.environment(root.id) };
-  const cli = async (...args: string[]) => JSON.parse((await exec(process.execPath, [join(here, '../bin/loochat'), ...args], { env })).stdout);
+  const cli = async (...args: string[]) => JSON.parse((await exec(process.execPath, [join(here, '../bin/loopx-context'), ...args], { env })).stdout);
   const call = (body: unknown) => service.command(root.id, body) as Promise<any>;
   return { dir, adapters, store, manager, service, call, cli, async close() {
     await service.dispose(); await manager.shutdown(); await new Promise<void>(r => server.close(() => r()));

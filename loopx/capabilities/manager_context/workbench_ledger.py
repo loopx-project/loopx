@@ -55,7 +55,7 @@ def resolve_workbench_steward_credential_path(
         return Path(explicit).expanduser()
 
     candidates: list[Path] = []
-    data_dir = env.get("LOOCHAT_DATA_DIR", "").strip()
+    data_dir = env.get("LOOPX_WORKBENCH_DATA_DIR", "").strip() or env.get("LOOCHAT_DATA_DIR", "").strip()
     if data_dir:
         candidates.append(Path(data_dir).expanduser() / "steward" / "credential.json")
     state_dir = env.get("WORKBENCH_STATE_DIR", "").strip()
@@ -65,6 +65,7 @@ def resolve_workbench_steward_credential_path(
     if not _is_ephemeral_runtime_root(runtime_root):
         xdg_state = env.get("XDG_STATE_HOME", "").strip()
         base_state = Path(xdg_state).expanduser() if xdg_state else (Path.home() / ".local" / "state")
+        candidates.append(base_state / "loopx-workbench" / "data" / "steward" / "credential.json")
         candidates.append(base_state / "loochat-workbench" / "data" / "steward" / "credential.json")
 
     for path in candidates:

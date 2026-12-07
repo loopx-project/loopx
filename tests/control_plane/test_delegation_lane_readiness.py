@@ -54,6 +54,7 @@ def test_unknown_lane_cannot_be_promoted_to_idle(service, damage):  # noqa: F811
         record = json.loads(released)
         record.pop("released_at", None)
         record["host"] = "another-fixture-machine"
+        record["machine_id"] = "another-fixture-machine-id"
         path.write_text(json.dumps(record))
     else:
         path.write_text("{unreadable")

@@ -17,6 +17,12 @@ from ..coordination.local_authority import (
     local_authority_is_promoted,
     read_canonical_todos_if_promoted,
 )
+from ..goals.acceptance import (
+    GoalAcceptanceRejected,
+    inspect_goal_acceptance,
+    public_goal_acceptance,
+    refine_goal_outcome,
+)
 from ..goals.activation import goal_is_stopped
 from ..goals.state_resolution import resolve_goal_state
 from ..hook_runtime.request_scope import current_hook_registry_snapshots, load_scoped_registry
@@ -39,22 +45,26 @@ def staged_successor_todo_id(settlement_identity: SettlementIdentity) -> str:
     return "todo_" + hashlib.sha256(operation_id.encode("utf-8")).hexdigest()[:24]
 
 
-def has_committed_replan_settlement_proof(
+def _load_committed_replan_settlement_journal(
     *,
     runtime_root: Path,
     registry_path: Path | None,
     settlement_identity: SettlementIdentity,
     turn_key: str,
     goal_ref: Mapping[str, object] | None,
-) -> bool:
-    """Verify both Turn journal commit status and durable settlement receipts."""
+    preloaded_journal: Mapping[str, Any] | None = None,
+) -> Mapping[str, Any] | None:
     if not settlement_identity.replan_obligation_id or settlement_identity.todo_id or not turn_key:
-        return False
-    journal = load_turn_journal(
-        turn_journal_path(runtime_root, goal_id=settlement_identity.goal_id, turn_key=turn_key)
+        return None
+    journal = (
+        preloaded_journal
+        if preloaded_journal is not None
+        else load_turn_journal(
+            turn_journal_path(runtime_root, goal_id=settlement_identity.goal_id, turn_key=turn_key)
+        )
     )
     if not isinstance(journal, Mapping) or journal.get("status") != "committed":
-        return False
+        return None
     readback = read_heartbeat_settlement(
         runtime_root,
         goal_id=settlement_identity.goal_id,
@@ -65,13 +75,36 @@ def has_committed_replan_settlement_proof(
         registry_path=registry_path,
         goal_ref=goal_ref,
     )
-    return (
+    if not (
         readback is not None
         and readback.settlement.failure is None
         and readback.settlement.value is not None
         and readback.writeback_run is not None
         and readback.writeback_event is not None
         and readback.spend_event is not None
+    ):
+        return None
+    return journal
+
+
+def has_committed_replan_settlement_proof(
+    *,
+    runtime_root: Path,
+    registry_path: Path | None,
+    settlement_identity: SettlementIdentity,
+    turn_key: str,
+    goal_ref: Mapping[str, object] | None,
+) -> bool:
+    """Verify both Turn journal commit status and durable settlement receipts."""
+    return (
+        _load_committed_replan_settlement_journal(
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            settlement_identity=settlement_identity,
+            turn_key=turn_key,
+            goal_ref=goal_ref,
+        )
+        is not None
     )
 
 
@@ -158,6 +191,7 @@ def save_replan_successor_turn_locator(
     settlement_identity: SettlementIdentity,
     todo_id: str,
     turn_key: str,
+    requested_outcome_id: str | None = None,
 ) -> Path:
     """Persist exact originating Turn key keyed by deterministic successor ID."""
     if (
@@ -181,7 +215,7 @@ def save_replan_successor_turn_locator(
         raise ValueError("replan successor locator path must not be a symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
     protect_private_path(path.parent, directory=True)
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": REPLAN_SUCCESSOR_LOCATOR_SCHEMA_VERSION,
         "goal_id": settlement_identity.goal_id,
         "agent_id": settlement_identity.agent_id,
@@ -190,6 +224,8 @@ def save_replan_successor_turn_locator(
         "replan_obligation_id": settlement_identity.replan_obligation_id,
         "turn_instance_id": settlement_identity.turn_instance_id,
     }
+    if isinstance(requested_outcome_id, str) and requested_outcome_id.strip():
+        payload["requested_outcome_id"] = requested_outcome_id.strip()
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(temporary_name)
     try:
@@ -229,14 +265,12 @@ def remove_replan_successor_turn_locator(
     path.unlink(missing_ok=True)
 
 
-def _load_replan_successor_turn_locator(
+def _load_replan_successor_locator_doc(
     runtime_root: Path,
     *,
     goal_id: str,
     todo_id: str,
-    agent_id: str,
-    replan_obligation_id: str,
-) -> str | None:
+) -> dict[str, Any] | None:
     try:
         path = _replan_successor_locator_path(runtime_root, goal_id=goal_id, todo_id=todo_id)
     except ValueError:
@@ -250,17 +284,230 @@ def _load_replan_successor_turn_locator(
     if not isinstance(doc, Mapping):
         return None
     turn_key = doc.get("turn_key")
+    agent_id = doc.get("agent_id")
+    obligation_id = doc.get("replan_obligation_id")
     if (
         doc.get("schema_version") != REPLAN_SUCCESSOR_LOCATOR_SCHEMA_VERSION
         or doc.get("goal_id") != goal_id
         or doc.get("todo_id") != todo_id
-        or doc.get("agent_id") != agent_id
-        or doc.get("replan_obligation_id") != replan_obligation_id
+        or not isinstance(agent_id, str)
+        or not agent_id
+        or not isinstance(obligation_id, str)
+        or not obligation_id
         or not isinstance(turn_key, str)
         or not TURN_KEY_RE.fullmatch(turn_key)
     ):
         return None
-    return turn_key
+    return dict(doc)
+
+
+def _load_replan_successor_locator_details(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str,
+    replan_obligation_id: str,
+) -> tuple[str, str | None] | None:
+    doc = _load_replan_successor_locator_doc(runtime_root, goal_id=goal_id, todo_id=todo_id)
+    if (
+        doc is None
+        or doc.get("agent_id") != agent_id
+        or doc.get("replan_obligation_id") != replan_obligation_id
+    ):
+        return None
+    raw_outcome_id = doc.get("requested_outcome_id")
+    requested_outcome_id = (
+        raw_outcome_id.strip()
+        if isinstance(raw_outcome_id, str) and raw_outcome_id.strip()
+        else None
+    )
+    return str(doc["turn_key"]), requested_outcome_id
+
+
+def _load_replan_successor_turn_locator(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str,
+    replan_obligation_id: str,
+) -> str | None:
+    details = _load_replan_successor_locator_details(
+        runtime_root,
+        goal_id=goal_id,
+        todo_id=todo_id,
+        agent_id=agent_id,
+        replan_obligation_id=replan_obligation_id,
+    )
+    return details[0] if details is not None else None
+
+
+def outcome_contract_snapshot(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    acceptance = public_goal_acceptance(
+        inspect_goal_acceptance(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            runtime_root=str(runtime_root),
+            agent_id=agent_id,
+            include_work_details=False,
+        )
+    )
+    contract = acceptance.get("goal_acceptance_contract")
+    reqs = contract.get("outcome_requirements") if isinstance(contract, Mapping) else {}
+    reqs_map = reqs if isinstance(reqs, Mapping) else {}
+    return (
+        str(acceptance.get("provider_revision") or ""),
+        [dict(o) for o in (reqs_map.get("outcomes") or []) if isinstance(o, Mapping)],
+        [dict(g) for g in (reqs_map.get("acceptance_gaps") or []) if isinstance(g, Mapping)],
+    )
+
+
+def _select_outcome_ids_for_successor(
+    *,
+    outcomes: list[dict[str, Any]],
+    gaps: list[dict[str, Any]],
+    agent_id: str,
+    requested_outcome_id: str | None,
+) -> list[str]:
+    if requested_outcome_id:
+        return [requested_outcome_id]
+    uncovered_ids = [
+        str(g["outcome_id"])
+        for g in gaps
+        if g.get("kind") == "goal_outcome_uncovered"
+        and g.get("agent_id") == agent_id
+        and g.get("outcome_id")
+    ]
+    if uncovered_ids:
+        return list(dict.fromkeys(uncovered_ids))
+    owned_ids = [
+        str(o["id"])
+        for o in outcomes
+        if o.get("owner_agent_id") == agent_id and o.get("id")
+    ]
+    return owned_ids if len(owned_ids) == 1 else []
+
+
+def link_settled_replan_successor_to_outcomes(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    settlement_identity: SettlementIdentity,
+    todo_id: str,
+    requested_outcome_id: str | None,
+) -> tuple[bool, bool, str | None, str | None]:
+    """Idempotently bind a settled replan successor Todo to its owning Goal outcome(s).
+
+    Returns ``(outcomes_linked, outcome_changed, error_code, error_detail)``.
+    """
+    effective_runtime = _source_runtime_root(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        runtime_root_arg=str(runtime_root),
+        goal_id=settlement_identity.goal_id,
+    )
+    if not requested_outcome_id and not local_authority_is_promoted(
+        runtime_root=effective_runtime, goal_id=settlement_identity.goal_id
+    ):
+        return True, False, None, None
+    rev, outcomes, gaps = outcome_contract_snapshot(
+        registry_path=registry_path,
+        runtime_root=effective_runtime,
+        goal_id=settlement_identity.goal_id,
+        agent_id=settlement_identity.agent_id,
+    )
+    if not outcomes and not requested_outcome_id:
+        return True, False, None, None
+    by_id = {str(o["id"]): o for o in outcomes if o.get("id")}
+    if requested_outcome_id:
+        explicit = by_id.get(requested_outcome_id)
+        if explicit is None or explicit.get("owner_agent_id") != settlement_identity.agent_id:
+            return (
+                False,
+                False,
+                "replan_successor_outcome_unavailable",
+                f"replan_successor outcome_id {requested_outcome_id!r} was not available for binding.",
+            )
+    target_ids = _select_outcome_ids_for_successor(
+        outcomes=outcomes,
+        gaps=gaps,
+        agent_id=settlement_identity.agent_id,
+        requested_outcome_id=requested_outcome_id,
+    )
+    changed = False
+    first_code: str | None = None
+    errors: list[str] = []
+    for oid in dict.fromkeys(target_ids):
+        existing = by_id.get(oid)
+        if existing is None or (
+            requested_outcome_id and existing.get("owner_agent_id") != settlement_identity.agent_id
+        ):
+            continue
+        if todo_id in [str(tid) for tid in (existing.get("todo_ids") or [])]:
+            continue
+        try:
+            refined = refine_goal_outcome(
+                registry_path=registry_path,
+                goal_id=settlement_identity.goal_id,
+                refinement={"outcome_id": oid, "todo_ids": [todo_id]},
+                expected_provider_revision=rev,
+                operation_id=f"turn-replan-outcome-bind:{settlement_identity.effect_id}:{oid}",
+                agent_id=settlement_identity.agent_id,
+                runtime_root=str(effective_runtime),
+                execute=True,
+            )
+            rev = str(refined.get("provider_revision") or rev)
+            changed = True
+        except GoalAcceptanceRejected as exc:
+            if first_code is None:
+                first_code = exc.code
+            detail = exc.payload.get("error_detail") if isinstance(exc.payload, Mapping) else None
+            errors.append(str(detail) if isinstance(detail, str) and detail else exc.code)
+    if errors:
+        return False, changed, first_code, "; ".join(errors)
+    return True, changed, None, None
+
+
+def _requested_outcome_id_from_journal_or_locator(
+    runtime_root: Path,
+    *,
+    settlement_identity: SettlementIdentity,
+    todo_id: str,
+    turn_key: str,
+    explicit_outcome_id: str | None = None,
+    preloaded_journal: Mapping[str, Any] | None = None,
+) -> str | None:
+    if isinstance(explicit_outcome_id, str) and explicit_outcome_id.strip():
+        return explicit_outcome_id.strip()
+    if settlement_identity.replan_obligation_id:
+        details = _load_replan_successor_locator_details(
+            runtime_root,
+            goal_id=settlement_identity.goal_id,
+            todo_id=todo_id,
+            agent_id=settlement_identity.agent_id,
+            replan_obligation_id=settlement_identity.replan_obligation_id,
+        )
+        if details is not None and details[1]:
+            return details[1]
+    journal = preloaded_journal
+    if journal is None:
+        try:
+            journal = load_turn_journal(
+                turn_journal_path(runtime_root, goal_id=settlement_identity.goal_id, turn_key=turn_key)
+            )
+        except (OSError, ValueError):
+            return None
+    host_result = journal.get("host_result") if isinstance(journal, Mapping) else None
+    spec = host_result.get("replan_successor") if isinstance(host_result, Mapping) else None
+    raw_oid = spec.get("outcome_id") if isinstance(spec, Mapping) else None
+    return raw_oid.strip() if isinstance(raw_oid, str) and raw_oid.strip() else None
 
 
 def _read_candidate_todo_with_revision(
@@ -270,6 +517,8 @@ def _read_candidate_todo_with_revision(
     runtime_root_arg: str | None,
     goal_id: str,
     todo_id: str,
+    status: str | None = "deferred",
+    include_archived: bool = False,
 ) -> tuple[Mapping[str, Any] | None, str | None]:
     if not todo_id:
         return None, None
@@ -277,9 +526,10 @@ def _read_candidate_todo_with_revision(
         registry_path=registry_path,
         goal_id=goal_id,
         role="agent",
-        status="deferred",
+        status=status,
         todo_id=todo_id,
         runtime_root_arg=runtime_root_arg,
+        include_archived=include_archived,
         read_scope="active",
         include_acceptance=False,
     )
@@ -291,14 +541,21 @@ def _read_candidate_todo_with_revision(
     )
     todo = listed.get("todo")
     if isinstance(todo, Mapping):
-        matched = todo if todo.get("todo_id") == todo_id and todo.get("archive_state") != "archive" else None
+        matched = (
+            todo
+            if todo.get("todo_id") == todo_id
+            and (include_archived or todo.get("archive_state") != "archive")
+            else None
+        )
         return matched, provider_revision
     todos = listed.get("todos") or []
     matched = next(
         (
             t
             for t in todos
-            if isinstance(t, Mapping) and t.get("todo_id") == todo_id and t.get("archive_state") != "archive"
+            if isinstance(t, Mapping)
+            and t.get("todo_id") == todo_id
+            and (include_archived or t.get("archive_state") != "archive")
         ),
         None,
     )
@@ -335,6 +592,95 @@ def _is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
     )
 
 
+def _is_published_replan_successor_candidate(
+    todo: Mapping[str, Any] | None,
+    *,
+    replan_obligation_id: str | None = None,
+    include_archived: bool = False,
+) -> bool:
+    if not isinstance(todo, Mapping) or todo.get("role") != "agent":
+        return False
+    is_archived = todo.get("archive_state") == "archive"
+    if is_archived and not include_archived:
+        return False
+    return (
+        todo.get("status") in {"open", "deferred", "blocked", "done"}
+        and (not is_archived or todo.get("done") is True or todo.get("status") == "done")
+        and not _is_staged_deferred_candidate(todo)
+        and bool(todo.get("replan_obligation_id"))
+        and (replan_obligation_id is None or todo.get("replan_obligation_id") == replan_obligation_id)
+    )
+
+
+def _finalize_published_replan_successor_outcome_binding(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    effective_runtime: Path,
+    runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity,
+    target_id: str,
+    turn_key: str,
+    resolved_oid: str | None,
+    todo_changed: bool,
+    todo_opened: bool,
+    base_result: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    outcomes_linked, outcome_changed, err_code, err_detail = link_settled_replan_successor_to_outcomes(
+        registry_path=registry_path,
+        runtime_root=effective_runtime,
+        settlement_identity=settlement_identity,
+        todo_id=target_id,
+        requested_outcome_id=resolved_oid,
+    )
+    merged_base = dict(base_result) if isinstance(base_result, Mapping) else {}
+    changed = bool(todo_changed or outcome_changed)
+    if outcomes_linked:
+        remove_replan_successor_turn_locator(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            runtime_root_arg=runtime_root_arg,
+            goal_id=settlement_identity.goal_id,
+            todo_id=target_id,
+        )
+        status = (
+            str(merged_base["status"])
+            if merged_base.get("status")
+            else ("applied" if changed else "replayed")
+        )
+        return {
+            **merged_base,
+            "ok": True,
+            "changed": changed,
+            "status": status,
+            "todo_id": target_id,
+            "todo_opened": todo_opened,
+            "outcomes_linked": True,
+            "locator_retained": False,
+        }
+    save_replan_successor_turn_locator(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        runtime_root_arg=runtime_root_arg,
+        settlement_identity=settlement_identity,
+        todo_id=target_id,
+        turn_key=turn_key,
+        requested_outcome_id=resolved_oid,
+    )
+    return {
+        **merged_base,
+        "ok": False,
+        "changed": changed,
+        "status": "outcome_binding_pending",
+        "todo_id": target_id,
+        "todo_opened": todo_opened,
+        "outcomes_linked": False,
+        "locator_retained": True,
+        "error_code": err_code or "outcome_binding_rejected",
+        "error": err_detail or err_code or "replan successor outcome binding failed",
+    }
+
+
 def publish_settled_replan_successor(
     *,
     registry_path: Path,
@@ -345,32 +691,91 @@ def publish_settled_replan_successor(
     turn_key: str,
     goal_ref: Mapping[str, object] | None,
     todo_id: str | None = None,
+    requested_outcome_id: str | None = None,
+    preloaded_journal: Mapping[str, Any] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any] | None:
-    """Promote a staged deferred successor to runnable open once Turn settlement commits."""
-    if selected_todo.get("todo_id") or not has_committed_replan_settlement_proof(
+    """Promote a staged deferred successor to open, or repair pending outcome binding on an already-published successor."""
+    if selected_todo.get("todo_id"):
+        return None
+    committed_journal = _load_committed_replan_settlement_journal(
         runtime_root=runtime_root,
         registry_path=registry_path,
         settlement_identity=settlement_identity,
         turn_key=turn_key,
         goal_ref=goal_ref,
-    ):
+        preloaded_journal=preloaded_journal,
+    )
+    if committed_journal is None:
         return None
-    target_id = todo_id or staged_successor_todo_id(settlement_identity)
+    expected_id = staged_successor_todo_id(settlement_identity)
+    target_id = todo_id or expected_id
+    if target_id != expected_id:
+        return None
     current, expected_provider_revision = _read_candidate_todo_with_revision(
         registry_path=registry_path,
         runtime_root=runtime_root,
         runtime_root_arg=runtime_root_arg,
         goal_id=settlement_identity.goal_id,
         todo_id=target_id,
+        status="deferred" if dry_run else None,
+        include_archived=not dry_run,
     )
+    if not isinstance(current, Mapping):
+        return None
+    effective_runtime = _source_runtime_root(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        runtime_root_arg=runtime_root_arg,
+        goal_id=settlement_identity.goal_id,
+    )
+    if not dry_run and _is_published_replan_successor_candidate(
+        current,
+        replan_obligation_id=settlement_identity.replan_obligation_id,
+        include_archived=True,
+    ):
+        resolved_oid = _requested_outcome_id_from_journal_or_locator(
+            effective_runtime,
+            settlement_identity=settlement_identity,
+            todo_id=target_id,
+            turn_key=turn_key,
+            explicit_outcome_id=requested_outcome_id,
+            preloaded_journal=committed_journal,
+        )
+        return _finalize_published_replan_successor_outcome_binding(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            effective_runtime=effective_runtime,
+            runtime_root_arg=runtime_root_arg,
+            settlement_identity=settlement_identity,
+            target_id=target_id,
+            turn_key=turn_key,
+            resolved_oid=resolved_oid,
+            todo_changed=False,
+            todo_opened=(
+                current.get("status") == "open"
+                and current.get("archive_state") != "archive"
+            ),
+        )
     if (
-        not isinstance(current, Mapping)
+        current.get("archive_state") == "archive"
         or current.get("status") != "deferred"
         or current.get("resume_when") != STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
         or not expected_provider_revision
     ):
         return None
+    resolved_oid = (
+        None
+        if dry_run
+        else _requested_outcome_id_from_journal_or_locator(
+            effective_runtime,
+            settlement_identity=settlement_identity,
+            todo_id=target_id,
+            turn_key=turn_key,
+            explicit_outcome_id=requested_outcome_id,
+            preloaded_journal=committed_journal,
+        )
+    )
     try:
         result = update_goal_todo(
             registry_path=registry_path,
@@ -399,12 +804,18 @@ def publish_settled_replan_successor(
     if not dry_run and isinstance(result, Mapping) and result.get("ok") is True and (
         result.get("changed") is True or result.get("status") in {"applied", "recovered", "replayed"}
     ):
-        remove_replan_successor_turn_locator(
+        return _finalize_published_replan_successor_outcome_binding(
             registry_path=registry_path,
             runtime_root=runtime_root,
+            effective_runtime=effective_runtime,
             runtime_root_arg=runtime_root_arg,
-            goal_id=settlement_identity.goal_id,
-            todo_id=target_id,
+            settlement_identity=settlement_identity,
+            target_id=target_id,
+            turn_key=turn_key,
+            resolved_oid=resolved_oid,
+            todo_changed=bool(result.get("changed")),
+            todo_opened=True,
+            base_result=result,
         )
     return result
 
@@ -415,8 +826,9 @@ def _lookup_candidate_origin_journal(
     goal_id: str,
     todo_id: str,
     candidate: Mapping[str, Any],
+    fallback_agent_id: str | None = None,
 ) -> tuple[dict[str, Any], SettlementIdentity, str] | None:
-    agent_id = str(candidate.get("claimed_by") or "")
+    agent_id = str(fallback_agent_id or candidate.get("claimed_by") or "")
     obligation_id = str(candidate.get("replan_obligation_id") or "")
     if not agent_id or not obligation_id:
         return None
@@ -488,7 +900,7 @@ def reconcile_settled_replan_successors(
     agent_id: str | None = None,
     goal_ref: Mapping[str, object] | None = None,
 ) -> list[str]:
-    """Durably publish any staged successors whose originating replan Turn already committed."""
+    """Durably publish staged successors or repair pending outcome links on already-published successors."""
     active, effective_runtime = _active_goal_runtime(
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -507,13 +919,50 @@ def reconcile_settled_replan_successors(
         read_scope="active",
         include_acceptance=False,
     )
-    candidates_by_id = {
+    candidates_by_id: dict[str, Mapping[str, Any]] = {
         str(t["todo_id"]): t
         for t in (listed.get("todos") or [])
         if _is_staged_deferred_candidate(t)
         and t.get("todo_id")
         and (agent_id is None or t.get("claimed_by") == agent_id)
     }
+    locator_agent_by_id: dict[str, str] = {}
+    try:
+        locator_dir = effective_runtime / "goals" / validate_goal_id_path_segment(goal_id) / "replan-successors"
+    except ValueError:
+        locator_dir = None
+    if locator_dir is not None and locator_dir.is_dir() and not locator_dir.is_symlink():
+        for loc_file in sorted(locator_dir.glob("*.json")):
+            if loc_file.is_symlink() or not loc_file.is_file():
+                continue
+            loc_todo_id = loc_file.stem
+            if loc_todo_id in candidates_by_id:
+                continue
+            loc_doc = _load_replan_successor_locator_doc(
+                effective_runtime, goal_id=goal_id, todo_id=loc_todo_id,
+            )
+            if loc_doc is None:
+                continue
+            loc_agent_id = str(loc_doc["agent_id"])
+            if agent_id is not None and loc_agent_id != agent_id:
+                continue
+            published_todo, _ = _read_candidate_todo_with_revision(
+                registry_path=registry_path,
+                runtime_root=effective_runtime,
+                runtime_root_arg=runtime_root_arg or str(effective_runtime),
+                goal_id=goal_id,
+                todo_id=loc_todo_id,
+                status=None,
+                include_archived=True,
+            )
+            if _is_published_replan_successor_candidate(
+                published_todo,
+                replan_obligation_id=str(loc_doc["replan_obligation_id"]),
+                include_archived=True,
+            ):
+                assert isinstance(published_todo, Mapping)
+                candidates_by_id[loc_todo_id] = published_todo
+                locator_agent_by_id[loc_todo_id] = loc_agent_id
     if not candidates_by_id:
         return []
     published: list[str] = []
@@ -523,6 +972,7 @@ def reconcile_settled_replan_successors(
             goal_id=goal_id,
             todo_id=expected_id,
             candidate=candidate,
+            fallback_agent_id=locator_agent_by_id.get(expected_id),
         )
         if origin is None:
             continue
@@ -536,6 +986,7 @@ def reconcile_settled_replan_successors(
             turn_key=turn_key,
             goal_ref=_journal_goal_ref(journal, goal_ref),
             todo_id=expected_id,
+            preloaded_journal=journal,
             dry_run=False,
         )
         if res and res.get("changed") is True:
@@ -570,6 +1021,7 @@ def _settled_unpublished_ready_ids(
             turn_key=turn_key,
             goal_ref=_journal_goal_ref(journal),
             todo_id=expected_id,
+            preloaded_journal=journal,
             dry_run=True,
         )
         if res and res.get("changed") is True:
@@ -734,9 +1186,92 @@ def project_settled_unpublished_replan_todo_fields(
         )
         for t in full_todos
     ]
+    projected_acceptance = _project_ready_successors_into_acceptance_contract(
+        canonical.get("goal_acceptance_contract"),
+        ready_candidates={tid: candidates_by_id[tid] for tid in ready_ids if tid in candidates_by_id},
+        runtime_root=effective_runtime,
+        goal_id=goal_id,
+    )
     return canonical_todo_summary_fields(
         projected,
         rollout_events=rollout_events,
-        goal_acceptance_contract=canonical.get("goal_acceptance_contract"),
+        goal_acceptance_contract=projected_acceptance,
         goal_acceptance_work_guards=canonical.get("goal_acceptance_work_guards"),
     )
+
+
+def _project_ready_successors_into_acceptance_contract(
+    raw_contract: Any,
+    *,
+    ready_candidates: Mapping[str, Mapping[str, Any]],
+    runtime_root: Path,
+    goal_id: str,
+) -> Any:
+    if not isinstance(raw_contract, Mapping) or not ready_candidates:
+        return raw_contract
+    reqs = raw_contract.get("outcome_requirements")
+    if not isinstance(reqs, Mapping):
+        return raw_contract
+    raw_outcomes = reqs.get("outcomes")
+    if not isinstance(raw_outcomes, list) or not raw_outcomes:
+        return raw_contract
+    outcomes = [dict(o) for o in raw_outcomes if isinstance(o, Mapping)]
+    gaps = [dict(g) for g in (reqs.get("acceptance_gaps") or []) if isinstance(g, Mapping)]
+    covered_outcome_ids: set[str] = set()
+    for todo_id, candidate in ready_candidates.items():
+        agent_id = str(candidate.get("claimed_by") or "")
+        obligation_id = str(candidate.get("replan_obligation_id") or "")
+        if not agent_id or not obligation_id:
+            continue
+        origin = _lookup_candidate_origin_journal(
+            runtime_root, goal_id=goal_id, todo_id=todo_id, candidate=candidate,
+        )
+        if origin is None:
+            continue
+        origin_journal, identity, turn_key = origin
+        requested_oid = _requested_outcome_id_from_journal_or_locator(
+            runtime_root,
+            settlement_identity=identity,
+            todo_id=todo_id,
+            turn_key=turn_key,
+            preloaded_journal=origin_journal,
+        )
+        target_ids = _select_outcome_ids_for_successor(
+            outcomes=outcomes,
+            gaps=gaps,
+            agent_id=agent_id,
+            requested_outcome_id=requested_oid,
+        )
+        for oid in target_ids:
+            for outcome in outcomes:
+                if outcome.get("id") != oid:
+                    continue
+                if requested_oid and outcome.get("owner_agent_id") != agent_id:
+                    continue
+                todo_ids = [str(tid) for tid in (outcome.get("todo_ids") or [])]
+                if todo_id not in todo_ids:
+                    outcome["todo_ids"] = [*todo_ids, todo_id]
+                todo_states = [dict(ts) for ts in (outcome.get("todo_states") or []) if isinstance(ts, Mapping)]
+                if not any(ts.get("todo_id") == todo_id for ts in todo_states):
+                    outcome["todo_states"] = [*todo_states, {"todo_id": todo_id, "status": "open"}]
+                else:
+                    outcome["todo_states"] = [
+                        ({**ts, "status": "open"} if ts.get("todo_id") == todo_id else ts)
+                        for ts in todo_states
+                    ]
+                covered_outcome_ids.add(oid)
+    if not covered_outcome_ids:
+        return raw_contract
+    next_gaps = [
+        g
+        for g in gaps
+        if not (g.get("kind") == "goal_outcome_uncovered" and str(g.get("outcome_id") or "") in covered_outcome_ids)
+    ]
+    return {
+        **dict(raw_contract),
+        "outcome_requirements": {
+            **dict(reqs),
+            "outcomes": outcomes,
+            "acceptance_gaps": next_gaps,
+        },
+    }

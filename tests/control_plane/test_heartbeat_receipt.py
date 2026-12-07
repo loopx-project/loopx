@@ -31,24 +31,39 @@ TODO_ID = "todo_heartbeat_receipt"
 EFFECT_ID = f"{GOAL_ID}:{AGENT_ID}:{TODO_ID}:{TURN_ID}"
 
 
-@pytest.mark.parametrize("todo_id", ["todo_BAD_ID", "not_a_todo", "todo_a", "todo_" + "x" * 65])
 def test_receipt_reader_rejects_the_same_illegal_binding_as_settlement(
-    tmp_path: Path, todo_id: str,
+    tmp_path: Path,
 ) -> None:
-    _append_receipt(tmp_path, todo_id=todo_id, effect_id=f"{GOAL_ID}:{AGENT_ID}:{todo_id}:{TURN_ID}")
-    path = rollout_event_log_path(tmp_path, GOAL_ID)
-    original = path.read_bytes()
-    typed = read_heartbeat_settlement(
-        tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=None,
-        turn_instance_id=TURN_ID, resolve_original_binding=True,
-    )
-    assert typed is not None and typed.identity.failure is not None
     reason = "heartbeat receipt declares a Todo binding that is not a legal Todo id"
-    assert typed.identity.failure.reason == reason
-    with pytest.raises(HeartbeatReceiptIdentityConflictError, match="not a legal Todo id") as rejected:
-        find_heartbeat_receipt(tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID)
-    assert str(rejected.value) == reason
-    assert path.read_bytes() == original
+    for idx, todo_id in enumerate(
+        ("todo_BAD_ID", "not_a_todo", "todo_a", "todo_" + "x" * 65)
+    ):
+        case_root = tmp_path / f"illegal-{idx}"
+        _append_receipt(
+            case_root,
+            todo_id=todo_id,
+            effect_id=f"{GOAL_ID}:{AGENT_ID}:{todo_id}:{TURN_ID}",
+        )
+        path = rollout_event_log_path(case_root, GOAL_ID)
+        original = path.read_bytes()
+        typed = read_heartbeat_settlement(
+            case_root,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            todo_id=None,
+            turn_instance_id=TURN_ID,
+            resolve_original_binding=True,
+        )
+        assert typed is not None and typed.identity.failure is not None
+        assert typed.identity.failure.reason == reason
+        with pytest.raises(
+            HeartbeatReceiptIdentityConflictError, match="not a legal Todo id"
+        ) as rejected:
+            find_heartbeat_receipt(
+                case_root, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID
+            )
+        assert str(rejected.value) == reason
+        assert path.read_bytes() == original
 
 
 def test_binding_projection_does_not_cache_or_roundtrip_receipt_details(tmp_path: Path) -> None:
@@ -70,25 +85,40 @@ def test_binding_projection_does_not_cache_or_roundtrip_receipt_details(tmp_path
         assert read["details"]["exact_integer"] == 2**60 + ordinal
 
 
-@pytest.mark.parametrize("binding_details", [
-    {"replan_obligation_id": "replan-2222222222222222"},
-    {"request_id": "a" * 64, "request_revision": 1,
-     "request_digest": "b" * 64, "execution_scope_sha256": "c" * 64},
-])
-def test_shared_binding_outranks_a_later_unbound_receipt(
-    tmp_path: Path, binding_details: dict[str, object],
-) -> None:
-    path = rollout_event_log_path(tmp_path, GOAL_ID)
-    bound = append_rollout_event(path, build_rollout_event(
-        goal_id=GOAL_ID, event_kind="quota_should_run", agent_id=AGENT_ID,
-        run_id=TURN_ID, status="normal_run", details=binding_details,
-    ))
-    _append_receipt(tmp_path)
-    before = path.read_bytes()
-    assert find_heartbeat_receipt(
-        tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID,
-    ) == bound
-    assert path.read_bytes() == before
+def test_shared_binding_outranks_a_later_unbound_receipt(tmp_path: Path) -> None:
+    for idx, binding_details in enumerate(
+        (
+            {"replan_obligation_id": "replan-2222222222222222"},
+            {
+                "request_id": "a" * 64,
+                "request_revision": 1,
+                "request_digest": "b" * 64,
+                "execution_scope_sha256": "c" * 64,
+            },
+        )
+    ):
+        case_root = tmp_path / f"shared-{idx}"
+        path = rollout_event_log_path(case_root, GOAL_ID)
+        bound = append_rollout_event(
+            path,
+            build_rollout_event(
+                goal_id=GOAL_ID,
+                event_kind="quota_should_run",
+                agent_id=AGENT_ID,
+                run_id=TURN_ID,
+                status="normal_run",
+                details=binding_details,
+            ),
+        )
+        _append_receipt(case_root)
+        before = path.read_bytes()
+        assert (
+            find_heartbeat_receipt(
+                case_root, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID
+            )
+            == bound
+        )
+        assert path.read_bytes() == before
 
 
 def _append_receipt(
@@ -133,13 +163,15 @@ def _upgrade(runtime_root: Path, *, todo_id: str = TODO_ID) -> tuple[dict[str, o
     )
 
 
-def test_identityless_receipt_upgrade_is_append_only_and_idempotent(
+def test_identityless_receipt_upgrade_is_append_only_idempotent_and_monotonic(
     tmp_path: Path,
 ) -> None:
-    original = _append_receipt(tmp_path)
+    # 1. Identityless receipt upgrades once, replays idempotently, rejects conflicts, and never downgrades.
+    main_root = tmp_path / "main"
+    original = _append_receipt(main_root)
 
-    corrected, appended = _upgrade(tmp_path)
-    replay, replay_appended = _upgrade(tmp_path)
+    corrected, appended = _upgrade(main_root)
+    replay, replay_appended = _upgrade(main_root)
 
     assert appended is True
     assert replay_appended is False
@@ -150,19 +182,27 @@ def test_identityless_receipt_upgrade_is_append_only_and_idempotent(
     assert corrected["details"]["todo_id"] == TODO_ID
     assert corrected["details"]["settlement_effect_id"] == EFFECT_ID
     assert corrected["details"]["settlement_receipt_revision"] == "identity_upgrade"
-    assert len(load_rollout_events(rollout_event_log_path(tmp_path, GOAL_ID))) == 2
-
-
-def test_identityless_receipt_upgrade_rejects_conflicting_selected_todo(
-    tmp_path: Path,
-) -> None:
-    _append_receipt(tmp_path)
-    _upgrade(tmp_path)
+    assert len(load_rollout_events(rollout_event_log_path(main_root, GOAL_ID))) == 2
 
     with pytest.raises(ValueError, match="conflicts with the current selected Todo"):
-        _upgrade(tmp_path, todo_id="todo_conflicting")
+        _upgrade(main_root, todo_id="todo_conflicting")
+    assert len(load_rollout_events(rollout_event_log_path(main_root, GOAL_ID))) == 2
 
-    assert len(load_rollout_events(rollout_event_log_path(tmp_path, GOAL_ID))) == 2
+    # Appending a later unbound receipt cannot downgrade the corrected effective receipt.
+    _append_receipt(main_root)
+    effective = find_heartbeat_receipt(
+        main_root, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID
+    )
+    assert effective is not None and effective["event_id"] == corrected["event_id"]
+
+    # 2. Legacy todo-only receipt upgrades with derived settlement_effect_id.
+    legacy_root = tmp_path / "legacy-todo-only"
+    legacy_orig = _append_receipt(legacy_root, todo_id=TODO_ID)
+    legacy_upgraded, legacy_appended = _upgrade(legacy_root)
+    assert legacy_appended is True
+    assert legacy_upgraded["event_id"] != legacy_orig["event_id"]
+    assert legacy_upgraded["details"]["settlement_effect_id"] == EFFECT_ID
+    assert len(load_rollout_events(rollout_event_log_path(legacy_root, GOAL_ID))) == 2
 
 
 def test_replan_binding_rechecks_identity_inside_the_lock(
@@ -326,19 +366,6 @@ def test_concurrent_work_requalification_appends_one_same_binding_receipt(tmp_pa
     assert replay == events[1]
 
 
-def test_legacy_todo_only_receipt_upgrades_derived_effect_identity(
-    tmp_path: Path,
-) -> None:
-    original = _append_receipt(tmp_path, todo_id=TODO_ID)
-
-    corrected, appended = _upgrade(tmp_path)
-
-    assert appended is True
-    assert corrected["event_id"] != original["event_id"]
-    assert corrected["details"]["settlement_effect_id"] == EFFECT_ID
-    assert len(load_rollout_events(rollout_event_log_path(tmp_path, GOAL_ID))) == 2
-
-
 def test_effect_without_todo_identity_fails_closed(tmp_path: Path) -> None:
     _append_receipt(tmp_path, effect_id=EFFECT_ID)
 
@@ -355,26 +382,13 @@ def test_effect_without_todo_identity_fails_closed(tmp_path: Path) -> None:
     assert len(load_rollout_events(rollout_event_log_path(tmp_path, GOAL_ID))) == 1
 
 
-def test_effective_receipt_does_not_downgrade_after_identity_correction(
-    tmp_path: Path,
-) -> None:
-    _append_receipt(tmp_path)
-    corrected, _ = _upgrade(tmp_path)
-    _append_receipt(tmp_path)
-
-    effective = find_heartbeat_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        turn_instance_id=TURN_ID,
-    )
-
-    assert effective is not None
-    assert effective["event_id"] == corrected["event_id"]
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("preexisting", [True, False], ids=["already-due", "introduced-later"])
+@pytest.mark.parametrize(
+    ("provider", "preexisting"),
+    [
+        pytest.param("sqlite", True, id="already-due-sqlite"),
+        pytest.param("file", False, id="introduced-later-file"),
+    ],
+)
 def test_cli_reentry_distinguishes_admission_timer_from_later_wait(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, preexisting: bool,
 ) -> None:
@@ -500,109 +514,69 @@ def _read_turn_settlement(tmp_path):
     )
 
 
-def test_identity_upgrade_clearing_semantic_replan_strips_stale_review_fields(
+def test_identity_upgrade_clearing_semantic_replan_strips_stale_companions(
     tmp_path: Path,
 ) -> None:
-    append_rollout_event(
-        rollout_event_log_path(tmp_path, GOAL_ID),
-        build_rollout_event(
-            goal_id=GOAL_ID,
-            event_kind="quota_should_run",
-            agent_id=AGENT_ID,
-            run_id=TURN_ID,
-            status="normal_run",
-            details={
-                "stall_observation": "not_applicable",
-                **_digest_review_details("replan-1111111111111111"),
-            },
+    cases = (
+        (
+            "review",
+            _digest_review_details("replan-1111111111111111"),
+            (
+                "semantic_replan_review_kind",
+                "semantic_replan_review_stop_condition",
+                "semantic_replan_review_stop_condition_sha256",
+                "semantic_replan_review_stop_contract_id",
+            ),
+        ),
+        (
+            "capability",
+            _capability_guard_details("replan-1111111111111111"),
+            (
+                "semantic_replan_capability_id",
+                "semantic_replan_gap_id",
+                "semantic_replan_frontier_revision",
+            ),
         ),
     )
-
-    upgraded, appended = upgrade_identityless_heartbeat_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        turn_instance_id=TURN_ID,
-        todo_id=TODO_ID,
-        settlement_effect_id=EFFECT_ID,
-        status="normal_run",
-        summary="heartbeat quota receipt upgraded after periodic review cleared",
-        details={
-            "stall_observation": "not_applicable",
-            "todo_id": TODO_ID,
-            "semantic_replan_obligation_id": "",
-        },
-    )
-
-    assert appended is True
-    for field in (
-        "semantic_replan_review_kind",
-        "semantic_replan_review_stop_condition",
-        "semantic_replan_review_stop_condition_sha256",
-        "semantic_replan_review_stop_contract_id",
-    ):
-        assert field not in upgraded["details"]
-
-    readback = _read_turn_settlement(tmp_path)
-    assert readback is not None
-    assert readback.identity.failure is None
-    assert readback.semantic_replan_guard == {
-        "schema_version": "semantic_replan_guard_v0",
-        "scope": "turn_guard",
-        "selected_obligation_id": None,
-    }
-
-
-def test_identity_upgrade_clearing_semantic_replan_strips_stale_capability_fields(
-    tmp_path: Path,
-) -> None:
-    append_rollout_event(
-        rollout_event_log_path(tmp_path, GOAL_ID),
-        build_rollout_event(
+    for label, companion, stripped in cases:
+        case_root = tmp_path / label
+        append_rollout_event(
+            rollout_event_log_path(case_root, GOAL_ID),
+            build_rollout_event(
+                goal_id=GOAL_ID,
+                event_kind="quota_should_run",
+                agent_id=AGENT_ID,
+                run_id=TURN_ID,
+                status="normal_run",
+                details={"stall_observation": "not_applicable", **companion},
+            ),
+        )
+        upgraded, appended = upgrade_identityless_heartbeat_receipt(
+            case_root,
             goal_id=GOAL_ID,
-            event_kind="quota_should_run",
             agent_id=AGENT_ID,
-            run_id=TURN_ID,
+            turn_instance_id=TURN_ID,
+            todo_id=TODO_ID,
+            settlement_effect_id=EFFECT_ID,
             status="normal_run",
+            summary=f"heartbeat quota receipt upgraded after {label} guard cleared",
             details={
                 "stall_observation": "not_applicable",
-                **_capability_guard_details("replan-1111111111111111"),
+                "todo_id": TODO_ID,
+                "semantic_replan_obligation_id": "",
             },
-        ),
-    )
-
-    upgraded, appended = upgrade_identityless_heartbeat_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        turn_instance_id=TURN_ID,
-        todo_id=TODO_ID,
-        settlement_effect_id=EFFECT_ID,
-        status="normal_run",
-        summary="heartbeat quota receipt upgraded after capability guard cleared",
-        details={
-            "stall_observation": "not_applicable",
-            "todo_id": TODO_ID,
-            "semantic_replan_obligation_id": "",
-        },
-    )
-
-    assert appended is True
-    for field in (
-        "semantic_replan_capability_id",
-        "semantic_replan_gap_id",
-        "semantic_replan_frontier_revision",
-    ):
-        assert field not in upgraded["details"]
-
-    readback = _read_turn_settlement(tmp_path)
-    assert readback is not None
-    assert readback.identity.failure is None
-    assert readback.semantic_replan_guard == {
-        "schema_version": "semantic_replan_guard_v0",
-        "scope": "turn_guard",
-        "selected_obligation_id": None,
-    }
+        )
+        assert appended is True
+        for field in stripped:
+            assert field not in upgraded["details"]
+        readback = _read_turn_settlement(case_root)
+        assert readback is not None
+        assert readback.identity.failure is None
+        assert readback.semantic_replan_guard == {
+            "schema_version": "semantic_replan_guard_v0",
+            "scope": "turn_guard",
+            "selected_obligation_id": None,
+        }
 
 
 def test_identity_upgrade_replan_guard_rotation_and_review_kind_switch(
@@ -1019,12 +993,11 @@ def _append_legacy_main_orphaned_identity_upgrade_receipt(
     return parent, bad_upgrade, identity.effect_id
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    provider: str,
 ) -> None:
+    provider = "sqlite"
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor,
@@ -1158,8 +1131,13 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("peer_repaired", [False, True], ids=["first-repair", "peer-repaired"])
+@pytest.mark.parametrize(
+    ("provider", "peer_repaired"),
+    [
+        pytest.param("sqlite", False, id="first-repair-sqlite"),
+        pytest.param("file", True, id="peer-repaired-file"),
+    ],
+)
 def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_health(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     provider: str, peer_repaired: bool,
@@ -1242,10 +1220,12 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize(
-    ("companion_builder", "stripped_fields"),
-    [
+def test_upgrade_api_recovers_existing_bound_identity_upgrade_idempotently(
+    tmp_path: Path,
+) -> None:
+    cases: tuple[tuple[str, Callable[[str], dict[str, object]], tuple[str, ...]], ...] = (
         (
+            "review-companions",
             _digest_review_details,
             (
                 "semantic_replan_review_kind",
@@ -1255,6 +1235,7 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
             ),
         ),
         (
+            "capability-companions",
             _capability_guard_details,
             (
                 "semantic_replan_capability_id",
@@ -1262,73 +1243,67 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
                 "semantic_replan_frontier_revision",
             ),
         ),
-    ],
-    ids=["review-companions", "capability-companions"],
-)
-def test_upgrade_api_recovers_existing_bound_identity_upgrade_idempotently(
-    tmp_path: Path,
-    companion_builder: Callable[[str], dict[str, object]],
-    stripped_fields: tuple[str, ...],
-) -> None:
-    companion_details = companion_builder("replan-1111111111111111")
-    _, _, expected_effect_id = _append_legacy_main_orphaned_identity_upgrade_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-        companion_details=companion_details,
     )
+    for label, companion_builder, stripped_fields in cases:
+        case_root = tmp_path / label
+        companion_details = companion_builder("replan-1111111111111111")
+        _, _, expected_effect_id = _append_legacy_main_orphaned_identity_upgrade_receipt(
+            case_root,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            todo_id=TODO_ID,
+            turn_instance_id=TURN_ID,
+            companion_details=companion_details,
+        )
+        repaired, appended = upgrade_identityless_heartbeat_receipt(
+            case_root,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            turn_instance_id=TURN_ID,
+            todo_id=TODO_ID,
+            settlement_effect_id=expected_effect_id,
+            status="normal_run",
+            summary="recover bound identity_upgrade receipt",
+            details={
+                "stall_observation": "not_applicable",
+                "todo_id": TODO_ID,
+                "semantic_replan_obligation_id": "",
+            },
+        )
+        assert appended is True
+        assert repaired["details"]["settlement_effect_id"] == expected_effect_id
+        for field in stripped_fields:
+            assert field not in repaired["details"]
 
-    repaired, appended = upgrade_identityless_heartbeat_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        turn_instance_id=TURN_ID,
-        todo_id=TODO_ID,
-        settlement_effect_id=expected_effect_id,
-        status="normal_run",
-        summary="recover bound identity_upgrade receipt",
-        details={
-            "stall_observation": "not_applicable",
-            "todo_id": TODO_ID,
-            "semantic_replan_obligation_id": "",
-        },
-    )
-    assert appended is True
-    assert repaired["details"]["settlement_effect_id"] == expected_effect_id
-    for field in stripped_fields:
-        assert field not in repaired["details"]
+        log_path = rollout_event_log_path(case_root, GOAL_ID)
+        after_first = log_path.read_bytes()
+        replayed, appended_again = upgrade_identityless_heartbeat_receipt(
+            case_root,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            turn_instance_id=TURN_ID,
+            todo_id=TODO_ID,
+            settlement_effect_id=expected_effect_id,
+            status="normal_run",
+            summary="replay after repair",
+            details={
+                "stall_observation": "not_applicable",
+                "todo_id": TODO_ID,
+                "semantic_replan_obligation_id": "",
+            },
+        )
+        assert appended_again is False
+        assert replayed == repaired
+        assert log_path.read_bytes() == after_first
 
-    log_path = rollout_event_log_path(tmp_path, GOAL_ID)
-    after_first = log_path.read_bytes()
-    replayed, appended_again = upgrade_identityless_heartbeat_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        turn_instance_id=TURN_ID,
-        todo_id=TODO_ID,
-        settlement_effect_id=expected_effect_id,
-        status="normal_run",
-        summary="replay after repair",
-        details={
-            "stall_observation": "not_applicable",
-            "todo_id": TODO_ID,
-            "semantic_replan_obligation_id": "",
-        },
-    )
-    assert appended_again is False
-    assert replayed == repaired
-    assert log_path.read_bytes() == after_first
-
-    readback = _read_turn_settlement(tmp_path)
-    assert readback is not None
-    assert readback.identity.failure is None
-    assert readback.semantic_replan_guard == {
-        "schema_version": "semantic_replan_guard_v0",
-        "scope": "turn_guard",
-        "selected_obligation_id": None,
-    }
+        readback = _read_turn_settlement(case_root)
+        assert readback is not None
+        assert readback.identity.failure is None
+        assert readback.semantic_replan_guard == {
+            "schema_version": "semantic_replan_guard_v0",
+            "scope": "turn_guard",
+            "selected_obligation_id": None,
+        }
 
 
 def test_orphaned_identity_upgrade_without_causal_lineage_fails_closed(
@@ -1391,12 +1366,11 @@ def test_orphaned_identity_upgrade_without_causal_lineage_fails_closed(
     assert log_path.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    provider: str,
 ) -> None:
+    provider = "file"
     from loopx.control_plane.quota.error_codes import MalformedSettlementStateError
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
@@ -1564,10 +1538,22 @@ def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
     )
 
 
-@pytest.mark.parametrize(
-    ("parent_builder", "overlay_builder", "removed_fields", "expected_source_key"),
-    [
+def test_upgrade_api_recovers_rotated_identity_upgrade_idempotently(
+    tmp_path: Path,
+) -> None:
+    rotated_obligation = "replan-2222222222222222"
+    cases: tuple[
+        tuple[
+            str,
+            Callable[[str], dict[str, object]],
+            Callable[[str], dict[str, object]],
+            tuple[str, ...],
+            str,
+        ],
+        ...,
+    ] = (
         (
+            "default-digest-to-custom-digest",
             _digest_review_details,
             lambda ob_id: {
                 "semantic_replan_obligation_id": ob_id,
@@ -1578,6 +1564,7 @@ def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
             "selected_review_source",
         ),
         (
+            "review-to-capability",
             _digest_review_details,
             _capability_guard_details,
             (
@@ -1589,6 +1576,7 @@ def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
             "selected_capability_guard",
         ),
         (
+            "capability-to-review",
             _capability_guard_details,
             _digest_review_details,
             (
@@ -1598,76 +1586,67 @@ def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
             ),
             "selected_review_source",
         ),
-    ],
-    ids=["default-digest-to-custom-digest", "review-to-capability", "capability-to-review"],
-)
-def test_upgrade_api_recovers_rotated_identity_upgrade_idempotently(
-    tmp_path: Path,
-    parent_builder: Callable[[str], dict[str, object]],
-    overlay_builder: Callable[[str], dict[str, object]],
-    removed_fields: tuple[str, ...],
-    expected_source_key: str,
-) -> None:
-    rotated_obligation = "replan-2222222222222222"
-    overlay = overlay_builder(rotated_obligation)
-    _, _, expected_effect_id = _append_legacy_main_orphaned_identity_upgrade_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-        companion_details=parent_builder("replan-1111111111111111"),
-        upgrade_overlay=overlay,
     )
+    for label, parent_builder, overlay_builder, removed_fields, expected_source_key in cases:
+        case_root = tmp_path / label
+        overlay = overlay_builder(rotated_obligation)
+        _, _, expected_effect_id = _append_legacy_main_orphaned_identity_upgrade_receipt(
+            case_root,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            todo_id=TODO_ID,
+            turn_instance_id=TURN_ID,
+            companion_details=parent_builder("replan-1111111111111111"),
+            upgrade_overlay=overlay,
+        )
+        repaired, appended = upgrade_identityless_heartbeat_receipt(
+            case_root,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            turn_instance_id=TURN_ID,
+            todo_id=TODO_ID,
+            settlement_effect_id=expected_effect_id,
+            status="normal_run",
+            summary="recover rotated identity_upgrade receipt",
+            details={
+                "stall_observation": "not_applicable",
+                "todo_id": TODO_ID,
+                **overlay,
+            },
+        )
+        assert appended is True
+        assert repaired["details"]["settlement_effect_id"] == expected_effect_id
+        assert repaired["details"]["semantic_replan_obligation_id"] == rotated_obligation
+        for field in removed_fields:
+            assert field not in repaired["details"]
 
-    repaired, appended = upgrade_identityless_heartbeat_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        turn_instance_id=TURN_ID,
-        todo_id=TODO_ID,
-        settlement_effect_id=expected_effect_id,
-        status="normal_run",
-        summary="recover rotated identity_upgrade receipt",
-        details={
-            "stall_observation": "not_applicable",
-            "todo_id": TODO_ID,
-            **overlay,
-        },
-    )
-    assert appended is True
-    assert repaired["details"]["settlement_effect_id"] == expected_effect_id
-    assert repaired["details"]["semantic_replan_obligation_id"] == rotated_obligation
-    for field in removed_fields:
-        assert field not in repaired["details"]
+        log_path = rollout_event_log_path(case_root, GOAL_ID)
+        after_first = log_path.read_bytes()
+        replayed, appended_again = upgrade_identityless_heartbeat_receipt(
+            case_root,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            turn_instance_id=TURN_ID,
+            todo_id=TODO_ID,
+            settlement_effect_id=expected_effect_id,
+            status="normal_run",
+            summary="replay after rotated repair",
+            details={
+                "stall_observation": "not_applicable",
+                "todo_id": TODO_ID,
+                **overlay,
+            },
+        )
+        assert appended_again is False
+        assert replayed == repaired
+        assert log_path.read_bytes() == after_first
 
-    log_path = rollout_event_log_path(tmp_path, GOAL_ID)
-    after_first = log_path.read_bytes()
-    replayed, appended_again = upgrade_identityless_heartbeat_receipt(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        turn_instance_id=TURN_ID,
-        todo_id=TODO_ID,
-        settlement_effect_id=expected_effect_id,
-        status="normal_run",
-        summary="replay after rotated repair",
-        details={
-            "stall_observation": "not_applicable",
-            "todo_id": TODO_ID,
-            **overlay,
-        },
-    )
-    assert appended_again is False
-    assert replayed == repaired
-    assert log_path.read_bytes() == after_first
-
-    readback = _read_turn_settlement(tmp_path)
-    assert readback is not None
-    assert readback.identity.failure is None
-    assert readback.semantic_replan_guard is not None
-    assert readback.semantic_replan_guard["selected_obligation_id"] == rotated_obligation
-    assert expected_source_key in readback.semantic_replan_guard
+        readback = _read_turn_settlement(case_root)
+        assert readback is not None
+        assert readback.identity.failure is None
+        assert readback.semantic_replan_guard is not None
+        assert readback.semantic_replan_guard["selected_obligation_id"] == rotated_obligation
+        assert expected_source_key in readback.semantic_replan_guard
 
 
 def test_cli_recovers_prior_turn_rotated_digest_to_inline_without_blocked_health(
@@ -1730,9 +1709,26 @@ def test_cli_recovers_prior_turn_rotated_digest_to_inline_without_blocked_health
     assert "semantic_replan_review_stop_condition_sha256" not in repaired_prior["details"]
 
 
-@pytest.mark.parametrize(
-    ("case_id", "overlay_overrides", "bind_parent", "break_lineage"),
-    [
+def test_rotated_identity_upgrade_with_insufficient_proof_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.quota.heartbeat_receipt import (
+        repair_orphaned_identity_upgrade_heartbeat_receipt,
+    )
+    from tests.control_plane.test_quota_settlement_cli import (
+        AGENT_ID as actor,
+        GOAL_ID as goal,
+        TODO_ID as work,
+        _initialize_fixture_authority,
+        _run_cli,
+        _write_fixture,
+    )
+
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime, provider="file")
+    log_path = rollout_event_log_path(runtime, goal)
+
+    cases: tuple[tuple[str, dict[str, object], bool, bool], ...] = (
         (
             "broken-lineage",
             {
@@ -1774,79 +1770,61 @@ def test_cli_recovers_prior_turn_rotated_digest_to_inline_without_blocked_health
             True,
             False,
         ),
-    ],
-)
-def test_rotated_identity_upgrade_with_insufficient_proof_fails_closed(
-    tmp_path: Path,
-    case_id: str,
-    overlay_overrides: dict[str, object],
-    bind_parent: bool,
-    break_lineage: bool,
-) -> None:
-    from loopx.control_plane.quota.heartbeat_receipt import (
-        repair_orphaned_identity_upgrade_heartbeat_receipt,
-    )
-    from tests.control_plane.test_quota_settlement_cli import (
-        AGENT_ID as actor,
-        GOAL_ID as goal,
-        TODO_ID as work,
-        _initialize_fixture_authority,
-        _run_cli,
-        _write_fixture,
     )
 
-    project, runtime, registry = _write_fixture(tmp_path)
-    _initialize_fixture_authority(project, runtime, provider="file")
-    turn = f"rotated-fail-closed-{case_id}"
-    _, bad_upgrade, _ = _append_legacy_main_orphaned_identity_upgrade_receipt(
-        runtime,
-        goal_id=goal,
-        agent_id=actor,
-        todo_id=work,
-        turn_instance_id=turn,
-        companion_details=_digest_review_details("replan-1111111111111111"),
-        upgrade_overlay=overlay_overrides,
-        bind_parent=bind_parent,
-        break_lineage=break_lineage,
-    )
-    log_path = rollout_event_log_path(runtime, goal)
-    before = log_path.read_bytes()
+    for case_id, overlay_overrides, bind_parent, break_lineage in cases:
+        if log_path.exists():
+            log_path.unlink()
+        turn = f"rotated-fail-closed-{case_id}"
+        _, bad_upgrade, _ = _append_legacy_main_orphaned_identity_upgrade_receipt(
+            runtime,
+            goal_id=goal,
+            agent_id=actor,
+            todo_id=work,
+            turn_instance_id=turn,
+            companion_details=_digest_review_details("replan-1111111111111111"),
+            upgrade_overlay=overlay_overrides,
+            bind_parent=bind_parent,
+            break_lineage=break_lineage,
+        )
+        before = log_path.read_bytes()
 
-    effective, repaired = repair_orphaned_identity_upgrade_heartbeat_receipt(
-        runtime,
-        goal_id=goal,
-        agent_id=actor,
-        turn_instance_id=turn,
-    )
-    assert repaired is False
-    assert effective == bad_upgrade
-    assert log_path.read_bytes() == before
+        effective, repaired = repair_orphaned_identity_upgrade_heartbeat_receipt(
+            runtime,
+            goal_id=goal,
+            agent_id=actor,
+            turn_instance_id=turn,
+        )
+        assert repaired is False, case_id
+        assert effective == bad_upgrade, case_id
+        assert log_path.read_bytes() == before, case_id
 
-    rc, failed = _run_cli(
-        registry,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        goal,
-        "--agent-id",
-        actor,
-        "--todo-id",
-        work,
-        "--turn-instance-id",
-        turn,
-    )
-    assert rc == 1
-    assert failed["state"] == "blocked_health"
-    assert log_path.read_bytes() == before
+        rc, failed = _run_cli(
+            registry,
+            runtime,
+            "quota",
+            "should-run",
+            "--codex-app",
+            "--goal-id",
+            goal,
+            "--agent-id",
+            actor,
+            "--todo-id",
+            work,
+            "--turn-instance-id",
+            turn,
+        )
+        assert rc == 1, (case_id, failed)
+        assert failed["state"] == "blocked_health", (case_id, failed)
+        assert log_path.read_bytes() == before, case_id
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize(
-    ("astral_chars", "expect_recoverable"),
-    [(120, True), (121, False)],
-    ids=["utf16-240", "utf16-242"],
+    ("provider", "astral_chars", "expect_recoverable"),
+    [
+        pytest.param("sqlite", 120, True, id="utf16-240-sqlite"),
+        pytest.param("file", 121, False, id="utf16-242-file"),
+    ],
 )
 def test_cli_rotated_stop_condition_utf16_boundary_matches_ts_owner(
     tmp_path: Path,

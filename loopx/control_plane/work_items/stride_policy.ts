@@ -382,7 +382,16 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
   }
   const basis = context.explore_basis as JsonObject | undefined;
   const explore = decision.explore_review as JsonObject | undefined;
-  if (!basis) return explore ? "Explore review requires a delivered scoped basis." : null;
+  if (!basis) {
+    if (!explore) return null;
+    const emptyRefs = Array.isArray(explore.considered_refs) && explore.considered_refs.length === 0;
+    const noPages = !Array.isArray(explore.result_pages) || explore.result_pages.length === 0;
+    return explore.revision === null
+      && (explore.disposition === "no_applicable_evidence" || explore.disposition === "unavailable")
+      && emptyRefs && noPages && explore.selected_candidate == null
+      ? null
+      : "Explore review requires a delivered scoped basis.";
+  }
   if (!explore || explore.revision !== basis.revision) return "Explore review requires the delivered evidence revision.";
   const considered = explore.considered_refs as string[];
   if (basis.availability === "unavailable") {
@@ -493,6 +502,6 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
       "Each axis needs plan/reason: grow useful completed scope on a supported route; switch names reference method and changed mechanism; verify resolves a grow-or-switch question. Apply plans to the actual Todo scope and acceptance via existing Todo authoring/update commands. Record verified IDs in todo_delta. Retain unfinished useful work (retain:<todo_id>); do not create successor microtasks merely to count progress. " +
       "Optional open Todo meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. " +
       "On grow, consolidate fragmented setup, implementation, integration and decisive validation into a coherent accepted deliverable or complete interpretable experiment, including engineering/maintenance. The next admitted work must execute that scope, method and validation plan; changing review frequency or repeating the proposal is not adoption. Keep the configured review interval and preserve dependencies, acceptance, risk, authority and per-Turn settlement boundaries. " +
-      "Review the exact previous decision's adoption/information/goal gain and delivered Explore sources in their review fields. Apply review_reference_limit separately to previous_review.evidence_refs and explore_review.considered_refs. Missing/omitted/unread/unprojected evidence stays unknown, not exhausted. Guidance adds no fields/gates; the example is syntax, not an action recommendation. Claims certify no authority, execution or utility. Other legal outcomes cannot bypass a due review.",
+      "Omit previous_review when stride_control.previous_decision_ref is null. Otherwise review the exact previous decision's adoption, information gain, and Goal gain. When stride_control.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable with a null revision and no cited references, pages, or candidate. When a basis is delivered, review those exact Explore sources. Apply review_reference_limit separately to previous_review.evidence_refs and explore_review.considered_refs. Missing/omitted/unread/unprojected evidence stays unknown, not exhausted. Guidance adds no fields/gates; the example is syntax, not an action recommendation. Claims certify no authority, execution or utility. Other legal outcomes cannot bypass a due review.",
   };
 }

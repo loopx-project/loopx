@@ -104,20 +104,103 @@ def test_benchmark_worker_off_overrides_goal_policy_and_container_auto_in_real_c
     fake_codex = case_root / "fake-codex"
     fake_codex.write_text(
         f"""#!{sys.executable}
-import json, sys
+import json, os, re, sys, threading
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
-schema_path = Path(args[args.index("--output-schema") + 1])
-out_path = Path(args[args.index("--output-last-message") + 1])
-schema = json.loads(schema_path.read_text(encoding="utf-8"))
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
 
-turn_key = ""
-for line in prompt.splitlines():
-    if line.startswith('{{"'):
-        turn_key = json.loads(line).get("turn_key") or ""
+def _send(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+def _sandbox_readback(cwd_val):
+    for entry in args:
+        if 'sandbox_mode="read-only"' in entry:
+            return {{"type": "readOnly"}}
+        if 'sandbox_mode="workspace-write"' in entry:
+            return {{"type": "workspaceWrite", "writableRoots": [cwd_val]}}
+        if "permissions.loopx_" in entry:
+            return {{"type": "readOnly"}}
+    return {{"type": "dangerFullAccess"}}
+
+thread_id = "sess-bench-off-1"
+prompt = ""
+schema = {{}}
+turn_started = False
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method == "initialized":
+        continue
+    elif method in ("thread/start", "thread/resume"):
+        cwd_val = params.get("cwd") or os.getcwd()
+        cfg = params.get("config") or {{}}
+        effort = cfg.get("model_reasoning_effort")
+        thread_id = params.get("threadId") or "sess-bench-off-1"
+        reply = {{
+            "thread": {{"id": thread_id, "cwd": cwd_val, "turns": []}},
+            "model": params.get("model") or "fixture-model",
+            "approvalPolicy": "never",
+            "sandbox": _sandbox_readback(cwd_val),
+        }}
+        if effort:
+            reply["reasoningEffort"] = effort
+        _send({{"id": req_id, "result": reply}})
+    elif method == "thread/settings/update":
+        effort = params.get("reasoningEffort") or params.get("effort")
+        _send({{"id": req_id, "result": {{}}}})
+        _send({{"method": "thread/settings/updated", "params": {{"threadId": thread_id, "threadSettings": {{"reasoningEffort": effort}}}}}})
+    elif method == "thread/name/set":
+        _send({{"id": req_id, "result": {{}}}})
+    elif method == "turn/start":
+        prompt = "".join(part.get("text", "") for part in (params.get("input") or []) if isinstance(part, dict))
+        schema = params.get("outputSchema") or {{}}
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        turn_started = True
         break
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+
+if not turn_started:
+    raise SystemExit(0)
+
+interrupted = threading.Event()
+def _control_reader():
+    try:
+        for raw in sys.stdin:
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                ctrl = json.loads(text)
+            except Exception:
+                continue
+            if ctrl.get("method") == "turn/interrupt":
+                if ctrl.get("id") is not None:
+                    _send({{"id": ctrl["id"], "result": {{}}}})
+                interrupted.set()
+                return
+    finally:
+        interrupted.set()
+
+threading.Thread(target=_control_reader, daemon=True).start()
+
+m = re.search(r'"turn_key"\\s*:\\s*"([^"]+)"', prompt)
+turn_key = m.group(1) if m else ""
 
 Path({str(captured_path)!r}).write_text(json.dumps({{
     "has_strategy_prompt": "Autonomous context-strategy selection" in prompt,
@@ -125,7 +208,7 @@ Path({str(captured_path)!r}).write_text(json.dumps({{
     "has_strategy_contract": "context_strategy_contract" in prompt,
 }}), encoding="utf-8")
 
-out_path.write_text(json.dumps({{
+result = {{
     "schema_version": "loopx_turn_result_v0",
     "turn_key": turn_key,
     "result_kind": "validated_completion",
@@ -143,8 +226,23 @@ out_path.write_text(json.dumps({{
     "summary": "completed",
     "work_evidence": ["ok"],
     "validation_evidence": ["ok"],
-}}), encoding="utf-8")
-print(json.dumps({{"type": "thread.started", "thread_id": "sess-bench-off-1"}}), flush=True)
+}}
+_send({{
+    "method": "item/completed",
+    "params": {{
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result, ensure_ascii=False)}},
+    }},
+}})
+_send({{
+    "method": "turn/completed",
+    "params": {{
+        "threadId": thread_id,
+        "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}},
+    }},
+}})
+interrupted.wait(5)
 """,
         encoding="utf-8",
     )

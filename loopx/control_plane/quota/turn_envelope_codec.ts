@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
+import { isDeepStrictEqual } from "node:util";
 
 import { authorityUnicodeCompare } from "../coordination/authority_store_codec.ts";
 import { contextSourceIdentity } from "./diagnostic_projection.ts";
@@ -35,6 +36,38 @@ export function pickOwn(source: JsonObject, fields: readonly string[]): JsonObje
     if (Object.hasOwn(source, field)) picked[field] = source[field];
   }
   return picked;
+}
+
+export const CLI_VISION_AUDIT_REFERENCE = {
+  projection_ref: "$.vision_continuation_audit", projection_view: "cli_channel", required: true,
+};
+
+/** The writer checks the entire view against the root fields before sharing
+ * them. The capture reader uses the existing interaction owner to present it. */
+export function cliVisionAuditView(owner: JsonObject): JsonObject | undefined {
+  if (owner.schema_version !== "vision_continuation_audit_v0" || owner.required !== true) return undefined;
+  const view = pickOwn(owner, ["required", "required_before_closeout", "recommended_action"]);
+  const judge = object(owner.vision_gap_judge);
+  if (Object.keys(judge).length) view.vision_gap_judge = pickOwn(judge, [
+    "done", "decision", "reason", "agent_judge_instruction", "evidence_read_instruction",
+    "registry_read_instruction", "done_only_when", "continue_when", "otherwise",
+  ]);
+  return view;
+}
+
+/** Use the same CLI view as the capture reader when estimating retained output.
+ * This copy never replaces the sealed source or changes its read addresses. */
+export function contextWithCliVisionAudit(payload: JsonObject): JsonObject {
+  if (payload.schema_version !== COMPLETE_TURN_DECISION_VERSION) return payload;
+  const interaction = object(payload.interaction_contract), cli = object(interaction.cli_channel);
+  if (!isDeepStrictEqual(cli.vision_continuation_audit, CLI_VISION_AUDIT_REFERENCE)) return payload;
+  const owner = object(payload.vision_continuation_audit), judge = object(owner.vision_gap_judge);
+  if (Object.hasOwn(owner, "projection_ref") || Object.hasOwn(owner, "projection_view") ||
+      Object.hasOwn(judge, "projection_ref")) return payload;
+  const audit = cliVisionAuditView(owner);
+  return audit ? {...payload, interaction_contract: {...interaction, cli_channel: {
+    ...cli, vision_continuation_audit: audit,
+  }}} : payload;
 }
 
 export function isNonEmptyFilePath(value: unknown): value is string {

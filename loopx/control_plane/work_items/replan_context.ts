@@ -12,7 +12,8 @@ import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
 import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
-import {passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
+import {passesMetaGoalVerification, selectOrdinaryWorkYardstick, settledMetaGoalVerification,
+  type MetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
@@ -555,12 +556,20 @@ function todoMetaGoal(
     const showVerification = request.include_evidence === "latest_verification" || request.include_evidence === true;
     if (showVerification && !previous.goal.resolution && previous.question && basis?.verification) {
       if (!settled) current.evidence_unavailable = true;
-      for (const {ref, writeback} of metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled)) {
-        const result = settledMetaGoalVerification(writeback, previous.question.ref, basis, settled?.readExecutedMeasurements);
-        if (result) {
-          current.latest_verification = {evidence_ref: ref, verification_result: result};
-          break;
-        }
+      const candidate = request.include_evidence === "latest_verification" && agent
+        ? selectOrdinaryWorkYardstick(request.yardstick_sources, {goalId: goal, agentId: agent, todoId}, current)
+          ?.comparisonCandidateRef
+        : undefined;
+      const work = metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled);
+      for (const {item, result} of currentCandidateVerifications(work, previous.question.ref, basis, settled)) {
+        const verification = {evidence_ref: item.ref, verification_result: result};
+        const latest = current.latest_verification === undefined;
+        if (latest) current.latest_verification = verification;
+        if (request.include_evidence === true) break;
+        if (candidate && result.candidate_ref !== candidate) continue;
+        const passing = passesMetaGoalVerification(result, basis);
+        if (passing && !latest) current.current_passing_verification = verification;
+        if (candidate || passing) break;
       }
     }
     if (request.include_evidence === true) {

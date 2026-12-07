@@ -126,9 +126,7 @@ def goal_heartbeat_prompt(
     registered_agents = registered_agent_ids_for_goal(goal)
     reward_memory_enabled = False
     if agent_id is not None:
-        from .capabilities.reward_memory.configuration import (
-            reward_memory_automatic_ingest_for_agent,
-        )
+        from .capabilities.reward_memory import reward_memory_automatic_ingest_for_agent
 
         reward_memory_enabled = reward_memory_automatic_ingest_for_agent(
             goal, agent_id
