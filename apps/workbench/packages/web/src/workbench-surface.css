@@ -4,7 +4,7 @@
  * Loaded after styles.css, liquid-glass.css, and loopx.css to enforce:
  * - Pure #FFFFFF light / #1B1A1F dark canvas with zero card drop shadows and zero glass haze.
  * - Single 1px vertical hairline separating #F8F8F7 sidebar from the main canvas; zero inner rules.
- * - Unobstructed centered conversation column (max-width: 760px) with 36px right-edge icon rail
+ * - Unobstructed centered conversation column (max-width: var(--content-w)) with 36px right-edge icon rail
  *   and on-demand slide-out overlay drawer instead of a permanent 364px right squeeze.
  * - Borderless single-line subtask summaries + ONE pure-white 1px numbered inline decision card
  *   (1 / 2 / 3 (esc)) directly above the composer + quiet 11.5px footer status strip underneath.
@@ -176,23 +176,26 @@
     --column-shift: 0px;
     --lean-shift: 0px;
   }
-  /* The panel stands 44px further in than it did (the rail has the edge), so the room it needs
-     is 408px. The column moves left by as much of that as its own centring does not already
-     free, up to the 218px that leaves 12px between text and panel at the narrowest window that
-     offers the dock. With the list put away the column is centred and simply clears half the
-     column plus the panel. */
-  .main.lean.overview-room {
-    --column-shift: max(var(--lean-shift, 0px), clamp(0px, calc((1544px - var(--main-w, 0px)) / 2), 218px));
+  /* Keep the reading column clear of the floating right-edge tool rail (36px + 14px = 50px;
+     22px when collapsed) whenever no docked side panel already sits between .main and the rail. */
+  .shell:has(> .wb-right-rail:not(.is-collapsed)):not(:has(> .files-panel, > .git-panel, > .trace-side, > .agent-panel)) > .main.lean:not(.overview-room) {
+    --column-shift: clamp(0px, calc(var(--content-w) / 2 + 60px - var(--main-w, 0px) / 2), 18px);
+  }
+  .shell:has(> .wb-right-rail.is-collapsed):not(:has(> .files-panel, > .git-panel, > .trace-side, > .agent-panel)) > .main.lean:not(.overview-room) {
+    --column-shift: clamp(0px, calc(var(--content-w) / 2 + 32px - var(--main-w, 0px) / 2), 4px);
+  }
+  /* The standing overview dock (340px) sits 60px off the right edge beside the expanded rail
+     (400px -> 412px with a 12px gap; cap (412 - 24) / 2 = 194px) or 30px beside the collapsed
+     rail (370px -> 382px with a 12px gap; cap (382 - 24) / 2 = 179px). Deriving shift from
+     --content-w keeps clearance exact across widened desktop columns and sidebar states. */
+  .main.lean.overview-room,
+  .app.sidebar-hidden .main.lean.overview-room {
+    --column-shift: clamp(0px, calc(var(--content-w) / 2 + 412px - var(--main-w, 0px) / 2), 194px);
     --column-extra: 0px;
   }
-  .shell:has(> .wb-right-rail.is-collapsed) > .main.lean.overview-room {
-    --column-shift: max(var(--lean-shift, 0px), clamp(0px, calc((1488px - var(--main-w, 0px)) / 2), 190px));
-  }
-  .app.sidebar-hidden .main.lean.overview-room {
-    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 408px - var(--main-w, 0px) / 2));
-  }
+  .shell:has(> .wb-right-rail.is-collapsed) > .main.lean.overview-room,
   .app.sidebar-hidden .shell:has(> .wb-right-rail.is-collapsed) > .main.lean.overview-room {
-    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 380px - var(--main-w, 0px) / 2));
+    --column-shift: clamp(0px, calc(var(--content-w) / 2 + 382px - var(--main-w, 0px) / 2), 179px);
   }
   .main.overview-room .steward-page.is-chat {
     width: calc(100% - 408px);
@@ -784,6 +787,39 @@
   --shadow-card: none;
   --radius-lg: 14px;
   --radius-xl: 18px;
+}
+
+/* Widen the desktop conversation document & composer frame to 840px while keeping mobile (< 900px) untouched. */
+@media (min-width: 900px) {
+  :root {
+    --content-w: 840px;
+  }
+
+  /* Match .scroller's 24px desktop horizontal inset so composer and bars stay flush when narrowed. */
+  .composer-slot > .composer {
+    max-width: calc(var(--content-w) + 48px);
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+
+  .banner,
+  .demo-bar,
+  .notice-row,
+  .agent-login-recovery {
+    width: min(var(--content-w), calc(100% - 48px));
+  }
+
+  /* Proportionally widen user prompt bubbles alongside the 840px desktop reading column. */
+  .bubble,
+  .bubble-quote,
+  .sent-images {
+    max-width: min(82%, 680px);
+  }
+
+  .message-edit,
+  .sent-notes {
+    width: min(82%, 680px);
+  }
 }
 
 /* Flat, borderless sub-conversation & handoff-branch drawer directly on the sidebar canvas:
@@ -2777,12 +2813,19 @@
   }
 }
 
-/* Align inline decision card width pixel-for-pixel with composer-box (760px) */
+/* Align inline decision card width pixel-for-pixel with composer-box (var(--content-w)) */
 .main-dock.is-inline {
   width: 100%;
   max-width: calc(var(--content-w, 760px) + 32px);
   margin: 0 auto;
   padding: 0 16px;
+}
+
+@media (min-width: 900px) {
+  .main-dock.is-inline {
+    max-width: calc(var(--content-w) + 48px);
+    padding: 0 24px;
+  }
 }
 
 .main-dock.is-inline .main-dock-tray {
