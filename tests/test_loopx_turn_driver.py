@@ -1339,6 +1339,19 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
     assert original["status"] == ("in_progress" if interrupted else "stopped")
     assert original["host_attempt_count"] == 1
 
+    if outcome in ("typed-stop", "unknown-outcome"):
+        retry_args = [*execute, "--turn-instance-id", "original-dsh-turn"]
+        repeated = observe(*retry_args, "--format", "json")
+        if interrupted:
+            assert not repeated["ok"] and "--resume-turn-instance-id" in repeated["error"], repeated
+        else:
+            assert repeated["replayed"] and repeated["receipt"] == stopped["receipt"], repeated
+        assert not any(repeated["effects"].values())
+        changed = observe(*retry_args, "--validation-command-json", json.dumps([sys.executable, "-V"]))
+        assert not changed["ok"] and changed["error_code"] == "heartbeat_receipt_identity_conflict", changed
+        assert not any(changed["effects"].values())
+        assert len(submissions) == 1 and _turn_journal(runtime) == original
+
     plan = observe("turn", "plan", *host, "--include-transaction-detail", *fresh)
     assert plan["route"]["would_invoke_host"] is not interrupted
     quota = observe("quota", "should-run", "--codex-app", "--context-delivery", "off", *lineage, *fresh)
@@ -1355,6 +1368,16 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
         assert quota.get("effective_action") == "normal_run", quota
     assert len(submissions) == 1
     assert _turn_journal(runtime) == original
+    if outcome == "typed-stop":
+        path, = (runtime / "goals" / "loopx-turn-fixture" / "turns").glob("*.json")
+        historical = json.loads(path.read_text())
+        del historical["plan"]["cli_start_sha256"]
+        path.write_text(json.dumps(historical), encoding="utf-8")
+        legacy = observe(*execute, "--turn-instance-id", "original-dsh-turn")
+        assert not legacy["ok"] and "--resume-turn-instance-id" in legacy["error"], legacy
+        explicit = observe(*execute, "--resume-turn-instance-id", "original-dsh-turn")
+        assert explicit["replayed"] and explicit["receipt"] == stopped["receipt"], explicit
+        assert not any(explicit["effects"].values()) and len(submissions) == 1
     if outcome == "unknown-outcome":
         (journal_path,) = (runtime / "goals" / "loopx-turn-fixture" / "turns").glob("*.json")
         journal_path.unlink()
@@ -3468,7 +3491,31 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         fake_ingest,
     )
     host_args = ["--host", host_kind]
-    if host_kind == "dsh":
+    native_replay = host_kind == "dsh" and memory_path == "owned_lost_reply"
+    submissions = []
+    if native_replay:
+        from loopx.control_plane.turn_driver import host_binding
+        from loopx.hosts.dsh import turn_host_adapter
+
+        monkeypatch.chdir(project)
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-test-credential")
+        monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
+        monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
+
+        class FixtureOarClient:
+            def open_session(self, _params):
+                return {"session_key": "fixture-session", "native_session_id": "fixture-native"}
+
+            def prompt_stream(self, payload, *, timeout):
+                submissions.append(payload["input"])
+                return {"outcome": {"kind": "completed"}, "text": json.dumps(fake_codex_host({"turn_key": "unused"}))}
+
+            def close_session(self, session_key):
+                assert session_key == "fixture-session"
+
+        monkeypatch.setattr(turn_host_adapter, "default_oar_client", FixtureOarClient)
+        host_args += ["--iteration-context", "fresh"]
+    elif host_kind == "dsh":
         runner = tmp_path / "reflection_runner.py"
         candidate = fake_codex_host({"turn_key": "unused"})
         runner.write_text(
@@ -3512,9 +3559,10 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         "--no-global-sync",
         "--execute",
     ]
+    start_args = [*args, "--turn-instance-id", "reflection-receipt"] if native_replay else args
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        exit_code = cli_main(args)
+        exit_code = cli_main(start_args)
 
     payload = json.loads(output.getvalue())
     assert exit_code == 0, payload
@@ -3557,13 +3605,15 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         payload["resume_turn_key"].removeprefix("sha256:") + ".json"
     )
     terminal_journal = journal_path.read_bytes()
-    for _ in range(2):
+    resume_args = [*args, "--resume-turn-key", payload["resume_turn_key"]]
+    for replay_args in (start_args if native_replay else resume_args, resume_args):
         replay_output = io.StringIO()
         with contextlib.redirect_stdout(replay_output):
-            replay_code = cli_main([*args, "--resume-turn-key", payload["resume_turn_key"]])
+            replay_code = cli_main(replay_args)
         replay = json.loads(replay_output.getvalue())
         assert replay_code == 0, replay
         assert replay["replayed"] is True
+        assert replay["receipt"] == payload["receipt"]
         assert not any(replay["effects"].values())
         assert journal_path.read_bytes() == terminal_journal
         assert replay["post_settlement"] == payload["post_settlement"]
@@ -3577,6 +3627,31 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
             assert "post_settlement_recovery" not in replay
         assert memory_provider.sync_calls == memory_provider.retrieve_calls == (0 if memory_path in {"callback", "ordinary_validator"} else 1)
     assert len(observed) == (3 if memory_path == "owned_lost_reply" else 1)
+    if native_replay:
+        from loopx.control_plane.turn_driver.quiet_turn_store import (
+            _quiet_turn_skip_paths,
+            _record_quiet_turn_skip_receipt,
+        )
+
+        goal, agent = "loopx-turn-fixture", "codex-fixture"
+        turn_key = payload["resume_turn_key"]
+        goal_root, skip_file, sqlite_path = _quiet_turn_skip_paths(journal_path, turn_key)
+        _record_quiet_turn_skip_receipt(
+            goal_state_root=goal_root, sqlite_path=sqlite_path, goal_id=goal, agent_id=agent,
+            turn_key=turn_key, scope_key=f"turn_quiet:{goal}:{agent}", quiet_meta={"skipped": True},
+        )
+        # Exercise each physical storage path, even though the writer mirrors receipts.
+        (skip_file if provider == "sqlite" else sqlite_path).unlink()
+        for replay_args in (start_args, resume_args):
+            replay_output = io.StringIO()
+            with contextlib.redirect_stdout(replay_output):
+                assert cli_main(replay_args) == 1
+            refused = json.loads(replay_output.getvalue())
+            assert f"Conflicting Turn journal and {'SQLite' if provider == 'sqlite' else 'File'} Quiet-Turn skip receipt" in refused["error"]
+            assert not any(refused["effects"].values())
+        assert len(observed) == 3 and len(submissions) == 1
+        assert journal_path.read_bytes() == terminal_journal
+        assert memory_provider.sync_calls == memory_provider.retrieve_calls == 1
 
 
 def test_turn_run_once_cli_resumes_session_from_recoverable_failed_turn(

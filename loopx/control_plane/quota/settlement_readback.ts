@@ -703,7 +703,8 @@ function requalifyHeartbeatReceipt(
 
   const upgraded = {...originalDetails};
   for (const field of ["semantic_replan_review_kind", "semantic_replan_review_stop_condition",
-    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id"]) {
+    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id",
+    "semantic_replan_review_frontier_revision"]) {
     if (currentDetails[field] !== undefined) upgraded[field] = currentDetails[field]!;
   }
   upgraded.settlement_receipt_revision = "review_guard_upgrade";
