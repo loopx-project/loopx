@@ -1,4 +1,5 @@
 import { AgentLoginRecovery, needsAgentLogin } from './components/AgentLoginRecovery';
+import { AgentInstallRecovery } from './components/AgentInstallRecovery';
 import { createPortal } from 'react-dom';
 import { GitPanel } from './components/GitPanel';
 import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
@@ -114,7 +115,8 @@ import { StewardPage } from './components/StewardPage';
 import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { useLoopxStatus } from './loopx/use-status';
-import { needsYouGoalIds, sortGoalTree } from './loopx/status';
+import { needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree } from './loopx/status';
+import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
 import { ControllerConversation, ControllerTurnNotice, resolveMainConversationGoalId, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
@@ -123,7 +125,8 @@ import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
 import { LoopStarters } from './components/LoopStarters';
 import { createGoalFromComposer, OneClickError, type CreatedLoop, type OneClickAttempt } from './loopx/one-click';
 import type { GoalPrefill } from './loopx/starter-templates';
-import { LoopPatrolCard, MainConversationDock, type MainDockTab } from './components/MainConversationDock';
+import { LoopInlineTaskCards } from './components/LoopInlineTaskCards';
+import { LoopPatrolCard, MainConversationDock, type MainDockInlinePanel, type MainDockTab } from './components/MainConversationDock';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { parseLoopSupervisionIntent, useLoopMatterState } from './loopx/supervision';
@@ -902,14 +905,21 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [historyReady, setHistoryReady] = useState(false);
   // Text handed back to the composer: messages that were waiting when the user pressed stop.
   const [restore, setRestore] = useState<{ text: string; nonce: number; mentions?: AgentMention[] } | null>(null);
+  const [missingCli, setMissingCli] = useState<{ api: Api; agent: string } | null>(null);
+  const [installDraft, setInstallDraft] = useState<{
+    api: Api; agent: string; originId: string | null; cwd: string; generation: number; helperThreadId?: string;
+  } | null>(null);
+  const [draftGeneration, setDraftGeneration] = useState(0);
+  const draftGenerationRef = useRef(0);
   // Text quoted out of a message by selecting it.
   const [handoffTarget, setHandoffTarget] = useState<HandoffTarget | null>(null);
   const handoffActive = Boolean(selectedId && handoffTarget?.thread.id === selectedId);
-  const newDraftSuffix = draftMain ? 'new:main' : draftTeam ? `new:team:${draftTeam}` : 'new';
+  const activeInstallDraft = installDraft?.api === api && view === 'thread' &&
+    (selectedId ? installDraft.helperThreadId === selectedId : installDraft.generation === draftGeneration) ? installDraft : null;
+  const newDraftSuffix = activeInstallDraft ? `new:agent-install:${activeInstallDraft.agent}`
+    : draftMain ? 'new:main' : draftTeam ? `new:team:${draftTeam}` : 'new';
   const composerDraftKey = handoffActive ? (hostId ? `host:${hostId}:handoff:${selectedId}` : `handoff:${selectedId}`) : (hostId ? `host:${hostId}:${selectedId ?? newDraftSuffix}` : selectedId ?? newDraftSuffix);
   const draftKeys = useDraftKeys();
-  const [draftGeneration, setDraftGeneration] = useState(0);
-  const draftGenerationRef = useRef(0);
   const composerScope = JSON.stringify([composerDraftKey, draftGeneration]);
   const composerScopeRef = useRef(composerScope); composerScopeRef.current = composerScope;
   const [noteSignal, setNoteSignal] = useState<{ draftKey: string; note: DraftNote & { nonce: number } } | null>(null);
@@ -1784,9 +1794,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const draftTeamDefinition = draftTeam ? teamDefinitions.find(team => team.id === draftTeam) : undefined;
   const activeAgent = selected?.agent ?? draftTeamDefinition?.entryAgent ?? draftAgent;
   const activeCwd = selected?.cwd ?? draftCwd;
+  const activeAgentInfo = agents.find(agent => agent.id === activeAgent);
+  const activeCliMissing = Boolean(activeAgentInfo?.capabilities.cliInstall &&
+    (!activeAgentInfo.available || (missingCli?.api === api && missingCli.agent === activeAgent)));
+  const installAgent = activeInstallDraft
+    ? agents.find(agent => agent.id === activeInstallDraft.agent)
+    : activeCliMissing ? activeAgentInfo : undefined;
   const commandsKey = `${activeAgent}\n${activeCwd}`;
-  const activeCatalog = useRef({ api, agent: activeAgent });
-  activeCatalog.current = { api, agent: activeAgent };
+  const activeCatalog = useRef({ api, agent: activeAgent, view });
+  activeCatalog.current = { api, agent: activeAgent, view };
   useEffect(() => { setModelLogin(null); }, [api, activeAgent]);
   const acceptModelCatalog = (agent: string, list: ModelOption[], client = api, id = agent) => {
     setModelsByAgent(previous => ({ ...previous, [agent]: list }));
@@ -1798,6 +1814,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setModelLogin(current => current?.scope === api && current.key === agent ? null : current);
   };
   const handleModelError = (error: unknown, agent: string, client = api, key = agent, report = true) => {
+    if (error instanceof ApiError && error.details.code === 'agent_cli_missing') {
+      if (client === api) {
+        setMissingCli({ api, agent });
+        setModelLogin(current => current?.scope === api && current.key === key ? null : current);
+      }
+      return;
+    }
     if (!needsAgentLogin(error)) { if (report) handleError(error); return; }
     modelVersions.current[key] = (modelVersions.current[key] ?? 0) + 1;
     setModelsByAgent(previous => { const next = { ...previous }; delete next[key]; return next; });
@@ -1806,7 +1829,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
   const lastFocusModelRefresh = useRef<{ agent: string; at: number } | null>(null);
   const refreshActiveModels = useCallback((force = false) => {
-    if (!api || !activeAgent || document.hidden) return;
+    if (!api || !activeAgent || activeCliMissing || document.hidden) return;
     const now = Date.now();
     if (!force && lastFocusModelRefresh.current?.agent === activeAgent && now - lastFocusModelRefresh.current.at < 1000) return;
     lastFocusModelRefresh.current = { agent: activeAgent, at: now };
@@ -1818,7 +1841,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         if (activeCatalog.current.api === api && activeCatalog.current.agent === activeAgent && (modelVersions.current[activeAgent] ?? 0) === version) acceptModelCatalog(activeAgent, list);
       })
       .catch(error => { if (activeCatalog.current.api === api && activeCatalog.current.agent === activeAgent && (modelVersions.current[activeAgent] ?? 0) === version) handleModelError(error, activeAgent, api, activeAgent, force); });
-  }, [api, activeAgent]);
+  }, [api, activeAgent, activeCliMissing]);
 
   // Models of an agent other than the thread's own, for choosing what its members start with.
   const modelsAsked = useRef(new Set<string>());
@@ -1837,7 +1860,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
   // Models for that agent, loaded once per agent.
   useEffect(() => {
-    if (!api || !activeAgent || modelsByAgent[activeAgent]?.length) return;
+    if (!api || !activeAgent || activeCliMissing || modelsByAgent[activeAgent]?.length) return;
     let live = true;
     const version = modelVersions.current[activeAgent] ?? 0;
     api
@@ -1848,7 +1871,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       .catch(error => { if (live && (modelVersions.current[activeAgent] ?? 0) === version) handleModelError(error, activeAgent); });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, activeAgent]);
+  }, [api, activeAgent, activeCliMissing]);
 
   // Model load is a live hint; refresh when the user comes back to the page.
   useEffect(() => {
@@ -2124,25 +2147,88 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   /** Shows a thread that was just made here: imported, forked, or brought back from the archive. */
   const openThread = (thread: Thread, draft?: string) => {
     if (draft !== undefined) prefillComposerDraft(hostId ? `host:${hostId}:${thread.id}` : thread.id, draft);
-    setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)]);
+    // Keep fetched/uncached/archived threads in `threads` across the immediate `refreshThreads()` merge.
+    pinnedThreadIds.current.add(thread.id);
+    setThreads((prev) =>
+      prev.some((t) => t.id === thread.id)
+        ? prev.map((t) => (t.id === thread.id ? thread : t))
+        : [thread, ...prev],
+    );
     setSelectedId(thread.id);
     setView('thread');
     setDrawer(false);
+    setMainDockTab(null);
+    setReferenceId(null);
+    setExternalPeek(null);
+    setSideAsk(null);
+    setOverviewDetail(null);
+    if (!overviewDock) setOverviewSignal(0);
     void refreshThreads(); // the server decides the order
   };
 
   /**
-   * Opens the thread a message names by id, whole or as the short prefix the assistant cites.
-   * A thread outside the list (archived, on another screen) is still fetched and opened; an id
+   * Opens the thread a message or decision card names by id, whole or as the short prefix the
+   * assistant cites. A thread outside the local list (freshly dispatched child, archived, on
+   * another screen) is fetched and opened cleanly while collapsing transient overlays; an id
    * nothing answers is left to the error banner rather than quietly doing nothing.
    */
+  const openThreadSeqRef = useRef(0);
   const openThreadById = (id: string) => {
-    const known = threads.find(t => t.id === id);
-    if (known) { openThread(known); return; }
-    const ref = id.toLowerCase();
-    const prefixed = threads.filter(t => t.id.toLowerCase().startsWith(ref));
-    if (prefixed.length === 1) { openThread(prefixed[0]!); return; }
-    if (api) void api.thread(id).then(openThread).catch(handleError);
+    const targetId = id.trim();
+    if (!targetId) return;
+    navigate(() => {
+      const seq = ++openThreadSeqRef.current;
+      const known = threads.find((t) => t.id === targetId);
+      if (known) { openThread(known); return; }
+      const ref = targetId.toLowerCase();
+      const prefixed = threads.filter((t) => t.id.toLowerCase().startsWith(ref));
+      if (prefixed.length === 1) { openThread(prefixed[0]!); return; }
+      if (!api) return;
+      setDrawer(false);
+      setMainDockTab(null);
+      setReferenceId(null);
+      setExternalPeek(null);
+      setSideAsk(null);
+      setOverviewDetail(null);
+      if (!overviewDock) setOverviewSignal(0);
+      void api.thread(targetId)
+        .then((thread) => {
+          if (openThreadSeqRef.current !== seq) return;
+          openThread(thread);
+        })
+        .catch((err) => {
+          if (openThreadSeqRef.current !== seq) return;
+          handleError(err);
+        });
+    });
+  };
+
+  /** Scrolls the current thread to the referenced turn (or latest reply) and focuses its composer. */
+  const focusCurrentThread = (turnId?: string | null) => {
+    setDrawer(false);
+    setMainDockTab(null);
+    setReferenceId(null);
+    setExternalPeek(null);
+    setSideAsk(null);
+    const scroller = scrollerRef.current;
+    const turnRow =
+      turnId && scroller
+        ? scroller.querySelector<HTMLElement>(`[data-turn="${CSS.escape(turnId)}"]`)
+        : null;
+    if (turnRow) {
+      turnRow.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    } else {
+      jumpToBottom();
+    }
+    const focusComposer = () => {
+      const input = mainRef.current?.querySelector<HTMLTextAreaElement>('.composer-slot .composer textarea');
+      input?.focus();
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(focusComposer);
+    } else {
+      focusComposer();
+    }
   };
 
   const autotitleExt = extensions?.find((e) => e.manifest.id === 'autotitle');
@@ -2266,7 +2352,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
     setError(null);
     const id = selectedId;
-    const created = (threadId: string) => onCreated?.(hostId ? `host:${hostId}:${threadId}` : threadId);
+    const created = (threadId: string) => {
+      if (!id && activeInstallDraft) {
+        setInstallDraft(current => current === activeInstallDraft ? { ...current, helperThreadId: threadId } : current);
+      }
+      onCreated?.(hostId ? `host:${hostId}:${threadId}` : threadId);
+    };
     try {
       // A Goal main conversation always goes through Core review + confirmation, never down to ordinary chat. The settings chosen
       // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
@@ -2607,14 +2698,28 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       onOpen: () => openExtensionView(extensionHash(v)),
     }));
 
-  const newThread = (opts: { cwd?: string; sectionId?: string | null; scratch?: boolean; beside?: Thread } = {}) => navigate(() => {
+  const newThread = (opts: {
+    cwd?: string; sectionId?: string | null; scratch?: boolean; beside?: Thread;
+    install?: { agent: string; prompt: string; originId: string | null };
+  } = {}) => navigate(() => {
     void modelPreferences.refresh();
     if (showcase) { showcase.onInstall(); return; }
     setDraftMain(false);
-    const targetKey = hostId ? `host:${hostId}:${opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`}` : opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`;
+    const suffix = opts.install ? `new:agent-install:${opts.install.agent}` : opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`;
+    const targetKey = hostId ? `host:${hostId}:${suffix}` : suffix;
     // Directory selection and visible read attachments are separate; restoring the former never recreates the latter.
     replaceAutomaticComposerReference(targetKey, opts.beside ? pendingThreadReference(opts.beside) : null);
     const generation = ++draftGenerationRef.current;
+    if (opts.install) {
+      setDraftTeam(null);
+      setDraftCollaboration(false);
+      setDraftWorktree(false);
+      setDraftWriting(null);
+      const { agent, originId, prompt } = opts.install;
+      selectDraftAgent(offeredAgent(agents, draftAgent, candidate => candidate.id !== agent));
+      setInstallDraft({ api, agent, originId, cwd: opts.cwd ?? '', generation });
+      prefillComposerDraft(targetKey, prompt);
+    }
     composerScopeRef.current = JSON.stringify([targetKey, generation]);
     setDraftGeneration(generation);
     setMessageReference(null); setNoteSignal(null); setRestore(null);
@@ -2628,6 +2733,41 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (opts.scratch) setDraftScratch(true);
     setDraftSectionId(opts.sectionId ?? null);
   });
+
+  const recheckCli = async (agent: string): Promise<boolean> => {
+    const scope = composerScopeRef.current;
+    const isCurrent = () => activeCatalog.current.api === api && activeCatalog.current.view === 'thread' && composerScopeRef.current === scope;
+    const freshAgents = await api.agents();
+    if (!isCurrent()) return false;
+    const fresh = freshAgents.find(item => item.id === agent);
+    if (!fresh?.available) {
+      setAgents(freshAgents);
+      return false;
+    }
+    modelVersions.current[agent] = (modelVersions.current[agent] ?? 0) + 1;
+    try {
+      const models = await api.models(agent, true);
+      if (!isCurrent()) return false;
+      acceptModelCatalog(agent, models);
+    } catch (error) {
+      if (!isCurrent()) return false;
+      if (error instanceof ApiError && error.details.code === 'agent_cli_missing') return false;
+      if (!needsAgentLogin(error)) throw error;
+      handleModelError(error, agent);
+    }
+    setAgents(freshAgents);
+    setMissingCli(current => current?.api === api && current.agent === agent ? null : current);
+    if (activeInstallDraft) {
+      setInstallDraft(null);
+      if (activeInstallDraft.originId) openThreadById(activeInstallDraft.originId);
+      else {
+        setDraftTeam(null);
+        newThread({ cwd: activeInstallDraft.cwd });
+        selectDraftAgent(agent, freshAgents);
+      }
+    }
+    return true;
+  };
 
   const newMain = (opts: { cwd?: string } = {}) => navigate(() => {
     void modelPreferences.refresh();
@@ -3057,6 +3197,31 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const overviewTeam = teamShown && coordination?.rootId === selected?.id ? coordination : null;
   const teamNeeds = overviewTeam?.members.filter((member) => memberProgress(member) === 'need').length ?? 0;
   const [stewardLedger, setStewardLedger] = useState<StewardLedgerSnapshot | null>(null);
+  const [stewardBridge, setStewardBridge] = useState<{ token: string | null; settled: boolean; snap: LarkBridgeSnapshot | null }>({
+    token: null,
+    settled: false,
+    snap: null,
+  });
+  const canReadStewardBridge = Boolean(onSteward && !api.demo && token && !loopxRead.failure);
+  useEffect(() => {
+    if (!canReadStewardBridge || !token) {
+      setStewardBridge({ token: null, settled: false, snap: null });
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    setStewardBridge((prev) => (prev.token === token ? prev : { token, settled: false, snap: null }));
+    void fetchLarkBridgeSnapshot(token, controller.signal).then(
+      (snap) => { if (active) setStewardBridge({ token, settled: true, snap }); },
+      () => { if (active) setStewardBridge({ token, settled: true, snap: null }); },
+    );
+    return () => { active = false; controller.abort(); };
+  }, [canReadStewardBridge, token, loopxStatus?.goals.length]);
+  const stewardBridgePending = canReadStewardBridge && (stewardBridge.token !== token || !stewardBridge.settled);
+  const boundStewardGoalId = stewardBridgePending ? null : resolveBoundStewardGoalId(stewardBridge.snap);
+  const stewardMonitorGoal = stewardBridgePending
+    ? null
+    : resolveStewardMonitorGoal(loopxStatus?.goals ?? [], boundStewardGoalId);
   const reloadStewardLedger = useCallback(() => {
     if (api.demo || !token) {
       setStewardLedger(null);
@@ -3107,6 +3272,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return resolveMainConversationGoalId(controller, candidateGoalId);
   }, [selected, api, controllerSuppressed]);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
+  const currentLoopScope = selected && selectedMainGoalId ? `${selected.id}:${selectedMainGoalId}` : null;
+  const currentLoopScopeRef = useRef(currentLoopScope);
+  currentLoopScopeRef.current = currentLoopScope;
+  const [dockPanelState, setDockPanelState] = useState<{ scope: string; panel: MainDockInlinePanel } | null>(null);
+  const handleDockPanelChange = useCallback((panel: MainDockInlinePanel) => {
+    const scope = currentLoopScopeRef.current;
+    if (!scope) return;
+    setDockPanelState((prev) =>
+      prev && prev.scope === scope && prev.panel === panel ? prev : { scope, panel },
+    );
+  }, []);
   const loopMatter = useLoopMatterState({
     api: api && !api.demo ? api : null,
     thread: selected && selectedMainGoalId ? selected : null,
@@ -3116,6 +3292,34 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     onChanged: goalsChanged,
     onApprovalsNeeded: () => setMainDockTab('approvals'),
   });
+  const effectiveDockPanel: MainDockInlinePanel =
+    dockPanelState?.scope === currentLoopScope
+      ? dockPanelState.panel
+      : mainDockTab === 'dispatch'
+        ? 'in_progress'
+        : loopMatter.approvalCards.length > 0
+          ? 'approvals'
+          : null;
+  const { approvalExcludedTaskIds, approvalExcludedThreadIds } = useMemo(() => {
+    const taskIds = new Set<string>();
+    const threadIds = new Set<string>();
+    for (const card of loopMatter.approvalCards) {
+      if (card.kind === 'review_escalated') {
+        taskIds.add(card.taskId);
+        if (card.threadId) threadIds.add(card.threadId);
+      } else if (card.kind === 'plan_approval') {
+        for (const tItem of card.tasks) taskIds.add(tItem.taskId);
+      } else if (
+        card.kind === 'thread_approval' ||
+        card.kind === 'thread_input' ||
+        card.kind === 'free_text_question' ||
+        card.kind === 'supervision_alert'
+      ) {
+        threadIds.add(card.threadId);
+      }
+    }
+    return { approvalExcludedTaskIds: taskIds, approvalExcludedThreadIds: threadIds };
+  }, [loopMatter.approvalCards]);
   const loopMatterRef = useRef(loopMatter);
   loopMatterRef.current = loopMatter;
   const selectedMainGoalIdRef = useRef(selectedMainGoalId);
@@ -3222,6 +3426,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       failure={loopxRead.failure} loading={loopxRead.loading} onChanged={goalsChanged} onRetry={() => { loopxRead.reload(); reloadStewardLedger(); }}
       threads={threads} defaultAgent={goalCaps.length ? offeredAgent(agents, draftAgent, goalAgent) : ''} pickDirectory={pickGoalDir}
       ledger={stewardLedger}
+      bridgeSnap={stewardBridge.snap}
+      stewardMonitorGoal={stewardMonitorGoal}
       onPeekSession={(target, title) => { if (!persistent) close(); peekStewardSession(target, title); }}
       onOpenLarkBridge={() => openSettings('loopx-lark-bridge')}
       onOpenThread={id => { if (!persistent) close(); openThreadById(id); }}
@@ -3626,7 +3832,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
         {demo && (showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact={compact} onConnect={askToConnect} />)}
 
-        {modelLogin?.scope === api && <AgentLoginRecovery key={`${modelLogin.key}:${hostId ?? 'local'}`}
+        {view === 'thread' && installAgent?.capabilities.cliInstall && <AgentInstallRecovery
+          key={`${installAgent.id}:${hostId ?? 'local'}`} guide={installAgent.capabilities.cliInstall}
+          prepared={Boolean(activeInstallDraft)} canSend={Boolean(activeAgent && activeAgentInfo?.available)}
+          onFill={prompt => newThread({ cwd: activeCwd, install: { agent: installAgent.id, originId: selected?.id ?? null, prompt } })}
+          onRetry={() => recheckCli(installAgent.id)} />}
+
+        {!activeCliMissing && modelLogin?.scope === api && <AgentLoginRecovery key={`${modelLogin.key}:${hostId ?? 'local'}`}
           api={modelLogin.client} agent={{ id: modelLogin.agent, label: modelLogin.label, login: modelLogin.login }} empty={modelLogin.empty}
           onTerminalLogin={() => openAgentLogin({ id: modelLogin.agent }, modelLogin.client)} onRecovered={list => {
             modelVersions.current[modelLogin.key] = (modelVersions.current[modelLogin.key] ?? 0) + 1;
@@ -3780,8 +3992,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     threadId: goalConversation(goal.goalId, threads)?.id ?? null,
                   };
                 })}
+              stewardGoalId={stewardMonitorGoal?.goalId ?? null}
+              stewardMonitorCount={
+                stewardMonitorGoal
+                  ? loopxStatus?.attention.find(item => item.goalId === stewardMonitorGoal.goalId)?.monitorSummary?.count
+                  : undefined
+              }
               onOpenGoal={(goalId) => openGoal(goalId)}
-              onOpenThread={pick}
+              onOpenThread={openThreadById}
               onOpenGoalsOverview={() => { if (overviewDock) setStewardOverviewOpen(true); else setOverviewSignal(signal => signal + 1); }}
             />
           </div>
@@ -3882,7 +4100,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 },
               } : null}
             />
-          </ControllerConversation> : (
+          </ControllerConversation> : activeInstallDraft ? null : (
             <div className={`empty${draftMain ? ' empty-loop-start' : ''}`}>
               {draftMain ? (
                 <>
@@ -3900,6 +4118,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           )}
           {selected && selectedMainGoalId && !controllerSuppressed && (
             <LoopPatrolCard key={`patrol:${selected.id}:${selectedMainGoalId}`} state={loopMatter} />
+          )}
+          {selected && selectedMainGoalId && !controllerSuppressed && (
+            <LoopInlineTaskCards
+              key={`inline-tasks:${selected.id}:${selectedMainGoalId}`}
+              tasks={loopMatter.classifiedTasks}
+              agents={agents}
+              hidden={effectiveDockPanel === 'in_progress'}
+              excludeTaskIds={effectiveDockPanel === 'approvals' ? approvalExcludedTaskIds : undefined}
+              excludeThreadIds={effectiveDockPanel === 'approvals' ? approvalExcludedThreadIds : undefined}
+              onOpenThread={openThreadById}
+              onOpenApprovals={() => setMainDockTab('approvals')}
+            />
           )}
           {selected && !controllerSuppressed && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
@@ -3930,9 +4160,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
             inlineDecision
+            onActivePanelChange={handleDockPanelChange}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}
-            onOpenThread={pick}
+            onOpenThread={openThreadById}
+            onFocusCurrentThread={focusCurrentThread}
             onOpenGoal={(gid) => openGoal(gid)}
             onChanged={goalsChanged}
           />
@@ -3968,7 +4200,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
           running={voice.state.active || controller.turn ? false : running}
           disabled={modeBusy || Boolean(controller.turn && !controller.canSend)}
-          sendDisabled={controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
+          sendDisabled={activeCliMissing || (activeInstallDraft !== null && !activeAgentInfo?.available) || controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
           delivery={controller.delivery}
           placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}

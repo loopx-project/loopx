@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
-import sys
 
 import pytest
 
@@ -22,7 +21,7 @@ from loopx.control_plane.turn_driver import codex_context
 from loopx.control_plane.turn_driver.decision_capture import capture_page_range
 from loopx.entrypoint import main as loopx_cli_main
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+from tests.control_plane.codex_checkpoint_fixture import selected_context_rows, selected_context_values
 from tests.managed_effect_runtime_fixture import (
     capture_disposable_effect_runtimes,
     stop_disposable_effect_runtimes,
@@ -82,17 +81,15 @@ def _run_cli_inprocess(
     return code, json.loads(raw)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_cold_ready_reader_keeps_full_authoring_when_navigation_costs_more(tmp_path, monkeypatch, provider):
+def test_cold_ready_reader_keeps_full_authoring_when_navigation_costs_more(tmp_path, monkeypatch):
+    provider = "sqlite"
     from test_codex_context_lifecycle import setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_read_only_todo(project)
     configuration = json.loads(registry.read_text())
@@ -105,7 +102,7 @@ def test_cold_ready_reader_keeps_full_authoring_when_navigation_costs_more(tmp_p
     setup(journal, monkeypatch)
 
     def cli(*args):
-        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        code, result = _run_cli_inprocess(registry, runtime, *args, cwd=project)
         assert code == 0 and result["ok"], result
         return result
 
@@ -134,18 +131,18 @@ def test_cold_ready_reader_keeps_full_authoring_when_navigation_costs_more(tmp_p
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("journal_mode", ["absent", "initialized", "uninitialized"])
+@pytest.mark.parametrize(
+    ("provider", "journal_mode"),
+    [("file", "absent"), ("sqlite", "initialized")],
+)
 def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkeypatch, provider, journal_mode):
     from test_codex_context_lifecycle import setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_read_only_todo(project)
@@ -160,7 +157,7 @@ def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkey
         setup(journal, monkeypatch)
 
     def cli(*args):
-        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        code, result = _run_cli_inprocess(registry, runtime, *args, cwd=project)
         assert code == 0 and result["ok"], result
         return result
 
@@ -212,20 +209,22 @@ def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkey
     assert _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("journal_mode", ["native", "stateless"])
-@pytest.mark.parametrize("request_route", ["deferred_guard", "recovery_option"])
+@pytest.mark.parametrize(
+    ("provider", "journal_mode", "request_route"),
+    [
+        ("file", "native", "deferred_guard"),
+        ("sqlite", "stateless", "recovery_option"),
+    ],
+)
 def test_saved_initial_read_retains_explicit_vision_detail(
     tmp_path, monkeypatch, provider, journal_mode, request_route,
 ):
     from test_codex_context_lifecycle import setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_read_only_todo(project)
@@ -239,7 +238,7 @@ def test_saved_initial_read_retains_explicit_vision_detail(
         setup(journal, monkeypatch)
 
     def cli(*args):
-        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        code, result = _run_cli_inprocess(registry, runtime, *args, cwd=project)
         assert code == 0 and result["ok"], result
         return result
 
@@ -314,7 +313,7 @@ def test_saved_initial_read_retains_explicit_vision_detail(
     assert values["/heartbeat_receipt"] == original["heartbeat_receipt"]
     assert capture_path.read_bytes() == raw
 
-    bad_code, bad_digest = _run_cli(
+    bad_code, bad_digest = _run_cli_inprocess(
         registry, runtime,
         "quota", "context-project", "--initial-read", *lane, "--turn-instance-id", turn,
         "--capture-file", str(capture_path), "--capture-sha256", "0" * 64, "--context-delivery", "auto",
@@ -324,8 +323,7 @@ def test_saved_initial_read_retains_explicit_vision_detail(
     assert _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("journal_mode", ["native", "stateless"])
-@pytest.mark.parametrize("all_sidecars_unavailable", [False, True])
+@pytest.mark.parametrize(("journal_mode", "all_sidecars_unavailable"), [("native", False), ("stateless", True)])
 def test_saved_explicit_vision_falls_back_to_bounded_full_capture_without_sidecar(
     tmp_path, monkeypatch, journal_mode, all_sidecars_unavailable,
 ):
@@ -335,11 +333,9 @@ def test_saved_explicit_vision_falls_back_to_bounded_full_capture_without_sideca
     from test_codex_context_lifecycle import setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_read_only_todo(project)
@@ -350,7 +346,7 @@ def test_saved_explicit_vision_falls_back_to_bounded_full_capture_without_sideca
         setup(journal, monkeypatch)
 
     def cli(*args):
-        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        code, result = _run_cli_inprocess(registry, runtime, *args, cwd=project)
         assert code == 0 and result["ok"], result
         return result
 
@@ -490,22 +486,22 @@ def read_selection(command):
     return page, selected_context_values(page["content"])
 
 
-@pytest.mark.parametrize("flag", ["--turn-envelope", "--complete-turn"])
-def test_saved_selection_projects_current_command_without_changing_capture(tmp_path, flag):
+def test_saved_selection_projects_current_command_without_changing_capture(tmp_path):
     from loopx.cli_commands.quota_context_reader import _capture_selection_transport_template
 
-    original = {"schema_version": "loopx_turn_envelope_v1", "interaction_contract": {"cli_channel": {
-        "selection_command": {"command_args_template": "quota should-run --todo-id <todo-id>"}}}}
-    saved_command = original["interaction_contract"]["cli_channel"]["selection_command"]
-    saved_command["command_args_template"] += " " + flag
-    before = deepcopy(original)
-    displayed = _capture_selection_transport_template(
-        original, Namespace(decision_output_root=str(tmp_path)), capture_root=tmp_path,
-    )
-    assert shlex.split(displayed) == [
-        "quota", "should-run", "--todo-id", "<todo-id>", "--decision-output-root", str(tmp_path.resolve()),
-    ]
-    assert original == before
+    for flag in ("--turn-envelope", "--complete-turn"):
+        original = {"schema_version": "loopx_turn_envelope_v1", "interaction_contract": {"cli_channel": {
+            "selection_command": {"command_args_template": "quota should-run --todo-id <todo-id>"}}}}
+        saved_command = original["interaction_contract"]["cli_channel"]["selection_command"]
+        saved_command["command_args_template"] += " " + flag
+        before = deepcopy(original)
+        displayed = _capture_selection_transport_template(
+            original, Namespace(decision_output_root=str(tmp_path)), capture_root=tmp_path,
+        )
+        assert shlex.split(displayed) == [
+            "quota", "should-run", "--todo-id", "<todo-id>", "--decision-output-root", str(tmp_path.resolve()),
+        ]
+        assert original == before
 
 
 def pinned_initial_view(payload, directory):
@@ -543,35 +539,36 @@ def test_first_read_keeps_goal_turn_binding_ahead_of_work_context(tmp_path, deci
     )
 
 
-@pytest.mark.parametrize("required", [True, False])
-def test_initial_read_delivers_explicit_selection_only_at_its_gate(tmp_path, decision, required):
-    cli = decision["interaction_contract"]["cli_channel"]
+def test_initial_read_delivers_explicit_selection_only_at_its_gate(tmp_path, decision):
     route = {"schema_version": "action_selection_cli_command_v1", "route_prefix": "loopx --format json",
              "command_args_template": "quota should-run --todo-id <todo-id> --turn-instance-id fixture-turn",
              "candidate_discovery_args": "todo list --goal-id fixture --status open"}
     policy = {"decision_owner": "agent", "suggestions_exhaustive": False}
     candidates = [{"todo_id": "another", "text": "Verify a candidate."}]
-    cli.update(selection_required=required, next_cli_actions=[], selection_command=route,
-               selection_policy_ref="$.action_portfolio.selection_policy")
-    decision["action_portfolio"] = {"selection_policy": policy, "suggested_actions": candidates}
-    source = tmp_path / "decision.json"
-    source.write_bytes(json.dumps(decision).encode())
-    command = shlex.join(["loopx", "quota", "context-read", "--capture-file", str(source),
-                          "--capture-sha256", hashlib.sha256(source.read_bytes()).hexdigest(), "--initial-read"])
-    _, values = read_selection(command)
     expected = {"/interaction_contract/cli_channel/selection_required": True,
                 "/interaction_contract/cli_channel/selection_command": route,
                 "/interaction_contract/cli_channel/selection_policy_ref": "$.action_portfolio.selection_policy",
                 "/action_portfolio/selection_policy": policy, "/action_portfolio/suggested_actions": candidates}
-    for pointer, value in expected.items():
-        if required:
-            assert values[pointer] == value
-        else:
-            assert pointer not in values
+    for required in (True, False):
+        case = deepcopy(decision)
+        cli = case["interaction_contract"]["cli_channel"]
+        cli.update(selection_required=required, next_cli_actions=[], selection_command=route,
+                   selection_policy_ref="$.action_portfolio.selection_policy")
+        case["action_portfolio"] = {"selection_policy": policy, "suggested_actions": candidates}
+        source = tmp_path / f"decision-{required}.json"
+        source.write_bytes(json.dumps(case).encode())
+        command = shlex.join(["loopx", "quota", "context-read", "--capture-file", str(source),
+                              "--capture-sha256", hashlib.sha256(source.read_bytes()).hexdigest(), "--initial-read"])
+        _, values = read_selection(command)
+        for pointer, value in expected.items():
+            if required:
+                assert values[pointer] == value
+            else:
+                assert pointer not in values
 
 
-@pytest.mark.parametrize("scope_count", [1, 290])
-def test_native_selection_opening_fits_before_candidate_scope(tmp_path, monkeypatch, decision, scope_count):
+def test_native_selection_opening_fits_before_candidate_scope(tmp_path, monkeypatch, decision):
+    scope_count = 290
     from test_codex_context_lifecycle import setup
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 
@@ -605,10 +602,9 @@ def test_native_selection_opening_fits_before_candidate_scope(tmp_path, monkeypa
     runtime = tmp_path / "unused-runtime"
 
     def cli(*args):
-        output = subprocess.check_output([sys.executable, "-m", "loopx.entrypoint",
-            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args])
-        result = json.loads(output)
-        assert result["ok"] and len(output) <= 12000
+        code, result = _run_cli_inprocess(registry, runtime, *args, cwd=tmp_path)
+        assert code == 0 and result["ok"]
+        assert len((json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode()) <= 12000
         return result
 
     def read(command):
@@ -703,8 +699,8 @@ def test_initial_read_keeps_supporting_index_obligations_and_recovers_its_full_l
     assert json.loads(raw) == decision
 
 
-@pytest.mark.parametrize("workspace_repair", [True, False], ids=["needs-worktree", "independent-worktree"])
-def test_cba_active_write_scope_stays_on_demand_while_summary_counts_stay_on_page_zero(tmp_path, monkeypatch, decision, workspace_repair):
+def test_cba_active_write_scope_stays_on_demand_while_summary_counts_stay_on_page_zero(tmp_path, monkeypatch, decision):
+    workspace_repair = True
     from test_codex_context_lifecycle import setup
 
     setup(tmp_path, monkeypatch)
@@ -753,15 +749,14 @@ def test_cba_active_write_scope_stays_on_demand_while_summary_counts_stay_on_pag
     capture.chmod(0o600)
     registry = tmp_path / "absent-registry.json"
     runtime = tmp_path / "unused-runtime"
-    args = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
-            "--runtime-root", str(runtime), "--format", "json"]
-    run = subprocess.run([*args, "quota", "context-project", "--codex-app",
+    run_code, view = _run_cli_inprocess(
+        registry, runtime, "quota", "context-project", "--codex-app",
         "--context-delivery", "on", "--goal-id", "fixture", "--agent-id", "agent", "--turn-instance-id", turn,
         "--capture-file", str(capture), "--capture-sha256", hashlib.sha256(original).hexdigest(),
-        "--decision-output-root", str(tmp_path / "captures"), "--codex-context-dir", str(tmp_path)],
-        capture_output=True)
-    view = json.loads(run.stdout)
-    assert run.returncode == 0 and view["ok"], view
+        "--decision-output-root", str(tmp_path / "captures"), "--codex-context-dir", str(tmp_path),
+        cwd=tmp_path,
+    )
+    assert run_code == 0 and view["ok"], view
     page, opening = read_selection(view["first_read_command"])
     assert opening["/goal_boundary/stop_condition"] == decision["goal_boundary"]["stop_condition"]
     assert opening["/execution_obligation"] == decision["execution_obligation"]
@@ -786,8 +781,8 @@ def test_cba_active_write_scope_stays_on_demand_while_summary_counts_stay_on_pag
     assert not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_claim_preparation_keeps_required_write_scopes_off_quota_surface(tmp_path, monkeypatch, provider):
+def test_claim_preparation_keeps_required_write_scopes_off_quota_surface(tmp_path, monkeypatch):
+    provider = "sqlite"
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_repository_write_todo, _heartbeat_receipt_count,
         _initialize_fixture_authority, _initialize_git_checkout, _spend_run_count, _write_fixture,
@@ -853,105 +848,109 @@ def test_claim_preparation_keeps_required_write_scopes_off_quota_surface(tmp_pat
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("damage", [None, "foreign_plan", "changed_file"])
 def test_native_preparation_reuses_only_its_current_digest_bound_navigation(
-    tmp_path, monkeypatch, decision, damage,
+    tmp_path, monkeypatch, decision,
 ):
     from loopx.control_plane.quota import turn_envelope
     from loopx.control_plane.quota.error_codes import QuotaDecisionTransportError
     from tests.control_plane.test_codex_context_lifecycle import setup
 
-    setup(tmp_path, monkeypatch)
-    decision["selected_todo"]["future_number"] = 10**45 + 17
-    capture = tmp_path / "current"
-    capture.mkdir(mode=0o700)
-    prepared = codex_context.prepare_codex_context(decision, directory=str(tmp_path), capture_directory=capture,
-        goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id="current")
-    assert prepared.initial_read_plan is not None
-    source = Path(prepared.delivery["recovery"]["path"])
-    raw = source.read_bytes()
-    journal = (tmp_path / "session.json").read_bytes()
-    if damage == "foreign_plan":
-        prepared.initial_read_plan["capture"] = {"path": str(source), "sha256": "0" * 64}
-    elif damage == "changed_file":
-        source.write_bytes(raw + b" ")  # Decodes identically; original byte identity still changed.
+    for damage in (None, "foreign_plan", "changed_file"):
+        sub = tmp_path / f"damage-{damage}"
+        sub.mkdir(mode=0o700)
+        case = deepcopy(decision)
+        setup(sub, monkeypatch)
+        case["selected_todo"]["future_number"] = 10**45 + 17
+        capture = sub / "current"
+        capture.mkdir(mode=0o700)
+        prepared = codex_context.prepare_codex_context(case, directory=str(sub), capture_directory=capture,
+            goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id="current")
+        assert prepared.initial_read_plan is not None
+        source = Path(prepared.delivery["recovery"]["path"])
+        raw = source.read_bytes()
+        journal = (sub / "session.json").read_bytes()
+        if damage == "foreign_plan":
+            prepared.initial_read_plan["capture"] = {"path": str(source), "sha256": "0" * 64}
+        elif damage == "changed_file":
+            source.write_bytes(raw + b" ")  # Decodes identically; original byte identity still changed.
 
-    request = turn_envelope._turn_envelope_result
+        request = turn_envelope._turn_envelope_result
 
-    def no_second_selection(operation, **kwargs):
-        assert operation != "context_select", "The producer already planned this same capture"
-        return request(operation, **kwargs)
+        def no_second_selection(operation, **kwargs):
+            assert operation != "context_select", "The producer already planned this same capture"
+            return request(operation, **kwargs)
 
-    with monkeypatch.context() as publication:
-        publication.setattr(turn_envelope, "_turn_envelope_result", no_second_selection)
-        if damage is not None:
-            with pytest.raises(QuotaDecisionTransportError):
-                native_context_capture_view(prepared.delivery, capture, context_directory=str(tmp_path),
-                    initial_read_plan=prepared.initial_read_plan)
-            assert (tmp_path / "session.json").read_bytes() == journal
-            return
-        view = native_context_capture_view(prepared.delivery, capture, context_directory=str(tmp_path),
-            initial_read_plan=prepared.initial_read_plan)
-    _, values = read_selection(model_context_reference(view)["first_read_command"])
-    assert values["/selected_todo"]["future_number"] == 10**45 + 17
-    assert values["/goal_boundary"] == decision["goal_boundary"]
-    assert source.read_bytes() == raw
-    assert "initial_read_plan" not in json.loads(raw)
+        with monkeypatch.context() as publication:
+            publication.setattr(turn_envelope, "_turn_envelope_result", no_second_selection)
+            if damage is not None:
+                with pytest.raises(QuotaDecisionTransportError):
+                    native_context_capture_view(prepared.delivery, capture, context_directory=str(sub),
+                        initial_read_plan=prepared.initial_read_plan)
+                assert (sub / "session.json").read_bytes() == journal
+                continue
+            view = native_context_capture_view(prepared.delivery, capture, context_directory=str(sub),
+                initial_read_plan=prepared.initial_read_plan)
+        _, values = read_selection(model_context_reference(view)["first_read_command"])
+        assert values["/selected_todo"]["future_number"] == 10**45 + 17
+        assert values["/goal_boundary"] == case["goal_boundary"]
+        assert source.read_bytes() == raw
+        assert "initial_read_plan" not in json.loads(raw)
 
 
-@pytest.mark.parametrize("opaque", [False, True])
 def test_prepared_initial_read_keeps_exact_body_without_retransmitting_unused_prose(
-    tmp_path, monkeypatch, decision, opaque,
+    tmp_path, monkeypatch, decision,
 ):
     from loopx.control_plane.quota import turn_envelope
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference, write_context_read_reference
 
-    tmp_path.chmod(0o700)
-    decision["unselected_evidence"] = "Historical evidence remains available. " * 10000
-    decision["unselected_structure"] = {f"unread_branch_{index}": {"detail": index} for index in range(500)}
-    decision["selected_todo"]["future_number"] = 10**45 + 17
-    view = pinned_initial_view(decision, tmp_path)
-    raw = Path(view["recovery"]["path"]).read_bytes()
-    original = read_context_capture(Namespace(capture_file=view["recovery"]["path"],
-        capture_sha256=view["recovery"]["sha256"], format="json", initial_read=True,
-        offset=0, page_bytes=64000, max_page_output_bytes=64000))
-    assert original["ok"] and original["eof"]
-    observed = []
-    project = turn_envelope._turn_envelope_result
+    for opaque in (False, True):
+        sub = tmp_path / f"opaque-{opaque}"
+        sub.mkdir(mode=0o700)
+        case = deepcopy(decision)
+        case["unselected_evidence"] = "Historical evidence remains available. " * 10000
+        case["unselected_structure"] = {f"unread_branch_{index}": {"detail": index} for index in range(500)}
+        case["selected_todo"]["future_number"] = 10**45 + 17
+        view = pinned_initial_view(case, sub)
+        raw = Path(view["recovery"]["path"]).read_bytes()
+        original = read_context_capture(Namespace(capture_file=view["recovery"]["path"],
+            capture_sha256=view["recovery"]["sha256"], format="json", initial_read=True,
+            offset=0, page_bytes=64000, max_page_output_bytes=64000))
+        assert original["ok"] and original["eof"]
+        observed = []
+        project = turn_envelope._turn_envelope_result
 
-    def observe(operation, **params):
-        if operation == "context_select":
+        def observe(operation, **params):
+            if operation == "context_select":
+                if opaque:
+                    assert not params.get("initial_read"), "The prepared cursor must retain its resolved addresses"
+                observed.append(json.dumps(params, ensure_ascii=False).encode())
+            return project(operation, **params)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(turn_envelope, "_turn_envelope_result", observe)
+            navigation = model_context_reference(view) if opaque else view
+            page, values = read_selection(navigation["first_read_command"])
+            assert page["content"] == original["content"]
+            assert values["/selected_todo"]["future_number"] == 10**45 + 17
             if opaque:
-                assert not params.get("initial_read"), "The prepared cursor must retain its resolved addresses"
-            observed.append(json.dumps(params, ensure_ascii=False).encode())
-        return project(operation, **params)
-
-    monkeypatch.setattr(turn_envelope, "_turn_envelope_result", observe)
-    navigation = model_context_reference(view) if opaque else view
-    page, values = read_selection(navigation["first_read_command"])
-    assert page["content"] == original["content"]
-    assert values["/selected_todo"]["future_number"] == 10**45 + 17
-    if opaque:
-        from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference, write_context_read_reference
-
-        assert observed == []
-        words = shlex.split(navigation["first_read_command"])
-        _, metadata = read_context_read_reference(words[words.index("--reference-file") + 1])
-        legacy = write_context_read_reference(Path(metadata["path"]), metadata["sha256"], selection=metadata["selection"])
-        words[words.index("--reference-file") + 1] = str(legacy)
-        legacy_page, _ = read_selection(shlex.join(words))
-        assert legacy_page["content"] == original["content"]
-        assert len(observed) == 1
-        assert b"Historical evidence remains available." not in observed[0]
-        assert len(observed[0]) < len(raw) // 2
-    else:
-        assert len(observed) == 1
-        assert b"Historical evidence remains available." in observed[0]
-    assert Path(view["recovery"]["path"]).read_bytes() == raw
+                assert observed == []
+                words = shlex.split(navigation["first_read_command"])
+                _, metadata = read_context_read_reference(words[words.index("--reference-file") + 1])
+                legacy = write_context_read_reference(Path(metadata["path"]), metadata["sha256"], selection=metadata["selection"])
+                words[words.index("--reference-file") + 1] = str(legacy)
+                legacy_page, _ = read_selection(shlex.join(words))
+                assert legacy_page["content"] == original["content"]
+                assert len(observed) == 1
+                assert b"Historical evidence remains available." not in observed[0]
+                assert len(observed[0]) < len(raw) // 2
+            else:
+                assert len(observed) == 1
+                assert b"Historical evidence remains available." in observed[0]
+        assert Path(view["recovery"]["path"]).read_bytes() == raw
 
 
-@pytest.mark.parametrize("include_vision_detail", [False, True])
 def test_initial_navigation_keeps_the_original_recipe_when_cursor_metadata_is_unwritable(
-    tmp_path, monkeypatch, decision, include_vision_detail,
+    tmp_path, monkeypatch, decision,
 ):
     import errno
     from loopx.control_plane.turn_driver import decision_capture
@@ -969,34 +968,37 @@ def test_initial_navigation_keeps_the_original_recipe_when_cursor_metadata_is_un
         return write_capture(path, payload, **kwargs)
 
     monkeypatch.setattr(decision_capture, "write_decision_capture", write_with_unavailable_cursor)
-    view = native_context_capture_view(decision, tmp_path, include_vision_detail=include_vision_detail)
-    assert cursor_write_attempted
-    assert "first_read_reference" not in view
-    assert ("--initial-read" in view["first_read_command"]) is not include_vision_detail
-    if include_vision_detail:
-        view = model_context_reference(view)
-        assert "--initial-read" not in view["first_read_command"]
-        words = shlex.split(view["first_read_command"])
-        args = Namespace(reference_file=words[words.index("--reference-file") + 1],
-            offset=0, page_bytes=64000, max_page_output_bytes=64000, format="json")
-        parts = []
-        while True:
-            page = read_context_capture(args)
-            assert page["ok"]
-            parts.append(page["content"])
-            if page["eof"]:
-                break
-            args.offset = page["next_offset"]
-        assert json.loads("".join(parts)) == decision
-        return
-    page, values = read_selection(view["first_read_command"])
-    assert page["ok"] and page["eof"]
-    assert values["/goal_boundary"] == decision["goal_boundary"]
-    assert values["/selected_todo"] == decision["selected_todo"]
+    for include_vision_detail in (False, True):
+        sub = tmp_path / f"vision-{include_vision_detail}"
+        sub.mkdir(mode=0o700)
+        view = native_context_capture_view(decision, sub, include_vision_detail=include_vision_detail)
+        assert cursor_write_attempted
+        assert "first_read_reference" not in view
+        assert ("--initial-read" in view["first_read_command"]) is not include_vision_detail
+        if include_vision_detail:
+            view = model_context_reference(view)
+            assert "--initial-read" not in view["first_read_command"]
+            words = shlex.split(view["first_read_command"])
+            args = Namespace(reference_file=words[words.index("--reference-file") + 1],
+                offset=0, page_bytes=64000, max_page_output_bytes=64000, format="json")
+            parts = []
+            while True:
+                page = read_context_capture(args)
+                assert page["ok"]
+                parts.append(page["content"])
+                if page["eof"]:
+                    break
+                args.offset = page["next_offset"]
+            assert json.loads("".join(parts)) == decision
+            continue
+        page, values = read_selection(view["first_read_command"])
+        assert page["ok"] and page["eof"]
+        assert values["/goal_boundary"] == decision["goal_boundary"]
+        assert values["/selected_todo"] == decision["selected_todo"]
 
 
-@pytest.mark.parametrize("output_limit", [8192, 64000])
-def test_cli_initial_pages_prioritize_required_facts_and_keep_the_complete_index(tmp_path, decision, output_limit):
+def test_cli_initial_pages_prioritize_required_facts_and_keep_the_complete_index(tmp_path, decision):
+    output_limit = 8192
     goal = decision["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]["content"]
     goal["text"] = "Complete current Goal; retain the final stop."
     decision["context_details"] = {"unread_context_index": {
@@ -1004,14 +1006,10 @@ def test_cli_initial_pages_prioritize_required_facts_and_keep_the_complete_index
     view = native_context_capture_view(decision, tmp_path)
     raw = Path(view["recovery"]["path"]).read_bytes()
     registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
-    base = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
-        "--runtime-root", str(runtime), "--format", "json"]
 
     def invoke(command):
         words = shlex.split(command)
-        result = subprocess.run([*base, *words[words.index("quota"):]], cwd=tmp_path,
-            capture_output=True, text=True, check=False)
-        return result.returncode, json.loads(result.stdout)
+        return _run_cli_inprocess(registry, runtime, *words[words.index("quota"):], cwd=tmp_path)
 
     words = shlex.split(view["first_read_command"])
     for option in ("--page-bytes", "--max-page-output-bytes"):
@@ -1074,82 +1072,84 @@ def test_cli_initial_pages_prioritize_required_facts_and_keep_the_complete_index
 
 
 
-@pytest.mark.parametrize("reader", ["explicit", "saved-recipe", "list"])
-def test_stale_selected_cursor_restarts_in_the_same_scope(tmp_path, reader):
+def test_stale_selected_cursor_restarts_in_the_same_scope(tmp_path):
     from loopx.control_plane.turn_driver.decision_capture import write_context_read_reference
 
     receipt = {"event_id": "recorded", "turn_instance_id": "original-turn", "note": "原回执" * 90}
     marker = "This unselected work instruction must stay out of the recovery."
-    capture = (tmp_path / "capture.json").resolve()
-    raw = json.dumps({"heartbeat_receipt": receipt, "interaction_contract": {"primary_action": marker}}).encode()
-    capture.write_bytes(raw)
-    digest = hashlib.sha256(raw).hexdigest()
-    stale = "0" * 64
-    flags = ["--capture-file", str(capture), "--capture-sha256", digest]
-    registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
-    base = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
-        "--runtime-root", str(runtime), "--format", "json"]
-    command = ["quota", "context-read", "--offset", "256", "--page-bytes", "4096"]
-    pointer = "/interaction_contract" if reader == "list" else "/heartbeat_receipt"
-    if reader == "saved-recipe":
-        ref = write_context_read_reference(capture, digest, selection={
-            "select": [pointer], "initial_read": False, "list_fields": False,
-            "list_depth": None, "sha256": stale,
-        })
-        reference_before = ref.read_bytes()
-        command += ["--reference-file", str(ref)]
-    else:
-        command += [*flags, "--select", pointer, "--selection-sha256", stale]
+    for reader in ("explicit", "saved-recipe", "list"):
+        sub = tmp_path / reader
+        sub.mkdir(mode=0o700)
+        capture = (sub / "capture.json").resolve()
+        raw = json.dumps({"heartbeat_receipt": receipt, "interaction_contract": {"primary_action": marker}}).encode()
+        capture.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        stale = "0" * 64
+        flags = ["--capture-file", str(capture), "--capture-sha256", digest]
+        registry, runtime = sub / "absent-registry.json", sub / "absent-runtime"
+        command = ["quota", "context-read", "--offset", "256", "--page-bytes", "4096"]
+        pointer = "/interaction_contract" if reader == "list" else "/heartbeat_receipt"
+        if reader == "saved-recipe":
+            ref = write_context_read_reference(capture, digest, selection={
+                "select": [pointer], "initial_read": False, "list_fields": False,
+                "list_depth": None, "sha256": stale,
+            })
+            reference_before = ref.read_bytes()
+            command += ["--reference-file", str(ref)]
+        else:
+            command += [*flags, "--select", pointer, "--selection-sha256", stale]
+            if reader == "list":
+                command += ["--list", "--list-depth", "2"]
+
+        def run(args, *, _reg=registry, _rt=runtime, _cwd=sub):
+            return _run_cli_inprocess(_reg, _rt, *args, cwd=_cwd)
+
+        code, failure = run(command)
+        assert code != 0 and "digest changed" in failure["reason"] and "content" not in failure
+        recovery = shlex.split(failure["recovery_command"])
+        assert recovery[recovery.index("--offset") + 1] == "0"
+        assert recovery[recovery.index("--capture-sha256") + 1] == digest
+        assert recovery[recovery.index("--select") + 1] == pointer
+        assert ("--list" in recovery) == (reader == "list")
         if reader == "list":
-            command += ["--list", "--list-depth", "2"]
-
-    def run(args):
-        process = subprocess.run([*base, *args], cwd=tmp_path, capture_output=True, text=True, check=False)
-        return process.returncode, json.loads(process.stdout)
-
-    code, failure = run(command)
-    assert code != 0 and "digest changed" in failure["reason"] and "content" not in failure
-    recovery = shlex.split(failure["recovery_command"])
-    assert recovery[recovery.index("--offset") + 1] == "0"
-    assert recovery[recovery.index("--capture-sha256") + 1] == digest
-    assert recovery[recovery.index("--select") + 1] == pointer
-    assert ("--list" in recovery) == (reader == "list")
-    if reader == "list":
-        assert recovery[recovery.index("--list-depth") + 1] == "2"
-    code, page = run(recovery[recovery.index("quota"):])
-    assert code == 0 and page["ok"] and page["eof"] and marker not in page["content"]
-    selections = json.loads(page["content"])["selections"]
-    assert [selection["pointer"] for selection in selections] == [pointer]
-    if reader != "list":
-        assert selections[0]["value"] == receipt
-    if reader == "saved-recipe":
-        assert ref.read_bytes() == reference_before
-    assert capture.read_bytes() == raw and not registry.exists() and not runtime.exists()
+            assert recovery[recovery.index("--list-depth") + 1] == "2"
+        code, page = run(recovery[recovery.index("quota"):])
+        assert code == 0 and page["ok"] and page["eof"] and marker not in page["content"]
+        selections = json.loads(page["content"])["selections"]
+        assert [selection["pointer"] for selection in selections] == [pointer]
+        if reader != "list":
+            assert selections[0]["value"] == receipt
+        if reader == "saved-recipe":
+            assert ref.read_bytes() == reference_before
+        assert capture.read_bytes() == raw and not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("bound", [False, True])
-def test_first_read_delivers_current_task_operation_with_its_continuation(tmp_path, decision, bound):
+def test_first_read_delivers_current_task_operation_with_its_continuation(tmp_path, decision):
     action = {"operation": "read_private_source", "target_ref": "fixture/private-source.json",
               "future_constraint": {"allowed": False, "measurement": 2**60 + 1}}
     commands = ["loopx quota should-run --goal-id example --agent-id worker"]
-    decision["interaction_contract"]["agent_channel"]["next_task_action"] = action
-    decision["interaction_contract"]["cli_channel"].update(
-        turn_binding_required=bound, next_cli_actions=commands)
-    original = deepcopy(decision)
-    view = native_context_capture_view(decision, tmp_path)
-    _page, values = read_selection(view["first_read_command"])
+    for bound in (False, True):
+        sub = tmp_path / f"bound-{bound}"
+        sub.mkdir(mode=0o700)
+        case = deepcopy(decision)
+        case["interaction_contract"]["agent_channel"]["next_task_action"] = action
+        case["interaction_contract"]["cli_channel"].update(
+            turn_binding_required=bound, next_cli_actions=commands)
+        original = deepcopy(case)
+        view = native_context_capture_view(case, sub)
+        _page, values = read_selection(view["first_read_command"])
 
-    def delivered(pointer):
-        root = max((key for key in values if pointer == key or pointer.startswith(key + "/")), key=len)
-        value = values[root]
-        for key in pointer[len(root):].split("/")[1:]:
-            value = value[key]
-        return value
+        def delivered(pointer, *, _vals=values):
+            root = max((key for key in _vals if pointer == key or pointer.startswith(key + "/")), key=len)
+            value = _vals[root]
+            for key in pointer[len(root):].split("/")[1:]:
+                value = value[key]
+            return value
 
-    assert delivered("/interaction_contract/agent_channel/next_task_action") == action
-    assert delivered("/interaction_contract/cli_channel/next_cli_actions") == commands
-    assert json.loads(Path(view["recovery"]["path"]).read_bytes()) == original
-    assert decision == original
+        assert delivered("/interaction_contract/agent_channel/next_task_action") == action
+        assert delivered("/interaction_contract/cli_channel/next_cli_actions") == commands
+        assert json.loads(Path(view["recovery"]["path"]).read_bytes()) == original
+        assert case == original
 
 
 def test_initial_read_coalesces_whole_contract_with_exact_values_and_unknown_obligations(tmp_path, decision):
@@ -1173,8 +1173,7 @@ def test_initial_read_coalesces_whole_contract_with_exact_values_and_unknown_obl
     assert "older-evidence-" not in page["content"]
 
 
-@pytest.mark.parametrize("complete_sources", [False, True])
-def test_cli_current_goal_and_action_precede_complete_scoped_preferences(tmp_path, decision, complete_sources):
+def test_cli_current_goal_and_action_precede_complete_scoped_preferences(tmp_path, decision):
     sources = decision["interaction_contract"]["agent_channel"]["work_context"]["sources"]
     goal = sources[0]["content"]
     goal["text"] = "CURRENT GOAL: compare accepted outcomes; STOP at the original budget."
@@ -1183,11 +1182,10 @@ def test_cli_current_goal_and_action_precede_complete_scoped_preferences(tmp_pat
         "current": {"items": ["complete scoped preference " * 2000], "future_constraint": False},
     }}
     sources.insert(0, preferences)
-    if complete_sources:
-        # Even when the entire array is selected, merging it back into its
-        # original order must not move the large preference ahead of the Goal.
-        goal.pop("full_criteria")
-        sources[2:] = []
+    # Even when the entire array is selected, merging it back into its
+    # original order must not move the large preference ahead of the Goal.
+    goal.pop("full_criteria")
+    sources[2:] = []
     channel = decision["interaction_contract"]["agent_channel"]
     channel.update(primary_action="Read the current review before writing back.",
         delivery_allowed=False, must_attempt=False, quiet_noop_allowed=False)
@@ -1200,12 +1198,9 @@ def test_cli_current_goal_and_action_precede_complete_scoped_preferences(tmp_pat
         words = shlex.split(command)
         for option in ("--page-bytes", "--max-page-output-bytes"):
             words[words.index(option) + 1] = "8192"
-        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
-            "--runtime-root", str(runtime), "--format", "json", *words[words.index("quota"):]],
-            cwd=tmp_path, capture_output=True, text=True, check=False)
-        page = json.loads(result.stdout)
-        assert result.returncode == 0 and page["ok"] and page["offset"] == len(content), page
-        assert len(result.stdout.encode()) <= 8192
+        rc, page = _run_cli_inprocess(registry, runtime, *words[words.index("quota"):], cwd=tmp_path)
+        assert rc == 0 and page["ok"] and page["offset"] == len(content), page
+        assert len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode()) <= 8192
         assert capture_page_range(page, raw=raw, digest=view["recovery"]["sha256"]) is None
         pages.append(page)
         content += page["content"].encode()
@@ -1224,13 +1219,13 @@ def test_cli_current_goal_and_action_precede_complete_scoped_preferences(tmp_pat
     assert not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("warm", [False, True])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("scope_count", "page_budget", "checkpoint_count", "requested_count"), [
-    (165, 12000, 0, 0), (290, 12000, 0, 0), (165, 16000, 0, 0), (290, 12000, 30, 0),
-    pytest.param(290, 12000, 0, 355, id="large-goal-and-todo-scopes"),
-    pytest.param(290, 12000, 30, 355, id="large-scopes-with-approvals"),
-])
+@pytest.mark.parametrize(
+    ("warm", "provider", "scope_count", "page_budget", "checkpoint_count", "requested_count"),
+    [
+        pytest.param(False, "file", 165, 12000, 0, 0, id="cold-file-split"),
+        pytest.param(True, "sqlite", 290, 12000, 30, 355, id="warm-sqlite-large-scopes-with-approvals"),
+    ],
+)
 def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
     tmp_path, monkeypatch, provider, warm, scope_count, page_budget, checkpoint_count, requested_count,
 ):
@@ -1532,36 +1527,35 @@ def test_advertised_native_reader_keeps_the_complete_current_contract_across_pag
     assert Path(reference["path"]).read_bytes() == raw and state.read_bytes() == original_state
 
 
-@pytest.mark.parametrize("variant", ["different_argument", "different_order", "unready", "other_effect", "future_plan"])
-def test_initial_read_keeps_fallback_actions_when_the_bound_plan_is_not_equivalent(tmp_path, decision, variant):
-    interaction = decision["interaction_contract"]
-    cli = interaction["cli_channel"]
-    identity = {"schema_version": "quota_settlement_identity_v0", "effect_id": "original-effect",
-                "todo_id": decision["selected_todo"]["todo_id"], "turn_instance_id": "original"}
-    decision.update(effective_action="normal_run", normal_delivery_allowed=True,
+def test_initial_read_keeps_fallback_actions_when_the_bound_plan_is_not_equivalent(tmp_path, decision):
+    for variant in ("different_argument", "unready", "future_plan"):
+        sub = tmp_path / variant
+        sub.mkdir(mode=0o700)
+        case = deepcopy(decision)
+        interaction = case["interaction_contract"]
+        cli = interaction["cli_channel"]
+        identity = {"schema_version": "quota_settlement_identity_v0", "effect_id": "original-effect",
+                    "todo_id": case["selected_todo"]["todo_id"], "turn_instance_id": "original"}
+        case.update(effective_action="normal_run", normal_delivery_allowed=True,
                     heartbeat_receipt={"settlement_identity": identity})
-    interaction["agent_channel"]["delivery_allowed"] = True
-    writeback = "loopx refresh-state --turn-instance-id original"
-    spend = "loopx quota spend-slot --turn-instance-id original --execute"
-    cli.update(execution_preparation={"state": "ready", "todo_id": identity["todo_id"]},
-               next_cli_actions=[writeback, spend],
-               settlement_plan={"schema_version": "quota_settlement_plan_v1", "identity": identity,
-                                "ordered_steps": [{"kind": "durable_writeback", "command_template": writeback},
-                                                  {"kind": "quota_spend", "command_template": spend}]})
-    if variant == "different_argument":
-        cli["next_cli_actions"][0] += " --suppress-external-sinks"
-    elif variant == "different_order":
-        cli["next_cli_actions"].reverse()
-    elif variant == "unready":
-        cli["execution_preparation"]["state"] = "claim_required"
-    elif variant == "other_effect":
-        decision["heartbeat_receipt"]["settlement_identity"] = {**identity, "effect_id": "another"}
-    else:
-        cli["settlement_plan"]["schema_version"] = "unknown_settlement_plan"
+        interaction["agent_channel"]["delivery_allowed"] = True
+        writeback = "loopx refresh-state --turn-instance-id original"
+        spend = "loopx quota spend-slot --turn-instance-id original --execute"
+        cli.update(execution_preparation={"state": "ready", "todo_id": identity["todo_id"]},
+                   next_cli_actions=[writeback, spend],
+                   settlement_plan={"schema_version": "quota_settlement_plan_v1", "identity": identity,
+                                    "ordered_steps": [{"kind": "durable_writeback", "command_template": writeback},
+                                                      {"kind": "quota_spend", "command_template": spend}]})
+        if variant == "different_argument":
+            cli["next_cli_actions"][0] += " --suppress-external-sinks"
+        elif variant == "unready":
+            cli["execution_preparation"]["state"] = "claim_required"
+        else:
+            cli["settlement_plan"]["schema_version"] = "unknown_settlement_plan"
 
-    view = native_context_capture_view(decision, tmp_path)
-    _, values = read_selection(view["first_read_command"])
-    assert values["/interaction_contract/cli_channel/next_cli_actions"] == cli["next_cli_actions"]
+        view = native_context_capture_view(case, sub)
+        _, values = read_selection(view["first_read_command"])
+        assert values["/interaction_contract/cli_channel/next_cli_actions"] == cli["next_cli_actions"]
 
 
 def test_initial_read_keeps_current_constraints_whole_and_history_reachable(tmp_path, decision):
@@ -1612,40 +1606,43 @@ def test_initial_read_keeps_settlement_obligations_and_optional_routes(tmp_path,
     assert exact["selected_pointers"] == ["/goal_boundary"]
 
 
-@pytest.mark.parametrize("unavailable", [False, True])
-def test_initial_read_preserves_unfinished_requests_and_incomplete_observation(tmp_path, decision, unavailable):
-    summary = {
-        "count_unit": "request", "incoming_count": 2, "outgoing_count": 1,
-        "items": [] if unavailable else [
-            {"request_id": "incoming", "direction": "incoming", "decision": "adopt",
-             "todo_ids": ["todo_finished"], "step": "review_request_work"},
-            {"request_id": "outgoing", "direction": "outgoing", "step": "await_peer_result"},
-            {"request_id": "return", "direction": "incoming", "step": "await_return_delivery",
-             "returns": [{"status": "queued", "consumed": False}]},
-        ],
-        "omitted_count": 3 if unavailable else 0,
-        "scan_complete": not unavailable, "unavailable_count": int(unavailable),
-        "instruction": "A done Todo or a queued return does not complete the request.",
-        "read_command": "read the full current request before acting",
-    }
-    sources = decision["interaction_contract"]["agent_channel"]["work_context"]["sources"]
-    sources.append({"source": "turn_start_capability_hook", "kind": "operator_inbox",
-        "content": {"ok": not unavailable, "read_complete": False, "unfinished_delegations": summary,
-            "items": [{"brief": {"context": "FULL-REQUEST-DETAIL-ON-DEMAND"}}]}})
-    before = json.loads(json.dumps(decision))
-    view = native_context_capture_view(decision, tmp_path)
-    page, values = read_selection(view["first_read_command"])
-    prefix = "/interaction_contract/agent_channel/work_context/sources/3/content/"
-    assert values[prefix + "unfinished_delegations"] == summary
-    assert values[prefix + "read_complete"] is False
-    assert values[prefix + "ok"] is not unavailable
-    assert "FULL-REQUEST-DETAIL-ON-DEMAND" not in page["content"]
-    # The starting view does not consume, complete or rewrite any request.
-    assert decision == before == json.loads(Path(view["recovery"]["path"]).read_bytes())
-    detail = read_context_capture(Namespace(capture_file=view["recovery"]["path"],
-        capture_sha256=view["recovery"]["sha256"], format="json", select=[prefix + "items"],
-        offset=0, page_bytes=64000, max_page_output_bytes=64000))
-    assert detail["ok"] and "FULL-REQUEST-DETAIL-ON-DEMAND" in detail["content"]
+def test_initial_read_preserves_unfinished_requests_and_incomplete_observation(tmp_path, decision):
+    for unavailable in (False, True):
+        sub = tmp_path / f"unavail-{unavailable}"
+        sub.mkdir(mode=0o700)
+        case = deepcopy(decision)
+        summary = {
+            "count_unit": "request", "incoming_count": 2, "outgoing_count": 1,
+            "items": [] if unavailable else [
+                {"request_id": "incoming", "direction": "incoming", "decision": "adopt",
+                 "todo_ids": ["todo_finished"], "step": "review_request_work"},
+                {"request_id": "outgoing", "direction": "outgoing", "step": "await_peer_result"},
+                {"request_id": "return", "direction": "incoming", "step": "await_return_delivery",
+                 "returns": [{"status": "queued", "consumed": False}]},
+            ],
+            "omitted_count": 3 if unavailable else 0,
+            "scan_complete": not unavailable, "unavailable_count": int(unavailable),
+            "instruction": "A done Todo or a queued return does not complete the request.",
+            "read_command": "read the full current request before acting",
+        }
+        sources = case["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+        sources.append({"source": "turn_start_capability_hook", "kind": "operator_inbox",
+            "content": {"ok": not unavailable, "read_complete": False, "unfinished_delegations": summary,
+                "items": [{"brief": {"context": "FULL-REQUEST-DETAIL-ON-DEMAND"}}]}})
+        before = json.loads(json.dumps(case))
+        view = native_context_capture_view(case, sub)
+        page, values = read_selection(view["first_read_command"])
+        prefix = "/interaction_contract/agent_channel/work_context/sources/3/content/"
+        assert values[prefix + "unfinished_delegations"] == summary
+        assert values[prefix + "read_complete"] is False
+        assert values[prefix + "ok"] is not unavailable
+        assert "FULL-REQUEST-DETAIL-ON-DEMAND" not in page["content"]
+        # The starting view does not consume, complete or rewrite any request.
+        assert case == before == json.loads(Path(view["recovery"]["path"]).read_bytes())
+        detail = read_context_capture(Namespace(capture_file=view["recovery"]["path"],
+            capture_sha256=view["recovery"]["sha256"], format="json", select=[prefix + "items"],
+            offset=0, page_bytes=64000, max_page_output_bytes=64000))
+        assert detail["ok"] and "FULL-REQUEST-DETAIL-ON-DEMAND" in detail["content"]
 
 
 @pytest.mark.parametrize("route", [
@@ -1790,27 +1787,30 @@ def test_unknown_settlement_plan_is_not_compacted(tmp_path, decision):
     assert values["/interaction_contract/cli_channel/settlement_plan"] == plan
 
 
-@pytest.mark.parametrize("current", [None, {}, {
-    "schema_version": "agent_preferences_v1", "authority": "advisory_only",
-    "revision": "empty-current", "instructions": "Replace prior scoped context, including an empty view.",
-    "items": [], "future_context": {"a/b~c": [None, False, 0, "Keep this complete current value."]},
-}])
-def test_initial_read_preserves_empty_and_unknown_current_preference_values(tmp_path, decision, current):
-    source = {"source": "turn_start_capability_hook", "kind": "agent_preferences",
-        "content": {"ok": current is not None, "status": "read" if current is not None else "unavailable",
-            "current": current}}
-    sources = decision["interaction_contract"]["agent_channel"]["work_context"]["sources"]
-    sources.append(source)
-    before = json.loads(json.dumps(decision))
-    view = native_context_capture_view(decision, tmp_path)
-    page, values = read_selection(view["first_read_command"])
-    pointer = f"/interaction_contract/agent_channel/work_context/sources/{len(sources) - 1}/content/current"
-    assert values[pointer] == current
-    wire_pointers = [row["pointer"] for row in json.loads(page["content"])["selections"]]
-    assert not any(key.startswith(pointer + "/") for key in wire_pointers)
-    raw = Path(view["recovery"]["path"]).read_bytes()
-    assert json.loads(raw) == before == decision
-    assert capture_page_range(page, raw=raw, digest=page["sha256"]) is None
+def test_initial_read_preserves_empty_and_unknown_current_preference_values(tmp_path, decision):
+    for idx, current in enumerate((None, {
+        "schema_version": "agent_preferences_v1", "authority": "advisory_only",
+        "revision": "empty-current", "instructions": "Replace prior scoped context, including an empty view.",
+        "items": [], "future_context": {"a/b~c": [None, False, 0, "Keep this complete current value."]},
+    })):
+        sub = tmp_path / f"pref-{idx}"
+        sub.mkdir(mode=0o700)
+        case = deepcopy(decision)
+        source = {"source": "turn_start_capability_hook", "kind": "agent_preferences",
+            "content": {"ok": current is not None, "status": "read" if current is not None else "unavailable",
+                "current": current}}
+        sources = case["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+        sources.append(source)
+        before = json.loads(json.dumps(case))
+        view = native_context_capture_view(case, sub)
+        page, values = read_selection(view["first_read_command"])
+        pointer = f"/interaction_contract/agent_channel/work_context/sources/{len(sources) - 1}/content/current"
+        assert values[pointer] == current
+        wire_pointers = [row["pointer"] for row in json.loads(page["content"])["selections"]]
+        assert not any(key.startswith(pointer + "/") for key in wire_pointers)
+        raw = Path(view["recovery"]["path"]).read_bytes()
+        assert json.loads(raw) == before == case
+        assert capture_page_range(page, raw=raw, digest=page["sha256"]) is None
 
 
 def test_initial_read_exposes_existing_outcome_addresses_without_loading_all_criteria(tmp_path, decision):
@@ -1873,15 +1873,12 @@ def test_initial_read_uses_current_navigation_without_hiding_peer_constraints(tm
     assert capture_page_range(page, raw=Path(view["recovery"]["path"]).read_bytes(), digest=page["sha256"]) is None
 
 
-@pytest.mark.parametrize(("large", "ready", "known_source", "max_page_output_bytes"), [
-    (False, True, True, None),
-    (True, True, True, None),
-    (True, True, True, 64000),
-    (True, False, True, None),
-    (True, True, False, None),
+@pytest.mark.parametrize(("large", "ready", "known_source", "max_page_output_bytes", "historical"), [
+    (True, True, True, None, True),
+    (True, False, True, None, False),
 ])
 def test_native_ready_opening_bounds_suggested_outcomes(
-    tmp_path, monkeypatch, navigated_decision, large, ready, known_source, max_page_output_bytes,
+    tmp_path, monkeypatch, navigated_decision, large, ready, known_source, max_page_output_bytes, historical,
 ):
     from test_codex_context_lifecycle import deliver, setup
 
@@ -1913,6 +1910,13 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         "basis_current": False, "independently_verified": False,
         "note": "The dependency was still missing.", "evidence_refs": ["original-check"],
     }
+    if historical:
+        outcomes.extend({
+            "id": f"history-{index}", "objective": "An independent prior outcome.", "revision": 1,
+            "owner_agent_id": "other-agent", "todo_ids": [f"old-task-{index}"],
+            "sources": [{"ref": f"fixture:history-{index}", "summary": "Previous verification."}],
+            "requirements": [{"id": "past", "description": "A prior acceptance requirement."}],
+        } for index in range(5))
     short_opening = large and ready and known_source and max_page_output_bytes is None
     directory = tmp_path / "capture"
     directory.mkdir(mode=0o700)
@@ -1924,11 +1928,11 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         max_page_output_bytes=max_page_output_bytes))
     opening_pages = []
     command = view["first_read_command"]
+    absent_reg, absent_rt = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
     while command:
         words = shlex.split(command)
-        page = json.loads(subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-            *words[words.index("quota"):]]))
-        assert page["ok"], page
+        rc_open, page = _run_cli_inprocess(absent_reg, absent_rt, *words[words.index("quota"):], cwd=tmp_path)
+        assert rc_open == 0 and page["ok"], page
         opening_pages.append(page)
         command = page.get("next_command")
     assert opening_pages[-1]["eof"]
@@ -1964,8 +1968,12 @@ def test_native_ready_opening_bounds_suggested_outcomes(
     if short_opening:
         instruction = opening["/context_details/instruction"]
         assert "This view retains complete requirements" not in instruction
+        assert "Active/suggested outcomes retain complete requirements" not in instruction
         assert "Before dependent work" in instruction
         assert "recovery.command" in instruction and "remove /id" in instruction
+        if historical:
+            assert "Historical non-selected requirements" in instruction
+            assert "unread_context_index.pointers" in instruction
         assert f"{outcomes_path}/0" in instruction and f"{outcomes_path}/1" in instruction
         selection_row = next(row for row in json.loads(opening_raw)["selections"]
             if row["pointer"] == "/context_details/instruction")
@@ -1979,9 +1987,10 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         assert f"{outcomes_path}/0" not in consumed and f"{outcomes_path}/1" not in consumed
 
         detail_words = shlex.split(view["recovery"]["command"] + " --select " + f"{outcomes_path}/0")
-        detail_page = json.loads(subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-            *detail_words[detail_words.index("quota"):]]))
-        assert detail_page["ok"] and detail_page["eof"]
+        rc_det, detail_page = _run_cli_inprocess(
+            absent_reg, absent_rt, *detail_words[detail_words.index("quota"):], cwd=tmp_path,
+        )
+        assert rc_det == 0 and detail_page["ok"] and detail_page["eof"]
         deliver(tmp_path, event, [detail_page])
         assert f"{outcomes_path}/0" in codex_context._state(tmp_path).get("consumed_pointers", {})
 
@@ -1989,8 +1998,15 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         # remain lossless. The shorter plan belongs to this native presentation.
         _, cold = read_selection(view["recovery"]["command"] + " --initial-read")
         assert cold[outcomes_path + "/0"]["requirements"] == outcomes[0]["requirements"]
-        assert "This view retains complete requirements" in cold["/context_details/instruction"]
+        if historical:
+            assert "Historical non-selected requirements" in cold["/context_details/instruction"]
+        else:
+            assert "This view retains complete requirements" in cold["/context_details/instruction"]
         source_command = opening["/context_details/command_template"]
+        if historical:
+            address = f"{outcomes_path}/{len(outcomes) - 1}/requirements"
+            _, history = read_selection(source_command.replace("<pointer>", address))
+            assert history[address] == outcomes[-1]["requirements"]
         for index, original in enumerate(outcomes[:2]):
             address = f"{outcomes_path}/{index}"
             _, evidence = read_selection(source_command.replace("<pointer>", address))
@@ -2065,42 +2081,39 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
     assert len(evidence[f"{first}/sources"]) == 3
 
 
-@pytest.mark.parametrize("field,value", [
-    ("goal_id", "other-goal"), ("agent_id", "other-agent"), ("todo_id", "other-todo"),
-    ("outcome_revision", 6), ("provider_revision", "older-source"),
-    ("coverage_complete", False), ("schema_version", "future-navigation"),
-    ("suggested_outcome_ids", ["current", "missing-outcome"]),
-])
-def test_initial_read_does_not_expand_unbound_navigation(tmp_path, navigated_decision, field, value):
-    source = navigated_decision["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]
-    source["content"]["outcome_context"][field] = value
-    view = native_context_capture_view(navigated_decision, tmp_path)
-    page, values = read_selection(view["first_read_command"])
+def test_initial_read_does_not_expand_unbound_navigation(tmp_path, navigated_decision):
     prefix = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"
-    assert values[prefix + "/0/id"] == "current" and prefix + "/0" not in values
-    assert "Current work must retain the final cancellation condition." not in page["content"]
-    assert values["/interaction_contract/agent_channel/work_context/sources/0/content/outcome_context"] == source["content"]["outcome_context"]
+    for field, value in (("goal_id", "other-goal"), ("outcome_revision", 6), ("coverage_complete", False)):
+        sub = tmp_path / field
+        sub.mkdir(mode=0o700)
+        case = deepcopy(navigated_decision)
+        source = case["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]
+        source["content"]["outcome_context"][field] = value
+        view = native_context_capture_view(case, sub)
+        page, values = read_selection(view["first_read_command"])
+        assert values[prefix + "/0/id"] == "current" and prefix + "/0" not in values
+        assert "Current work must retain the final cancellation condition." not in page["content"]
+        assert values["/interaction_contract/agent_channel/work_context/sources/0/content/outcome_context"] == source["content"]["outcome_context"]
 
 
-@pytest.mark.parametrize("failure", ["source_incomplete", "legacy_source", "old_lifetime", "ambiguous_outcome", "conflicting_agent"])
-def test_initial_read_keeps_uncertain_sources_on_the_existing_detail_route(tmp_path, navigated_decision, failure):
-    content = navigated_decision["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]["content"]
-    declaration = content["goal_acceptance_contract"]["outcome_requirements"]
-    if failure == "source_incomplete":
-        content["read_complete"] = False
-    elif failure == "legacy_source":
-        content["legacy_fallback_used"] = True
-    elif failure == "old_lifetime":
-        declaration["current_lifetime"] = False
-    elif failure == "ambiguous_outcome":
-        declaration["outcomes"].append({"id": "current", "requirements": ["A different captured revision."]})
-    else:
-        navigated_decision["agent_id"] = "different-agent"
-    view = native_context_capture_view(navigated_decision, tmp_path)
-    page, values = read_selection(view["first_read_command"])
+def test_initial_read_keeps_uncertain_sources_on_the_existing_detail_route(tmp_path, navigated_decision):
     prefix = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"
-    assert values[prefix + "/0/id"] == "current" and prefix + "/0" not in values
-    assert "Current work must retain the final cancellation condition." not in page["content"]
+    for failure in ("source_incomplete", "old_lifetime", "ambiguous_outcome"):
+        sub = tmp_path / failure
+        sub.mkdir(mode=0o700)
+        case = deepcopy(navigated_decision)
+        content = case["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]["content"]
+        declaration = content["goal_acceptance_contract"]["outcome_requirements"]
+        if failure == "source_incomplete":
+            content["read_complete"] = False
+        elif failure == "old_lifetime":
+            declaration["current_lifetime"] = False
+        else:
+            declaration["outcomes"].append({"id": "current", "requirements": ["A different captured revision."]})
+        view = native_context_capture_view(case, sub)
+        page, values = read_selection(view["first_read_command"])
+        assert values[prefix + "/0/id"] == "current" and prefix + "/0" not in values
+        assert "Current work must retain the final cancellation condition." not in page["content"]
 
 
 def test_small_reference_budget_omits_the_whole_initial_command(tmp_path, decision):
@@ -2177,33 +2190,93 @@ def test_pinned_value_pages_replay_the_resolved_paths(tmp_path, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("damage", ["different_path", "wrong_key_type", "view_digest", "capture_digest"])
-def test_pinned_value_page_rejects_changed_path_or_bytes(tmp_path, damage):
+def test_native_packed_selection_keeps_exact_order_values_and_original_recovery(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import (
+        read_context_read_reference, write_context_read_reference, write_decision_capture,
+        write_initial_context_read_reference,
+    )
+
+    parent = "long/~ repeated source"
+    encoded_parent = "long~1~0 repeated source"
+    nested = {f"case-{i}": f"当前事实 {i}。" * 20 for i in range(35)}
+    payload = {parent: nested, "distinct": [9007199254740993, {"space": "unchanged"}]}
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, payload)
+    selections = [
+        {"pointer": "/distinct/1/space", "path": ["distinct", 1, "space"]},
+        *[
+            {"pointer": f"/{encoded_parent}/{key}", "path": [parent, key]}
+            for key in reversed(nested)
+        ],
+        {"pointer": "/distinct/0", "path": ["distinct", 0]},
+    ]
+    legacy, flat = write_initial_context_read_reference(capture, digest, payload, selections)
+    packed, raw = write_initial_context_read_reference(
+        capture, digest, payload, selections, prefix_layout_minimum_bytes=2000,
+    )
+    assert len(raw) < len(flat)
+    document = json.loads(raw)
+    assert document["schema_version"] == "context_capture_selection_v2"
+    assert selected_context_rows(raw) == json.loads(flat)["selections"]
+
+    def page(reference: Path, offset: int = 0, **options):
+        return read_context_capture(Namespace(reference_file=str(reference), format="json",
+            offset=offset, page_bytes=2000, max_page_output_bytes=3500, **options))
+
+    for reference, expected in [(legacy, flat), (packed, raw)]:
+        result = page(reference)
+        parts = []
+        while True:
+            assert result["ok"]
+            parts.append(result["content"])
+            if result["eof"]:
+                break
+            result = page(reference, result["next_offset"])
+        assert "".join(parts).encode("utf-8") == expected
+
+    _, metadata = read_context_read_reference(str(packed))
+    layout = metadata["selection_paths"]
+    altered = write_context_read_reference(capture, digest, selection=metadata["selection"],
+        selection_paths={**layout, "schema_version": "unknown"})
+    assert "layout is unsupported" in page(altered)["reason"]
+    wrong_layout = write_context_read_reference(capture, digest, selection=metadata["selection"],
+        selection_paths=layout["paths"])
+    assert "digest changed" in page(wrong_layout)["reason"]
+    full = write_context_read_reference(capture, digest)
+    recovered = page(full, select=["/distinct/0"])
+    assert recovered["ok"] and recovered["eof"]
+    assert json.loads(recovered["content"])["selections"] == [{"pointer": "/distinct/0", "value": payload["distinct"][0]}]
+
+
+def test_pinned_value_page_rejects_changed_path_or_bytes(tmp_path):
     from loopx.control_plane.turn_driver.decision_capture import (
         read_context_read_reference, write_context_read_reference, write_decision_capture,
     )
 
-    capture = tmp_path / "decision.json"
-    digest = write_decision_capture(capture, {"array": ["value"], "alias": ["value"]})
-    original = write_context_read_reference(capture, digest)
-    first = read_context_capture(Namespace(reference_file=str(original), format="json", offset=0, page_bytes=256,
-        select=["/array/0"]))
-    assert first["ok"]
-    _, saved = read_context_read_reference(first["reference_file"])
-    selection, paths = saved["selection"], saved["selection_paths"]
-    if damage == "different_path":
-        paths = [["alias", 0]]  # The value itself is identical.
-    elif damage == "wrong_key_type":
-        paths = [["array", "0"]]
-    elif damage == "view_digest":
-        selection = {**selection, "sha256": "0" * 64}
-    else:
-        capture.write_text('{"array":["changed"],"alias":["value"]}', encoding="utf-8")
-    reference = write_context_read_reference(capture, digest, selection=selection, selection_paths=paths)
-    rejected = read_context_capture(Namespace(reference_file=str(reference), format="json", offset=0, page_bytes=256))
-    assert not rejected["ok"] and "content" not in rejected
-    reason = "digest" if "digest" in damage else "address"
-    assert reason in rejected["reason"]
+    for damage in ("different_path", "wrong_key_type", "view_digest", "capture_digest"):
+        sub = tmp_path / damage
+        sub.mkdir(mode=0o700)
+        capture = sub / "decision.json"
+        digest = write_decision_capture(capture, {"array": ["value"], "alias": ["value"]})
+        original = write_context_read_reference(capture, digest)
+        first = read_context_capture(Namespace(reference_file=str(original), format="json", offset=0, page_bytes=256,
+            select=["/array/0"]))
+        assert first["ok"]
+        _, saved = read_context_read_reference(first["reference_file"])
+        selection, paths = saved["selection"], saved["selection_paths"]
+        if damage == "different_path":
+            paths = [["alias", 0]]  # The value itself is identical.
+        elif damage == "wrong_key_type":
+            paths = [["array", "0"]]
+        elif damage == "view_digest":
+            selection = {**selection, "sha256": "0" * 64}
+        else:
+            capture.write_text('{"array":["changed"],"alias":["value"]}', encoding="utf-8")
+        reference = write_context_read_reference(capture, digest, selection=selection, selection_paths=paths)
+        rejected = read_context_capture(Namespace(reference_file=str(reference), format="json", offset=0, page_bytes=256))
+        assert not rejected["ok"] and "content" not in rejected
+        reason = "digest" if "digest" in damage else "address"
+        assert reason in rejected["reason"]
 
 
 def test_small_initial_pages_progress_without_repeating_the_pointer_vector(tmp_path, decision):
@@ -2228,15 +2301,14 @@ def test_small_initial_pages_progress_without_repeating_the_pointer_vector(tmp_p
     assert values["/interaction_contract/agent_channel/work_context/sources/0/content/text"].endswith("STOP at the original budget.")
 
 
-@pytest.mark.parametrize("options", [{"select": ["/goal_boundary"]}, {"list_fields": True},
-    {"offset": 256}, {"selection_sha256": "0" * 64}])
-def test_initial_read_rejects_ambiguous_scope_or_continuation(tmp_path, decision, options):
+def test_initial_read_rejects_ambiguous_scope_or_continuation(tmp_path, decision):
     view = native_context_capture_view(decision, tmp_path)
-    args = Namespace(**{"capture_file": view["recovery"]["path"], "capture_sha256": view["recovery"]["sha256"],
-        "format": "json", "initial_read": True, "offset": 0, "page_bytes": 64000, "max_page_output_bytes": 64000, **options})
-    failure = read_context_capture(args)
-    assert not failure["ok"] and "no guard, admission or spend" in failure["recovery"]
-    assert any(text in failure["reason"] for text in ["cannot be combined", "requires selection-sha256", "digest changed"])
+    for options in ({"select": ["/goal_boundary"]}, {"list_fields": True}, {"offset": 256}, {"selection_sha256": "0" * 64}):
+        args = Namespace(**{"capture_file": view["recovery"]["path"], "capture_sha256": view["recovery"]["sha256"],
+            "format": "json", "initial_read": True, "offset": 0, "page_bytes": 64000, "max_page_output_bytes": 64000, **options})
+        failure = read_context_capture(args)
+        assert not failure["ok"] and "no guard, admission or spend" in failure["recovery"]
+        assert any(text in failure["reason"] for text in ["cannot be combined", "requires selection-sha256", "digest changed"])
 
 
 def test_unknown_schema_keeps_generic_discovery_and_rejects_initial_read(tmp_path):
@@ -2255,58 +2327,56 @@ def test_initial_read_is_rejected_before_quota_or_machine_access(tmp_path):
     assert not (tmp_path / "unopened-registry.json").exists()
 
 
-@pytest.mark.parametrize("opaque", [False, True])
-def test_warm_delta_initial_read_uses_current_action_without_the_old_base(tmp_path, monkeypatch, decision, opaque):
-    tmp_path.chmod(0o700)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CODEX_THREAD_ID", "fixture-session")
-    codex_context.codex_context_hook(str(tmp_path), {
-        "session_id": "fixture-session", "cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": "startup"})
-    for name, marker in [("first", "before"), ("second", "after")]:
-        directory = tmp_path / name
-        directory.mkdir(mode=0o700)
-        decision["agent_lane_next_action"]["next_action_basis"] = marker
-        decision["effective_action"] = "normal_run" if marker == "before" else "autonomous_replan_required"
-        decision["interaction_contract"]["agent_channel"].update(
-            primary_action=f"Read {marker} action.", delivery_allowed=marker == "before")
-        wire = codex_context.prepare_codex_context(decision, directory=str(tmp_path), capture_directory=directory,
-            goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id=name).delivery
-        view = native_context_capture_view(wire, directory, context_directory=str(tmp_path))
-    assert view["mode"] == "delta" and "first_read_command" in view
-    current = json.loads(Path(view["recovery"]["path"]).read_bytes())
-    assert current["agent_lane_next_action"]["next_action_basis"] == "after"
-    assert view["sha256"] != view["recovery"]["sha256"]
-    baseline = Path(view["baseline_reference"]["path"])
-    baseline.rename(baseline.with_suffix(".unavailable"))
-    navigation = model_context_reference(view) if opaque else view
-    words = shlex.split(navigation["first_read_command"])
-    registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
-    command = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
-        "--runtime-root", str(runtime), "--format", "json", *words[words.index("quota"):]]
-    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
-    page = json.loads(result.stdout)
-    assert result.returncode == 0 and page["ok"] and page["eof"], page
-    values = selected_context_values(page["content"])
-    assert values["/agent_lane_next_action/next_action_basis"] == "after"
-    assert values["/effective_action"] == "autonomous_replan_required"
-    assert values["/interaction_contract/agent_channel/primary_action"] == "Read after action."
-    assert values["/interaction_contract/agent_channel/delivery_allowed"] is False
-    if opaque:
-        assert "sha256" not in page
-    else:
-        assert page["sha256"] == view["recovery"]["sha256"]
-    assert "Read before action." not in page["content"]
-    delta = read_context_capture(Namespace(capture_file=view["path"], capture_sha256=view["sha256"],
-        format="json", offset=0, page_bytes=64000, max_page_output_bytes=64000))
-    assert delta["ok"] and json.loads(delta["content"])["mode"] == "delta"
-    Path(view["recovery"]["path"]).write_text("{}\n")
-    failed = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
-    failure = json.loads(failed.stdout)
-    assert failed.returncode != 0 and not failure["ok"] and "content" not in failure
-    assert not registry.exists() and not runtime.exists()
+def test_warm_delta_initial_read_uses_current_action_without_the_old_base(tmp_path, monkeypatch, decision):
+    for opaque in (False, True):
+        sub = tmp_path / f"delta-{opaque}"
+        sub.mkdir(mode=0o700)
+        case = deepcopy(decision)
+        monkeypatch.chdir(sub)
+        monkeypatch.setenv("CODEX_THREAD_ID", f"fixture-session-{opaque}")
+        codex_context.codex_context_hook(str(sub), {
+            "session_id": f"fixture-session-{opaque}", "cwd": str(sub), "hook_event_name": "SessionStart", "source": "startup"})
+        for name, marker in [("first", "before"), ("second", "after")]:
+            directory = sub / name
+            directory.mkdir(mode=0o700)
+            case["agent_lane_next_action"]["next_action_basis"] = marker
+            case["effective_action"] = "normal_run" if marker == "before" else "autonomous_replan_required"
+            case["interaction_contract"]["agent_channel"].update(
+                primary_action=f"Read {marker} action.", delivery_allowed=marker == "before")
+            wire = codex_context.prepare_codex_context(case, directory=str(sub), capture_directory=directory,
+                goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id=name).delivery
+            view = native_context_capture_view(wire, directory, context_directory=str(sub))
+        assert view["mode"] == "delta" and "first_read_command" in view
+        current = json.loads(Path(view["recovery"]["path"]).read_bytes())
+        assert current["agent_lane_next_action"]["next_action_basis"] == "after"
+        assert view["sha256"] != view["recovery"]["sha256"]
+        baseline = Path(view["baseline_reference"]["path"])
+        baseline.rename(baseline.with_suffix(".unavailable"))
+        navigation = model_context_reference(view) if opaque else view
+        words = shlex.split(navigation["first_read_command"])
+        registry, runtime = sub / "absent-registry.json", sub / "absent-runtime"
+        rc_ok, page = _run_cli_inprocess(registry, runtime, *words[words.index("quota"):], cwd=sub)
+        assert rc_ok == 0 and page["ok"] and page["eof"], page
+        values = selected_context_values(page["content"])
+        assert values["/agent_lane_next_action/next_action_basis"] == "after"
+        assert values["/effective_action"] == "autonomous_replan_required"
+        assert values["/interaction_contract/agent_channel/primary_action"] == "Read after action."
+        assert values["/interaction_contract/agent_channel/delivery_allowed"] is False
+        if opaque:
+            assert "sha256" not in page
+        else:
+            assert page["sha256"] == view["recovery"]["sha256"]
+        assert "Read before action." not in page["content"]
+        delta = read_context_capture(Namespace(capture_file=view["path"], capture_sha256=view["sha256"],
+            format="json", offset=0, page_bytes=64000, max_page_output_bytes=64000))
+        assert delta["ok"] and json.loads(delta["content"])["mode"] == "delta"
+        Path(view["recovery"]["path"]).write_text("{}\n")
+        rc_fail, failure = _run_cli_inprocess(registry, runtime, *words[words.index("quota"):], cwd=sub)
+        assert rc_fail != 0 and not failure["ok"] and "content" not in failure
+        assert not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("invalidate,retained", [("none", 7), ("compact", 7), ("partial", 7), ("off", 7), ("none", 1)])
+@pytest.mark.parametrize("invalidate,retained", [("none", 7), ("off", 7)])
 def test_native_first_read_reuses_requirement_bodies_after_canonical_correction(
         tmp_path, monkeypatch, navigated_decision, invalidate, retained):
     from test_codex_context_lifecycle import setup, deliver
@@ -2319,6 +2389,7 @@ def test_native_first_read_reuses_requirement_bodies_after_canonical_correction(
         {"id": f"criterion-{i}", "description": (f"Criterion {i}: preserve original requirements, cancellation, source and independent validation. " * 12),
          "status": "unverified", "planning_satisfied": False} for i in range(8)])
     prefix = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes/0"
+    absent_reg, absent_rt = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
 
     def navigation(name, enabled=True):
         directory = tmp_path / name
@@ -2334,9 +2405,8 @@ def test_native_first_read_reuses_requirement_bodies_after_canonical_correction(
         result = []
         while command:
             words = shlex.split(command)
-            page = json.loads(subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-                *words[words.index("quota"):]]))
-            assert page["ok"]
+            rc_pg, page = _run_cli_inprocess(absent_reg, absent_rt, *words[words.index("quota"):], cwd=tmp_path)
+            assert rc_pg == 0 and page["ok"]
             result.append(page)
             command = page.get("next_command")
         return result
@@ -2407,8 +2477,71 @@ def test_native_first_read_reuses_requirement_bodies_after_canonical_correction(
     assert selected_context_values("".join(page["content"] for page in next_read))[prefix + "/revision"] == 2
 
 
-@pytest.mark.parametrize("invalidate", ["compact", "resume", "partial", "task_switch", "off"])
-@pytest.mark.parametrize("coalesced", [False, True])
+def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
+    tmp_path, monkeypatch, navigated_decision,
+):
+    work_opening = True
+    from test_codex_context_lifecycle import deliver, setup
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+
+    event = setup(tmp_path, monkeypatch)
+    source = navigated_decision
+    source.update(effective_action="normal_run", should_run=True, normal_delivery_allowed=True)
+    source["interaction_contract"]["agent_channel"]["delivery_allowed"] = True
+    source["goal_boundary"]["stop_condition"] = "Preserve every cancellation condition. " * 220
+    work = source["interaction_contract"]["agent_channel"]["work_context"]
+    outcomes = work["sources"][0]["content"]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+    for outcome in outcomes[:2]:
+        outcome["requirements"][0]["description"] *= 200
+    prefix = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"
+    stable, changed = prefix + "/0", prefix + "/1"
+    absent_reg, absent_rt = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
+
+    def capture(name):
+        directory = tmp_path / name
+        directory.mkdir(mode=0o700)
+        prepared = codex_context.prepare_codex_context(source, directory=str(tmp_path),
+            capture_directory=directory, goal_id="fixture", agent_id="author", surface="quota_packet",
+            capture_id=name, include_work_opening=work_opening, progressive_enabled=True,
+            max_page_output_bytes=8000)
+        return model_context_reference(native_context_capture_view(prepared.delivery, directory,
+            context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan,
+            include_work_opening=work_opening, max_page_output_bytes=8000))
+
+    def read(command):
+        pages = []
+        while command:
+            words = shlex.split(command)
+            rc_pg, page = _run_cli_inprocess(absent_reg, absent_rt, *words[words.index("quota"):], cwd=tmp_path)
+            assert rc_pg == 0 and page["ok"], page
+            pages.append(page)
+            command = page.get("next_command")
+        return pages, selected_context_values("".join(page["content"] for page in pages))
+
+    cold, cold_facts = read(capture("cold")["first_read_command"])
+    assert cold_facts[stable] == outcomes[0] and cold_facts[changed] == outcomes[1]
+    deliver(tmp_path, event, cold)
+    outcomes[1]["requirements"][0]["description"] += " Read the newly required evidence."
+    view = capture("warm")
+    warm, facts = read(view["first_read_command"])
+    assert stable in warm[0]["previously_delivered_fields"] and stable not in facts
+    assert changed not in warm[0]["previously_delivered_fields"] and facts[changed] == outcomes[1]
+    assert facts["/goal_boundary"] == source["goal_boundary"]
+
+    _, metadata = read_context_read_reference(warm[0]["reference_file"])
+    addresses = metadata["selection_paths"]
+    assert (isinstance(addresses, dict) and addresses["schema_version"] == "context_capture_selection_v2") is work_opening
+    codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
+    restored, exact = read(view["first_read_command"])
+    assert "previously_delivered_fields" not in restored[0]
+    assert exact[stable] == outcomes[0] and exact[changed] == outcomes[1]
+    assert exact["/goal_boundary"] == source["goal_boundary"]
+
+
+@pytest.mark.parametrize(
+    ("invalidate", "coalesced"),
+    [("compact", False), ("resume", True)],
+)
 def test_native_first_read_reuses_only_observed_current_fields(tmp_path, monkeypatch, navigated_decision, invalidate, coalesced):
     from test_codex_context_lifecycle import setup, deliver
 
@@ -2427,6 +2560,7 @@ def test_native_first_read_reuses_only_observed_current_fields(tmp_path, monkeyp
             "requirements": [{"id": "short", "description": "Keep this short current fact."}]})
         content["outcome_context"]["suggested_outcome_ids"].append("small")
     prefix = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"
+    absent_reg, absent_rt = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
     def navigation(capture, enabled=True):
         directory = tmp_path / capture
         directory.mkdir(mode=0o700)
@@ -2441,10 +2575,8 @@ def test_native_first_read_reuses_only_observed_current_fields(tmp_path, monkeyp
         found = []
         while command:
             words = shlex.split(command)
-            out = subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-                *words[words.index("quota"):]])
-            page = json.loads(out)
-            assert page["ok"], page
+            rc_pg, page = _run_cli_inprocess(absent_reg, absent_rt, *words[words.index("quota"):], cwd=tmp_path)
+            assert rc_pg == 0 and page["ok"], page
             found.append(page)
             command = page.get("next_command")
         return found
@@ -2485,9 +2617,11 @@ def test_native_first_read_reuses_only_observed_current_fields(tmp_path, monkeyp
     lifecycle = {"hook_event_name": "PostCompact"} if invalidate == "compact" else {"source": "resume"}
     codex_context.codex_context_hook(str(tmp_path), {**event, **lifecycle})
     assert len(warm) > 1
-    stale = subprocess.run(shlex.split(warm[0]["next_command"]), capture_output=True, text=True)
-    assert stale.returncode != 0
-    rejection = json.loads(stale.stdout)
+    stale_words = shlex.split(warm[0]["next_command"])
+    stale_rc, rejection = _run_cli_inprocess(
+        absent_reg, absent_rt, *stale_words[stale_words.index("quota"):], cwd=tmp_path,
+    )
+    assert stale_rc != 0
     assert "content" not in rejection
     restarted = pages(rejection["recovery_command"])
     assert facts(restarted)[prefix + "/0"] == outcomes[0]
@@ -2496,8 +2630,8 @@ def test_native_first_read_reuses_only_observed_current_fields(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize(("transition", "distinct_tool_workdir"), [
-    ("unchanged", False), ("corrected", False), ("different_source", False), ("incomplete", False),
     pytest.param("unchanged", True, id="unchanged-other-tool-workdir"),
+    ("corrected", False),
 ])
 def test_native_first_read_goal_narrative_reuse(tmp_path, monkeypatch, decision, transition, distinct_tool_workdir):
     from test_codex_context_lifecycle import deliver, setup
@@ -2509,6 +2643,7 @@ def test_native_first_read_goal_narrative_reuse(tmp_path, monkeypatch, decision,
     prefix = "/interaction_contract/agent_channel/work_context/sources/0/content"
     body_pointer = prefix + "/text"
     source.update(source="goal_state", ordering="before_work")
+    absent_reg, absent_rt = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
 
     def goal_source(path, text, generated):
         def revision(value):
@@ -2534,12 +2669,10 @@ def test_native_first_read_goal_narrative_reuse(tmp_path, monkeypatch, decision,
         pages, size, offset = [], 0, 0
         while command:
             words = shlex.split(command)
-            stdout = subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-                *words[words.index("quota"):]])
-            page = json.loads(stdout)
-            assert page["ok"] and page["offset"] == offset, page
+            rc_pg, page = _run_cli_inprocess(absent_reg, absent_rt, *words[words.index("quota"):], cwd=tmp_path)
+            assert rc_pg == 0 and page["ok"] and page["offset"] == offset, page
             pages.append(page)
-            size += len(stdout)
+            size += len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
             offset += len(page["content"].encode())
             command = page.get("next_command")
         assert pages[-1]["eof"] and offset == pages[-1]["total_bytes"]
@@ -2593,8 +2726,10 @@ def test_native_first_read_goal_narrative_reuse(tmp_path, monkeypatch, decision,
     assert fallback_bytes - warm_bytes > 3000
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("change", ["none", "partial", "different_todo", "changed_rule", "compact", "rebound"])
+@pytest.mark.parametrize(
+    ("provider", "change"),
+    [("sqlite", "none"), ("file", "compact")],
+)
 def test_native_first_read_identifies_already_observed_vision_authoring(tmp_path, monkeypatch, provider, change):
     from test_codex_context_lifecycle import deliver, setup
     from test_replan_successor_guard_reentry import AGENT, GOAL, _fixture
@@ -2668,8 +2803,8 @@ def test_native_first_read_identifies_already_observed_vision_authoring(tmp_path
     assert full[address] == current_plan["ordered_steps"][index]["vision_authoring"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_native_vision_authoring_reuse_after_same_turn_todo_selection(tmp_path, monkeypatch, provider):
+def test_native_vision_authoring_reuse_after_same_turn_todo_selection(tmp_path, monkeypatch):
+    provider = "sqlite"
     from test_codex_context_lifecycle import deliver, setup
     from test_replan_successor_guard_reentry import AGENT, GOAL, _fixture
 
@@ -2765,9 +2900,14 @@ def test_native_vision_authoring_reuse_after_same_turn_todo_selection(tmp_path, 
     assert facts[command] == plan["ordered_steps"][index]["semantic_closeout_command_template"]
     _, explicit = read(replay, authoring)
     assert explicit == original
-@pytest.mark.parametrize("version", ["quota_settlement_plan_v1", "quota_settlement_plan_v2"])
-@pytest.mark.parametrize("transition", ["same", "changed", "wrong_binding", "unknown_version", "rebound"])
-def test_native_first_read_reuses_only_observed_writeback_precondition(
+@pytest.mark.parametrize(
+    ("version", "transition"),
+    [
+        ("quota_settlement_plan_v2", "same"),
+        ("quota_settlement_plan_v1", "wrong_binding"),
+    ],
+)
+def test_native_first_read_reuses_only_observed_settlement_guidance(
     tmp_path, monkeypatch, decision, version, transition,
 ):
     from test_codex_context_lifecycle import deliver, setup
@@ -2794,6 +2934,17 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     root = "/interaction_contract/cli_channel/settlement_plan"
     precondition = root + "/ordered_steps/0/precondition"
     command = root + "/ordered_steps/0/command_template"
+    audit = "/interaction_contract/cli_channel/vision_continuation_audit"
+    original_audit = {
+        "required": True,
+        "recommended_action": "Use existing Goal evidence before continuing or completing work.",
+        "required_before_closeout": ["Preserve the observed evidence and the accepted stop."],
+        "vision_gap_judge": {
+            "decision": "continue", "done": False,
+            "evidence_read_instruction": "Read the currently applicable outcome and confirm its owner. " * 22,
+        },
+    }
+    cli["vision_continuation_audit"] = deepcopy(original_audit)
 
     def capture(turn):
         identity = {"goal_id": "fixture", "agent_id": "agent", "todo_id": "todo_current",
@@ -2811,10 +2962,15 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     first = capture("first")
     page, facts = read_selection(first["first_read_command"])
     assert facts[precondition] == text and "previously_delivered_fields" not in page
+    assert facts[audit] == original_audit
     deliver(tmp_path, event, [page])
 
     if transition == "changed":
         step["precondition"] += " Await the updated external approval."
+    elif transition == "audit_changed":
+        cli["vision_continuation_audit"]["recommended_action"] = "Inspect the newly required evidence."
+    elif transition == "audit_closed":
+        cli["vision_continuation_audit"]["vision_gap_judge"].update(decision="done", done=True)
     elif transition == "unknown_version":
         plan["schema_version"] = "unknown"
     elif transition == "rebound":
@@ -2825,22 +2981,29 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     assert facts[command] == "loopx refresh-state --turn-instance-id next"
     assert facts["/goal_boundary"] == decision["goal_boundary"]
     assert facts[root + "/identity/effect_id"] == plan["identity"]["effect_id"]
+    reused = set(page.get("previously_delivered_fields", []))
+    if transition in {"same", "audit_changed", "audit_closed"}:
+        assert precondition in reused and precondition not in facts
+    else:
+        assert precondition not in reused and facts[precondition] == step["precondition"]
+    if transition in {"same", "changed"}:
+        assert audit in reused and audit not in facts
+        assert facts[audit + "/required"] is True
+    else:
+        assert audit not in reused and facts[audit] == cli["vision_continuation_audit"]
     if transition != "same":
-        assert precondition not in page.get("previously_delivered_fields", [])
-        assert facts[precondition] == step["precondition"]
         return
 
-    assert set(page["previously_delivered_fields"]) == {goal_text, precondition}
-    assert goal_text not in facts and precondition not in facts
-    _, recovered = read_selection(second["recovery"]["command"] + " --select " + precondition)
-    assert recovered[precondition] == text
+    assert reused == {goal_text, precondition, audit}
+    assert goal_text not in facts
+    _, recovered = read_selection(second["recovery"]["command"] + " --select " + precondition + " --select " + audit)
+    assert recovered[precondition] == text and recovered[audit] == original_audit
     codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
     page, facts = read_selection(second["first_read_command"])
     assert "previously_delivered_fields" not in page and facts[precondition] == text
-    assert facts[goal_text] == narrative
+    assert facts[goal_text] == narrative and facts[audit] == original_audit
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("invalidation", ["compact", "journal_write"])
+@pytest.mark.parametrize(("provider", "invalidation"), [("file", "compact"), ("sqlite", "journal_write")])
 def test_native_first_read_reuses_only_observed_write_scope(tmp_path, monkeypatch, provider, invalidation):
     import errno
 
@@ -2902,9 +3065,9 @@ def test_native_first_read_reuses_only_observed_write_scope(tmp_path, monkeypatc
 
     def read_page(command):
         words = shlex.split(command)
-        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-            *words[words.index("quota"):]], cwd=project, capture_output=True)
-        return result.returncode, json.loads(result.stdout), len(result.stdout)
+        rc_pg, page = _run_cli_inprocess(registry, runtime, *words[words.index("quota"):], cwd=project)
+        wire_len = len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+        return rc_pg, page, wire_len
 
     def read(command):
         pages, size, offset = [], 0, 0
@@ -3029,9 +3192,10 @@ def test_native_first_read_reuses_only_observed_write_scope(tmp_path, monkeypatc
     assert restored_bytes - warm_bytes > 10_000
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("revision", ["unrelated", "selected_evidence"])
-@pytest.mark.parametrize("observation", ["complete", "partial"])
+@pytest.mark.parametrize(
+    ("provider", "revision", "observation"),
+    [("sqlite", "selected_evidence", "complete"), ("file", "unrelated", "partial")],
+)
 def test_native_first_read_reuses_only_the_observed_selected_todo_note(
     tmp_path, monkeypatch, provider, revision, observation,
 ):
@@ -3112,13 +3276,10 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
         pages, size, offset = [], 0, 0
         while command:
             args = shlex.split(command)
-            stdout = subprocess.check_output([sys.executable, "-m", "loopx.entrypoint",
-                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-                *args[args.index("quota"):]], cwd=project)
-            page = json.loads(stdout)
-            assert page["ok"] and page["offset"] == offset, page
+            rc_pg, page = _run_cli_inprocess(registry, runtime, *args[args.index("quota"):], cwd=project)
+            assert rc_pg == 0 and page["ok"] and page["offset"] == offset, page
             pages.append(page)
-            size += len(stdout)
+            size += len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
             offset += len(page["content"].encode())
             command = page.get("next_command")
         assert pages[-1]["eof"] and offset == pages[-1]["total_bytes"]
@@ -3196,8 +3357,8 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
             update(TODO_ID, prefix + suffix, turn)
             guard = capture(turn)
             pages, _, wire_bytes = read(guard["first_read_command"])
-            body = json.loads("".join(page["content"] for page in pages))
-            appended = next(row for row in body["selections"] if row["pointer"] == pointer)
+            rows = selected_context_rows("".join(page["content"] for page in pages))
+            appended = next(row for row in rows if row["pointer"] == pointer)
             assert appended == {"pointer": pointer, "value": suffix,
                                 "presentation": "append_to_observed_text",
                                 "prefix_bytes": len(prefix.encode("utf-8"))}

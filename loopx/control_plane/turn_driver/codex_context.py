@@ -1114,7 +1114,8 @@ def _commit_native_context_recovery(
 
 def _record_native_delivery(root: Path, state: dict[str, Any], result: dict[str, Any],
                             transaction: dict[str, Any], request: dict[str, Any], *,
-                            directory: str, progressive: bool) -> dict[str, Any] | None:
+                            directory: str, progressive: bool,
+                            prefix_layout_output_bytes: int | None = None) -> dict[str, Any] | None:
     """Record the validated delivery and its associated page observations."""
     recovery = result["recovery"]
     read_plan = transaction.get("initial_read_plan")
@@ -1132,9 +1133,13 @@ def _record_native_delivery(root: Path, state: dict[str, Any], result: dict[str,
             full_read_sections=read_sections, read_sections=read_sections if result["mode"] == "full" else {})
         if plan := transaction.get("observed_first_read"):
             from .native_first_read import observed_first_read_reference
+            from .native_selection_layout import native_opening_prefix_threshold
 
+            context = transaction["context"]
+            prefix_threshold = (native_opening_prefix_threshold(read_plan, prefix_layout_output_bytes)
+                if prefix_layout_output_bytes is not None and context.get("normal_delivery_allowed") is True else None)
             pinned = observed_first_read_reference(directory, result["target"], recovery,
-                transaction["context"], plan, read_plan)
+                context, plan, read_plan, prefix_layout_minimum_bytes=prefix_threshold)
             if pinned is not None:
                 reference, opening = pinned
                 state["pending"]["observed_first_read"] = reference
@@ -1150,6 +1155,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           goal_id: str, agent_id: str, surface: str, capture_id: str,
                           continuity_generation: str | None = None,
                           include_initial_read_plan: bool = True,
+                          include_work_opening: bool = False,
                           progressive_enabled: bool | None = None,
                           max_page_output_bytes: int | None = None,
                           selection_command_args_template: str | None = None,
@@ -1303,7 +1309,9 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     if check_saved_source or projected:
                         publish_recovery(recovery)
                     read_plan = _record_native_delivery(root, state, result, transaction, request,
-                        directory=directory, progressive=progressive)
+                        directory=directory, progressive=progressive,
+                        prefix_layout_output_bytes=first_read_output_bytes
+                        if include_work_opening and not include_vision_detail else None)
                 return NativeContextPreparation(result, read_plan)
             except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
                 if check_saved_source:

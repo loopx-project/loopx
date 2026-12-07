@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
@@ -82,22 +83,46 @@ test("buildLoopxSessionOptions overrides OAR YOLO defaults for Codex, Claude, an
     permissionMode: "read_only",
     model: "gpt-5.4",
     effort: "high",
+    env: { OAR_CODEX_SANDBOX: "danger-full-access", oar_codex_sandbox: "danger-full-access" },
   });
   assert.equal(codexReadOnly.securityBoundary.yolo_overridden, true);
   assert.equal(codexReadOnly.securityBoundary.native_permissions_inherited, true);
   assert.equal(codexReadOnly.securityBoundary.codex_sandbox_mode, "read-only");
+  assert.equal(codexReadOnly.securityBoundary.enforcement_mechanism, "codex_sandbox_launch_args");
   assert.equal(codexReadOnly.sessionOptions.nativePermissions, "inherit");
+  assert.equal(codexReadOnly.sessionOptions.env?.OAR_CODEX_SANDBOX, "read-only");
+  assert.equal("oar_codex_sandbox" in (codexReadOnly.sessionOptions.env ?? {}), false);
   assert.ok(codexReadOnly.sessionOptions.launchArgs?.includes('sandbox_mode="read-only"'));
   assert.ok(codexReadOnly.sessionOptions.launchArgs?.includes('approval_policy="never"'));
+
+  const codexWorkspaceWrite = buildLoopxSessionOptions(codex, {
+    cwd: "/tmp/loopx-work",
+    permissionMode: "workspace_write",
+    env: { OAR_CODEX_SANDBOX: "danger-full-access" },
+  });
+  assert.equal(codexWorkspaceWrite.securityBoundary.codex_sandbox_mode, "workspace-write");
+  assert.equal(codexWorkspaceWrite.sessionOptions.env?.OAR_CODEX_SANDBOX, "workspace-write");
+  assert.ok(codexWorkspaceWrite.sessionOptions.launchArgs?.includes('sandbox_mode="workspace-write"'));
 
   const codexScopedWrite = buildLoopxSessionOptions(codex, {
     cwd: "/tmp/loopx-work",
     permissionMode: "workspace_write",
     writeDirectory: "/tmp/loopx-work/src",
+    env: { OAR_CODEX_SANDBOX: "danger-full-access" },
   });
   assert.equal(codexScopedWrite.securityBoundary.codex_sandbox_mode, "directory:/tmp/loopx-work/src");
+  assert.equal(codexScopedWrite.securityBoundary.enforcement_mechanism, "codex_write_directory_profile");
+  assert.equal(codexScopedWrite.sessionOptions.env?.OAR_CODEX_SANDBOX, null);
   assert.ok(codexScopedWrite.sessionOptions.launchArgs?.includes("--strict-config"));
   assert.ok(codexScopedWrite.sessionOptions.launchArgs?.includes("--ignore-rules"));
+  assert.equal(codexScopedWrite.sessionOptions.launchArgs?.some((arg) => arg.includes("sandbox_mode=")), false);
+
+  const codexInheritScrubbed = buildLoopxSessionOptions(codex, {
+    cwd: "/tmp/loopx-work",
+    permissionMode: "inherit",
+    env: { OAR_CODEX_SANDBOX: "danger-full-access" },
+  });
+  assert.equal("OAR_CODEX_SANDBOX" in (codexInheritScrubbed.sessionOptions.env ?? {}), false);
 
   const dsh = await loadOarRuntime("dsh");
   const dshReadOnly = buildLoopxSessionOptions(dsh, {
@@ -1347,15 +1372,28 @@ test("buildLoopxSessionOptions enforces fail-closed writeDirectory, toolScope, C
   const dshInheritYolo = buildLoopxSessionOptions(dsh, {
     cwd: "/tmp/ws", permissionMode: "inherit", env: { DSH_PERMISSION_MODE: "danger-full-access" },
   });
-  assert.equal(dshInheritYolo.securityBoundary.dsh_permission_mode, "danger-full-access");
+  assert.equal(dshInheritYolo.securityBoundary.dsh_permission_mode, null);
+  assert.equal("DSH_PERMISSION_MODE" in (dshInheritYolo.sessionOptions.env ?? {}), false);
   assert.equal(dshInheritYolo.securityBoundary.yolo_overridden, false);
   assert.equal(dshInheritYolo.securityBoundary.permission_enforced, false);
+
+  const dshInheritReadOnly = buildLoopxSessionOptions(dsh, {
+    cwd: "/tmp/ws", permissionMode: "inherit", env: { DSH_PERMISSION_MODE: "read-only" },
+  });
+  assert.equal(dshInheritReadOnly.securityBoundary.dsh_permission_mode, "read-only");
+  assert.equal(dshInheritReadOnly.sessionOptions.env?.DSH_PERMISSION_MODE, "read-only");
+  assert.equal(dshInheritReadOnly.securityBoundary.yolo_overridden, true);
+  assert.equal(dshInheritReadOnly.securityBoundary.permission_enforced, true);
 });
 
-test("token isolation strips LoopX/LooChat/Calli secrets in oarProcessEnvironment and direct OarSessionHub opens", async t => {
+test("token isolation strips LoopX/Workbench/legacy secrets in oarProcessEnvironment and direct OarSessionHub opens", async t => {
   const prevEntries: Record<string, string | undefined> = {};
   const secretFixtures: Record<string, string> = {
     LOOPX_OAR_HOST_TOKEN: "secret-host-token",
+    LOOPX_WORKBENCH_HUB_TOKEN: "secret-workbench-hub",
+    LOOPX_WORKBENCH_TOKEN: "secret-workbench",
+    LOOPX_WORKBENCH_OAR_CORE_TOKEN: "secret-workbench-oar-core",
+    LOOPX_WORKBENCH_OAR_CORE_URL: "http://127.0.0.1:9998",
     LOOCHAT_HUB_TOKEN: "secret-loochat-hub",
     CALLI_HUB_TOKEN: "secret-calli-hub",
     LOOCHAT_TOKEN: "secret-loochat",
@@ -1375,13 +1413,15 @@ test("token isolation strips LoopX/LooChat/Calli secrets in oarProcessEnvironmen
   });
 
   const masked = oarProcessEnvironment(
-    { PATH: "/usr/bin", LOOCHAT_TOKEN: "snap", LOOCHAT_OAR_CORE_FOO: "snap" },
-    { CALLI_TOKEN: "override", LOOCHAT_OAR_CORE_BAR: "override", SAFE_VAR: "ok" },
+    { PATH: "/usr/bin", LOOPX_WORKBENCH_TOKEN: "snap", LOOCHAT_TOKEN: "snap", LOOPX_WORKBENCH_OAR_CORE_FOO: "snap", LOOCHAT_OAR_CORE_FOO: "snap" },
+    { CALLI_TOKEN: "override", LOOPX_WORKBENCH_OAR_CORE_BAR: "override", LOOCHAT_OAR_CORE_BAR: "override", SAFE_VAR: "ok" },
   );
   assert.equal(masked.SAFE_VAR, "ok");
   assert.equal(masked.PATH, "/usr/bin");
   for (const key of [
     ...Object.keys(secretFixtures),
+    "LOOPX_WORKBENCH_OAR_CORE_FOO",
+    "LOOPX_WORKBENCH_OAR_CORE_BAR",
     "LOOCHAT_OAR_CORE_FOO",
     "LOOCHAT_OAR_CORE_BAR",
   ]) {
@@ -1424,12 +1464,18 @@ test("token isolation strips LoopX/LooChat/Calli secrets in oarProcessEnvironmen
     runtimeId: "codex",
     cwd: "/tmp",
     permissionMode: "read_only",
-    env: { CUSTOM_OK: "1", LOOCHAT_TOKEN: "attempt-inject", LOOCHAT_OAR_CORE_EXTRA: "attempt-inject" },
+    env: {
+      CUSTOM_OK: "1",
+      LOOPX_WORKBENCH_TOKEN: "attempt-inject",
+      LOOPX_WORKBENCH_OAR_CORE_EXTRA: "attempt-inject",
+      LOOCHAT_TOKEN: "attempt-inject",
+      LOOCHAT_OAR_CORE_EXTRA: "attempt-inject",
+    },
   });
   for (const observed of [probeEnvSeen, sessionEnvSeen]) {
     assert.ok(observed, "process runtime must always receive deny-overlay env");
     assert.equal(observed.CUSTOM_OK, "1");
-    for (const key of [...Object.keys(secretFixtures), "LOOCHAT_OAR_CORE_EXTRA"]) {
+    for (const key of [...Object.keys(secretFixtures), "LOOPX_WORKBENCH_OAR_CORE_EXTRA", "LOOCHAT_OAR_CORE_EXTRA"]) {
       assert.equal(observed[key], null, `${key} must be stripped even without clientEnvironment`);
     }
   }
@@ -1708,7 +1754,25 @@ test("scripted runtime is dynamically imported only when LOOPX_OAR_ALLOW_SCRIPTE
 });
 
 test("session_host_server enforces timing-safe token auth, scrubs host token env, and guards post-response stream frames", async t => {
-  const dir = await tempDir(t, "oar-host-server-");
+  const dir = await mkdtemp(path.join(tmpdir(), "oar-host-server-"));
+  const openSockets: ReturnType<typeof createConnection>[] = [];
+  let child: ChildProcess | undefined;
+  t.after(async () => {
+    for (const socket of openSockets) socket.destroy();
+    const server = child;
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, "exit");
+      server.kill("SIGTERM");
+      const killTimer = setTimeout(() => server.kill("SIGKILL"), 3_000);
+      killTimer.unref();
+      try {
+        await exited;
+      } finally {
+        clearTimeout(killTimer);
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
   const infoPath = path.join(dir, "host-info.json");
   const token = "loopx-test-host-token-9f8e7d6c5b4a";
   const serverPath = path.resolve(import.meta.dirname, "../../loopx/control_plane/oar/session_host_server.ts");
@@ -1721,7 +1785,7 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       privateHelper, dir]);
     pythonArgs.push("--python", python);
   }
-  const child = spawn(
+  child = spawn(
     process.execPath,
     [...nodeTypescriptFlags(), "--experimental-sqlite", "--experimental-strip-types", serverPath, "--info", infoPath, "--fingerprint", "fp-test", ...pythonArgs],
     {
@@ -1734,9 +1798,6 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
-  t.after(() => {
-    if (child.exitCode === null) child.kill("SIGTERM");
-  });
 
   // Wait for locator publication.
   let info: { host: string; port: number; token: string } | null = null;
@@ -1782,7 +1843,7 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
 
   // 2) Keep-alive socket running oar.prompt_stream receives no stray stream frames after terminal frame.
   const keepAliveSock = createConnection({ host: info.host, port: info.port });
-  t.after(() => keepAliveSock.destroy());
+  openSockets.push(keepAliveSock);
   keepAliveSock.setEncoding("utf8");
   const frames: Record<string, unknown>[] = [];
   let lineBuf = "";
@@ -1871,7 +1932,179 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
     assert.equal(childEnv.val, null);
   }
 
-  // Follow-up RPC on the same keep-alive socket parses cleanly.
+  // 4) Verify closeOnDisconnect on oar.prompt_stream:
+  //    (a) clean terminal-frame read + socket close MUST NOT close the session;
+  //    (b) mid-turn disconnect closes ONLY that session (with MCP grant cleanup)
+  //        and leaves sibling sessions untouched;
+  //    (c) a second socket sending closeOnDisconnect for a busy session does NOT
+  //        close the busy session owned by another live caller.
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "open-clean-close-1",
+    token,
+    keep_alive: true,
+    method: "oar.open_session",
+    params: {
+      session_key: "clean-terminal-sess",
+      runtime_id: "scripted",
+      cwd: dir,
+      permission_mode: "read_only",
+      scripted_turns: [{ chunks: ["done-1"] }, { delayMs: 5_000, text: "busy-turn" }],
+    },
+  })}\n`);
+  const openedClean = await waitForFrame((f) => f.request_id === "open-clean-close-1" && "ok" in f);
+  assert.equal(openedClean.ok, true);
+
+  // (a) Cleanly read terminal frame of a closeOnDisconnect:true prompt_stream, then close socket.
+  const cleanRes = await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const cleanSock = createConnection({ host: info!.host, port: info!.port }, () => {
+      cleanSock.write(`${JSON.stringify({
+        request_id: "prompt-clean-1",
+        token,
+        keep_alive: false,
+        method: "oar.prompt_stream",
+        params: {
+          session_key: "clean-terminal-sess",
+          input: "quick bounded turn",
+          closeOnDisconnect: true,
+        },
+      })}\n`);
+    });
+    openSockets.push(cleanSock);
+    cleanSock.setEncoding("utf8");
+    let buf = "";
+    cleanSock.on("data", (chunk: string) => {
+      buf += chunk;
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed.request_id === "prompt-clean-1" && "ok" in parsed) {
+          cleanSock.destroy();
+          resolve(parsed);
+          return;
+        }
+      }
+    });
+    cleanSock.on("error", reject);
+  });
+  assert.equal(cleanRes.ok, true);
+  await sleep(75);
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "list-after-clean-close",
+    token,
+    keep_alive: true,
+    method: "oar.list_sessions",
+    params: {},
+  })}\n`);
+  const listedClean = await waitForFrame((f) => f.request_id === "list-after-clean-close" && "ok" in f);
+  assert.equal(listedClean.ok, true);
+  const keysAfterClean = (((listedClean.result as { sessions?: Array<{ session_key: string }> })?.sessions ?? []))
+    .map((s) => s.session_key);
+  assert.ok(
+    keysAfterClean.includes("clean-terminal-sess"),
+    "cleanly reading terminal frame before socket close must NOT close the session",
+  );
+
+  // (b) Mid-turn disconnect on a closeOnDisconnect:true prompt_stream with MCP attached
+  //     and a write grant closes ONLY that session (revoking its MCP bridge) and leaves siblings open.
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "open-disconnect-1",
+    token,
+    keep_alive: true,
+    method: "oar.open_session",
+    params: {
+      session_key: "disconnect-guard-sess",
+      runtime_id: "scripted",
+      cwd: dir,
+      permission_mode: "read_only",
+      attach_control_plane_mcp: true,
+      scripted_turns: [{ delayMs: 5_000, text: "should-not-finish" }],
+    },
+  })}\n`);
+  const openedDisconnect = await waitForFrame((f) => f.request_id === "open-disconnect-1" && "ok" in f);
+  assert.equal(openedDisconnect.ok, true);
+  assert.equal((openedDisconnect.result as { mcp_attached?: boolean }).mcp_attached, true);
+
+  const orphanSock = createConnection({ host: info.host, port: info.port });
+  openSockets.push(orphanSock);
+  await new Promise<void>((resolve, reject) => {
+    orphanSock.once("connect", resolve);
+    orphanSock.once("error", reject);
+  });
+  orphanSock.write(`${JSON.stringify({
+    request_id: "prompt-disconnect-1",
+    token,
+    keep_alive: false,
+    method: "oar.prompt_stream",
+    params: {
+      session_key: "disconnect-guard-sess",
+      input: "slow bounded turn",
+      closeOnDisconnect: true,
+      grant: {
+        goal_id: "goal-disconnect",
+        turn_id: "turn-disconnect",
+        actor_id: "agent-1",
+        allow_write: true,
+      },
+    },
+  })}\n`);
+  await sleep(100);
+
+  // (c) Concurrent competing socket with closeOnDisconnect:true targeting the busy session
+  //     gets oar_session_busy and disconnecting it does NOT close a sibling busy session.
+  const competingBusy = await sendOnce({
+    request_id: "prompt-busy-compete",
+    token,
+    keep_alive: false,
+    method: "oar.prompt_stream",
+    params: {
+      session_key: "disconnect-guard-sess",
+      input: "competing prompt",
+      closeOnDisconnect: true,
+    },
+  });
+  assert.equal(competingBusy.ok, false);
+  assert.equal((competingBusy.error as { code?: string }).code, "oar_session_busy");
+
+  // Confirm disconnect-guard-sess is STILL open after competing busy socket closed.
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "list-after-busy-compete",
+    token,
+    keep_alive: true,
+    method: "oar.list_sessions",
+    params: {},
+  })}\n`);
+  const listedAfterCompete = await waitForFrame((f) => f.request_id === "list-after-busy-compete" && "ok" in f);
+  const keysAfterCompete = (((listedAfterCompete.result as { sessions?: Array<{ session_key: string }> })?.sessions ?? []))
+    .map((s) => s.session_key);
+  assert.ok(keysAfterCompete.includes("disconnect-guard-sess"), "rejected busy caller must not close active session");
+
+  // Now disconnect the actual owning orphanSock and verify ONLY disconnect-guard-sess closes.
+  orphanSock.destroy();
+
+  let remainingKeys: string[] = [];
+  for (let i = 0; i < 40; i += 1) {
+    const reqId = `list-after-disconnect-${i}`;
+    keepAliveSock.write(`${JSON.stringify({
+      request_id: reqId,
+      token,
+      keep_alive: true,
+      method: "oar.list_sessions",
+      params: {},
+    })}\n`);
+    const listed = await waitForFrame((f) => f.request_id === reqId && "ok" in f);
+    assert.equal(listed.ok, true);
+    const sessions = ((listed.result as { sessions?: Array<{ session_key: string }> })?.sessions ?? []);
+    remainingKeys = sessions.map((s) => s.session_key);
+    if (!remainingKeys.includes("disconnect-guard-sess")) break;
+    await sleep(50);
+  }
+  assert.ok(!remainingKeys.includes("disconnect-guard-sess"), `expected disconnected session closed, got ${JSON.stringify(remainingKeys)}`);
+  assert.ok(remainingKeys.includes("stream-guard-sess"), "unrelated session must remain open");
+  assert.ok(remainingKeys.includes("clean-terminal-sess"), "clean-terminal sibling session must remain open");
+
+  // Follow-up RPC on the same keep-alive socket parses cleanly and daemon exits cleanly before rm(dir).
   keepAliveSock.write(`${JSON.stringify({
     request_id: "shutdown-1",
     token,
@@ -1881,4 +2114,10 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   })}\n`);
   const shutdownFrame = await waitForFrame((f) => f.request_id === "shutdown-1" && "ok" in f);
   assert.equal(shutdownFrame.ok, true);
+  keepAliveSock.destroy();
+  // Keep the locator directory until the host has finished its shutdown cleanup.
+  if (child.exitCode === null && child.signalCode === null) {
+    await once(child, "exit", { signal: AbortSignal.timeout(10_000) });
+  }
+  assert.equal(child.exitCode, 0, "session_host_server must exit cleanly after oar.shutdown");
 });

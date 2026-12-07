@@ -88,11 +88,11 @@ test('borrowed Codex dynamic tools execute real browser actions and persist a ve
     while (['queued', 'running'].includes(job.state) && Date.now() < deadline);
     assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
     assert.deepEqual(site.submitted, ['LoopX']);
-    assert.deepEqual(job.result, { runtime: 'loochat-browser', scope: 'browser', url: `${site.url}submit?name=LoopX`, actions: 5 });
+    assert.deepEqual(job.result, { runtime: 'loopx-browser', scope: 'browser', url: `${site.url}submit?name=LoopX`, actions: 5 });
     assert.equal(job.artifacts.length, 1);
     assert.equal(readFileSync(job.artifacts[0].path).readUInt32BE(16), 1280);
     const events = store.listEvents(job.threadId!, 0, -1);
-    assert.equal(events.filter(e => (e.data.computer as any)?.runtime === 'loochat-browser').length, 5);
+    assert.equal(events.filter(e => (e.data.computer as any)?.runtime === 'loopx-browser').length, 5);
     assert.ok(!JSON.stringify(events).includes('data:image/png;base64,'), 'screenshots must not inflate persisted events');
     assert.equal(service.environment(job.threadId!), undefined);
   } finally { await service.dispose(); await manager.shutdown(); store.close(); await site.close(); rmSync(dir, { recursive: true, force: true }); }

@@ -89,7 +89,7 @@ test('the overview panel reads the thread from one top-bar button, and a change 
     assert.match(head, /共 2 轮/);
     // Newest turn first, one section each.
     assert.deepEqual(await diff.locator('.change-diff-turn h3').allTextContents(), ['第 2 轮', '第 1 轮']);
-    if (process.env.LOOCHAT_E2E_SHOTS_DIR) { mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true }); await page.screenshot({ path: `${process.env.LOOCHAT_E2E_SHOTS_DIR}/overview-change-column.png`, animations: 'disabled' }); }
+    if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) { mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true }); await page.screenshot({ path: `${process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR}/overview-change-column.png`, animations: 'disabled' }); }
     await diff.locator('.change-diff-head .icon-btn').click();
     await diff.waitFor({ state: 'detached' });
 

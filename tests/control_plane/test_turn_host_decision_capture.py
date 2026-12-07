@@ -123,8 +123,14 @@ def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider
             todos=summary["agent_todos"]["items"]), state_path=state, provider=provider)
     executable = fixture._write_fake_codex(tmp_path)
     script = executable.with_suffix(".py") if os.name == "nt" else executable
-    source = script.read_text(encoding="utf-8").replace("prompt = sys.stdin.read()", '''prompt = sys.stdin.read()
-active_sandbox = args[args.index("--sandbox") + 1]
+    source = script.read_text(encoding="utf-8").replace(
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        '''active_sandbox = "danger-full-access"
+for entry in args:
+    if 'sandbox_mode="workspace-write"' in entry:
+        active_sandbox = "workspace-write"
+    elif 'sandbox_mode="read-only"' in entry:
+        active_sandbox = "read-only"
 request = json.loads(prompt.split("Turn request:\\n", 1)[1])
 contract = request["task_context"]
 assert request["schema_version"] == "loopx_turn_model_context_v0"
@@ -158,7 +164,8 @@ if "context_read" in request["detail_ref"]:
     assert "use recovery_command to locate the field" in prompt
 assert contract["interaction_contract"]["agent_channel"]["work_context"]
 pathlib.Path("received.json").write_text(json.dumps(request), encoding="utf-8")
-''')
+turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)''',
+    )
     executable = write_python_host_fixture(script.with_suffix(""), source)
     argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
         codex_bin=executable, model=None, timeout_seconds=20,
@@ -424,7 +431,7 @@ def test_staged_capture_preserves_optional_bridge_startup_diagnostic(
             decision_capture_payload=original, require_decision_capture=True)
     assert refused.value.diagnostic_code == "node_unavailable"
     assert str(refused.value) == (
-        "LoopX Effect runtime requires Node.js 22.22.3 or newer on PATH "
+        "LoopX Effect runtime requires Node.js 24.21.0 or newer on PATH "
         "or in the current Python environment's scripts directory"
     )
     assert len(probes) == (2 if optional_context else 1)
@@ -634,8 +641,8 @@ def test_typed_result_recovery_does_not_start_a_pending_goal_host(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("second_id", ["session-fixture-0001", "different-native-session"])
-def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, second_id):
+@pytest.mark.parametrize("returned_id", ["session-fixture-0001", ""])
+def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, returned_id):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
@@ -645,24 +652,26 @@ def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypa
         build_todo_runtime_shadow_projection(goal_id=fixture.GOAL_ID, handoff_mode="soft_claim",
             todos=summary["agent_todos"]["items"]), state_path=state, provider=provider)
     executable = fixture._write_fake_codex(tmp_path)
-    result_line = "output_path = pathlib.Path("
-    source = executable.read_text().replace(result_line,
-        f'print(json.dumps({{"type":"thread.started","thread_id":{second_id!r}}}), flush=True)\n' + result_line,
-        1)
+    source = executable.read_text().replace(
+        'thread_id = params.get("threadId") or "session-fixture-0001"',
+        f'thread_id = params.get("threadId") or {returned_id!r}',
+        1,
+    )
     executable.write_text(source)
     expected_marker = fixture._marker_value(1)
     argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
         codex_bin=executable, model=None, timeout_seconds=20,
         expected_marker=expected_marker, turn_instance_id="native-session-authority")
     code, result = fixture._run_cli([*argv, "--session-scope", "todo", "--execute"])
-    assert fixture._marker_matches(workspace, expected_marker)
     bindings = list((runtime / "goals" / fixture.GOAL_ID / "turn-sessions").glob("*.json"))
-    if second_id == "session-fixture-0001":
+    if returned_id == "session-fixture-0001":
+        assert fixture._marker_matches(workspace, expected_marker)
         assert code == 0 and result["status"] == "committed", result
         assert len(bindings) == 1
-        assert json.loads(bindings[0].read_bytes())["session_id"] == second_id
+        assert json.loads(bindings[0].read_bytes())["session_id"] == returned_id
         assert fixture._quota_spend_count(runtime) == 1
     else:
+        assert not fixture._marker_matches(workspace, expected_marker)
         assert code == 1 and result["status"] == "failed", result
         assert result["reason"] == "codex_cli_session_identity_unconfirmed"
         assert not bindings
@@ -726,15 +735,19 @@ def test_real_host_reads_original_capture_after_source_change(
         state_path=state, provider=provider)
     executable = f._write_fake_codex(tmp_path)
     source = executable.read_text().replace("#!/usr/bin/env python3", "#!" + sys.executable)
-    source = source.replace("prompt = sys.stdin.read()", 'prompt = sys.stdin.read()\npathlib.Path("received.txt").write_text(prompt)')
+    source = source.replace(
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'pathlib.Path("received.txt").write_text(prompt)\nturn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+    )
     if first_attempt_fails:
         source = source.replace("marker = pathlib.Path(",
             'failed = pathlib.Path("failed-once")\n'
             'if not failed.exists():\n'
             '    failed.touch()\n'
-            '    print(json.dumps({"type":"thread.started","thread_id":"session-fixture-0001"}), flush=True)\n'
-            '    print("Selected model is at capacity. Please try a different model.", file=sys.stderr)\n'
-            '    raise SystemExit(9)\n'
+            '    _send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "Selected model is at capacity.", "codexErrorInfo": "serverOverloaded"}}}})\n'
+            '    for _ in sys.stdin:\n'
+            '        pass\n'
+            '    raise SystemExit(0)\n'
             'marker = pathlib.Path(')
     executable.write_text(source)
     base = f._base_argv(registry=registry, runtime=runtime, workspace=workspace,
@@ -753,8 +766,11 @@ def test_real_host_reads_original_capture_after_source_change(
 
             capture_profile.setattr(decision_capture, "host_supports_capability", lambda *_args: False)
         code, result = f._run_cli([*base, "--execute"])
-    assert len(launch_plans) == 1
-    assert launch_plans[0]["transaction"]["settlement_plan"]["identity"]["turn_instance_id"] == "original-observation"
+    assert len(launch_plans) == 2
+    assert all(
+        plan["transaction"]["settlement_plan"]["identity"]["turn_instance_id"] == "original-observation"
+        for plan in launch_plans
+    )
     if first_attempt_fails:
         assert code == 1 and result["status"] == "failed", result
         assert f._quota_spend_count(runtime) == 0
@@ -1729,6 +1745,114 @@ def test_task_view_resolves_authoring_and_explore_before_hiding_effects(complete
     assert json.dumps(contract, sort_keys=True, ensure_ascii=False) == before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="native context references require a private capture")
+@pytest.mark.parametrize(("measured", "matched", "passing"), [
+    pytest.param(True, False, False, id="different-question"),
+    pytest.param(True, True, False, id="matching-question"),
+    pytest.param(False, False, False, id="textual-question"),
+    pytest.param(True, True, True, id="same-candidate-already-passed"),
+])
+def test_host_scopes_yardstick_and_retains_its_original_reader(complete_host_request, tmp_path, measured, matched, passing):
+    from copy import deepcopy
+
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+
+    request, original = complete_host_request
+    source = deepcopy({k: v for k, v in original.items() if k not in {"schema_version", "contract_binding"}})
+    work = source["interaction_contract"]["agent_channel"]["work_context"]
+    todo_id, agent_id = source["selected_todo"]["todo_id"], source["agent_identity"]["agent_id"]
+    profile = {
+        "metric": "peak RSS", "unit": "MiB", "higher_is_better": False,
+        "comparison_scope": "batch", "input_revision": "revision-1", "evaluation_ref": "independent-verifier",
+    }
+    meta_goal = {"todo_id": todo_id, "resolution_criterion": "Accept the original workload."}
+    if measured:
+        meta_goal["measurement_basis"] = {"authoritative": profile}
+    work["stride_meta_goal"] = {
+        "agent_id": agent_id, "question_ref": "question:current",
+        "meta_goal": meta_goal,
+        "latest_verification": {"evidence_ref": "history:original", "verification_result": {"value": 95}},
+    }
+    candidate = "sha256:" + "a" * 64
+    if passing:
+        meta_goal["measurement_basis"]["verification"] = {"evaluation_ref": "independent-verifier", "threshold": 100}
+        work["stride_meta_goal"]["current_passing_verification"] = {
+            "evidence_ref": "history:passing", "verification_result": {"candidate_ref": candidate, "value": 95},
+        }
+        work["stride_meta_goal"]["latest_verification"]["verification_result"]["value"] = 114
+    cue = {
+        "todo_id": todo_id, "acceptance_ref": "question:different" if measured and not matched else "question:current",
+        "source_finding_id": "finding:current", "authoritative": profile, "proxy_order_reversed": True,
+        "method_id": "bounded-check", "future_fact": 2**60 + 1, "comparison_candidate_ref": candidate,
+    }
+    template = {"schema_version": "work_yardstick_decision_v0", "authoritative": profile,
+                "target": {"acceptance_ref": "", "scope": "", "summary": ""}}
+    guide = {"optional": True, "field": "work_yardstick_decision", "template": template,
+             "guidance": "Apply the original criterion before accepting a proxy."}
+    query = ["loopx", "--registry", str(tmp_path / "registry.json"), "--runtime-root", str(tmp_path / "runtime"),
+             "explore", "turn-context", "--todo-id", "<todo-id>"]
+    graph = {"work_yardstick_capture": guide, "work_yardstick_command": query,
+             "work_yardsticks": [{**cue, "todo_id": "todo_sibling"}, cue], "omitted_work_yardsticks": 0}
+    work["sources"].append({
+        "kind": "explore_turn_context", "capability_id": "explore",
+        "content": {"ok": True, "graph_enabled": True, "goal_id": source["goal_id"], "agent_id": agent_id,
+                    "todo_id": todo_id, "graph": graph},
+    })
+    contract = compose_turn_decision(source)
+    capture = tmp_path / "yardstick-decision.json"
+    digest = write_decision_capture(capture, contract)
+    complete = {k: v for k, v in request.items() if k != "turn_envelope"}
+    complete.update(
+        schema_version="loopx_turn_host_request_v1",
+        work_contract=contract,
+        source_decision_hash=contract["contract_binding"]["content_hash"],
+        detail_ref={
+            "full_decision": shlex.join(["cat", "--", str(capture)]),
+            "captured_decision": {
+                "path": str(capture), "sha256": digest, "turn_key": request["turn_key"],
+                "goal_id": source["goal_id"], "agent_id": agent_id, "source_hash_ref": "$.source_decision_hash",
+            },
+        },
+    )
+    model = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
+    context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+    view = context["sources"][-1]["content"]["graph"]
+    assert context["stride_meta_goal"] == work["stride_meta_goal"]
+    inline = matched and not passing
+    assert view["work_yardsticks"] == ([cue] if inline else [])
+    assert view["omitted_work_yardsticks"] == (1 if inline else 2)
+    projected_capture = view["work_yardstick_capture"]
+    assert "template" not in projected_capture and "work_yardstick_command" not in view
+    expected = {projected_capture["template_ref"]: template, view["work_yardstick_command_ref"]: query}
+    if inline:
+        assert projected_capture["guidance"] == guide["guidance"] and "guidance_ref" not in projected_capture
+    else:
+        assert "guidance" not in projected_capture
+        expected[projected_capture["guidance_ref"]] = guide["guidance"]
+        if passing:
+            index = len(work["sources"]) - 1
+            prefix = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/graph"
+            expected[f"{prefix}/work_yardsticks/1"] = cue
+    command = shlex.split(model["detail_ref"]["context_read"])
+    assert command[command.index("--capture-sha256") + 1] == digest
+    selectors = [argument for pointer in expected for argument in ("--select", pointer)]
+    page = subprocess.run([*command, *selectors], check=True, capture_output=True, text=True)
+    readback = json.loads(page.stdout)
+    assert readback["eof"] is True
+    fields = selected_context_values(readback["content"])
+    assert {pointer: fields[pointer] for pointer in expected} == expected
+
+    # Digest-free captures preserve the old, complete inline view.
+    complete["detail_ref"]["captured_decision"].pop("sha256")
+    fallback = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
+    assert "context_read" not in fallback["detail_ref"]
+    fallback_context = fallback["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+    assert fallback_context["sources"][-1]["content"]["graph"] == graph
+    assert json.loads(capture.read_bytes()) == contract
+
+
 @pytest.mark.parametrize("operation_tools", [False, True])
 def test_complete_codex_launch_shares_input_check_only_within_attempt(
     complete_host_request, tmp_path, monkeypatch, operation_tools,
@@ -1756,9 +1880,10 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     else:
         executable = _fixture_module()._write_fake_codex(tmp_path)
         executable.write_text(executable.read_text().replace(
-            "prompt = sys.stdin.read()", "prompt = sys.stdin.read()\n"
+            'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
             f"pathlib.Path({str(prompt_file)!r}).write_text(prompt)\n"
-            f"pathlib.Path({str(schema_file)!r}).write_text(pathlib.Path(args[args.index('--output-schema') + 1]).read_text())",
+            f"pathlib.Path({str(schema_file)!r}).write_text(json.dumps(turn_output_schema))\n"
+            'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
         ))
     observed = []
     original = turn_envelope.effect_runtime_projection_result
@@ -1944,6 +2069,40 @@ def test_complete_planning_and_failed_recovery_share_lineage(complete_host_reque
         with pytest.raises(FailedTurnSessionRecoveryError, match="complete Turn"):
             reconcile_failed_turn_session_request({**recovery, "turn_envelope": altered}, session_binding=binding)
         assert envelope["agent_id"] == original["agent_identity"]["agent_id"]
+
+
+def test_stopped_replay_checks_the_source_found_under_the_journal_lock(complete_host_request, tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from loopx.control_plane.turn_driver import executor
+    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+
+    _, source = complete_host_request
+    plan = build_loopx_turn_plan(
+        source, host="generic-cli", execution_mode="isolated-headless", turn_instance_id="stopped-replay",
+    )
+    assert plan["schema_version"] == "loopx_turn_plan_v1"
+    original = deepcopy(plan)
+
+    def unexpected_effect(*_args, **_kwargs):
+        pytest.fail("A stopped replay must not invoke a host or settlement effect")
+
+    def reject_locked_source(recorded):
+        monkeypatch.setattr(executor, "_load_journal", lambda _path: {"plan": recorded, "status": "stopped"})
+        with pytest.raises((ValueError, RuntimeError), match="(complete|source|binding)"):
+            executor.run_loopx_turn_once(
+                deepcopy(original), explicit_replay=True, project=tmp_path,
+                runtime_root=tmp_path, goal_id=source["goal_id"], execute=True,
+                timeout_seconds=10, host_runner=unexpected_effect, writeback=unexpected_effect,
+                spend=unexpected_effect, scheduler=unexpected_effect,
+            )
+
+    changed = deepcopy(plan)
+    changed["work_contract"]["reason"] = "Not the checked source"
+    reject_locked_source(changed)
+    changed = deepcopy(plan)
+    changed["source_decision_hash"] = "sha256:" + "a" * 64
+    reject_locked_source(changed)
 
 
 def test_complete_planning_keeps_receipt_bound_todoless_replan(complete_host_request):

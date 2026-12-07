@@ -20,7 +20,7 @@ TEST = ROOT / "tests/control_plane_ts/direction_baseline.test.ts"
 def main() -> int:
     node = shutil.which("node")
     if not node:
-        raise RuntimeError("Node >=22.22.3 is required for the TypeScript builder")
+        raise RuntimeError("Node >=24.21.0 is required for the TypeScript builder")
     command = [node, "--no-warnings", "--experimental-strip-types", "--test"]
     subprocess.run([*command, str(TEST)], cwd=ROOT, check=True)
     local = ROOT / ".local"

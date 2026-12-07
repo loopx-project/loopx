@@ -109,7 +109,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   };
   return <div className="goal-details" data-goal-detail={goalId}>
     <GoalDetailSection label={t('loopx.tabOverview')} initiallyOpen={section === 'overview'}><GoalOverviewRead token={token} goalId={goalId} goal={goal} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabTasks')} initiallyOpen={section === 'tasks'}><GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} /></GoalDetailSection>
+    <GoalDetailSection label={t('loopx.tabTasks')} initiallyOpen={section === 'tasks'}><GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} /></GoalDetailSection>
     <GoalDetailSection label={t('loopx.original.title')} initiallyOpen={section === 'conversations'}>
       <OriginalConversations binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} />
     </GoalDetailSection>

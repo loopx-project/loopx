@@ -59,16 +59,16 @@ test('copied references paste as durable notes with scoped provenance on four la
         await page.evaluate(id => { location.hash = `#/thread/${id}`; }, target.id);
         await composer.locator('.note-strip').waitFor();
         assert.equal(await input.inputValue(), 'My existing draft');
-        if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-          mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-          await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `pasted-quote-${mobile ? 'phone' : 'desktop'}-${theme}.png`), animations: 'disabled' });
+        if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+          mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+          await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `pasted-quote-${mobile ? 'phone' : 'desktop'}-${theme}.png`), animations: 'disabled' });
         }
         const sentResponse = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === `/api/threads/${target.id}/turns`);
         await composer.locator('.send-btn:not(.stop)').click(); await sentResponse; await idle(target.id);
         await composer.locator('.note-strip').waitFor({ state: 'detached' });
         const events = await (await api(daemon, `/api/threads/${target.id}/events`)).json();
         const sent = events.findLast(event => event.type === 'turn.started').data.text;
-        assert.ok(sent.includes(`来源：另一个会话，原文和上下文用 loochat history ${source.id} --turn ${copied.turnId} 读`));
+        assert.ok(sent.includes(`来源：另一个会话，原文和上下文用 loopx-context history ${source.id} --turn ${copied.turnId} 读`));
         assert.match(sent, /My existing draft/);
         assert.equal((await (await api(daemon, `/api/threads/${source.id}/events`)).json()).filter(e => e.type === 'turn.started').length, 1);
         // The same ids on a different machine must not grant local provenance.
@@ -78,7 +78,7 @@ test('copied references paste as durable notes with scoped provenance on four la
         const crossResponse = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === `/api/threads/${target.id}/turns`);
         await composer.locator('.send-btn:not(.stop)').click(); await crossResponse; await idle(target.id);
         const cross = (await (await api(daemon, `/api/threads/${target.id}/events`)).json()).findLast(e => e.type === 'turn.started').data.text;
-        assert.match(cross, /\[注释 1\]/); assert.ok(!cross.includes('loochat history'));
+        assert.match(cross, /\[注释 1\]/); assert.ok(!cross.includes('loopx-context history'));
         assert.deepEqual(errors, []);
       } finally { await context.close(); }
     }

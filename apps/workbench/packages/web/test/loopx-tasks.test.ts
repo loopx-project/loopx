@@ -175,6 +175,11 @@ test('dryRunGoalTodo, applyGoalTodo, detail, completed history and mutations cal
       buildTodoMutationPayload({ goalId: 'g', todoId: 'u-act', role: 'user', taskClass: 'user_action', kind: 'resolve', decision: 'cancel', agentId: 'codex', summary: 'Cancel' }),
       { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-act', decision: 'cancel', agent_id: 'codex' } },
     );
+    // continuous_monitor run_now -> monitor.update(operation='run_now')
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'm-1', role: 'agent', taskClass: 'continuous_monitor', kind: 'run_now', agentId: 'steward', summary: 'Run monitor m-1 now' }),
+      { action_kind: 'monitor.update', normalized_parameters: { goal_id: 'g', todo_id: 'm-1', operation: 'run_now', agent_id: 'steward' } },
+    );
     assert.equal(isUserGateTask('user_gate'), true);
     assert.equal(isUserGateTask('user_action'), false);
     assert.equal(defaultTodoActorAgent({ role: 'user', taskClass: 'user_gate', blocksAgent: 'claude-code', boundAgent: 'codex' }, ['codex']), 'claude-code');

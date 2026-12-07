@@ -396,6 +396,7 @@ and requires automatic return to the original route without write requests:
 
 ```sh
 uv run --extra test python scripts/desktop_runtime_bundle.py
+uv run --extra test python scripts/desktop_node_sidecar.py
 cd apps/desktop/loopx-control-plane/src-tauri
 cargo run --example webcontent_recovery
 # Negative control: framework-only reload is expected to exit 1.
@@ -515,22 +516,33 @@ diagnose this Mac App's local bootstrap; only the App's own diagnostics do.
 
 ### Fresh Mac without a usable Node.js stays on the boot screen
 
-The App's automatic runtime installation can also fail with
-`runtime_install_exit_1` when no usable Node.js is reachable: the candidate's
-`doctor --deep --installation-only` validation treats the managed TypeScript
-Effect runtime as required, and it fails closed while `node` is missing or
-older than the required minimum. The App does not bundle Node; Node.js 24.21.0
-or newer (24 LTS) is required, matching the CLI installation guide.
+Packaged Desktop builds bundle a checksum-verified Node 24 LTS sidecar
+(`loopx-node`, staged via `scripts/desktop_node_sidecar.py` and verified to
+meet the unified Node.js 24.21.0+ floor). Desktop resolves its bundled sidecar
+first via a private `node` shim directory at the front of `PATH`. The installer
+and owned services can still find CLIs such as Codex and Claude in host
+version-manager directories. Desktop only probes host Node versions in unpackaged
+dev runs or when the bundled sidecar is absent or fails verification. With the
+bundled runtime selected, Desktop removes host-specific `NODE_OPTIONS` from
+both version probes and child services. Host fallback preserves those options.
 
-The installer and the owned services scan candidate Node.js directories across
-`~/.local/bin`, an `NVM_BIN` the inherited PATH still selects,
-`/opt/homebrew/bin`, `/usr/local/bin`, the Homebrew keg-only `node@24` prefix,
-the inherited process PATH, and on-disk `nvm`, `fnm`, `volta`, `mise`, and
-`asdf` installations. When the first `node` on that search path is older than
-24.21.0, Desktop probes the remaining candidates and prepends the highest
-qualifying `>= 24.21.0` candidate ahead of the older binary so an older
-`/opt/homebrew/bin/node` never shadows an installed `node@24` or version-manager
-Node.js 24.21.0+.
+In unpackaged development builds (or if the bundled sidecar is unavailable),
+the App's automatic runtime installation can still fail with
+`runtime_install_exit_1` when no usable host Node.js is reachable: the
+candidate's `doctor --deep --installation-only` validation treats the managed
+TypeScript Effect runtime as required, and it fails closed while `node` is
+missing or older than Node.js 24.21.0 (24 LTS), matching the CLI installation
+guide.
+
+During host fallback, the installer and the owned services scan candidate
+Node.js directories across `~/.local/bin`, an `NVM_BIN` the inherited PATH
+still selects, `/opt/homebrew/bin`, `/usr/local/bin`, the Homebrew keg-only
+`node@24` prefix, the inherited process PATH, and on-disk `nvm`, `fnm`,
+`volta`, `mise`, and `asdf` installations. When the first `node` on that search
+path is older than 24.21.0, Desktop probes the remaining candidates and
+prepends the highest qualifying `>= 24.21.0` candidate ahead of the older
+binary so an older `/opt/homebrew/bin/node` never shadows an installed
+`node@24` or version-manager Node.js 24.21.0+.
 
 Self-service:
 
@@ -926,10 +938,11 @@ Session 与委派受众保持不变，不混合不同私聊或扩大权限。借
 - A working Python interpreter for runtime installation; existing managed
   installations preserve their interpreter. Windows requires a separately
   installed LoopX CLI. Set `LOOPX_BIN` only for deliberate runtime overrides.
-- Node.js 24.21.0 or newer (24 LTS) for the managed TypeScript
-  runtime the installed App bootstraps; Node.js 20.19+ or 22.12+ only covers
-  dashboard builds. See Known Issues when a fresh Mac stops on the boot screen
-  without it.
+- Node.js 24.21.0 or newer (24 LTS) for the managed TypeScript control plane,
+  OAR, and Workbench when running unpackaged from source (packaged Desktop
+  builds bundle a checksum-verified Node 24 LTS sidecar via
+  `scripts/desktop_node_sidecar.py`). See Known Issues when an unpackaged dev
+  run stops on the boot screen without it.
 - Rust stable and the platform-specific Tauri build dependencies.
 
 Linux requires WebKitGTK 4.1 and GTK 3 development packages. See the
@@ -941,6 +954,7 @@ Linux requires WebKitGTK 4.1 and GTK 3 development packages. See the
 cd apps/desktop/loopx-control-plane
 npm install
 python3 ../../../scripts/desktop_runtime_bundle.py
+npm run stage:node
 npm run dev
 ```
 
@@ -991,6 +1005,8 @@ ancestry change adds no new UI control or configuration step.
 ![Packaged QA workspace with zero Goals](docs/assets/native-ancestry-qa.jpg)
 
 ```bash
+uv run --extra test python scripts/desktop_runtime_bundle.py
+uv run --extra test python scripts/desktop_node_sidecar.py
 cd apps/desktop/loopx-control-plane/src-tauri
 cargo fmt --check
 cargo test
@@ -1000,6 +1016,12 @@ cd ..
 ./scripts/dashboard.sh build
 npm run build
 ```
+
+For a supported cross-build, pass Tauri the target, for example
+`npm run build -- --target aarch64-apple-darwin`. Its build hook stages the
+Node sidecar for that same target. With no target argument, a configured
+`TAURI_ENV_TARGET_TRIPLE` or `CARGO_BUILD_TARGET` selects the target, otherwise
+Tauri resolves the Cargo configuration or host.
 
 The updater's real loopback HTTP/signature checks run with `cargo test`. Its
 slow-transfer regressions deliberately exceed thirty seconds and are opt-in:

@@ -38,7 +38,7 @@ def test_core_wheel_installs_oar_and_rebuilds_offline(tmp_path, monkeypatch):
         assert prefix + "node_modules/@botiverse/oar/LICENSE" in wheel.namelist()
         assert prefix + "node_modules/@botiverse/oar/assets/brands/NOTICE.md" in wheel.namelist()
         manifest = json.loads(wheel.read(prefix + "npm-runtime-manifest.json"))
-        assert manifest["packages"]["node_modules/@botiverse/oar"] == "0.142.0"
+        assert manifest["packages"]["node_modules/@botiverse/oar"] == "0.144.0"
         assert not any(name.endswith(".node") for name in wheel.namelist())
         bundled = {name: wheel.read(name) for name in wheel.namelist() if name.startswith(prefix)}
     assert not (source / prefix / "node_modules").exists()

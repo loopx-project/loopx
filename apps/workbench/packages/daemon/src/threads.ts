@@ -88,7 +88,7 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
-  /** Enable automatic Steward supervision (transient retries and automatic review/rework) for explicitly granted tasks. Defaults to false. */
+  /** Enable automatic Steward supervision (transient retries and automatic review/rework). Defaults to true. */
   supervisionEnabled: boolean;
 }
 
@@ -249,14 +249,15 @@ function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-const FOLLOWUP_CONTEXT_PREFIX = '[Loochat interrupted-turn context]';
+const FOLLOWUP_CONTEXT_PREFIX = '[LoopX interrupted-turn context]';
+const LEGACY_FOLLOWUP_CONTEXT_PREFIX = '[Loochat interrupted-turn context]';
 const FOLLOWUP_CONTEXT_LIMIT = 12_000;
 
 /** A turn's identity for matching hub turns against the agent's history. */
 function turnKey(text: string): string {
   const key = text.trim();
   // Follow-ups share a long context header; the complete prompt distinguishes their requests.
-  return key.startsWith(FOLLOWUP_CONTEXT_PREFIX) ? key : key.slice(0, 200);
+  return key.startsWith(FOLLOWUP_CONTEXT_PREFIX) || key.startsWith(LEGACY_FOLLOWUP_CONTEXT_PREFIX) ? key : key.slice(0, 200);
 }
 
 function interruptedFollowupPrompt(previous: string, current: string): string {
@@ -433,6 +434,7 @@ export class ThreadManager {
   /** Messages waiting for the running turn of their thread to finish. Kept in memory only. */
   private readonly queues = new Map<string, QueuedTurn[]>();
   private closing = false;
+  private sessionsClosed = false;
   /** Private replay evidence, never inferred from a channel, fromUser flag, or protocol text. */
   private readonly queuedReferenceInputs = new WeakMap<object, string[]>();
   /** Latest provider queue position per thread. Kept in memory; it is only meaningful while a turn runs. */
@@ -473,8 +475,8 @@ export class ThreadManager {
     this.lark = new LarkChannel(store, this.personal);
     this.briefs = new PersonalBriefSchedule(store, () => this.personal.review.status().quietHours, () => todoStages(this, this.listTodos()));
     this.dirs.personalDirectory = () => this.personal.directory();
-    this.skills = new SkillsManager(this.adapters);
-    this.mcp = new McpManager(this.adapters, store.mcpEntries);
+    this.skills = new SkillsManager(this.adapters, () => this.dirs.roots()[0]);
+    this.mcp = new McpManager(this.adapters, store.mcpEntries, () => this.dirs.roots()[0]);
   }
 
   /** Watches parked threads for their quota to reset, then continues them. Owned here so the HTTP layer can reach it. */
@@ -500,7 +502,7 @@ export class ThreadManager {
   /** The LoopX Goal adapter, when one is attached: a thread it binds is a Goal conversation, every other is ordinary. */
   loopx: LoopxHooks | null = null;
   /** What the last local-session scan knows of a native session: where it came from, and its Goal. */
-  /** Directories whose sessions are not offered for import (`LOOCHAT_HIDDEN_SESSION_DIRS`). */
+  /** Directories whose sessions are not offered for import (`LOOPX_WORKBENCH_HIDDEN_SESSION_DIRS`). */
   hiddenSessionDirs: string[] = [];
   sessionIndex: ((sessionId: string) => { origin?: 'app' | 'cli' | null; loopx?: import('./session-enrich.js').SessionLoopx } | undefined) | null = null;
 
@@ -585,9 +587,12 @@ export class ThreadManager {
    * Plan usage of an agent instance. The probe costs a CLI run (claude's takes seconds), so the
    * answer is reused for a minute and concurrent callers share one run.
    */
-  agentQuota(agent: string, refresh = false, force = false): Promise<PlanQuota> {
+  async agentQuota(agent: string, refresh = false, force = false): Promise<PlanQuota> {
     const adapter = this.adapters.get(agent);
     if (!adapter) throw new HttpError(404, `unknown agent: ${agent}`);
+    if (!adapter.capabilities.quota && adapter.fetchQuota) {
+      await adapter.available(refresh);
+    }
     if (!adapter.capabilities.quota || !adapter.fetchQuota) throw new HttpError(400, `${agent} has no plan usage to read`);
     const hit = this.quotaCache.get(agent);
     if (!refresh && hit && Date.now() - hit.at < QUOTA_TTL_MS) return hit.value;
@@ -846,6 +851,9 @@ export class ThreadManager {
     if (lightweight && opts.turnId) throw new HttpError(400, 'a lightweight fork starts a fresh session and does not accept turnId');
     if (!lightweight && across) throw new HttpError(400, 'full-history fork stays on the same agent; use lightweight fork to switch agent');
     if (!lightweight) {
+      if (!adapter.capabilities.fork && adapter.forkSession) {
+        await adapter.available();
+      }
       if (!adapter.capabilities.fork || !adapter.forkSession) throw new HttpError(400, `${thread.agent} cannot fork a conversation`);
       if (!thread.agentSessionId) throw new HttpError(400, 'there is nothing to fork yet; send a message first');
     }
@@ -1053,7 +1061,7 @@ export class ThreadManager {
 
   /**
    * Every thread ID in the same grouped fork family (and any collaboration on it),
-   * so related conversations can read each other on demand via `loochat history`.
+   * so related conversations can read each other on demand via `loopx-context history`.
    */
   forkFamilyIds(threadId: string): Set<string> {
     const out = new Set<string>();
@@ -1096,7 +1104,7 @@ export class ThreadManager {
       const label = !t.forkGroup ? `主会话「${t.title}」` : t.forkTag ? `[${t.forkTag}] ${t.title}` : t.title;
       return `- ${label}（id: ${t.id}，状态: ${t.status === 'running' ? '运行中' : '空闲'}）`;
     });
-    return `<loochat-forks>\n同工作区关联会话（按需只读；平时不要主动读取，需要接着做或对照细节时用 \`loochat history <id> --turns 6\` 查成对问答，\`--user-inputs\` 仅作轮次目录）：\n${lines.join('\n')}\n</loochat-forks>`;
+    return `<loopx-context kind="forks">\n同工作区关联会话（按需只读；平时不要主动读取，需要接着做或对照细节时用 \`loopx-context history <id> --turns 6\` 查成对问答，\`--user-inputs\` 仅作轮次目录）：\n${lines.join('\n')}\n</loopx-context>`;
   }
 
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */
@@ -1353,20 +1361,34 @@ export class ThreadManager {
     if (hit && (hit.pending || (!refresh && Date.now() - hit.at < 60000))) return hit.value;
     const entry = { at: Date.now(), pending: true, value: Promise.resolve<unknown>(null) };
     entry.value = (async () => {
-      const base = { agent, label: adapter.label, capabilities: adapter.capabilities };
+      const snapshotBase = () => ({ agent, label: adapter.label, capabilities: { ...adapter.capabilities } });
       try {
-        if (!await adapter.available()) return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
+        const available = await adapter.available(refresh);
+        const base = snapshotBase();
+        const unsupportedVersion = available ? undefined : adapter.unsupportedVersion;
+        const unavailableReason = available ? undefined : adapter.unavailableReason;
+        if (!available && unsupportedVersion === undefined && !unavailableReason) {
+          return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
+        }
+        if (!available && unsupportedVersion === undefined && unavailableReason) {
+          const state = /timeout|timed out|超时/i.test(unavailableReason) ? 'timeout' : 'unsupported';
+          return { ...base, checkedAt: new Date().toISOString(), state, message: unavailableReason, version: null, protocol: null, models: [] };
+        }
         const runtime = await adapter.diagnose?.().catch(() => null);
+        if (unsupportedVersion !== undefined) return {
+          ...base, version: null, protocol: null, ...runtime, checkedAt: new Date().toISOString(),
+          state: 'unsupported', message: unsupportedVersion.reason, models: [],
+        };
         if (adapter.capabilities.modelCatalog === false) return {
           ...base, ...runtime, checkedAt: new Date().toISOString(), state: 'cli_only', models: [],
           message: 'CLI 可启动；原生接口不提供模型目录，沿用 CLI 默认设置。登录有效性以实际请求结果为准。',
         };
         try {
-          const models = await this.adapterModels(adapter, refresh);
+          const models = await this.adapterModels(adapter, refresh, { reuseInstallation: true });
           return { ...base, ...runtime, checkedAt: new Date().toISOString(), state: models.length ? 'ready' : 'empty',
             message: models.length ? '模型读取成功。登录有效性以实际请求结果为准。' : 'CLI 可启动，但未返回可选模型。请检查原生 CLI 的登录、模型配置和套餐。', models };
         } catch (error) { return { ...base, ...runtime, checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
-      } catch (error) { return { ...base, checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
+      } catch (error) { return { ...snapshotBase(), checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
     })().finally(() => { entry.pending = false; });
     this.diagnosticCache.set(agent, entry);
     return entry.value;
@@ -1396,7 +1418,7 @@ export class ThreadManager {
     if (split) this.rememberModelPreference(agent, { model: split.option.id, effort: (saved?.effort as EffortLevel | null) ?? split.effort });
   }
 
-  private adapterModels(adapter: AgentAdapter, refresh = false): Promise<ModelOption[]> {
+  private adapterModels(adapter: AgentAdapter, refresh = false, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]> {
     const agent = [...this.adapters].find(([, current]) => current === adapter)?.[0];
     adapter.onModelsChanged = models => {
       // Instance ids can differ from adapter ids; removed/replaced instances must not publish.
@@ -1407,7 +1429,7 @@ export class ThreadManager {
         ts: new Date().toISOString(), data: { agent: id, models } };
       for (const listener of this.listeners) listener(event);
     };
-    return adapter.models(refresh).then(models => {
+    return adapter.models(refresh, options).then(models => {
       if (agent && this.adapters.get(agent) === adapter) this.migrateCombinedModels(agent, models);
       return models;
     }).catch(error => { throw modelLoginFailure(error, adapter.label); });
@@ -1520,7 +1542,7 @@ export class ThreadManager {
       autoArchiveDays: storedAutoArchiveDays(value?.autoArchiveDays),
       autoImportLocal: value?.autoImportLocal !== false,
       ledgerCapture: value?.ledgerCapture !== false,
-      supervisionEnabled: value?.supervisionEnabled === true,
+      supervisionEnabled: value?.supervisionEnabled !== false,
     };
   }
 
@@ -3173,7 +3195,7 @@ export class ThreadManager {
     // A collaboration member spoken to by the person directly answers the person, not the lead.
     const fromUser = Boolean(input.fromUser && !delivery && this.coordination?.isMember(threadId));
     // A resent prompt (a retry, a handover) carries its blocks already: they are not attached twice.
-    const gate: InjectionGate = (kind, block) => !rawText.includes(`<loochat-${kind}>`) && this.injections.needed(threadId, kind, block);
+    const gate: InjectionGate = (kind, block) => !rawText.includes(`<loopx-context kind="${kind}">`) && !rawText.includes(`<loochat-${kind}>`) && this.injections.needed(threadId, kind, block);
     const coordinated = slashCommand ? rawText : rawText ? (this.coordination?.instructions(input.handoverFrom ?? threadId, rawText, fromUser, gate) ?? rawText) : '';
     // A background question goes as asked: no hints, tools or progress request around it.
     const bare = this.backgroundThreads.has(threadId);
@@ -3635,6 +3657,11 @@ export class ThreadManager {
       const handoverBudgetMs = Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.25));
       await withBoundedTimeout(Promise.allSettled([...this.settlingHandovers]), handoverBudgetMs);
     }
+    if (this.sessionStarts.size > 0) {
+      const startBudgetMs = Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.2));
+      await withBoundedTimeout(Promise.allSettled([...this.sessionStarts.values()]), startBudgetMs);
+    }
+    this.sessionsClosed = true;
     const sessions = [...this.sessions.values()];
     this.personalScopes.clear();
     this.sessions.clear();
@@ -3664,7 +3691,7 @@ export class ThreadManager {
         waiters.add(resolve);
         this.nativeIdle.set(thread.id, waiters);
       });
-      if (this.running.get(thread.id)?.cancelRequested) {
+      if (this.running.get(thread.id)?.cancelRequested || this.closing) {
         // Cancelled while the agent was starting: never send the prompt.
         unread = false;
         this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: 'cancelled' });
@@ -3946,6 +3973,7 @@ export class ThreadManager {
       if (existing.setWorkMode) await existing.setWorkMode(thread.workMode ?? 'execute');
       return existing;
     }
+    if (this.sessionsClosed) throw new Error('Hub is shutting down');
     const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
     const session = await adapter.start({
       borrowedTool: this.borrowing?.toolForThread(thread.id),
@@ -3975,6 +4003,10 @@ export class ThreadManager {
       model: thread.model ?? undefined,
       effort: (thread.effort ?? undefined) as EffortLevel | undefined,
     });
+    if (this.sessionsClosed) {
+      await session.close().catch(() => undefined);
+      throw new Error('Hub is shutting down');
+    }
     session.setSessionHooks?.({
       turnStarted: (nativeId, opts) => {
         // An upstream delegation is a real user task; captions alone never resume collaboration.
@@ -4023,7 +4055,7 @@ export class ThreadManager {
     this.sessions.set(thread.id, session);
     this.sessionAdapters.set(thread.id, adapter);
     const onClosed = (session as { onClosed?: (listener: () => void) => unknown }).onClosed;
-    if (typeof onClosed === 'function') {
+    if (typeof onClosed === 'function' && onClosed.length >= 1) {
       onClosed.call(session, () => {
         if (this.sessions.get(thread.id) === session) {
           this.personalScopes.delete(thread.id);

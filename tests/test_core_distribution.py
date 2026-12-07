@@ -652,6 +652,33 @@ def test_installed_core_discovers_capabilities_without_benchmark_execution(core_
     assert not list(tmp_path.iterdir())
 
 
+def test_installed_core_applies_only_the_previewed_machine_configuration(core_python, tmp_path):
+    registry, runtime = tmp_path / "registry.json", tmp_path / "runtime"
+    base = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", "machine-config"]
+    catalog = json.loads(_run(core_python, [*base, "describe"], tmp_path).stdout)
+    context = next(item for item in catalog["namespaces"] if item["namespace"] == "context_delivery")
+    assert "context_delivery_machine_defaults_v1" in context["schema_versions"]
+
+    settings = tmp_path / "context.json"
+    policy = {"schema_version": "context_delivery_machine_defaults_v1", "mode": "off", "delta_delivery": "auto"}
+    settings.write_text(json.dumps(policy), encoding="utf-8")
+    arguments = ["--namespace", "context_delivery", "--config-json", str(settings)]
+    preview = json.loads(_run(core_python, [*base, "preview", *arguments], tmp_path).stdout)
+    stored = runtime / "machine/configuration.json"
+    assert not stored.exists() and not registry.exists()
+
+    apply = [*base, "apply", *arguments, "--expected-plan-revision", preview["plan_revision"], "--execute"]
+    applied = json.loads(_run(core_python, apply, tmp_path).stdout)
+    assert applied["readback_verified"] is True
+    before = stored.read_bytes()
+    assert json.loads(before)["namespaces"]["context_delivery"] == policy
+
+    settings.write_text(json.dumps({**policy, "delta_delivery": "off"}), encoding="utf-8")
+    refused = json.loads(_run(core_python, apply, tmp_path, expected=2).stdout)
+    assert refused["ok"] is False
+    assert stored.read_bytes() == before and not registry.exists()
+
+
 def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp_path):
     reference = json.loads(_run(core_python, ["commands", "--format", "json"], tmp_path).stdout)
     for group in reference["groups"]:
@@ -1398,10 +1425,15 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
         "--owner", AGENT, "--idempotency-key", lease["idempotency_key"],
         "--expected-version", str(lease["version"])], workspace)
     binary, log = _fake_codex(tmp_path)
-    binary.write_text(binary.read_text().replace("prompt = sys.stdin.read()",
-        'prompt = sys.stdin.read()\npathlib.Path("worker-prompt.txt").write_text(prompt, encoding="utf-8")'
-    ).replace('output_path = ',
-        'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\noutput_path = '))
+    binary.write_text(binary.read_text().replace(
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'pathlib.Path("worker-prompt.txt").write_text(prompt, encoding="utf-8")\n'
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+    ).replace(
+        'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+        'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\n'
+        'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+    ))
     home = tmp_path / "codex-home"
     home.mkdir()
     prompt_path = tmp_path / "worker-prompt.txt"
@@ -1676,7 +1708,13 @@ assert record['result_kind'] == 'validated_completion'
             "pathlib.Path('reports/total.txt').write_text(str(total))",
         ])
     else:
-        behavior.append("assert args[args.index('--sandbox') + 1] == 'read-only'")
+        behavior.extend([
+            "import tomllib",
+            "settings = tomllib.loads('\\n'.join(args[i+1] for i,a in enumerate(args) if a == '-c'))",
+            "assert settings['sandbox_mode'] == 'read-only' and settings['approval_policy'] == 'never'",
+            "assert os.environ.get('OAR_CODEX_SANDBOX') == 'read-only'",
+            "assert '--sandbox' not in args",
+        ])
     behavior.append(
         "result.update(result_kind='validated_completion', summary=f'Inventory total: {total}', "
         "work_evidence=['artifact:inventory.json'], validation_evidence=['check:inventory-total'])"

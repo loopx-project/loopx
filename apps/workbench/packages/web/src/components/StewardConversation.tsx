@@ -9,6 +9,7 @@ import { mentionAt } from '../mentions';
 import { IconSend, IconStop } from './icons';
 import {
   groupStewardMessages,
+  partitionStewardSurfaceCards,
   StewardInlineCards,
   StewardStatusDock,
 } from './StewardInlineCards';
@@ -71,6 +72,8 @@ export function StewardConversation({
   ledgerCapture = true,
   onPeekSession,
   waitingGoals = [],
+  stewardGoalId,
+  stewardMonitorCount,
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
@@ -83,6 +86,8 @@ export function StewardConversation({
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
+  stewardGoalId?: string | null;
+  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
@@ -502,7 +507,8 @@ export function StewardConversation({
     </div>;
   }
 
-  const hasInlineCards = (surface?.inlineCards.length ?? 0) > 0;
+  const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
+  const hasInlineCards = streamCards.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
   return <div className="steward-chat">
@@ -545,7 +551,7 @@ export function StewardConversation({
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
       <StewardInlineCards
-        cards={surface?.inlineCards ?? []}
+        cards={streamCards}
         api={api}
         token={token}
         onChanged={() => refreshSurface()}
@@ -563,6 +569,9 @@ export function StewardConversation({
           surface={surface}
           ledger={ledger}
           api={api}
+          token={token}
+          stewardGoalId={stewardGoalId}
+          stewardMonitorCount={stewardMonitorCount}
           onChanged={() => refreshSurface()}
           onOpenGoal={onOpenGoal}
           onOpenThread={onOpenThread}

@@ -14,7 +14,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from loopx.hosts.oar_distribution import BUNDLE_MANIFEST, OAR_DIRECTORY, prepared_oar_bundle  # noqa: E402
 from loopx.presentation.chat_bundle import source_inputs, validate_bundle  # noqa: E402
+from scripts.chat_bundle import prepare_archive_bundle  # noqa: E402
 
 
 def add_tree(tar: tarfile.TarFile, root: Path, name: str) -> None:
@@ -52,8 +54,11 @@ def main() -> None:
         )
         fake_python.chmod(0o755)
 
-        # Use fast gzip for this short-lived local fixture.
-        with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
+        with (
+            prepare_archive_bundle(),
+            prepared_oar_bundle(REPO_ROOT) as oar_bundle,
+            tarfile.open(archive, "w:gz") as tar,
+        ):
             for name in (
                 "loopx",
                 "scripts",
@@ -72,6 +77,9 @@ def main() -> None:
             for name in source_inputs(REPO_ROOT):
                 if name.startswith("apps/presentation/dashboard/"):
                     add_tree(tar, REPO_ROOT, name)
+            if oar_bundle is not None and oar_bundle != REPO_ROOT / OAR_DIRECTORY:
+                for name in (BUNDLE_MANIFEST, "node_modules"):
+                    tar.add(oar_bundle / name, arcname=(Path("loopx-main") / OAR_DIRECTORY / name).as_posix())
 
         env = os.environ.copy()
         env.update(

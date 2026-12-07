@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ..control_plane.runtime.node_probe import node_typescript_flags, probe_oar_node
+from ..control_plane.runtime.node_probe import node_typescript_flags, probe_node
 from ..paths import global_registry_path
 
 
@@ -59,15 +59,24 @@ def render_workbench(payload: dict) -> str:
 
 
 def handle_workbench_command(args, *, print_payload, output_format, explicit_registry=None) -> int:
-    probe = probe_oar_node()
+    probe = probe_node()
     if not probe.ready or not probe.executable:
         payload = {"ok": False, "error": probe.failure_message, "next_action": probe.recommended_action}
     else:
         root = Path(__file__).resolve().parents[2]
         selected = getattr(args, "workbench_registry", None) or explicit_registry
         runtime_root = getattr(args, "runtime_root", None)
-        global_registry = (global_registry_path(Path(runtime_root).expanduser() if runtime_root else None)
-                           if args.workbench_action == "start" else None)
+        global_registry = None
+        if args.workbench_action == "start":
+            if runtime_root or str(selected) == "@host-global":
+                global_registry = global_registry_path(Path(runtime_root).expanduser() if runtime_root else None)
+            elif not selected:
+                try:
+                    global_registry = global_registry_path(None)
+                except ValueError:
+                    # Dual default registries exist; let workbench.ts reuse any configured
+                    # LOOCHAT_LOOPX_REGISTRY in STATE/.env instead of aborting on discovery.
+                    global_registry = None
         registry = global_registry if str(selected) == "@host-global" else selected
         request = {
             "action": args.workbench_action,

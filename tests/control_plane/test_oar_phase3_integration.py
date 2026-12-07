@@ -29,6 +29,8 @@ from loopx.chat_agent import (
     CodexChatTimeoutError,
 )
 from loopx.cli_commands.opencode2_goal_worker import (
+    _GoalQuotaLoopbackBridge,
+    evaluate_goal_quota_in_process,
     handle_opencode2_goal_worker_command,
     register_opencode2_goal_worker_command,
 )
@@ -185,6 +187,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
     assert oar_parsed.runtime == "pi"
 
     launched: list[list[str]] = []
+    launched_envs: list[dict[str, str] | None] = []
 
     class _FakeProc:
         returncode = 0
@@ -203,14 +206,16 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
                 None,
             )
 
-    def _fake_popen(argv: list[str], **_kwargs: object) -> _FakeProc:
+    def _fake_popen(argv: list[str], **kwargs: object) -> _FakeProc:
         launched.append(argv)
+        env = kwargs.get("env")
+        launched_envs.append(dict(env) if isinstance(env, dict) else None)
         return _FakeProc()
 
     from loopx.control_plane.runtime.node_probe import NodeProbe, NodeProbeOutcome
 
     monkeypatch.setattr(
-        "loopx.cli_commands.opencode2_goal_worker.probe_oar_node",
+        "loopx.cli_commands.opencode2_goal_worker.probe_node",
         lambda **_kwargs: NodeProbe(NodeProbeOutcome.READY, "/fake/bin/node", "24.21.0"),
     )
     monkeypatch.setattr(
@@ -245,9 +250,14 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
     assert "--runtime" in launched[0] and "pi" in launched[0]
     assert "--model" in launched[0] and "gpt-5" in launched[0]
     assert "--discard-uncertain-dispatch" not in launched[0]
+    assert launched_envs[0] is not None
+    assert launched_envs[0].get("LOOPX_OAR_QUOTA_BRIDGE_HOST") == "127.0.0.1"
+    assert launched_envs[0].get("LOOPX_OAR_QUOTA_BRIDGE_PORT", "").isdigit()
+    assert len(launched_envs[0].get("LOOPX_OAR_QUOTA_BRIDGE_TOKEN", "")) >= 32
 
     # Explicit uncertain-dispatch override forwards only for --engine oar and fails closed for --engine api.
     launched.clear()
+    launched_envs.clear()
     outputs.clear()
     args.discard_uncertain_dispatch = True
     rc_oar = handle_opencode2_goal_worker_command(
@@ -257,6 +267,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
     assert "--discard-uncertain-dispatch" in launched[0]
 
     launched.clear()
+    launched_envs.clear()
     outputs.clear()
     args.engine = "api"
     rc_api = handle_opencode2_goal_worker_command(
@@ -266,6 +277,160 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
     assert outputs[0]["ok"] is False
     assert outputs[0]["error_kind"] == "invalid_argument"
     assert launched == []
+
+
+def test_oar_goal_worker_uses_parent_loopback_quota_bridge_without_loopx_cli_fork(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_evaluator(
+        *,
+        goal_id: str,
+        directory: str | None = None,
+        agent_id: str | None = None,
+        registry_path: str | None = None,
+        available_capabilities: list[str] | tuple[str, ...] = (),
+    ) -> dict[str, object]:
+        calls.append(
+            {
+                "goal_id": goal_id,
+                "directory": directory,
+                "agent_id": agent_id,
+                "registry_path": registry_path,
+                "available_capabilities": list(available_capabilities),
+            }
+        )
+        if len(calls) == 1:
+            return {
+                "ok": True,
+                "should_run": True,
+                "scheduler_hint": {"action": "run_now"},
+            }
+        return {
+            "ok": True,
+            "should_run": False,
+            "effective_action": "terminal_no_followup",
+            "goal_frontier_projection": {
+                "terminal_state": {
+                    "schema_version": "goal_terminal_state_v0",
+                    "kind": "no_followup",
+                    "derived": True,
+                    "source": "validated_goal_closure",
+                },
+                "source_completeness": {
+                    "schema_version": "goal_terminal_source_completeness_v0",
+                    "user_todos": "valid",
+                    "agent_todos": "valid",
+                },
+            },
+        }
+
+    # Verify auth & goal_id scoping on the loopback bridge directly.
+    with _GoalQuotaLoopbackBridge(expected_goal_id="goal-bridge-py-e2e", evaluator=_fake_evaluator) as bridge:
+        with socket.create_connection(("127.0.0.1", bridge.port), timeout=5.0) as sock:
+            sock.sendall(
+                (json.dumps({"request_id": "bad-tok", "token": "wrong", "goal_id": "goal-bridge-py-e2e"}) + "\n").encode("utf-8")
+            )
+            bad_tok = json.loads(sock.makefile("r", encoding="utf-8").readline())
+            assert bad_tok["ok"] is False
+            assert bad_tok["error"]["code"] == "unauthorized"
+
+        with socket.create_connection(("127.0.0.1", bridge.port), timeout=5.0) as sock:
+            sock.sendall(
+                (
+                    json.dumps(
+                        {
+                            "request_id": "bad-goal",
+                            "token": bridge.token,
+                            "goal_id": "foreign-goal",
+                            "keep_alive": False,
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            bad_goal = json.loads(sock.makefile("r", encoding="utf-8").readline())
+            assert bad_goal["ok"] is False
+            assert bad_goal["error"]["code"] == "goal_scope_mismatch"
+
+    # Run the real Node goal_worker.ts CLI against the real Python parent bridge with a
+    # poison `loopx` shim first on PATH (and no LOOPX_BIN override), proving zero
+    # `execFile("loopx", ["quota", "should-run"])` subprocess spawns occur.
+    calls.clear()
+    monkeypatch.setattr(
+        "loopx.cli_commands.opencode2_goal_worker.evaluate_goal_quota_in_process",
+        _fake_evaluator,
+    )
+    monkeypatch.setenv("LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME", "1")
+    monkeypatch.delenv("LOOPX_BIN", raising=False)
+    poison_bin = tmp_path / "poison-bin"
+    poison_bin.mkdir()
+    poison_loopx = poison_bin / "loopx"
+    poison_loopx.write_text("#!/bin/sh\necho 'must-not-exec-loopx' >&2\nexit 99\n", encoding="utf-8")
+    poison_loopx.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{poison_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    outputs: list[dict[str, object]] = []
+    args = SimpleNamespace(
+        format="json",
+        registry=str(tmp_path / "reg.json"),
+        goal_id="goal-bridge-py-e2e",
+        directory=str(tmp_path),
+        agent_id="agent-e2e",
+        capability=["cap_one"],
+        session_id=None,
+        task_body="Run one scripted turn via parent quota bridge.",
+        max_turns=5,
+        max_duration_minutes=5,
+        force_resume=False,
+        discard_uncertain_dispatch=False,
+        state_dir=str(tmp_path / "worker-state"),
+        engine="oar",
+        runtime="scripted",
+        model=None,
+        reasoning_effort=None,
+    )
+    rc = handle_opencode2_goal_worker_command(
+        args, lambda payload, _fmt, _r: outputs.append(payload)
+    )
+    assert rc == 0, outputs
+    assert outputs[0]["ok"] is True
+    assert outputs[0]["result"]["kind"] == "completed"
+    assert outputs[0]["result"]["turns"] == 1
+    assert len(calls) == 2
+    assert calls[0]["goal_id"] == "goal-bridge-py-e2e"
+    assert calls[0]["agent_id"] == "agent-e2e"
+    assert calls[0]["available_capabilities"] == ["cap_one"]
+
+
+def test_parent_quota_probe_requires_the_worker_directory(tmp_path: Path) -> None:
+    reg = tmp_path / "registry.json"
+    reg.write_text('{"version":1,"goals":[]}\n', encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        evaluate_goal_quota_in_process(
+            goal_id="test-goal",
+            registry_path=str(reg),
+            directory=str(tmp_path / "removed-worktree"),
+        )
+
+
+def test_evaluate_goal_quota_in_process_invokes_real_quota_authority(
+    tmp_path: Path,
+) -> None:
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({"version": 1, "goals": []}) + "\n", encoding="utf-8")
+    decision = evaluate_goal_quota_in_process(
+        goal_id="unregistered-goal-check",
+        directory=str(tmp_path),
+        registry_path=str(reg),
+    )
+    assert isinstance(decision, dict)
+    assert decision.get("status") == "goal_not_found"
+    assert decision.get("should_run") is False
 
 
 @pytest.mark.parametrize(
@@ -510,7 +675,7 @@ def _write_fake_direct_codex_app_server(
         "import json, os, sys\n"
         f"LOG = {str(log_path)!r}\n"
         f"ITEMS = {answer_items!r}\n"
-        f"private_keys = {(*OPENVIKING_SCRUB_ENV_KEYS, 'CALLI_HUB_TOKEN', 'LOOCHAT_TOKEN')!r}\n"
+        f"private_keys = {(*OPENVIKING_SCRUB_ENV_KEYS, 'LOOPX_WORKBENCH_TOKEN', 'CALLI_HUB_TOKEN', 'LOOCHAT_TOKEN')!r}\n"
         "def record(method, params=None):\n"
         "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
         "        print(json.dumps({'method': method, 'params': params, 'home': os.getenv('CODEX_HOME'),\n"
@@ -682,14 +847,11 @@ def test_codex_chat_defaults_to_direct_app_server_without_explicit_oar_opt_in(
         session.close()
 
 
-@pytest.mark.parametrize("probe_failure", ["transport", "unavailable"])
+@pytest.mark.parametrize("probe_failure", ["transport", "socket_timeout", "unavailable"])
 def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, monkeypatch, probe_failure):
-    from loopx.control_plane.turn_driver import codex_cli
-
     executable = _write_fake_direct_codex_app_server(tmp_path, tmp_path / "native.jsonl")
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
     monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
-    monkeypatch.setattr(codex_cli, "_looks_like_python_shim", lambda _binary: False)
     client = OarSessionClient(runtime_dir=tmp_path / "oar")
     monkeypatch.setattr("loopx.hosts.oar_client._DEFAULT_CLIENT", client)
     real_probe = client.probe_runtime
@@ -700,6 +862,8 @@ def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, mon
         if len(attempts) == 1:
             if probe_failure == "transport":
                 raise OarHostError("host_unavailable", "test host restarting", failure_kind="transport_lost")
+            if probe_failure == "socket_timeout":
+                raise TimeoutError("test probe transport timed out")
             return {"available": False}
         return real_probe(*args, **kwargs)
 
@@ -738,6 +902,7 @@ def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path
     for key in OPENVIKING_SCRUB_ENV_KEYS:
         monkeypatch.setenv(key, "private-test-marker")
     if home_variable is None:
+        monkeypatch.setenv("LOOPX_WORKBENCH_TOKEN", "private-test-marker")
         monkeypatch.setenv("CALLI_HUB_TOKEN", "private-test-marker")
         monkeypatch.setenv("LOOCHAT_TOKEN", "private-test-marker")
     home = tmp_path / (".codex" if home_variable is None else "isolated-account")
@@ -747,8 +912,6 @@ def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path
     project_ref = contexts.available()[0]["project_ref"]
     client = OarSessionClient(runtime_dir=tmp_path / "oar")
     monkeypatch.setattr("loopx.hosts.oar_client._DEFAULT_CLIENT", client)
-    # Permit this Python protocol fixture to undergo the real OAR version/help checks.
-    monkeypatch.setattr("loopx.control_plane.turn_driver.codex_cli._looks_like_python_shim", lambda binary: binary != str(executable))
     store = ChatSessionStore(tmp_path / "runtime")
     try:
         for mode in ["new", "resume_latest"]:
@@ -1361,3 +1524,100 @@ def test_oar_goal_worker_cli_preserves_explicit_zero_budgets_and_rejects_before_
     assert outputs and outputs[0]["ok"] is False
     assert expected_msg in json.dumps(outputs[0])
     assert not probe_marker.exists(), "explicit zero budget must be rejected before quota probing"
+
+
+def test_codex_chat_security_shell_separation_blocks_every_high_isolation_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.chat.oar_codex_chat import (
+        CodexChatSecurityShellRequirements,
+        OAR_CODEX_CHAT_UPSTREAM_BLOCKERS,
+        select_codex_chat_backend,
+    )
+
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
+    monkeypatch.setattr(
+        "loopx.chat.oar_codex_chat._codex_binary_supports_oar",
+        lambda *_a, **_kw: True,
+    )
+
+    ordinary = CodexChatSecurityShellRequirements(selected_sandbox="read-only")
+    assert ordinary.blocking_reasons() == ()
+    route = select_codex_chat_backend(ordinary, resolved_binary="codex")
+    assert route.uses_oar is True
+    assert route.requires_security_shell is False
+
+    # Opt-in disabled keeps ordinary Codex Chat on direct app-server with explicit upstream blockers.
+    monkeypatch.delenv("LOOPX_OAR_CODEX_CHAT", raising=False)
+    default_route = select_codex_chat_backend(ordinary, resolved_binary="codex")
+    assert default_route.uses_oar is False
+    assert default_route.requires_security_shell is False
+    assert "oar_opt_in_not_enabled" in default_route.reasons
+    for blocker in OAR_CODEX_CHAT_UPSTREAM_BLOCKERS:
+        assert blocker in default_route.reasons
+
+    # Every high-isolation / native-only requirement MUST stay on direct app-server
+    # even when LOOPX_OAR_CODEX_CHAT=1 and an explicit oar_client is supplied.
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
+    client = _scripted_client(tmp_path)
+    try:
+        cases = [
+            ("permissions_profile", {"permissions_profile": "workspace_only"}),
+            ("worker_identity_setpriv", {"worker_identity": object()}),
+            ("owner_git_write", {"owner_git_write": True}),
+            ("custom_codex_home", {"codex_home": tmp_path / "custom-home"}),
+            ("unsupported_sandbox", {"selected_sandbox": "danger-full-access"}),
+            ("codex_auth_transport", {"api_transport": object()}),
+            ("codex_auth_transport", {"retain_transport": True}),
+            ("provider_override", {"provider_override": "custom-provider"}),
+            ("compatibility_catalog", {"compatibility_catalog_path": tmp_path / "catalog.json"}),
+            ("host_config", {"host_config": {"service_tier": "fast"}}),
+            ("dynamic_tools", {"dynamic_tools": [{"name": "read_ctx"}]}),
+            ("review_mode", {"read_only_review": True}),
+            ("review_mode", {"metadata_review_context": {"workspace_path": str(tmp_path)}}),
+            ("review_mode", {"answer_review_context": {"workspace_path": str(tmp_path)}}),
+            ("fork_thread", {"fork_thread_id": "thread-1"}),
+            ("execution_mode", {"execution_mode": True}),
+            ("history_import", {"has_history_import": True}),
+            ("native_turn_options", {"requires_native_turn_options": True}),
+        ]
+        for expected_reason, overrides in cases:
+            req = CodexChatSecurityShellRequirements(
+                selected_sandbox=str(overrides.pop("selected_sandbox", "read-only")),
+                **overrides,  # type: ignore[arg-type]
+            )
+            isolated = select_codex_chat_backend(
+                req,
+                resolved_binary="codex",
+                oar_client=client,
+                oar_scripted_turns=[{"text": "never"}],
+            )
+            assert isolated.uses_oar is False, expected_reason
+            assert isolated.requires_security_shell is True, expected_reason
+            assert expected_reason in isolated.reasons, (expected_reason, isolated.reasons)
+
+        # OAR-backed CodexAppServerAdapter fails closed on direct app-server readback helpers.
+        adapter = CodexAppServerAdapter.start(
+            codex_bin="codex",
+            work_dir=tmp_path,
+            goal_id="goal-readback-guard",
+            objective="Guard readback",
+            oar_client=client,
+            oar_runtime_id="scripted",
+            oar_scripted_turns=[{"text": "ok"}],
+        )
+        try:
+            assert adapter.uses_oar_backend is True
+            assert adapter.completed_work_observation(
+                thread_ids=[adapter.upstream_thread_id], turn_id="turn-1"
+            ) is None
+            assert adapter.answer_review_replaceable() is False
+            with pytest.raises(CodexChatAgentError) as exc:
+                adapter.steering_delivery_readback("turn-1")
+            assert exc.value.error_code == "unsupported_configuration"
+        finally:
+            adapter.close_session()
+    finally:
+        client.shutdown()
+        client.close_transport()

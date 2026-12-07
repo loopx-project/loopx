@@ -1,4 +1,4 @@
-import type { WorkMode } from './types.js';
+import type { CliInstallGuide, WorkMode } from './types.js';
 import { AcpAdapter, type AcpSession } from './acp.js';
 import type { UsageSample } from '../telemetry.js';
 import { isCompaction } from './compaction.js';
@@ -8,7 +8,7 @@ import { PlanReply } from './plan-reply.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { access, copyFile, cp, mkdir, readdir, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { ANTIGRAVITY_ICON } from './icons.js';
@@ -27,6 +27,7 @@ import {
 import { agyLiveUsage } from './session-usage.js';
 import { agyImageTool } from './agy-image.js';
 import { agyBrowserTool, agySearchTool } from './agy-web.js';
+import { commandExists } from '../util.js';
 import type {
   AgentSession,
   AgentSessionSummary,
@@ -318,6 +319,30 @@ export const AGY_METADATA = {
   icon: ANTIGRAVITY_ICON,
 };
 
+const windows = process.platform === 'win32';
+
+function agyCliInstallGuide(bin = 'agy'): CliInstallGuide {
+  if (bin !== 'agy') return { name: 'agy', configuredExecutable: bin };
+  return {
+    name: 'agy',
+    install: windows ? 'irm https://antigravity.google/cli/install.ps1 | iex' : 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    verify: 'agy --version',
+    docs: 'https://antigravity.google/docs/cli-getting-started',
+  };
+}
+
+/** A running daemon can discover a fresh default installation without a shell or daemon restart. */
+function agyEnvironment(bin: string, env: Record<string, string>): Record<string, string> {
+  const account = env.HOME && env.XDG_CONFIG_HOME ? withHostGitEnv(env) : env;
+  if (bin !== 'agy') return account;
+  const home = process.env.HOME ?? homedir();
+  const installDir = windows
+    ? join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'agy', 'bin')
+    : join(home, '.local', 'bin');
+  const path = account.PATH ?? process.env.PATH ?? '';
+  return { ...account, PATH: [...path.split(delimiter).filter(Boolean), installDir].join(delimiter) };
+}
+
 /** Adapter for the Antigravity CLI. `command` is the argv prefix, normally just the executable. */
 export class AgyAdapter extends AcpAdapter {
   readonly prewarm = true;
@@ -327,6 +352,7 @@ export class AgyAdapter extends AcpAdapter {
   readonly icon = AGY_METADATA.icon;
   readonly capabilities = {
     workModes: ['execute', 'plan'] as const,
+    cliInstall: agyCliInstallGuide(),
     goal: { controls: [] as const, actions: ['set'] as const },
     coordination: true,
     resume: true,
@@ -359,9 +385,15 @@ export class AgyAdapter extends AcpAdapter {
     /** Extra environment for this agent instance, such as a second account's home. */
     env: Record<string, string> = {},
   ) {
-    super([...cliCommand, 'acp'], env.HOME && env.XDG_CONFIG_HOME ? withHostGitEnv(env) : env);
-    const configuredIdle = Number(env.LOOCHAT_ACP_BACKGROUND_IDLE_MS ?? env.CALLI_ACP_BACKGROUND_IDLE_MS);
+    super([...cliCommand, 'acp'], agyEnvironment(cliCommand[0], env));
+    if (cliCommand[0] !== 'agy') this.capabilities.cliInstall = agyCliInstallGuide(cliCommand[0]);
+    const configuredIdle = Number(env.LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS ?? env.LOOCHAT_ACP_BACKGROUND_IDLE_MS ?? env.CALLI_ACP_BACKGROUND_IDLE_MS);
     this.backgroundIdleMs = Number.isFinite(configuredIdle) && configuredIdle > 0 ? configuredIdle : 1500;
+  }
+
+  override async available(): Promise<boolean> {
+    const bin = this.cliCommand[0];
+    return commandExists(bin, this.env.PATH) || (windows && bin === 'agy' && commandExists('agy.exe', this.env.PATH));
   }
 
   protected readonly modeIds = { ask: ['default'], auto_edit: ['accept-edits'], full_access: ['auto'] };
@@ -370,7 +402,7 @@ export class AgyAdapter extends AcpAdapter {
 
   override async forkSession(agentSessionId: string, cwd: string, forkRef?: string): Promise<string> {
     if (forkRef) throw new Error('this agent can only copy a whole conversation');
-    const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
+    const cliDir = configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], cwd);
     const sourceDir = (await findAgyConversationDbStore(agyStoreDirs(this.env, cwd), agentSessionId)) ?? cliDir;
     const copyId = randomUUID();
     await cloneAgySession(sourceDir, agentSessionId, copyId, cliDir);
@@ -408,7 +440,7 @@ export class AgyAdapter extends AcpAdapter {
   }
 
   createAccount(directory: string): Promise<Record<string, string>> {
-    return copyAgyAccount(configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], process.cwd()),
+    return copyAgyAccount(configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], process.cwd()),
       this.env.HOME ?? process.env.HOME ?? homedir(), directory, this.env);
   }
 
@@ -467,6 +499,10 @@ export class AgyAdapter extends AcpAdapter {
     const pending = new Promise<string>((resolve, reject) => {
       execFile(bin, [...base, 'models'], { timeout: 30_000, env: { ...process.env, ...this.env } }, (err, out, stderr) => {
         if (!err) { resolve(out); return; }
+        if (err.code === 'ENOENT') {
+          reject(new HttpError(409, 'Antigravity CLI is missing', { code: 'agent_cli_missing' }));
+          return;
+        }
         // Native signed-out diagnostic only; network, quota and process errors retain their meaning.
         if (/^\s*(?:Error:\s*)?Please sign in to view available models\.(?: Launch the CLI without arguments to sign in\.)?\s*$/m.test(stderr)) {
           reject(new HttpError(409, 'Antigravity is not signed in', { code: 'agent_login_required' }));
@@ -560,7 +596,7 @@ export class AgyAdapter extends AcpAdapter {
   }
 
   async sessionLocation(agentSessionId: string | null, cwd: string) {
-    const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
+    const cliDir = configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], cwd);
     const safeId = agentSessionId && /^[a-z0-9_-]+$/i.test(agentSessionId) ? agentSessionId : null;
     if (!safeId) return { configDir: cliDir, sessionPath: null };
     const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), safeId, false);
@@ -576,7 +612,7 @@ export class AgyAdapter extends AcpAdapter {
     const brain = dirname(dirname(dirname(sourcePath)));
     const id = basename(brain);
     const from = dirname(dirname(brain));
-    const to = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], process.cwd());
+    const to = configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], process.cwd());
     const db = join('conversations', `${id}.db`);
     if (await access(join(to, db)).then(() => true, () => false)) throw new Error(`this account already has conversation ${id}`);
     for (const dir of ['conversations', 'brain', 'annotations']) await mkdir(join(to, dir), { recursive: true });
@@ -596,7 +632,7 @@ export class AgyAdapter extends AcpAdapter {
     // agy's own skills live under its CLI home; it also reads the shared `~/.agents/skills`.
     // Synced skills go to its own dir, so what lands there is only agy's business.
     return [
-      { path: join(configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], process.cwd()), 'skills'), scope: 'personal' },
+      { path: join(configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], process.cwd()), 'skills'), scope: 'personal' },
       { path: join(this.env.HOME ?? process.env.HOME ?? homedir(), '.agents', 'skills'), scope: 'shared' },
     ];
   }
@@ -609,7 +645,7 @@ export class AgyAdapter extends AcpAdapter {
 
   override async start(opts: StartOptions): Promise<AgentSession> {
     if (opts.resumeId && AGY_SESSION_ID.test(opts.resumeId)) {
-      const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], opts.cwd);
+      const cliDir = configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], opts.cwd);
       const sourceDir = await findAgyConversationDbStore(agyStoreDirs(this.env, opts.cwd), opts.resumeId);
       if (sourceDir && sourceDir !== cliDir) {
         await stageAgySessionToCli(sourceDir, cliDir, opts.resumeId, copyDirectorySnapshot);

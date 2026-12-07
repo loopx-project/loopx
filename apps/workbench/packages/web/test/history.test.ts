@@ -61,7 +61,7 @@ test('history cache is cleared when a historyChanged event streams in', async ()
 });
 
 test('projected completed histories have the same visible answers, boundaries, status and file counts', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-view-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-view-'));
   const store = new Store(dir);
   store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'test', permissionMode: 'default', model: null, effort: null });
   const add = (turn: string, type: EventType, data: Record<string, unknown>) => store.appendEvent('th', turn, type, data);
@@ -185,7 +185,7 @@ test('reset keeps already received work visible while lazy details reload', asyn
 
 
 test('running history stays summarized while complete live events hydrate old and new tools locally', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-live-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-live-'));
   const store = new Store(dir);
   store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'test', permissionMode: 'default', model: null, effort: null });
   const add = (type: EventType, data: Record<string, unknown>) => store.appendEvent('th', 'turn', type, data);
@@ -223,7 +223,7 @@ test('running history stays summarized while complete live events hydrate old an
 
 
 test('reconnect preserves received tool payloads but does not override missed newer output', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-reconnect-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-reconnect-'));
   const store = new Store(dir);
   store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'test', permissionMode: 'default', model: null, effort: null });
   const add = (type: EventType, data: Record<string, unknown>) => store.appendEvent('th', 'turn', type, data);
@@ -273,7 +273,7 @@ test('historical boundary reads retry a failed page and never stream follow-up e
 });
 
 test('interrupting a background-timer turn keeps streamed text visible across reload and work hydration', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-cancel-trailing-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-cancel-trailing-'));
   const store = new Store(dir);
   store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'test', permissionMode: 'default', model: null, effort: null });
   const add = (turnId: string, type: EventType, data: Record<string, unknown>) => store.appendEvent('th', turnId, type, data);

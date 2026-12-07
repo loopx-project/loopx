@@ -54,7 +54,7 @@ Path(sys.argv[1]).write_text(json.dumps(dict(goal_id=goal,display_name='Syntheti
       page = await browser.newPage({viewport: {width: 1440, height: 900}, locale: "zh-CN"});
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
-      // The pack selector below waits for the research view while background reads finish independently.
+      // The analysis picker can be ready while the workspace keeps polling.
       await page.goto(`${owner.base}/chat/?goalId=synthetic-context-reading&view=research&research_goal=synthetic-context-reading&statusUrl=%2Fstatus.json`, {waitUntil: "domcontentloaded"});
       const progress = page.locator('.research-progress');
       const selector = progress.locator(':scope > header select');

@@ -321,6 +321,8 @@ export type StewardInlineCard =
       summary: string;
       status: string;
       goalId: string | null;
+      contextKind?: string | null;
+      sourceSessionId?: string | null;
       parameters: Record<string, unknown>;
       evidence: string[];
       availableTransitions: string[];
@@ -531,6 +533,7 @@ export interface StewardSessionHandoffResult {
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
+  loopSupervisionPaused?: boolean;
   counts: {
     needsYou: number;
     coreActions?: number;
@@ -1047,7 +1050,7 @@ export interface ExploreStatus {
   finishedAt?: string;
 }
 
-export type ExploreSourceId = 'lark-profile' | 'lark-chats' | 'lark-messages' | 'lark-calendar' | 'loochat-threads';
+export type ExploreSourceId = 'lark-profile' | 'lark-chats' | 'lark-messages' | 'lark-calendar' | 'loopx-threads';
 export interface ExploreSource { id: ExploreSourceId; available: boolean; reason?: string }
 
 export interface PersonalSettings { routerThreadId?: string | null; directoryIsDefault?: boolean; defaultDirectory?: string; defaultDirectoryDisplay?: string; directoryDisplay?: string | null; directory: string | null; agent: string | null; model: string | null }
@@ -1380,6 +1383,10 @@ export interface AgentInfo {
     defaultPermissionMode?: string;
     /** False when native model discovery is unavailable; no model picker is offered. */
     modelCatalog?: boolean;
+    /** Installation guidance from the owning machine, including the command for its platform. */
+    cliInstall?:
+      | { name: string; install: string; verify: string; docs: string }
+      | { name: string; configuredExecutable: string };
     streamBridge?: StreamBridgeCapability;
     effortLevels: string[];
     images: boolean;
@@ -1557,9 +1564,9 @@ export interface SkillLocation {
   agents: string[];
 }
 
-/** One skill as it stands in one folder. */
+/** One skill as it stands in one folder, or in a runtime's read-only inventory. */
 export interface SkillPlace {
-  /** The folder the skill sits in, not the skill's own folder. */
+  /** The folder the skill sits in, or the runtime's read-only path/source label. */
   path: string;
   mtime: string;
   sizeBytes: number;
@@ -1567,6 +1574,12 @@ export interface SkillPlace {
   /** sha256 of the layout plus the SKILL.md: how two machines tell they hold the same. */
   digest: string;
   agents: string[];
+  readOnly?: boolean;
+  description?: string;
+  scope?: string;
+  source?: string;
+  plugin?: string;
+  enabled?: boolean;
 }
 
 /** A skill merged across the folders it sits in, newest first. */
@@ -1581,6 +1594,7 @@ export interface SkillEntry extends SkillPlace {
 export interface SkillsListing {
   locations: SkillLocation[];
   skills: SkillEntry[];
+  issues?: Array<{ agent: string; error: string } | { agent: string; partial: true }>;
 }
 
 export interface SkillDetail extends SkillEntry {
@@ -1611,6 +1625,7 @@ export interface McpServer {
   name: string;
   config: Record<string, unknown>;
   sourcePath: string;
+  readOnly?: boolean;
 }
 
 /** One agent instance's MCP servers, as the machine this client is for reads them. */
@@ -1618,6 +1633,7 @@ export interface McpAgentListing {
   agent: string;
   writable: boolean;
   servers: McpServer[];
+  partial?: boolean;
   error?: string;
 }
 
@@ -1724,7 +1740,7 @@ export type VoiceEvent =
       role?: 'user' | 'assistant'; at?: string; afterSeq?: number; order?: number };
 
 /**
- * Random UUID per browser tab session, sent in X-LooChat-Voice-Owner header.
+ * Random UUID per browser tab session, sent in X-LoopX-Voice-Owner header.
  * Generated in memory; never saved to storage and never exposed to extensions.
  */
 const TAB_VOICE_OWNER =
@@ -1972,6 +1988,14 @@ export class Api {
   }
   stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
+  }
+  stewardSetLoopSupervision(body: {
+    goalId?: string;
+    parentThreadId?: string;
+    enabled: boolean;
+    reason?: string;
+  }): Promise<{ scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string }> {
+    return this.request('POST', '/api/steward/supervision/loop', body);
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }
@@ -2997,7 +3021,7 @@ export class Api {
   // ---------------------------------------------------------------- Realtime Voice
 
   private voiceHeaders(extra: Record<string, string> = {}): Record<string, string> {
-    return this.headers({ 'X-LooChat-Voice-Owner': TAB_VOICE_OWNER, ...extra });
+    return this.headers({ 'X-LoopX-Voice-Owner': TAB_VOICE_OWNER, ...extra });
   }
 
   protected async sendVoice<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -3052,7 +3076,7 @@ export class Api {
 
   /**
    * Opens an SSE stream for voice session events using fetch so the Authorization
-   * and X-LooChat-Voice-Owner headers are passed.
+   * and X-LoopX-Voice-Owner headers are passed.
    */
   async streamVoiceEvents(sessionId: string, onEvent: (ev: VoiceEvent) => void, signal: AbortSignal): Promise<void> {
     const res = await fetch(this.url(`/api/voice/${encodeURIComponent(sessionId)}/events`), {

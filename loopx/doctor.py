@@ -131,6 +131,11 @@ def _current_invocation(*, inspect_distribution_launcher: bool) -> tuple[Path | 
     if not sys.argv or not sys.argv[0]:
         return None, False
     path = Path(sys.argv[0]).expanduser()
+    if os.name == "nt" and path.name.lower() == "loopx" and len(sys.orig_argv) > 1:
+        # pip's Windows console wrapper strips .exe from sys.argv[0].
+        original = Path(sys.orig_argv[1])
+        if original.suffix.lower() == ".exe" and original.with_suffix("") == path:
+            path = original
     if not path.is_absolute():
         path = Path.cwd() / path
     try:
@@ -766,12 +771,11 @@ def _oar_runtime_from_effect_readiness(
 ) -> dict[str, object]:
     """Derive OAR runtime readiness from the single Node observation made for Effect."""
     from .control_plane.runtime.node_probe import (
-        OAR_MIN_NODE,
-        OAR_MIN_NODE_TEXT,
+        MINIMUM_NODE_VERSION_TEXT,
         is_supported_node_version,
     )
     from .hosts.oar_client import (
-        oar_execution_engine_selected,
+        legacy_execution_engine_env_error,
         oar_package_manifest_path,
     )
 
@@ -782,7 +786,7 @@ def _oar_runtime_from_effect_readiness(
     )
     raw_status = str(typescript_control_plane.get("status") or "")
     if detected_node_version is not None:
-        if is_supported_node_version(detected_node_version, min_version=OAR_MIN_NODE):
+        if is_supported_node_version(detected_node_version):
             node_status = "ready"
             node_ready = True
         else:
@@ -809,19 +813,23 @@ def _oar_runtime_from_effect_readiness(
         except (OSError, json.JSONDecodeError):
             oar_version = None
 
-    return {
+    legacy_error = legacy_execution_engine_env_error()
+    result: dict[str, object] = {
         "schema_version": "loopx_oar_readiness_v0",
-        "ready": node_ready and oar_version is not None,
-        "engine_selected": oar_execution_engine_selected(),
+        "ready": node_ready and oar_version is not None and legacy_error is None,
+        "engine_selected": True,
         "node_status": node_status,
         "detected_node_version": detected_node_version,
-        "minimum_node_version": OAR_MIN_NODE_TEXT,
+        "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
         "process_containment": (
             "windows_job_object" if os.name == "nt" else "posix_process_group"
         ),
     }
+    if legacy_error is not None:
+        result["legacy_engine_error"] = legacy_error
+    return result
 
 
 def _oar_runtime_doctor_check(oar_runtime: Mapping[str, object]) -> dict[str, object]:
@@ -832,7 +840,9 @@ def _oar_runtime_doctor_check(oar_runtime: Mapping[str, object]) -> dict[str, ob
         )
     else:
         parts: list[str] = []
-        min_node = str(oar_runtime.get("minimum_node_version") or "24.21.0")
+        from .control_plane.runtime.node_probe import MINIMUM_NODE_VERSION_TEXT
+
+        min_node = str(oar_runtime.get("minimum_node_version") or MINIMUM_NODE_VERSION_TEXT)
         if oar_runtime.get("node_status") != "ready":
             detected = oar_runtime.get("detected_node_version")
             if detected:
@@ -841,6 +851,9 @@ def _oar_runtime_doctor_check(oar_runtime: Mapping[str, object]) -> dict[str, ob
                 parts.append(f"node {oar_runtime.get('node_status')} (requires >={min_node})")
         if not oar_runtime.get("oar_package_installed"):
             parts.append("@botiverse/oar not installed")
+        legacy_error = oar_runtime.get("legacy_engine_error")
+        if isinstance(legacy_error, str) and legacy_error:
+            parts.append(legacy_error)
         detail = "; ".join(parts) or "unavailable"
     return {
         "id": "oar_runtime",
@@ -1341,8 +1354,7 @@ def collect_doctor(
             "detail": str(typescript_control_plane.get("status")),
         },
     ]
-    if oar_runtime.get("engine_selected"):
-        checks.append(_oar_runtime_doctor_check(oar_runtime))
+    checks.append(_oar_runtime_doctor_check(oar_runtime))
     from .desktop_installation import desktop_installation_status
 
     desktop_installation = desktop_installation_status(release_manifest_source.get("git_commit"))

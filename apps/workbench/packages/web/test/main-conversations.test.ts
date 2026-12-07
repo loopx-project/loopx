@@ -23,10 +23,12 @@ const { LoopSupervisionBar } = await import('../src/components/LoopSupervisionBa
 const { LoopInlineTaskCards } = await import('../src/components/LoopInlineTaskCards.js');
 const {
   classifyLoopTask,
+  cleanCardDisplayText,
   cleanReadableSummary,
   executeLoopSupervision,
   parseLoopSupervisionIntent,
   selectTasksForStandingSupervision,
+  stripInlineMarkdown,
   supervisionActionsForTask,
   useLoopMatterState,
   EMPTY_SCOPED_SUPERVISION_STATE,
@@ -1277,7 +1279,42 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'need' }).length, 0);
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'working' }).length, 0);
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'recent' }).length, 0);
+    assert.equal(emptyRenderer.root.findAllByProps({ 'data-testid': 'sidebar-seg-steward' }).length, 0);
     emptyRenderer.unmount();
+
+    // When onOpenSteward is provided, Steward is promoted into the top segmented control alongside Chat and loop.
+    let stewardOpened = 0;
+    let stewardRenderer!: ReactTestRenderer;
+    await act(async () => {
+      stewardRenderer = create(
+        createElement(Sidebar, {
+          threads: [],
+          sections: [],
+          agents: [],
+          selectedId: null,
+          onSelect() {},
+          onNew() {},
+          onNewMain() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+          onOpenSteward() { stewardOpened += 1; },
+          stewardActive: true,
+          needsYouGoals: new Set(['g1']),
+        }),
+      );
+      await tick();
+    });
+    const seg = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-segment' });
+    assert.ok(String(seg.props.className).includes('sidebar-segment-3'));
+    const stewardSeg = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' });
+    assert.equal(stewardSeg.props['aria-pressed'], true);
+    assert.equal(stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], false);
+    await act(async () => { stewardSeg.props.onClick(); });
+    assert.equal(stewardOpened, 1);
+    stewardRenderer.unmount();
   } finally {
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
     else Reflect.deleteProperty(globalThis, 'window');
@@ -1439,4 +1476,240 @@ test('useLoopMatterState synchronously isolates data on scope switch and drops s
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
     }
   }
+});
+
+test('stripInlineMarkdown and cleanCardDisplayText strip raw Markdown markers while preserving identifiers and protocol filtering', () => {
+  assert.equal(
+    stripInlineMarkdown('[进度] 需要你：请确认 **方案 A** 和 `thread_id` 是否合入？'),
+    '请确认 方案 A 和 thread_id 是否合入？',
+  );
+  assert.equal(
+    cleanCardDisplayText('### 请检查 [PR #1024](https://example.com) 的 ~~旧逻辑~~ 与 ``npm test``'),
+    '请检查 PR #1024 的 旧逻辑 与 npm test',
+  );
+  assert.equal(stripInlineMarkdown('保留 snake_case_name 和 2 * 3 = 6'), '保留 snake_case_name 和 2 * 3 = 6');
+  assert.equal(cleanReadableSummary('已完成 **支付接口** `v2` 核验'), '已完成 支付接口 v2 核验');
+  assert.equal(cleanReadableSummary('<closeout status="done">**ok**</closeout>'), null);
+});
+
+test('filterMainDockApprovalCards excludes self-thread live prompts while preserving child cards and self supervision alerts', () => {
+  const snapshot = emptySurface({
+    inlineCards: [
+      {
+        id: 'ftq:main:t1',
+        kind: 'free_text_question',
+        threadId: 'th-main',
+        threadTitle: 'Main Goal',
+        turnId: 't1',
+        question: '[进度] 需要你：确认 **A**？',
+        options: [],
+        verbatimVerified: true,
+        detectedAt: '2026-12-06T08:00:00Z',
+      },
+      {
+        id: 'approval:self-ap',
+        kind: 'thread_approval',
+        approvalId: 'self-ap',
+        threadId: 'th-main',
+        threadTitle: 'Main Goal',
+        title: 'Run self cmd',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+      {
+        id: 'input:self-in',
+        kind: 'thread_input',
+        inputId: 'self-in',
+        threadId: 'th-main',
+        threadTitle: 'Main Goal',
+        inputKind: 'question',
+        title: 'Self input',
+        questions: [],
+      },
+      {
+        id: 'alert:main:t1',
+        kind: 'supervision_alert',
+        alertKind: 'no_progress',
+        threadId: 'th-main',
+        threadTitle: 'Main Goal',
+        turnId: 't1',
+        summary: '工具 `bash` 重复调用 5 次',
+        detail: null,
+        retryCount: 0,
+        detectedAt: '2026-12-06T08:00:00Z',
+      },
+      {
+        id: 'ftq:child:t2',
+        kind: 'free_text_question',
+        threadId: 'child-1',
+        threadTitle: 'Child Worker',
+        turnId: 't2',
+        question: '确认 **分支**？',
+        options: [],
+        verbatimVerified: true,
+        detectedAt: '2026-12-06T08:00:00Z',
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    filterMainDockApprovalCards(snapshot, 'th-main').map((c) => c.id),
+    ['alert:main:t1', 'ftq:child:t2'],
+  );
+});
+
+test('MainConversationDock cleans Markdown, collapses panel when opening a child thread, and handles self-thread cards in-place without dead buttons', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const mainThread = makeThread({
+    id: 'th-main',
+    title: 'Goal Main',
+    loopxInfo: { goalId: 'goal-1', goalTitle: 'Goal Main', basis: 'workbench', source: 'launch' },
+  });
+  const childThread = makeThread({ id: 'child-q', title: 'Subagent Worker' });
+  const openedThreads: string[] = [];
+  const focusedTurns: Array<string | null | undefined> = [];
+
+  const childQuestionCard = {
+    id: 'ftq:child-q:turn-9',
+    kind: 'free_text_question' as const,
+    threadId: 'child-q',
+    threadTitle: 'Subagent Worker',
+    turnId: 'turn-9',
+    question: '[进度] 需要你：是否合并 **PR #42** 并运行 `npm test`？',
+    options: [],
+    verbatimVerified: true as const,
+    detectedAt: '2026-12-06T08:00:00Z',
+  };
+  const selfAlertCard = {
+    id: 'alert:th-main:turn-self',
+    kind: 'supervision_alert' as const,
+    alertKind: 'no_progress' as const,
+    threadId: 'th-main',
+    threadTitle: 'Goal Main',
+    turnId: 'turn-self',
+    summary: '工具 **bash** 连续重复调用 `5` 次',
+    detail: '请检查 `scripts/check.sh`',
+    retryCount: 0,
+    detectedAt: '2026-12-06T08:00:00Z',
+  };
+
+  const fakeApi = {
+    demo: false,
+    stewardDismissFreeTextQuestion: async () => ({ ok: true }),
+    stewardDismissAlert: async () => ({ ok: true }),
+  } as unknown as Api;
+
+  const sharedState = {
+    scopeKey: 'th-main:goal-1',
+    surface: emptySurface({ inlineCards: [childQuestionCard, selfAlertCard] }),
+    tasks: [],
+    supervisionStatus: null,
+    globalSupervisionEnabled: false,
+    approvalCards: [childQuestionCard, selfAlertCard],
+    approvalThreadIds: new Set(['child-q', 'th-main']),
+    classifiedTasks: [],
+    activeGrantsByTaskId: new Map<string, StewardSupervisionGrant>(),
+    hasAnyLoopGrant: false,
+    standingIntent: null,
+    eligibleTaskCount: 0,
+    loopRecentEvents: [],
+    supervisionUi: { ...EMPTY_SCOPED_SUPERVISION_STATE },
+    setSupervisionPanelOpen: () => {},
+    runSupervision: async () => null,
+    reloadNow: () => {},
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      createElement(MainConversationDock, {
+        api: fakeApi,
+        token: 'tok',
+        thread: mainThread,
+        goalId: 'goal-1',
+        agents: makeAgents(),
+        threads: [mainThread, childThread],
+        goal: undefined,
+        attention: undefined,
+        refreshTick: 0,
+        sharedState,
+        inlineDecision: true,
+        onOpenThread: (id) => openedThreads.push(id),
+        onFocusCurrentThread: (turnId) => focusedTurns.push(turnId),
+        onChanged: () => {},
+      }),
+    );
+    await tick();
+  });
+
+  // 1. List rows render cleaned plain text without raw `**` or backticks.
+  const rows = renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' });
+  assert.equal(rows.length, 2);
+  const childRowTitle = rows[0]!.findByProps({ className: 'wb-sup-row-title' }).children.join('');
+  assert.equal(childRowTitle, '是否合并 PR #42 并运行 npm test？');
+  const selfRowTitle = rows[1]!.findByProps({ className: 'wb-sup-row-title' }).children.join('');
+  assert.equal(selfRowTitle, '工具 bash 连续重复调用 5 次');
+
+  // 2. Open child question detail card -> click option 1 ("前往处理 ↗") -> collapses panel & calls onOpenThread('child-q').
+  await act(async () => {
+    rows[0]!.props.onClick();
+    await tick();
+  });
+  const detailCard = renderer.root.findByProps({ 'data-testid': 'wb-inline-decision-card' });
+  assert.equal(detailCard.findByProps({ className: 'wb-decision-title' }).children.join(''), '是否合并 PR #42 并运行 npm test？');
+  assert.equal(detailCard.findAllByProps({ 'data-testid': 'wb-decision-open-source' }).length, 1);
+
+  await act(async () => {
+    detailCard.findByProps({ 'data-testid': 'wb-decision-opt-1' }).props.onClick();
+    await tick();
+  });
+  assert.deepEqual(openedThreads, ['child-q']);
+  assert.deepEqual(focusedTurns, []);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-inline-decision-card' }).length, 0, 'card must collapse after opening child thread');
+
+  // 3. Reopen pill -> open child question detail -> click header "打开子会话 ↗" -> collapses panel & calls onOpenThread('child-q').
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-pill-approvals' }).props.onClick();
+    await tick();
+  });
+  await act(async () => {
+    renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' })[0]!.props.onClick();
+    await tick();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-decision-open-source' }).props.onClick();
+    await tick();
+  });
+  assert.deepEqual(openedThreads, ['child-q', 'child-q']);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-inline-decision-card' }).length, 0);
+
+  // 4. Reopen pill -> open self-thread alert detail -> no "打开子会话" button; option 1 closes card & focuses current thread instead of no-op onOpenThread.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-pill-approvals' }).props.onClick();
+    await tick();
+  });
+  await act(async () => {
+    renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' })[1]!.props.onClick();
+    await tick();
+  });
+  const selfDetail = renderer.root.findByProps({ 'data-testid': 'wb-inline-decision-card' });
+  assert.equal(
+    selfDetail.findAllByProps({ 'data-testid': 'wb-decision-open-source' }).length,
+    0,
+    'self-thread card must never render misleading 打开子会话 header button',
+  );
+  const selfOpt1 = selfDetail.findByProps({ 'data-testid': 'wb-decision-opt-1' });
+  const selfOpt1Text = selfOpt1.findAllByType('span').map((s) => s.children.join('')).join(' ');
+  assert.ok(!selfOpt1Text.includes('↗'), 'self-thread primary action must not show external jump arrow');
+  assert.ok(!selfOpt1Text.includes('打开子会话'), 'self-thread primary action must not say 打开子会话');
+
+  await act(async () => {
+    selfOpt1.props.onClick();
+    await tick();
+  });
+  assert.deepEqual(openedThreads, ['child-q', 'child-q'], 'self-thread action must not call no-op onOpenThread');
+  assert.deepEqual(focusedTurns, ['turn-self'], 'self-thread action must focus current thread at the referenced turn');
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-inline-decision-card' }).length, 0, 'self-thread action must collapse card');
+
+  renderer.unmount();
 });

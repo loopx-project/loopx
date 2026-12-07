@@ -47,9 +47,9 @@ Path(sys.argv[1]).write_text(json.dumps(dict(goal_id=goal,display_name='Syntheti
       page.on('pageerror', error => errors.push(error.message));
       page.on('request', request => {if (request.method() === 'POST') writes.push(request.url());});
       await page.goto(`${owner.base}/chat/?goalId=synthetic-cost-study&view=research&research_goal=synthetic-cost-study&statusUrl=%2Fstatus.json`, {waitUntil: 'domcontentloaded'});
+      // Wait for cost data while unrelated requests may still be running.
       const progress = page.locator('.research-progress');
-      const usage = progress.locator('.research-usage');
-      await usage.waitFor({state: 'attached'});
+      await progress.locator('.research-usage').waitFor({state: 'attached'});
       await page.screenshot({path: resolve(outputDir, 'research-turn-costs-overview.png'), animations: 'disabled'});
       await progress.locator('.research-progress-basis > summary').click();
       const costs = progress.locator('.research-turn-costs');
@@ -153,8 +153,7 @@ Path(sys.argv[1]).write_text(json.dumps(dict(goal_id=goal,display_name='Syntheti
       }
       await page.evaluate(() => localStorage.setItem('loopx-pw-locale', 'en'));
       await page.reload({waitUntil: 'domcontentloaded'});
-      await usage.waitFor({state: 'attached'});
-      await progress.locator('.research-progress-basis').waitFor();
+      await progress.locator('.research-usage').waitFor({state: 'attached'});
       if (!await progress.locator('.research-progress-basis').evaluate(element => element.open)) {
         await progress.locator('.research-progress-basis > summary').focus(); await page.keyboard.press('Enter');
       }

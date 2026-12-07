@@ -20,7 +20,7 @@ test('OAR dependencies cannot shadow the existing native Pi on the shipped serve
   try {
     daemon = await startDaemon({
       PATH: `${serverBin}:${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
-      LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'pi', adapter: 'pi', command: ['pi'] }] }),
+      LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'pi', adapter: 'pi', command: ['pi'] }] }),
     });
     const models = await (await api(daemon, '/api/agents/pi/models')).json();
     assert.deepEqual(models.map(model => model.id), ['fake/think', 'fake/plain', 'fake/loose']);
@@ -31,16 +31,16 @@ test('OAR dependencies cannot shadow the existing native Pi on the shipped serve
 
 for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark']) {
   test(`OAR discovery and native ACP chat: ${mobile ? 'phone' : 'desktop'} ${colorScheme}`, { timeout: 90000, skip: !isSupportedOarNodeVersion(process.versions.node) }, async () => {
-    const daemon = await startDaemon({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'grok', adapter: 'grok', command: [fixture] }] }) });
+    const daemon = await startDaemon({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'grok', adapter: 'grok', command: [fixture] }] }) });
     const browser = await launchBrowser();
     const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, isMobile: mobile, hasTouch: mobile, colorScheme });
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const shot = async name => {
-      if (!process.env.LOOCHAT_E2E_SHOTS_DIR) return;
-      mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-      await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `oar-${name}-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`), animations: 'disabled' });
+      if (!process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) return;
+      mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+      await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `oar-${name}-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`), animations: 'disabled' });
     };
     try {
       const supported = await (await api(daemon, '/api/agents/supported')).json();

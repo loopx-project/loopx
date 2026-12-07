@@ -49,7 +49,7 @@ from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
-from ..control_plane.turn_driver.codex_sessions import adopt_codex_session_candidate
+from ..control_plane.turn_driver.codex_sessions import adopt_native_session_candidate
 from .turn_cadence import managed_cadence_start as managed_cadence_start
 from .turn_host_request import bind_codex_role_preview, prepare_turn_host_request
 from .turn_decision import collect_turn_status_payload, current_turn_host_launch_decision
@@ -116,6 +116,7 @@ def execute_turn_run_once(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    recorded_execution_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -133,6 +134,7 @@ def execute_turn_run_once(
             native_session_binding_resolver=native_session_binding_resolver,
             native_task_validator=native_task_validator,
             validator_builder=build_loopx_turn_command_validator,
+            recorded_execution_context=recorded_execution_context,
         )
         role_preview = bind_codex_role_preview(args, payload, project=project,
             runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
@@ -917,6 +919,7 @@ def execute_turn_run_once(
             retry_failed=bool(args.retry_failed_turn),
             resume_existing_turn=(args.host == "generic-cli" or role_preview is not None)
             and bool(getattr(args, "resume_turn_key", None)),
+            explicit_replay=bool(getattr(args, "resume_turn_key", None)),
             task_validator=task_validator,
             settlement_admission=wiring.settlement_admission,
             defer_progress_settlement=wiring.defer_progress_settlement,
@@ -944,8 +947,8 @@ def execute_turn_run_once(
                 operation="turn_external_host_launch",
             ) if raw_argv is not None and goal_admission is not None else None),
             adopt_session_candidate=(partial(
-                adopt_codex_session_candidate, runtime_root, goal_admission=goal_admission,
-            ) if args.host == "codex-cli" else None),
+                adopt_native_session_candidate, runtime_root, goal_admission=goal_admission, host=args.host,
+            ) if args.host in {"codex-cli", "dsh"} else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=wiring.quiet_turn_option,
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),

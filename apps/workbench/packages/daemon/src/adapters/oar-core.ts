@@ -1,34 +1,84 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+/**
+ * Unified OAR session backend abstraction (`OarSessionBackend`) and the direct
+ * Node-to-Node Core OAR Session Host backend (`CoreOarHostBackend`).
+ *
+ * Replaces the previous per-session Python subprocess bridge (`workbench_oar.py`)
+ * with one shared multiplexed TCP connection directly to `session_host_server.ts`.
+ */
+import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import type { SessionOptions } from '@botiverse/oar/browser';
+import { assertOarAbortConfirmed, OarSessionDriver, type OarPromptResult } from './oar-events.js';
+import { OarHostClient, OarHostError } from './oar-host-client.js';
 import { oarSessionObservation } from './oar-status.js';
-import type { Event } from '@botiverse/oar/browser';
-import { JsonRpcPeer } from './jsonrpc.js';
-import { oarImages, oarTurnResult, projectOarEvent } from './oar-events.js';
-import { type AgentSession, type OarSessionObservation, type TurnHooks, type TurnInput } from './types.js';
+import type { AgentSession, OarSessionObservation, TurnHooks, TurnInput, TurnResult } from './types.js';
 
-interface BridgeCommand { python: string; entry: string; env: NodeJS.ProcessEnv }
+export interface CoreOarHostConfig {
+  readonly root: string;
+  readonly hostEntry: string;
+  readonly env: NodeJS.ProcessEnv;
+}
 
 export interface CoreOarSessionTimeouts {
-  openMs?: number;
-  statusMs?: number;
-  cancelMs?: number;
-  closeMs?: number;
-  sigkillGraceMs?: number;
+  readonly openMs?: number;
+  readonly statusMs?: number;
+  readonly cancelMs?: number;
+  readonly closeMs?: number;
+}
+
+export interface OarOpenSessionRequest {
+  readonly runtimeId: string;
+  readonly cwd: string;
+  readonly permissionMode: 'unrestricted_explicit';
+  readonly resume?: string;
+  readonly fork?: SessionOptions['fork'];
+  readonly model?: string;
+  readonly effort?: string;
+  readonly env: Record<string, string | null>;
+  readonly launchArgs?: readonly string[];
+  readonly retainedBytes?: number;
+  readonly executablePath?: string;
+  readonly cursorSdkModule?: string;
+  readonly scriptedTurns?: readonly Record<string, unknown>[];
+}
+
+export interface OarManagedSession extends AgentSession {
+  readonly agentSessionId: string;
+  readonly images: boolean;
+  readonly isClosed?: boolean;
+  onClosed?(listener: () => void): () => void;
+}
+
+export interface OarSessionBackend {
+  readonly owner: 'core' | 'standalone';
+  openSession(params: OarOpenSessionRequest): Promise<OarManagedSession>;
+}
+
+export function assertOarSessionOpen(session: OarManagedSession): void {
+  if (session.isClosed) throw new OarHostError('transport_lost', 'OAR session closed while opening.');
 }
 
 const DEFAULT_OPEN_TIMEOUT_MS = 90_000;
 const DEFAULT_STATUS_TIMEOUT_MS = 10_000;
 const DEFAULT_CANCEL_TIMEOUT_MS = 8_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
-const DEFAULT_SIGKILL_GRACE_MS = 1_500;
-const POST_SIGKILL_SETTLE_MS = 500;
+const ENDED_SESSION_CODES = new Set([
+  'oar_session_not_found',
+  'session_not_found',
+  'session_released',
+  'oar_session_archived',
+  'runtime_exited',
+  'disposed',
+  'exited',
+  'oar_host_unavailable',
+  'transport_lost',
+]);
 
 interface ResolvedTimeouts {
-  openMs: number;
-  statusMs: number;
-  cancelMs: number;
-  closeMs: number;
-  sigkillGraceMs: number;
+  readonly openMs: number;
+  readonly statusMs: number;
+  readonly cancelMs: number;
+  readonly closeMs: number;
 }
 
 function resolveTimeouts(overrides?: CoreOarSessionTimeouts): ResolvedTimeouts {
@@ -37,219 +87,313 @@ function resolveTimeouts(overrides?: CoreOarSessionTimeouts): ResolvedTimeouts {
     statusMs: overrides?.statusMs ?? DEFAULT_STATUS_TIMEOUT_MS,
     cancelMs: overrides?.cancelMs ?? DEFAULT_CANCEL_TIMEOUT_MS,
     closeMs: overrides?.closeMs ?? DEFAULT_CLOSE_TIMEOUT_MS,
-    sigkillGraceMs: overrides?.sigkillGraceMs ?? DEFAULT_SIGKILL_GRACE_MS,
   };
 }
 
-/** Supplied by the Core launcher on the execution machine. A partial deployment must fail closed. */
-export function coreOarBridge(env: NodeJS.ProcessEnv = process.env): BridgeCommand | undefined {
-  const python = env.LOOCHAT_OAR_CORE_PYTHON;
-  const entry = env.LOOCHAT_OAR_CORE_ENTRY;
-  const snapshot = env.LOOCHAT_OAR_CORE_ENV;
-  if (python === undefined && entry === undefined && snapshot === undefined) return undefined;
-  if (!python || !entry || !isAbsolute(python) || !isAbsolute(entry)) {
-    throw new Error('The managed OAR bridge requires absolute Core Python and entry paths.');
+/** Supplied by the Core launcher on the execution machine. Partial or legacy deployments fail closed. */
+export function coreOarHostConfig(env: NodeJS.ProcessEnv = process.env): CoreOarHostConfig | undefined {
+  const root = env.LOOPX_WORKBENCH_OAR_CORE_ROOT ?? env.LOOCHAT_OAR_CORE_ROOT;
+  const hostEntry = env.LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY ?? env.LOOCHAT_OAR_CORE_HOST_ENTRY;
+  const snapshot = env.LOOPX_WORKBENCH_OAR_CORE_ENV ?? env.LOOCHAT_OAR_CORE_ENV;
+  const legacyPython = env.LOOPX_WORKBENCH_OAR_CORE_PYTHON ?? env.LOOCHAT_OAR_CORE_PYTHON;
+  const legacyEntry = env.LOOPX_WORKBENCH_OAR_CORE_ENTRY ?? env.LOOCHAT_OAR_CORE_ENTRY;
+  if (
+    root === undefined &&
+    hostEntry === undefined &&
+    snapshot === undefined &&
+    legacyPython === undefined &&
+    legacyEntry === undefined
+  ) {
+    return undefined;
+  }
+  if (!root || !hostEntry || !isAbsolute(root) || !isAbsolute(hostEntry)) {
+    throw new Error('The managed OAR host requires absolute Core root and session host entry paths.');
   }
   const launchEnv: unknown = JSON.parse(snapshot ?? 'null');
-  if (!launchEnv || typeof launchEnv !== 'object' || Array.isArray(launchEnv) ||
-      Object.values(launchEnv).some(value => typeof value !== 'string')) {
-    throw new Error('The managed OAR bridge requires its Core launch environment.');
+  if (
+    !launchEnv ||
+    typeof launchEnv !== 'object' ||
+    Array.isArray(launchEnv) ||
+    Object.values(launchEnv).some(value => typeof value !== 'string')
+  ) {
+    throw new Error('The managed OAR host requires its Core launch environment.');
   }
-  return { python, entry, env: launchEnv as NodeJS.ProcessEnv };
+  return { root, hostEntry, env: launchEnv as NodeJS.ProcessEnv };
 }
 
 export function configuredOarSessionOwner(env: NodeJS.ProcessEnv = process.env): 'core' | 'standalone' {
-  return coreOarBridge(env) ? 'core' : 'standalone';
+  return coreOarHostConfig(env) ? 'core' : 'standalone';
 }
 
-async function withDeadline<T>(result: Promise<T>, milliseconds: number, label: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([result, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`OAR bridge timed out during ${label}.`)), milliseconds);
-      timer.unref();
-    })]);
-  } finally {
-    clearTimeout(timer);
+const sharedClients = new Map<string, OarHostClient>();
+
+function configCacheKey(config: CoreOarHostConfig): string {
+  const sortedEnv = Object.entries(config.env)
+    .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return JSON.stringify([config.root, config.hostEntry, sortedEnv]);
+}
+
+export function sharedCoreOarHostClient(config: CoreOarHostConfig): OarHostClient {
+  const key = configCacheKey(config);
+  let client = sharedClients.get(key);
+  if (!client) {
+    client = new OarHostClient({
+      sourceRoot: config.root,
+      hostEntry: config.hostEntry,
+      hostEnv: config.env,
+    });
+    sharedClients.set(key, client);
   }
+  return client;
 }
 
-function childGone(child: ChildProcessWithoutNullStreams, exited: () => boolean): boolean {
-  return exited() || child.exitCode !== null || child.signalCode !== null || child.pid === undefined;
+export function closeSharedCoreOarHostClients(): void {
+  for (const client of sharedClients.values()) {
+    client.closeTransport();
+  }
+  sharedClients.clear();
 }
 
-function terminateBridge(
-  peer: JsonRpcPeer,
-  child: ChildProcessWithoutNullStreams,
-  exited: () => boolean,
-  sigkillGraceMs: number,
-): Promise<void> {
-  try { child.stdin.end(); } catch { /* bridge stdin may already be closed */ }
-  peer.close();
-  if (childGone(child, exited)) return Promise.resolve();
-  return new Promise<void>(resolve => {
-    let settled = false;
-    let forceKillTimer: NodeJS.Timeout | undefined;
-    let postKillTimer: NodeJS.Timeout | undefined;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(forceKillTimer);
-      clearTimeout(postKillTimer);
-      child.off('exit', finish);
-      child.off('error', finish);
-      resolve();
-    };
-    child.once('exit', finish);
-    child.once('error', finish);
-    try { child.kill('SIGTERM'); } catch { /* process may have exited concurrently */ }
-    if (childGone(child, exited)) {
-      finish();
-      return;
-    }
-    forceKillTimer = setTimeout(() => {
-      if (!childGone(child, exited)) {
-        try { child.kill('SIGKILL'); } catch { /* process may have exited concurrently */ }
-      }
-      if (childGone(child, exited)) {
-        finish();
-        return;
-      }
-      postKillTimer = setTimeout(finish, POST_SIGKILL_SETTLE_MS);
-      postKillTimer.unref();
-    }, sigkillGraceMs);
-    forceKillTimer.unref();
+function isEndedSessionTelemetry(telemetry: Record<string, unknown>, sessionKey: string): boolean {
+  if (telemetry.session_key !== sessionKey) return false;
+  if (telemetry.exited === true) return true;
+  const status = telemetry.status;
+  if (typeof status === 'string') {
+    return status === 'closed' || status === 'released' || status === 'exited';
+  }
+  if (status && typeof status === 'object' && !Array.isArray(status)) {
+    const record = status as Record<string, unknown>;
+    return (
+      record.released === true ||
+      record.kind === 'closed' ||
+      record.kind === 'released' ||
+      record.kind === 'exited'
+    );
+  }
+  return false;
+}
+
+function projectHostTelemetryStatus(
+  telemetry: Record<string, unknown>,
+  sessionKey: string,
+): OarSessionObservation | null {
+  if (telemetry.session_key !== sessionKey) {
+    throw new Error('OAR session telemetry did not match the bound session.');
+  }
+  if (isEndedSessionTelemetry(telemetry, sessionKey)) return null;
+  const status = telemetry.status;
+  if (!status || typeof status !== 'object' || Array.isArray(status)) {
+    throw new Error('OAR session status unavailable.');
+  }
+  const statusRecord = status as Record<string, unknown>;
+  const lastOutcome =
+    statusRecord.lastTurnOutcome && typeof statusRecord.lastTurnOutcome === 'object'
+      ? (statusRecord.lastTurnOutcome as Record<string, unknown>).kind
+      : undefined;
+  const contextUsage =
+    telemetry.context_usage && typeof telemetry.context_usage === 'object'
+      ? (telemetry.context_usage as Record<string, unknown>)
+      : undefined;
+  const persistence =
+    telemetry.persistence && typeof telemetry.persistence === 'object'
+      ? (telemetry.persistence as Record<string, unknown>)
+      : undefined;
+  return oarSessionObservation({
+    kind: statusRecord.kind,
+    phase: statusRecord.kind === 'running' ? statusRecord.phase : undefined,
+    last_outcome: statusRecord.kind === 'idle' ? lastOutcome : undefined,
+    context_percent: contextUsage?.percent,
+    model: telemetry.model,
+    effort: telemetry.effort,
+    persistence_degraded: persistence?.degraded === true ? true : undefined,
+    failed_record_count: persistence?.degraded === true ? persistence.failed_record_count : undefined,
   });
 }
 
-/** This pipe carries one session's requests. Core alone owns the native session and its grant. */
-class CoreOarSession implements AgentSession {
-  private active?: { hooks: TurnHooks; toolText: Map<string, string> };
-  private closing?: Promise<void>;
-  private closed = false;
-  private readonly closeListeners = new Set<() => void>();
+export class CoreOarSession implements OarManagedSession {
+  private activeTurnId?: string;
+  private readonly driver: OarSessionDriver;
+  private readonly unsubscribeDisconnect: () => void;
+
   constructor(
+    private readonly client: OarHostClient,
+    private readonly connectionToken: symbol,
+    private readonly sessionKey: string,
     readonly agentSessionId: string,
     readonly images: boolean,
-    private readonly peer: JsonRpcPeer,
-    private readonly child: ChildProcessWithoutNullStreams,
-    private readonly exited: () => boolean,
     private readonly timeouts: ResolvedTimeouts,
-  ) {}
+  ) {
+    this.driver = new OarSessionDriver(agentSessionId, () => client.activeConnectionToken !== connectionToken);
+    this.unsubscribeDisconnect = client.onConnectionLost(connectionToken, () => this.driver.markClosed());
+  }
 
   get isClosed(): boolean {
-    return this.closed || this.peer.isClosed || childGone(this.child, this.exited);
+    return this.driver.isClosed;
   }
 
   onClosed(listener: () => void): () => void {
-    if (this.isClosed) {
-      this.handleBridgeClosed();
-      try { listener(); } catch { /* listener failure must not break cleanup */ }
-      return () => {};
-    }
-    this.closeListeners.add(listener);
-    return () => { this.closeListeners.delete(listener); };
+    return this.driver.onClosed(listener);
   }
 
-  handleBridgeClosed(): void {
-    if (this.closed) return;
-    this.closed = true;
-    const listeners = [...this.closeListeners];
-    this.closeListeners.clear();
-    for (const listener of listeners) {
-      try { listener(); } catch { /* listener failure must not break cleanup */ }
-    }
-  }
-
-  event(value: unknown) {
-    if (!this.active || !value || typeof value !== 'object' || !('kind' in value)) return;
-    projectOarEvent(value as Event, this.active.hooks, this.agentSessionId, this.active.toolText);
-  }
-
-  async prompt(input: TurnInput, hooks: TurnHooks) {
-    if (this.isClosed || this.closing || this.active) {
-      throw new Error('OAR session is closed, closing, or already has an active turn.');
-    }
-    const images = oarImages(input);
-    this.active = { hooks, toolText: new Map() };
-    try {
-      const run = await this.peer.request('prompt', { input: input.text, images });
-      if (run?.native_session_id !== this.agentSessionId) throw new Error('OAR prompt returned a different native session.');
-      return oarTurnResult(run);
-    } finally { this.active = undefined; }
+  prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
+    return this.driver.runTurn(input, hooks, async (images, projector, beforeSend) => {
+      const turnId = `oar-turn-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+      this.activeTurnId = turnId;
+      try {
+        const { result } = await this.client.request(
+          'oar.prompt_stream',
+          { sessionKey: this.sessionKey, input: input.text, images, turn_id: turnId },
+          {
+            existingHostOnly: true,
+            expectedConnection: this.connectionToken,
+            beforeSend,
+            onEvent: value => projector.project(value),
+          },
+        );
+        if (result.native_session_id !== this.agentSessionId) {
+          throw new Error('OAR prompt returned a different native session.');
+        }
+        return result as unknown as OarPromptResult;
+      } finally {
+        this.activeTurnId = undefined;
+      }
+    });
   }
 
   async oarStatus(): Promise<OarSessionObservation | null> {
-    if (this.isClosed || this.closing) return null;
-    const value = await withDeadline(this.peer.request('status', {}), this.timeouts.statusMs, 'status');
-    if (value === null) return null;
-    return oarSessionObservation(value);
+    if (this.isClosed || this.driver.isClosing) return null;
+    try {
+      const { result } = await this.client.request(
+        'oar.session_telemetry',
+        { session_key: this.sessionKey, status_only: true },
+        {
+          timeoutMs: this.timeouts.statusMs,
+          existingHostOnly: true,
+          expectedConnection: this.connectionToken,
+        },
+      );
+      return projectHostTelemetryStatus(result, this.sessionKey);
+    } catch (error) {
+      if (error instanceof OarHostError && ENDED_SESSION_CODES.has(error.code)) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   async cancel(): Promise<void> {
-    const result = await withDeadline(this.peer.request('abort', {}), this.timeouts.cancelMs, 'abort');
-    const outcome = result?.outcome;
-    if (outcome?.kind === 'rejected' && outcome.code === 'no_active_turn') return;
-    if (outcome?.kind !== 'accepted') throw new Error(outcome?.reason ?? 'OAR could not confirm cancellation.');
+    const turnId = this.activeTurnId;
+    if (!turnId || this.driver.cancelBeforeDispatch() || this.isClosed) return;
+    const { result } = await this.client.request(
+      'oar.abort',
+      { session_key: this.sessionKey, expected_turn_id: turnId },
+      {
+        timeoutMs: this.timeouts.cancelMs,
+        existingHostOnly: true,
+        expectedConnection: this.connectionToken,
+      },
+    );
+    assertOarAbortConfirmed(result.outcome);
   }
 
   close(): Promise<void> {
-    return this.closing ??= (async () => {
+    return this.driver.closeOnce(async () => {
       try {
         if (!this.isClosed) {
-          await withDeadline(this.peer.request('close', {}), this.timeouts.closeMs, 'close');
+          await this.client.request(
+            'oar.close_session',
+            { session_key: this.sessionKey },
+            {
+              timeoutMs: this.timeouts.closeMs,
+              existingHostOnly: true,
+              expectedConnection: this.connectionToken,
+            },
+          );
         }
       } catch {
-        // The bridge may have already exited or stalled; forced termination below cleans it up.
+        // Host or socket may already be gone; never restart the host during close.
       } finally {
-        await terminateBridge(this.peer, this.child, this.exited, this.timeouts.sigkillGraceMs);
-        this.handleBridgeClosed();
+        this.unsubscribeDisconnect();
       }
-    })();
+    });
+  }
+}
+
+export class CoreOarHostBackend implements OarSessionBackend {
+  readonly owner = 'core' as const;
+  private readonly timeouts: ResolvedTimeouts;
+
+  constructor(
+    private readonly client: OarHostClient,
+    timeouts?: CoreOarSessionTimeouts,
+  ) {
+    this.timeouts = resolveTimeouts(timeouts);
+  }
+
+  private closeLeakedSession(sessionKey: string, connectionToken: symbol): Promise<void> {
+    return this.client
+      .request(
+        'oar.close_session',
+        { session_key: sessionKey },
+        {
+          timeoutMs: this.timeouts.closeMs,
+          existingHostOnly: true,
+          expectedConnection: connectionToken,
+        },
+      )
+      .then(() => undefined, () => undefined);
+  }
+
+  async openSession(params: OarOpenSessionRequest): Promise<CoreOarSession> {
+    const rawParams = params as unknown as Record<string, unknown>;
+    if ('sessionKey' in rawParams || 'session_key' in rawParams) {
+      throw new Error('Workbench cannot bind a foreign OAR session handle.');
+    }
+    const wireParams: Record<string, unknown> = {
+      ...rawParams,
+      workbenchEnvironment: true,
+    };
+    const { result, connectionToken } = await this.client.request('oar.open_session', wireParams, {
+      timeoutMs: this.timeouts.openMs,
+      onLateResult: (lateResult, lateToken) => {
+        const leakedKey = typeof lateResult.session_key === 'string' ? lateResult.session_key.trim() : '';
+        if (!leakedKey) return;
+        void this.closeLeakedSession(leakedKey, lateToken);
+      },
+    });
+    const rawSessionKey = typeof result.session_key === 'string' ? result.session_key : '';
+    const sessionKey = rawSessionKey.trim();
+    const nativeSessionId = typeof result.native_session_id === 'string' ? result.native_session_id.trim() : '';
+    const capabilities =
+      result.capabilities && typeof result.capabilities === 'object'
+        ? (result.capabilities as Record<string, unknown>)
+        : {};
+    const expectedResume = params.resume?.trim();
+    const unexpectedIdentity = expectedResume
+      && (params.fork ? nativeSessionId === expectedResume : nativeSessionId !== expectedResume);
+    if (!sessionKey || !nativeSessionId || unexpectedIdentity) {
+      if (rawSessionKey) await this.closeLeakedSession(rawSessionKey, connectionToken);
+      throw new Error('OAR did not confirm the expected native session.');
+    }
+    const session = new CoreOarSession(
+      this.client,
+      connectionToken,
+      sessionKey,
+      nativeSessionId,
+      capabilities.images === true,
+      this.timeouts,
+    );
+    assertOarSessionOpen(session);
+    return session;
   }
 }
 
 export async function openCoreOarSession(
-  command: BridgeCommand,
-  params: { resume?: string } & Record<string, unknown>,
+  config: CoreOarHostConfig,
+  params: OarOpenSessionRequest,
   timeouts?: CoreOarSessionTimeouts,
-) {
-  const resolvedTimeouts = resolveTimeouts(timeouts);
-  const child = spawn(command.python, ['-I', command.entry], { stdio: 'pipe', env: command.env });
-  let childExited = false;
-  let bridgeClosed = false;
-  let session: CoreOarSession | undefined;
-  const markBridgeClosed = () => {
-    bridgeClosed = true;
-    session?.handleBridgeClosed();
-  };
-  child.once('exit', () => {
-    childExited = true;
-    markBridgeClosed();
-  });
-  child.once('error', () => {
-    childExited = true;
-    markBridgeClosed();
-  });
-  const peer = new JsonRpcPeer(child, {
-    onNotification(method, value) { if (method === 'event') session?.event(value); },
-    onRequest() { return undefined; },
-    onClosed() { markBridgeClosed(); },
-  }, 'Workbench OAR bridge');
-  try {
-    const opened = await withDeadline(peer.request('open', params), resolvedTimeouts.openMs, 'open');
-    const id = opened?.native_session_id;
-    if (typeof id !== 'string' || !id || (params.resume && params.resume !== id)) {
-      throw new Error('OAR did not confirm the expected native session.');
-    }
-    session = new CoreOarSession(id, opened.capabilities?.images === true, peer, child, () => childExited, resolvedTimeouts);
-    if (bridgeClosed || peer.isClosed || childGone(child, () => childExited)) {
-      session.handleBridgeClosed();
-    }
-    return session;
-  } catch (error) {
-    // End stdin, close the JSON-RPC peer, and SIGTERM/SIGKILL the bridge so failed or timed-out opens never leak.
-    await terminateBridge(peer, child, () => childExited, resolvedTimeouts.sigkillGraceMs);
-    throw error;
-  }
+): Promise<CoreOarSession> {
+  const backend = new CoreOarHostBackend(sharedCoreOarHostClient(config), timeouts);
+  return backend.openSession(params);
 }

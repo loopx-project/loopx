@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 from .dsh import STEWARD_SEGMENT_ENV, managed_dsh_chat_binding
-from ..hosts.oar_client import oar_execution_engine_selected
 from ..control_plane.operator_provider import operator_provider_environ
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..hosts.kiro_cli import (
@@ -89,7 +88,6 @@ def managed_host_capability(runtime_root: Path | None = None, *, verify_installa
     """
     environ = operator_provider_environ(runtime_root)
     binding = managed_dsh_chat_binding(environ, verify_installation=verify_installation)
-    uses_oar = oar_execution_engine_selected(environ)
     profile = binding.get("execution_profile") or {}
     return {
         "agent_id": MANAGED_TURN_HOST,
@@ -97,9 +95,9 @@ def managed_host_capability(runtime_root: Path | None = None, *, verify_installa
         "adapter_kind": "deepseek_harness_segment",
         "available": binding.get("available") is True,
         "unavailable_reason": binding.get("unavailable_reason"),
-        "streaming": uses_oar,
+        "streaming": True,
         "resume": True,
-        "interrupt": uses_oar,
+        "interrupt": True,
         "tool_calls": False,
         "trust_scope": "read_only",
         # The channel pins this for its own segments; naming it here keeps the

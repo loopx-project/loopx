@@ -355,6 +355,22 @@ test("custom steward signal monitors admit model-free probes while excluding loc
   assert.equal(unavailable.observation_incomplete, true);
   assert.equal(unavailable.material_change, false);
   assert.equal(unavailable.result_hash, first.result_hash);
+  for (const items of [undefined, null, {}]) {
+    const invalid = observeStewardSignalMonitor({
+      repository_snapshot: {status: "ok", repository: "acme/widgets", items},
+      previous_hash: first.result_hash,
+    });
+    assert.equal(invalid.observation_incomplete, true);
+    assert.equal(invalid.material_change, false);
+    assert.equal(invalid.result_hash, first.result_hash);
+  }
+
+  const empty = observeStewardSignalMonitor({
+    repository_snapshot: {status: "ok", repository: "acme/widgets", items: []},
+    previous_hash: first.result_hash,
+  });
+  assert.equal(empty.observation_incomplete, false);
+  assert.equal(empty.material_change, true);
 });
 
 test("observeStewardNativeExecutor admits qualified codex-to-antigravity fallback while rejecting unallocated antigravity", () => {

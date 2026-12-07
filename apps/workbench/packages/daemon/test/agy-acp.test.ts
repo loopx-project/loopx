@@ -6,9 +6,27 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AgyAdapter, cloneAgySession } from '../src/adapters/agy.js';
+import { HttpError } from '../src/errors.js';
 import { sessionStoreKey, type TurnHooks } from '../src/adapters/types.js';
 import type { EmittedEvent } from '../src/events.js';
 const fixture = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
+
+test('agy model lookup distinguishes a missing CLI and recovers when the binary appears', { skip: process.platform === 'win32' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-missing-cli-'));
+  try {
+    const bin = join(root, 'agy');
+    const adapter = new AgyAdapter([bin, fixture]);
+    assert.equal(await adapter.available(), false);
+    assert.deepEqual(adapter.capabilities.cliInstall, { name: 'agy', configuredExecutable: bin });
+    await assert.rejects(adapter.models(),
+      error => error instanceof HttpError && error.status === 409 && error.details?.code === 'agent_cli_missing');
+    symlinkSync(process.execPath, bin, 'file');
+    assert.equal(await adapter.available(), true);
+    assert.ok((await adapter.models(true)).some(model => model.id === 'fast'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('agy ACP: settings and compact stay in one process, queries do not enter the conversation, old IDs resume', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'agy-acp-'));
@@ -65,7 +83,7 @@ test('agy ACP: settings and compact stay in one process, queries do not enter th
 
 test('agy ACP: autonomous background turns without cost settle once quiet, but never while a tool is running', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'agy-bg-'));
-  const adapter = new AgyAdapter([process.execPath, fixture], { LOOCHAT_ACP_BACKGROUND_IDLE_MS: '60' });
+  const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS: '60' });
   const events: EmittedEvent[] = [];
   const bgEvents: EmittedEvent[] = [];
   const started: string[] = [];
@@ -131,7 +149,7 @@ test('agy fork: clones SQLite DB (WAL + protobuf BLOB UUIDs), brain and annotati
     const metaBlob = Buffer.concat([Buffer.from([0x0a, 0x24]), Buffer.from(srcId, 'utf8'), Buffer.from([0x12, 0x24]), Buffer.from(srcTraj, 'utf8')]);
     const payloadBlob = Buffer.from(`prefix-${srcId}-mid-${srcTraj}-suffix`, 'utf8');
     db.prepare('INSERT INTO steps VALUES (0, ?, ?)').run(metaBlob, payloadBlob);
-    const adapter = new AgyAdapter([process.execPath, fixture], { LOOCHAT_AGY_HOME: agyHome });
+    const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_AGY_HOME: agyHome });
     assert.equal(adapter.capabilities.fork, true);
     assert.equal(adapter.capabilities.forkInto, true);
     assert.equal(adapter.capabilities.forkAt, false);
@@ -360,7 +378,7 @@ test('agy history & stores: lists CLI and Desktop App sessions, replays transcri
     assert.equal(adapter.capabilities.history, true);
     assert.notEqual(
       sessionStoreKey({ adapter: 'agy', env: { HOME: home } }),
-      sessionStoreKey({ adapter: 'agy', env: { LOOCHAT_AGY_HOME: cliStore } }),
+      sessionStoreKey({ adapter: 'agy', env: { LOOPX_WORKBENCH_AGY_HOME: cliStore } }),
     );
 
     const listed = await adapter.listSessions();
@@ -373,8 +391,8 @@ test('agy history & stores: lists CLI and Desktop App sessions, replays transcri
     assert.equal((await adapter.getSession(appConv))?.cwd, projB);
     assert.equal(await adapter.getSession(childConv), null);
 
-    // Explicit LOOCHAT_AGY_HOME isolates strictly to that store and ignores ~/.gemini/antigravity.
-    const isolated = new AgyAdapter([process.execPath, fixture], { HOME: home, LOOCHAT_AGY_HOME: cliStore });
+    // Explicit LOOPX_WORKBENCH_AGY_HOME isolates strictly to that store and ignores ~/.gemini/antigravity.
+    const isolated = new AgyAdapter([process.execPath, fixture], { HOME: home, LOOPX_WORKBENCH_AGY_HOME: cliStore });
     assert.deepEqual((await isolated.listSessions()).map((s) => s.id), [sharedConv, cliConv]);
 
     const loc = await adapter.sessionLocation(appConv, projB);

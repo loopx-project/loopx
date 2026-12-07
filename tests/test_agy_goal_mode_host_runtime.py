@@ -892,6 +892,32 @@ def _make_release_snapshot(release_dir: Path, repo_root: Path) -> None:
         pkg_dir / "hosts",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    package_json_src = repo_root / "package.json"
+    if package_json_src.exists() and not (release_dir / "package.json").exists():
+        (release_dir / "package.json").symlink_to(package_json_src)
+    node_modules_src = repo_root / "node_modules"
+    oar_manifest_src = node_modules_src / "@botiverse" / "oar" / "package.json"
+    node_modules_dst = release_dir / "node_modules"
+    if oar_manifest_src.is_file():
+        if not node_modules_dst.exists():
+            node_modules_dst.symlink_to(node_modules_src, target_is_directory=True)
+    elif not node_modules_dst.exists():
+        # Fresh worktrees or checkouts without `npm ci` lack node_modules/@botiverse/oar;
+        # seed the release snapshot manifest so `loopx doctor` inside rollback tests stays self-contained.
+        oar_version = "0.0.0"
+        if package_json_src.is_file():
+            try:
+                deps = json.loads(package_json_src.read_text(encoding="utf-8")).get("dependencies", {})
+                if isinstance(deps, dict) and isinstance(deps.get("@botiverse/oar"), str):
+                    oar_version = deps["@botiverse/oar"].lstrip("^~>=< ") or oar_version
+            except (OSError, json.JSONDecodeError):
+                pass
+        oar_manifest_dst = node_modules_dst / "@botiverse" / "oar" / "package.json"
+        oar_manifest_dst.parent.mkdir(parents=True, exist_ok=True)
+        oar_manifest_dst.write_text(
+            json.dumps({"name": "@botiverse/oar", "version": oar_version}) + "\n",
+            encoding="utf-8",
+        )
 
 
 def test_release_snapshot_hooks_and_launchd_survive_upgrades_without_site_packages_loopx(

@@ -4,10 +4,11 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "scripts": {
+    "stage:node": "python3 ../../../scripts/desktop_node_sidecar.py",
     "prebuild": "python3 ../../../scripts/desktop_runtime_bundle.py",
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "node scripts/build.cjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.11.4"

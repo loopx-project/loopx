@@ -17,7 +17,7 @@ before(async () => {
   // and an extra `agy2` shim on PATH for discovery.
   daemon = await startDaemon({
     FAKE_PI_MESSAGES_FILE: (messagesFile = join(mkdtempSync(join(tmpdir(), 'loochat-e2e-msgs-')), 'messages.json')),
-    LOOCHAT_E2E_DISCOVER_AGY2: '1',
+    LOOPX_WORKBENCH_E2E_DISCOVER_AGY2: '1',
   }, { agents: [
         { id: 'claude', adapter: 'claude', command: ['fake-claude'] },
         { id: 'pi', adapter: 'pi', command: ['fake-pi'] },

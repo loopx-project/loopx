@@ -1089,25 +1089,38 @@ export function Sidebar({
         {down && <p className="group-empty top">{t('sidebar.hostDown')}</p>}
         {!down && !search.trim() && (
           <div className="sidebar-surface-controls">
-            <div className="sidebar-segment" role="group" aria-label={t('sidebar.kindFilter.label')} data-testid="sidebar-segment">
+            <div className={`sidebar-segment${onOpenSteward ? ' sidebar-segment-3' : ''}`} role="group" aria-label={t('sidebar.kindFilter.label')} data-testid="sidebar-segment">
               <button
                 type="button"
-                className={`sidebar-seg-btn${kindFilter !== 'main' ? ' active' : ''}`}
+                className={`sidebar-seg-btn${!stewardActive && kindFilter !== 'main' ? ' active' : ''}`}
                 data-testid="sidebar-seg-chat"
-                aria-pressed={kindFilter !== 'main'}
+                aria-pressed={!stewardActive && kindFilter !== 'main'}
                 onClick={() => chooseKindFilter('all')}
               >
                 <span>{t('sidebar.modeChat')}</span>
               </button>
               <button
                 type="button"
-                className={`sidebar-seg-btn${kindFilter === 'main' ? ' active' : ''}`}
+                className={`sidebar-seg-btn${!stewardActive && kindFilter === 'main' ? ' active' : ''}`}
                 data-testid="sidebar-seg-loop"
-                aria-pressed={kindFilter === 'main'}
+                aria-pressed={!stewardActive && kindFilter === 'main'}
                 onClick={() => chooseKindFilter(kindFilter === 'main' ? 'all' : 'main')}
               >
                 <span>{t('sidebar.modeLoop')}</span>
               </button>
+              {onOpenSteward && (
+                <button
+                  type="button"
+                  className={`sidebar-seg-btn${stewardActive ? ' active' : ''}`}
+                  data-testid="sidebar-seg-steward"
+                  aria-pressed={Boolean(stewardActive)}
+                  title={t('sidebar.steward')}
+                  onClick={onOpenSteward}
+                >
+                  {needsYouGoals && needsYouGoals.size > 0 && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
+                  <span>{t('sidebar.modeSteward')}</span>
+                </button>
+              )}
             </div>
             {workspaceChips.length >= 2 && (
               <div className="sidebar-ws-block" role="group" aria-label={t('sidebar.workspaces')}>
