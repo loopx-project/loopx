@@ -26,7 +26,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     config = json.loads(registry.read_text())
     goal = config["goals"][0]
     goal.update(status="active", explore_graph={"enabled": True})
-    goal["quota"]["allowed_slots"] = 34
+    goal["quota"]["allowed_slots"] = 38
     goal.setdefault("execution_profile", {})["yardstick_enabled"] = True
     manifest = project / goal["state_file"]
     manifest.write_text(manifest.read_text().replace("status: active-read-only", "status: active", 1))
@@ -257,7 +257,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         digest = sha256(candidate.read_bytes()).hexdigest()
         result = f"result:{result_name or turn}"
         source_ref = f"check:{turn}"
-        report_bytes = json.dumps([source_ref, digest, samples, peak, replay.returncode]).encode()
+        report_bytes = json.dumps([digest, samples, peak, replay.returncode]).encode()
         execution = dict(schema_version="explore_execution_observation_v0", input_revision="batch-v2",
             candidate_sha256=digest, planned_method_id="method:replay", executed_method_id="method:batch",
             change_reason="Read peak RSS from the batch.", elapsed_seconds=None, limit_seconds=None,
@@ -481,6 +481,33 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert expanded["comparison_candidate_ref"] == leader and expanded["next_probe_candidate"] == next_probe
     assert expanded["rejected_candidate"] == excluded and "labeled_comparison_points" not in expanded
     assert "candidate_labels" not in expanded
+
+    [measured_question] = view["todo_meta_goals"]
+    save("retained-leader-review", packet,
+         dict(todo_id=todo, previous_decision_ref=measured_question["decision_ref"]))
+    cli("configure-goal", "--goal-id", g, "--no-execution-yardstick-enabled",
+        "--execution-replan-after-turns", "6", "--execute")
+    independent = verified("independent-same-report", measured_question["question_ref"], [90, 93],
+                           build="current-build", result_name="current-build")
+    original_source = current_proof["execution_observation"]["verification_evidence"]["source"]
+    independent_source = independent["execution_observation"]["verification_evidence"]["source"]
+    assert independent_source["ref"] != original_source["ref"]
+    assert independent_source["sha256"] == original_source["sha256"]
+    current = detail()["latest_verification"]
+    assert current["verification_result"]["value"] == 93
+
+    guard = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", "same-report-opening")
+    assert guard["effective_action"] == "normal_run"
+    _, read = opening("same-report-opening", guard)
+    check_latest(guard, read["content"], ("independent-same-report", 93, "current-build"))
+    work("same-report-opening", {"evidence_refs": ["check:independent-opening"]})
+
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
+    packet, view, _ = review("resolve-independent-retest")
+    [measured_question] = view["todo_meta_goals"]
+    save("resolve-independent-retest", packet, dict(todo_id=todo, previous_decision_ref=measured_question["decision_ref"],
+        evidence_refs=[current["evidence_ref"]], resolution="The independent retest meets the original memory limit."))
+    assert detail()["meta_goal"]["resolution"] == "The independent retest meets the original memory limit."
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

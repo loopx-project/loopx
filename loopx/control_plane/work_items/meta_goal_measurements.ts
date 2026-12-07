@@ -105,9 +105,9 @@ export function settledMetaGoalVerificationEvidence(
     if (!measured) return undefined;
     const {evidence_refs: _supportingRefs, verification_evidence: verification, ...executionIdentity} = execution;
     const {evidence_ref: _resultLabel, ...measurementIdentity} = measured;
-    // The report digest survives extra citations and result aliases. Legacy
-    // observations retain their normalized execution facts as their identity.
-    const sourceIdentity = verification?.source?.sha256 ?? executionIdentity;
+    // Separate retained reports can contain identical bytes. Preserve their
+    // exact source identities when folding result aliases and extra citations.
+    const sourceIdentity = verification?.source ?? executionIdentity;
     return {
       result: {candidate_ref: candidateRef, planned_method_id: execution.planned_method_id,
         executed_method_id: execution.executed_method_id, ...(execution.change_reason ? {change_reason: execution.change_reason} : {}),

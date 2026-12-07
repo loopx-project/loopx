@@ -69,6 +69,9 @@ test("a measured pass uses the declared direction and a result bound to the exec
   const report = {...execution, evidence_refs: ["result:check", source.ref], verification_evidence: {source}};
   const alias = {...report, result_ref: "result:alias", evidence_refs: ["result:alias", source.ref, "check:supplement"]};
   assert.equal(replayKey(alias, {...measured, evidence_ref: "result:alias"}), replayKey(report));
+  const independentSource = {...source, ref: "check:independent-report"};
+  assert.notEqual(replayKey({...report, evidence_refs: ["result:check", independentSource.ref],
+    verification_evidence: {source: independentSource}}), replayKey(report));
   assert.notEqual(replayKey({...report, verification_evidence: {source: {...source, sha256: "2".repeat(64)}}}), replayKey(report));
   assert.notEqual(replayKey(report, {...measured, value: 89}), replayKey(report));
   assert.notEqual(replayKey({...report, exit_code: 2}), replayKey(report));
