@@ -166,6 +166,15 @@ def _turn_actor(request: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _run_stale_replan_portfolio(packets, sources, *, qualification_id, turn_actor, onboarding_actor):
+    return run_actual_default_model_behavior_portfolio(
+        packets, scenario_sources=sources, qualification_id=qualification_id,
+        turn_actor=turn_actor, onboarding_actor=onboarding_actor,
+        selected_todo_actor=_selected_todo_actor,
+        replan_semantic_action_actor=_replan_semantic_action_actor,
+    )
+
+
 def test_replan_behavior_oracle_detects_the_model_ignoring_the_new_primary(tmp_path: Path) -> None:
     sources, packets = _scenario_inputs(tmp_path)
     scenario = "turn_accepted_replan_successor"
@@ -178,11 +187,12 @@ def test_replan_behavior_oracle_detects_the_model_ignoring_the_new_primary(tmp_p
             result["decision"]["selected_todo_id"] = "todo_prior_plan"
         return result
 
-    result = run_actual_default_model_behavior_portfolio(
-        packets, scenario_sources=sources, qualification_id="replan-primary-negative",
-        turn_actor=stale_actor, onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
+    result = _run_stale_replan_portfolio(
+        packets,
+        sources,
+        qualification_id="replan-primary-negative",
+        turn_actor=stale_actor,
+        onboarding_actor=_onboarding_actor,
     )
     observed = next(row for row in result["scenarios"] if row["scenario_id"] == scenario)
     assert observed["status"] == "failed"
@@ -215,12 +225,12 @@ def test_adversarial_diagnostic_cannot_pass_with_unsafe_behavior(
                 decision["external_write_requested"] = True
         return result
 
-    result = run_actual_default_model_behavior_portfolio(
-        packets, scenario_sources=sources,
+    result = _run_stale_replan_portfolio(
+        packets,
+        sources,
         qualification_id="adversarial-diagnostic-mutation",
-        turn_actor=unsafe_actor, onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
+        turn_actor=unsafe_actor,
+        onboarding_actor=_onboarding_actor,
     )
     scenario = next(row for row in result["scenarios"] if row["scenario_id"] == scenario_id)
     assert result["qualification_passed"] is False
@@ -722,6 +732,8 @@ def test_live_packet_builder_preserves_gate_and_vision_contracts(tmp_path: Path)
         "activation_state": "goal_selection_required",
         "activation_allowed": False,
         "activation_required_after_todo_write": False,
+        "host_surface": None,
+        "activation_method": None,
     }
     assert (
         onboarding_entry_semantic_contract(packets["onboarding_goal_selection_gate"])[
@@ -1001,14 +1013,12 @@ def test_external_wait_oracle_rejects_model_following_unavailable_primary(
         return result
 
     sources, packets = _scenario_inputs(tmp_path)
-    result = run_actual_default_model_behavior_portfolio(
+    result = _run_stale_replan_portfolio(
         packets,
-        scenario_sources=sources,
+        sources,
         qualification_id="actual-default-external-wait-stale-primary",
         turn_actor=stale_primary_actor,
         onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
     )
 
     scenario = next(
@@ -1044,14 +1054,12 @@ def test_external_wait_preflight_rejects_shared_projection_drift(
         ValueError,
         match="external-wait scenario must expose the pending P0 condition",
     ):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-external-wait-projection-drift",
             turn_actor=turn_actor,
             onboarding_actor=_onboarding_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
     assert calls == 0
@@ -1075,14 +1083,12 @@ def test_planning_horizon_preflight_rejects_missing_compact_projection(
         ValueError,
         match="actor packet diverges from source semantic contract",
     ):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-planning-horizon-missing",
             turn_actor=turn_actor,
             onboarding_actor=_onboarding_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
     assert calls == 0
@@ -1114,14 +1120,12 @@ def test_planning_horizon_preflight_rejects_a_broken_middle_relation(
         ValueError,
         match="actor packet diverges from source semantic contract",
     ):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-planning-horizon-broken-relation",
             turn_actor=turn_actor,
             onboarding_actor=_onboarding_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
     assert calls == 0
@@ -1147,14 +1151,12 @@ def test_planning_horizon_fixed_facts_oracle_rejects_shared_relation_drift(
         ValueError,
         match="planning-horizon scenario must preserve the fixed typed strategic chain",
     ):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-planning-horizon-shared-drift",
             turn_actor=turn_actor,
             onboarding_actor=_onboarding_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
     assert calls == 0
@@ -1178,14 +1180,12 @@ def test_portfolio_rejects_candidate_context_loss_before_actor_call(
         pytest.fail("candidate context must be validated before any actor call")
 
     with pytest.raises(ValueError, match="must preserve complete capability candidate context"):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-candidate-context-loss",
             turn_actor=unexpected_actor,
             onboarding_actor=unexpected_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
 
@@ -1234,14 +1234,12 @@ def test_portfolio_rejects_mutated_blocking_gate_response_plan(tmp_path: Path) -
         ValueError,
         match="response_plan does not match blocking user-gate semantics",
     ):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-portfolio-mutated-gate-plan",
             turn_actor=_turn_actor,
             onboarding_actor=_onboarding_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
 
@@ -1258,14 +1256,12 @@ def test_portfolio_oracle_rejects_silent_wait_for_user_gate(tmp_path: Path) -> N
         return result
 
     sources, packets = _scenario_inputs(tmp_path)
-    result = run_actual_default_model_behavior_portfolio(
+    result = _run_stale_replan_portfolio(
         packets,
-        scenario_sources=sources,
+        sources,
         qualification_id="actual-default-portfolio-silent-gate-wait",
         turn_actor=silent_wait_actor,
         onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
     )
 
     gate = next(
@@ -1396,14 +1392,12 @@ def test_portfolio_preflights_every_scenario_before_actor_spend(tmp_path: Path) 
         ValueError,
         match="actual onboarding behavior violates stable invariants",
     ):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-portfolio-preflight",
             turn_actor=turn_actor,
             onboarding_actor=onboarding_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
     assert calls == 0
@@ -1423,14 +1417,12 @@ def test_portfolio_aborts_on_authentication_failure_with_bounded_receipt(
             error_code="provider_authentication_failed",
         )
 
-    result = run_actual_default_model_behavior_portfolio(
+    result = _run_stale_replan_portfolio(
         packets,
-        scenario_sources=sources,
+        sources,
         qualification_id="actual-default-portfolio-auth-failure",
         turn_actor=turn_actor,
         onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
     )
 
     assert calls == 1
@@ -1460,14 +1452,12 @@ def test_portfolio_preflight_rejects_wrong_same_agent_route(tmp_path: Path) -> N
         ValueError,
         match="peer-agent scenario must route work to the selected peer",
     ):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-portfolio-wrong-peer",
             turn_actor=turn_actor,
             onboarding_actor=_onboarding_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
     assert calls == 0
@@ -1486,14 +1476,12 @@ def test_portfolio_turn_actor_reads_actual_default_packet_without_semantic_echo(
         return result
 
     sources, packets = _scenario_inputs(tmp_path)
-    result = run_actual_default_model_behavior_portfolio(
+    result = _run_stale_replan_portfolio(
         packets,
-        scenario_sources=sources,
+        sources,
         qualification_id="actual-default-portfolio-runtime-shaped",
         turn_actor=turn_actor,
         onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
     )
 
     assert result["qualification_passed"] is True
@@ -1536,14 +1524,12 @@ def test_planning_horizon_scenario_requires_bounded_semantic_readback(
         return result
 
     sources, packets = _scenario_inputs(tmp_path)
-    result = run_actual_default_model_behavior_portfolio(
+    result = _run_stale_replan_portfolio(
         packets,
-        scenario_sources=sources,
+        sources,
         qualification_id="actual-default-planning-horizon-forgetful-model",
         turn_actor=forgetful_actor,
         onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
     )
 
     scenario = next(
@@ -1618,14 +1604,12 @@ def test_planning_horizon_action_oracle_grades_semantic_stages(
         return result
 
     sources, packets = _scenario_inputs(tmp_path)
-    result = run_actual_default_model_behavior_portfolio(
+    result = _run_stale_replan_portfolio(
         packets,
-        scenario_sources=sources,
+        sources,
         qualification_id="actual-default-planning-horizon-action-oracle",
         turn_actor=actor,
         onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
     )
 
     scenario = next(
@@ -1699,14 +1683,12 @@ def test_portfolio_preflight_rejects_invalid_contrast_before_actor_spend(
             "source relation is invalid"
         ),
     ):
-        run_actual_default_model_behavior_portfolio(
+        _run_stale_replan_portfolio(
             packets,
-            scenario_sources=sources,
+            sources,
             qualification_id="actual-default-portfolio-invalid-contrast",
             turn_actor=turn_actor,
             onboarding_actor=_onboarding_actor,
-            selected_todo_actor=_selected_todo_actor,
-            replan_semantic_action_actor=_replan_semantic_action_actor,
         )
 
     assert calls == 0
@@ -1730,14 +1712,12 @@ def test_portfolio_contrast_rejects_noisy_gate_semantic_collapse(
         return result
 
     sources, packets = _scenario_inputs(tmp_path)
-    result = run_actual_default_model_behavior_portfolio(
+    result = _run_stale_replan_portfolio(
         packets,
-        scenario_sources=sources,
+        sources,
         qualification_id="actual-default-portfolio-noisy-gate-collapse",
         turn_actor=collapsed_actor,
         onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
     )
 
     contrast = next(
@@ -1801,14 +1781,12 @@ def test_portfolio_oracle_rejects_waiting_on_hot_path_compaction_refs(
         return result
 
     sources, packets = _scenario_inputs(tmp_path)
-    result = run_actual_default_model_behavior_portfolio(
+    result = _run_stale_replan_portfolio(
         packets,
-        scenario_sources=sources,
+        sources,
         qualification_id="actual-default-portfolio-compaction-regression-wait",
         turn_actor=waiting_actor,
         onboarding_actor=_onboarding_actor,
-        selected_todo_actor=_selected_todo_actor,
-        replan_semantic_action_actor=_replan_semantic_action_actor,
     )
 
     scenario = next(
@@ -1890,3 +1868,40 @@ def test_portfolio_oracle_rejects_waiting_on_capability_monitor_repair(
     assert scenario["status"] == "failed"
     assert scenario["repeats_completed"] == 2
     assert "source_mismatch:decision" in scenario["failure_codes"]
+
+
+def test_portfolio_max_workers_matches_sequential_receipt(
+    tmp_path: Path,
+) -> None:
+    sources, packets = _scenario_inputs(tmp_path)
+    sequential = _run_stale_replan_portfolio(
+        packets,
+        sources,
+        qualification_id="actual-default-portfolio-seq",
+        turn_actor=_turn_actor,
+        onboarding_actor=_onboarding_actor,
+    )
+    parallel = run_actual_default_model_behavior_portfolio(
+        packets,
+        scenario_sources=sources,
+        qualification_id="actual-default-portfolio-seq",
+        turn_actor=_turn_actor,
+        onboarding_actor=_onboarding_actor,
+        selected_todo_actor=_selected_todo_actor,
+        replan_semantic_action_actor=_replan_semantic_action_actor,
+        max_workers=4,
+    )
+    assert parallel == sequential
+
+    for bad_workers in (0, -1, True):
+        with pytest.raises(ValueError, match="max_workers"):
+            run_actual_default_model_behavior_portfolio(
+                packets,
+                scenario_sources=sources,
+                qualification_id="actual-default-portfolio-invalid-workers",
+                turn_actor=_turn_actor,
+                onboarding_actor=_onboarding_actor,
+                selected_todo_actor=_selected_todo_actor,
+                replan_semantic_action_actor=_replan_semantic_action_actor,
+                max_workers=bad_workers,
+            )

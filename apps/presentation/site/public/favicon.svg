@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
+  <style>
+    .lx-dark { display: none; }
+    @media (prefers-color-scheme: dark) {
+      .lx-light { display: none; }
+      .lx-dark { display: inline; }
+    }
+  </style>
+  <g class="lx-light">
+  <defs>
+    <linearGradient id="lxl-bg" x1="0" y1="0" x2="800" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#eef2ff"/>
+    </linearGradient>
+    <linearGradient id="lxl-loop" x1="148" y1="260" x2="652" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="768" height="768" rx="176" fill="url(#lxl-bg)" stroke="#e0e7ff" stroke-width="12"/>
+  <path d="M 148 400 C 148 250, 320 250, 400 400 C 480 550, 652 550, 652 400 C 652 250, 480 250, 400 400 C 320 550, 148 550, 148 400 Z"
+        fill="none" stroke="url(#lxl-loop)" stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="400" cy="400" r="22" fill="#4338ca"/>
+  <circle cx="212" cy="316" r="15" fill="#0ea5e9"/>
+  <circle cx="588" cy="484" r="15" fill="#7c3aed"/>
+  </g>
+  <g class="lx-dark">
+  <defs>
+    <linearGradient id="lxd-bg" x1="0" y1="0" x2="800" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#151928"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="lxd-loop" x1="148" y1="260" x2="652" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="768" height="768" rx="176" fill="url(#lxd-bg)" stroke="#312e81" stroke-width="12"/>
+  <path d="M 148 400 C 148 250, 320 250, 400 400 C 480 550, 652 550, 652 400 C 652 250, 480 250, 400 400 C 320 550, 148 550, 148 400 Z"
+        fill="none" stroke="url(#lxd-loop)" stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="400" cy="400" r="22" fill="#e0e7ff"/>
+  <circle cx="212" cy="316" r="15" fill="#7dd3fc"/>
+  <circle cx="588" cy="484" r="15" fill="#c4b5fd"/>
+  </g>
+</svg>

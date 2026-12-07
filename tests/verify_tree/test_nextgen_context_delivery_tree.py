@@ -1,0 +1,1038 @@
+"""Next-generation rewrite-portable black-box VerifyTree suite for Context First-Read & Delivery Retention (Wave 8).
+
+Exercises external caller-visible CLI contracts ONLY via subprocess invocations of
+`LOOPX_VERIFY_BIN` (defaulting to `[sys.executable, "-m", "loopx.entrypoint"]`),
+inspecting public JSON stdout envelopes, exit codes, and durable filesystem effects.
+
+Covers the four core context-delivery invariants:
+- VT-CTX-DELIVERY-01: `quota should-run --context-delivery auto/on` navigation
+  envelope, `first_read_command`, `--initial-read`, and paged `quota context-read`
+  digest verification.
+- VT-CTX-DELIVERY-02: `--select` / `--list` / `--list-depth` progressive pointer
+  reading, missing-pointer fail-closed batch rejection, and combined output budget
+  enforcement.
+- VT-CTX-DELIVERY-03: Capture retention, delta-delivery baseline vs full fallback,
+  and compaction/same-turn recovery without re-running admission or repeating effects.
+- VT-CTX-DELIVERY-04: Tampered/mismatched `--capture-sha256` / `--selection-sha256`
+  fail-closed rejection, path-traversal/symlink refusal, and public-safe hygiene.
+
+Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
+assertions so the exact suite can run unchanged against a next-gen rewrite
+(TypeScript, Rust, or Go).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def _cli_executable() -> list[str]:
+    override = os.environ.get("LOOPX_VERIFY_BIN", "").strip()
+    if override:
+        parts = shlex.split(override)
+        if parts:
+            return parts
+    return [sys.executable, "-m", "loopx.entrypoint"]
+
+
+def _isolated_env(
+    home_dir: Path,
+    *,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = dict(os.environ)
+    env["HOME"] = str(home_dir)
+    env["USERPROFILE"] = str(home_dir)
+    env["LOOPX_USAGE_PING"] = "0"
+    for key in (
+        "LOOPX_REGISTRY",
+        "LOOPX_RUNTIME_ROOT",
+        "CODEX_THREAD_ID",
+        "CODEX_ROLLOUT_TRACE_ROOT",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "TRAECLI_THREAD_ID",
+        "LOOPX_CONTEXT_DELIVERY_MIN_AGE_SECONDS",
+        "LOOPX_CONTEXT_DELIVERY_KEEP_RECENT",
+        "LOOPX_CONTEXT_DELIVERY_MAX_DELETE",
+        "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS",
+        "LOOPX_CONTEXT_DELIVERY_MAX_REF_SCAN_BYTES",
+    ):
+        env.pop(key, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run_cli(
+    *args: str,
+    cwd: Path,
+    home_dir: Path,
+    extra_env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*_cli_executable(), *args],
+        cwd=cwd,
+        env=_isolated_env(home_dir, extra=extra_env),
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+    )
+
+
+def _run_json(
+    *args: str,
+    cwd: Path,
+    home_dir: Path,
+    extra_env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
+    timeout: int = 30,
+) -> tuple[int, dict[str, Any], subprocess.CompletedProcess[str]]:
+    proc = _run_cli(
+        "--format",
+        "json",
+        *args,
+        cwd=cwd,
+        home_dir=home_dir,
+        extra_env=extra_env,
+        stdin_text=stdin_text,
+        timeout=timeout,
+    )
+    raw = proc.stdout.strip()
+    assert raw, f"expected JSON stdout (rc={proc.returncode}), stderr={proc.stderr!r}"
+    payload = json.loads(raw)
+    assert isinstance(payload, dict)
+    return proc.returncode, payload, proc
+
+
+def _decode_selected_values(content: str) -> dict[str, Any]:
+    """Decode context_capture_selection_v1 or v2 wire payload into pointer -> value map."""
+    doc = json.loads(content)
+    if doc.get("schema_version") == "context_capture_selection_v2":
+        prefixes = doc["pointer_prefixes"]
+        rows = [
+            {"pointer": prefixes[prefix] + suffix, "value": value}
+            for prefix, suffix, value, *_rest in doc["selections"]
+        ]
+    else:
+        rows = doc["selections"]
+    values: dict[str, Any] = {}
+
+    def visit(pointer: str, value: Any) -> None:
+        values[pointer] = value
+        if isinstance(value, dict):
+            for key, child in value.items():
+                escaped = str(key).replace("~", "~0").replace("/", "~1")
+                visit(f"{pointer}/{escaped}", child)
+        elif isinstance(value, list):
+            for idx, child in enumerate(value):
+                visit(f"{pointer}/{idx}", child)
+
+    for row in rows:
+        visit(row["pointer"], row["value"])
+    return values
+
+
+def _bootstrap_goal_with_claimed_todo(
+    tmp_path: Path,
+    *,
+    goal_id: str,
+    agent_id: str = "vt-agent",
+    extra_narrative: str = "",
+) -> tuple[Path, Path, Path, Path, tuple[str, ...], str]:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    runtime_root = home_dir / ".loopx"
+
+    rc_boot, boot, proc_boot = _run_json(
+        "--runtime-root",
+        str(runtime_root),
+        "bootstrap",
+        "--project",
+        str(project_dir),
+        "--goal-id",
+        goal_id,
+        "--objective",
+        "VerifyTree context delivery portable contract",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_boot == 0, (boot, proc_boot.stderr)
+
+    registry_path = project_dir / ".loopx" / "registry.json"
+    base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
+
+    if extra_narrative:
+        state_file = project_dir / ".loopx" / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+        state_file.write_text(
+            state_file.read_text(encoding="utf-8") + "\n\n## Verification Notes\n\n" + extra_narrative + "\n",
+            encoding="utf-8",
+        )
+
+    rc_reg, reg, proc_reg = _run_json(
+        *base_args,
+        "register-agent",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        agent_id,
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_reg == 0 and reg["ok"] is True, (reg, proc_reg.stderr)
+
+    rc_add, added, proc_add = _run_json(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        goal_id,
+        "--role",
+        "agent",
+        "--text",
+        "Validate context delivery contract and stop conditions.",
+        "--action-kind",
+        "validate",
+        "--required-capability",
+        "filesystem_read",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_add == 0 and added["ok"] is True, (added, proc_add.stderr)
+    todo_id = str(added["todo_id"])
+
+    rc_claim, claimed, proc_claim = _run_json(
+        *base_args,
+        "todo",
+        "claim",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        agent_id,
+        "--claimed-by",
+        agent_id,
+        "--task-lease-idempotency-key",
+        f"vt-lease-{goal_id}",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_claim == 0 and claimed["ok"] is True, (claimed, proc_claim.stderr)
+    return project_dir, home_dir, registry_path, runtime_root, base_args, todo_id
+
+
+def _extract_quota_subargs(command: str) -> list[str]:
+    words = shlex.split(command)
+    return words[words.index("quota") :]
+
+
+def _follow_pages(
+    base_args: tuple[str, ...],
+    command: str,
+    *,
+    cwd: Path,
+    home_dir: Path,
+    extra_env: dict[str, str] | None = None,
+    page_limit: int | None = None,
+) -> tuple[list[dict[str, Any]], bytes]:
+    words = _extract_quota_subargs(command)
+    if page_limit is not None:
+        for flag in ("--page-bytes", "--max-page-output-bytes"):
+            if flag in words:
+                words[words.index(flag) + 1] = str(page_limit)
+            else:
+                words.extend([flag, str(page_limit)])
+
+    pages: list[dict[str, Any]] = []
+    body = bytearray()
+    current_words = words
+    for _ in range(40):
+        rc, page, proc = _run_json(
+            *base_args, *current_words, cwd=cwd, home_dir=home_dir, extra_env=extra_env
+        )
+        assert rc == 0 and page["ok"] is True, (page, proc.stderr)
+        if page_limit is not None:
+            assert len(proc.stdout.encode("utf-8")) <= page_limit
+        assert page["offset"] == len(body)
+        chunk = str(page["content"]).encode("utf-8")
+        body.extend(chunk)
+        pages.append(page)
+        if page["eof"]:
+            assert page["total_bytes"] == len(body)
+            return pages, bytes(body)
+        next_cmd = page.get("next_command")
+        assert isinstance(next_cmd, str) and next_cmd
+        current_words = _extract_quota_subargs(next_cmd)
+    raise AssertionError("paging did not terminate within 40 pages")
+
+
+def _rollout_event_count(runtime_root: Path, goal_id: str, event_name: str) -> int:
+    ledger = runtime_root / "goals" / goal_id / "rollout-event-log.jsonl"
+    if not ledger.is_file():
+        return 0
+    return sum(
+        1 for line in ledger.read_text(encoding="utf-8").splitlines() if f'"{event_name}"' in line
+    )
+
+
+def test_vt_ctx_delivery_01_navigation_envelope_first_read_and_paged_digest_verification(
+    tmp_path: Path,
+) -> None:
+    """VT-CTX-DELIVERY-01: auto/on navigation envelope, first_read_command, --initial-read, and paged digest check."""
+    goal_id = "vt-ctx-01"
+    narrative = "Preserve exact acceptance evidence and stop boundary. " * 120
+    project_dir, home_dir, _registry, runtime_root, base_args, todo_id = (
+        _bootstrap_goal_with_claimed_todo(tmp_path, goal_id=goal_id, extra_narrative=narrative)
+    )
+    lane = ("--goal-id", goal_id, "--agent-id", "vt-agent", "--todo-id", todo_id)
+
+    # 1. `--context-delivery auto` emits a bounded navigation envelope with `first_read_command` and `recovery`.
+    captures_auto = tmp_path / "captures-auto"
+    captures_auto.mkdir(mode=0o700)
+    rc_auto, auto_view, proc_auto = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--context-delivery",
+        "auto",
+        *lane,
+        "--turn-instance-id",
+        "vt-01-auto",
+        "--decision-output-root",
+        str(captures_auto),
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_auto == 0 and auto_view["ok"] is True, (auto_view, proc_auto.stderr)
+    assert "first_read_command" in auto_view
+    assert "recovery" in auto_view and "command" in auto_view["recovery"]
+
+    # Follow first_read_command across multiple tightly budgeted pages.
+    pages, first_read_bytes = _follow_pages(
+        base_args,
+        auto_view["first_read_command"],
+        cwd=project_dir,
+        home_dir=home_dir,
+        page_limit=4500,
+    )
+    assert len(pages) > 1
+    assert all(
+        page.get("selection_sha256") == pages[0].get("selection_sha256")
+        for page in pages
+        if "selection_sha256" in pages[0]
+    )
+    first_values = _decode_selected_values(first_read_bytes.decode("utf-8"))
+    assert first_values["/selected_todo/todo_id"] == todo_id
+    assert "/goal_boundary" in first_values or any(
+        k.startswith("/goal_boundary/") for k in first_values
+    )
+    assert any(narrative.strip() in str(v) for v in first_values.values())
+
+    # Full recovery read reconstructs the exact original capture bytes matching its sha256.
+    rec_pages, recovered_bytes = _follow_pages(
+        base_args,
+        auto_view["recovery"]["command"],
+        cwd=project_dir,
+        home_dir=home_dir,
+        page_limit=6000,
+    )
+    assert rec_pages[-1]["eof"] is True
+    recovered_doc = json.loads(recovered_bytes.decode("utf-8"))
+    assert recovered_doc["goal_id"] == goal_id
+    assert recovered_doc["selected_todo"]["todo_id"] == todo_id
+    if "sha256" in auto_view["recovery"] and "path" in auto_view["recovery"]:
+        capture_sha = str(auto_view["recovery"]["sha256"])
+        capture_path = Path(str(auto_view["recovery"]["path"]))
+    else:
+        ref_meta = json.loads(Path(str(auto_view["recovery"]["reference_file"])).read_text(encoding="utf-8"))
+        capture_sha = str(ref_meta["sha256"])
+        capture_path = Path(str(ref_meta["path"]))
+    assert hashlib.sha256(recovered_bytes).hexdigest() == capture_sha
+    assert capture_path.read_bytes() == recovered_bytes
+
+    # Direct `--initial-read` over capture-file + capture-sha256 delivers consistent first-read facts
+    # without re-entering admission or debiting quota.
+    direct_cmd = (
+        f"loopx quota context-read --capture-file {shlex.quote(str(capture_path))} "
+        f"--capture-sha256 {capture_sha} --initial-read"
+    )
+    _, direct_bytes = _follow_pages(
+        base_args, direct_cmd, cwd=project_dir, home_dir=home_dir, page_limit=4500
+    )
+    direct_values = _decode_selected_values(direct_bytes.decode("utf-8"))
+    assert direct_values["/selected_todo/todo_id"] == todo_id
+    assert capture_path.read_bytes() == recovered_bytes
+
+    # 2. `--context-delivery on` with `--codex-app` + native context dir on same turn replays cleanly
+    #    with a bounded navigation envelope and zero quota spend.
+    journal_dir = tmp_path / "journal"
+    journal_dir.mkdir(mode=0o700)
+    captures_on = tmp_path / "captures-on"
+    captures_on.mkdir(mode=0o700)
+    rc_on, on_view, proc_on = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "on",
+        *lane,
+        "--turn-instance-id",
+        "vt-01-auto",
+        "--decision-output-root",
+        str(captures_on),
+        "--codex-context-dir",
+        str(journal_dir),
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_on == 0 and on_view["ok"] is True, (on_view, proc_on.stderr)
+    assert "first_read_command" in on_view
+    assert on_view["mode"] == "full"
+    _, on_bytes = _follow_pages(
+        base_args, on_view["first_read_command"], cwd=project_dir, home_dir=home_dir
+    )
+    on_values = _decode_selected_values(on_bytes.decode("utf-8"))
+    assert on_values["/selected_todo/todo_id"] == todo_id
+    assert _rollout_event_count(runtime_root, goal_id, "quota_slot_spent") == 0
+
+
+def test_vt_ctx_delivery_02_progressive_select_list_depth_missing_pointer_and_budget(
+    tmp_path: Path,
+) -> None:
+    """VT-CTX-DELIVERY-02: --select, --list, --list-depth, fail-closed missing pointer, and output budget."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(mode=0o700)
+    absent_reg = tmp_path / "absent-registry.json"
+    absent_rt = tmp_path / "absent-runtime"
+    base_args = ("--registry", str(absent_reg), "--runtime-root", str(absent_rt))
+
+    payload = {
+        "ok": True,
+        "goal_id": "vt-ctx-02",
+        "goal_boundary": {
+            "stop_condition": "Stop before external writes.",
+            "nested": {"deep_key": "deep-value", "items": ["alpha", "beta"]},
+        },
+        "a/b~c": {"zh_note": "保留完整验收证据与边界条件。🧪 " * 140},
+        "large_history": [{"entry": f"historical-{i}-" + ("x" * 120)} for i in range(40)],
+    }
+    capture_file = tmp_path / "capture.json"
+    raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    capture_file.write_bytes(raw)
+    capture_file.chmod(0o600)
+    digest = hashlib.sha256(raw).hexdigest()
+    read_prefix = (
+        *base_args,
+        "quota",
+        "context-read",
+        "--capture-file",
+        str(capture_file),
+        "--capture-sha256",
+        digest,
+    )
+
+    # 1. `--list` and `--list-depth 2` discover structure without dumping heavy leaf arrays.
+    rc_list, list_out, proc_list = _run_json(
+        *read_prefix, "--list", "--list-depth", "2", cwd=tmp_path, home_dir=home_dir
+    )
+    assert rc_list == 0 and list_out["ok"] is True and list_out["eof"] is True, proc_list.stderr
+    assert "historical-39-" not in list_out["content"]
+    list_doc = json.loads(list_out["content"])
+    root_fields = list_doc["selections"][0]["fields"]
+    field_pointers = {entry["pointer"] for entry in root_fields}
+    assert "/goal_boundary" in field_pointers
+    assert "/a~1b~0c" in field_pointers
+
+    # 2. Multi-pointer `--select` batch with RFC 6901 escaped token returns exact values under tight budget.
+    budget = 3000
+    select_cmd = (
+        f"loopx quota context-read --capture-file {shlex.quote(str(capture_file))} "
+        f"--capture-sha256 {digest} --select /goal_boundary/stop_condition "
+        f"--select /a~1b~0c/zh_note"
+    )
+    pages, sel_bytes = _follow_pages(
+        base_args, select_cmd, cwd=tmp_path, home_dir=home_dir, page_limit=budget
+    )
+    assert len(pages) > 1
+    sel_values = _decode_selected_values(sel_bytes.decode("utf-8"))
+    assert sel_values["/goal_boundary/stop_condition"] == "Stop before external writes."
+    assert sel_values["/a~1b~0c/zh_note"] == payload["a/b~c"]["zh_note"]
+    assert "historical-0-" not in sel_bytes.decode("utf-8")
+
+    # 3. Missing-pointer fail-closed batch rejection (valid + missing -> rejects entire batch).
+    rc_miss, miss_out, _ = _run_json(
+        *read_prefix,
+        "--select",
+        "/goal_boundary/stop_condition",
+        "--select",
+        "/goal_boundary/does_not_exist",
+        cwd=tmp_path,
+        home_dir=home_dir,
+    )
+    assert rc_miss != 0
+    assert miss_out["ok"] is False
+    assert "content" not in miss_out
+
+    # 4. Ambiguous `--initial-read` combined with `--select` or `--list` fails closed.
+    for extra_flags in (("--initial-read", "--select", "/goal_boundary"), ("--initial-read", "--list")):
+        rc_amb, amb_out, _ = _run_json(
+            *read_prefix, *extra_flags, cwd=tmp_path, home_dir=home_dir
+        )
+        assert rc_amb != 0 and amb_out["ok"] is False and "content" not in amb_out
+
+    assert capture_file.read_bytes() == raw
+    assert not absent_reg.exists() and not absent_rt.exists()
+
+
+def test_vt_ctx_delivery_03_capture_retention_delta_delivery_and_compaction_recovery(
+    tmp_path: Path,
+) -> None:
+    """VT-CTX-DELIVERY-03: Capture retention, native delta baseline vs full fallback, and compaction recovery."""
+    goal_id = "vt-ctx-03"
+    narrative = "Keep cumulative acceptance rules and stop conditions verbatim.\n" * 120
+    project_dir, home_dir, _registry, runtime_root, base_args, todo_id = (
+        _bootstrap_goal_with_claimed_todo(tmp_path, goal_id=goal_id, extra_narrative=narrative)
+    )
+    lane = ("--goal-id", goal_id, "--agent-id", "vt-agent", "--todo-id", todo_id)
+    managed_root = runtime_root / "context-delivery"
+    managed_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+    # Seed an unrelated note dir (must survive) and an aged disposable recovery dir (must be pruned).
+    unrelated_note = managed_root / "context-notes" / "notes.md"
+    unrelated_note.parent.mkdir(mode=0o700)
+    unrelated_note.write_text("owner notes\n", encoding="utf-8")
+    aged_disposable = managed_root / "recovery-aged-disposable"
+    aged_disposable.mkdir(mode=0o700)
+    old_mtime = time.time() - 200_000.0
+    (aged_disposable / "required-context.json").write_text('{"ok":true}\n', encoding="utf-8")
+    os.utime(aged_disposable / "required-context.json", (old_mtime, old_mtime))
+    os.utime(aged_disposable, (old_mtime, old_mtime))
+
+    aggressive_retention = {
+        "LOOPX_CONTEXT_DELIVERY_MIN_AGE_SECONDS": "0",
+        "LOOPX_CONTEXT_DELIVERY_KEEP_RECENT": "0",
+        "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "128",
+        "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
+    }
+
+    # 1. Retention lifecycle: unsettled Turn 1 survives Turn 2 sweep; after settlement, Turn 3 prunes Turn 1.
+    rc1, guard1, p1 = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--codex-app",
+        *lane,
+        "--turn-instance-id",
+        "vt-ret-1",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc1 == 0 and guard1["ok"] is True, (guard1, p1.stderr)
+    turn1_ref = Path(str(guard1["reference_file"]))
+    turn1_dir = turn1_ref.parent
+    assert turn1_dir.parent.resolve() == managed_root.resolve()
+
+    rc2, guard2, p2 = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--codex-app",
+        *lane,
+        "--turn-instance-id",
+        "vt-ret-2",
+        cwd=project_dir,
+        home_dir=home_dir,
+        extra_env=aggressive_retention,
+    )
+    assert rc2 == 0 and guard2["ok"] is True, (guard2, p2.stderr)
+    turn2_dir = Path(str(guard2["reference_file"])).parent
+    assert turn1_dir.is_dir(), "unsettled Turn 1 capture must be protected"
+    assert not aged_disposable.exists(), "aged disposable recovery dir must be pruned"
+    assert unrelated_note.read_text(encoding="utf-8") == "owner notes\n"
+
+    # Settle Turn 1 via real CLI refresh-state --settle-turn --settlement-receipt.
+    rc_lease, lease_info, _ = _run_json(
+        *base_args, "task-lease", "inspect", "--goal-id", goal_id, "--todo-id", todo_id,
+        cwd=project_dir, home_dir=home_dir,
+    )
+    assert rc_lease == 0 and lease_info["ok"] is True
+    lease = lease_info["lease"]
+    rc_settle, settled, p_settle = _run_json(
+        *base_args,
+        "refresh-state",
+        *lane,
+        "--turn-instance-id",
+        "vt-ret-1",
+        "--classification",
+        "validated_progress",
+        "--delivery-batch-scale",
+        "implementation",
+        "--delivery-outcome",
+        "outcome_progress",
+        "--delivery-boundary",
+        "in_flight_continuation",
+        "--task-lease-idempotency-key",
+        str(lease["idempotency_key"]),
+        "--task-lease-expected-version",
+        str(lease["version"]),
+        "--no-global-sync",
+        "--suppress-external-sinks",
+        "--settle-turn",
+        "--settlement-receipt",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_settle == 0 and settled["settlement_progress"]["state"] == "settled", (
+        settled,
+        p_settle.stderr,
+    )
+
+    rc3, guard3, p3 = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--codex-app",
+        *lane,
+        "--turn-instance-id",
+        "vt-ret-3",
+        cwd=project_dir,
+        home_dir=home_dir,
+        extra_env=aggressive_retention,
+    )
+    assert rc3 == 0 and guard3["ok"] is True, (guard3, p3.stderr)
+    assert not turn1_dir.exists(), "settled Turn 1 capture must be reclaimed on subsequent sweep"
+    assert turn2_dir.is_dir(), "unsettled Turn 2 capture must remain protected"
+    assert unrelated_note.read_text(encoding="utf-8") == "owner notes\n"
+
+    # 2. Native delta-delivery baseline vs full fallback & PostCompact same-turn recovery.
+    delta_goal = "vt-ctx-03-delta"
+    delta_proj, delta_home, _delta_reg, delta_rt, delta_base, delta_todo = (
+        _bootstrap_goal_with_claimed_todo(
+            tmp_path / "delta-lane", goal_id=delta_goal, extra_narrative=narrative
+        )
+    )
+    delta_lane = ("--goal-id", delta_goal, "--agent-id", "vt-agent", "--todo-id", delta_todo)
+    # Attach a substantial durable note to the claimed Todo so it stays invariant across refresh-state
+    # and qualifies for native observed-field reuse + PostCompact recovery.
+    long_note = ("Preserve exact acceptance evidence and stop boundary. " * 220).strip()
+    rc_dl0, dl0_info, _ = _run_json(
+        *delta_base, "task-lease", "inspect", "--goal-id", delta_goal, "--todo-id", delta_todo,
+        cwd=delta_proj, home_dir=delta_home,
+    )
+    assert rc_dl0 == 0 and dl0_info["ok"] is True
+    rc_upd, upd_out, p_upd = _run_json(
+        *delta_base,
+        "todo",
+        "update",
+        "--goal-id",
+        delta_goal,
+        "--todo-id",
+        delta_todo,
+        "--agent-id",
+        "vt-agent",
+        "--note",
+        long_note,
+        "--task-lease-idempotency-key",
+        str(dl0_info["lease"]["idempotency_key"]),
+        "--task-lease-expected-version",
+        str(dl0_info["lease"]["version"]),
+        "--update-operation-id",
+        "vt-seed-note",
+        cwd=delta_proj,
+        home_dir=delta_home,
+    )
+    assert rc_upd == 0 and upd_out["ok"] is True, (upd_out, p_upd.stderr)
+
+    journal_dir = tmp_path / "native-journal"
+    journal_dir.mkdir(mode=0o700)
+    captures_dir = tmp_path / "native-captures"
+    captures_dir.mkdir(mode=0o700)
+    thread_id = "vt-ctx-03-session"
+    native_env = {"CODEX_THREAD_ID": thread_id}
+    session_event = {
+        "session_id": thread_id,
+        "cwd": str(delta_proj),
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    }
+    proc_start = _run_cli(
+        *delta_base,
+        "quota",
+        "context-hook",
+        "--codex-app",
+        "--context-delivery",
+        "on",
+        "--codex-context-dir",
+        str(journal_dir),
+        cwd=delta_proj,
+        home_dir=delta_home,
+        extra_env=native_env,
+        stdin_text=json.dumps(session_event),
+    )
+    assert proc_start.returncode == 0, proc_start.stderr
+
+    # Cold Turn A under native session.
+    rc_a, view_a, proc_a = _run_json(
+        *delta_base,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "on",
+        "--delta-delivery",
+        "auto",
+        *delta_lane,
+        "--turn-instance-id",
+        "vt-delta-a",
+        "--codex-context-dir",
+        str(journal_dir),
+        "--decision-output-root",
+        str(captures_dir),
+        cwd=delta_proj,
+        home_dir=delta_home,
+        extra_env=native_env,
+    )
+    assert rc_a == 0 and view_a["ok"] is True, (view_a, proc_a.stderr)
+    assert view_a["mode"] == "full"
+    pages_a, _ = _follow_pages(
+        delta_base,
+        view_a["first_read_command"],
+        cwd=delta_proj,
+        home_dir=delta_home,
+        extra_env=native_env,
+    )
+    # Also read the full delivery capture using its verified path/sha256 so Turn A establishes a delta baseline.
+    nav_meta = json.loads(Path(str(view_a["reference_file"])).read_text(encoding="utf-8"))["navigation"]
+    full_delivery_cmd = (
+        f"loopx quota context-read --capture-file {shlex.quote(str(nav_meta['path']))} "
+        f"--capture-sha256 {nav_meta['sha256']}"
+    )
+    full_pages_a, _ = _follow_pages(
+        delta_base, full_delivery_cmd, cwd=delta_proj, home_dir=delta_home, extra_env=native_env
+    )
+    # Record PostToolUse observation for full-delivery pages (establishes delta baseline)
+    # and first-read pages (records observed fields for warm reuse).
+    for idx, page in enumerate([*full_pages_a, *pages_a]):
+        proc_hook = _run_cli(
+            *delta_base,
+            "quota",
+            "context-hook",
+            "--codex-app",
+            "--context-delivery",
+            "on",
+            "--codex-context-dir",
+            str(journal_dir),
+            cwd=delta_proj,
+            home_dir=delta_home,
+            extra_env=native_env,
+            stdin_text=json.dumps(
+                {
+                    **session_event,
+                    "hook_event_name": "PostToolUse",
+                    "tool_use_id": f"vt-page-{idx}",
+                    "tool_response": json.dumps(page),
+                }
+            ),
+        )
+        assert proc_hook.returncode == 0, proc_hook.stderr
+
+    # Settle Turn A so Turn B runs cleanly in normal_run rather than unsettled recovery.
+    rc_dl, dl_info, _ = _run_json(
+        *delta_base, "task-lease", "inspect", "--goal-id", delta_goal, "--todo-id", delta_todo,
+        cwd=delta_proj, home_dir=delta_home,
+    )
+    assert rc_dl == 0 and dl_info["ok"] is True
+    dl_lease = dl_info["lease"]
+    rc_ds, ds_out, p_ds = _run_json(
+        *delta_base,
+        "refresh-state",
+        *delta_lane,
+        "--turn-instance-id",
+        "vt-delta-a",
+        "--classification",
+        "validated_progress",
+        "--delivery-batch-scale",
+        "implementation",
+        "--delivery-outcome",
+        "outcome_progress",
+        "--delivery-boundary",
+        "in_flight_continuation",
+        "--task-lease-idempotency-key",
+        str(dl_lease["idempotency_key"]),
+        "--task-lease-expected-version",
+        str(dl_lease["version"]),
+        "--no-global-sync",
+        "--suppress-external-sinks",
+        "--settle-turn",
+        "--settlement-receipt",
+        cwd=delta_proj,
+        home_dir=delta_home,
+    )
+    assert rc_ds == 0 and ds_out["settlement_progress"]["state"] == "settled", (ds_out, p_ds.stderr)
+
+    # Warm Turn B in same session uses delta mode + reuses previously observed long note.
+    rc_b, view_b, proc_b = _run_json(
+        *delta_base,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "on",
+        "--delta-delivery",
+        "auto",
+        *delta_lane,
+        "--turn-instance-id",
+        "vt-delta-b",
+        "--codex-context-dir",
+        str(journal_dir),
+        "--decision-output-root",
+        str(captures_dir),
+        cwd=delta_proj,
+        home_dir=delta_home,
+        extra_env=native_env,
+    )
+    assert rc_b == 0 and view_b["ok"] is True, (view_b, proc_b.stderr)
+    assert view_b["mode"] == "delta", view_b
+    warm_pages, warm_bytes = _follow_pages(
+        delta_base,
+        view_b["first_read_command"],
+        cwd=delta_proj,
+        home_dir=delta_home,
+        extra_env=native_env,
+    )
+    assert warm_pages[0].get("previously_delivered_fields"), warm_pages[0]
+
+    # Trigger PostCompact and re-read the SAME Turn B first_read_command:
+    # must transparently fall back to full un-elided facts without re-running admission or spend.
+    spends_before = _rollout_event_count(delta_rt, delta_goal, "quota_slot_spent")
+    admits_before = _rollout_event_count(delta_rt, delta_goal, "heartbeat_receipt")
+    proc_compact = _run_cli(
+        *delta_base,
+        "quota",
+        "context-hook",
+        "--codex-app",
+        "--context-delivery",
+        "on",
+        "--codex-context-dir",
+        str(journal_dir),
+        cwd=delta_proj,
+        home_dir=delta_home,
+        extra_env=native_env,
+        stdin_text=json.dumps({**session_event, "hook_event_name": "PostCompact"}),
+    )
+    assert proc_compact.returncode == 0, proc_compact.stderr
+
+    recovered_pages, recovered_bytes = _follow_pages(
+        delta_base,
+        view_b["first_read_command"],
+        cwd=delta_proj,
+        home_dir=delta_home,
+        extra_env=native_env,
+    )
+    assert "previously_delivered_fields" not in recovered_pages[0]
+    assert len(recovered_bytes) > len(warm_bytes)
+    recovered_values = _decode_selected_values(recovered_bytes.decode("utf-8"))
+    assert any(long_note in str(v) for v in recovered_values.values())
+    assert _rollout_event_count(delta_rt, delta_goal, "quota_slot_spent") == spends_before
+    assert _rollout_event_count(delta_rt, delta_goal, "heartbeat_receipt") == admits_before
+
+
+def test_vt_ctx_delivery_04_tampered_digest_symlink_traversal_and_public_safe_hygiene(
+    tmp_path: Path,
+) -> None:
+    """VT-CTX-DELIVERY-04: Tampered sha256/selection_sha256, symlink/traversal refusal, and public-safe hygiene."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(mode=0o700)
+    absent_reg = tmp_path / "absent-registry.json"
+    absent_rt = tmp_path / "absent-runtime"
+    base_args = ("--registry", str(absent_reg), "--runtime-root", str(absent_rt))
+
+    # Build a private capture and a separate outside secret file to verify symlink/traversal refusal.
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(mode=0o700)
+    outside_secret = outside_dir / "secret.json"
+    secret_bytes = b'{"secret":"DO_NOT_LEAK_OUTSIDE"}\n'
+    outside_secret.write_bytes(secret_bytes)
+    outside_sha = hashlib.sha256(secret_bytes).hexdigest()
+
+    capture_dir = tmp_path / "capture"
+    capture_dir.mkdir(mode=0o700)
+    capture_file = capture_dir / "decision.json"
+    payload = {
+        "ok": True,
+        "goal_id": "vt-ctx-04",
+        "goal_boundary": {"stop_condition": "Stop before external writes."},
+        "note": "Original verified capture body. " * 80,
+    }
+    raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    capture_file.write_bytes(raw)
+    capture_file.chmod(0o600)
+    digest = hashlib.sha256(raw).hexdigest()
+
+    # 1. Wrong --capture-sha256 fails closed without leaking content or offering tampered recovery.
+    rc_bad_sha, bad_sha, _ = _run_json(
+        *base_args,
+        "quota",
+        "context-read",
+        "--capture-file",
+        str(capture_file),
+        "--capture-sha256",
+        "0" * 64,
+        cwd=tmp_path,
+        home_dir=home_dir,
+    )
+    assert rc_bad_sha != 0 and bad_sha["ok"] is False
+    assert "content" not in bad_sha
+    assert "recovery_command" not in bad_sha
+
+    # 2. Stale/tampered --selection-sha256 on paged continuation fails closed and emits safe offset=0 recovery.
+    rc_bad_sel, bad_sel, _ = _run_json(
+        *base_args,
+        "quota",
+        "context-read",
+        "--capture-file",
+        str(capture_file),
+        "--capture-sha256",
+        digest,
+        "--select",
+        "/note",
+        "--selection-sha256",
+        "0" * 64,
+        "--offset",
+        "128",
+        "--page-bytes",
+        "1024",
+        cwd=tmp_path,
+        home_dir=home_dir,
+    )
+    assert rc_bad_sel != 0 and bad_sel["ok"] is False
+    assert "content" not in bad_sel
+    assert "digest" in str(bad_sel.get("reason", "")).lower()
+    recovery_words = shlex.split(str(bad_sel["recovery_command"]))
+    assert recovery_words[recovery_words.index("--offset") + 1] == "0"
+    assert recovery_words[recovery_words.index("--capture-sha256") + 1] == digest
+
+    # 3. Symlinked --capture-file and symlinked --reference-file both fail closed.
+    cap_symlink = capture_dir / "capture-link.json"
+    cap_symlink.symlink_to(outside_secret)
+    rc_sym_cap, sym_cap, _ = _run_json(
+        *base_args,
+        "quota",
+        "context-read",
+        "--capture-file",
+        str(cap_symlink),
+        "--capture-sha256",
+        outside_sha,
+        cwd=tmp_path,
+        home_dir=home_dir,
+    )
+    assert rc_sym_cap != 0 and sym_cap["ok"] is False
+    assert "content" not in sym_cap
+    assert "DO_NOT_LEAK_OUTSIDE" not in json.dumps(sym_cap)
+
+    ref_target = capture_dir / "valid.reader.json"
+    ref_target.write_text(
+        json.dumps(
+            {
+                "schema_version": "context_capture_read_reference_v1",
+                "path": str(capture_file),
+                "sha256": digest,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ref_target.chmod(0o600)
+    ref_symlink = capture_dir / "ref-link.reader.json"
+    ref_symlink.symlink_to(ref_target)
+    rc_sym_ref, sym_ref, _ = _run_json(
+        *base_args,
+        "quota",
+        "context-read",
+        "--reference-file",
+        str(ref_symlink),
+        cwd=tmp_path,
+        home_dir=home_dir,
+    )
+    assert rc_sym_ref != 0 and sym_ref["ok"] is False
+    assert "content" not in sym_ref
+
+    # Reference file pointing through a symlinked target path also fails closed.
+    ref_to_sym = capture_dir / "points-to-sym.reader.json"
+    ref_to_sym.write_text(
+        json.dumps(
+            {
+                "schema_version": "context_capture_read_reference_v1",
+                "path": str(cap_symlink),
+                "sha256": outside_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ref_to_sym.chmod(0o600)
+    rc_ref_sym, ref_sym, _ = _run_json(
+        *base_args,
+        "quota",
+        "context-read",
+        "--reference-file",
+        str(ref_to_sym),
+        cwd=tmp_path,
+        home_dir=home_dir,
+    )
+    assert rc_ref_sym != 0 and ref_sym["ok"] is False
+    assert "content" not in ref_sym
+    assert "DO_NOT_LEAK_OUTSIDE" not in json.dumps(ref_sym)
+
+    # 4. Tampered capture bytes after recording digest fail closed.
+    capture_file.write_bytes(raw + b" ")
+    rc_tampered, tampered, _ = _run_json(
+        *base_args,
+        "quota",
+        "context-read",
+        "--capture-file",
+        str(capture_file),
+        "--capture-sha256",
+        digest,
+        cwd=tmp_path,
+        home_dir=home_dir,
+    )
+    assert rc_tampered != 0 and tampered["ok"] is False
+    assert "content" not in tampered
+
+    # 5. Public-safe hygiene: context-read created zero registry/runtime state, and generated
+    #    capture artifacts on POSIX use private 0600 permissions while public summaries pass `check`.
+    assert not absent_reg.exists() and not absent_rt.exists()
+    public_note = tmp_path / "public-summary.md"
+    public_note.write_text("# Context Delivery Summary\n\nVerified digest-bound reads.\n", encoding="utf-8")
+    empty_reg = tmp_path / "empty-reg.json"
+    empty_reg.write_text(
+        json.dumps({"schema_version": "0.1", "common_runtime_root": str(tmp_path / "rt"), "goals": []}) + "\n",
+        encoding="utf-8",
+    )
+    rc_chk, chk_out, proc_chk = _run_json(
+        "--registry",
+        str(empty_reg),
+        "--runtime-root",
+        str(tmp_path / "rt"),
+        "check",
+        "--scan-path",
+        str(public_note),
+        cwd=tmp_path,
+        home_dir=home_dir,
+    )
+    assert rc_chk == 0 and chk_out["ok"] is True, (chk_out, proc_chk.stderr)

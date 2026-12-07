@@ -17,6 +17,12 @@ function decisionKey(revision: number): string {
 }
 const UPDATE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/;
 
+export function returnMessageId(requestId: string, resultKey: string): string {
+  // Retain Python json.dumps' spaces in the existing ASCII-only message identity.
+  const identity = JSON.stringify([requestId, resultKey]).replace(",", ", ");
+  return "handoff." + createHash("sha256").update(identity).digest("hex");
+}
+
 /** Receiver-authored scope on an immutable result, not a completion verdict or scheduler. */
 export function resultRemainingWork(value: unknown): JsonObject | null {
   if (value === undefined || value === null) return null;
@@ -62,6 +68,15 @@ export function resultAttachmentRefs(params: JsonObject): JsonObject {
   const refs = params.refs.map(workspaceRef);
   if (new Set(refs).size !== refs.length) throw new EffectRuntimeRequestError("duplicate result attachment refs");
   return {refs};
+}
+
+/** Match the exact bytes normal publication writes to the original Chat. */
+export function returnTranscriptText(reply: JsonObject, exact: boolean): string {
+  const prefix = exact ? (reply.phase === "conclusion" ? "处理结论" : "处理进展")
+    : (reply.phase === "conclusion" ? "协作回复" : "协作进展");
+  const provenance = `${prefix} · ${reply.agent_id} · 委托 ${String(reply.request_id).slice(0, 8)}`;
+  const body = collaborationResultText(reply);
+  return usesReaderReturnFormat(reply) ? `${body}\n\n${provenance}` : `${provenance}\n\n${body}`;
 }
 
 /** Explicit result files are content-bound observations, never new grants. */
@@ -111,6 +126,10 @@ export function collaborationResultObservations(request: JsonObject, observation
         || !Number.isSafeInteger(record.text_chars) || record.text_chars < 1 || record.text_chars > 20000
         || typeof record.text_sha256 !== "string" || !BARE_SHA256_PATTERN.test(record.text_sha256)) {
       throw new EffectRuntimeRequestError("result receipt identity or content conflict");
+    }
+    if (value.provider_delivery_id !== undefined
+        && value.provider_delivery_id !== returnMessageId(String(request.request_id), record.key)) {
+      throw new EffectRuntimeRequestError("result provider delivery identity conflict");
     }
     return { key: record.key, value, textSha256: record.text_sha256,
       attachments: resultAttachments(value.attachments), remainingWork };
@@ -205,6 +224,8 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("reply and remaining work must fit the existing 20000-character result budget");
   }
   const key = old?.key ?? (isUpdate ? `conclusion-${String(updates.length + 1).padStart(8, "0")}` : initialKey);
+  // Existing publications must continue using the provider key under which they may already have been sent.
+  if (!old || old.value.provider_delivery_id !== undefined) value.provider_delivery_id = returnMessageId(String(request.request_id), key);
   if (phase === "decision" && key !== phase) value.result_key = key;
   if (isUpdate) Object.assign(value, { result_key: key, update_id: updateId, previous_result_key: old?.value.previous_result_key ?? previous });
   if (old && (old.textSha256 !== createHash("sha256").update(String(value.text)).digest("hex") || old.value.phase !== phase

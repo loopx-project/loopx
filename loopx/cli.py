@@ -13,11 +13,18 @@ from .cli_commands.automation_cadence import (
     register_automation_cadence_command, handle_automation_cadence_command,
 )
 
+import argparse
+from pathlib import Path
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import argparse
 
 from .cli_commands.agent_capabilities import register_agent_capabilities
 from .cli_commands.agent_directory import register_agent_directory
 from .cli_commands.agent_context import register_agent_context
+from .cli_commands.remote_authority import register_remote_authority_command, handle_remote_authority_command
 from .capabilities.multi_subagent.cli import (
     register_native_child_commands, handle_native_child_command,
 )
@@ -123,7 +130,6 @@ from .cli_commands import (
     register_canary_commands,
     register_coordination_shadow_command,
     register_authority_archive_command,
-    register_postgres_commands,
     register_capability_commands,
     register_doctor_command,
     register_dreaming_commands,
@@ -326,7 +332,7 @@ def build_parser() -> LoopXArgumentParser:
     register_coordination_shadow_command(sub, add_subcommand_format)
     register_automation_cadence_command(sub, add_subcommand_format)
     register_authority_archive_command(sub, add_subcommand_format)
-    register_postgres_commands(sub, add_subcommand_format)
+    register_remote_authority_command(sub, add_subcommand_format)
     register_task_lease_command(sub, add_subcommand_format)
     register_authority_shadow_command(sub, add_subcommand_format)
     register_todo_continuation(sub, add_subcommand_format)
@@ -338,6 +344,11 @@ def build_parser() -> LoopXArgumentParser:
     register_quota_command(sub)
 
     return parser
+
+
+_LONG_RUNNING_CLI_COMMANDS = frozenset({
+    "serve-status", "chat", "dashboard", "dash", "workbench",
+})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -353,6 +364,15 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
     parser = build_parser()
     args = parse_cli_args(parser, raw_argv)
+    if args.command not in _LONG_RUNNING_CLI_COMMANDS:
+        from .control_plane.effect_runtime import effect_runtime_request_scope
+
+        with effect_runtime_request_scope():
+            return _dispatch_parsed_cli(args, raw_argv)
+    return _dispatch_parsed_cli(args, raw_argv)
+
+
+def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     from .usage_ping import select_operation
     select_operation(args)
     args.format = resolve_global_output_format(args)
@@ -365,6 +385,7 @@ def _main(argv: list[str] | None = None) -> int:
         args,
         registry_path=registry_path,
         allow_missing_registry=not user_supplied_registry(raw_argv),
+        registry_was_configured=registry_was_configured,
     )
     if common_command_result is not None:
         return common_command_result
@@ -405,6 +426,12 @@ def _main(argv: list[str] | None = None) -> int:
     )
     if worker_bridge_result is not None:
         return worker_bridge_result
+
+    remote_authority_result = handle_remote_authority_command(
+        args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,
+    )
+    if remote_authority_result is not None:
+        return remote_authority_result
 
     support_control_result = handle_support_control_command(
         args,
@@ -558,15 +585,32 @@ def _main(argv: list[str] | None = None) -> int:
     if agent_turn_recall_result is not None:
         return agent_turn_recall_result
 
+    def _decision_context_runtime_root() -> Path | None:
+        if args.command != "decision-context":
+            return None
+        if args.decision_context_command in {
+            "hook",
+            "recall-context",
+            "prepare-evidence",
+            "prepare-review",
+            "capture",
+        }:
+            return effective_runtime_root(registry_path, args.runtime_root)
+        if args.decision_context_command in {
+            "inspect-profile",
+            "source-manifest",
+            "capture-status",
+        } and not str(getattr(args, "profile", None) or "").strip():
+            try:
+                return effective_runtime_root(registry_path, args.runtime_root)
+            except (OSError, ValueError):
+                return None
+        return None
+
     decision_context_result = handle_decision_context_command(
         args,
-        runtime_root=(
-            effective_runtime_root(registry_path, args.runtime_root)
-            if args.command == "decision-context"
-            and args.decision_context_command
-            in {"recall-context", "prepare-evidence", "prepare-review", "capture"}
-            else None
-        ),
+        runtime_root=_decision_context_runtime_root(),
+        registry_path=registry_path,
         output_format=output_format,
         print_payload=print_payload,
     )
@@ -639,6 +683,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     external_evidence_result = handle_external_evidence_command(
         args, output_format=output_format, print_payload=print_payload,
+        registry_path=registry_path,
     )
     if external_evidence_result is not None:
         return external_evidence_result

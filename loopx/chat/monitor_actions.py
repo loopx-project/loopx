@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ..control_plane.coordination.local_authority import check_canonical_todo_commit_current
 from ..control_plane.runtime.time import parse_timestamp
 from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_todo
+from .todo_source import resolve_chat_todo_source
 
 
 class ChatMonitorActionMixin:
@@ -20,9 +23,13 @@ class ChatMonitorActionMixin:
 
         goal_id = str(parameters["goal_id"])
         operation = str(parameters["operation"])
+        source = resolve_chat_todo_source(self, goal_id)
+        if basis is not None:
+            source.require_review(basis)
         if operation == "stop":
             result = complete_goal_todo(
-                registry_path=self.registry_path,
+                **source.writer_scope(),
+                routing_registry_witness=source.routing_registry_witness,
                 goal_id=goal_id,
                 todo_id=str(parameters["todo_id"]),
                 evidence="Owner stopped the continuous monitor from typed Chat action.",
@@ -35,7 +42,8 @@ class ChatMonitorActionMixin:
             )
         else:
             kwargs: dict[str, Any] = {
-                "registry_path": self.registry_path,
+                **source.writer_scope(),
+                "routing_registry_witness": source.routing_registry_witness,
                 "goal_id": goal_id,
                 "todo_id": str(parameters["todo_id"]),
                 "agent_id": str(parameters["agent_id"]),
@@ -52,6 +60,8 @@ class ChatMonitorActionMixin:
                 kwargs.update(status="open")
             else:
                 stop_condition_raw = parameters.get("stop_condition")
+                if parameters.get("task_repository"):
+                    kwargs["task_repository"] = parameters["task_repository"]
                 # Canonical intent contains the cadence, not a fresh timestamp
                 # on every retry. The TS planner derives the due date exactly
                 # once when a new operation commits; receipt recovery skips it.
@@ -108,7 +118,118 @@ class ChatMonitorActionMixin:
                         monitor_metadata=base_metadata,
                     )
             result = update_goal_todo(**kwargs)
+            if not dry_run and parameters.get("signal_scope") is not None:
+                from ..capabilities.native_chat.steward_monitor import (
+                    normalize_steward_monitor_scope,
+                    write_steward_monitor_scope_if,
+                )
+
+                raw_signal_scope = parameters["signal_scope"]
+                if not isinstance(raw_signal_scope, Mapping):
+                    raise ValueError("signal_scope must be a mapping")
+                requested_scope = normalize_steward_monitor_scope(dict(raw_signal_scope))
+                if requested_scope is None:
+                    raise ValueError("signal_scope cannot be empty")
+                target_key = str(
+                    parameters.get("target_key") or (result.get("todo") or {}).get("target_key") or ""
+                ).strip()
+                if not target_key:
+                    raise ValueError("signal_scope update requires target_key")
+                todo_id = str(result.get("todo_id") or parameters.get("todo_id") or "").strip()
+                commit_revision = result.get("provider_revision")
+                commit_cursor = result.get("cursor")
+                raw_original = result.get("original_receipt")
+                commit_operation_id = (
+                    raw_original.get("operation_id")
+                    if isinstance(raw_original, Mapping) and isinstance(raw_original.get("operation_id"), str)
+                    else (result.get("operation_id") if isinstance(result.get("operation_id"), str) else None)
+                )
+                require_commit_witness = result.get("status") in {"replayed", "recovered"}
+                commit_state = "unavailable"
+
+                def _should_write_update_scope(_current: dict[str, object] | None) -> bool:
+                    nonlocal commit_state
+                    if (
+                        isinstance(commit_revision, str)
+                        and commit_revision
+                        and isinstance(commit_cursor, str)
+                        and commit_cursor
+                        and todo_id
+                    ):
+                        commit_state = check_canonical_todo_commit_current(
+                            runtime_root=source.runtime_root,
+                            goal_id=goal_id,
+                            todo_id=todo_id,
+                            provider_revision=commit_revision,
+                            cursor=commit_cursor,
+                            operation_id=commit_operation_id,
+                        )
+                        return commit_state == "current"
+                    commit_state = "unavailable" if require_commit_witness else "current"
+                    return commit_state == "current"
+
+                wrote, persisted_scope = write_steward_monitor_scope_if(
+                    source.runtime_root,
+                    goal_id,
+                    target_key,
+                    requested_scope,
+                    predicate=_should_write_update_scope,
+                    operation="monitor_update_write_scope",
+                )
+                if wrote and persisted_scope is not None:
+                    result["signal_scope_status"] = "applied"
+                    result["current_signal_scope"] = persisted_scope
+                elif commit_state == "superseded" and persisted_scope is not None:
+                    result["signal_scope_status"] = "preserved_current"
+                    result["current_signal_scope"] = persisted_scope
+                else:
+                    result["signal_scope_status"] = "unverified"
+                    if persisted_scope is not None:
+                        result["current_signal_scope"] = persisted_scope
         return result
+
+    def _resolve_steward_native_monitor(
+        self, goal_id: str, todo_id: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        if self.runtime_controller is None:
+            return None
+        bindings_reader = getattr(
+            getattr(self.runtime_controller, "project_contexts", None),
+            "conversation_bindings",
+            None,
+        )
+        if bindings_reader is None:
+            return None
+        from ..capabilities.native_chat.steward_turn_common import (
+            steward_monitor_for,
+        )
+
+        state = bindings_reader.read()
+        bindings = state.get("bindings") if isinstance(state, Mapping) else None
+        if not isinstance(bindings, list):
+            return None
+        for row in bindings:
+            if not isinstance(row, Mapping) or row.get("enabled") is not True:
+                continue
+            actor = row.get("managed_actor")
+            if not isinstance(actor, Mapping) or actor.get("goal_id") != goal_id:
+                continue
+            binding_id = str(row.get("binding_id") or "").strip()
+            if not binding_id:
+                continue
+            todos = steward_monitor_for(self.runtime_controller).todos(dict(actor))
+            for item in todos:
+                if (
+                    isinstance(item, Mapping)
+                    and item.get("todo_id") == todo_id
+                    and item.get("task_class") == "continuous_monitor"
+                    and item.get("status") == "open"
+                    and isinstance(item.get("next_due_at"), str)
+                    and item["next_due_at"].strip()
+                ):
+                    return binding_id, dict(item)
+            return None
+        return None
 
     def _apply_monitor_update(
         self, proposal_id: str, proposal: dict[str, Any], parameters: dict[str, Any]
@@ -147,36 +268,76 @@ class ChatMonitorActionMixin:
                     proposal_id, current_state_fingerprint=composite, receipt={}
                 )
                 return {"proposal": stale, "turn": None}
-            goal = self._goal(goal_id)
-            project = Path(str(goal.get("repo") or "")).expanduser().resolve()
-            if not session_id:
-                execution_agent_id = str(
-                    parameters.get("endpoint_id") or parameters["agent_id"]
+            steward_target = (
+                self._resolve_steward_native_monitor(
+                    goal_id, str(parameters["todo_id"])
                 )
-                self._agent_eligibility(execution_agent_id, project=project)
-                session, _resumed = self.runtime_controller.open_session(
-                    goal_id=goal_id,
-                    agent_id=execution_agent_id,
-                    work_dir=project,
-                    objective=str(
-                        parameters.get("target")
-                        or f"Run monitor {parameters['todo_id']}"
-                    ),
-                    mode="resume_latest",
-                    channel_id=f"task.{parameters['todo_id']}",
-                    agent_goal_id=goal_id,
-                )
-                session_id = _opaque(session.get("session_id"), field="session_id")
-            turn, created = self.runtime_controller.submit_turn(
-                session_id=session_id,
-                client_turn_id=f"action-{proposal_id}",
-                message=(
-                    f"Run continuous monitor Todo {parameters['todo_id']} now and "
-                    "write back only verified material change."
-                ),
-                work_dir=project,
-                objective=str(goal.get("domain") or goal_id),
+                if not session_id
+                else None
             )
+            if steward_target is not None:
+                binding_id, monitor_todo = steward_target
+                from ..capabilities.native_chat.steward_monitor_pump import (
+                    clear_steward_monitor_check_hints,
+                )
+                from ..capabilities.native_chat.steward_turn import StewardTurnHost
+                from ..control_plane.effect_runtime import EffectRuntimeRejected
+
+                recover_fn = getattr(
+                    self.runtime_controller, "recover_exited_turn", None
+                )
+                if callable(recover_fn):
+                    recover_fn(StewardTurnHost.background_session_id(binding_id))
+                clear_steward_monitor_check_hints(self.runtime_controller, binding_id)
+                try:
+                    turn, created = StewardTurnHost(self.runtime_controller).submit(
+                        binding_id,
+                        turn_instance_id=f"manual-run-now.{proposal_id}",
+                        todo_id=str(parameters["todo_id"]),
+                        work_kind="monitor",
+                        monitor_deadline=str(monitor_todo["next_due_at"]),
+                    )
+                except (ValueError, EffectRuntimeRejected) as exc:
+                    raise ProtectedActionGate(
+                        "monitor.update",
+                        gate={
+                            "kind": "monitor_carrier_busy",
+                            "summary": str(exc),
+                            "next_action": "Wait for the active background monitor turn to finish, then retry.",
+                        },
+                    ) from exc
+                session_id = _opaque(turn.get("session_id"), field="session_id")
+            else:
+                goal = self._goal(goal_id)
+                project = Path(str(goal.get("repo") or "")).expanduser().resolve()
+                if not session_id:
+                    execution_agent_id = str(
+                        parameters.get("endpoint_id") or parameters["agent_id"]
+                    )
+                    self._agent_eligibility(execution_agent_id, project=project)
+                    session, _resumed = self.runtime_controller.open_session(
+                        goal_id=goal_id,
+                        agent_id=execution_agent_id,
+                        work_dir=project,
+                        objective=str(
+                            parameters.get("target")
+                            or f"Run monitor {parameters['todo_id']}"
+                        ),
+                        mode="resume_latest",
+                        channel_id=f"task.{parameters['todo_id']}",
+                        agent_goal_id=goal_id,
+                    )
+                    session_id = _opaque(session.get("session_id"), field="session_id")
+                turn, created = self.runtime_controller.submit_turn(
+                    session_id=session_id,
+                    client_turn_id=f"action-{proposal_id}",
+                    message=(
+                        f"Run continuous monitor Todo {parameters['todo_id']} now and "
+                        "write back only verified material change."
+                    ),
+                    work_dir=project,
+                    objective=str(goal.get("domain") or goal_id),
+                )
             turn_id = _opaque(turn.get("turn_id"), field="turn_id")
             receipt = {
                 "receipt_id": _digest(
@@ -215,6 +376,23 @@ class ChatMonitorActionMixin:
         outcome = {"stop": "monitor_stopped", "pause": "monitor_paused",
                    "resume": "monitor_resumed", "edit": "monitor_updated"}[operation]
         todo_id = _opaque(result.get("todo_id"), field="todo_id")
+        signal_scope_status = result.get("signal_scope_status")
+        if signal_scope_status == "unverified":
+            failed = self.store.mark_failed(
+                proposal_id,
+                error_code="monitor_signal_scope_unverified",
+                message=(
+                    "The monitor edit was committed, but its signal scope could not be verified. "
+                    "Retry this proposal to apply or read back the current signal scope."
+                ),
+                details={
+                    "operation_id": f"action-{proposal_id}",
+                    "todo_id": todo_id,
+                    "canonical_committed": True,
+                    "signal_scope_status": "unverified",
+                },
+            )
+            return {"proposal": failed, "turn": None}
         receipt = {
             "receipt_id": _digest(
                 {
@@ -227,6 +405,11 @@ class ChatMonitorActionMixin:
             "projection_verified": True,
             "resource_ids": {"goal_id": goal_id, "todo_id": todo_id},
         }
+        if isinstance(signal_scope_status, str) and signal_scope_status:
+            receipt["signal_scope_status"] = signal_scope_status
+            current_signal_scope = result.get("current_signal_scope")
+            if isinstance(current_signal_scope, Mapping):
+                receipt["current_signal_scope"] = dict(current_signal_scope)
         stored = self.store.apply(
             proposal_id, current_state_fingerprint=current_fingerprint, receipt=receipt
         )

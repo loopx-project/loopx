@@ -7,7 +7,7 @@ import type { ActionReviewPlan } from "../../../../../../loopx/control_plane/pre
 import type { GoalAcceptanceObservation } from "../../data/goal-acceptance-observation";
 import type { AttentionDetails } from "./attention-details";
 import type { WorkspaceLoadError, WorkspaceReadScope } from "../../data/workspace-progressive-status";
-import type { TodoItem } from "../../data/status";
+import type { GoalArtifactLifecycle, RunRecord, TodoItem } from "../../data/status";
 import type { TodoUpdateSourceBasis } from "../../data/action-source-basis";
 import { goalWorkKind, type GoalHostThreadActivity, type WorkspaceGoalExecution } from "./goal-activity";
 import { receiptRetryReadback } from "./monitor-readback";
@@ -166,12 +166,17 @@ export type WorkspaceGoalSubagentConfiguration = {
 
 export type WorkspaceGoal = {
   sourceAccess?: {namespace: string; label: string; readOnly: true; original_goal_id?: string};
+  sourceRunHistory?: {
+    total: number | null;
+    recent: Pick<RunRecord, "generated_at" | "classification" | "turn_instance_id" | "execution_ref" | "vision_checkpoint" | "agent_vision" | "agent_id">[];
+  };
   sourceStrategy?: {recordedAt: string; summary: string; observation?: string};
   /** Registry organization in this status source; not Agent ownership or execution dependency. */
   parentGoalId?: string | null;
   /** Bounded, safe text from this Goal's declared source document. */
   objective?: string | null;
   acceptanceObservation?: GoalAcceptanceObservation | null;
+  artifactLifecycle?: GoalArtifactLifecycle | null;
   /** Driver readback only; it never changes Goal activation or grants work. */
   workerObservations?: {
     read_status: "read" | "stale" | "unreadable";
@@ -539,7 +544,7 @@ export type WorkspaceAgentOption = {
 
 export type WorkspaceDrawerSelection =
   | { item: WorkspaceAttention; kind: "attention" }
-  | { item: WorkspaceGoal; kind: "goal" }
+  | { item: WorkspaceGoal; kind: "goal"; openingControl?: HTMLButtonElement }
   | { item: WorkspaceTodo; kind: "todo" }
   | { item: WorkspaceRun; kind: "run" }
   | { item: WorkspaceOutput; kind: "output" }

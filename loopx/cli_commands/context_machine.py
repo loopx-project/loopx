@@ -9,10 +9,10 @@ import argparse
 import os
 from pathlib import Path
 import stat
-import tempfile
 from typing import Any
 
 from ..control_plane.turn_driver.codex_context import context_delivery_for_arguments
+from ..control_plane.turn_driver.decision_capture import capture_context_recovery as capture_context_recovery
 
 
 def has_explicit_context_read_source(args: argparse.Namespace) -> bool:
@@ -40,52 +40,6 @@ def _private_transport_root(runtime_root: Path) -> str:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("machine context transport requires a private physical directory owned by this user")
     return str(root)
-
-
-def capture_context_recovery(value: dict[str, Any], *, runtime_root: Path,
-                             index_and_select: bool = True) -> dict[str, Any]:
-    """Publish exact write-time facts through the existing generic file reader.
-
-    This does not present a delta, advance a native baseline or rerun admission.
-    A failed publication leaves the rejected operation and any earlier effects
-    unchanged; retry that same operation after repairing its private transport.
-    """
-    from ..control_plane.turn_driver.decision_capture import (
-        capture_context_projection, context_capture_read_command,
-    )
-
-    try:
-        from ..control_plane.runtime.private_permissions import protect_private_path, require_private_path
-
-        # This is a write-once recovery file, not native continuity. Reuse the
-        # cross-platform private IO owner without enabling a native baseline.
-        runtime_root = runtime_root.expanduser().resolve()
-        runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        root = runtime_root / "context-delivery"
-        try:
-            root.mkdir(mode=0o700)
-        except FileExistsError:
-            try:
-                require_private_path(root, directory=True)  # Never repair an existing leaf.
-            except OSError as error:
-                raise ValueError("machine context transport requires a private physical directory owned by this user") from error
-        else:
-            protect_private_path(root, directory=True)
-        directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))
-        protect_private_path(directory, directory=True)
-        reference = capture_context_projection(value, directory=directory, filename="required-context.json")
-        protect_private_path(Path(reference["path"]))
-        if not index_and_select:
-            return {key: reference[key] for key in ("path", "sha256", "command")}
-        path, digest = Path(reference["path"]), reference["sha256"]
-        return {"path": str(path), "sha256": digest,
-            "index_command": context_capture_read_command(path, digest, list_fields=True, list_depth=2),
-            "select_command": context_capture_read_command(path, digest, select=["<pointer>"])}
-    except (OSError, ValueError) as error:
-        return {"available": False, "error_kind": type(error).__name__,
-            "instruction": "Repair the private context transport, then retry the original unchanged operation "
-                "to obtain its current recovery reference. Do not rerun admission, substitute an old capture, "
-                "or repeat an already committed effect."}
 
 
 def apply_context_machine_options(
@@ -146,9 +100,12 @@ def apply_context_machine_options(
             or bool(getattr(args, "begin_turn", False)))) or os.name != "posix") and explicit != "on":
         args.delta_delivery = "off"
     # Recovery does not activate a run mode or create a missing session.
+    captured_file = False
     if command != "context-read":
         try:
-            enabled = context_delivery_for_arguments(args, codex_machine_preference=explicit is None)["enabled"]
+            activation = context_delivery_for_arguments(args, codex_machine_preference=explicit is None)
+            enabled = activation["enabled"]
+            captured_file = bool(activation.get("captured_file_host"))
         except ValueError:
             if not using_default:
                 raise
@@ -163,7 +120,7 @@ def apply_context_machine_options(
     if command == "should-run" and args.format == "json":
         args._progressive_context_runtime = str(runtime_root.expanduser().resolve())
     if command != "context-read" and not enabled:
-        return  # Stateless presentation needs neither a journal nor native setup.
+        return
     if (heartbeat and explicit != "on" and any(getattr(args, field, False) for field in ("brief", "compact", "full"))
             and not any(getattr(args, field, None) for field in ("codex_context_dir", "codex_context_root",
                 "decision_output_dir", "decision_output_root", "decision_handoff_socket"))):
@@ -182,8 +139,10 @@ def apply_context_machine_options(
         args._context_delivery_generation = hashlib.sha256(repr(generation).encode()).hexdigest()
     except FileNotFoundError:
         args._context_delivery_generation = None
-    location_missing = not (getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None)
-        or getattr(args, "decision_handoff_socket", None))
+    location_missing = not captured_file and not (
+        getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None)
+        or getattr(args, "decision_handoff_socket", None)
+    )
     capture_missing = (heartbeat or command == "should-run") and not (
         getattr(args, "decision_output_dir", None) or getattr(args, "decision_output_root", None)
     )

@@ -22,7 +22,7 @@ const TODO_STATUSES: ReadonlySet<string> = new Set(["open", "done", "blocked", "
 export const TODO_OWNERSHIP_INTENT_FIELDS = ["claimed_by", "clear_claim", "excluded_agents"] as const;
 
 /** Normalize explicit execution-owner intent before binding its replay identity.
- * This does not authorize the actor or manufacture a new execution lease. */
+ *  */
 export function normalizeTodoOwnershipIntent(raw: JsonObject): JsonObject {
   const intent: JsonObject = {};
   if (raw.claimed_by != null) {
@@ -157,7 +157,9 @@ function todoMetadataDiagnostics(row: JsonObject, status: string, terminal: Read
   if (ownership.includes("claim_excluded")) codes.push("todo_claimed_by_excluded_agent");
   const archivedTerminal = row.archive_state === "archive" && terminal.has(status);
   if (ownership.includes("exclusion_role") && !archivedTerminal) codes.push("todo_executor_exclusion_scope_invalid");
-  if (row.role === "agent" && agents.length && exclusions.some(agent => !agents.includes(agent))) {
+  // Completed archive exclusions describe execution at the time.
+  const archivedCompleted = archivedTerminal && status === "done";
+  if (row.role === "agent" && !archivedCompleted && agents.length && exclusions.some(agent => !agents.includes(agent))) {
     codes.push("todo_excludes_unregistered_agent");
   }
   return codes;
@@ -373,10 +375,12 @@ export function planTodoAuthoringScope(value: unknown): JsonObject {
   const resume = intent.resume_when ? normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
     resume_when: intent.resume_when}) : null;
   if (intent.resume_when && !resume) fail(UNSUPPORTED_TODO_RESUME_CONDITION_MESSAGE);
-  if (resume && intent.clear_resume_when) fail("todo update accepts either resume_when or clear_resume_when, not both");
+  if (resume && intent.clear_resume_when && !resume.startsWith("monitor_changed:")) {
+    fail("todo update accepts either --resume-when or --clear-resume-when, not both");
+  }
   const existingResume = todo.resume_when ? normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
     resume_when: todo.resume_when}) : null;
-  const effectiveResume = intent.clear_resume_when ? null : resume || existingResume;
+  const effectiveResume = resume || (intent.clear_resume_when ? null : existingResume);
   if (status === "deferred" && !effectiveResume) fail("transition to deferred requires --resume-when with a supported condition");
   return {schema_version: TODO_AUTHORING_SCOPE_RESULT_SCHEMA, ...scope, task_class: taskClass,
     ...(command === "create" ? {actor_agent_id: actor, claimed_by: claim} : {}),

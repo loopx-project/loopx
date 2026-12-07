@@ -7,6 +7,7 @@ import hashlib
 from datetime import datetime, timezone
 from itertools import groupby
 import json
+from pathlib import Path
 import shlex
 
 import pytest
@@ -117,7 +118,7 @@ def test_bound_benchmark_replan_opening_shows_scoped_reversal(tmp_path, monkeypa
     project, runtime, path = setup(tmp_path, active=True, provider=provider, write_scope=scope)
     run(project, runtime, path, "configure-goal", "--goal-id", GOAL_ID,
         "--execution-replan-after-turns", "1",
-        "--execution-stride-strategy", "evidence_conditioned_v1", "--execute")
+        "--execute")
     finding = attachment()
     profiles = finding["work_yardstick_decision"]
     profiles["proxy"]["comparison_scope"] = "validation:screen-slice"
@@ -194,7 +195,7 @@ def test_bound_benchmark_replan_opening_shows_scoped_reversal(tmp_path, monkeypa
     prepared = run(project, runtime, path, "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--turn-instance-id", turn, "--runtime-profile", "generic_cli",
         "--available-capability", "shell", "--available-capability", "filesystem_write",
-        "--decision-output-dir", str(opening), "--prepared-capture-reference", "--complete-turn",
+        "--decision-output-dir", str(opening), "--prepared-capture-reference",
         "--context-delivery", "on", "--codex-context-dir", str(native), "--defer-context-presentation")
     original = opening / "decision.json"
     original_bytes = original.read_bytes()
@@ -584,17 +585,18 @@ def test_yardstick_opening_keeps_the_current_cue_with_a_multi_page_write_scope(t
     assert guidance == graph["work_yardstick_capture"]["guidance"]
     assert cue == graph["work_yardsticks"][0] and cue["todo_id"] == TODO_ID
 
-    _, reference = read_context_read_reference(opening["reference_file"])
-    assert reference["sha256"] == hashlib.sha256(original).hexdigest()
+    expected_sha256 = hashlib.sha256(original).hexdigest()
+    assert opening["sha256"] == opening["navigation"]["recovery"]["sha256"] == expected_sha256
+    assert Path(opening["navigation"]["recovery"]["path"]) == saved
     chunks = [content]
     offset = len(content.encode())
     page = opening
     while not page["eof"]:
         assert page["next_offset"] == offset
         words = shlex.split(page["next_command"])
+        assert words[words.index("--capture-sha256") + 1] == expected_sha256
         page = run(project, runtime, path, *words[words.index("quota"):])
-        _, follow = read_context_read_reference(page["reference_file"])
-        assert follow["path"] == reference["path"] and follow["sha256"] == reference["sha256"]
+        assert page["sha256"] == expected_sha256
         assert page["offset"] == offset
         chunks.append(page["content"])
         offset += len(page["content"].encode())
@@ -675,10 +677,25 @@ def test_first_work_reads_linked_measurements_without_a_yardstick_decision(tmp_p
     original = saved.read_bytes()
     page = starting_page(project, runtime, path, turn, saved, monkeypatch)
     assert page["offset"] == 0 and not page["eof"]
-    assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 12000
+    assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 10000
     marker = "/content/graph/work_measurements/0\""
-    start = page["content"].index(',"value":', page["content"].index(marker)) + len(',"value":')
-    comparison, _ = json.JSONDecoder().raw_decode(page["content"], start)
+    assert marker in page["content"]
+    chunks = [page["content"]]
+    current = page
+    while not current["eof"]:
+        observed = sum(len(chunk.encode("utf-8")) for chunk in chunks)
+        command = shlex.split(current["next_command"])
+        current = run(project, runtime, path, *command[command.index("quota"):])
+        assert current["ok"] is True and current["offset"] == observed
+        assert current["total_bytes"] == page["total_bytes"]
+        assert current["sha256"] == page["sha256"]
+        chunks.append(current["content"])
+    combined = "".join(chunks)
+    assert len(combined.encode("utf-8")) == page["total_bytes"]
+    assert isinstance(json.loads(combined), dict)
+    start = combined.index(',"value":', combined.index(marker)) + len(',"value":')
+    comparison, end = json.JSONDecoder().raw_decode(combined, start)
+    assert "/graph/work_yardstick_capture/guidance" not in combined[:end]
     assert comparison["todo_id"] == TODO_ID
     assert "expected accepted-outcome gain" in comparison["guidance"]
     assert "remaining horizon" in comparison["guidance"]
@@ -753,19 +770,53 @@ def test_receipt_reentry_keeps_the_selected_work_outside_the_global_context_wind
     if enabled:
         assert view["todo_id"] == target
         assert [card["todo_id"] for card in view["graph"]["work_measurements"]] == [target]
+        if view["graph"].get("result_writeback_guidance_summary_only") is True:
+            cold_read_args = shlex.split(view["graph"]["result_writeback_guidance_cold_read_command"])
+            assert "--todo-id" in cold_read_args
+            assert cold_read_args[cold_read_args.index("--todo-id") + 1] == target
     else:
         assert "todo_id" not in view and "work_measurements" not in view["graph"]
         # The public CLI wraps the same view with invocation-routing metadata.
         expected = {key: value for key, value in global_view.items() if key != "source_runtime_route"}
-        reference = view["graph"].get("result_writeback_guidance_ref")
-        if reference is not None:
-            # An existing native profile shares the unchanged guidance through
-            # this same capture. Verify the target before comparing its view.
-            assert reference == "$.interaction_contract.cli_channel.settlement_plan.ordered_steps[1].optional_attachments[0].guidance"
-            shared = reentered["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]["optional_attachments"][0]["guidance"]
+        if view["graph"].get("result_writeback_guidance_summary_only") is True:
+            # Captured routine non-explore turns compact identical static writeback
+            # boilerplate while preserving the full attachment in deferred_settlement_details
+            # and keeping the graph cold-read unscoped when yardstick is disabled.
+            deferred = reentered["deferred_settlement_details"]["optional_attachments"][0]
             graph = dict(expected["graph"])
-            assert graph.pop("result_writeback_guidance") == shared
-            expected = {**expected, "graph": {**graph, "result_writeback_guidance_ref": reference}}
+            for graph_key, attachment_key in (
+                ("result_writeback_guidance", "guidance"),
+                ("result_attachment_template", "attachment_template"),
+                ("path_delta_attachment_template", "path_delta_attachment_template"),
+                ("linked_question_attachment_template", "linked_question_attachment_template"),
+                ("optional_question_evolution_example", "optional_question_evolution_example"),
+                ("optional_measurement_example", "optional_measurement_example"),
+                ("optional_execution_observation_example", "optional_execution_observation_example"),
+            ):
+                if graph_key in graph and attachment_key in deferred:
+                    assert graph.pop(graph_key) == deferred[attachment_key]
+            cold_read = view["graph"]["result_writeback_guidance_cold_read_command"]
+            cold_read_args = shlex.split(cold_read)
+            assert "--todo-id" not in cold_read_args and target not in cold_read_args
+            assert run(project, runtime, path, *cold_read_args[cold_read_args.index("explore"):]) == global_view
+            expected = {
+                **expected,
+                "graph": {
+                    **graph,
+                    "result_writeback_guidance_summary_only": True,
+                    "result_writeback_guidance_cold_read_command": cold_read,
+                },
+            }
+        else:
+            reference = view["graph"].get("result_writeback_guidance_ref")
+            if reference is not None:
+                # An existing native profile shares the unchanged guidance through
+                # this same capture. Verify the target before comparing its view.
+                assert reference == "$.interaction_contract.cli_channel.settlement_plan.ordered_steps[1].optional_attachments[0].guidance"
+                shared = reentered["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]["optional_attachments"][0]["guidance"]
+                graph = dict(expected["graph"])
+                assert graph.pop("result_writeback_guidance") == shared
+                expected = {**expected, "graph": {**graph, "result_writeback_guidance_ref": reference}}
         assert view == expected
     opening = starting_page(project, runtime, path, turn, saved, monkeypatch)["content"]
     assert ("/content/graph/work_measurements/0" in opening) is enabled
@@ -876,7 +927,7 @@ def test_measured_yardstick_changes_next_work_from_local_screening_to_a_whole_go
         "--document", str(acceptance), "--operation-id", "declare-encoding", "--expected-provider-revision",
         before["provider_revision"], "--execute")
     run(project, runtime, path, "configure-goal", "--goal-id", GOAL_ID, "--execution-replan-after-turns", "2",
-        "--execution-stride-strategy", "evidence_conditioned_v1", "--execute")
+        "--execute")
     payload = ["repeated-entry"] * 24 + ["other-entry"] * 24
 
     def encode(value):

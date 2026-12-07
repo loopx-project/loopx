@@ -10,6 +10,7 @@ import {resolve} from "node:path";
 import {createInterface} from "node:readline";
 import {resolveTestPython} from "../../../../scripts/test-python.mjs";
 import {launchBrowser, loadPlaywright} from "../../../../examples/dashboard-browser-smoke-support.mjs";
+import {verifyResearchAcceptanceReadback} from "./research-verification-readback.mjs";
 
 const repo = resolve(import.meta.dirname, "../../../..");
 const root = await mkdtemp(resolve(tmpdir(), "loopx-evidence-version-"));
@@ -103,14 +104,19 @@ try {
   localizedReady = false;
   const child = JSON.parse(await readFile(resolve(import.meta.dirname, "../src/data/fixtures/case-study-child.json"), "utf8"));
   const parent = {goal_id: child.parent_goal_id, display_name: "Benchmark", events: [], analyses: []};
+  const recordsOnly = structuredClone(child.analyses[0]);
+  recordsOnly.title = "仅保留研究记录的版本";
+  delete recordsOnly.case_study;
   const second = structuredClone(child.analyses[0]);
   second.title = "另一版解读";
+  second.case_study.title = "修订版：误差与留存证据";
   second.case_study.sections[1].citations[0].first_line = 2;
-  child.analyses.push(second);
+  child.analyses.push(recordsOnly, second);
   const study = await start("study", child, parent);
   const studyRead = await (await fetch(new URL(analysisPath + "?" + new URLSearchParams({goal_id: child.goal_id}), study))).json();
   const studyPack = studyRead.pack;
-  const otherPack = studyRead.catalog.packs.find(pack => pack.pack_id !== studyPack.pack_id);
+  const otherPack = studyRead.catalog.packs.find(pack => pack.pack_id !== studyPack.pack_id && pack.case_study_summary);
+  const recordsPack = studyRead.catalog.packs.find(pack => !pack.case_study_summary);
   assert(otherPack, "Same Goal has two saved versions");
   const chapter = studyPack.case_study.sections[1];
   const address = new URL("/chat/", study);
@@ -118,11 +124,45 @@ try {
     research_reading: "case", research_analysis_goal: child.goal_id, research_pack: studyPack.pack_id});
   address.hash = "case-section-" + studyPack.pack_id + "-" + chapter.id;
   const atChapter = () => page.waitForFunction(id => document.activeElement?.id === id, address.hash.slice(1));
-  await page.goto(address.href);
-  await atChapter();
   const views = page.getByRole("group", {name: "研究视图", exact: true});
   const historyView = views.getByRole("button", {name: "研究历程", exact: true});
   const caseView = views.getByRole("button", {name: "案例解读", exact: true});
+  const ordinary = new URL(study);
+  const fullAxis = page.locator('.research-timeline .research-axis time.is-end[datetime="PT64800S"]');
+  await page.goto(ordinary.href);
+  await fullAxis.waitFor();
+  await caseView.waitFor();
+  assert.equal(await historyView.getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator(".research-case-reader").count(), 0);
+  assert.equal(new URL(page.url()).searchParams.has("research_reading"), false);
+  await caseView.press("Enter");
+  await page.locator(".case-opening h2").waitFor();
+  await page.goBack();
+  await fullAxis.waitFor();
+
+  await page.setViewportSize({width: 390, height: 900});
+  const historyGet = url => url.pathname === "/api/chat/explore-results"
+    && url.searchParams.get("goal_id") === child.goal_id && url.searchParams.get("view") === "history";
+  await page.route(historyGet, route => route.fulfill({status: 503, json: {ok: false}}), {times: 1});
+  await page.goto(ordinary.href);
+  const historyError = page.locator(".research-history-read-error");
+  await historyError.waitFor();
+  await caseView.waitFor();
+  assert.equal(await historyView.getAttribute("aria-pressed"), "true");
+  await historyError.getByRole("button", {name: "重试", exact: true}).press("Enter");
+  await fullAxis.waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+
+  const caseOnly = await start("case-only", {...child, events: []}, parent);
+  await page.goto(caseOnly);
+  await page.locator(".case-opening h2").waitFor();
+  assert.equal(await caseView.getAttribute("aria-pressed"), "true");
+  const caseOnlyReadback = await (await fetch(new URL("/fixture/readback", caseOnly))).json();
+  assert(caseOnlyReadback.history_reads > 0 && caseOnlyReadback.source_unchanged);
+  await page.setViewportSize({width: 1200, height: 900});
+
+  await page.goto(address.href);
+  await atChapter();
   assert.equal(await caseView.getAttribute("aria-pressed"), "true");
   await historyView.press("Enter");
   await page.locator(".research-history-heading").waitFor();
@@ -193,6 +233,22 @@ try {
   await citation.getByRole("button", {name: "关闭原文", exact: true}).click();
   assert.equal(new URL(page.url()).hash, address.hash);
   assert.equal(await citation.count(), 0);
+  // A stale link can arrive while the current original is scrolled into view.
+  await page.evaluate(href => {window.location.assign(href);}, bookmark.href);
+  await citation.locator("pre").first().waitFor();
+  const missingCitation = new URL(bookmark);
+  missingCitation.hash = bookmark.hash.replace(/~[0-9]+$/, "~99");
+  const readsBeforeUnknown = sourceRequests.length;
+  await page.evaluate(href => {window.location.assign(href);}, missingCitation.href);
+  await page.waitForFunction(() => {
+    const notice = document.activeElement;
+    if (!notice?.matches(".case-read-warning[role=status]") ||
+        !notice.textContent.includes("这条链接在所选解读中找不到原文")) return false;
+    const rect = notice.getBoundingClientRect();
+    return rect.top >= 0 && rect.bottom <= innerHeight && rect.width > 0;
+  });
+  assert.equal(sourceRequests.length, readsBeforeUnknown);
+  assert.equal(await citation.count(), 0);
   // A valid position from another pack must never fall through to this pack.
   const misplaced = new URL(bookmark);
   misplaced.searchParams.set("research_pack", otherPack.pack_id);
@@ -229,6 +285,118 @@ try {
   await page.goForward();
   await page.waitForURL(url => url.searchParams.get("goalId") === parent.goal_id);
   assertParentAddress();
+
+  // Pinning the default study to its chapter address rereads the same version.
+  // Its late response must respect the focus returned by the evidence reader.
+  const defaultStudy = new URL(address);
+  defaultStudy.searchParams.delete("research_pack");
+  defaultStudy.searchParams.delete("research_analysis_goal");
+  defaultStudy.hash = "";
+  await page.goto(defaultStudy.href);
+  await page.setViewportSize({width: 390, height: 900});
+  await chapterControl.locator("summary").waitFor();
+  const isSelectedVersionRead = url => url.origin === defaultStudy.origin && url.pathname === analysisPath
+    && url.searchParams.get("pack_id") === studyPack.pack_id;
+  const isLocalizedRead = url => isSelectedVersionRead(url) && url.searchParams.has("output_language");
+  const stagedRead = Promise.withResolvers();
+  await page.route(isLocalizedRead, async route => {
+    await stagedRead.promise;
+    return route.continue();
+  }, {times: 1});
+  try {
+    const selectedVersionRequest = page.waitForRequest(request => isLocalizedRead(new URL(request.url())));
+    await page.getByRole("navigation", {name: "解读目录"}).getByRole("link").nth(1).press("Enter");
+    await selectedVersionRequest;
+    await atChapter();
+    await chapterControl.locator("summary").press("Enter");
+    await originalLink.press("Enter");
+    await citation.locator("pre").first().waitFor();
+    await citation.press("Escape");
+    await page.waitForFunction(id => document.activeElement?.id === id, bookmark.hash.slice(1));
+    const savedOriginalRead = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.ok() && isSelectedVersionRead(url) && !url.searchParams.has("output_language");
+    });
+    stagedRead.resolve();
+    await (await savedOriginalRead).finished();
+    await page.evaluate(() => new Promise(resolvePaint => requestAnimationFrame(() => requestAnimationFrame(resolvePaint))));
+    assert.equal(await originalLink.evaluate(link => document.activeElement === link), true,
+      "A delayed reread of the selected version must leave focus on the citation after closing it");
+    assert.equal(new URL(page.url()).hash, address.hash);
+  } finally {
+    stagedRead.resolve();
+    await page.unroute(isLocalizedRead);
+  }
+  await page.setViewportSize({width: 1200, height: 900});
+
+  // A saved case address is never rewritten to a nearby version. Recover
+  // explicitly with the owner's version selector or default catalogue read.
+  const metrics = async () => (await fetch(new URL("/fixture/readback", study))).json();
+  const beforeRecovery = await metrics();
+  const caseHistoryReads = [];
+  const observeCaseHistory = request => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/chat/explore-results" && url.searchParams.get("goal_id") === child.goal_id
+        && url.searchParams.get("view") === "history") caseHistoryReads.push(url.search);
+  };
+  page.on("request", observeCaseHistory);
+  const versionWithoutStudy = new URL(address);
+  versionWithoutStudy.searchParams.set("research_pack", recordsPack.pack_id);
+  const versionOnly = new URL(versionWithoutStudy);
+  versionOnly.hash = "";
+  await page.goto(versionOnly.href);
+  await page.getByText("此版本没有已保存的案例解读。", {exact: true}).waitFor({timeout: 6000});
+  assert.equal(new URL(page.url()).searchParams.get("research_pack"), recordsPack.pack_id);
+  await page.goto(versionWithoutStudy.href);
+  await page.getByText("此版本没有已保存的案例解读。", {exact: true}).waitFor({timeout: 6000});
+  assert.equal(new URL(page.url()).searchParams.get("research_pack"), recordsPack.pack_id);
+  assert.equal(new URL(page.url()).hash, address.hash);
+  assert.equal(await page.locator(".case-opening h2").count(), 0);
+  await page.getByRole("combobox", {name: "选择解读版本"}).selectOption(otherPack.pack_id);
+  await page.locator(".case-opening h2").waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("research_pack"), otherPack.pack_id);
+  assert.equal(await page.locator(".case-opening h2").textContent(), otherPack.case_study_summary.title);
+  await page.goBack();
+  await page.getByText("此版本没有已保存的案例解读。", {exact: true}).waitFor();
+  assert.equal(new URL(page.url()).hash, address.hash);
+
+  await page.setViewportSize({width: 390, height: 900});
+  const unavailable = new URL(bookmark);
+  unavailable.searchParams.set("research_pack", "f".repeat(64));
+  await page.goto(unavailable.href);
+  await page.getByText("无法读取链接指定的解读。", {exact: true}).waitFor();
+  const exactRetry = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === analysisPath && url.searchParams.get("pack_id") === unavailable.searchParams.get("research_pack");
+  });
+  await page.getByRole("button", {name: "重试读取", exact: true}).press("Enter");
+  assert.equal((await exactRetry).status(), 409);
+  assert.equal(new URL(page.url()).hash, unavailable.hash);
+  const browseSaved = page.getByRole("button", {name: "查看已保存的解读", exact: true});
+  await browseSaved.press("Enter");
+  await page.getByRole("heading", {name: studyPack.case_study.title, exact: true}).waitFor();
+  assert.equal(await page.getByRole("combobox", {name: "选择解读版本"}).evaluate(el => el === document.activeElement), true);
+  assert.equal(new URL(page.url()).searchParams.get("goalId"), child.goal_id);
+  assert.equal(new URL(page.url()).hash, "");
+  await page.goBack();
+  await page.getByText("无法读取链接指定的解读。", {exact: true}).waitFor();
+  assert.equal(new URL(page.url()).hash, unavailable.hash);
+
+  const absentChapter = new URL(address);
+  absentChapter.hash = `case-section-${studyPack.pack_id}-absent`;
+  await page.goto(absentChapter.href);
+  await page.getByText("这条链接在所选解读中找不到章节。", {exact: false}).waitFor();
+  assert.equal(new URL(page.url()).hash, absentChapter.hash);
+  await page.getByRole("navigation", {name: "解读目录"}).getByRole("link").nth(1).press("Enter");
+  await atChapter();
+  assert.equal(await page.getByText("这条链接在所选解读中找不到章节。", {exact: false}).count(), 0);
+  const afterRecovery = await metrics();
+  page.off("request", observeCaseHistory);
+  assert.equal(afterRecovery.citation_reads, beforeRecovery.citation_reads);
+  assert.deepEqual(caseHistoryReads, [], "Explicit case links do not read the case's research history");
+  assert.equal(afterRecovery.mutation_attempts, beforeRecovery.mutation_attempts);
+  assert.equal(afterRecovery.source_unchanged, true);
+  await verifyResearchAcceptanceReadback(browser, start);
   console.log("research evidence version: study and history navigation, saved excerpts and chapter position restored");
 } finally {
   releaseOriginal?.();

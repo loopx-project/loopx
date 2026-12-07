@@ -164,7 +164,8 @@ def test_exact_source_checkpoint_commits_only_for_the_current_goal_instance(
     tmp_path,
     monkeypatch,
 ):
-    from loopx import history, state_refresh
+    from loopx import agent_registry, state_refresh
+    from loopx.registry import find_registry_goal
 
     current = _missing(tmp_path / "current")
     stale = _missing(tmp_path / "stale")
@@ -178,7 +179,11 @@ def test_exact_source_checkpoint_commits_only_for_the_current_goal_instance(
     # This fixture exercises the exact-source commit fence below runtime
     # admission. Include late-bound Goal-facts reads in that fixture seam;
     # the real generic reader must still refuse this lifecycle-only profile.
-    monkeypatch.setattr(history, "load_registry", load_project_registry)
+    monkeypatch.setattr(
+        agent_registry,
+        "load_goal_from_registry",
+        lambda path, goal_id: find_registry_goal(load_project_registry(path), goal_id),
+    )
 
     _, current_runtime, current_registry, _, _, current_original = current
     with pytest.raises(ProjectRegistryProtocolError, match="lifecycle-only profile"):

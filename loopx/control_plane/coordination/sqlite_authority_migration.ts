@@ -16,7 +16,7 @@
  * migration manifest and reverse export remain separate reviewed deliverables.
  */
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 
 import type { JsonObject } from "../effect_program.ts";
@@ -31,7 +31,20 @@ import {
   sqliteAuthorityPath,
   sqliteAuthorityStoreSchemaDdl,
 } from "./sqlite_authority_store.ts";
+import {
+  SqliteHardeningError,
+  applyReadOnlySqlitePragmas,
+  applyWritableSqlitePragmas,
+  assertRegularSqliteFile,
+  ensurePrivateSqliteModes,
+  safeSqliteErrnoCode,
+  sqliteNonCreatingWriteLocation,
+  validateSqliteFilePath,
+  verifyOpenedSqliteTarget,
+  type VerifiedFileId,
+} from "./sqlite_file_hardening.ts";
 import {sqliteAuthorityRuntime} from "./sqlite_runtime.ts";
+import {closeSqliteAuthorityHandles} from "./sqlite_authority_pool.ts";
 
 export const SQLITE_AUTHORITY_STORE_V1_SCHEMA = "loopx_sqlite_authority_store_v0";
 const IDENTITY = /^sqlite:[0-9a-f]{32}$/;
@@ -75,12 +88,32 @@ export function migrateSqliteAuthorityStoreV1ToV2(
 ): SqliteAuthorityMigrationResult {
   const path = sqliteAuthorityPath(directory, goalId);
   const base: SqliteAuthorityMigrationResult = {schema_version: "loopx_sqlite_authority_migration_v0", status: "failed"};
-  if (!existsSync(path)) {
+  let resolvedPath: string;
+  try {
+    resolvedPath = validateSqliteFilePath(path, "SQLite authority database");
+  } catch (error) {
+    return {...base, reason_code: "migration_protocol_violation",
+      reason: error instanceof Error ? error.message : "SQLite authority database path is invalid"};
+  }
+  let entryStat;
+  try {
+    entryStat = lstatSync(resolvedPath, {bigint: true, throwIfNoEntry: false});
+  } catch (error) {
+    return {...base, reason_code: "migration_source_unavailable",
+      reason: `SQLite authority database could not be inspected (${safeSqliteErrnoCode(error)})`};
+  }
+  if (!entryStat) {
     return {...base, status: "missing", reason_code: "migration_source_missing",
       reason: "SQLite authority database is missing"};
   }
-  const before = statSync(path).size;
-  const inspection = inspectSqliteAuthorityStore(path, goalId, options.expectedIdentity);
+  if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
+    return {...base, reason_code: "migration_protocol_violation",
+      reason: entryStat.isSymbolicLink()
+        ? "SQLite authority database must not be a symbolic link"
+        : "SQLite authority database must be a regular file"};
+  }
+  const before = Number(entryStat.size);
+  const inspection = inspectSqliteAuthorityStore(resolvedPath, goalId, options.expectedIdentity);
   if (!inspection.ok) {
     return {...base, reason_code: inspection.reason_code, reason: inspection.reason,
       database_bytes_before: before};
@@ -98,19 +131,34 @@ export function migrateSqliteAuthorityStoreV1ToV2(
     return {...base, status: "planned", database_path: path, identity: inspection.value.identity,
       commits: inspection.value.commits, database_bytes_before: before};
   }
-  return executeSqliteAuthorityMigration(path, goalId, inspection.value, before, options.expectedSequenceDigest);
+  closeSqliteAuthorityHandles(path);
+  if (resolvedPath !== path) closeSqliteAuthorityHandles(resolvedPath);
+  return executeSqliteAuthorityMigration(path, resolvedPath, goalId, inspection.value, before,
+    options.expectedSequenceDigest);
+}
+
+function isMigrationProtocolFailure(error: unknown): boolean {
+  return (
+    error instanceof AuthorityStoreProtocolError ||
+    error instanceof SyntaxError ||
+    (error instanceof SqliteHardeningError && (error.kind === "symlink" || error.kind === "path"))
+  );
 }
 
 function inspectSqliteAuthorityStore(
-  path: string,
+  resolvedPath: string,
   goalId: string,
   expectedIdentity: string | undefined,
 ): {ok: true; value: SqliteAuthorityMigrationInspection} | {ok: false; reason_code: string; reason: string} {
   const {driver: sqlite} = sqliteAuthorityRuntime();
   let db: DatabaseSync | null = null;
   try {
-    db = new sqlite.DatabaseSync(path, {readOnly: true});
-    const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+    const preOpen = assertRegularSqliteFile(resolvedPath, "SQLite authority database");
+    db = new sqlite.DatabaseSync(resolvedPath, {readOnly: true, allowExtension: false});
+    verifyOpenedSqliteTarget(db, resolvedPath, preOpen, "SQLite authority database");
+    applyReadOnlySqlitePragmas(db);
+    const rawVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+    const version = Number.isFinite(rawVersion) ? rawVersion : 0;
     const metadata = db.prepare("SELECT * FROM metadata WHERE singleton = 1").get();
     if (metadata === undefined || metadata === null || typeof metadata.store_identity !== "string" ||
         !IDENTITY.test(metadata.store_identity) || metadata.goal_id !== goalId ||
@@ -139,14 +187,15 @@ function inspectSqliteAuthorityStore(
     return {ok: false, reason_code: "migration_version_unsupported",
       reason: "SQLite authority database is not a migrated V1 authority store"};
   } catch (error) {
-    return {ok: false, reason_code: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError
+    return {ok: false, reason_code: isMigrationProtocolFailure(error)
       ? "migration_protocol_violation" : "migration_source_unavailable",
     reason: error instanceof Error ? error.message : "SQLite authority migration inspection failed"};
   } finally { db?.close(); }
 }
 
 function executeSqliteAuthorityMigration(
-  path: string,
+  displayPath: string,
+  resolvedPath: string,
   goalId: string,
   inspection: SqliteAuthorityMigrationInspection,
   before: number,
@@ -157,8 +206,31 @@ function executeSqliteAuthorityMigration(
   let db: DatabaseSync | null = null;
   let transactionOpen = false;
   try {
-    db = new sqlite.DatabaseSync(path);
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
+    const preOpen = assertRegularSqliteFile(resolvedPath, "SQLite authority database");
+    const openLocation = process.platform !== "win32"
+      ? sqliteNonCreatingWriteLocation(resolvedPath)
+      : resolvedPath;
+    db = new sqlite.DatabaseSync(openLocation, {readOnly: false, allowExtension: false});
+    applyWritableSqlitePragmas(db);
+    const target = verifyOpenedSqliteTarget(db, resolvedPath, preOpen, "SQLite authority database");
+    const currentJournalMode = String(db.prepare("PRAGMA journal_mode").get()?.journal_mode ?? "").toLowerCase();
+    if (currentJournalMode !== "wal") {
+      // Confirm expected V1 incarnation before tightening or switching journal mode.
+      const preMetadata = db.prepare("SELECT * FROM metadata WHERE singleton = 1").get();
+      const preVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+      if (preMetadata === undefined || preMetadata === null || preMetadata.store_identity !== inspection.identity ||
+          preMetadata.goal_id !== goalId || preVersion !== 1 ||
+          preMetadata.schema_version !== SQLITE_AUTHORITY_STORE_V1_SCHEMA) {
+        throw new AuthorityStoreProtocolError("SQLite authority store changed before its migration started");
+      }
+      // Tighten writable loose files before switching to WAL so newly created
+      // -wal/-shm sidecars inherit 0600, while leaving 0400/0444 read-only files
+      // untouched so SQLite rejects them cleanly.
+      if (process.platform === "win32" || (preOpen.mode & 0o200n) !== 0n) {
+        ensurePrivateSqliteModes(target, "SQLite authority database");
+      }
+      db.exec("PRAGMA journal_mode = WAL;");
+    }
     db.exec("BEGIN IMMEDIATE");
     transactionOpen = true;
     const metadata = db.prepare("SELECT * FROM metadata WHERE singleton = 1").get();
@@ -168,7 +240,12 @@ function executeSqliteAuthorityMigration(
         SQLITE_AUTHORITY_STORE_V1_SCHEMA) {
       throw new AuthorityStoreProtocolError("SQLite authority store changed before its migration started");
     }
+    // Tighten pre-existing loose files before writing V2 tables so uncommitted
+    // pages never spill into a non-private WAL file.
+    ensurePrivateSqliteModes(target, "SQLite authority database");
     db.exec(sqliteAuthorityStoreSchemaDdl({commits: "commits_v2", checkpoints: "checkpoints_v2", head: "head_v2"}));
+    const selectV1Page = db.prepare(`SELECT CAST(cursor AS TEXT) AS sequence, operation_id, commit_digest,
+        projection, events, receipts FROM commits WHERE cursor > ? ORDER BY cursor LIMIT ?`);
     const insertCommit = db.prepare("INSERT INTO commits_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
     const insertCheckpoint = db.prepare("INSERT INTO checkpoints_v2 VALUES (?, ?, ?)");
     const identityDigest = createHash("sha256");
@@ -178,9 +255,7 @@ function executeSqliteAuthorityMigration(
     let commits = 0;
     let checkpoints = 0;
     for (;;) {
-      const rows = db.prepare(`SELECT CAST(cursor AS TEXT) AS sequence, operation_id, commit_digest,
-          projection, events, receipts FROM commits WHERE cursor > ? ORDER BY cursor LIMIT ?`)
-        .all(cursor.toString(), BigInt(MIGRATION_PAGE)) as unknown as Record<string, unknown>[];
+      const rows = selectV1Page.all(cursor.toString(), BigInt(MIGRATION_PAGE)) as unknown as Record<string, unknown>[];
       if (rows.length === 0) break;
       for (const row of rows) {
         const sequence = row.sequence;
@@ -244,20 +319,25 @@ function executeSqliteAuthorityMigration(
     db.exec("ALTER TABLE head_v2 RENAME TO head");
     db.prepare("UPDATE metadata SET schema_version = ? WHERE singleton = 1").run(SQLITE_AUTHORITY_STORE_SCHEMA);
     db.exec("PRAGMA user_version = 2");
+    // Re-verify target and sidecar identity/permissions immediately before COMMIT.
+    ensurePrivateSqliteModes(target, "SQLite authority database");
     db.exec("COMMIT");
     transactionOpen = false;
-    const verification = verifyMigratedStore(path, goalId, inspection.identity, sequenceDigest);
+    // Verify post-COMMIT modes before readback verification.
+    ensurePrivateSqliteModes(target, "SQLite authority database");
+    const verification = verifyMigratedStore(resolvedPath, goalId, inspection.identity, sequenceDigest, target);
     if (verification !== null) {
       return {...base, reason_code: verification.reason_code, reason: verification.reason,
         database_bytes_before: before};
     }
+    const afterStat = assertRegularSqliteFile(resolvedPath, "SQLite authority database");
     return {schema_version: "loopx_sqlite_authority_migration_v0", status: "migrated",
-      database_path: path, commits, checkpoints, sequence_digest: sequenceDigest,
+      database_path: displayPath, commits, checkpoints, sequence_digest: sequenceDigest,
       identity: inspection.identity, database_bytes_before: before,
-      database_bytes_after: statSync(path).size};
+      database_bytes_after: Number(afterStat.size)};
   } catch (error) {
     if (transactionOpen) { try { db?.exec("ROLLBACK"); } catch { /* close also abandons the transaction */ } }
-    return {...base, reason_code: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError
+    return {...base, reason_code: isMigrationProtocolFailure(error)
       ? "migration_protocol_violation" : "migration_transaction_failed",
     reason: error instanceof Error ? error.message : "SQLite authority migration failed",
     database_bytes_before: before};
@@ -341,14 +421,22 @@ function verifyWrittenStateLogReadable(db: DatabaseSync, commits: number): void 
  * identity sequence and authority lineage are exactly the pre-migration ones.
  */
 function verifyMigratedStore(
-  path: string,
+  resolvedPath: string,
   goalId: string,
   identity: string,
   expectedSequenceDigest: string,
+  expectedTarget: VerifiedFileId,
 ): {reason_code: string; reason: string} | null {
   const {driver: sqlite} = sqliteAuthorityRuntime();
-  const db = new sqlite.DatabaseSync(path, {readOnly: true});
+  const preOpen = assertRegularSqliteFile(resolvedPath, "SQLite authority database");
+  if (process.platform !== "win32" && (preOpen.dev !== expectedTarget.dev || preOpen.ino !== expectedTarget.ino)) {
+    return {reason_code: "migration_identity_changed",
+      reason: "migrated store file changed before readback verification (ETARGETCHANGED)"};
+  }
+  const db = new sqlite.DatabaseSync(resolvedPath, {readOnly: true, allowExtension: false});
   try {
+    verifyOpenedSqliteTarget(db, resolvedPath, preOpen, "SQLite authority database");
+    applyReadOnlySqlitePragmas(db);
     const digest = createHash("sha256");
     const rows = db.prepare(`SELECT CAST(cursor AS TEXT) AS sequence, operation_id, commit_digest
       FROM commits ORDER BY cursor`).all() as unknown as Record<string, unknown>[];

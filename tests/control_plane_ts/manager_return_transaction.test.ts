@@ -1,22 +1,29 @@
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { RETURN_DELIVERY_TRANSACTION, transactManagerReturnDelivery } from "../../loopx/control_plane/collaboration/return_delivery.ts";
 
+import {enrollReturnWitness, returnWitnessPath} from "../../loopx/control_plane/collaboration/return_recovery.ts";
+
 const id = "a".repeat(64);
+const conclusionMessageId = "handoff." + createHash("sha256").update(`["${id}", "conclusion"]`).digest("hex");
 const now = "2026-01-02T03:04:05.123456+00:00";
 const ref = { goal_id: "research", goal_instance_id: "ginst_" + "b".repeat(32) };
 const attempt = { schema_version: "manager_return_delivery_attempt_v0", provider: "lark",
   message_ref: "om_result", intent_digest: "sha256:" + "c".repeat(64),
   provider_receipt: "sha256:" + "d".repeat(64) };
 
-async function fixture(exact: boolean, external = false) {
+async function fixture(exact: boolean, external = false, sourceId = "source:original") {
   const root = await mkdtemp(join(tmpdir(), "loopx-return-transaction-"));
   const folder = join(root, ".local", "manager-context");
-  const entry: JsonObject = { request_id: id, goal_id: "research", agent_id: "worker", source_id: "source:original",
+  const entry: JsonObject = { request_id: id, goal_id: "research", agent_id: "worker", source_id: sourceId,
     ...(exact ? { goal_ref: ref } : {}) };
   const route = { ...entry, session_id: "session", client_turn_id: "original", channel_id: external ? "manager.external.fixture" : "manager" };
   const reply = { ...entry, decision: "adopt", phase: "conclusion", text: "Independent findings." };
@@ -61,6 +68,20 @@ for (const exact of [false, true]) {
     } finally { await f.close(); }
   });
 
+  test(`a local transcript cannot confirm an external terminal return (${exact})`, async () => {
+    const f = await fixture(exact, true);
+    try {
+      await f.put(f.statePath, {status: "delivered", delivered_at: now, ...(exact ? {goal_ref: ref} : {})});
+      const damaged = await readFile(f.statePath);
+      const plan = await f.run("prepare");
+      assert.equal(plan.action, "skip");
+      const attempted = await f.run("settle", {private_readback: {message_id: conclusionMessageId,
+        turn_id: "turn", role: "agent", origin: "manager_followup", created_at: now}});
+      assert.equal(attempted.processed, 0);
+      assert.deepEqual(await readFile(f.statePath), damaged);
+    } finally { await f.close(); }
+  });
+
   test(`provider acceptance survives response loss and resumes by verification (${exact})`, async () => {
     const f = await fixture(exact, true);
     try {
@@ -70,10 +91,12 @@ for (const exact of [false, true]) {
       const resumed = await f.run("prepare", { now: "2026-01-02T03:06:05.123456+00:00" });
       assert.equal(resumed.action, "verify");
       assert.deepEqual(resumed.attempt, attempt);
+      assert.equal((await f.state()).unverified_since, now);
       await f.run("settle", { ...resumed, now: "2026-01-02T03:06:05.123456+00:00", outcome: { kind: "verified",
         verification: { verification_performed: true, reply_verified: true } } });
       assert.equal((await f.state()).status, "delivered");
       assert.equal((await f.state()).provider_receipt, attempt.provider_receipt);
+      assert.equal((await f.state()).unverified_since, undefined);
       assert.equal((await f.run("prepare")).action, "skip");
     } finally { await f.close(); }
   });
@@ -119,6 +142,7 @@ for (const exact of [false, true]) {
       await f.run("settle", { ...plan, outcome: { kind: "locator_unavailable" } });
       assert.equal((await f.state()).status, "explicit_unverified");
       assert.deepEqual((await f.state()).attempt, corrupt);
+      assert.equal((await f.state()).unverified_since, null);
     } finally { await f.close(); }
   });
 }
@@ -135,6 +159,47 @@ test("concurrent exact admission is single flight and stale settlement cannot ov
     assert.deepEqual(await readFile(f.statePath), bytes);
   } finally { await f.close(); }
 });
+
+for (const [stop, expectedAction, expectedStatus, expectedEffects] of [
+  ["before-prepare", "send", "delivered", 1],
+  ["after-dispatch", "skip", "explicit_unverified", 0],
+  ["after-effect", "skip", "explicit_unverified", 1],
+  ["after-locator", "verify", "delivered", 1],
+  ["after-settle", "skip", "delivered", 1],
+] as const) {
+  test(`another process recovers the exact return after worker exit at ${stop}`, async () => {
+    const f = await fixture(true, true);
+    try {
+      const receiver = join(f.root, "receiver.jsonl");
+      await writeFile(receiver, "");
+      const worker = fileURLToPath(new URL("./manager_return_crash_worker.ts", import.meta.url));
+      const exited = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", worker], {
+        input: JSON.stringify({command: f.command, receiver, attempt, stop}), encoding: "utf8", timeout: 15000,
+      });
+      assert.equal(exited.status, 83, exited.stderr || String(exited.error));
+      const recovery = {now: "2026-01-03T03:04:05Z"};
+      const plan = await f.run("prepare", recovery);
+      assert.equal(plan.action, expectedAction);
+      if (plan.action === "send") {
+        const dispatched = await f.run("dispatch", {...plan, ...recovery});
+        await appendFile(receiver, attempt.message_ref + "\n");
+        const saved = await f.run("attempt", {...dispatched, ...recovery, attempt});
+        await f.run("settle", {...saved, ...recovery, outcome: {kind: "sent", external_write_performed: true,
+          reply_verified: true, idempotency_key: attempt.provider_receipt}});
+      } else if (plan.action === "verify") {
+        const effects = (await readFile(receiver, "utf8")).trim().split("\n");
+        const locator = (plan.attempt as JsonObject).message_ref;
+        await f.run("settle", {...plan, ...recovery, outcome: {kind: "verified", verification: {
+          verification_performed: true, reply_verified: effects.length === 1 && effects[0] === locator,
+        }}});
+      }
+      assert.equal((await f.state()).status, expectedStatus);
+      assert.equal((await f.run("prepare", recovery)).action, "skip");
+      assert.deepEqual((await readFile(receiver, "utf8")).split("\n").filter(Boolean),
+        Array(expectedEffects).fill(attempt.message_ref));
+    } finally { await f.close(); }
+  });
+}
 
 test("a legacy transaction cannot rewrite a saved exact attempt", async () => {
   const f = await fixture(true, true);
@@ -154,6 +219,39 @@ test("a legacy transaction cannot rewrite a saved exact attempt", async () => {
     const recovery = await f.run("prepare", { now: legacy.now });
     assert.equal(recovery.action, "verify");
     assert.deepEqual(recovery.attempt, attempt);
+  } finally { await f.close(); }
+});
+
+test("exact dispatch and replay require the same live admission and preserve late receipts", async () => {
+  const f = await fixture(true, true);
+  try {
+    const plan = await f.run("prepare");
+    const deadline = "2026-01-02T03:05:05.123456Z";
+    await assert.rejects(f.run("dispatch", {...plan, now: "2026-01-02T03:04:05.123455Z"}), /outside admission window/);
+    await assert.rejects(f.run("dispatch", {...plan, replay: true}), /checkpoint mismatch/);
+    await assert.rejects(f.run("dispatch", {...plan, token: "foreign"}), /admission changed/);
+    const sent = await f.run("dispatch", {...plan, now: "2026-01-02T03:05:05.123455Z"});
+    const bytes = await readFile(f.statePath);
+    await assert.rejects(f.run("dispatch", plan), /state changed/);
+    await assert.rejects(f.run("dispatch", sent), /checkpoint mismatch/);
+    await f.run("dispatch", {...sent, replay: true, now: "2026-01-02T03:05:05.123455Z"});
+    await assert.rejects(f.run("dispatch", {...sent, replay: true, now: deadline}), /outside admission window/);
+    assert.deepEqual(await readFile(f.statePath), bytes);
+    const saved = await f.run("attempt", {...sent, attempt, now: deadline});
+    assert.deepEqual((await f.state()).attempt, attempt);
+    await assert.rejects(f.run("dispatch", {...saved, replay: true}), /unavailable/);
+  } finally { await f.close(); }
+});
+
+test("a terminalized admission denies the old worker's deferred dispatch", async () => {
+  const f = await fixture(true, true);
+  try {
+    const old = await f.run("prepare");
+    const takeover = {now: "2026-01-02T03:06:05.123456Z"};
+    assert.equal((await f.run("prepare", takeover)).action, "skip");
+    const bytes = await readFile(f.statePath);
+    await assert.rejects(f.run("dispatch", {...old, ...takeover}), /dispatch already closed/);
+    assert.deepEqual(await readFile(f.statePath), bytes);
   } finally { await f.close(); }
 });
 
@@ -268,7 +366,7 @@ test("scan skips terminal and corrupt records but locked admission rechecks ever
     transactManagerReturnDelivery({ ...f.command, phase: "scan", candidates });
   try {
     assert.deepEqual((await scan()).candidates, [{ request_id: id, result_key: "conclusion" }]);
-    await f.put(f.statePath, { status: "delivered" });
+    await f.put(f.statePath, { status: "delivered", message_id: conclusionMessageId });
     assert.deepEqual((await scan()).candidates, []);
     assert.equal((await f.run("prepare")).action, "skip");
     await writeFile(f.statePath, "{broken");
@@ -435,3 +533,204 @@ for (const exact of [false, true]) {
     });
   }
 }
+
+test("scan emits terminal_candidates strictly for immutable terminal states", async () => {
+  for (const exact of [false, true]) {
+    for (const status of ["delivered", "superseded", "explicit_unverified"]) {
+      const f = await fixture(exact, true);
+      try {
+        await f.put(f.statePath, { status, ...(status === "delivered" ? { message_id: conclusionMessageId } : {}),
+          ...(exact ? { goal_ref: ref } : {}) });
+        const result = await f.run("scan", { candidates: [{ request_id: id, result_key: "conclusion" }] });
+        assert.deepEqual(result.candidates, []);
+        assert.deepEqual(result.terminal_candidates, [{ request_id: id, result_key: "conclusion" }]);
+      } finally { await f.close(); }
+    }
+    for (const [label, body] of [
+      ["absent", null],
+      ["queued", { status: "queued" }],
+      ["retry_future", { status: "retry_pending", retry_at: "2026-01-02T04:04:05+00:00" }],
+      ["admitted_future", { status: "admitted", ...(exact ? { goal_ref: ref } : {}), admission: { expires_at: "2026-01-02T04:04:05+00:00" } }],
+      ["verification_required", { status: "verification_required", attempt }],
+    ] as const) {
+      const f = await fixture(exact, true);
+      try {
+        if (body !== null) await f.put(f.statePath, body);
+        const result = await f.run("scan", { candidates: [{ request_id: id, result_key: "conclusion" }] });
+        assert.deepEqual(result.terminal_candidates, [], `${exact}:${label} must stay uncached`);
+      } finally { await f.close(); }
+    }
+  }
+});
+
+test("scan gates chained follow-ups on predecessor readiness without caching blocked rows as terminal", async () => {
+  const followKey = "conclusion-00000001";
+  const followPath = (folder: string) => join(folder, "replies", id, `${followKey}.json`);
+  const followPayload = { request_id: id, goal_id: "research", agent_id: "worker",
+    source_id: "source:original", decision: "adopt", phase: "conclusion",
+    result_key: followKey, previous_result_key: "conclusion", update_id: "u1",
+    text: "Updated findings." };
+
+  for (const state of [null, { status: "retry_pending", retry_at: "2026-01-02T04:04:05+00:00" }]) {
+    const f = await fixture(false, true);
+    try {
+      await f.put(followPath(f.folder), followPayload);
+      if (state) await f.put(f.statePath, state);
+      const blocked = await f.run("scan", { candidates: [{ request_id: id, result_key: followKey }] });
+      assert.deepEqual(blocked.candidates, []);
+      assert.deepEqual(blocked.terminal_candidates, []);
+      await f.put(f.statePath, { status: "delivered" });
+      const ready = await f.run("scan", { candidates: [{ request_id: id, result_key: followKey }] });
+      assert.deepEqual(ready.candidates, [{ request_id: id, result_key: followKey }]);
+      assert.deepEqual(ready.terminal_candidates, []);
+    } finally { await f.close(); }
+  }
+
+  for (const invalidFollow of ["{broken", JSON.stringify({ ...followPayload, previous_result_key: "../escape" })]) {
+    const f = await fixture(false, true);
+    try {
+      await writeFile(followPath(f.folder), invalidFollow);
+      const result = await f.run("scan", { candidates: [{ request_id: id, result_key: followKey }] });
+      assert.deepEqual(result.candidates, [{ request_id: id, result_key: followKey }]);
+      assert.deepEqual(result.terminal_candidates, []);
+    } finally { await f.close(); }
+  }
+});
+
+test("a legacy external dispatch fences stale senders and survives a revoked grant", async () => {
+  const f = await fixture(false, true);
+  try {
+    const first = await f.run("prepare");
+    const stale = await f.run("prepare");
+    const revoked = { ...f.facts, grant: { targets: [] } };
+    await assert.rejects(f.run("dispatch", { ...first, facts: revoked }), /dispatch is unavailable/);
+    const saved = await f.run("dispatch", first);
+    assert.equal((await f.state()).status, "verification_required");
+    await assert.rejects(f.run("dispatch", stale), /state changed/);
+    await assert.rejects(f.run("attempt", { ...stale, attempt }), /state changed/);
+    assert.equal((await f.run("prepare")).action, "verify");
+    assert.equal((await f.run("prepare", { facts: revoked })).action, "skip");
+    assert.equal((await f.state()).status, "explicit_unverified");
+    assert.equal((await f.run("prepare")).action, "skip");
+    await f.run("settle", { ...saved, outcome: { kind: "error" } });
+    assert.equal((await f.state()).error, "provider_locator_unavailable");
+  } finally { await f.close(); }
+});
+
+for (const exact of [false, true]) {
+  test(`only a known refusal permits retry after dispatch (exact=${exact})`, async () => {
+    for (const refused of [false, true]) {
+      const f = await fixture(exact, true);
+      try {
+        const saved = await f.run("dispatch", await f.run("prepare"));
+        await f.run("settle", { ...saved, outcome: refused
+          ? { kind: "sent", external_write_performed: false } : { kind: "error" } });
+        assert.equal((await f.state()).status, refused ? "retry_pending" : "explicit_unverified");
+        const after = await f.run("prepare", { now: "2026-01-03T03:04:05Z" });
+        assert.equal(after.action, refused ? "send" : "skip");
+      } finally { await f.close(); }
+    }
+  });
+}
+
+test("an expired historical admission cannot establish when provider uncertainty began", async () => {
+  const f = await fixture(true, true);
+  try {
+    await f.run("prepare");
+    const old = await f.state();
+    delete old.admission.dispatch_started;
+    await f.put(f.statePath, old);
+    await f.run("prepare", {now: "2026-01-02T03:10:00Z"});
+    const recovered = await f.state();
+    assert.equal(recovered.status, "explicit_unverified");
+    assert.equal(recovered.unverified_since, null);
+  } finally { await f.close(); }
+});
+
+test("a restored admission cannot reuse its token after the surviving checkpoint advanced", async () => {
+  const f = await fixture(true, true);
+  const witnessDirectory = await mkdtemp(join(tmpdir(), "loopx-return-recovery-"));
+  try {
+    const replyPath = join(f.folder, "replies", id, "conclusion.json");
+    const result = JSON.parse(await readFile(replyPath, "utf8"));
+    const args = {...f.command, witness_directory: witnessDirectory, result, route: f.facts.route};
+    const enrolled = await enrollReturnWitness(args);
+    await f.put(replyPath, {...result, return_witness_id: enrolled.id});
+    const run = (phase: string, fields: JsonObject = {}) => f.run(phase, {...fields, witness_directory: witnessDirectory});
+    const first = await run("prepare");
+    const before = await f.state();
+    const dispatched = await run("dispatch", first);
+    await run("settle", {...dispatched, outcome: {kind: "sent", external_write_performed: false}});
+    const next = await run("prepare", {now: "2026-01-02T03:14:05Z"});
+    assert.notEqual(first.token, next.token);
+    const witnessPath = await returnWitnessPath(args);
+    const head = await readFile(witnessPath);
+    await f.put(f.statePath, before);
+    await assert.rejects(run("dispatch", first), /state changed/);
+    assert.deepEqual(await readFile(witnessPath), head);
+    assert.equal((await f.state()).admission.token, next.token);
+    assert.deepEqual(await enrollReturnWitness({...args, runtime_root: join(f.root, "relocated")}), enrolled);
+    assert.equal(await returnWitnessPath({...args, runtime_root: join(f.root, "relocated")}), witnessPath);
+    await assert.rejects(enrollReturnWitness({...args, result: {...result, text: "different"}}));
+    await assert.rejects(enrollReturnWitness({...args, witness_directory: f.root}));
+    await assert.rejects(enrollReturnWitness({...args, runtime_root: join(witnessDirectory, id.slice(0, 2))}));
+    // The runtime contains a newer receipt than the presented witness. Neither can authorize a POST.
+    await f.put(f.statePath, {...before, return_witness_revision: 99});
+    assert.equal((await run("prepare")).action, "skip");
+    assert.equal((await f.state()).error, "return_recovery_evidence_unavailable");
+    const candidates = [{request_id: id, result_key: "conclusion"}];
+    assert.deepEqual((await run("scan", {candidates})).candidates, []);
+    assert.deepEqual((await run("scan", {candidates, now: "2026-01-02T03:09:05.123456Z"})).candidates, candidates);
+    assert.deepEqual(await readFile(witnessPath), head);
+  } finally {
+    await f.close();
+    await rm(witnessDirectory, {recursive: true, force: true});
+  }
+});
+
+test("the expired untouched owner cannot dispatch after another process receives a fresh token", {timeout: 20000}, async () => {
+  const f = await fixture(true, true, "lark:om_original");
+  const directory = await mkdtemp(join(tmpdir(), "loopx-process-takeover-proof-"));
+  const args = {witness_directory: directory, dispatch_protocol: "checkpoint_before_effect_v1"};
+  const receiver = join(directory, "receiver.jsonl");
+  const worker = fileURLToPath(new URL("./manager_return_crash_worker.ts", import.meta.url));
+  const child = spawn(process.execPath, ["--no-warnings", "--experimental-strip-types", worker], {stdio:["pipe","pipe","pipe","ipc"]});
+  const exited = once(child, "exit");
+  try {
+    const replyPath = join(f.folder, "replies", id, "conclusion.json");
+    const result = JSON.parse(await readFile(replyPath, "utf8"));
+    const enrolled = await enrollReturnWitness({...f.command, ...args, result, route:f.facts.route});
+    await f.put(replyPath, {...result, return_witness_id:enrolled.id});
+    await writeFile(receiver, "");
+    const ready = Promise.race([once(child, "message"), exited.then(() => { throw Error("worker exited before admission"); })]);
+    assert.ok(child.stdin, "worker stdin must be piped");
+    child.stdin.end(JSON.stringify({command:{...f.command, ...args}, receiver, attempt, stop:"pause-before-dispatch"}));
+    const [old] = await ready as [JsonObject];
+    assert.equal(old.dispatch_protocol, args.dispatch_protocol);
+    const original = await readFile(f.statePath);
+    const atDeadline = {...args, now:"2026-01-02T03:05:05.123456Z"};
+    assert.equal((await f.run("prepare", {...args, now:"2026-01-02T03:05:05.123455Z"})).action, "skip");
+    assert.equal((await f.run("prepare", {...atDeadline, facts:{...f.facts, grant:{source_id:"revoked", targets:[]}}})).action, "skip");
+    assert.deepEqual(await readFile(f.statePath), original);
+    const next = await f.run("prepare", atDeadline);
+    assert.equal(next.action, "send");
+    assert.notEqual(next.token, old.token);
+    const nextState = await readFile(f.statePath);
+    child.send("resume");
+    assert.equal((await exited)[0], 84);
+    await assert.rejects(f.run("attempt", {...args, ...old, attempt}), /state changed/);
+    await assert.rejects(f.run("settle", {...args, ...old, outcome:{kind:"error"}}), /state changed/);
+    assert.deepEqual(await readFile(f.statePath), nextState);
+    assert.equal(await readFile(receiver, "utf8"), "");
+    const started = await f.run("dispatch", {...atDeadline, ...next});
+    await appendFile(receiver, "original effect\n");
+    const saved = await f.run("attempt", {...atDeadline, ...started, attempt});
+    await f.run("settle", {...atDeadline, ...saved, outcome:{kind:"sent", external_write_performed:true, reply_verified:true,
+      idempotency_key:attempt.provider_receipt}});
+    assert.equal((await f.state()).status, "delivered");
+    assert.equal(await readFile(receiver, "utf8"), "original effect\n");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) { child.kill(); await exited; }
+    await f.close(); await rm(directory, {recursive:true, force:true});
+  }
+});

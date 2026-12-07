@@ -16,6 +16,69 @@ When the observed execution used the finding's tested input revision, result
 attachments can bind it once and select the evidence to reuse. Readback and
 standalone observations keep the complete observation form. [Execution evidence authoring](../../../docs/reference/protocols/explore-result-from-path-delta-v0.md#execution-evidence-on-the-same-input)
 
+An existing candidate execution observation can also carry optional
+`verification_evidence`. Supply `baseline`, `environment` and `source` as
+`{ref, sha256}` pairs. Use the actual observed `host` identifier. Each
+`proofs` item (`external_verifier`, `warm_session_cache`, `white_box_hooks`,
+`receipt_compaction`) adds its owning `criterion_id` to the versioned reference. In `costs`,
+record measured `{value, evidence_ref}` for `warm_cache_tokens`,
+`cold_cache_tokens`, `verifier_seconds`, `human_confirmations`, or
+`tool_interceptions`. All references belong to the enclosing observation.
+Omit an unmeasured field. A measured zero is a value.
+
+The **Verification evidence packet** on **Research** reads these records and
+the Goal's existing acceptance and lifecycle projections. A current owner-pinned
+check must attest the candidate's recorded result reference and SHA-256
+alongside the named criterion's receipt versions. Each proof role needs a
+distinct receipt. If the current check cannot be read, the current tier is
+unknown. Read-only snapshots label saved verification as archived.
+L0 covers independent evaluation, L1 also covers the warm session, and L2 adds
+tool hooks and receipt compaction. The reader works with opaque host names and
+uses existing acceptance reads for local version freshness. Opening the packet
+reads saved evidence without launching a verifier.
+
+## Read execution evidence in the App
+
+Open a Goal's **Research / 研究** view, select its question in the history,
+then expand **Read saved findings / 阅读已保存的结论** and select the finding. Expand
+**Actual execution and resource observations / 实际执行与资源观测** to compare
+the planned and executed methods, read the change reason, elapsed time and
+limit, iterations, stop reason, and the input, candidate and result references.
+The history detail uses the same reader.
+
+![Research history and saved evidence entry](assets/execution-feedback-entry.png)
+
+Keep execution detail closed while browsing conclusions; open it when checking
+whether a result belongs to the intended execution. The example below records
+a change from `broad-search` to `targeted-check`. Its elapsed time is measured,
+while the iteration count is unknown. **Not measured / 未测量** stays unknown;
+a finding without an observation has no execution detail. A rejected response
+shows an error and hides stale result facts; use **Refresh evidence / 刷新证据**
+after the source or transport is repaired.
+
+![Execution detail with measured and unknown values](assets/execution-feedback-detail.png)
+
+On a narrow screen, references wrap within the reader. The same controls and
+unknown-value distinctions remain available.
+
+![Execution evidence on a narrow screen](assets/execution-feedback-narrow.png)
+
+These illustrations use synthetic findings with a packaged App and isolated
+SQLite backend. Reading evidence does not run a method or enable a capability.
+Recorded execution alone does not prove model adoption, method effectiveness,
+or an independently accepted outcome.
+
+### A saved finding has no execution detail
+
+First check whether that finding's source actually records an observation.
+Omission is valid and must not be replaced with guessed values. Older App
+builds can also omit recorded observations in saved findings while retaining
+them in research history. If the same source has execution detail in history
+but the saved finding looks like this earlier reader, update the App and
+refresh the evidence. Updating a reader does not execute the method again.
+
+![Earlier saved-finding reader omitting recorded execution detail](assets/execution-feedback-legacy-reader.png)
+
 ## Quantitative findings
 
 An ordinary result attachment can include `measurements`, saved on its existing
@@ -208,7 +271,7 @@ Ordinary `turn run-once` accepts the same inline `explore_result` inside the
 Host's existing `agent_vision_json`. It retains one decoded Vision packet,
 then uses the original attachment parser and delivery owner. A failed delivery
 leaves quota unspent and recovers from the original Run on the same Turn;
-completed replay repeats neither Host work, finding ingestion nor quota spend.
+
 Off mode with an omitted attachment creates no finding; supplied invalid or
 disabled attachments reject before Todo completion and primary writeback. The
 completion path uses the same capability preflight before lifecycle effects;
@@ -238,7 +301,6 @@ and, when linked to eligible work, its exact-source comparison cards. They need
 no `writeback-result` origin tag. Read the page before optionally binding a
 `selected_candidate`; normal source-revision, Todo-link and followthrough checks
 still apply. Unmeasured manual notes retain their existing summary/audit path.
-Reading or selecting a measured result does not certify adoption or execution.
 
 ## At a Glance
 
@@ -476,7 +538,7 @@ summary limit. This raises the previous 300/300 attachment and 1200 summary
 limits to preserve legal Goal route decisions and their last negative condition.
 The next-turn view preserves that entire summary, with the same three-result
 default and existing paginated detail reads. Short findings and off mode retain
-their behavior. This is a transport limit change, not evidence of model adoption.
+their behavior. This is a transport limit change.
 
 Alternatively, add `--explore-result-json result.json` to the ordinary admitted work
 writeback, retaining its Goal, Agent, Todo, Turn and delivery fields. When both
@@ -554,8 +616,7 @@ in the interpretation. Use the existing optional `question_update` to close an
 answered question independently of finding status or overall Goal completion.
 Existing recorded statuses and the CLI finding default are unchanged.
 
-Use `tentative` for inconclusive observations or prerequisite failures. Neither
-compilation failure nor a score alone supplies a scientific interpretation.
+Use `tentative` for inconclusive observations or prerequisite failures.
 Routine work without reusable evidence needs no attachment. Omitting the option
 preserves ordinary writeback behavior; disabled Explore rejects an attachment
 before committing it. Disable further ingestion through the existing
@@ -662,9 +723,9 @@ canonical truncation.
 exploration goals that need to try several plausible next todos at once. It
 uses a CPU branch-prediction analogy plus a DSpark-inspired scheduler: rank
 open agent todos, estimate branch confidence and expected evidence units,
-choose a confidence-scheduled verification prefix, select one `primary` branch
-plus safe `speculative` branches, and reject branches whose declared write
-scopes overlap an already-selected branch.
+choose a confidence-scheduled verification prefix, and select one `primary`
+branch plus eligible `speculative` branches. Distinct Todos can appear in the same plan even when their declared
+write scopes overlap. Todos claimed by another agent stay out of the selection.
 
 Accuracy note on the DSpark citation (arXiv:2607.05147): real DSpark truncates
 a semi-autoregressive draft block at the first per-step confidence below a
@@ -679,8 +740,7 @@ The command is read-only and sits behind the same effective Goal-mode gate as
 `worker-branch-plan` (see "Per-Goal Opt-In Gate" below): without
 `explore_harness.enabled=true` on the Goal's effective orchestration boundary it returns
 a disabled packet, and `--width` is capped by `max_children` in addition to
-its own ceiling. It does not claim todos, acquire leases, launch agents,
-spend quota, or change the active state. Instead it emits a prediction
+its own ceiling. Instead it emits a prediction
 packet with:
 
 - selected branches, confidence, hazards, and reason codes;
@@ -729,14 +789,13 @@ coordination work by default, because many exploration tasks are read-only.
 Use `--no-allow-unscoped-parallel` when the controller wants unknown scopes to
 collapse back to single-branch execution.
 
-Scope conflicts are based only on mutable `required_write_scopes`. Do not put a
-shared base checkout or an already-built immutable input in that field merely
-because multiple experiments read it. Represent reusable inputs with existing
-public-safe capability labels such as `shared_implementation:<name>` or
-`shared_artifact:<name>`, then give each experiment its own variant or launch
-output scope. Those lanes may run in parallel. If the shared build itself is
-still mutable, keep its path in `required_write_scopes`; the planner will
-correctly serialize lanes that could write the same artifact.
+The plan is read-only. At execution time the [task lease](../../../docs/reference/canonical-lease-renew.md)
+protects Todo ownership and the physical checkout. Agents editing overlapping
+repository paths for different Todos can use separate worktrees. Record mutable
+outputs in `required_write_scopes` and describe shared, immutable inputs with
+`shared_implementation:<name>` or `shared_artifact:<name>`. For a build that
+writes to a shared location outside the worktrees, coordinate access to that
+location before launching either task.
 
 ## Optional Worker Branch Plan
 
@@ -783,15 +842,15 @@ Declaring resource capacities is an explicit portfolio-fill mode: the requested
 overall width becomes the selection ceiling instead of the legacy confidence
 prefix, while existing scores, hazards, and typed evidence remain unchanged.
 An available slot therefore makes a ranked candidate eligible for the analysis
-packet; it is not evidence that the candidate is valuable enough to execute.
+packet.
 The agent must still apply the goal's evidence, serving-cost, quota, claim, and
 lease gates before launch.
 
 When a higher-ranked candidate is rejected because its dependency is not in the
-selected wave, its write scope conflicts with an already selected branch, or it
-has another planner hazard, selection keeps scanning. A later safe candidate in
-the same resource lane can backfill the released predicted slot in the same
-call. `continuous_monitor` todos stay diagnostic-only and never consume a
+selected wave or it has another planner hazard, selection keeps scanning. The
+worker planner also checks for overlapping write scopes across worker lanes. A
+later safe candidate in the same resource lane can backfill the released
+predicted slot in the same call. `continuous_monitor` todos stay diagnostic-only and never consume a
 resource slot, even if they carry a resource-lane capability.
 
 Resource inputs are optional. With no `--resource-capacity`, unlaned and legacy
@@ -921,15 +980,13 @@ Writeback replays the current canonical task links and exact page without
 replacing the original global stride basis or changing its review revision.
 Changed links, a missing/closed task or another agent's claim invalidate the
 scoped page. Restart the read after correcting the scope. Unscoped global reads
-and citations retain their existing behavior. This improves evidence delivery;
-it does not prove that the Agent used it or improved an outcome.
+and citations retain their existing behavior. This improves evidence delivery.
 
 Each comparison card retains every linked outcome on that result page, up to
 the same 20-result bound. Expanding `--result-limit` therefore also makes the
 fourth and later displayed outcomes available to `selected_candidate`; writeback
 replays the same page and exact source digest. The default three-result view
-and the separate number-of-cards limit remain unchanged. A larger page grants
-no execution permission and does not certify the quality of a selection.
+and the separate number-of-cards limit remain unchanged.
 
 Planning context also keeps a bounded `typed_evidence_audit` on suggested
 branches with explicit Todo/node links, and up to three existing exploring
@@ -968,8 +1025,7 @@ An authorized `refresh-state` fails when a configured sink cannot sync and
 read back; the caller must retry before claiming delivery. A suppressed run
 may still commit canonical local state, but its packet reports an unsatisfied,
 retryable postcondition and requires a concrete authorized-sync successor.
-With no configured sink, local projection satisfies the postcondition. This
-contract does not enable Explore Harness.
+With no configured sink, local projection satisfies the postcondition.
 
 #### Explore Harness planning gate
 
@@ -1065,8 +1121,7 @@ packets when `spawn_policy.explore_harness.enabled=true`:
 - `selected_gap`: the first pending gap (pending sorts before scheduled, then
   by input count descending, then by stable gap id); at most 3 gaps are
   projected (`MAX_PROJECTED_GAPS`).
-- This legacy projection only considers open experiments; dropping a closed
-  experiment or marking all gaps scheduled does not certify research closure.
+- This legacy projection only considers open experiments.
   The separate typed research shadow requires attributable terminal evidence
   and current input fingerprints. Evidence-backed dismissal and shared
   write-time enforcement remain RFC milestones.
@@ -1512,7 +1567,6 @@ fatal structural preflight, record-mode malformed-item isolation with resume
 continuity, aggregate metric projection, and episode-only adapters without a
 legacy `execute` method.
 
-
 ## Machine default
 
 In Settings → Device → Explore Harness, choose **Off**, **Evidence**, or
@@ -1588,10 +1642,8 @@ ingestion intent，并精确匹配来源、记录时间、canonical finding 与�
 此路径不写图或 Todo。未完成交付仍须遵守普通写入与归属检查，冲突附件重试仍拒绝。
 CLI 附件解析保留结构合法的历史输入，由既有 primary owner 精确匹配不可变重试；
 新 primary 写入和新 ingestion intent 仍在产生效果前检查执行与测量归属。
-解析成功不代表新写入合格，也不提供公开的绕过参数。
 
-`explore source-history-reconcile` 合并已注册且缺失的各结果最新记录，不是恢复完整
-归档前缀。预览与执行对该子集应用相同的普通写入校验，并在锁内绑定 canonical
+`explore source-history-reconcile` 合并已注册且缺失的各结果最新记录。预览与执行对该子集应用相同的普通写入校验，并在锁内绑定 canonical
 快照；部分旧 finding 归因矛盾不会
 阻断其他合法结果恢复。计划通过 `blocked_event_count`、被阻断事件 id 的摘要和
 `blocked_reasons` 报告原因，Markdown 的 warnings 同时显示这些原因。被阻断记录

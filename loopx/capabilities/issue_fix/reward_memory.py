@@ -4,7 +4,6 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import time
 import hashlib
 import json
-from typing import Protocol, runtime_checkable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ...control_plane.runtime.public_safety import public_safe_compact_text
@@ -29,12 +28,6 @@ from ..semantic_preference.reward_memory import run_semantic_preference_reward_m
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
-
-
-@runtime_checkable
-class _RecallItemView(Protocol):
-    target_class: str
-    content_summary: str
 
 
 def _mapping(value: object) -> PayloadView:
@@ -243,7 +236,12 @@ def _run_automatic_surface_recall(
     workspace_ref = str(scope["workspace_ref"])
     repository_ref = str(scope["project_ref"])
     recall_corpora = route.get("recall_corpora")
-    corpora = recall_corpora if isinstance(recall_corpora, Sequence) else ()
+    corpora = (
+        recall_corpora
+        if isinstance(recall_corpora, Sequence)
+        and not isinstance(recall_corpora, (str, bytes))
+        else ()
+    )
     checkpoints: dict[str, Payload] = {
         str(corpus_entry["corpus_id"]): {
             "verified": policy_entry["enabled"] is True,
@@ -702,10 +700,10 @@ def _reviewer_notification_before_send_base(
 
 
 def _reviewer_notification_policy_from_item(item: object) -> Payload | None:
-    if not isinstance(item, _RecallItemView) or item.target_class != "hard_policy":
+    if getattr(item, "target_class", None) != "hard_policy":
         return None
     try:
-        payload = json.loads(str(item.content_summary or ""))
+        payload = json.loads(str(getattr(item, "content_summary", "") or ""))
     except json.JSONDecodeError:
         return None
     if (

@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
+import { ProductMark } from "./ProductMark";
 import { usePublicPageNavigation } from "./usePublicPageNavigation";
 
 import issueEvidenceUrl from "../../../../docs/assets/long-running-loop-openviking-trajectory.png?url";
@@ -309,15 +310,6 @@ const content = {
 function getBasePath() {
   const base = import.meta.env.BASE_URL;
   return base.endsWith("/") ? base : `${base}/`;
-}
-
-function ProductMark() {
-  return (
-    <span className="product-mark" aria-hidden="true">
-      <span />
-      <span />
-    </span>
-  );
 }
 
 function StatusPill({

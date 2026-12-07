@@ -1,7 +1,7 @@
 /** Native account availability and handoff policy. No credentials or effects here.
  * These states belong to this optional provider, not the LoopX quota ledger.
  */
-export type Availability = "available" | "exhausted" | "unknown" | "auth_required";
+export type Availability = "available" | "exhausted" | "unknown" | "auth_required" | "plan_ineligible";
 export type Observation = {
   slot: string;
   observed_at: number;
@@ -16,6 +16,7 @@ export type Account = {
   primary_used: number | null;
   secondary_used: number | null;
   credits_available: boolean | null;
+  plan_type?: string | null;
 };
 export type ApiRole = "disabled" | "fallback" | "primary";
 export type Policy = { enabled: boolean; slots: string[]; cooldown_seconds: number;
@@ -48,12 +49,13 @@ export function modelRoute(input: {consumer: string; native: Record<string, any>
 export function stewardRoute(input: {
   now: number; primary: string; pool: string[]; current: string;
   native: Record<string, any>; primary_capacity: Record<string, any> | null;
+  fallback_capacity?: Record<string, any> | null;
   blocked_primary?: Record<string, any> | null;
   api_ready?: boolean;
 }) {
   const no = {endpoint: null, blocked_primary: input.blocked_primary ?? null};
   if (!Number.isFinite(input.now) || !["antigravity", "codex"].includes(input.current)
-      || input.primary !== "antigravity" || !Array.isArray(input.pool)
+      || !["antigravity", "codex"].includes(input.primary) || !Array.isArray(input.pool)
       || input.pool.length !== 2 || new Set(input.pool).size !== 2
       || !input.pool.includes("antigravity") || !input.pool.includes("codex")) return no;
   const validCapacity = (row: Record<string, any> | null | undefined) => row
@@ -65,32 +67,64 @@ export function stewardRoute(input: {
     && typeof row.quota_exhausted === "boolean" && typeof row.normal_completion === "boolean"
     && row.quota_exhausted !== row.normal_completion;
   if (input.blocked_primary != null && !validCapacity(input.blocked_primary)) return no;
-  if (modelRoute({consumer: "steward", native: input.native, api_ready: input.api_ready === true}).api
-      && apiRole(input.native.policy, "steward") === "primary") return {endpoint: "codex", blocked_primary: input.blocked_primary ?? null};
-  const capacity = input.primary_capacity;
-  if (!validCapacity(capacity) || !capacity || input.now < capacity.observed_at
-      || input.now - capacity.observed_at > 120) return no;
-  let blocked = input.blocked_primary ?? null;
-  if (capacity.quota_exhausted && (!blocked || blocked.execution_id !== capacity.execution_id)) blocked = capacity;
-  const restored = blocked && (blocked.account_ref !== capacity.account_ref
-    || blocked.model_id !== capacity.model_id || blocked.reset_time !== capacity.reset_time
-    || input.now >= Date.parse(blocked.reset_time) / 1000);
-  if (capacity.remaining_fraction > 0 && (!blocked || restored) && (!capacity.quota_exhausted || restored)) {
-    return {endpoint: "antigravity", blocked_primary: blocked};
-  }
   const native = input.native;
-  // API connection/model-list checks do not prove generation allowance. An
-  // already active, explicitly authorized API route remains the native owner's
-  // selection; its pre-output key failover retains that owner's own guards.
+  const role = apiRole(native.policy, "steward");
+  const codexApiPrimary = modelRoute({consumer: "steward", native, api_ready: input.api_ready === true}).api && role === "primary";
   const current = Array.isArray(native.accounts)
     ? native.accounts.find((a: any) => a.slot === native.active_slot) : null;
   const fresh = current && Number.isFinite(current.observed_at)
     && current.observed_at <= input.now && input.now - current.observed_at <= 120;
-  const usable = native.policy?.enabled === true && native.login_matches === true
+  // API connection/model-list checks do not prove generation allowance. An
+  // already active, explicitly authorized API route remains the native owner's
+  // selection; its pre-output key failover retains that owner's own guards.
+  const codexUsable = codexApiPrimary || (native.policy?.enabled === true && native.login_matches === true
     && native.recovery_required === false && (native.api_active === true
       ? modelRoute({consumer: "steward", native, api_ready: input.api_ready === true}).api
-      : native.action === "ready" && fresh && current.availability === "available");
-  return {endpoint: usable ? "codex" : null, blocked_primary: blocked};
+      : native.action === "ready" && fresh && current.availability === "available"));
+
+  if (input.primary === "antigravity") {
+    if (codexApiPrimary) return {endpoint: "codex", blocked_primary: input.blocked_primary ?? null};
+    const capacity = input.primary_capacity;
+    if (!validCapacity(capacity) || !capacity || input.now < capacity.observed_at
+        || input.now - capacity.observed_at > 120) return no;
+    let blocked = input.blocked_primary ?? null;
+    if (capacity.quota_exhausted && (!blocked || blocked.execution_id !== capacity.execution_id)) blocked = capacity;
+    const restored = blocked && (blocked.account_ref !== capacity.account_ref
+      || blocked.model_id !== capacity.model_id || blocked.reset_time !== capacity.reset_time
+      || input.now >= Date.parse(blocked.reset_time) / 1000);
+    if (capacity.remaining_fraction > 0 && (!blocked || restored) && (!capacity.quota_exhausted || restored)) {
+      return {endpoint: "antigravity", blocked_primary: blocked};
+    }
+    return {endpoint: codexUsable ? "codex" : null, blocked_primary: blocked};
+  }
+
+  if (codexUsable) return {endpoint: "codex", blocked_primary: input.blocked_primary ?? null};
+  const slots: unknown[] = Array.isArray(native.policy?.slots) ? native.policy.slots : [];
+  const accountsBySlot = new Map(
+    Array.isArray(native.accounts) ? native.accounts.map((a: any) => [a?.slot, a]) : [],
+  );
+  const allSlotsExhausted = slots.length > 0 && native.policy?.enabled === true
+    && native.login_matches === true && native.recovery_required === false
+    && slots.every(slot => {
+      const a = accountsBySlot.get(slot);
+      return a && (a.availability === "exhausted" || a.availability === "plan_ineligible")
+        && ((Number.isFinite(a.observed_at) && a.observed_at <= input.now && input.now - a.observed_at <= 120)
+            || (Number.isFinite(a.reset_at) && a.reset_at > input.now));
+    });
+  const apiFallback = role === "fallback" || native.policy?.api_fallback === true;
+  if (!allSlotsExhausted || (apiFallback && input.api_ready === true)) return no;
+  const fallback = input.fallback_capacity;
+  if (!validCapacity(fallback) || !fallback || fallback.observed_at > input.now
+      || input.now - fallback.observed_at > 120) return no;
+  const blocked = input.blocked_primary ?? null;
+  const unblockedFallback = !blocked || blocked.account_ref !== fallback.account_ref
+    || blocked.model_id !== fallback.model_id || blocked.reset_time !== fallback.reset_time
+    || input.now >= Date.parse(blocked.reset_time) / 1000;
+  if (fallback.remaining_fraction > 0 && !fallback.quota_exhausted
+      && fallback.normal_completion === true && unblockedFallback) {
+    return {endpoint: "antigravity", blocked_primary: blocked};
+  }
+  return no;
 }
 
 /** Diagnostic liveness only; this never grants switching or process authority. */
@@ -147,13 +181,22 @@ export function account(observation: Observation, now: number): Account {
   result.credits_available = credits?.unlimited === true || credits?.hasCredits === true
     || credits?.has_credits === true || (number(balance) && balance > 0) ? true
     : credits && (credits.hasCredits === false || credits.has_credits === false || balance === 0) ? false : null;
+  const rawPlan = usage.plan_type ?? usage.planType;
+  const planType = typeof rawPlan === "string" && /^[a-z0-9_-]{1,32}$/.test(rawPlan.trim().toLowerCase())
+    ? rawPlan.trim().toLowerCase() : null;
+  if (planType !== null) result.plan_type = planType;
+  // A downgraded/expired free ChatGPT plan cannot serve paid Codex models
+  // even when its monthly free window reports 0% used.
+  if (planType === "free" && result.credits_available !== true) {
+    result.availability = "plan_ineligible";
+    return result;
+  }
   // A reset passing makes an old 100% sample unknown, never a new allowance.
   if (values.some(v => v.used === null || (v.used === 100 && (v.reset === null || v.reset <= now)))) return result;
   const blocked = values.filter(v => v.used === 100);
   if (blocked.length) {
     result.reset_at = Math.max(...blocked.map(v => v.reset!));
-    // Subscription exhaustion alone does not prove a credit-funded account is
-    // unusable. This observer never buys credits or invokes a paid reset.
+        //  This observer never buys credits or invokes a paid reset.
     result.availability = result.credits_available === true ? "available"
       : result.credits_available === false ? "exhausted" : "unknown";
   } else if (values.length && limits.allowed !== false && limits.limit_reached !== true) {
@@ -170,29 +213,34 @@ export function decide(input: {
 }) {
   const accounts = input.observations.map(o => account(o, input.now));
   const onApi = input.api?.slot === input.active;
-  const output = (action: string, target: string | null = null, retry_at: number | null = null) =>
-    ({ action, target, retry_at, accounts,
+  const output = (action: string, target: string | null = null, retry_at: number | null = null) => {
+    const proofAccounts = action === "switch" && !input.manual_slot
+      ? accounts.filter(a => target === input.api?.slot
+        ? a.slot === input.active || input.policy.slots.includes(a.slot)
+        : a.slot === input.active || a.slot === target)
+      : [];
+    return { action, target, retry_at, accounts,
       restart_clients: action === "switch" && input.policy.restart_clients === true,
       force_quit_clients: action === "switch" && input.policy.restart_clients === true
         && input.policy.force_quit_clients === true,
-      valid_until: action === "switch" && !input.manual_slot
-        ? Math.min(...accounts.filter(a => target === input.api?.slot
-          ? a.slot === input.active || input.policy.slots.includes(a.slot)
-          : a.slot === input.active || a.slot === target).map(a => a.observed_at + 120))
-        : null });
+      valid_until: proofAccounts.length ? Math.min(...proofAccounts.map(a => a.observed_at + 120)) : null };
+  };
   if (input.recovery_required) return output("recovery_required");
   if (!input.login_matches || !input.active) return output("selection_changed");
   if (!input.manual_slot && !input.policy.enabled) return output("disabled");
+  const allowed = input.policy.slots;
   const current = accounts.find(a => a.slot === input.active);
-  if (!input.manual_slot && !onApi && current?.availability !== "exhausted") {
+  const slotUnavailable = (a: Account | undefined) =>
+    a?.availability === "exhausted" || a?.availability === "plan_ineligible";
+  const activeDisallowed = allowed.length > 0 && !allowed.includes(input.active);
+  if (!input.manual_slot && !onApi && !slotUnavailable(current) && !activeDisallowed) {
     return output(current?.availability === "available" ? "ready"
       : current?.availability === "auth_required" ? "auth_required" : "quota_unknown", null, input.now + 60);
   }
   const cooldown = input.last_switch_at == null ? 0 : input.last_switch_at + input.policy.cooldown_seconds;
   if (!input.manual_slot && cooldown > input.now) return output("cooldown", null, cooldown);
-  const allowed = input.policy.slots;
   const index = allowed.indexOf(input.active);
-  const order = [...allowed.slice(index + 1), ...allowed.slice(0, index + 1)];
+  const order = index >= 0 ? [...allowed.slice(index + 1), ...allowed.slice(0, index + 1)] : [...allowed];
   const candidates = order.flatMap(slot => {
     const candidate = accounts.find(a => a.slot === slot && a.availability === "available");
     const used = [candidate?.primary_used, candidate?.secondary_used].filter(number);
@@ -213,9 +261,9 @@ export function decide(input: {
     if (input.api?.ready === true) return output("api_active", null, input.now + 60);
   }
   // A failed/stale subscription read is not permission to incur API costs.
-  // Every authorized subscription must have fresh, measured exhaustion.
+  // Every authorized subscription must have fresh, measured exhaustion or plan ineligibility.
   if (!input.manual_slot && input.policy.api_fallback === true && input.api?.ready
-      && allowed.length > 0 && allowed.every(slot => accounts.find(a => a.slot === slot)?.availability === "exhausted")) {
+      && allowed.length > 0 && allowed.every(slot => slotUnavailable(accounts.find(a => a.slot === slot)))) {
     return output("switch", input.api.slot);
   }
   const resets = accounts.filter(a => allowed.includes(a.slot) && a.availability === "exhausted")

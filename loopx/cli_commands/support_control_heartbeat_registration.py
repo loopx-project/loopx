@@ -52,6 +52,7 @@ def register_heartbeat_control_commands(
             "agent id and a receipt-producing runtime profile."
         ),
     )
+    heartbeat_prompt_parser.add_argument("--resume-codex-session-id", help=argparse.SUPPRESS)
     heartbeat_prompt_parser.add_argument(
         "--agent-scope",
         dest="agent_scopes",
@@ -169,15 +170,11 @@ def register_heartbeat_control_commands(
              "or codex-context-root with the normal per-wake LOOPX_TURN binding.",
     )
 
-    turn_view = heartbeat_prompt_parser.add_mutually_exclusive_group()
-    turn_view.add_argument(
-        "--turn-envelope",
-        action="store_true",
-        help="Explicitly use the short TurnEnvelope dispatcher; requires --decision-output-root. Capture alone keeps the ordinary full decision.",
-    )
-    turn_view.add_argument("--complete-turn", action="store_true",
-        help="Explicitly consume complete v1 Turn context on the generated thin host-owned heartbeat guard. "
-             "Retains the existing legacy --turn-envelope protocol when unselected.")
+    # Saved App loaders can run before the new prompt is written back.
+    # These spellings are accepted only at the loader boundary and select no writer.
+    legacy_loader = heartbeat_prompt_parser.add_mutually_exclusive_group()
+    for flag in ("--turn-envelope", "--complete-turn"):
+        legacy_loader.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
 
     heartbeat_prompt_parser.add_argument(
         "--decision-handoff-socket",

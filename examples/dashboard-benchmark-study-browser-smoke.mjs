@@ -7,10 +7,11 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { legacyDashboardDir } from "./legacy-dashboard-paths.mjs";
 
 const require = createRequire(import.meta.url);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const dashboardDir = resolve(repoRoot, "apps/presentation/dashboard");
+const dashboardDir = legacyDashboardDir(repoRoot);
 const port = Number(process.env.LOOPX_BENCHMARK_STUDY_SMOKE_PORT ?? "5199");
 
 function loadPlaywright() {
@@ -188,10 +189,10 @@ async function main() {
     await desktop.getByRole("button", { name: "Arms", exact: true }).click();
     await desktop.getByText("2/2 countable", { exact: true }).first().waitFor();
     await desktop.getByText("goal-v1 (2)", { exact: true }).waitFor();
-    await desktop.getByText("contract_miss (1)", { exact: true }).waitFor();
+    await desktop.getByText("contract_miss (1), none (1)", { exact: true }).waitFor();
     await desktop.getByRole("button", { name: "Cases", exact: true }).click();
     await desktop.getByRole("columnheader", { name: "Largest eligible delta", exact: true }).waitFor();
-    await desktop.getByText("goal_hint: +2", { exact: true }).waitFor();
+    await desktop.getByText("goal_hint: +20 pp", { exact: true }).waitFor();
     await desktop.getByText("preservation: 20/20 tests", { exact: true }).first().waitFor();
     await desktop.getByText("reward: 0", { exact: true }).first().waitFor();
     await desktop.getByRole("button", { name: /Countable/ }).first().click();

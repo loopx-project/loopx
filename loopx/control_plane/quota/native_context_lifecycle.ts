@@ -33,6 +33,12 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
   const sameSession = state.session_id === session;
   const same = sameSession && state.cwd === cwd;
   const name = event.hook_event_name;
+  // A lifecycle boundary revokes this session's wake even if the host
+  // spells its workspace differently. Granting reuse still requires the
+  // original workspace. Other context receipts keep their own rules below.
+  if (sameSession && ["SessionStart", "PreCompact", "PostCompact", "Interrupt"].includes(String(name))) {
+    delete state.heartbeat_wake;
+  }
   // PostToolUse reports the command's workdir. It can verify selected bytes
   // from this session's current capture, but cannot replace the host workspace.
   const selectedFromToolWorkdir = !same && sameSession && name === "PostToolUse"
@@ -45,10 +51,19 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
   const fileEpochCurrent = recoveryFile?.continuity_basis === "captured_file"
     && jsonObject(recoveryFile.target)?.context_epoch === state.context_epoch;
   const invalidate = () => {
+    delete state.heartbeat_wake;
     // Reset is idempotent while already invalid. Pre/PostCompact and the
     // subsequent SessionStart(compact) therefore do not rotate three epochs.
-    if (!state.context_epoch || state.candidate || state.pending || fileEpochCurrent)
+    if (!state.context_epoch || state.candidate || state.pending || fileEpochCurrent) {
+      const previousEpoch = state.context_epoch;
       state.context_epoch = requireNonEmptyString(request.new_epoch, "new native context epoch");
+      if (state.context_epoch !== previousEpoch) {
+        delete state.epoch_prefetch;
+        delete state.quiet_turn;
+        delete state.semantic_unit_anchors;
+        delete state.semantic_unit_folds;
+      }
+    }
     delete state.candidate;
     delete state.pending;
     delete state.active_call; // retire legacy diagnostic-call binding
@@ -57,33 +72,59 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     delete state.section_reads;
     delete state.selected_resume;
   };
+  const applySemanticUnitEventState = () => {
+    const rawAnchor = jsonObject(request.semantic_unit_anchor);
+    if (rawAnchor && typeof rawAnchor.todo_id === "string" && rawAnchor.todo_id
+        && rawAnchor.context_epoch === state.context_epoch) {
+      const anchors = jsonObject(state.semantic_unit_anchors) ?? {};
+      state.semantic_unit_anchors = {...anchors, [rawAnchor.todo_id]: rawAnchor};
+    }
+    const rawFold = jsonObject(request.semantic_unit_fold);
+    if (rawFold && typeof rawFold.todo_id === "string" && rawFold.todo_id
+        && rawFold.context_epoch === state.context_epoch) {
+      const folds = jsonObject(state.semantic_unit_folds) ?? {};
+      state.semantic_unit_folds = {...folds, [rawFold.todo_id]: rawFold};
+    }
+  };
   if (name === "SessionStart") {
     // The provider may qualify the native-selected replay source against the
-    // completed read checkpoint. Neither an event's same ID nor a disk journal
-    // is that observation. Unknown/replaced/truncated histories still reset.
+    // completed read checkpoint.
+    //  Unknown/replaced/truncated histories still reset.
     const candidate = jsonObject(state.candidate);
     if (same && event.source === "resume" && request.resume_verified === true
         && !state.pending && candidate?.basis === NATIVE_CONTEXT_BASIS
         && candidate.capture_bytes_verified === true) return state;
-    if (same && event.source === "resume" && fileEpochCurrent
-        && !(candidate?.native_resume || (state.candidate && !candidate))) {
-      // Resuming a session is not compaction. File comparison does not depend
-      // on model retention; retire that separate assumption when unverified.
-      // A previously qualified history checkpoint that now fails can include
-      // an unreported compaction/rollback, so conservatively rotate below.
-      delete state.candidate;
-      delete state.pending;
-      delete state.active_call;
-      delete state.section_reads;
-      // Selected outputs can establish their own literal sections on a
-      // qualified replay. They never establish a whole-input candidate.
+    const readScope = jsonObject(state.read_scope);
+    const selectedResume = jsonObject(state.selected_resume);
+    const readScopeCurrent = readScope?.session_id === session && readScope.context_epoch === state.context_epoch;
+    const selectedResumeCurrent = readScopeCurrent && typeof selectedResume?.epoch === "string"
+      && selectedResume.epoch === state.context_epoch;
+    if (same && event.source === "resume" && (fileEpochCurrent || selectedResumeCurrent)) {
+      // A selection has its own replay checkpoint, including after a failed
+      // full replay leaves the recovery file in the old epoch.
       const previous = jsonObject(state.consumed_pointers);
       const replayed = jsonObject(request.resume_sections);
       const retained = Object.fromEntries(Object.entries(replayed ?? {}).filter(([address, digest]) =>
         typeof digest === "string" && previous?.[address] === digest));
-      if (Object.keys(retained).length > 0) {
+      if (candidate?.native_resume || (state.candidate && !candidate)) {
+        // Failed complete replay may conceal compaction. Rotate the file
+        // epoch, keeping only the independently verified literal selections.
+        invalidate();
+      } else {
+        // Ordinary resume alone is not compaction or proof of model retention.
+        delete state.candidate;
+        delete state.pending;
+        delete state.active_call;
+        delete state.section_reads;
+      }
+      if (readScopeCurrent && Object.keys(retained).length > 0) {
+        // Only the replay-verified sections move to the new epoch. The next
+        // projection still matches the rest of the scope and each field's digest.
+        state.read_scope = {...readScope, context_epoch: state.context_epoch};
         state.consumed_pointers = retained;
         state.confirmed_read_sections = Object.keys(retained);
+        if (selectedResumeCurrent)
+          state.selected_resume = {...selectedResume, scope: state.read_scope, epoch: state.context_epoch};
       } else {
         delete state.consumed_pointers;
         delete state.confirmed_read_sections;
@@ -92,10 +133,12 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
       return state;
     }
     invalidate();
+    applySemanticUnitEventState();
     return state;
   }
   if (name === "PreCompact" || name === "PostCompact") {
     invalidate();
+    applySemanticUnitEventState();
     return state;
   }
   if (name === "Interrupt") {
@@ -103,6 +146,16 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     return state;
   }
   if (name !== "PostToolUse") return state;
+  if (same && (request.semantic_unit_anchor !== undefined || request.semantic_unit_fold !== undefined)) {
+    applySemanticUnitEventState();
+  }
+  const wake = jsonObject(state.heartbeat_wake);
+  if (same && wake && request.pages_verified === true && Array.isArray(request.pages)) {
+    const page = request.pages.map(jsonObject).find(item =>
+      item?.schema_version === "heartbeat_agent_input_v1" && item.wake_nonce === wake.nonce
+      && jsonObject(item.output_anchor));
+    if (page) state.heartbeat_wake = {...wake, output_anchor: page.output_anchor};
+  }
   const recovery = jsonObject(state.recovery), pending = jsonObject(state.pending);
   if (!recovery || !jsonObject(recovery.target)) return state;
   const pages = Array.isArray(request.pages) ? request.pages : [];

@@ -16,9 +16,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from ...capabilities.native_chat.file_discovery import FileChatDiscovery
 from ...file_lock import try_exclusive_file_lock
 from ...chat_store import _read_json
-from .conversation_identity import identity_ref, lark_private_source
+from .conversation_identity import identity_ref
+from .private_topic_lanes import expected_private_source
 from .goal_channel_transport import call, json_payload, lark_args
 from .group_history import _provider_page
 from .inbox_reply import _message
@@ -229,10 +231,11 @@ def project_private_reply_history(store: Any, session: dict[str, Any],
                 native = _read_json(store.root / "external-requests" / f"{request}.json")
                 if not isinstance(record.get("event"), dict):
                     raise ValueError("unreadable original event")
-                source = lark_private_source(provider_ref=saved["provider_ref"], event=record["event"])
+                source = expected_private_source(
+                    provider_ref=saved["provider_ref"], event=record["event"], saved_context=saved
+                )
                 # Recovery moves the correlation journal forward, retaining its
-                # original failed Turn. Read those exact recorded identities;
-                # suffix spelling is not evidence of an admitted continuation.
+                # original failed Turn. Read those exact recorded identities.
                 recoveries = [native.get("context_recovery") or {}, *native.get("context_recovery_history", [])]
                 if any(not isinstance(row, dict) for row in recoveries):
                     raise ValueError("unreadable recovery identities")
@@ -261,10 +264,25 @@ def project_private_reply_history(store: Any, session: dict[str, Any],
     return result
 
 
+def _project_capture(_path: Path, row: Any) -> dict[str, Any]:
+    """Validate required private-capture fields before caching an unchanged row."""
+    if not isinstance(row, dict) or not isinstance(row.get("event"), dict) or not isinstance(row.get("binding_id"), str):
+        raise ValueError("private capture read is incomplete")
+    return row
+
+
+def _base_private_source(source: object) -> dict[str, Any]:
+    """Compare private p2p source identity across top-level and topic/auto-topic lanes."""
+    if not isinstance(source, Mapping):
+        return {}
+    return {key: value for key, value in source.items() if key != "topic_ref"}
+
+
 class PrivateIngressObserver:
     def __init__(self, transport: Any) -> None:
         self.transport = transport
         self.root = transport.root.parent / "lark-private-ingress"
+        self._capture_discovery = FileChatDiscovery()
 
     def _path(self, binding_id: str) -> Path:
         return self.root / f"{identity_ref(binding_id)}.json"
@@ -455,14 +473,14 @@ class PrivateIngressObserver:
                     **{key: canonical.get(key) for key in ("root_id", "parent_id", "thread_id")}}
                 yield binding["transport_ref"], history
             except (OSError, ValueError, KeyError, TypeError):
-                continue  # Preserve every gap; neither absence nor failure is an answer.
+                continue  # Preserve every gap.
 
     def _records(self) -> list[dict[str, Any]]:
-        records = [json.loads(path.read_text(encoding="utf-8")) for path in self.transport.root.glob("*.json")]
-        if any(not isinstance(row, dict) or not isinstance(row.get("event"), dict)
-               or not isinstance(row.get("binding_id"), str) for row in records):
-            raise ValueError("private capture read is incomplete")
-        return records
+        paths = sorted(self.transport.root.glob("*.json"))
+        return [row for _path, row in self._capture_discovery.rows(
+            self.transport.root, paths,
+            read=lambda path: json.loads(path.read_text(encoding="utf-8")),
+            project=_project_capture)]
 
     def _page(self, profile: str, chat: str, end: float, *, start: float | None = None,
               token: str | None = None) -> tuple[list[Mapping[str, Any]], bool, str | None]:
@@ -510,7 +528,7 @@ class PrivateIngressObserver:
         now = time.time()
         end = now - 5  # Leave live stream/admission a short race window.
         # Keep the live edge responsive. A separate bounded read below covers
-        # earlier history; neither cursor grants historical execution authority.
+        # earlier history.
         cursor = state.get("last_complete_at")
         start = (float(cursor) - 60) if cursor is not None else (now - 86400)
         window_end = min(end, start + 86400)
@@ -564,12 +582,14 @@ class PrivateIngressObserver:
                    and row.get("sender", {}).get("id") in bot_ids}
         # Live admission can complete while the provider read is in flight.
         # Re-read journals before declaring a gap, not the earlier snapshot.
+        carrier_base_source = _base_private_source(carrier["source"])
         captured = set()
         for row in self._records():
             # A prior context binding can have captured this same provider
             # source. Receipt existence is not current execution authority.
             original = row["event"]
-            if (row.get("profile") == profile and row.get("source") == carrier["source"]
+            if (row.get("profile") == profile
+                    and _base_private_source(row.get("source")) == carrier_base_source
                     and original.get("chat_type") == "p2p"
                     and original.get("chat_id") == chat and original.get("sender_id") == owner):
                 captured.add(row["event"]["message_id"])

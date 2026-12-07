@@ -211,6 +211,7 @@ def _iter_rollout_event_lines(
     log_path: Path,
     *,
     strict: bool = False,
+    committed_only: bool = False,
 ) -> Iterator[tuple[int, str]]:
     try:
         handle = log_path.open("rb")
@@ -218,6 +219,11 @@ def _iter_rollout_event_lines(
         return
     with handle:
         for line_number, encoded_line in enumerate(handle, start=1):
+            # A row is committed only after its writer terminated it.  Bytes
+            # after the last newline are abandoned by the next append, so
+            # deduplication must not treat them as an existing record.
+            if committed_only and not encoded_line.endswith(b"\n"):
+                continue
             try:
                 line = encoded_line.decode("utf-8")
             except UnicodeDecodeError:
@@ -233,19 +239,48 @@ def _append_rollout_event_line(
     log_path: Path,
     payload: Mapping[str, Any],
 ) -> None:
-    """Append one readable JSONL row after any torn final record."""
+    """Append one readable JSONL row after any torn final record.
+
+    A row is committed because the writer that appended it also wrote its
+    terminating newline.  Bytes a writer left behind before that newline were
+    never committed and are not readable as a row, so this append drops them
+    instead of finishing them: giving them a newline would claim a commit their
+    writer never made, and marking them would introduce a format every older
+    reader has to learn.  Callers hold the cross-runtime append lock for this
+    log, so an unterminated tail here is abandoned bytes, never a write still
+    in progress.
+    """
 
     encoded = (
         json.dumps(dict(payload), sort_keys=True, ensure_ascii=False).encode("utf-8")
         + b"\n"
     )
     with log_path.open("a+b") as handle:
-        handle.seek(0, 2)
-        if handle.tell() > 0:
-            handle.seek(-1, 2)
-            if handle.read(1) != b"\n":
-                handle.write(b"\n")
+        _drop_unterminated_tail(handle)
         handle.write(encoded)
+
+
+def _drop_unterminated_tail(handle: BinaryIO) -> None:
+    """Discard bytes after the last newline; they were never committed."""
+
+    end = handle.seek(0, 2)
+    if end == 0:
+        return
+    handle.seek(-1, 2)
+    if handle.read(1) == b"\n":
+        return
+    cut = 0
+    position = end
+    while position > 0:
+        start = max(0, position - 65536)
+        handle.seek(start)
+        chunk = handle.read(position - start)
+        index = chunk.rfind(b"\n")
+        if index >= 0:
+            cut = start + index + 1
+            break
+        position = start
+    handle.truncate(cut)
 
 
 def rollout_event_log_path(runtime_root: Path, goal_id: str) -> Path:
@@ -447,7 +482,7 @@ def append_rollout_event(log_path: Path, event: Mapping[str, Any]) -> dict[str, 
     with exclusive_cross_runtime_file_lock(
         log_path, operation="append_rollout_event"
     ):
-        for _, line in _iter_rollout_event_lines(log_path):
+        for _, line in _iter_rollout_event_lines(log_path, committed_only=True):
             if event_id not in line:
                 continue
             try:
@@ -498,14 +533,18 @@ def append_rollout_event_once(
     with exclusive_cross_runtime_file_lock(
         log_path, operation="append_rollout_event_once"
     ):
-        for _, line in _iter_rollout_event_lines(log_path):
+        for _, line in _iter_rollout_event_lines(log_path, committed_only=True):
             try:
                 existing = json.loads(line)
             except json.JSONDecodeError:
                 continue
             if not isinstance(existing, dict):
                 continue
-            if all(existing.get(field) == payload.get(field) for field in fields):
+            if (
+                all(existing.get(field) == payload.get(field) for field in fields)
+                and ("goal_ref" in existing) == ("goal_ref" in payload)
+                and existing.get("goal_ref") == payload.get("goal_ref")
+            ):
                 return existing, False
             if existing.get("event_id") == event_id:
                 if _idempotency_body(existing) == _idempotency_body(payload):
@@ -550,8 +589,11 @@ def iter_rollout_events(
     log_path: Path,
     *,
     strict: bool = False,
+    committed_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    for line_number, line in _iter_rollout_event_lines(log_path, strict=strict):
+    for line_number, line in _iter_rollout_event_lines(
+        log_path, strict=strict, committed_only=committed_only,
+    ):
         event = _parse_rollout_event_line(line, line_number=line_number, strict=strict)
         if event is not None:
             yield event
@@ -609,6 +651,84 @@ def load_rollout_events(log_path: Path, *, limit: int | None = None) -> list[dic
     if limit is None or limit <= 0:
         return list(iter_rollout_events(log_path))
     return _recent_rollout_events(log_path, limit=limit)
+
+
+def _validate_reverse_chunk_size(chunk_size: int) -> int:
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValueError(
+            f"reverse rollout scan chunk_size must be a positive integer, got {chunk_size!r}"
+        )
+    return chunk_size
+
+
+def _iter_reverse_rollout_candidate_lines(
+    handle: BinaryIO,
+    marker: bytes,
+    *,
+    chunk_size: int = 1024 * 1024,
+) -> Iterator[bytes]:
+    """Read backward in blocks, skipping complete interior lines that cannot match."""
+    validated_chunk_size = _validate_reverse_chunk_size(chunk_size)
+
+    def _iterate() -> Iterator[bytes]:
+        position = handle.seek(0, 2)
+        fragments: list[bytes] = []
+        while position > 0:
+            size = min(position, validated_chunk_size)
+            position -= size
+            handle.seek(position)
+            chunk = handle.read(size)
+            first_nl = chunk.find(b"\n")
+            if first_nl < 0:
+                fragments.append(chunk)
+                continue
+            last_nl = chunk.rfind(b"\n")
+            yield b"".join([chunk[last_nl + 1 :], *reversed(fragments)])
+            fragments.clear()
+            if last_nl > first_nl and (not marker or marker in chunk or b"\\u" in chunk):
+                yield from reversed(chunk[first_nl + 1 : last_nl].split(b"\n"))
+            fragments.append(chunk[:first_nl])
+        if fragments:
+            yield b"".join(reversed(fragments))
+
+    return _iterate()
+
+
+def iter_reverse_rollout_events_by_kind(
+    log_path: Path,
+    *,
+    event_kind: str,
+    chunk_size: int = 1024 * 1024,
+) -> Iterator[dict[str, Any]]:
+    """Yield events matching ``event_kind`` newest-first, skipping non-matching JSON parses."""
+    validated_chunk_size = _validate_reverse_chunk_size(chunk_size)
+
+    def _iterate() -> Iterator[dict[str, Any]]:
+        marker = event_kind.encode("utf-8")
+        try:
+            handle = log_path.open("rb")
+        except OSError:
+            return
+        with handle:
+            raw_lines: Iterator[bytes] = (
+                reversed(list(handle))
+                if not handle.seekable()
+                else _iter_reverse_rollout_candidate_lines(
+                    handle, marker, chunk_size=validated_chunk_size
+                )
+            )
+            for encoded in raw_lines:
+                if marker and b"\\u" not in encoded and marker not in encoded:
+                    continue
+                try:
+                    line = encoded.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                event = _parse_rollout_event_line(line)
+                if event is not None and event.get("event_kind") == event_kind:
+                    yield event
+
+    return _iterate()
 
 
 class RolloutEventSnapshot:

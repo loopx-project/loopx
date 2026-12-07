@@ -10,7 +10,7 @@ import {
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { normalizeVisionUnchangedReason } from "../goals/vision_checkpoint.ts";
 import { parseExactGoalRef } from "../goals/goal_instance_identity.ts";
-import { projectMcpInteraction } from "./host_interaction.ts";
+import { projectMcpInteraction, projectUnboundMcpReplan } from "./host_interaction.ts";
 import {
   requireBoolean,
   requireJsonObject,
@@ -344,6 +344,11 @@ function writebackContinueWhen(identity: JsonObject): JsonObject {
     ...exactIdentityConditions(["settlement_identity"], identity),
     objectAt(["settlement_result"]),
     nullish(["settlement_result", "failure"]),
+    equals(["settlement_progress", "schema_version"], "quota_settlement_progress_v0"),
+    any(
+      equals(["settlement_progress", "quota_spend_source"], "heartbeat"),
+      equals(["settlement_progress", "quota_spend_source"], "visible-goal"),
+    ),
   );
 }
 
@@ -443,8 +448,6 @@ function providerSteps(
         request.goal_id,
         "--slots",
         "1",
-        "--source",
-        "heartbeat",
         "--execute",
         "--agent-id",
         request.agent_id,
@@ -1004,8 +1007,10 @@ export function evaluateHostTodoCompletion(value: JsonObject): JsonObject {
     if (value.schema_version !== HOST_TODO_VISION_TRANSACTION_SCHEMA_VERSION) {
       throw new EffectRuntimeRequestError("host interaction projection requires v1");
     }
-    return {schema_version: HOST_TODO_COMPLETION_REDUCTION_SCHEMA_VERSION, phase,
-      packet: projectMcpInteraction(requireJsonObject(value.packet, "packet"))};
+    const packet = projectMcpInteraction(requireJsonObject(value.packet, "packet"));
+    const opening = value.include_replan_opening === true ? projectUnboundMcpReplan(packet) : undefined;
+    return {schema_version: HOST_TODO_COMPLETION_REDUCTION_SCHEMA_VERSION, phase, packet,
+      ...(opening ? {replan_opening: opening} : {})};
   }
   if (phase === "classify_guard") {
     if (typeof value.guard_output !== "string") {

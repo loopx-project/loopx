@@ -81,6 +81,56 @@ def test_restarted_queue_delivers_original_material_to_native_turn(tmp_path, mon
         assert store.messages(sid)[0]["attachments"] == attachments
 
 
+def test_live_queue_recovers_reserved_answer_then_runs_followup(tmp_path, monkeypatch, caplog):
+    import errno
+    import queue
+    from types import SimpleNamespace
+    from loopx.chat_agent import CodexChatAgentSession
+
+    store, sid, runtime = session_runtime(tmp_path)
+    original, _ = store.create_queued_turn(sid, client_turn_id="first", message="First request.")
+    followup, _ = store.create_queued_turn(sid, client_turn_id="second", message="Follow-up request.")
+    native = CodexChatAgentSession(process=SimpleNamespace(poll=lambda: None),
+        messages=queue.Queue(), thread_id="public-thread", work_dir=tmp_path)
+    sent = []
+
+    def write(packet):
+        assert packet["method"] == "turn/start"
+        sent.append(packet["params"]["input"][0]["text"])
+        text = f"Answer {len(sent)}."
+        native.messages.put({"id": packet["id"], "result": {"turn": {"id": f"native-{len(sent)}"}}})
+        native.messages.put({"method": "item/completed", "params": {"item": {
+            "type": "agentMessage", "phase": "final_answer", "text": text}}})
+        native.messages.put({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+
+    publish = store.append_completed_response_events
+    failures = []
+
+    def fail_first_publication(session_id, turn_id, **kwargs):
+        if turn_id == original["turn_id"] and not failures:
+            failures.append(turn_id)
+            raise OSError(errno.EIO, "PRIVATE_ERROR_DETAIL")
+        return publish(session_id, turn_id, **kwargs)
+
+    monkeypatch.setattr(native, "_write", write)
+    monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **kw: CodexAppServerAdapter(native))
+    monkeypatch.setattr(store, "append_completed_response_events", fail_first_publication)
+    runtime.resume_session_queue(session_id=sid, work_dir=tmp_path, objective="Answer requests")
+    try:
+        assert runtime.wait_for_turn(session_id=sid, turn_id=followup["turn_id"], timeout_sec=10)["status"] == "completed"
+        first = store.load_turn(sid, original["turn_id"])
+        assert first["status"] == "completed" and first["response"]["message"] == "Answer 1."
+        assert failures == [original["turn_id"]]
+        assert len(sent) == 2 and "First request." in sent[0] and "Follow-up request." in sent[1]
+        assert [m["text"] for m in store.messages(sid) if m["role"] == "agent"] == ["Answer 1.", "Answer 2."]
+        events = store.events_after(sid, original["turn_id"], None)
+        assert [e["kind"] for e in events if e["kind"] in {"turn.completed", "turn.failed"}] == ["turn.completed"]
+        assert f"turn={original['turn_id']} phase=publish_saved_answer errno={errno.EIO}" in caplog.text
+        assert "PRIVATE_ERROR_DETAIL" not in caplog.text
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("failure", ["before_message", "after_message", "before_event"])
 @pytest.mark.parametrize("display", ["Execution request", "Original visible request 原文"])
 def test_queue_replay_leaves_prepared_managed_input_with_its_owner(tmp_path, monkeypatch, failure, display):
@@ -802,3 +852,53 @@ def test_owned_queue_release_preserves_metadata_unless_explicitly_replaced(tmp_p
     )
     assert store.load_session(sid)["last_activity_at"] == "2026-10-23T01:00:00Z"
     assert store.load_session(sid)["last_error_code"] is None
+
+
+def test_reconcile_steering_delivery_shares_single_effect_runtime_request_scope(tmp_path, monkeypatch):
+    import queue
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat.queued_admission import reconcile_steering_delivery
+    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.control_plane import effect_runtime
+
+    store, sid, controller = session_runtime(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="steer-base", message="Base turn")
+    store.create_ingress_receipt(
+        sid,
+        client_ingress_id="ingress-steer-1",
+        mode="steer",
+        message="Follow-up instruction",
+    )
+    native = CodexChatAgentSession(
+        process=SimpleNamespace(poll=lambda: None),
+        messages=queue.Queue(),
+        thread_id="public-thread",
+        work_dir=tmp_path,
+    )
+    adapter = CodexAppServerAdapter(native)
+    monkeypatch.setattr(adapter, "healthcheck", lambda: True)
+    monkeypatch.setattr(adapter, "steering_delivery_readback", lambda turn_id: [])
+    controller.adapters[sid] = adapter
+
+    seen_revisions: list[str | None] = []
+
+    def spy_result(effect, request, **kwargs):
+        assert effect == "chat.queue.steering_readback"
+        seen_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if request.get("inventory_complete"):
+            return {"action": "confirmed"}
+        return {"action": "read", "turn_id": "native-steer-1"}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", spy_result)
+    receipt = {
+        "client_ingress_id": "ingress-steer-1",
+        "message": "Follow-up instruction",
+        "native_steering": {"local_turn_id": turn["turn_id"], "queued_turn_id": None, "origin": "web"},
+    }
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    matched = reconcile_steering_delivery(controller, store.load_session(sid), receipt)
+    assert matched is not None and matched["turn_id"] == turn["turn_id"]
+    assert len(seen_revisions) == 2
+    assert all(revision is not None for revision in seen_revisions)
+    assert len(set(seen_revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

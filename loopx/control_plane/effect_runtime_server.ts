@@ -1,33 +1,25 @@
 import { writeSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { realpath, type FileHandle } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 
-import type { JsonObject } from "./effect_program.ts";
-import localSnapshotMethods from "./effect_runtime_snapshot_methods.json" with { type: "json" };
+import { createEffectRuntimeHandlers } from "./effect_runtime_handlers.ts";
 import {
-  createEffectRuntimeHandlers,
-  dispatchEffectRuntimeMethod,
-} from "./effect_runtime_handlers.ts";
-import {
-  EffectRuntimeRequestError,
-  effectRuntimeErrorPayload,
-} from "./effect_runtime_errors.ts";
+  exchangeEffectRuntimeFrame,
+  MAX_REQUEST_BYTES,
+  oversizedEffectRuntimeRequest,
+} from "./effect_runtime_exchange.ts";
+import { effectRuntimeErrorPayload } from "./effect_runtime_errors.ts";
 import { atomicWriteJson, withFileMutationLock } from "./effect_runtime_io.ts";
 import { retireRuntime } from "./effect_runtime_compile_cache.ts";
 import { sqliteRuntimeIdentity } from "./coordination/sqlite_runtime.ts";
-import {MAX_INLINE_RESPONSE_BYTES, openPrivateResponseSink, readPrivateJsonSnapshot, writePrivateResponse} from "./effect_runtime_snapshot.ts";
 import {
-  requireJsonObject as requiredObject,
-  requireNonEmptyString as requiredString,
-} from "./runtime_decode.ts";
+  closeAllSqliteAuthorityHandles,
+  configureSqliteAuthorityPool,
+} from "./coordination/sqlite_authority_pool.ts";
+import { requireNonEmptyString as requiredString } from "./runtime_decode.ts";
 
-const REQUEST_SCHEMA = "loopx_effect_runtime_request_v0";
-const RESPONSE_SCHEMA = "loopx_effect_runtime_response_v1";
 const INFO_SCHEMA = "loopx_effect_runtime_info_v0";
 const STARTUP_ERROR_SCHEMA = "loopx_effect_runtime_startup_error_v0";
-const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
-// Explicit opt-in: ordinary effects retain a bounded request/response wire.
-const LOCAL_SNAPSHOT_METHODS = new Set(localSnapshotMethods);
 const DEFAULT_IDLE_MS = 5 * 60 * 1_000;
 // Bounds for LOOPX_EFFECT_RUNTIME_IDLE_MS. The upper bound is the largest
 // delay `setTimeout` accepts: a larger delay overflows and fires immediately,
@@ -39,12 +31,6 @@ const STARTUP_CONFIG_EXIT_CODE = 2;
 const INVALID_IDLE_TIMEOUT_CODE = "invalid_idle_timeout";
 const MAX_REPORTED_RAW_LENGTH = 32;
 let shutdownRequested = false;
-
-function asObject(value: unknown): JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as JsonObject)
-    : {};
-}
 
 function parseArg(name: string): string {
   const index = process.argv.indexOf(name);
@@ -100,7 +86,7 @@ let publishedInfoPath: string | undefined;
 const fingerprint = parseArg("--fingerprint");
 const token = requiredString(process.env.LOOPX_EFFECT_RUNTIME_TOKEN, "runtime token");
 const idleMs = parseIdleMs(process.env.LOOPX_EFFECT_RUNTIME_IDLE_MS);
-let idleTimer: NodeJS.Timeout;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let pendingRequests = 0;
 let resolveDrain: (() => void) | undefined;
 let publicationComplete = false;
@@ -116,158 +102,214 @@ const handlers = createEffectRuntimeHandlers({
 
 function resetIdleTimer(server: ReturnType<typeof createServer>): void {
   clearTimeout(idleTimer);
+  idleTimer = undefined;
   // Idleness starts after effects finish, not when their sockets connect.
   if (!publicationComplete || pendingRequests > 0 || shutdownRequested || !server.listening) return;
-  idleTimer = setTimeout(() => server.close(), idleMs);
+  idleTimer = setTimeout(() => {
+    idleTimer = undefined;
+    server.close();
+    // close() waits for every connection; one whose peer died without a
+    // request would keep this process alive but no longer listening.
+    for (const socket of sockets) socket.destroy();
+  }, idleMs);
   idleTimer.unref();
 }
 
-async function writeResponse(socket: Socket, response: JsonObject, sink: FileHandle | null): Promise<void> {
-  const encoded = Buffer.from(`${JSON.stringify(response)}\n`);
-  if (encoded.length <= MAX_INLINE_RESPONSE_BYTES) {
-    socket.end(encoded);
-    return;
-  }
-  if (sink === null) {
-    // The operation may already have committed. Never downgrade a lost large
-    // response to a safe request rejection or retry it automatically.
+const sockets = new Set<Socket>();
+const pendingDispatchSockets = new Set<Socket>();
+const activeSockets = new Set<Socket>();
+const responseWriteSockets = new Set<Socket>();
+
+async function dispatchSocketRequest(
+  server: ReturnType<typeof createServer>,
+  socket: Socket,
+  requestLine: string,
+  onReadyForNext: (keepAlive: boolean) => void,
+): Promise<void> {
+  let line: string | undefined = requestLine;
+  let persist = false;
+  pendingRequests += 1;
+  activeSockets.add(socket);
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  try {
+    // The locator becomes visible inside the publication lock. A first
+    // response must wait for its release: otherwise an immediate process
+    // death can strand an incomplete cleanup claim before the next write.
+    await publicationReady;
+    const input = line;
+    line = undefined;
+    const outcome = await exchangeEffectRuntimeFrame(input, token, handlers);
+    if (shutdownRequested && server.listening) server.close();
+    persist = outcome.keepAlive && !shutdownRequested && !socket.destroyed && socket.writable;
+    if (outcome.frame === null || socket.destroyed || !socket.writable) {
+      persist = false;
+      socket.destroy();
+    } else {
+      socket.setTimeout(idleMs);
+      responseWriteSockets.add(socket);
+      const frame = outcome.frame;
+      // Keep this socket active until the response leaves the write queue.
+      // This also applies backpressure before accepting the next request.
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        const onClose = (): void => { resolveWrite(); };
+        socket.once("close", onClose);
+        const onWritten = (error?: Error | null): void => {
+          socket.removeListener("close", onClose);
+          if (error) rejectWrite(error);
+          else resolveWrite();
+        };
+        if (persist) socket.write(frame, onWritten);
+        else socket.end(frame, onWritten);
+      });
+    }
+  } catch {
+    persist = false;
     socket.destroy();
-    return;
+  } finally {
+    line = undefined;
+    pendingRequests -= 1;
+    activeSockets.delete(socket);
+    responseWriteSockets.delete(socket);
+    if (pendingRequests === 0) {
+      resolveDrain?.();
+      resolveDrain = undefined;
+    }
+    // Stop accepting new work immediately on shutdown, but drain every
+    // already accepted handler, including those whose caller disconnected.
+    if (shutdownRequested) {
+      if (persist && !socket.destroyed) socket.end();
+      persist = false;
+      if (server.listening) server.close();
+      for (const idleSocket of sockets) {
+        if (idleSocket !== socket && !activeSockets.has(idleSocket)) idleSocket.destroy();
+      }
+    }
+    onReadyForNext(persist);
+    resetIdleTimer(server);
   }
-  const ref = await writePrivateResponse(sink, encoded);
-  socket.end(`${JSON.stringify({schema_version: RESPONSE_SCHEMA,
-    request_id: response.request_id, ok: true, result_ref: ref})}\n`);
 }
 
 const server = createServer((socket) => {
+  socket.setNoDelay(true);
+  sockets.add(socket);
+  pendingDispatchSockets.add(socket);
   resetIdleTimer(server);
   socket.setEncoding("utf8");
+  let raw = "";
+  let receivedBytes = 0;
+  let inFlight = false;
+  let closedByPeer = false;
+  const clearIncomingBuffer = (): void => {
+    raw = "";
+    receivedBytes = 0;
+    socket.removeAllListeners("data");
+  };
+  const consumeNextLine = (): void => {
+    if (inFlight || socket.destroyed || shutdownRequested) return;
+    const newline = raw.indexOf("\n");
+    if (newline < 0) return;
+    inFlight = true;
+    const line = raw.slice(0, newline);
+    raw = raw.slice(newline + 1);
+    receivedBytes = Buffer.byteLength(raw, "utf8");
+    pendingDispatchSockets.delete(socket);
+    socket.setTimeout(0);
+    socket.pause();
+    void dispatchSocketRequest(server, socket, line, (keepAlive) => {
+      if (!keepAlive || closedByPeer || socket.destroyed || !socket.writable || shutdownRequested) {
+        clearIncomingBuffer();
+        pendingDispatchSockets.delete(socket);
+        if (keepAlive && (closedByPeer || shutdownRequested) && !socket.destroyed) {
+          socket.end();
+        }
+        return;
+      }
+      inFlight = false;
+      pendingDispatchSockets.add(socket);
+      socket.setTimeout(idleMs);
+      if (raw.includes("\n")) {
+        consumeNextLine();
+      } else {
+        socket.resume();
+      }
+    });
+  };
+  socket.setTimeout(idleMs);
+  socket.on("timeout", () => {
+    if (!inFlight || responseWriteSockets.has(socket) || socket.writableFinished) {
+      clearIncomingBuffer();
+      pendingDispatchSockets.delete(socket);
+      socket.destroy();
+    }
+  });
   // A caller may close while a response is still buffered (for example after
   // reaching its byte budget). That socket's failure must not kill the shared
   // runtime or another in-flight operation. Business receipt recovery stays
   // with the caller; disconnecting never retries or reverses the handler.
-  socket.on("error", () => socket.destroy());
-  let raw = "";
-  let receivedBytes = 0;
+  socket.on("error", () => {
+    clearIncomingBuffer();
+    pendingDispatchSockets.delete(socket);
+    socket.destroy();
+  });
+  socket.on("end", () => {
+    closedByPeer = true;
+    if (!inFlight) {
+      clearIncomingBuffer();
+      pendingDispatchSockets.delete(socket);
+      socket.end();
+    }
+  });
+  socket.on("close", () => {
+    clearIncomingBuffer();
+    pendingDispatchSockets.delete(socket);
+    sockets.delete(socket);
+  });
   socket.on("data", (chunk: string) => {
     receivedBytes += Buffer.byteLength(chunk, "utf8");
     if (receivedBytes > MAX_REQUEST_BYTES) {
-      raw = "";
+      inFlight = true;
+      clearIncomingBuffer();
+      pendingDispatchSockets.delete(socket);
       socket.pause();
-      socket.removeAllListeners("data");
-      socket.end(`${JSON.stringify({
-        schema_version: RESPONSE_SCHEMA,
-        request_id: "unknown",
-        ok: false,
-        error: effectRuntimeErrorPayload(new EffectRuntimeRequestError(
-          "Effect runtime request exceeds the 8 MiB limit",
-          "request_too_large",
-        )),
-      })}\n`);
+      socket.setTimeout(idleMs);
+      socket.end(oversizedEffectRuntimeRequest());
       return;
     }
     raw += chunk;
     // Earlier chunks had no delimiter. Scanning the accumulated string on each
     // chunk repeatedly flattens it; only the newly received chunk can finish it.
     if (!chunk.includes("\n")) return;
-    socket.pause();
-    pendingRequests += 1;
-    clearTimeout(idleTimer);
-    void (async () => {
-      let requestId = "unknown";
-      let sink: FileHandle | null = null;
-      let dispatched = false;
-      try {
-        // The locator becomes visible inside the publication lock. A first
-        // response must wait for its release: otherwise an immediate process
-        // death can strand an incomplete cleanup claim before the next write.
-        await publicationReady;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(
-            raw.slice(0, raw.indexOf("\n")),
-          );
-        } catch {
-          throw new EffectRuntimeRequestError(
-            "Effect runtime request is not valid JSON",
-            "malformed_json",
-          );
-        }
-        const request = requiredObject(parsed, "Effect runtime request");
-        requestId = requiredString(request.request_id, "request_id");
-        if (request.schema_version !== REQUEST_SCHEMA || request.token !== token) {
-          throw new EffectRuntimeRequestError(
-            "Effect runtime request authentication failed",
-            "authentication_failed",
-          );
-        }
-        const method = requiredString(request.method, "method");
-        if (request.params_ref !== undefined || request.response_sink !== undefined) {
-          if (!LOCAL_SNAPSHOT_METHODS.has(method) || request.response_sink === undefined ||
-              (request.params_ref !== undefined && request.params !== undefined)) {
-            throw new EffectRuntimeRequestError("local snapshot transport is unavailable for this request");
-          }
-          sink = await openPrivateResponseSink(request.response_sink);
-        }
-        let params: JsonObject;
-        if (request.params_ref !== undefined) {
-          const ref = requiredObject(request.params_ref, "params snapshot reference");
-          if (ref.schema_version !== "loopx_effect_runtime_snapshot_v0") {
-            throw new EffectRuntimeRequestError("invalid local snapshot schema");
-          }
-          params = requiredObject(await readPrivateJsonSnapshot(ref), "snapshot params");
-        } else {
-          params = asObject(request.params);
-        }
-        const result = await dispatchEffectRuntimeMethod(
-          handlers,
-          method,
-          params,
-        );
-        dispatched = true;
-        await writeResponse(socket, {
-          schema_version: RESPONSE_SCHEMA,
-          request_id: requestId,
-          ok: true,
-          result,
-        }, sink);
-      } catch (error) {
-        if (dispatched) socket.destroy();
-        else {
-          try {
-            await writeResponse(socket, {
-              schema_version: RESPONSE_SCHEMA,
-              request_id: requestId,
-              ok: false,
-              error: effectRuntimeErrorPayload(error),
-            }, sink);
-          } catch { socket.destroy(); }
-        }
-      } finally {
-        try {
-          await sink?.close();
-        } finally {
-          pendingRequests -= 1;
-          if (pendingRequests === 0) resolveDrain?.();
-          // Stop accepting new work immediately on shutdown, but drain every
-          // already accepted handler, including those whose caller disconnected.
-          if (shutdownRequested && server.listening) server.close();
-          resetIdleTimer(server);
-        }
-      }
-    })();
+    consumeNextLine();
   });
 });
 
 server.on("close", () => {
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
   void (async () => {
     // TCP close does not wait for a handler after its client times out.
     if (pendingRequests > 0) {
       await new Promise<void>((resolve) => { resolveDrain = resolve; });
     }
+    closeAllSqliteAuthorityHandles();
     await retireRuntime({ infoPath, token, pid: process.pid, fingerprint });
   })().finally(() => process.exit(0));
 });
+
+const sqlitePoolOverride = process.env.LOOPX_SQLITE_POOL;
+const sqlitePoolEnabled = sqlitePoolOverride === "1"
+  ? true
+  : sqlitePoolOverride === "0"
+    ? false
+    : process.platform !== "win32";
+if (sqlitePoolEnabled) {
+  configureSqliteAuthorityPool({
+    enabled: true,
+    maxEntries: 32,
+    idleTtlMs: Math.min(30_000, idleMs),
+  });
+}
 
 function failListenerStartup(error: Error): never {
   const { code } = effectRuntimeErrorPayload(error);

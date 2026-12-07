@@ -33,6 +33,25 @@ def run_cli(*args: str) -> dict[str, object]:
     return json.loads(completed.stdout)
 
 
+def _confirmed_bug(*, retrieval_or_memory_quality_claim, edge_case_complexity, named_reproduction):
+    return {
+        "behavior_status": "bug_confirmed",
+        "surface_count": 1,
+        "semantic_contract_change": False,
+        "generic_boundary_for_specific_policy": False,
+        "user_visible_behavior_change": False,
+        "hot_path_or_storage_change": False,
+        "retrieval_or_memory_quality_claim": retrieval_or_memory_quality_claim,
+        "edge_case_complexity": edge_case_complexity,
+        "named_reproduction": named_reproduction,
+        "named_validation": True,
+        "effect_evidence": True,
+        "ux_evidence": False,
+        "benchmark_evidence": False,
+        "performance_evidence": False,
+    }
+
+
 def main() -> int:
     architecture = build_reward_memory_architecture_packet()
     classes = {item["class_id"]: item for item in architecture["memory_classes"]}
@@ -159,62 +178,29 @@ def main() -> int:
     assert "benchmark" not in regression["missing_required_evidence"]
 
     pilot = build_reward_memory_route_packet(
-        {
-            "behavior_status": "bug_confirmed",
-            "surface_count": 1,
-            "semantic_contract_change": False,
-            "generic_boundary_for_specific_policy": False,
-            "user_visible_behavior_change": False,
-            "hot_path_or_storage_change": False,
-            "retrieval_or_memory_quality_claim": False,
-            "edge_case_complexity": "medium",
-            "named_reproduction": True,
-            "named_validation": True,
-            "effect_evidence": True,
-            "ux_evidence": False,
-            "benchmark_evidence": False,
-            "performance_evidence": False,
-        }
+        _confirmed_bug(
+            retrieval_or_memory_quality_claim=False,
+            edge_case_complexity="medium",
+            named_reproduction=True,
+        )
     )
     assert pilot["decision"] == "pilot_fix", pilot
 
     hold = build_reward_memory_route_packet(
-        {
-            "behavior_status": "bug_confirmed",
-            "surface_count": 1,
-            "semantic_contract_change": False,
-            "generic_boundary_for_specific_policy": False,
-            "user_visible_behavior_change": False,
-            "hot_path_or_storage_change": False,
-            "retrieval_or_memory_quality_claim": False,
-            "edge_case_complexity": "low",
-            "named_reproduction": False,
-            "named_validation": True,
-            "effect_evidence": True,
-            "ux_evidence": False,
-            "benchmark_evidence": False,
-            "performance_evidence": False,
-        }
+        _confirmed_bug(
+            retrieval_or_memory_quality_claim=False,
+            edge_case_complexity="low",
+            named_reproduction=False,
+        )
     )
     assert hold["decision"] == "hold_for_evidence", hold
 
     quality_hold = build_reward_memory_route_packet(
-        {
-            "behavior_status": "bug_confirmed",
-            "surface_count": 1,
-            "semantic_contract_change": False,
-            "generic_boundary_for_specific_policy": False,
-            "user_visible_behavior_change": False,
-            "hot_path_or_storage_change": False,
-            "retrieval_or_memory_quality_claim": True,
-            "edge_case_complexity": "low",
-            "named_reproduction": True,
-            "named_validation": True,
-            "effect_evidence": True,
-            "ux_evidence": False,
-            "benchmark_evidence": False,
-            "performance_evidence": False,
-        }
+        _confirmed_bug(
+            retrieval_or_memory_quality_claim=True,
+            edge_case_complexity="low",
+            named_reproduction=True,
+        )
     )
     assert quality_hold["decision"] == "hold_for_evidence", quality_hold
     assert quality_hold["required_evidence"] == ["effect", "benchmark"]

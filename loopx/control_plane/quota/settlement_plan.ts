@@ -12,8 +12,9 @@ import {MATERIAL_DELIVERY_OUTCOMES} from "../work_items/delivery_outcome.ts";
 import {DELIVERY_BOUNDARIES} from "../turn_driver/delivery_continuity.ts";
 import {PROGRESS_RESULT_CLASSES} from "../work_items/replan_history.ts";
 import {HANDOFF_MODES} from "../coordination/handoff_mode_vocabulary.ts";
+import {decodeTaskLeaseProof} from "../coordination/task_lease_proof.ts";
+import {normalizeIdempotencyKey} from "../work_items/task_lease_acquire.ts";
 import {EXECUTION_PREPARATION_SCHEMA_VERSION} from "../work_items/execution_preparation.ts";
-import {contextProjectionChanges} from "./diagnostic_projection.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 
 export const COMPOSED_CLI_SETTLEMENT_PLAN_SCHEMA_VERSION = "quota_settlement_plan_v2";
@@ -37,7 +38,17 @@ export function composedCliSettlementChannel(cli: JsonObject): JsonObject {
   if (actions.filter(command => command === writebackCommand).length !== 1
       || actions.filter(command => command === spendCommand).length !== 1
       || actions.indexOf(writebackCommand) >= actions.indexOf(spendCommand)) return cli;
-  const composed = (command: string) => command + " --settle-turn --settlement-receipt";
+  const preparation = jsonObject(cli.execution_preparation);
+  const proof = preparation?.handoff_mode === "hard_lease"
+    ? decodeTaskLeaseProof(preparation.lease_proof) : null;
+  if (preparation?.handoff_mode === "hard_lease" && !proof) {
+    throw new Error("Prepared settlement requires the current task lease proof");
+  }
+  const fence = proof
+    ? " --task-lease-idempotency-key=" + normalizeIdempotencyKey(proof.idempotency_key) +
+       " --task-lease-expected-version " + proof.expected_version
+    : "";
+  const composed = (command: string) => command + " --settle-turn --settlement-receipt" + fence;
   const newWriteback = {...writeback, command_template: composed(writebackCommand),
     ...(typeof writeback.semantic_closeout_command_template === "string"
       ? {semantic_closeout_command_template: composed(writeback.semantic_closeout_command_template)} : {})};
@@ -51,45 +62,33 @@ export function composedCliSettlementChannel(cli: JsonObject): JsonObject {
     .map(command => command === writebackCommand ? newWriteback.command_template : command)};
 }
 
-/** The heartbeat publisher uses only its current admitted Todo and exact receipt. */
-function receiptBoundCliSettlement(params: JsonObject, requirePreparation: boolean): JsonObject | null {
-  const cli = jsonObject(params.cli), receipt = jsonObject(params.receipt);
-  const preparation = jsonObject(cli?.execution_preparation);
-  const identity = jsonObject(jsonObject(cli?.settlement_plan)?.identity);
-  if (!cli || (Object.hasOwn(cli, "execution_preparation") && !preparation)
-      || cli.selection_required === true || cli.spend_after_validation !== true
-      || ((preparation || requirePreparation) && (preparation?.schema_version !== EXECUTION_PREPARATION_SCHEMA_VERSION
-        || preparation.state !== "ready" || preparation.delivery_allowed !== true))
-      || receipt?.closeout_required !== true
-      || receipt.settlement_binding_owed === true
-      // Claiming within the original Turn can requalify its receipt.
-      || (receipt.status !== "committed" && receipt.status !== "upgraded" && receipt.status !== "replayed")
-      || !identity || typeof params.todo_id !== "string" || !params.todo_id || params.todo_id !== identity.todo_id
-      || typeof identity.turn_instance_id !== "string" || receipt.turn_instance_id !== identity.turn_instance_id
-      || (preparation && (preparation.todo_id !== identity.todo_id || preparation.agent_id !== identity.agent_id))
-      || !isDeepStrictEqual(identity, receipt.settlement_identity)) return null;
-  return composedCliSettlementChannel(cli);
-}
-
-export function nativeCliSettlementProjection(params: JsonObject): JsonObject {
-  const cli = jsonObject(params.cli), composed = receiptBoundCliSettlement(params, true);
-  return !cli || !composed || composed === cli ? {} : contextProjectionChanges(cli, composed);
-}
-
-/** Explicit complete-contract consumers use the same decided plan and receipt.
- * A soft claim has no preparation record; an existing non-ready record never
- * disappears. The later writeback and spend still perform their own checks. */
+/** Compose the existing CLI plan for the exact admitted Turn. A soft claim
+ * has no preparation record. A present preparation must prove readiness. */
 export function completeCliSettlementChannel(payload: JsonObject): JsonObject {
-  const cli = jsonObject(jsonObject(payload.interaction_contract)?.cli_channel) ?? {};
+  const interaction = jsonObject(payload.interaction_contract);
+  const cli = jsonObject(interaction?.cli_channel) ?? {};
   const identity = jsonObject(jsonObject(cli.settlement_plan)?.identity);
   if (payload.should_run !== true || payload.effective_action !== EffectiveAction.NORMAL_RUN
       || payload.normal_delivery_allowed !== true
-      || jsonObject(jsonObject(payload.interaction_contract)?.agent_channel)?.delivery_allowed !== true
+      || jsonObject(interaction?.agent_channel)?.delivery_allowed !== true
       || !identity || identity.goal_id !== payload.goal_id
       || identity.agent_id !== jsonObject(payload.agent_identity)?.agent_id) return cli;
-  const composed = receiptBoundCliSettlement({cli, receipt: payload.heartbeat_receipt,
-    todo_id: jsonObject(payload.selected_todo)?.todo_id}, false);
-  return composed ?? cli;
+
+  const receipt = jsonObject(payload.heartbeat_receipt);
+  const preparation = jsonObject(cli.execution_preparation);
+  const todoId = jsonObject(payload.selected_todo)?.todo_id;
+  if ((Object.hasOwn(cli, "execution_preparation") && !preparation)
+      || cli.selection_required === true || cli.spend_after_validation !== true
+      || (preparation && (preparation.schema_version !== EXECUTION_PREPARATION_SCHEMA_VERSION
+        || preparation.state !== "ready" || preparation.delivery_allowed !== true
+        || preparation.todo_id !== identity.todo_id || preparation.agent_id !== identity.agent_id))
+      || receipt?.closeout_required !== true || receipt.settlement_binding_owed === true
+      // Claiming within the original Turn can requalify its receipt.
+      || (receipt.status !== "committed" && receipt.status !== "upgraded" && receipt.status !== "replayed")
+      || typeof todoId !== "string" || !todoId || todoId !== identity.todo_id
+      || typeof identity.turn_instance_id !== "string" || receipt.turn_instance_id !== identity.turn_instance_id
+      || !isDeepStrictEqual(identity, receipt.settlement_identity)) return cli;
+  return composedCliSettlementChannel(cli);
 }
 
 /** Current continuation commands share the complete source's composition.
@@ -121,23 +120,21 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
   const scales = requireStringArray(params.delivery_batch_scale_choices, "delivery_batch_scale_choices");
   requireNonEmptyString(scales.map(scale => requireNonEmptyString(scale, "delivery batch scale")).join("|"),
     "delivery batch scale choices");
-  const inputHint = " Fill placeholders from the actual result: classification is a descriptive label; " +
+  const inputHint = " Fill placeholders from this Turn's result: descriptive classification; " +
     "scale=" + scales.join("|") + "; outcome=" + MATERIAL_DELIVERY_OUTCOMES.join("|") + ". " +
-    "surface_only cannot settle this Turn. Do not relabel preparation-only work as progress; " +
-    "continue authorized work within existing limits or report a genuine typed blocker. " +
-    "Set --delivery-boundary " + DELIVERY_BOUNDARIES.join("|") + " for the applicable case above. " +
-    "Add typed progress flags only when this Turn's evidence supports the observation. " +
-    "Use --progress-result-class " + PROGRESS_RESULT_CLASSES.join("|") +
-    ". For no_followup or exploration_exhausted, pass --progress-coverage-scope-id from verified scope coverage; " +
-    "exploration_exhausted also needs --progress-coverage-complete. For a final Todo, terminal closeout follows spend " +
-    "under its own plan step. A typed no_followup requires scope coverage beyond Todo completion. " +
-    "For blocked outcome_gap, --progress-work-item-id must match this plan's Todo/obligation id " +
-    "and --progress-blocker-id names the blocker. Repeat --progress-evidence-id for observed evidence identifiers. " +
-    "Use opaque public-safe IDs of 1-128 characters, starting with an ASCII letter/digit, then letters/digits or ._:/- " +
-    "(e.g. evidence:validation-1); an ID does not upload a file. " +
-    "Use --agent-vision-json <file> for the material vision packet; " +
-    "--vision-unchanged-reason <reason> only reuses an already evidence-linked vision. " +
-    "These are authoring choices, not defaults, proof of progress or new requirements.";
+    "surface_only cannot settle. Do not relabel preparation-only work as progress. " +
+    "Continue authorized work within its limits or report the actual typed blocker. " +
+    "Set --delivery-boundary " + DELIVERY_BOUNDARIES.join("|") + " for the applicable path. " +
+    "Use typed progress flags only when this Turn's evidence supports them. " +
+    "--progress-result-class " + PROGRESS_RESULT_CLASSES.join("|") + ". " +
+    "For no_followup or exploration_exhausted, pass --progress-coverage-scope-id from verified scope coverage. " +
+    "no_followup requires coverage beyond Todo completion; exploration_exhausted also needs --progress-coverage-complete. " +
+    "For a final Todo, terminal closeout follows spend under its own step. " +
+    "For blocked outcome_gap, match --progress-work-item-id to this plan's Todo/obligation and name the blocker with --progress-blocker-id. " +
+    "Repeat --progress-evidence-id for observed public-safe opaque IDs, 1-128 ASCII characters: start with a letter/digit, " +
+    "then use letters/digits or ._:/- (e.g. evidence:validation-1). IDs do not upload files. " +
+    "Use --agent-vision-json <file> for material Vision. --vision-unchanged-reason <reason> only reuses an evidence-linked Vision. " +
+    "Flags supply no defaults, proof of progress or new requirements.";
   const parsedGoalRef = params.goal_ref === undefined
     ? null
     : parseExactGoalRef(params.goal_ref);
@@ -151,6 +148,20 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
     throw new Error("settlement plan GoalRef is invalid or does not match identity");
   }
   const inFlight = params.delivery_boundary === "in_flight_continuation";
+  const auxiliaryPollCommitted = params.auxiliary_monitor_poll_committed === undefined ? false
+    : requireBoolean(params.auxiliary_monitor_poll_committed, "auxiliary_monitor_poll_committed");
+  const monitorGuidance = auxiliaryPollCommitted
+    ? " The auxiliary Monitor poll is committed. Settle the original advancement under this identity. " +
+      "The observation requires neither refresh nor spend."
+    : identity.binding_kind === "todo" && params.todo_task_class === "advancement_task"
+      ? ""
+      : " For an admitted open continuous Monitor whose observation is unavailable, " +
+      "use this original identity for typed blocked outcome_gap; it settles without " +
+      "poll or spend and preserves observation clocks/hash/generation. " +
+      "A successful check whose condition is unmet (including an absent watched file) is " +
+      "an unchanged observation, not unavailable: record quota monitor-poll with its actual " +
+      "result digest; it advances next_due_at from cadence without refresh or spend. " +
+      "An already committed Monitor poll needs neither refresh nor spend.";
   const autonomousReplan = (params.autonomous_replan === undefined ? false
     : requireBoolean(params.autonomous_replan, "autonomous_replan")) || identity.binding_kind === "autonomous_replan";
   const todoSemanticWriteback = identity.binding_kind === "todo" && !autonomousReplan
@@ -172,16 +183,14 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
     validation.command_condition = "todo_deliverable_complete";
     const claimHint = managedClaim ? "Before task execution, prepare it with ordinary Todo claim: `" +
       requireNonEmptyString(commands.todo_claim, "todo_claim") +
-      "`. Reuse an already accepted current claim or explicit lease proof; keep the original " +
-      "claim_operation_id for managed progress/completion retries. claimed_by alone is not an execution lease. " +
-      "An expired, released or replaced execution requires normal ownership recovery; " +
-      "this plan neither acquires nor renews execution. " : "";
+      "`. Reuse an accepted current claim or explicit lease proof. Keep the original claim_operation_id for managed progress/completion retries. " +
+      "claimed_by alone does not confer a lease. Recover an expired, released or replaced lease through normal ownership recovery. " +
+      "This plan cannot acquire or renew execution. " : "";
     validation.precondition = claimHint + "validate the original Todo deliverable; when complete, run ordinary Todo completion " +
       "with its original declaration and current lease before writeback/spend. Use --evidence for " +
       "an artifact pointer; --result-file requires approved Goal acceptance criteria bound to this Todo, " +
-      "not merely a Todo validator. Link known follow-up work with --successor-todo-id <existing-id>. No invented successor " +
-      "or --no-follow-up is required. Todo done does not settle the Turn. " +
-      "Keep an unfinished Todo open with its original declaration.";
+      "not merely a Todo validator. Link a known successor with --successor-todo-id <existing-id>. No invented successor or --no-follow-up is required. " +
+      "Todo done does not settle the Turn. Keep an unfinished Todo open with its original declaration.";
   }
   const steps: SettlementStep[] = [
     validation,
@@ -196,21 +205,13 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
               ? "semantic_closeout_command_template with --agent-vision-json"
               : "--delivery-boundary semantic_closeout") +
             " for new decision evidence, route change or Todo completion. " +
-            "Bind new evidence produced or obtained by this admitted work to its artifact/input in fresh Vision/path_delta " +
-            "with --agent-vision-json, including continue/no_change when retaining the route. " +
+            "Bind new evidence from this admitted work to its artifact/input in fresh Vision/path_delta with --agent-vision-json, " +
+            "including continue/no_change when retaining the route. " +
             "Use this same Turn; no new guard or binding. Follow the remaining plan, then yield for freshly guarded continuation. ") +
-        "Prior-feedback readback, bookkeeping and deterministic repetition without new information are context, " +
-        "not this Turn's progress; use them to advance the task first. " +
+        "Use prior-feedback readback, bookkeeping and deterministic repetition without new information to advance work before claiming progress. " +
         (!inFlight && identity.binding_kind === "todo" ? VISION_MATERIAL_CLOSEOUT_HINT + " " : "") +
         "Route elimination needs evidence; failure alone is not progress. outcome_gap requires " +
-        "semantic_closeout plus blocked + blocker/evidence IDs and continuation checks. " +
-        "For an admitted open continuous Monitor whose observation is unavailable, " +
-        "use this original identity for typed blocked outcome_gap; it settles without " +
-        "poll or spend and preserves observation clocks/hash/generation. " +
-        "A successful check whose condition is unmet (including an absent watched file) is " +
-        "an unchanged observation, not unavailable: record quota monitor-poll with its actual " +
-        "result digest; it advances next_due_at from cadence without refresh or spend. " +
-        "An already committed Monitor poll needs neither refresh nor spend." + inputHint,
+        "semantic_closeout plus blocked + blocker/evidence IDs and continuation checks." + monitorGuidance + inputHint,
       idempotency_key_ref: "$.identity.effect_id", expected_receipt: "durable_writeback_receipt",
       command_template: writeback,
       ...(todoSemanticWriteback !== null ? {semantic_closeout_command_template: todoSemanticWriteback} : {}),

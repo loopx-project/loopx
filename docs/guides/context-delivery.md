@@ -12,10 +12,12 @@ benchmark heartbeat callers when no machine preference is saved. Saved or explic
 off disables it; ordinary CLI, other hosts and unsupported platforms inherit full
 delivery.
 
-A saved setting is not proof that a host is ready,
-that a particular response used a delta, or that the model understood it. The
-complete C1 caller migration and long-horizon cost/outcome qualification remain
-open. Broad default adoption and old-path retirement need the evidence below.
+C1 source uses one wire contract for both inline and staged delivery. Public
+artifacts follow the [release qualification](../product/release-readiness.md).
+During upgrades, saved Codex App loaders can still invoke `heartbeat-prompt`
+with the historical spellings until the App reads back the refreshed loader.
+Both launch the same C1 guard.
+The evidence below qualifies actual Host adoption, model outcomes, and complete cost.
 
 - To understand a work session, start with [the example](#one-task-four-situations).
 - To operate it, see [enable, verify and roll back](#enable-verify-and-roll-back).
@@ -65,7 +67,12 @@ The shared implementation starts at
 uses the [exact codec](../../loopx/control_plane/quota/context_delivery.ts), and
 leaves native files, locking and lifecycle IO to the
 [Codex adapter](../../loopx/control_plane/turn_driver/codex_context.py).
-One shared preparation call does not prove that every final caller has migrated.
+
+A staged Codex replan can include `/scheduler_hint/app_automation/host_action`
+in its first read. An explicit `none` from the current capture means the Host
+can proceed to the original replan review without a separate scheduler read.
+If the field is absent, read the scheduler details from the same capture and
+follow any acknowledgement, update or failure action they specify.
 
 ### Keep three meanings of reuse separate
 
@@ -94,13 +101,12 @@ complete `vision_authoring` in a durable-writeback step. The existing TypeScript
 Turn owner chooses an exact owner and resolves it for ordinary and captured
 readers. Dangling references, reference chains, conflicting inline values and
 references to another kind of step are rejected. A small or different value
-stays inline. Sharing neither changes the original settlement identity nor
-establishes cross-Turn retention or net cost savings.
+stays inline.
 
 Semantic summarization is another operation: it can change wording or meaning.
 The exact codec is not a semantic summary. A controller-authored brief remains
 a separate proposed workflow with its own retained-requirement and outcome
-tests. Neither shorter wording nor a provider cache hit validates that proposal.
+tests.
 
 Explicit confirmed-input clients also have a retained-input contract. Do not
 replace that contract with native Codex's saved-file assumption, or require
@@ -126,8 +132,7 @@ supporting evidence when the decision needs it. A broader replan or whole-Goal
 acceptance needs a correspondingly broader reading scope.
 
 The native saved-file basis can inherit unchanged fields, including controls.
-An omission from a delta is not evidence that a constraint disappeared, or that
-the model has retained it. Retrieve necessary current facts when uncertain.
+Retrieve necessary current facts when uncertain.
 Default-off and signed-envelope callers retain their own read contracts; the
 progressive native example does not relax them.
 
@@ -167,6 +172,16 @@ Use the path, digest and command returned by the current response. A native
 response's `recovery` identifies its complete current required view;
 `context_details` can identify the original capture containing deferred evidence.
 Do not substitute one file's hash for another's.
+
+For native task-lease recovery, run the returned `readiness_command`, then use
+its digest in `ready_context_command_template`. Keep the template's native
+context directory. The readiness capture's staging directory holds the source
+file. Before claiming, the native session records the path, device, and inode
+of its journal directory. The publisher checks that reservation with the
+original claim, Turn, and capture, including when another directory contains
+a complete copy of the session or replaces the directory at the same path.
+An older reservation without the directory binding still supports receipt
+readback by the original digest.
 
 - Use known JSON Pointers directly; repeat `--select` for related fields.
 - For an unknown pointer, list the nearest known parent with
@@ -210,8 +225,7 @@ There is no separate Goal configuration to duplicate:
 - **No explicit choice:** uses the saved machine preference when present.
 - **No machine preference:** supported native Codex callers default on; other
   callers keep full delivery.
-- **Worker `LOOPX_CONTEXT_DELIVERY=off`:** overrides inheritance; environment on
-  alone does not enable native delivery.
+- **Worker `LOOPX_CONTEXT_DELIVERY=off`:** overrides inheritance.
 - **Turn the App switch off:** saves off through the same transaction; it does
   not reverse task effects or rewrite old captures.
 
@@ -263,8 +277,7 @@ switching:
 Captures and journals may contain private tasks and evidence. Native storage
 uses a private runtime directory and per-session journals, with restrictive
 permissions and unsafe-path rejection. Do not attach raw captures, local paths
-or journals to a public issue. Share a permitted redacted reproducer. Turning
-off presentation is not a retention-policy change or a request to delete logs.
+or journals to a public issue. Share a permitted redacted reproducer.
 
 ## Qualify default adoption and retirement
 
@@ -273,13 +286,10 @@ remains first: original quota packet versus the fused contract in the same
 product path. Optional controller/executor separation is a later comparison.
 Do not explain away a single-session regression with a two-session result.
 
-Future broader default adoption requires **both a declared DeepSeek model and a strong
-model** to pass comparable effectiveness and complete-cost evaluation. Run each
-model's comparison within its own fixed conditions; do not pool them to hide a
-regression. This guide supplies a plan, not new experimental authority or a
-claim that either model family has passed.
-These criteria govern extending the current scoped default; that shipped default
-does not itself prove either model comparison has passed.
+Supported-profile adoption qualification requires **both a declared DeepSeek
+model and a strong model** to pass comparable effectiveness and complete-cost
+evaluation. Compare each model under its own fixed conditions and report
+regressions per model. Follow the existing experimental authority for these comparisons.
 
 ### A minimum discriminating study
 
@@ -364,5 +374,4 @@ because the new path exists.
 
 The [roadmap](../architecture/rfcs/loopx-overall-roadmap-v0.md#unified-contract-and-controllerexecutor-delivery)
 and RFC retain the owners and remaining C1/C2/C9 work. Documentation can ship
-before model experiments; neither a merged guide nor a smaller packet completes
-those runtime, adoption or benefit requirements.
+before model experiments.

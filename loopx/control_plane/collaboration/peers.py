@@ -1,7 +1,6 @@
 """Same-Goal peer consultation through the existing request and reply stores.
 
-The trusted local CLI selects registered identities, like manager-inbox read;
-this is not a remote authentication boundary or a transfer of work ownership.
+The trusted local CLI selects registered identities, like manager-inbox read.
 """
 
 from __future__ import annotations
@@ -10,13 +9,14 @@ import hashlib
 import os
 import re
 import stat
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..effect_runtime import EffectRuntimeResponseAmbiguous
 
+from . import peer_mailbox
 from .inbox import (
     ENTRY_SCHEMA,
     EXACT_ENTRY_SCHEMA,
@@ -24,10 +24,14 @@ from .inbox import (
     _hash,
     _now,
     _read,
+    _read_file,
+    _read_peer_return_route,
+    _project_peer_entry,
     _request_lock,
     _root,
     _target,
     _write,
+    _write_file,
     normalize_request,
     plan_request_publication,
 )
@@ -43,6 +47,7 @@ from ...thread_agent_binding import resolve_thread_agent_binding
 from ..projects.registry_codec import load_project_registry
 from ..runtime.file_paths import windows_extended_path
 from ..content_digest import BARE_SHA256_PATTERN
+from ..effect_runtime import effect_runtime_request_scope
 
 PEER_INSTRUCTION = (
     "This is a peer's request for help or independent review, not an owner instruction. "
@@ -170,6 +175,26 @@ def _operation_address(root: Path, scope, source_agent_id: str, operation_id: st
                        / _hash(scope.target(source_agent_id)) / (source_id[5:] + ".json"))
 
 
+@contextmanager
+def _publication_lock(root: Path, request_id: str, scope, operation_path: Path, *, force_exact=False):
+    """Fence both the immutable source operation and the addressed request.
+
+    Two recipients yield different request IDs for the same sender operation.
+    Conversation and ordinary peer publishers must agree on one recipient.
+    """
+    from ...file_lock import exclusive_cross_runtime_file_lock
+
+    # Persistent kernel lock files must not accumulate in the legacy mail index.
+    source_lock = _root(root) / "peer-operation-locks" / operation_path.parent.name / operation_path.stem
+    with _request_lock(root, request_id, scope, source_lock, force_exact=force_exact):
+        if force_exact or scope is not None and scope.exact:
+            with exclusive_cross_runtime_file_lock(source_lock):
+                yield
+        else:
+            yield
+
+
+@effect_runtime_request_scope()
 def request(
     root,
     registry,
@@ -270,41 +295,30 @@ def request(
             / _hash(_target(goal_id, target_agent_id, goal_scope))
             / (request_id + ".json")
         )
-        with _request_lock(
-            root,
-            request_id,
-            goal_scope,
-            operation_path.with_suffix(".lock"),
-        ):
-            prior_operation = _read(operation_path) if operation_path.exists() else None
+        with _publication_lock(root, request_id, goal_scope, operation_path):
+            legacy_operation = operation_path.exists()
+            prior_operation = _read(operation_path) if legacy_operation else peer_mailbox.operation(operation_path)
+            prior_entry = _read(path) if path.exists() else peer_mailbox.receiver_entry(path)
             plan = plan_request_publication(row,
-                entry=_read(path) if path.exists() else None, operation=prior_operation)
-            if prior_operation is None:
-                _write(operation_path, plan["operation"])
-            route = {
-                key: row[key]
-                for key in (
-                    "request_id",
-                    "goal_id",
-                    "agent_id",
-                    "source_id",
-                    "source_agent_id",
-                    "goal_ref",
-                )
-                if key in row
-            }
-            route.update(kind="peer", channel_id="peer")
+                entry=prior_entry, operation=prior_operation)
+            route = peer_mailbox.route_for_request(plan["operation"])
             route_path = _root(root) / "roundtrips" / (request_id + ".json")
-            if route_path.exists() and _read(route_path) != route:
+            if route_path.exists() and _read_file(route_path) != route:
                 raise ValueError("peer return route identity conflict")
-            if not route_path.exists():
+            if legacy_operation and not route_path.exists():
                 _write(route_path, route)
-            if _read(route_path) != route:
-                raise ValueError("peer return route readback failed")
+                if _read_file(route_path) != route:
+                    raise ValueError("peer return route readback failed")
             expected_entry = plan["entry"]
             if not plan["replayed"]:
                 expected_entry = expected_entry | {"delivered_at": _now()}
-                _write(path, expected_entry)
+            if prior_operation is None:
+                # Both addressed views become visible in this one SQLite commit.
+                peer_mailbox.publish(operation_path, plan["operation"], path.parent.name, expected_entry)
+            if not path.exists():
+                _write_file(path, expected_entry)
+            elif plan["replayed"] and not legacy_operation:
+                _project_peer_entry(path, expected_entry)
             if _read(path) != expected_entry:
                 raise ValueError("peer request readback failed")
         return {
@@ -326,15 +340,108 @@ def request(
 
 
 
-def returns(root, goal_id, agent_id, *, mark_read=False, scope=None):
+def returns(root, goal_id, agent_id, *, mark_read=False, scope=None, turn_instance_id=None, cursor=None):
+    """Read outgoing peer results through the shared Inbox transaction."""
     from .inbox import read_inbox_transaction
 
-    return read_inbox_transaction(root, {
+    query = {
         "operation": "returns", "goal_id": goal_id, "agent_id": agent_id, "mark_read": mark_read,
-    }, scope=scope)
+    }
+    if turn_instance_id is not None:
+        query["turn_instance_id"] = turn_instance_id
+    if cursor is not None:
+        query["cursor"] = cursor
+    return read_inbox_transaction(root, query, scope=scope)
 
 
-def _consume_original_conversation_return(root, route, goal_id, agent_id, scope, result_key):
+@effect_runtime_request_scope()
+def read_turn_peer_returns(root, registry, goal_id, agent_id, *,
+                           turn_instance_id: str, caller_goal_ref, cursor: str | None):
+    """Supply pending peer results under the host's current Goal and Turn."""
+    from ..effect_runtime import EffectRuntimeResponseAmbiguous, _runtime_fingerprint_for_request
+
+    _runtime_fingerprint_for_request()
+    try:
+        with collaboration_goal_scope(
+            registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
+        ) as scope:
+            return returns(root, goal_id, agent_id, mark_read=True, scope=scope,
+                           turn_instance_id=turn_instance_id, cursor=cursor)
+    except EffectRuntimeResponseAmbiguous as exc:
+        raise ValueError(
+            "Peer result delivery is uncertain. Repeat the same peer result read in this work Turn "
+            "before acknowledging it."
+        ) from exc
+
+
+def _deferred_acknowledgement(
+    path: Path, acknowledgement: dict[str, Any], *, record: bool,
+) -> bool:
+    """Validate the latest deferred review and optionally advance it to this Turn."""
+    from ...turn_identity import normalize_turn_instance_id
+
+    prior = _read(path) if path.exists() else None
+    if prior is not None:
+        stable = {key: expected for key, expected in acknowledgement.items()
+                  if key not in {"turn_instance_id", "disposition"}}
+        try:
+            prior_turn = normalize_turn_instance_id(prior.get("turn_instance_id"))
+        except ValueError as exc:
+            raise ValueError("peer deferred acknowledgement is invalid") from exc
+        if (not prior_turn or prior.get("disposition") != "deferred"
+                or not isinstance(prior.get("acknowledged_at"), str)
+                or not prior["acknowledged_at"]
+                or len(prior["acknowledged_at"]) > 80
+                or any(prior.get(key) != expected for key, expected in stable.items())):
+            raise ValueError("peer deferred acknowledgement is invalid")
+        replay = bool(prior_turn == acknowledgement["turn_instance_id"])
+    else:
+        replay = False
+    if record and not replay:
+        _write(path, {**acknowledgement, "disposition": "deferred", "acknowledged_at": _now()})
+    return replay
+
+
+def _record_return_disposition_locked(
+    folder: Path, result_key: str, acknowledgement: dict[str, Any],
+) -> bool:
+    """Record the disposition under the caller's request lock and report replay."""
+    consumed_path = folder / (result_key + ".consumed.json")
+    consumed = peer_mailbox.consumption(consumed_path)
+    if consumed_path.exists():
+        projected = _read(consumed_path)
+        if consumed is not None and projected != consumed:
+            raise ValueError("peer consumption receipt scope mismatch")
+        consumed = projected
+    if consumed is not None:
+        if any(consumed.get(key) != value for key, value in acknowledgement.items()):
+            raise ValueError("peer consumption receipt scope mismatch")
+        if not consumed_path.exists():
+            _write(consumed_path, consumed)
+        return True
+
+    acknowledgement_path = folder / (result_key + ".acknowledgement.json")
+    if acknowledgement["disposition"] == "deferred":
+        return _deferred_acknowledgement(acknowledgement_path, acknowledgement, record=True)
+    _deferred_acknowledgement(acknowledgement_path, acknowledgement, record=False)
+    receipt = {**acknowledgement, "consumed_at": _now()}
+    peer_mailbox.consume(consumed_path, receipt)
+    _write(consumed_path, receipt)
+    return False
+
+
+def _require_peer_result_readback(delivery, turn_instance_id, read_token, *, conclusion):
+    visible = delivery.get("model_turn")
+    if not isinstance(visible, dict) or visible.get("turn_instance_id") != turn_instance_id:
+        raise ValueError(f"read {conclusion} in this work Turn before acknowledging it")
+    if "read_token" in visible:
+        expected = visible["read_token"]
+        if not isinstance(expected, str) or not BARE_SHA256_PATTERN.fullmatch(expected) or read_token != expected:
+            raise ValueError(f"read {conclusion} and supply its read_token before acknowledging it")
+
+
+def _consume_original_conversation_return(root, route, goal_id, agent_id, scope, result_key, *,
+                                          turn_instance_id, disposition, read_token):
     from .inbox import result_paths, result_identity_matches
     requester = {"goal_ref": scope.caller_goal_ref, "agent_id": agent_id} if scope and scope.exact else None
     if route.get("kind") != "peer" or route.get("requester") != requester or requester["goal_ref"]["goal_id"] != goal_id:
@@ -358,13 +465,15 @@ def _consume_original_conversation_return(root, route, goal_id, agent_id, scope,
         if not result_identity_matches(reply, row, result) or delivery.get("status") != "delivered" or any(
                 delivery.get(key) != row.get(key) for key in ("recipient", "requester")):
             raise ValueError("read the exact original conversation conclusion before acknowledging it")
+        _require_peer_result_readback(delivery, turn_instance_id, read_token,
+                                      conclusion="the exact original conversation conclusion")
         value = {"request_id": request_id, "requester": requester, "recipient": recipient,
-            **({"result_key": result_key} if "result_key" in reply else {})}
-        path = folder / (result_key + ".consumed.json")
-        if path.exists() and any(_read(path).get(key) != val for key, val in value.items()):
-            raise ValueError("peer consumption receipt scope mismatch")
-        if not path.exists():
-            _write(path, {**value, "consumed_at": _now()})
+            **({"result_key": result_key} if "result_key" in reply else {}),
+            "turn_instance_id": turn_instance_id, "disposition": disposition}
+        replay = _record_return_disposition_locked(folder, result_key, value)
+        if disposition == "deferred":
+            return {"ok": True, "request_id": request_id, "result_key": result_key,
+                "status": "deferred", "consumed": False, "replay": replay}
     return {"ok": True, "request_id": request_id, "result_key": result_key, "consumed": True}
 
 
@@ -378,7 +487,13 @@ def consume_return(
     caller_goal_ref=None,
     scope=None,
     result_key="conclusion",
+    turn_instance_id=None,
+    disposition=None,
+    read_token=None,
 ):
+    from ...turn_identity import normalize_turn_instance_id
+
+    turn_instance_id = normalize_turn_instance_id(turn_instance_id)
     if scope is None and registry is not None:
         with collaboration_goal_scope(
             registry,
@@ -393,10 +508,18 @@ def consume_return(
                 request_id,
                 scope=goal_scope,
                 result_key=result_key,
+                turn_instance_id=turn_instance_id,
+                disposition=disposition,
+                read_token=read_token,
             )
-    route = _read(_root(root) / "roundtrips" / (_request_id(request_id) + ".json"))
+    if not turn_instance_id:
+        raise ValueError("peer result acknowledgement requires the current Turn identity")
+    if disposition not in {"accepted", "deferred", "rejected"}:
+        raise ValueError("peer result acknowledgement requires accepted, deferred, or rejected disposition")
+    route = _read_peer_return_route(_root(root) / "roundtrips" / (_request_id(request_id) + ".json"))
     if "recipient" in route:
-        return _consume_original_conversation_return(root, route, goal_id, agent_id, scope, result_key)
+        return _consume_original_conversation_return(root, route, goal_id, agent_id, scope, result_key,
+            turn_instance_id=turn_instance_id, disposition=disposition, read_token=read_token)
     if (
         route.get("kind") != "peer"
         or route.get("goal_id") != goal_id
@@ -445,59 +568,40 @@ def consume_return(
         if k in row
     ):
         raise ValueError("peer reply identity conflict")
-    delivery = _read(delivery_path)
-    if delivery.get("status") != "delivered" or (
-        "result_key" in reply and delivery.get("result_key") != result_key
-    ) or (
-        "goal_ref" in row and delivery.get("goal_ref") != row["goal_ref"]
-    ):
-        raise ValueError("read the peer conclusion before acknowledging it")
-    if scope is not None:
-        decide_collaboration_lifecycle(
-            scope,
-            operation="peer_return_consume",
-            record=row,
-            route=route,
-        )
-    path = folder / (result_key + ".consumed.json")
-    with _request_lock(root, request_id, scope, path.with_suffix(".lock")):
-        if path.exists() and any(
-            _read(path).get(k) != v
-            for k, v in {
-                "request_id": request_id,
-                **({"result_key": result_key} if "result_key" in reply else {}),
-                "goal_id": goal_id,
-                "agent_id": agent_id,
-                **(
-                    {"goal_ref": row["goal_ref"]}
-                    if "goal_ref" in row
-                    else {}
-                ),
-            }.items()
+    acknowledgement = {
+        "request_id": request_id,
+        **({"result_key": result_key} if "result_key" in reply else {}),
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "turn_instance_id": turn_instance_id,
+        "disposition": disposition,
+        **({"goal_ref": row["goal_ref"]} if "goal_ref" in row else {}),
+    }
+    mutation_lock = folder / (result_key + ".acknowledgement.lock")
+    with _request_lock(root, request_id, scope, mutation_lock):
+        delivery = _read(delivery_path)
+        if delivery.get("status") != "delivered" or (
+            "result_key" in reply and delivery.get("result_key") != result_key
+        ) or (
+            "goal_ref" in row and delivery.get("goal_ref") != row["goal_ref"]
         ):
-            raise ValueError("peer consumption receipt scope mismatch")
-        if not path.exists():
-            _write(
-                path,
-                {
-                    "request_id": request_id,
-                    **({"result_key": result_key} if "result_key" in reply else {}),
-                    "goal_id": goal_id,
-                    "agent_id": agent_id,
-                    "consumed_at": _now(),
-                    **(
-                        {"goal_ref": row["goal_ref"]}
-                        if "goal_ref" in row
-                        else {}
-                    ),
-                },
+            raise ValueError("read the peer conclusion before acknowledging it")
+        _require_peer_result_readback(delivery, turn_instance_id, read_token, conclusion="the peer conclusion")
+        if scope is not None:
+            decide_collaboration_lifecycle(
+                scope,
+                operation="peer_return_consume",
+                record=row,
+                route=route,
             )
+        replay = _record_return_disposition_locked(folder, result_key, acknowledgement)
     return {
         "ok": True,
         "request_id": request_id,
-        "status": "consumed",
+        "status": "deferred" if disposition == "deferred" else "consumed",
         **({"result_key": result_key} if "result_key" in reply else {}),
         "work_state_changed": False,
+        **({"replay": replay} if disposition == "deferred" or replay else {}),
     }
 
 
@@ -595,6 +699,7 @@ def input_readiness(
     )
 
 
+@effect_runtime_request_scope()
 def read_inbox(
     root,
     registry,
@@ -606,17 +711,28 @@ def read_inbox(
     operation_cursor=None,
     request_id=None,
     caller_goal_ref=None,
+    turn_instance_id=None,
+    attention_only=False,
 ):
+    """Read the Inbox. Only the host's invocation-bound reader supplies a Turn ID."""
     from .inbox import _pending_result
     from .inbox import read_inbox_transaction
     from .turn_context_observation import delegation_read_command
     from .links import receiver_work_observations
-    from ..effect_runtime import EffectRuntimeResponseAmbiguous
+    from ..effect_runtime import EffectRuntimeResponseAmbiguous, _runtime_fingerprint_for_request
     from ...command_invocation import loopx_cli_argv
     from ...install_contract import render_host_cli_command
+    from ...turn_identity import normalize_turn_instance_id
 
+    turn_instance_id = normalize_turn_instance_id(turn_instance_id)
     read_command = delegation_read_command(root, registry, goal_id, agent_id)
-    read_arguments = {"cursor": cursor, "operation_cursor": operation_cursor, "request_id": request_id}
+    read_arguments = {"cursor": cursor, "operation_cursor": operation_cursor, "request_id": request_id,
+        **({"turn_instance_id": turn_instance_id} if turn_instance_id else {})}
+    if attention_only:
+        read_arguments["attention_only"] = True
+    # Resolve the observation and receipt runtime revision before taking the
+    # Goal lock. Authority is still loaded and checked at each read stage.
+    _runtime_fingerprint_for_request()
     with collaboration_goal_scope(
         registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
     ) as goal_scope:
@@ -636,7 +752,10 @@ def read_inbox(
         observed_goal = dict(goal_scope.goal)
         observed_goal_ref = dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None
 
-    native_continuation = snapshot.get("native_child_continuation") is True
+    include_context = request_id is None and not any(snapshot.get(route) is True for route in (
+        "native_child_continuation", "outgoing_continuation",
+        "peer_return_continuation", "incoming_attention_continuation",
+    ))
     for child_result in result.get("native_child_results", {}).get("items", []):
         command = [*loopx_cli_argv(), "--registry", str(registry), "--runtime-root", str(root),
                    "--format", "json", "native-child", "acknowledge-result",
@@ -649,13 +768,13 @@ def read_inbox(
         child_result["acknowledge_command"] = render_host_cli_command(command)
 
     if not snapshot.get("completed"):
-        work = receiver_work_observations(root, registry, result["items"])
         # Input hashing remains outside Goal lifetime admission.
         for item in result["items"]:
             if item.get("brief"):
                 item["input_readiness"] = _input_readiness_for_goal(
                     registry, goal_id, observed_goal, item["brief"], workspace=workspace,
                 )
+        work = receiver_work_observations(root, registry, result["items"])
         with collaboration_goal_scope(
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
         ) as goal_scope:
@@ -665,7 +784,8 @@ def read_inbox(
                     "items": result["items"],
                     "deliveries": snapshot["deliveries"], "work_observations": work,
                     "native_child_result_ids": snapshot.get("native_child_result_ids", []),
-                    "include_context": request_id is None and not native_continuation, "read_command": read_command,
+                    **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
+                    "include_context": include_context, "read_command": read_command,
                 }, scope=goal_scope)
             except EffectRuntimeResponseAmbiguous as exc:
                 raise InboxReadResponseAmbiguous(exc, stage="record_read", scope=read_scope,
@@ -680,7 +800,24 @@ def read_inbox(
         if receipt is not None:
             item["request_read_receipt"] = receipt
         item["receiver_followthrough"] = advice
-    if request_id is None and not native_continuation:
+        if "next_action" in advice:
+            item["next_action"] = advice["next_action"]
+    if turn_instance_id:
+        read_tokens = final.get("peer_read_tokens", {})
+        for peer_result in result.get("peer_returns", {}).get("items", []):
+            command = [*loopx_cli_argv(), "--registry", str(registry), "--runtime-root", str(root),
+                "--format", "json", "manager-inbox", "acknowledge-return", "--goal-id", goal_id,
+                "--agent-id", agent_id, "--request-id", peer_result["request_id"],
+                "--turn-instance-id", turn_instance_id,
+                "--disposition", "<accepted|deferred|rejected>"]
+            if peer_result.get("result_key"):
+                command.extend(["--result-key", peer_result["result_key"]])
+            read_token = read_tokens.get(f"{peer_result['request_id']}:{peer_result.get('result_key', 'conclusion')}")
+            if read_token is not None:
+                peer_result["read_token"] = read_token
+                command.extend(["--read-token", read_token])
+            peer_result["acknowledge_command"] = render_host_cli_command(command)
+    if include_context:
         result["unfinished_delegations"] = final["context"]["unfinished_delegations"]
     result["followthrough"] = (
         "Use each request's receiver_followthrough to reconcile it with actual Core work. "
@@ -690,11 +827,26 @@ def read_inbox(
         "For adopted work, resume the linked commitment or assess whether this can be answered directly; "
         "do not manufacture a Todo for a short answer. "
         "Independently assess requests and actual input versions before accepting work. "
-        "Use request_peer for help or independent review. Assess peer conclusions against "
-        "actual artifacts, then consume_peer_result after using or rejecting the result. "
+        "Use request_peer for help or independent review. Assess peer conclusions against actual artifacts. "
         "Finish the original request with return_result, including evidence and remaining gaps. "
         "Adoption, file hashes and returned opinions are not independent acceptance or Todo completion."
     )
+    if result.get("peer_returns", {}).get("items"):
+        if turn_instance_id:
+            result["followthrough"] += (
+                " Use the supplied acknowledgement command to record accepted, rejected or deferred. "
+                "Deferral keeps the same result visible on the next Turn."
+            )
+        else:
+            result["followthrough"] += (
+                " Peer conclusions stay pending after this read. In a bound work Turn, use "
+                "read_peer_returns and then consume_peer_result with each evaluated result's read_token."
+            )
+    if result.get("peer_returns", {}).get("next_cursor"):
+        result["followthrough"] += (
+            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read in this Turn "
+            "to review later peer results."
+        )
     if result.get("native_child_results", {}).get("items"):
         result["followthrough"] += (
             " For each native_child_result, inspect the result and its evidence, then run native-child "
@@ -746,7 +898,7 @@ def return_result(
     row = _entry(root, goal_id, agent_id, request_id, scope=scope)
     if row.get("source_kind") != "peer":
         raise ValueError("peer result requires a peer return route")
-    route = _read(_root(root) / "roundtrips" / (request_id + ".json"))
+    route = _read_peer_return_route(_root(root) / "roundtrips" / (request_id + ".json"), require_local=True)
     if route.get("kind") != "peer" or any(
         route.get(k) != row.get(k)
         for k in (

@@ -1,14 +1,52 @@
 from __future__ import annotations
 
+import os
+from importlib.metadata import PathDistribution
 from pathlib import Path
 
 import pytest
 
+from loopx.python_install_owner import installed_loopx_distribution
 from loopx.release_candidate import (
     REPRESENTATIVE_DISTRIBUTION_PATHS,
     collect_deep_install_checks,
     collect_python_distribution_checks,
 )
+
+
+@pytest.mark.parametrize(("core_version", "loopx_file", "core_requirement", "expected"), [
+    ("2.0", None, "loopx-core==2.0", "loopx-core"),
+    ("1.9", None, "loopx-core==2.0", "loopx"),
+    ("2.0", None, 'loopx-core==2.0; extra == "core"', "loopx"),
+    ("2.0", "loopx/entrypoint.py", "loopx-core==2.0", "loopx"),
+    ("2.0", "loopx-2.0.dist-info/entry_points.txt", "loopx-core==2.0", "loopx"),
+    ("2.0", "different-2.0.dist-info/METADATA", "loopx-core==2.0", "loopx"),
+])
+def test_only_matched_split_metadata_delegates_runtime_ownership(
+    tmp_path: Path, core_version: str, loopx_file: str | None, core_requirement: str, expected: str,
+) -> None:
+    installed = {}
+    for name, version in (("loopx", "2.0"), ("loopx-core", core_version)):
+        info = tmp_path / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir()
+        metadata = f"Metadata-Version: 2.2\nName: {name}\nVersion: {version}\n"
+        if name == "loopx":
+            metadata += f"Requires-Dist: {core_requirement}\n"
+        (info / "METADATA").write_text(metadata)
+        record = f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n"
+        if name == "loopx" and loopx_file:
+            record += f"{loopx_file},,\n"
+        (info / "RECORD").write_text(record)
+        installed[name] = PathDistribution(info)
+    assert installed_loopx_distribution(installed.__getitem__).name == expected
+
+
+def test_unreadable_metapackage_metadata_does_not_delegate_ownership(tmp_path: Path) -> None:
+    info = tmp_path / "loopx-2.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_bytes(b"\xff")
+    installed = PathDistribution(info)
+    assert installed_loopx_distribution({"loopx": installed}.__getitem__) is installed
 
 
 class _RecordedDistributionPath:
@@ -37,9 +75,11 @@ def _materialize_distribution_paths(package_root: Path) -> None:
         path.touch()
 
 
+@pytest.mark.parametrize("use_alias", [False, True])
 def test_python_distribution_checks_accept_recorded_console_script_without_source_wrapper(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    use_alias: bool,
 ) -> None:
     package_root = tmp_path / "site-packages"
     command_path = tmp_path / "bin" / "loopx"
@@ -59,8 +99,18 @@ def test_python_distribution_checks_accept_recorded_console_script_without_sourc
         lambda _path: {"ok": True, "results": {}, "failed": []},
     )
 
+    invocation = command_path
+    if use_alias:
+        invocation = tmp_path / "loopx"
+        try:
+            invocation.symlink_to(command_path)
+        except OSError:
+            if os.name != "nt":
+                raise
+            pytest.skip("console script symlinks unavailable")
+
     payload = collect_python_distribution_checks(
-        command_path=command_path,
+        command_path=invocation,
         package_root=package_root,
     )
 
@@ -116,16 +166,27 @@ def test_deep_distribution_checks_prefer_current_invocation_over_path_command(
     assert probed_commands == [invocation_path]
 
 
+@pytest.mark.parametrize("redirected_record", [False, True])
 def test_python_distribution_checks_reject_command_from_another_install(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    redirected_record: bool,
 ) -> None:
     package_root = tmp_path / "site-packages"
     recorded_command = tmp_path / "installed" / "bin" / "loopx"
     active_command = tmp_path / "other" / "bin" / "loopx"
-    for command_path in (recorded_command, active_command):
-        command_path.parent.mkdir(parents=True)
-        command_path.touch()
+    active_command.parent.mkdir(parents=True)
+    active_command.touch()
+    recorded_command.parent.mkdir(parents=True)
+    if redirected_record:
+        try:
+            recorded_command.symlink_to(active_command)
+        except OSError:
+            if os.name != "nt":
+                raise
+            pytest.skip("console script symlinks unavailable")
+    else:
+        recorded_command.touch()
     _materialize_distribution_paths(package_root)
     monkeypatch.setattr(
         "loopx.release_candidate.distribution",
@@ -135,10 +196,13 @@ def test_python_distribution_checks_reject_command_from_another_install(
         "loopx.release_candidate._import_summary",
         lambda: {"ok": True, "results": {}, "failed": []},
     )
-    monkeypatch.setattr(
-        "loopx.release_candidate._command_summary",
-        lambda _path: {"ok": True, "results": {}, "failed": []},
-    )
+    probed_commands: list[Path | None] = []
+
+    def probe(command_path: Path | None) -> dict:
+        probed_commands.append(command_path)
+        return {"ok": command_path is not None, "results": {}, "failed": []}
+
+    monkeypatch.setattr("loopx.release_candidate._command_summary", probe)
 
     payload = collect_python_distribution_checks(
         command_path=active_command,
@@ -148,6 +212,7 @@ def test_python_distribution_checks_reject_command_from_another_install(
     checks = {check["id"]: check for check in payload["checks"]}
     assert payload["ok"] is False
     assert checks["command_package_same_distribution"]["ok"] is False
+    assert probed_commands == [None]
 
 
 def test_command_probes_overlap_but_keep_each_failure(monkeypatch):

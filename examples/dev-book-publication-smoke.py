@@ -104,6 +104,62 @@ def assert_bilingual_concepts(
         assert en_marker in en_text, f"{en_path}: missing bilingual marker {en_marker}"
 
 
+def assert_chapter_invariants_and_sequences() -> None:
+    zh_ordinals = ("一", "二", "三", "四", "五", "六")
+    en_ordinals = ("one", "two", "three", "four", "five", "six")
+    for locale_dir in ("chapters", "en/chapters"):
+        for chapter in CHAPTERS:
+            rel = f"{locale_dir}/{chapter}.md"
+            text = read(BOOK / rel)
+            inv_match = re.search(
+                r"^##\s+(?:不变式|Invariants)\b[^\n]*\n(.*?)(?=^##\s+|\Z)",
+                text,
+                re.M | re.S,
+            )
+            if inv_match is not None:
+                items = [
+                    (int(m.group(1)), m.group(2))
+                    for line in inv_match.group(1).splitlines()
+                    for m in [re.match(r"^(\d+)\.\s+(.*)$", line)]
+                    if m is not None
+                ]
+                if items:
+                    numbers = [n for n, _ in items]
+                    assert numbers == list(range(1, len(items) + 1)), (
+                        f"{rel}: non-contiguous Invariants numbering {numbers}"
+                    )
+                    for n, body in items:
+                        assert body.startswith("**"), (
+                            f"{rel}: Invariant {n} missing bold summary lead-in: {body[:60]!r}"
+                        )
+            for prefix in ("代价", "边界", "失败"):
+                found = re.findall(
+                    rf"^\*\*{prefix}([一二三四五六])(?:[：:]([^*]*))?\*\*",
+                    text,
+                    re.M,
+                )
+                if found:
+                    seq = [ordinal for ordinal, _ in found]
+                    assert seq == list(zh_ordinals[: len(seq)]), (
+                        f"{rel}: non-contiguous {prefix} sequence {seq}"
+                    )
+                    for ordinal, title in found:
+                        assert title.strip(), f"{rel}: {prefix}{ordinal} missing bold title"
+            for prefix in ("Cost", "Boundary", "Failure"):
+                found = re.findall(
+                    rf"^\*\*{prefix}\s+(one|two|three|four|five|six)(?:[：:]\s*([^*]*))?\*\*",
+                    text,
+                    re.M | re.I,
+                )
+                if found:
+                    seq = [ordinal.lower() for ordinal, _ in found]
+                    assert seq == list(en_ordinals[: len(seq)]), (
+                        f"{rel}: non-contiguous {prefix} sequence {seq}"
+                    )
+                    for ordinal, title in found:
+                        assert title.strip(), f"{rel}: {prefix} {ordinal} missing bold title"
+
+
 def assert_community_casebook_is_bilingual() -> None:
     protocol_map_zh = read(BOOK / "chapters" / "source-protocol-map.md")
     protocol_map_en = read(BOOK / "en" / "chapters" / "source-protocol-map.md")
@@ -473,6 +529,7 @@ def main() -> int:
         assert (CONTROL_PLANE_COURSE / f"{page}.md").is_file(), page
 
     assert_community_casebook_is_bilingual()
+    assert_chapter_invariants_and_sequences()
 
     reading_guides = (
         read(BOOK / "chapters" / "00-reading-guide.md"),
@@ -488,7 +545,7 @@ def main() -> int:
         "en/chapters/workspace-v1.md",
         (
             ("Personal Workspace milestone", "Personal Workspace milestone"),
-            ("不是一套新的事实源", "not a new source of truth"),
+            ("Workspace 是观察和发起动作的入口", "the Workspace is where you observe and initiate"),
             ("loopx dashboard --no-open", "loopx dashboard --no-open"),
             ("typed preview -> human or policy review -> governed apply -> verified receipt -> refreshed projection", "typed preview -> human or policy review -> governed apply -> verified receipt -> refreshed projection"),
             ("loopx machine-config inspect --format json", "loopx machine-config inspect --format json"),
@@ -496,7 +553,7 @@ def main() -> int:
             ("`session_queue`", "`session_queue`"),
             ("`async_inbox`", "`async_inbox`"),
             ("loopx periodic-report inspect-profile --preset weekly --format json", "loopx periodic-report inspect-profile --preset weekly --format json"),
-            ("Stage 2C authority", "Stage 2C authority"),
+            ("shared-authority provider", "shared-authority provider"),
         ),
     )
     assert_bilingual_concepts(
@@ -506,7 +563,7 @@ def main() -> int:
             (f"LoopX 发布锚点：`{release_tag}`", f"LoopX release anchor: `{release_tag}`"),
             ("运行时前提：Python 3.11+ 与 Node.js 22.22.3+", "Runtime prerequisites: Python 3.11+ and Node.js 22.22.3+"),
             ("TypeScript owner", "TypeScript owners"),
-            ("这不是两套可独立演进的 控制面", "These are not two independently evolving control planes"),
+            ("Python CLI 仍负责", "Python CLI still owns"),
         ),
     )
     assert_bilingual_concepts(
@@ -524,6 +581,7 @@ def main() -> int:
             ("Stage 3 的第一个 receipt-bound scheduler follow-up 切片", "first receipt-bound scheduler follow-up slice of Stage 3"),
             ("Stage 4 distribution cleanup 仍是后续方向", "Stage 4 distribution cleanup remain future work"),
             ("安装 Provider 不会改变默认本地 authority", "installing a Provider does not change the default local authority"),
+            ("预览、实际执行、读回和测试结果分别记录", "Record preview, execution, readback, and test results separately."),
         ),
     )
     assert_bilingual_concepts(
@@ -541,7 +599,7 @@ def main() -> int:
         "chapters/core-state-machines.md",
         "en/chapters/core-state-machines.md",
         (
-            ("不靠一个巨型状态机", "does not advance a Goal through one giant state machine"),
+            ("有明确 owner 的协作状态机", "state machines with explicit owners"),
             ("一条 effectful Agent Loop", "one effectful Agent Loop"),
             ("一条 Loop、三层抽象、九组状态机", "one Loop, three abstraction levels, nine state-machine families"),
             ("状态机通过事实与协议接力", "facts and protocols connect the machines"),
@@ -549,7 +607,7 @@ def main() -> int:
             ("Agent 提交的是 proposal 或 typed effect", "An Agent submits a proposal or typed effect"),
             ("Agent 判断错了怎么办", "What if the Agent is wrong"),
             ("LoopX 怎样体现“闭环”", "What makes LoopX a closed loop"),
-            ("不是 `Todo=done`", "not the same as `Todo=done`"),
+            ("authoritative source", "authoritative source"),
             ("严格合取", "strict conjunction"),
         ),
     )
@@ -566,7 +624,6 @@ def main() -> int:
             ("本地 task-lease 完整生命周期", "full local task-lease lifecycle"),
             ("Vision refresh", "Vision refresh"),
             ("receipt-bound scheduler follow-up", "receipt-bound scheduler follow-up"),
-            ("Python 已被移除", "Python has been removed"),
             ("TypeScript Control-Plane Migration RFC", "TypeScript Control-Plane Migration RFC"),
         ),
     )
@@ -577,7 +634,6 @@ def main() -> int:
             (f"`{migration_baseline_tag}` 的 shared-authority 工作", f"Shared-authority work in `{migration_baseline_tag}`"),
             ("provider-neutral TypeScript `AuthorityStore` contract", "provider-neutral TypeScript `AuthorityStore` contract"),
             ("不自动获得 runtime authority", "do not acquire runtime authority automatically"),
-            ("不应倒推成", "are not evidence that"),
         ),
     )
     assert_bilingual_concepts(
@@ -601,7 +657,7 @@ def main() -> int:
             ("receipt-bound scheduler follow-up", "receipt-bound scheduler follow-up"),
             ("Python facade", "Python facade"),
             ("loopx capability list --format json", "loopx capability list --format json"),
-            ("仅有 目录或 README 不证明能力已经发布", "A directory or README alone does not prove that a capability is shipped"),
+            ("注册与真实 caller contract", "Registration plus a real caller contract"),
         ),
     )
     assert_bilingual_concepts(

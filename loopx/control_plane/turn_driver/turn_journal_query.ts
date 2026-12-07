@@ -1,7 +1,9 @@
 /** Settlement-addressed File journal readback; observations never grant execution. */
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+
+import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 
 import {
   settlementIdentityFromPlan,
@@ -28,6 +30,7 @@ import {
 interface JournalEvidence {
   turn_key: string;
   observed_capabilities: string[] | null;
+  stopped: boolean;
 }
 
 function decodeIdentity(value: unknown): BoundSettlementIdentity {
@@ -86,6 +89,7 @@ function evidenceForJournal(
   expected: JournalAddress | BoundSettlementIdentity,
   expectedGoalRef: ExactGoalRef | null,
   numbers: SourceNumbers,
+  checkLegacyBinding = false,
 ): JournalEvidence | null {
   const journal = jsonObject(value);
   const plan = jsonObject(journal?.plan);
@@ -125,7 +129,7 @@ function evidenceForJournal(
       || goalBinding.goal_ref.goal_instance_id !==
         expectedGoalRef.goalInstanceId.value
     ) return null;
-  }
+  } else if (checkLegacyBinding && goalBinding.kind !== "legacy") return null;
   const inspection = interpretTurnJournal({
     schema_version: "loopx_turn_journal_interpretation_request_v0",
     journal, goal_id: expected.goal_id, agent_id: expected.agent_id, turn_key: turnKey,
@@ -136,11 +140,37 @@ function evidenceForJournal(
   }
   return {
     turn_key: turnKey,
+    stopped: inspection.replay_legal && inspection.journal_status === "stopped" &&
+      inspection.recorded_effects.state_written === false && inspection.recorded_effects.quota_spent === false,
     observed_capabilities: inspection.replay_legal
       ? observedCapabilities(turnPlanWorkSource(plan ?? {}, sourceNumberTokens(journal,
         parsedSourceNumberTokens(journal, numbers)).filter(({path}) => path[0] === "plan" && path[1] === "work_contract")
         .map(({path, token}) => [path.slice(2), token])).work) : null,
   };
+}
+
+/** Read and validate the one journal named by a dispatch receipt. */
+export function readDispatchJournalEvidence(
+  runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity,
+  goalRefValue: unknown,
+): JournalEvidence | null {
+  const digest = ENVELOPED_SHA256_PATTERN.test(turnKey) ? turnKey.slice(7) : null;
+  if (!digest || !isAbsolute(runtimeRoot) || runtimeRoot.includes("\0") ||
+      [".", ".."].includes(identity.goal_id) || /[/\\\0]/u.test(identity.goal_id)) return null;
+  try {
+    const goalRef = goalRefValue === undefined ? null : decodeGoalRef(goalRefValue);
+    const path = join(runtimeRoot, "goals", identity.goal_id, "turns", `${digest}.json`);
+    const handle = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!fstatSync(handle).isFile()) return null;
+      const parsed = parseJsonSource(new TextDecoder("utf-8", {fatal: true}).decode(readFileSync(handle)));
+      return evidenceForJournal(parsed.value, turnKey, identity, goalRef, parsed.numbers, true);
+    } finally {
+      closeSync(handle);
+    }
+  } catch {
+    return null;
+  }
 }
 
 async function queryTurnJournal(
@@ -215,7 +245,17 @@ export async function findTurnJournalByInstance(params: JsonObject): Promise<{ t
     agent_id: requireNonEmptyString(params.agent_id, "agent_id"),
     turn_instance_id: requireNonEmptyString(params.turn_instance_id, "turn_instance_id"),
   };
-  const evidence = await queryTurnJournal(params.runtime_root, address, null);
+  const runtimeRoot = requireNonEmptyString(params.runtime_root, "runtime_root");
+  const evidence = await queryTurnJournal(runtimeRoot, address, null);
+  if (evidence && params.receipt_todo_id !== undefined) {
+    // Keep the same uniqueness rule as --resume-turn-instance-id, then
+    // confirm the one surviving journal against the receipt's full binding.
+    const identity = decodeIdentity(settlementIdentityPayload({
+      ...address, todo_id: requireNonEmptyString(params.receipt_todo_id, "receipt_todo_id"),
+    }));
+    const original = readDispatchJournalEvidence(runtimeRoot, evidence.turn_key, identity, params.receipt_goal_ref);
+    return { turn_key: original?.turn_key ?? null };
+  }
   return { turn_key: evidence?.turn_key ?? null };
 }
 

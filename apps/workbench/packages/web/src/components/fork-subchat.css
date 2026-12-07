@@ -1,0 +1,279 @@
+/* Styles for inline handoff composer (reusing New Thread Composer) and sidebar fork rows. */
+.handoff-composer .handoff-agent-fixed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.handoff-composer .handoff-context-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.handoff-composer .handoff-exit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex: none;
+}
+
+.handoff-composer .handoff-exit-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Fallback floating wrapper used only when triggered from a remote card menu without a local composer. */
+.handoff-dialog-float {
+  width: min(var(--content-w), calc(100vw - 24px));
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.handoff-dialog-float .handoff-composer {
+  padding: 0;
+}
+
+@media (max-width: 640px) {
+  .handoff-composer .handoff-context-label > span {
+    display: none;
+  }
+
+  .handoff-composer .handoff-exit-btn {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+.handover-member .fork-tag-pill {
+  flex: none;
+  max-width: 108px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--hover);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.handover-toggle .fork-toggle-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Compact tri-badge avatar for topic drawer branches: agent mark on a soft tile,
+   active status dot (or done check) at top-right, and branch kind glyph at bottom-right. */
+.handover-member:has(.handover-member-badge) {
+  padding-left: 8px;
+}
+
+.handover-member-badge {
+  --badge-kind-cut: 6.8px;
+  --badge-status-cut: 5px;
+  position: relative;
+  flex: none;
+  width: 22px;
+  height: 22px;
+}
+
+.handover-member-tile {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--text) 5.5%, transparent);
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  -webkit-mask-image: radial-gradient(circle var(--badge-kind-cut) at calc(100% - 1.5px) calc(100% - 1.5px), transparent 92%, #000 100%);
+  mask-image: radial-gradient(circle var(--badge-kind-cut) at calc(100% - 1.5px) calc(100% - 1.5px), transparent 92%, #000 100%);
+}
+
+.handover-member-badge.has-status .handover-member-tile {
+  -webkit-mask-image:
+    radial-gradient(circle var(--badge-kind-cut) at calc(100% - 1.5px) calc(100% - 1.5px), transparent 92%, #000 100%),
+    radial-gradient(circle var(--badge-status-cut) at calc(100% - 1.5px) 1.5px, transparent 90%, #000 100%);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    radial-gradient(circle var(--badge-kind-cut) at calc(100% - 1.5px) calc(100% - 1.5px), transparent 92%, #000 100%),
+    radial-gradient(circle var(--badge-status-cut) at calc(100% - 1.5px) 1.5px, transparent 90%, #000 100%);
+  mask-composite: intersect;
+}
+
+.handover-member-tile :is(.agent-mark, .agent-tag) {
+  color: inherit;
+  transform: translateX(-1px);
+}
+
+.handover-member-tile .agent-tag {
+  font-size: 9.5px;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.handover-member.active .handover-member-tile {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+
+.handover-member .fork-kind-ico {
+  position: absolute;
+  right: -3.5px;
+  bottom: -3.5px;
+  width: 11px;
+  height: 11px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.handover-member .fork-kind-ico svg {
+  stroke-width: 2.35;
+}
+
+.handover-member.active .fork-kind-ico {
+  color: var(--text);
+}
+
+.handover-member-badge > .dot {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 6px;
+  height: 6px;
+}
+
+.handover-member-badge > .dot.running {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--positive) 22%, transparent);
+}
+
+.handover-member-badge > .dot.waiting {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 24%, transparent);
+}
+
+.handover-member-badge > .dot.draft {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--muted) 22%, transparent);
+}
+
+.handover-member .fork-done-mark {
+  position: absolute;
+  top: -1.5px;
+  right: -1.5px;
+  width: 9.5px;
+  height: 9.5px;
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--positive);
+  display: grid;
+  place-items: center;
+}
+
+.handover-member .fork-done-mark svg {
+  stroke-width: 2.8;
+}
+
+.compact .handover-member-badge {
+  --badge-kind-cut: 7.4px;
+  --badge-status-cut: 5.4px;
+  width: 24px;
+  height: 24px;
+}
+
+.compact .handover-member .fork-kind-ico {
+  width: 12px;
+  height: 12px;
+}
+
+.handover-members .fork-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 12px 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.handover-members .fork-add-row:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.handover-members .fork-peek-more {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 27px;
+  padding: 0 12px 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--faint);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.handover-members .fork-peek-more:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.handover-members .fork-peek-more > svg {
+  margin-left: auto;
+  flex: none;
+}
+
+.compact .handover-members .fork-peek-more {
+  min-height: 36px;
+  font-size: 13px;
+}
+
+.thread-note.parent-done {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.handover-member.is-done .handover-member-name {
+  color: var(--muted);
+}

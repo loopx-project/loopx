@@ -133,19 +133,7 @@ def test_sqlite_bounded_active_view_projection_omits_archive_and_large_inline_fi
     assert replay.markdown == projected.markdown
 
 
-def test_provider_projection_uses_bounded_active_view_for_sqlite_v0(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runtime_root = tmp_path / "runtime"
-    project = tmp_path / "project"
-    state_file = project / ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md"
-    state_file.parent.mkdir(parents=True)
-    state_file.write_text(
-        "# Goal\n\n## User Todo / Owner Review Reading Queue\n\n"
-        "## Agent Todo\n\n## Completed Work Archive\n",
-        encoding="utf-8",
-    )
+def _write_archive_registry(tmp_path, runtime_root, project):
     registry = tmp_path / "registry.json"
     registry.write_text(
         json.dumps(
@@ -164,6 +152,23 @@ def test_provider_projection_uses_bounded_active_view_for_sqlite_v0(
         ),
         encoding="utf-8",
     )
+    return registry
+
+
+def test_provider_projection_uses_bounded_active_view_for_sqlite_v0(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    project = tmp_path / "project"
+    state_file = project / ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(
+        "# Goal\n\n## User Todo / Owner Review Reading Queue\n\n"
+        "## Agent Todo\n\n## Completed Work Archive\n",
+        encoding="utf-8",
+    )
+    registry = _write_archive_registry(tmp_path, runtime_root, project)
     todos = [
         {
             "schema_version": "todo_domain_record_v0",
@@ -482,8 +487,14 @@ def test_multi_goal_source_registry_sync_and_health_prevent_sibling_false_positi
     )
 
     # Modify goal-synced and goal-drifted in source_registry, then sync ONLY goal-synced
+    from loopx.control_plane.goals.activation import build_goal_activation
     goals_in_source[0] = {**goals_in_source[0], "domain": "updated-domain"}
-    goals_in_source[2] = {**goals_in_source[2], "status": "paused"}
+    goals_in_source[2] = {
+        **goals_in_source[2],
+        "activation": build_goal_activation(
+            state="stopped", updated_at="2026-01-01T00:00:01+00:00", reason="fixture drifted",
+        ),
+    }
     source_registry = {
         "schema_version": 1,
         "common_runtime_root": str(runtime),
@@ -665,24 +676,7 @@ def test_sqlite_project_markdown_zero_archive_active_field_omission_and_cold_rea
         "# Goal\n\n## User Todo / Owner Review Reading Queue\n\n## Agent Todo\n",
         encoding="utf-8",
     )
-    registry = tmp_path / "registry.json"
-    registry.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "common_runtime_root": str(runtime_root),
-                "goals": [
-                    {
-                        "id": "goal-a",
-                        "status": "active",
-                        "repo": str(project),
-                        "state_file": ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    registry = _write_archive_registry(tmp_path, runtime_root, project)
     todo_id = str(todo_payload["todo_id"])
     full_text = str(todo_payload["text"])
     full_note = str(todo_payload["note"])

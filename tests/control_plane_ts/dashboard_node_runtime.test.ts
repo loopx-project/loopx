@@ -5,6 +5,7 @@ import {tmpdir} from "node:os";
 import {dirname, join} from "node:path";
 import test from "node:test";
 import {fileURLToPath} from "node:url";
+import {nodeTypescriptFlags} from "../../loopx/control_plane/runtime/node_version.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const contract = "loopx/control_plane/runtime/node_version.ts";
@@ -17,15 +18,15 @@ const quote = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`;
 // independently of the launcher's implementation or the installed Node version.
 const cases: Array<[string, string | null, boolean]> = [
   ["20.19.0", null, false],
-  ["22.12.0", null, false],
-  ["22.22.2", null, false],
-  ["22.22.3-rc.1", null, false],
-  ["22.22.3", null, true],
-  ["22.22.3+build.1", null, true],
-  ["22.22.4-rc.1", null, true],
-  ["24.0.0", null, true],
-  ["20.19.0", "24.0.0", true],
-  ["22.22.2", "22.22.3", true],
+  ["22.22.3", null, false],
+  ["24.20.9", null, false],
+  ["24.21.0-rc.1", null, false],
+  ["24.21.0", null, true],
+  ["24.21.0+build.1", null, true],
+  ["24.21.1-rc.1", null, true],
+  ["24.23.0", null, true],
+  ["20.19.0", "24.21.0", true],
+  ["22.22.3", "24.21.0", true],
 ];
 
 for (const [onPath, inNvm, allowed] of cases) {
@@ -71,7 +72,23 @@ for (const [onPath, inNvm, allowed] of cases) {
       if (inNvm) assert.match(result.stdout, /Using compatible Node\.js/);
     } else {
       assert.equal(existsSync(log), false, "Reject before npm installation or launch");
-      assert.match(result.stderr, /22\.22\.3/);
+      assert.match(result.stderr, /24\.21\.0/);
     }
   });
 }
+
+test("nodeTypescriptFlags returns V8 baseline Wasm flags only on Linux x86_64/amd64", () => {
+  assert.deepEqual(nodeTypescriptFlags("linux", "x64"), [
+    "--liftoff-only",
+    "--no-wasm-tier-up",
+    "--no-wasm-dynamic-tiering",
+  ]);
+  assert.deepEqual(nodeTypescriptFlags("linux", "amd64"), [
+    "--liftoff-only",
+    "--no-wasm-tier-up",
+    "--no-wasm-dynamic-tiering",
+  ]);
+  assert.deepEqual(nodeTypescriptFlags("linux", "arm64"), []);
+  assert.deepEqual(nodeTypescriptFlags("darwin", "arm64"), []);
+  assert.deepEqual(nodeTypescriptFlags("darwin", "x64"), []);
+});

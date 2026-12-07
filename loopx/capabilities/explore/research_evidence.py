@@ -7,7 +7,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.effect_runtime import EffectRuntimeRemoteError, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRemoteError,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...control_plane.runtime.public_safety import validate_public_safe_value
 from ...control_plane.work_items.progress_observation import normalize_progress_observation
 from ...control_plane.work_items.progress_result import PROGRESS_OBSERVATION_SCHEMA_VERSION
@@ -88,6 +92,7 @@ def validate_research_append(
     })
 
 
+@effect_runtime_request_scope()
 def append_research_observation(
     path: Path, *, goal_id: str, observation: Mapping[str, Any], agent_id: str | None = None,
     registry_path: Path | None = None, runtime_root: Path | None = None,

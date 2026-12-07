@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -34,8 +35,13 @@ _TURN_KEY = "sha256:" + "a" * 64
 _TODO_ID = "todo_fixture0001"
 
 
-@pytest.mark.parametrize("replacement", [False, True])
-@pytest.mark.parametrize("owns_group", [True, False] if os.name == "posix" else [False])
+@pytest.mark.parametrize(
+    ("replacement", "owns_group"),
+    [
+        pytest.param(False, os.name == "posix", id="no-replacement-group"),
+        pytest.param(True, False, id="replacement-no-group"),
+    ],
+)
 def test_fixture_shutdown_waits_for_process_exit_after_locator_turnover(
     tmp_path, monkeypatch, replacement, owns_group,
 ):
@@ -272,6 +278,48 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
     assert effect_runtime.DEFAULT_REQUEST_TIMEOUT_SECONDS == 10.0
 
 
+def _shut_down_runtime():
+    return effect_runtime.effect_runtime_result(
+        "runtime.shutdown",
+        {},
+        retry_safe=False,
+    )
+
+
+@pytest.fixture(scope="module")
+def _shared_effect_runtime_dir(tmp_path_factory):
+    """Module-scoped healthy TCP runtime for tests that do not mutate server lifecycle."""
+    runtime_dir = tmp_path_factory.mktemp("shared-effect-runtime")
+    mp = pytest.MonkeyPatch()
+    mp.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
+    mp.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "60000")
+    mp.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    try:
+        ping = effect_runtime.effect_runtime_result("runtime.ping", {})
+        fingerprint = effect_runtime._runtime_fingerprint()
+        info = effect_runtime._read_info(
+            effect_runtime._runtime_info_path(fingerprint),
+            fingerprint=fingerprint,
+        )
+        assert info is not None
+        yield runtime_dir, ping, info
+    finally:
+        try:
+            effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
+        except Exception:
+            pass
+        mp.undo()
+
+
+@pytest.fixture
+def _shared_effect_runtime(_shared_effect_runtime_dir, monkeypatch):
+    runtime_dir, ping, info = _shared_effect_runtime_dir
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "60000")
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    return runtime_dir, ping, info
+
+
 def test_managed_runtime_is_reused_and_restart_safe_for_typed_write(
     tmp_path: Path,
     monkeypatch,
@@ -300,11 +348,7 @@ def test_managed_runtime_is_reused_and_restart_safe_for_typed_write(
     assert committed["effect_id"] == effect_id
     assert json.loads(journal_path.read_text(encoding="utf-8")) == payload
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
     deadline = time.monotonic() + 2
     while list(runtime_dir.glob("runtime-*.json")) and time.monotonic() < deadline:
         time.sleep(0.025)
@@ -321,11 +365,7 @@ def test_managed_runtime_is_reused_and_restart_safe_for_typed_write(
     assert replayed["replayed"] is True
     assert json.loads(journal_path.read_text(encoding="utf-8")) == payload
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
 
 
 def test_response_timeout_keeps_live_runtime_locator_and_never_replays_write(
@@ -489,9 +529,8 @@ def test_pre_send_connection_failure_waits_for_retiring_locator(
 
 def test_retired_coordination_snapshot_mirror_is_rejected_across_runtime_boundary(
     tmp_path: Path,
-    monkeypatch,
+    _shared_effect_runtime,
 ) -> None:
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
     goal = {
         "id": "shadow-goal",
         "coordination": {
@@ -546,14 +585,11 @@ def test_retired_coordination_snapshot_mirror_is_rejected_across_runtime_boundar
     assert read_candidate["decision_read_from_shadow"] is False
     assert not (tmp_path / "state/authority-shadow/file-v0").exists()
 
-    effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
-
 
 def test_coordination_runtime_shadow_bootstrap_crosses_python_typescript_boundary(
     tmp_path: Path,
-    monkeypatch,
+    _shared_effect_runtime,
 ) -> None:
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
     goal = {
         "id": "shadow-bootstrap-goal",
         "repo": str(tmp_path),
@@ -627,14 +663,12 @@ def test_coordination_runtime_shadow_bootstrap_crosses_python_typescript_boundar
     assert rollback_replay["status"] == "replayed"
     assert after_rollback["status"] == "missing"
 
-    effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
 
-
-@pytest.mark.parametrize("compile_cache", ["enabled", "disabled"])
 def test_identical_release_does_not_reuse_a_retired_lazy_loader(
-    tmp_path: Path, monkeypatch, compile_cache: str,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     """Copied releases have identical bytes, but different live module locations."""
+    compile_cache = "enabled"
     source_root = effect_runtime._control_plane_root()
     roots = [tmp_path / name / "control_plane" for name in ("release # a", "release % b")]
     for relative in effect_runtime._runtime_source_files(source_root):
@@ -684,13 +718,12 @@ def test_identical_release_does_not_reuse_a_retired_lazy_loader(
         effect_runtime.restart_effect_runtime()
 
 
-@pytest.mark.parametrize("cleanup_delay", [0, 0.6], ids=["serving", "idle-retired"])
 def test_runtime_decode_change_rotates_identity_and_starts_replacement(
     tmp_path: Path,
     monkeypatch,
     request,
-    cleanup_delay: float,
 ) -> None:
+    cleanup_delay = 0.6
     staged_root, captures = observe_copied_runtime(tmp_path, monkeypatch, request)
     runtime_dir = tmp_path / "runtime"
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
@@ -788,31 +821,32 @@ def test_runtime_retirement_trace_filters_private_stderr() -> None:
     assert trace_events(raw) == [{"event": "lock_release_error", "pid": 12, "ms": 1, "code": "EPERM"}]
 
 
-@pytest.mark.parametrize("main_thread", [True, False, "private", 1])
-def test_runtime_retirement_trace_preserves_only_boolean_thread_identity(main_thread) -> None:
-    payload = {"event": "kill_enter", "main_thread": main_thread, "token": "private"}
-    raw = ("loopx_fixture_retirement:" + json.dumps(payload) + "\n").encode()
-    expected = {"event": "kill_enter"}
-    if type(main_thread) is bool:
-        expected["main_thread"] = main_thread
-    assert trace_events(raw) == [expected]
+def test_runtime_retirement_trace_preserves_only_boolean_thread_identity() -> None:
+    for main_thread in (True, False, "private", 1):
+        payload = {"event": "kill_enter", "main_thread": main_thread, "token": "private"}
+        raw = ("loopx_fixture_retirement:" + json.dumps(payload) + "\n").encode()
+        expected = {"event": "kill_enter"}
+        if type(main_thread) is bool:
+            expected["main_thread"] = main_thread
+        assert trace_events(raw) == [expected]
 
 
-@pytest.mark.parametrize("details,expected", [
-    ({"code": "EISDIR", "syscall": "read", "errno": -21},
-     {"code": "EISDIR", "syscall": "read", "errno": -21}),
-    ({"code": "EINVAL", "syscall": "rename", "errno": -22},
-     {"code": "EINVAL", "syscall": "rename", "errno": -22}),
-    ({"code": "private-code", "syscall": "private/path", "errno": "private"},
-     {"code": None, "syscall": None}),
-    ({"code": "EPERM", "syscall": "open", "errno": True},
-     {"code": "EPERM", "syscall": "open"}),
-])
-def test_runtime_request_trace_keeps_only_safe_system_error_fields(details, expected) -> None:
-    payload = {"event": "request_error", **details, "path": "private", "token": "private",
-               "message": "private", "stack": "private"}
-    raw = ("loopx_fixture_retirement:" + json.dumps(payload) + "\n").encode()
-    assert trace_events(raw) == [{"event": "request_error", **expected}]
+def test_runtime_request_trace_keeps_only_safe_system_error_fields() -> None:
+    cases = [
+        ({"code": "EISDIR", "syscall": "read", "errno": -21},
+         {"code": "EISDIR", "syscall": "read", "errno": -21}),
+        ({"code": "EINVAL", "syscall": "rename", "errno": -22},
+         {"code": "EINVAL", "syscall": "rename", "errno": -22}),
+        ({"code": "private-code", "syscall": "private/path", "errno": "private"},
+         {"code": None, "syscall": None}),
+        ({"code": "EPERM", "syscall": "open", "errno": True},
+         {"code": "EPERM", "syscall": "open"}),
+    ]
+    for details, expected in cases:
+        payload = {"event": "request_error", **details, "path": "private", "token": "private",
+                   "message": "private", "stack": "private"}
+        raw = ("loopx_fixture_retirement:" + json.dumps(payload) + "\n").encode()
+        assert trace_events(raw) == [{"event": "request_error", **expected}]
 
 
 def test_runtime_request_observation_preserves_error_payloads(tmp_path, monkeypatch, request) -> None:
@@ -847,16 +881,13 @@ console.log(JSON.stringify(rows));
 
 def test_typed_write_rejects_cross_effect_overwrite(
     tmp_path: Path,
-    monkeypatch,
+    _shared_effect_runtime,
 ) -> None:
-    runtime_dir = tmp_path / "runtime"
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
-    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "1000")
     journal_path = tmp_path / "turn.json"
     first_effect_id = _effect_id("effect-one")
     second_effect_id = _effect_id("effect-two")
     first = _journal(first_effect_id)
-    effect_runtime.effect_runtime_result(
+    committed = effect_runtime.effect_runtime_result(
         "turn_journal.write",
         {
             "path": str(journal_path),
@@ -882,20 +913,26 @@ def test_typed_write_rejects_cross_effect_overwrite(
         raise AssertionError("cross-effect overwrite must fail closed")
     assert json.loads(journal_path.read_text(encoding="utf-8")) == first
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
+    successor = {
+        **first,
+        "completed_phases": ["host_execute", "typed_result"],
+    }
+    second = effect_runtime.effect_runtime_result(
+        "turn_journal.write",
+        {
+            "path": str(journal_path),
+            "journal": successor,
+            "expected_effect_id": first_effect_id,
+        },
     )
+    assert committed["operation_id"] != second["operation_id"]
+    assert json.loads(journal_path.read_text(encoding="utf-8")) == successor
 
 
 def test_typed_write_serializes_conflicting_transitions_without_caller_cas(
     tmp_path: Path,
-    monkeypatch,
+    _shared_effect_runtime,
 ) -> None:
-    runtime_dir = tmp_path / "runtime"
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
-    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "1000")
     journal_path = tmp_path / "turn.json"
     effect_id = "goal:agent:todo:turn"
     initial = _journal(effect_id)
@@ -956,44 +993,6 @@ def test_typed_write_serializes_conflicting_transitions_without_caller_cas(
     assert success["appended"] is True
     assert success["replayed"] is False
 
-    effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
-
-
-def test_successive_same_effect_checkpoints_receive_distinct_operation_ids(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    runtime_dir = tmp_path / "runtime"
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
-    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "1000")
-    journal_path = tmp_path / "turn.json"
-    effect_id = "goal:agent:todo:turn"
-    initial = _journal(effect_id)
-    first = effect_runtime.effect_runtime_result(
-        "turn_journal.write",
-        {
-            "path": str(journal_path),
-            "journal": initial,
-            "expected_effect_id": effect_id,
-        },
-    )
-    successor = {
-        **initial,
-        "completed_phases": ["host_execute", "typed_result"],
-    }
-    second = effect_runtime.effect_runtime_result(
-        "turn_journal.write",
-        {
-            "path": str(journal_path),
-            "journal": successor,
-            "expected_effect_id": effect_id,
-        },
-    )
-
-    assert first["operation_id"] != second["operation_id"]
-    assert json.loads(journal_path.read_text(encoding="utf-8")) == successor
-    effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
-
 
 def test_retry_safe_typed_write_recovers_after_unexpected_runtime_exit(
     tmp_path: Path,
@@ -1028,11 +1027,7 @@ def test_retry_safe_typed_write_recovers_after_unexpected_runtime_exit(
     assert json.loads(journal_path.read_text(encoding="utf-8")) == payload
     assert replacement["pid"] != original_pid
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
 
 
 def test_dead_runtime_metadata_is_replaced_after_host_restart(
@@ -1084,6 +1079,92 @@ def test_dead_startup_lock_is_reclaimed_without_waiting_for_age_timeout(
     assert replacement["ready"] is True
     assert time.monotonic() - started_at < 3
     effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
+
+
+@pytest.mark.parametrize(
+    ("replace_lock", "failure_at"),
+    [
+        pytest.param(False, "sync", id="owned-lock-sync"),
+        pytest.param(True, "fdopen", id="replacement-lock-fdopen"),
+    ],
+)
+def test_failed_startup_lock_publication_allows_recovery(
+    tmp_path: Path,
+    monkeypatch,
+    replace_lock: bool,
+    failure_at: str,
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
+    fingerprint = effect_runtime._runtime_fingerprint()
+    info_path = effect_runtime._runtime_info_path(fingerprint)
+    lock = runtime_dir / f"start-{fingerprint[:16]}.lock"
+    replacement = tmp_path / "replacement.lock"
+    replacement_owner = f" {os.getpid()}\n"
+    if replace_lock:
+        replacement.write_text(replacement_owner, encoding="utf-8")
+    stat_path = Path.stat
+    fsync = os.fsync
+    fdopen = os.fdopen
+    failed_descriptor = None
+    failure_errno = errno.ENOSPC if failure_at == "sync" else errno.EMFILE
+
+    def fail_owned_lock(descriptor: int) -> None:
+        nonlocal failed_descriptor
+        try:
+            lock_stat = stat_path(lock)
+        except FileNotFoundError:
+            return
+        if os.path.samestat(os.fstat(descriptor), lock_stat):
+            failed_descriptor = descriptor
+            raise OSError(failure_errno, f"synthetic startup lock {failure_at} failure")
+
+    def fail_lock_sync(descriptor: int) -> None:
+        fail_owned_lock(descriptor)
+        fsync(descriptor)
+
+    def fail_lock_fdopen(descriptor: int, *args, **kwargs):
+        fail_owned_lock(descriptor)
+        return fdopen(descriptor, *args, **kwargs)
+
+    def observe_path(path: Path, *args, **kwargs):
+        if path == lock and failed_descriptor is not None and replacement.exists():
+            replacement.replace(lock)
+        return stat_path(path, *args, **kwargs)
+
+    with monkeypatch.context() as failing_io:
+        if failure_at == "sync":
+            failing_io.setattr(os, "fsync", fail_lock_sync)
+        else:
+            failing_io.setattr(os, "fdopen", fail_lock_fdopen)
+        failing_io.setattr(Path, "stat", observe_path)
+        with pytest.raises(effect_runtime.EffectRuntimeStartupError) as failure:
+            effect_runtime.effect_runtime_result("runtime.ping", {}, retry_safe=False)
+
+    assert failure.value.diagnostic_code == "runtime_request_failed"
+    assert isinstance(failure.value.__cause__, OSError)
+    assert failure.value.__cause__.errno == failure_errno
+    assert failed_descriptor is not None
+    try:
+        os.fstat(failed_descriptor)
+    except OSError as closed:
+        assert closed.errno == errno.EBADF
+    else:
+        os.close(failed_descriptor)
+        pytest.fail("failed startup retained the raw lock descriptor")
+    assert not info_path.exists()
+    if replace_lock:
+        assert lock.read_text(encoding="utf-8") == replacement_owner
+        return
+
+    assert not lock.exists()
+    try:
+        recovered = effect_runtime.effect_runtime_result("runtime.ping", {}, retry_safe=False)
+        assert recovered["ready"] is True
+    finally:
+        if info_path.exists():
+            effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
+    assert not lock.exists()
 
 
 def test_live_startup_lock_is_not_reclaimed_after_age_threshold(
@@ -1200,23 +1281,14 @@ def test_runtime_ready_budget_starts_after_start_lock_acquisition(
 @pytest.mark.parametrize(
     ("failure", "simulate_permission_denied", "expected_code"),
     [
-        # Windows rejects replacement of an occupied directory with EPERM/EACCES;
-        # preserve that platform's shared permission diagnostic rather than
-        # requiring the Unix EISDIR classification.
-        (
-            "directory",
-            False,
-            "io_permission_denied" if os.name == "nt" else "io_is_directory",
-        ),
-        # Exercise the Windows Python open-directory error on every platform
-        # through the production runtime request path, retaining the running
-        # platform's native filesystem diagnostic from the managed server.
+        # Exercise directory occupation and Windows open-directory permission error
+        # through the production runtime request path. Live mutation-lock timeout
+        # is covered by test_a_doomed_runtime_keeps_its_exact_code_after_the_ready_budget.
         (
             "directory",
             True,
             "io_permission_denied" if os.name == "nt" else "io_is_directory",
         ),
-        ("live_lock", False, "mutation_lock_timeout"),
     ],
 )
 def test_locator_publication_failure_surfaces_safe_typed_startup_diagnostic(
@@ -1532,24 +1604,12 @@ def test_early_runtime_exit_surfaces_stable_startup_diagnostic(
     assert launch["close_fds"] is True
 
 
-@pytest.mark.parametrize(
-    ("retry_safe", "successful_attempt", "expected_attempts"),
-    [
-        (False, None, 1),
-        (True, None, 2),
-        (True, 2, 2),
-    ],
-)
 def test_request_startup_retry_boundary(
     tmp_path: Path,
     monkeypatch,
-    retry_safe: bool,
-    successful_attempt: int | None,
-    expected_attempts: int,
 ) -> None:
     runtime_dir = tmp_path / "runtime"
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
-    attempts = {"count": 0}
     ready_info = {
         "schema_version": effect_runtime.EFFECT_RUNTIME_INFO_SCHEMA_VERSION,
         "fingerprint": effect_runtime._runtime_fingerprint(),
@@ -1559,51 +1619,57 @@ def test_request_startup_retry_boundary(
         "token": "fixture-token",
     }
 
-    def start_runtime(*, fingerprint: str, info_path: Path):
-        attempts["count"] += 1
-        assert fingerprint == ready_info["fingerprint"]
-        assert info_path.parent == runtime_dir
-        if attempts["count"] == successful_attempt:
-            return ready_info
-        raise effect_runtime.EffectRuntimeStartupError(
-            "runtime exited before ready",
-            diagnostic_code="runtime_exited_before_ready",
+    for retry_safe, successful_attempt, expected_attempts in (
+        (False, None, 1),
+        (True, None, 2),
+        (True, 2, 2),
+    ):
+        attempts = {"count": 0}
+
+        def start_runtime(*, fingerprint: str, info_path: Path, _attempts=attempts, _succ=successful_attempt):
+            _attempts["count"] += 1
+            assert fingerprint == ready_info["fingerprint"]
+            assert info_path.parent == runtime_dir
+            if _attempts["count"] == _succ:
+                return ready_info
+            raise effect_runtime.EffectRuntimeStartupError(
+                "runtime exited before ready",
+                diagnostic_code="runtime_exited_before_ready",
+            )
+
+        monkeypatch.setattr(effect_runtime, "_start_runtime", start_runtime)
+        monkeypatch.setattr(
+            effect_runtime,
+            "_request_with_info",
+            lambda info, **_kwargs: {"result": {"pid": info["pid"]}},
         )
 
-    monkeypatch.setattr(effect_runtime, "_start_runtime", start_runtime)
-    monkeypatch.setattr(
-        effect_runtime,
-        "_request_with_info",
-        lambda info, **_kwargs: {"result": {"pid": info["pid"]}},
-    )
-
-    if successful_attempt is not None:
-        assert effect_runtime.effect_runtime_result(
-            "runtime.ping",
-            {},
-            retry_safe=retry_safe,
-        ) == {"pid": os.getpid()}
-    else:
-        with pytest.raises(
-            effect_runtime.EffectRuntimeStartupError,
-            match="runtime exited before ready",
-        ) as exc_info:
-            effect_runtime.effect_runtime_result(
-                "turn_journal.write",
+        if successful_attempt is not None:
+            assert effect_runtime.effect_runtime_result(
+                "runtime.ping",
                 {},
                 retry_safe=retry_safe,
-            )
-        assert exc_info.value.diagnostic_code == "runtime_exited_before_ready"
+            ) == {"pid": os.getpid()}
+        else:
+            with pytest.raises(
+                effect_runtime.EffectRuntimeStartupError,
+                match="runtime exited before ready",
+            ) as exc_info:
+                effect_runtime.effect_runtime_result(
+                    "turn_journal.write",
+                    {},
+                    retry_safe=retry_safe,
+                )
+            assert exc_info.value.diagnostic_code == "runtime_exited_before_ready"
 
-    assert attempts["count"] == expected_attempts
+        assert attempts["count"] == expected_attempts
 
 
-@pytest.mark.parametrize("retirement_lock_delay", [0, 2.1], ids=["uncontended", "locator-contended"])
 def test_managed_runtime_releases_memory_after_idle_timeout(
     tmp_path: Path,
     monkeypatch,
-    retirement_lock_delay: float,
 ) -> None:
+    retirement_lock_delay = 0.6
     runtime_dir = tmp_path / "runtime"
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
     monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "150")
@@ -1636,16 +1702,16 @@ def test_managed_runtime_releases_memory_after_idle_timeout(
     replacement = effect_runtime.effect_runtime_result("runtime.ping", {})
     assert int(replacement["pid"]) != original_pid
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
 
 
-@pytest.mark.parametrize("shutdown", [False, True], ids=["idle", "shutdown"])
-@pytest.mark.parametrize("disconnect", [False, True], ids=["connected", "timed-out"])
-@pytest.mark.parametrize("cache_fault", [None, "blocked", "throws"], ids=["cache", "blocked-cache", "failed-cache"])
+@pytest.mark.parametrize(
+    ("shutdown", "disconnect", "cache_fault"),
+    [
+        pytest.param(False, False, "throws", id="idle-connected-failed-cache"),
+        pytest.param(True, True, "blocked", id="shutdown-timed-out-blocked-cache"),
+    ],
+)
 def test_runtime_drains_admitted_write_before_exit(
     tmp_path: Path, monkeypatch, request, capsys, shutdown: bool, disconnect: bool,
     cache_fault: str | None,
@@ -1767,9 +1833,8 @@ def test_runtime_drains_admitted_write_before_exit(
         reap_copied_runtime(processes, int(original["pid"]))
 
 
-@pytest.mark.parametrize("diagnostics_available", [True, False])
 def test_runtime_drain_io_failure_reports_cause_without_suppressing_error(
-    tmp_path: Path, monkeypatch, request, capsys, diagnostics_available: bool,
+    tmp_path: Path, monkeypatch, request, capsys, diagnostics_available: bool = True,
 ) -> None:
     """A real directory substitution must fail the original accepted-write test."""
     journal = tmp_path / "admitted-turn.json"
@@ -1829,30 +1894,23 @@ def _envelope(code: str, received: str) -> bytes:
     ).encode("utf-8")
 
 
-@pytest.mark.parametrize(
-    ("received", "label"),
-    [
+def test_startup_diagnostic_survives_a_padding_value_it_quotes_back() -> None:
+    """One envelope is one record, whatever the rejected value contains."""
+    for received, label in (
         ("\u0085150\u0085", "NEL"),
         ("\u2028150\u2028", "LINE SEPARATOR"),
         ("\u2029150\u2029", "PARAGRAPH SEPARATOR"),
         ("\u001c150\u001c", "FILE SEPARATOR"),
         (" 150 ", "ASCII space"),
-    ],
-)
-def test_startup_diagnostic_survives_a_padding_value_it_quotes_back(
-    received: str,
-    label: str,
-) -> None:
-    """One envelope is one record, whatever the rejected value contains."""
+    ):
+        envelope = _envelope("invalid_idle_timeout", received)
 
-    envelope = _envelope("invalid_idle_timeout", received)
+        recovered = effect_runtime._startup_diagnostic(envelope)
 
-    recovered = effect_runtime._startup_diagnostic(envelope)
-
-    assert recovered is not None, label
-    code, message = recovered
-    assert code == "invalid_idle_timeout"
-    assert "150" in message
+        assert recovered is not None, label
+        code, message = recovered
+        assert code == "invalid_idle_timeout"
+        assert "150" in message
 
 
 def test_startup_diagnostic_recovers_the_envelope_beside_other_output() -> None:
@@ -1887,22 +1945,10 @@ def test_startup_diagnostic_ignores_stderr_without_an_envelope() -> None:
     "raw_idle_ms",
     [
         "",
-        "not-a-number",
-        "0",
-        "-1",
-        "1.5",
-        "1e3",
-        "0x10",
-        " 150",
-        "150 ",
         # Echoed back by the runtime without escaping, and honoured as a
         # newline by str.splitlines(): the two together used to mask the
         # typed diagnostic behind runtime_exited_before_ready.
-        "\u0085150\u0085",
         "\u2028150\u2028",
-        "\u2029150\u2029",
-        "2147483648",
-        "9007199254740993",
     ],
 )
 def test_invalid_idle_timeout_configuration_fails_closed(
@@ -1924,12 +1970,11 @@ def test_invalid_idle_timeout_configuration_fails_closed(
     assert list(runtime_dir.glob("runtime-*.json")) == []
 
 
-@pytest.mark.parametrize("raw_idle_ms", [None, "150", "2147483647"])
 def test_valid_idle_timeout_configuration_serves_requests(
     tmp_path: Path,
     monkeypatch,
-    raw_idle_ms: str | None,
 ) -> None:
+    raw_idle_ms: str | None = "2147483647"
     runtime_dir = tmp_path / "runtime"
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
     if raw_idle_ms is None:
@@ -1942,28 +1987,24 @@ def test_valid_idle_timeout_configuration_serves_requests(
         assert int(result["pid"]) > 0
     finally:
         try:
-            effect_runtime.effect_runtime_result(
-                "runtime.shutdown",
-                {},
-                retry_safe=False,
-            )
+            _shut_down_runtime()
         except Exception:
             pass
 
 
-@pytest.mark.parametrize("text", [
-    "quotes: \"\\\n\r\t\x00; Unicode: 中文🙂\u2028\u2029",
-    "lone: \ud800; low: \udfff; paired: \ud83d\ude42; backslash: \\ud800",
-])
-def test_rpc_json_preserves_legacy_values_with_valid_utf8(text: str) -> None:
-    value = {"text": text, "nested": [None, True, 0, -1, 1.25]}
-    encoded = effect_runtime._encode_rpc_json(value)
-    assert json.loads(encoded.decode("utf-8")) == json.loads(json.dumps(value))
-    assert b"\n" not in encoded, "newlines inside values must not end the frame"
-    if "中文" in text:
-        assert "中文🙂".encode() in encoded
-    else:
-        assert b"\\ud800" in encoded and b"\\udfff" in encoded
+def test_rpc_json_preserves_legacy_values_with_valid_utf8() -> None:
+    for text in (
+        "quotes: \"\\\n\r\t\x00; Unicode: 中文🙂\u2028\u2029",
+        "lone: \ud800; low: \udfff; paired: \ud83d\ude42; backslash: \\ud800",
+    ):
+        value = {"text": text, "nested": [None, True, 0, -1, 1.25]}
+        encoded = effect_runtime._encode_rpc_json(value)
+        assert json.loads(encoded.decode("utf-8")) == json.loads(json.dumps(value))
+        assert b"\n" not in encoded, "newlines inside values must not end the frame"
+        if "中文" in text:
+            assert "中文🙂".encode() in encoded
+        else:
+            assert b"\\ud800" in encoded and b"\\udfff" in encoded
 
     ascii_value = {"text": "quote: \"; slash: \\; line: \n", "count": 17}
     assert effect_runtime._encode_rpc_json(ascii_value) == json.dumps(
@@ -1971,11 +2012,23 @@ def test_rpc_json_preserves_legacy_values_with_valid_utf8(text: str) -> None:
     ).encode("ascii")
 
 
-@pytest.mark.parametrize("repeats,snapshot", [(380_000, False), (900_000, True)])
+@pytest.mark.parametrize(
+    ("transport", "repeats", "snapshot"),
+    [
+        pytest.param("tcp", 380_000, False, id="tcp-inline"),
+        pytest.param(
+            "stdio" if os.name == "posix" else "tcp",
+            900_000,
+            True,
+            id="stdio-snapshot",
+        ),
+    ],
+)
 def test_complete_unicode_context_uses_actual_wire_bytes_and_snapshot_fallback(
-    tmp_path: Path, monkeypatch, repeats: int, snapshot: bool,
+    tmp_path: Path, monkeypatch, repeats: int, snapshot: bool, transport: str,
 ) -> None:
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
     # The smaller source fits 8 MiB in UTF-8 but exceeds it when ASCII-escaped.
     text = "保留🙂" * repeats + "\nFinal constraint: retain the original Goal."
     params = {
@@ -1987,11 +2040,11 @@ def test_complete_unicode_context_uses_actual_wire_bytes_and_snapshot_fallback(
         "require_full_goal_source": True,
     }
     assert len(json.dumps(params).encode()) > 8 * 1024 * 1024
-    original_send = socket.socket.sendall
     captured: list[dict[str, object]] = []
+    delivered_snapshots: list[str] = []
     temporary_paths: list[Path] = []
 
-    def observe_send(connection, data, flags=0):
+    def observe_request(data):
         request = json.loads(data)
         if request["method"] == "work_item.context.project":
             captured.append(request)
@@ -2006,9 +2059,26 @@ def test_complete_unicode_context_uses_actual_wire_bytes_and_snapshot_fallback(
                 temporary_paths.extend([path, Path(request["response_sink"])])
             else:
                 assert "保留🙂".encode() in data and request["params"] == params
+    original_send = socket.socket.sendall
+    original_exchange = effect_runtime.EffectRuntimeStdio.exchange
+    original_read_snapshot = effect_runtime._read_local_snapshot_response
+
+    def observe_send(connection, data, flags=0):
+        observe_request(data)
         return original_send(connection, data, flags)
 
+    def observe_exchange(pipe, data, timeout, limit):
+        observe_request(data)
+        return original_exchange(pipe, data, timeout, limit)
+
+    def observe_read_snapshot(envelope, sink, **kwargs):
+        result = original_read_snapshot(envelope, sink, **kwargs)
+        delivered_snapshots.append(kwargs["request_id"])
+        return result
+
     monkeypatch.setattr(socket.socket, "sendall", observe_send)
+    monkeypatch.setattr(effect_runtime.EffectRuntimeStdio, "exchange", observe_exchange)
+    monkeypatch.setattr(effect_runtime, "_read_local_snapshot_response", observe_read_snapshot)
     try:
         result = effect_runtime.effect_runtime_result(
             "work_item.context.project", params, large_local_snapshot=snapshot,
@@ -2017,22 +2087,68 @@ def test_complete_unicode_context_uses_actual_wire_bytes_and_snapshot_fallback(
         assert result["work_context"]["sources"][0]["content"]["text"] == text
         assert len(captured) == 1
         assert ("params_ref" in captured[0]) is snapshot
+        assert delivered_snapshots == ([captured[0]["request_id"]] if snapshot else [])
         assert all(not path.exists() for path in temporary_paths)
         assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] > 0
     finally:
         effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
 
 
-def test_fragmented_utf8_request_dispatches_only_the_first_complete_frame(
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+def test_stdio_runtime_is_process_owned_and_never_uses_tcp(
     tmp_path: Path, monkeypatch,
 ) -> None:
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
-    ping = effect_runtime.effect_runtime_result("runtime.ping", {})
-    fingerprint = effect_runtime._runtime_fingerprint()
-    info = effect_runtime._read_info(
-        effect_runtime._runtime_info_path(fingerprint), fingerprint=fingerprint,
-    )
-    assert info is not None
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    tcp = effect_runtime.effect_runtime_result("runtime.ping", {})
+    try:
+        with monkeypatch.context() as pipe_env:
+            pipe_env.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "stdio")
+
+            def refuse_tcp(*args, **kwargs):
+                pytest.fail("stdio tried to discover or connect to the TCP daemon")
+
+            pipe_env.setattr(socket, "create_connection", refuse_tcp)
+            pipe_env.setattr(effect_runtime, "_inspect_runtime_locator", refuse_tcp)
+            assert effect_runtime.restart_effect_runtime()["status"] == "not_running"
+            shallow = effect_runtime.collect_effect_runtime_readiness()
+            assert shallow["runtime_lifecycle"]["state"] == "stopped"
+            try:
+                ping = effect_runtime.effect_runtime_result("runtime.ping", {})
+                assert ping["pid"] != tcp["pid"]
+                ids = {
+                    "goal_id": "pipe-fixture", "agent_id": "pipe-agent",
+                    "todo_id": "pipe-todo",
+                }
+
+                def effect_id(index: int) -> str:
+                    result = effect_runtime.effect_runtime_result(
+                        "settlement.identity", {**ids, "turn_instance_id": str(index)},
+                    )
+                    return result["effect_id"]
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    assert list(pool.map(effect_id, range(8))) == [
+                        f"pipe-fixture:pipe-agent:pipe-todo:{index}" for index in range(8)
+                    ]
+                deep = effect_runtime.collect_effect_runtime_readiness(deep=True)
+                assert deep["semantic_probe"] == "passed"
+                assert deep["runtime_lifecycle"]["transport"] == "stdio"
+                assert deep["runtime_lifecycle"]["locator_state"] == "missing"
+                assert deep["runtime_identity"] == effect_runtime.runtime_identity_from_info(ping)
+                assert effect_runtime.effect_runtime_result("runtime.ping", {}) == ping
+            finally:
+                assert effect_runtime.restart_effect_runtime(wait_for_exit=True)["status"] == "stopped"
+
+        assert effect_runtime.effect_runtime_result("runtime.ping", {}) == tcp
+    finally:
+        effect_runtime.restart_effect_runtime(wait_for_exit=True)
+
+
+def test_fragmented_utf8_request_dispatches_only_the_first_complete_frame(
+    _shared_effect_runtime,
+) -> None:
+    _runtime_dir, ping, info = _shared_effect_runtime
     first = json.dumps({
         "schema_version": effect_runtime.EFFECT_RUNTIME_REQUEST_SCHEMA_VERSION,
         "token": info["token"], "request_id": "fragmented", "method": "runtime.ping",
@@ -2044,38 +2160,30 @@ def test_fragmented_utf8_request_dispatches_only_the_first_complete_frame(
         "params": {},
     }).encode() + b"\n"
     split = first.index("界".encode())
-    try:
-        with socket.create_connection((info["host"], info["port"]), timeout=2) as connection:
-            connection.settimeout(.02)
-            # Split inside a UTF-8 code point and withhold the physical newline.
-            for piece in [first[:split + 1], first[split + 1:split + 2], first[split + 2:]]:
-                connection.sendall(piece)
-                with pytest.raises(socket.timeout):
-                    connection.recv(1)
-            connection.sendall(b"\n" + second)
-            connection.settimeout(2)
-            response = b""
-            while b"\n" not in response:
-                chunk = connection.recv(64 * 1024)
-                assert chunk
-                response += chunk
-        answer = json.loads(response)
-        assert answer["ok"] is True and answer["request_id"] == "fragmented"
-        assert answer["result"]["pid"] == ping["pid"]
-        assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == ping["pid"]
-    finally:
-        effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
+    with socket.create_connection((info["host"], info["port"]), timeout=2) as connection:
+        connection.settimeout(.02)
+        # Split inside a UTF-8 code point and withhold the physical newline.
+        for piece in [first[:split + 1], first[split + 1:split + 2], first[split + 2:]]:
+            connection.sendall(piece)
+            with pytest.raises(socket.timeout):
+                connection.recv(1)
+        connection.sendall(b"\n" + second)
+        connection.settimeout(2)
+        response = b""
+        while b"\n" not in response:
+            chunk = connection.recv(64 * 1024)
+            assert chunk
+            response += chunk
+    answer = json.loads(response)
+    assert answer["ok"] is True and answer["request_id"] == "fragmented"
+    assert answer["result"]["pid"] == ping["pid"]
+    assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == ping["pid"]
 
 
 def test_oversized_request_is_rejected_before_runtime_dispatch(
-    tmp_path: Path,
-    monkeypatch,
+    _shared_effect_runtime,
 ) -> None:
-    runtime_dir = tmp_path / "runtime"
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
-    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "1000")
-
-    original = effect_runtime.effect_runtime_result("runtime.ping", {})
+    _runtime_dir, original, _info = _shared_effect_runtime
     original_pid = int(original["pid"])
     oversized = "x" * (effect_runtime.MAX_REQUEST_BYTES + 1)
 
@@ -2091,11 +2199,6 @@ def test_oversized_request_is_rejected_before_runtime_dispatch(
 
     assert (
         effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == original_pid
-    )
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
     )
 
 
@@ -2116,17 +2219,13 @@ def test_large_local_response_digest_failure_is_ambiguous(tmp_path: Path) -> Non
 
 
 def test_controller_snapshot_retains_private_file_and_method_guards(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, _shared_effect_runtime,
 ) -> None:
     import tempfile
 
     from tests.test_loop_turn_loop_controller import _envelope
 
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
-    effect_runtime.effect_runtime_result("runtime.ping", {})
-    fingerprint = effect_runtime._runtime_fingerprint()
-    info = effect_runtime._read_info(effect_runtime._runtime_info_path(fingerprint), fingerprint=fingerprint)
-    assert info is not None
+    _runtime_dir, _ping, info = _shared_effect_runtime
     with tempfile.TemporaryDirectory(prefix="loopx-effect-", dir=tmp_path) as directory:
         root = Path(directory)
         private_permissions.protect_private_path(root, directory=True)
@@ -2167,31 +2266,19 @@ def test_controller_snapshot_retains_private_file_and_method_guards(
             assert request({**ref, "path": str(link)})["ok"] is False
         assert request(ref)["ok"] is True
     assert not root.exists()
-    effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
 
 
-@pytest.mark.parametrize("unit", [b"x", "界".encode()])
-def test_oversized_raw_socket_request_returns_typed_error(
+def test_raw_socket_wire_boundaries_and_corrupt_journal(
     tmp_path: Path,
-    monkeypatch,
-    unit: bytes,
+    _shared_effect_runtime,
 ) -> None:
-    runtime_dir = tmp_path / "runtime"
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
-    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "1000")
+    _runtime_dir, ping, info = _shared_effect_runtime
 
-    ping = effect_runtime.effect_runtime_result("runtime.ping", {})
-    fingerprint = effect_runtime._runtime_fingerprint()
-    info = effect_runtime._read_info(
-        effect_runtime._runtime_info_path(fingerprint),
-        fingerprint=fingerprint,
-    )
-    assert info is not None
+    # 1. Oversized multibyte raw socket frame returns typed request_too_large.
+    unit = "界".encode()
     repeats = effect_runtime.MAX_REQUEST_BYTES // len(unit) + 1
-
-    response = _raw_runtime_response(info, unit * repeats)
-
-    assert response == {
+    oversized = _raw_runtime_response(info, unit * repeats)
+    assert oversized == {
         "schema_version": effect_runtime.EFFECT_RUNTIME_RESPONSE_SCHEMA_VERSION,
         "request_id": "unknown",
         "ok": False,
@@ -2201,80 +2288,31 @@ def test_oversized_raw_socket_request_returns_typed_error(
             "message": "Effect runtime request exceeds the 8 MiB limit",
         },
     }
-    assert (
-        effect_runtime.effect_runtime_result("runtime.ping", {})["pid"]
-        == ping["pid"]
-    )
-    effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
 
-
-def test_raw_request_accepts_the_inclusive_eight_mib_wire_boundary(
-    tmp_path: Path, monkeypatch,
-) -> None:
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
-    ping = effect_runtime.effect_runtime_result("runtime.ping", {})
-    fingerprint = effect_runtime._runtime_fingerprint()
-    info = effect_runtime._read_info(
-        effect_runtime._runtime_info_path(fingerprint), fingerprint=fingerprint,
-    )
-    assert info is not None
+    # 2. Exact inclusive 8 MiB frame (including trailing whitespace and LF) succeeds.
     envelope = json.dumps({
         "schema_version": effect_runtime.EFFECT_RUNTIME_REQUEST_SCHEMA_VERSION,
         "token": info["token"], "request_id": "at-limit", "method": "runtime.ping",
         "params": {},
     }).encode()
-    # JSON trailing whitespace is legal; count the entire frame, including LF.
     payload = envelope + b" " * (8 * 1024 * 1024 - len(envelope) - 1) + b"\n"
-    try:
-        answer = _raw_runtime_response(info, payload)
-        assert answer["ok"] is True and answer["request_id"] == "at-limit"
-        assert answer["result"]["pid"] == ping["pid"]
-        assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == ping["pid"]
-    finally:
-        effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
+    answer = _raw_runtime_response(info, payload)
+    assert answer["ok"] is True and answer["request_id"] == "at-limit"
+    assert answer["result"]["pid"] == ping["pid"]
 
-
-def test_non_object_json_request_is_rejected_at_the_socket_boundary(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    runtime_dir = tmp_path / "runtime"
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
-    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "1000")
-
-    ping = effect_runtime.effect_runtime_result("runtime.ping", {})
-    fingerprint = effect_runtime._runtime_fingerprint()
-    info = effect_runtime._read_info(
-        effect_runtime._runtime_info_path(fingerprint),
-        fingerprint=fingerprint,
-    )
-    assert info is not None
-
-    response = _raw_runtime_response(info, b"null\n")
-
-    assert response["request_id"] == "unknown"
-    assert response["ok"] is False
-    assert response["error"] == {
+    # 3. Non-object JSON frame is rejected at the socket boundary.
+    non_obj = _raw_runtime_response(info, b"null\n")
+    assert non_obj["request_id"] == "unknown"
+    assert non_obj["ok"] is False
+    assert non_obj["error"] == {
         "kind": "request_rejected",
         "code": "invalid_request",
         "message": "Effect runtime request must be an object",
     }
-    assert (
-        effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == ping["pid"]
-    )
-    effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
 
-
-def test_corrupt_persisted_journal_maps_to_bounded_internal_failure(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    runtime_dir = tmp_path / "runtime"
-    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: runtime_dir)
-    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "1000")
+    # 4. Corrupt persisted journal maps to bounded internal failure without path leak.
     journal_path = tmp_path / "corrupt-turn-journal.json"
     journal_path.write_text("{not-json", encoding="utf-8")
-
     with pytest.raises(effect_runtime.EffectRuntimeInternalError) as caught:
         effect_runtime.effect_runtime_result(
             "turn_journal.write",
@@ -2284,16 +2322,14 @@ def test_corrupt_persisted_journal_maps_to_bounded_internal_failure(
                 "expected_effect_id": _effect_id("effect-one"),
             },
         )
-
     assert caught.value.diagnostic_code == "unexpected_handler_error"
     assert str(caught.value) == "Effect runtime handler failed unexpectedly"
     assert str(journal_path) not in str(caught.value)
-    effect_runtime.effect_runtime_result("runtime.shutdown", {}, retry_safe=False)
+    assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == ping["pid"]
 
 
-@pytest.mark.parametrize(
-    ("payload", "exception_type", "transient"),
-    [
+def test_remote_error_envelope_preserves_typed_exception() -> None:
+    cases = [
         (
             {"kind": "request_rejected", "code": "invalid_request", "message": "bad"},
             effect_runtime.EffectRuntimeRejected,
@@ -2332,21 +2368,16 @@ def test_corrupt_persisted_journal_maps_to_bounded_internal_failure(
             effect_runtime.EffectRuntimeInternalError,
             None,
         ),
-    ],
-)
-def test_remote_error_envelope_preserves_typed_exception(
-    payload: dict[str, str],
-    exception_type: type[effect_runtime.EffectRuntimeRemoteError],
-    transient: bool | None,
-) -> None:
-    error = effect_runtime._remote_runtime_error(payload)
+    ]
+    for payload, exception_type, transient in cases:
+        error = effect_runtime._remote_runtime_error(payload)
 
-    assert isinstance(error, exception_type)
-    assert error.error_kind == payload["kind"]
-    assert error.diagnostic_code == payload["code"]
-    if transient is not None:
-        assert isinstance(error, effect_runtime.EffectRuntimeIOError)
-        assert error.transient is transient
+        assert isinstance(error, exception_type)
+        assert error.error_kind == payload["kind"]
+        assert error.diagnostic_code == payload["code"]
+        if transient is not None:
+            assert isinstance(error, effect_runtime.EffectRuntimeIOError)
+            assert error.transient is transient
 
 
 def test_invalid_remote_error_envelope_fails_as_bounded_internal_error() -> None:

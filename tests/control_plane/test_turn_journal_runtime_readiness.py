@@ -126,6 +126,9 @@ def test_runtime_fingerprint_reuses_hash_until_source_snapshot_changes(
         return original_read_bytes(path)
 
     monkeypatch.setattr(Path, "read_bytes", counted_read_bytes)
+    # This case measures the cache for settled metadata, separately from
+    # fresh writes in the filesystem timestamp collision window.
+    monkeypatch.setattr(effect_runtime, "_source_snapshot_is_settled", lambda _snapshot: True)
 
     original = effect_runtime._runtime_fingerprint()
     assert len(reads) == 2
@@ -252,7 +255,7 @@ def test_runtime_source_churn_has_a_stable_readiness_diagnostic(
     monkeypatch.setattr(
         effect_runtime.subprocess,
         "run",
-        lambda *_args, **_kwargs: _Completed(stdout="v22.22.3\n"),
+        lambda *_args, **_kwargs: _Completed(stdout="v24.21.0\n"),
     )
     result = effect_runtime.collect_effect_runtime_readiness()
 
@@ -297,7 +300,7 @@ def test_missing_node_blocks_the_typescript_control_plane_and_is_actionable(
     assert result["ready"] is False
     assert result["default_cli_blocking"] is True
     assert result["required_for"] == ["control_plane"]
-    assert "Node.js 22.22.3 or newer" in str(result["recommended_action"])
+    assert "Node.js 24.21.0 or newer" in str(result["recommended_action"])
 
 
 def test_missing_node_request_raises_startup_diagnostic(
@@ -311,10 +314,10 @@ def test_missing_node_request_raises_startup_diagnostic(
         effect_runtime.effect_runtime_result("runtime.ping", {})
 
     assert error.value.diagnostic_code == "node_unavailable"
-    assert "Node.js 22.22.3 or newer" in str(error.value)
+    assert "Node.js 24.21.0 or newer" in str(error.value)
 
 
-@pytest.mark.parametrize("version", ["20.19.5", "22.18.0", "22.22.2"])
+@pytest.mark.parametrize("version", ["20.19.5", "22.22.3", "24.20.9"])
 def test_old_node_is_reported_without_running_semantic_probe(
     version: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -342,7 +345,7 @@ def test_current_node_standard_probe_does_not_execute_rule(
     monkeypatch.setattr(
         effect_runtime.subprocess,
         "run",
-        lambda *_args, **_kwargs: _Completed(stdout="v22.22.3\n"),
+        lambda *_args, **_kwargs: _Completed(stdout="v24.21.0\n"),
     )
 
     result = effect_runtime.collect_effect_runtime_readiness()
@@ -371,7 +374,7 @@ def test_deep_probe_executes_packaged_semantics(
     monkeypatch.setattr(
         effect_runtime.subprocess,
         "run",
-        lambda *_args, **_kwargs: _Completed(stdout="v24.1.0\n"),
+        lambda *_args, **_kwargs: _Completed(stdout="v24.21.0\n"),
     )
 
     def request(method: str, params: dict[str, Any]) -> dict[str, object]:
@@ -405,7 +408,7 @@ def test_deep_probe_failure_is_public_safe_and_actionable(
     monkeypatch.setattr(
         effect_runtime.subprocess,
         "run",
-        lambda *_args, **_kwargs: _Completed(stdout="v22.22.3\n"),
+        lambda *_args, **_kwargs: _Completed(stdout="v24.21.0\n"),
     )
 
     def failed(*_args: object, **_kwargs: object) -> dict[str, object]:
@@ -467,8 +470,8 @@ def test_missing_required_runtime_fails_doctor_health(
         "status": "ready",
         "required_for": ["control_plane"],
         "default_cli_blocking": True,
-        "minimum_node_version": "22.22.3",
-        "detected_node_version": "24.1.0",
+        "minimum_node_version": "24.21.0",
+        "detected_node_version": "24.22.0",
         "semantic_probe": "not_requested",
         "recommended_action": None,
     }
@@ -477,7 +480,7 @@ def test_missing_required_runtime_fails_doctor_health(
         "ready": False,
         "status": "missing",
         "detected_node_version": None,
-        "recommended_action": "Install Node.js 22.22.3 or newer.",
+        "recommended_action": "Install Node.js 24.21.0 or newer.",
     }
     monkeypatch.setattr(
         effect_runtime,
@@ -517,8 +520,8 @@ def test_deep_doctor_fails_when_present_runtime_cannot_execute_semantics(
         "status": "probe_failed",
         "required_for": ["control_plane"],
         "default_cli_blocking": True,
-        "minimum_node_version": "22.22.3",
-        "detected_node_version": "24.1.0",
+        "minimum_node_version": "24.21.0",
+        "detected_node_version": "24.21.0",
         "semantic_probe": "failed",
         "recommended_action": "Reinstall LoopX.",
     }
@@ -542,3 +545,75 @@ def test_deep_doctor_fails_when_present_runtime_cannot_execute_semantics(
     assert runtime_check["required"] is True
     assert runtime_check["ok"] is False
     assert doctor["ok"] is False
+
+
+def test_doctor_probes_node_once_and_registers_oar_runtime_check_when_selected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.hosts import oar_client
+
+    calls: list[list[str]] = []
+    real_run = node_probe.subprocess.run
+    observed_version = ["v22.22.3\n"]
+    monkeypatch.setattr(node_probe, "resolve_node_executable", lambda: "/fake/node")
+
+    def fake_run(args: object, *rest: object, **kwargs: object) -> object:
+        if isinstance(args, (list, tuple)) and list(args) == ["/fake/node", "--version"]:
+            calls.append(list(args))
+            return _Completed(stdout=observed_version[0])
+        return real_run(args, *rest, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(node_probe.subprocess, "run", fake_run)
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
+    # 1. Node 22.22.3 is below the unified 24.21.0 floor -> both Effect and OAR fail doctor ok.
+    payload = collect_doctor()
+    assert len(calls) == 1, f"doctor must probe node once, observed {len(calls)} calls"
+    assert payload["typescript_control_plane"]["ready"] is False
+    assert payload["typescript_control_plane"]["status"] == "unsupported"
+    assert payload["typescript_control_plane"]["minimum_node_version"] == "24.21.0"
+    assert payload["oar_runtime"]["minimum_node_version"] == "24.21.0"
+    assert payload["oar_runtime"]["node_status"] == "unsupported"
+    assert payload["oar_runtime"]["ready"] is False
+    oar_check = next(check for check in payload["checks"] if check["id"] == "oar_runtime")
+    assert oar_check["required"] is True
+    assert oar_check["ok"] is False
+    assert "22.22.3" in str(oar_check["detail"])
+    assert "24.21.0" in str(oar_check["detail"])
+    assert payload["ok"] is False
+
+    # 2. Missing @botiverse/oar fails oar_runtime even on Node 24.21.0.
+    calls.clear()
+    observed_version[0] = "v24.21.0\n"
+    monkeypatch.setattr(
+        oar_client,
+        "oar_package_manifest_path",
+        lambda: tmp_path / "missing" / "package.json",
+    )
+    missing_pkg_payload = collect_doctor()
+    assert len(calls) == 1
+    assert missing_pkg_payload["typescript_control_plane"]["ready"] is True
+    assert missing_pkg_payload["oar_runtime"]["node_status"] == "ready"
+    assert missing_pkg_payload["oar_runtime"]["oar_package_installed"] is False
+    assert missing_pkg_payload["oar_runtime"]["ready"] is False
+    missing_check = next(
+        check for check in missing_pkg_payload["checks"] if check["id"] == "oar_runtime"
+    )
+    assert missing_check["required"] is True
+    assert missing_check["ok"] is False
+    assert "@botiverse/oar" in str(missing_check["detail"])
+    assert missing_pkg_payload["ok"] is False
+
+    # 3. With LOOPX_EXECUTION_ENGINE=legacy, oar_runtime remains required and fails with migration guidance.
+    calls.clear()
+    observed_version[0] = "v24.21.0\n"
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
+    legacy_payload = collect_doctor()
+    assert len(calls) == 1
+    assert legacy_payload["oar_runtime"]["engine_selected"] is True
+    assert legacy_payload["oar_runtime"]["ready"] is False
+    legacy_check = next(check for check in legacy_payload["checks"] if check["id"] == "oar_runtime")
+    assert legacy_check["required"] is True
+    assert legacy_check["ok"] is False
+    assert "LOOPX_EXECUTION_ENGINE=legacy" in str(legacy_check["detail"])
+    assert legacy_payload["ok"] is False

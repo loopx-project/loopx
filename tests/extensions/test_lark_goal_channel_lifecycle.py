@@ -103,6 +103,16 @@ def _target_binding(registry_path: Path) -> dict[str, Any]:
     return target
 
 
+def _sync_authorized_human_gate(registry_path):
+    return goal_channel_lifecycle.sync_human_gate_after_refresh(
+        registry_path=registry_path,
+        runtime_root_override=None,
+        goal_id=GOAL_ID,
+        agent_id=None,
+        external_sink_delivery_authorized=True,
+    )
+
+
 def test_refresh_lifecycle_unconfigured_does_not_require_extension(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -120,13 +130,7 @@ def test_refresh_lifecycle_unconfigured_does_not_require_extension(
         activate,
     )
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["ok"] is True
     assert result["enabled"] is False
@@ -156,13 +160,7 @@ def test_refresh_lifecycle_shared_registry_without_source_binding_is_safe_noop(
         encoding="utf-8",
     )
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["ok"] is True
     assert result["enabled"] is False
@@ -232,13 +230,7 @@ def test_refresh_lifecycle_no_gate_does_not_require_extension(
         lambda *args, **kwargs: {"status": "active"},
     )
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["ok"] is True
     assert result["enabled"] is True
@@ -263,13 +255,7 @@ def test_refresh_lifecycle_unconfigured_binding_failure_does_not_require_extensi
         ),
     )
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["ok"] is True
     assert result["enabled"] is False
@@ -289,13 +275,7 @@ def test_refresh_lifecycle_unconfigured_malformed_binding_is_safe_noop(
         lambda *args, **kwargs: {"status": "active"},
     )
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["ok"] is True
     assert result["enabled"] is False
@@ -322,13 +302,7 @@ def test_refresh_lifecycle_configured_malformed_binding_blocks_delivery(
         lambda *args, **kwargs: {"status": "active"},
     )
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["ok"] is False
     assert result["enabled"] is True
@@ -363,13 +337,7 @@ def test_refresh_lifecycle_configured_extension_failure_blocks_delivery(
     monkeypatch.setattr(goal_channel_lifecycle, "build_quota_should_run",
                         lambda *args, **kwargs: {"state": "operator_gate"})
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["ok"] is False
     assert result["enabled"] is True
@@ -498,13 +466,7 @@ def test_refresh_lifecycle_resolves_shared_provider_target(
         deliver,
     )
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["status"] == "sent_verified"
     assert captured["provider_target"] == expected_target
@@ -531,13 +493,7 @@ def test_refresh_lifecycle_missing_shared_target_blocks_delivery(
         lambda *args, **kwargs: {"status": "active"},
     )
 
-    result = goal_channel_lifecycle.sync_human_gate_after_refresh(
-        registry_path=registry_path,
-        runtime_root_override=None,
-        goal_id=GOAL_ID,
-        agent_id=None,
-        external_sink_delivery_authorized=True,
-    )
+    result = _sync_authorized_human_gate(registry_path)
 
     assert result["ok"] is False
     assert result["enabled"] is True

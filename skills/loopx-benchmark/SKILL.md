@@ -28,7 +28,8 @@ any external provider binding, host permissions, and user gates.
   usage hints, role boundaries, and the post-run case-insight template.
 - `loopx benchmark --help` — subcommands (experiment-board-show,
   experiment-board-upsert, source-revision-fence, integrity-qualification,
-  classify-artifacts).
+  classify-artifacts, golden-cases-validate, golden-cases-curate,
+  golden-cases-select).
 
 ## Share a study through the public-safe contract
 
@@ -139,12 +140,20 @@ source selection does not rewrite Goal accounting or establish billing coverage.
 
 ## Experiment sequence
 
-1. **Read the experiment board before launching or selecting a case.**
+1. **Read the experiment board and diversify across Golden Cases before launching.**
    ```bash
    loopx benchmark experiment-board-show --goal-id <GOAL_ID> --format json
+   loopx benchmark golden-cases-curate --goal-id <GOAL_ID> \
+     --catalog-json benchmark/golden-cases/catalog.v0.json --format json
+   loopx benchmark golden-cases-select \
+     --catalog-json benchmark/golden-cases/catalog.v0.json \
+     --goal-id <GOAL_ID> --budget-tier short --max-cases 6 --format json
    ```
-   Inspect baseline, treatment, explore, countability, effort, and insight rows
-   before choosing the next arm.
+   Inspect baseline, treatment, explore, countability, effort, concentration, and
+   sentinel coverage before choosing the next wave. Avoid single-case tunnel
+   vision, and retain `regression_sentinel` tasks alongside uplift discriminators
+   and capability probes; use `--allow-unbalanced-diagnostic` only for explicitly
+   `diagnostic_only` debugging slices.
 
 2. **Qualify the source revision before each new run admission.**
    ```bash
@@ -308,8 +317,7 @@ become a second source of score, integrity, or countability truth.
   state; put only reusable guidance in the shipped skill.
 - Verify the rendered view: requested baselines and active ablations appear,
   retired attempts are reachable through history, and links survive a selection
-  update. Review the populated first viewport for readable labels and navigation;
-  a correct query alone does not establish a usable comparison view.
+  update. Review the populated first viewport for readable labels and navigation.
 
 ## Campaign monitoring and post-run insight
 

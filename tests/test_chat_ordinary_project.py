@@ -1,5 +1,6 @@
 """Ordinary workspace Chat uses native Sessions without Goal/manager authority."""
 
+from contextlib import closing
 import http.client
 import json
 from pathlib import Path
@@ -40,7 +41,7 @@ def ordinary(tmp_path, monkeypatch):
     store = ChatSessionStore(tmp_path / "runtime")
     runtime = ChatRuntimeController(store=store, codex_bin=str(fake), project_contexts=contexts,
                                     registry_path=tmp_path / "no-registry.json")
-    import loopx.chat_manager_context as manager
+    import loopx.chat.manager_context as manager
     monkeypatch.setattr(manager, "collect_manager_turn_context", lambda *_, **__: pytest.fail("ordinary Chat must not read portfolio"))
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.chat_store, server.runtime_controller = store, runtime
@@ -51,13 +52,11 @@ def ordinary(tmp_path, monkeypatch):
 
     def request(path, body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET" if body is None else "POST", path,
                 None if body is None else json.dumps(body), headers={"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     yield store, runtime, contexts, request, capture, fake, workspace
     server.shutdown()
@@ -80,7 +79,7 @@ def test_http_keeps_native_answer_when_legacy_handoff_metadata_is_invalid(ordina
         "context_kind": "project", "project_ref": project["project_ref"]})
     assert status == 201
     sid = opened["session_id"]
-    try:
+    with closing(runtime):
         status, accepted = request(f"/api/chat/sessions/{sid}/turns", {
             "message": "Recover the original answer", "client_turn_id": "legacy-answer"})
         assert status == 202
@@ -96,8 +95,6 @@ def test_http_keeps_native_answer_when_legacy_handoff_metadata_is_invalid(ordina
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
         assert sum(c.get("method") == "turn/start" for c in calls) == 1
         assert store.load_session(sid).get("active_turn_id") is None
-    finally:
-        runtime.close()
 
 
 def test_http_ordinary_project_continues_native_session_without_goal_or_portfolio(ordinary):
@@ -122,12 +119,10 @@ def test_http_ordinary_project_continues_native_session_without_goal_or_portfoli
     original = store.load_session(sid)["upstream_thread_id"]
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=str(fake), project_contexts=contexts)
-    try:
+    with closing(restarted):
         resumed, was_resumed = restarted.open_session(goal_id=None, agent_id="codex", work_dir=workspace,
             objective="do not substitute caller authority", mode="resume_latest", project_ref=project["project_ref"])
         assert was_resumed and resumed["session_id"] == sid and resumed["upstream_thread_id"] == original
-    finally:
-        restarted.close()
     requests = [json.loads(line) for line in capture.read_text().splitlines()]
     assert len([row for row in requests if row.get("method") == "thread/start"]) == 1
     resumes = [row for row in requests if row.get("method") == "thread/resume"]
@@ -176,7 +171,7 @@ def test_project_configuration_change_reaches_resumed_native_turn(ordinary):
     }))
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent),
         codex_bin=str(fake), project_contexts=contexts)
-    try:
+    with closing(restarted):
         resumed, was_resumed = restarted.open_session(goal_id=None, agent_id="codex",
             work_dir=workspace, objective="continue", mode="resume_latest", project_ref=ref)
         assert was_resumed and resumed["session_id"] == sid
@@ -184,8 +179,6 @@ def test_project_configuration_change_reaches_resumed_native_turn(ordinary):
         turn, _ = restarted.submit_turn(session_id=sid, client_turn_id="after-config-change",
             message="Continue the original request.", work_dir=workspace, objective="continue")
         assert restarted.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=10)["status"] == "completed"
-    finally:
-        restarted.close()
     requests = [json.loads(line) for line in capture.read_text().splitlines()]
     assert sum(r.get("method") == "thread/start" for r in requests) == 1
     resume = next(r for r in requests if r.get("method") == "thread/resume")["params"]
@@ -218,16 +211,23 @@ def test_writable_project_turns_use_project_skills_without_manager_work_selectio
     turns = [row for row in requests if row.get("method") == "turn/start"]
     assert len(starts) == 1 and starts[0]["params"]["sandbox"] == "workspace-write"
     assert len(turns) == 2 and len({row["params"]["threadId"] for row in turns}) == 1
-    for turn, message in zip(turns, messages):
+    for index, (turn, message) in enumerate(zip(turns, messages)):
         prompt = turn["params"]["input"][0]["text"]
-        assert "project's AGENTS.md and applicable skills" in prompt
-        assert "Use applicable skills and permitted tools" in prompt
-        assert "existing typed owners" in prompt and "public/private rules" in prompt
-        assert "do not create a hidden Goal" in prompt
+        if index == 0:
+            assert "project's AGENTS.md and applicable skills" in prompt
+            assert "Use applicable skills and permitted tools" in prompt
+            assert "existing typed owners" in prompt and "public/private rules" in prompt
+            assert "do not create a hidden Goal" in prompt
+            assert "A protected_action is only an untrusted proposal" in prompt
+        else:
+            assert (
+                "Continue under the active LoopX Chat contract and authority boundaries established earlier in this session."
+                in prompt
+            )
+            assert len(prompt) < len(turns[0]["params"]["input"][0]["text"])
         assert "supplied Goal directory" not in prompt
         assert "Before preparing a new Goal" not in prompt
         assert "context_delegation catalog" not in prompt
-        assert "A protected_action is only an untrusted proposal" in prompt
         request, footer = prompt.split("Operator user message:\n", 1)[1].split("\n\n", 1)
         assert request == message
         assert footer.endswith(CHAT_REVIEW_CLOSE_TAG)
@@ -348,7 +348,7 @@ def test_local_scope_opens_new_session_after_host_grant_changes(ordinary):
     status, original = request("/api/chat/sessions", body)
     assert status == 201
     sessions = [original["session_id"]]
-    try:
+    with closing(runtime):
         for grant, sandbox in [("workspace_write", "workspace-write"), ("workspace_read", "read-only")]:
             contexts.workspace_grant = grant
             status, opened = request("/api/chat/sessions", body)
@@ -372,5 +372,3 @@ def test_local_scope_opens_new_session_after_host_grant_changes(ordinary):
         assert not any(row.get("method") == "thread/resume" for row in requests)
         assert len(store.list_sessions()) == 3
         assert store.messages(sessions[1]) and store.messages(sessions[2])
-    finally:
-        runtime.close()

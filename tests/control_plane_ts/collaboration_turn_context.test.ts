@@ -116,6 +116,31 @@ test("a new brief retains unresolved original-route delivery without reopening r
   }
 });
 
+test("a reservation keeps a prior peer return visible alongside the delivery conflict", () => {
+  const conflict = {...conclusion, request_revision: 2, result_key: "conflicting-return",
+    status: "retry_pending", error: "manager_return_payload_conflict"};
+  const peerReturn = {...conclusion, status: "delivered"};
+  const history = Array.from({length: 3}, (_, index) => ({...conclusion, request_revision: 2,
+    result_key: `read-return-${index}`, status: "delivered", consumed: true}));
+  const batch = projectDelegationTurnItems({observations: [observation({
+    direction: "outgoing",
+    request: {...request, source_kind: "peer"},
+    receipt: {...settled, request_control_view: {revision: 2, control_state: "effect_pending",
+      active_reservation: {reservation_id: "reserved"}}},
+    results: [conflict, peerReturn, ...history],
+  })]}) as Record<string, any>;
+  const [row] = batch.items;
+  assert.equal(row.step, "reconcile_reservation");
+  assert.equal(row.pending_return_count, 1);
+  assert.deepEqual(row.returns.map(({result_key, request_revision, error}: Record<string, unknown>) =>
+    [result_key, request_revision, error]), [
+    ["conflicting-return", 2, "manager_return_payload_conflict"],
+    ["conclusion", 1, undefined],
+  ]);
+  assert.equal(batch.return_attention.count, 1);
+  assert.deepEqual(batch.return_attention.items[0].returns, row.returns);
+});
+
 test("a bounded agenda never mistakes omitted or unavailable work for an empty queue", () => {
   const items = Array.from({length: 26}, (_, i) => ({...project()[0], request_id: String(i), direction: i < 23 ? "incoming" : "outgoing"}));
   const result = projectDelegationTurnContext({batches: [{items, incoming_count: 23, outgoing_count: 3,
@@ -141,4 +166,41 @@ test("return attention aggregation rejects inconsistent bounded counts", () => {
     return_attention: {count: 2, items: [item], omitted_count: 0}}], scan_complete: true,
     unavailable_count: 0};
   assert.throws(() => projectDelegationTurnContext(params), /invalid delegation return attention/);
+});
+
+test("only independent incoming work reaches planning, including beyond the visible agenda", () => {
+  for (const patch of [{}, {direction: "outgoing", todo_ids: []},
+    {receipt: {kind: "awaiting_conclusion", recorded_decision: "defer"}, todo_ids: []},
+    {evidence_unavailable: true, todo_ids: []}]) {
+    assert.equal(projectDelegationTurnItems({observations: [observation(patch)]}).planning_request, undefined);
+  }
+  const last = {...request, request_id: "b".repeat(64)};
+  const observations = [...Array.from({length: 20}, () => observation()), observation({request: last, todo_ids: []})];
+  const batch = projectDelegationTurnItems({observations});
+  const context = projectDelegationTurnContext({batches: [batch], scan_complete: true, unavailable_count: 0});
+  assert.deepEqual((context.unfinished_delegations as Record<string, unknown>).planning_request,
+    {agent_id: "worker", request_id: last.request_id, request_revision: 1});
+  assert.throws(() => projectDelegationTurnContext({batches: [{...batch, planning_request: {}}]}));
+});
+
+test("waiting requests remain visible while fresh intake takes precedence across batches", () => {
+  const remainingWork = {summary: "Verify the second artifact", resume_when: "The requester sends it"};
+  const waiting = observation({todo_ids: [], receipt: {kind: "awaiting_conclusion", recorded_decision: "adopt",
+    remaining_work: remainingWork}});
+  const adopted = observation({todo_ids: [], request: {...request, request_id: "b".repeat(64)}});
+  const fresh = observation({todo_ids: [], request: {...request, request_id: "c".repeat(64)},
+    receipt: {kind: "pending", recorded_decision: null}});
+  const batch = (observations: object[]) => projectDelegationTurnItems({observations});
+  const context = (batches: object[]) => projectDelegationTurnContext({batches})
+    .unfinished_delegations as Record<string, unknown>;
+  const waitingOnly = context([batch([waiting])]);
+  assert.equal(waitingOnly.planning_request, undefined);
+  assert.deepEqual((waitingOnly.items as Record<string, unknown>[])[0].remaining_work, remainingWork);
+  assert.equal((context([batch([adopted])]).planning_request as Record<string, unknown>).request_id,
+    adopted.request.request_id);
+  const expected = {request_id: fresh.request.request_id, request_revision: 1, agent_id: "worker"};
+  assert.deepEqual(context([batch([waiting, adopted, fresh])]).planning_request, expected);
+  assert.deepEqual(context([batch([fresh, adopted, waiting])]).planning_request, expected);
+  assert.deepEqual(context([batch([waiting, adopted]), batch([fresh])]).planning_request, expected);
+  assert.deepEqual(context([batch([fresh]), batch([adopted, waiting])]).planning_request, expected);
 });

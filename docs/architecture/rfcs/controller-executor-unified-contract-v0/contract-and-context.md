@@ -22,13 +22,20 @@ qualification of model cost and long-horizon benefit.
 
 The ordinary CLI cutover composes every decided `quota should-run` through the
 existing TypeScript `composeCompleteTurnDecision` owner **before** capture.
-Default calls and the compatibility aliases `--turn-envelope` / `--complete-turn`
-share this source. Explicit context-delivery off returns that complete source
+Current guards use one source. The `--turn-envelope` and `--complete-turn`
+selectors are retired. Explicit context-delivery off returns that complete source
 inline; it does not choose an older format or enable progressive delivery.
 Full Goal material is collected independently of that presentation choice.
 The active CLI selection between its compactor and `buildTurnEnvelope` is
-removed. Status, plan and scheduler-observation retain their separate purposes;
-historical readers and other remaining callers are not retired by this slice.
+removed. Status, plan and scheduler-observation retain their separate purposes.
+Saved captures keep their original version, digest and recovery identity.
+The ordinary CLI cutover removes the JSON-only format exception from guard
+context collection and from composition before capture. Scheduler observation
+continues to use its separate read-only projection. New runtime archives
+independently verify C1 as the committed and installed default. Supported-profile
+adoption and matched single-session outcome and full-cost acceptance remain
+separate evidence requirements.
+
 The current model-behavior portfolio also composes its should-run inputs through
 this complete-source owner; it no longer exercises the retired CLI compactor as
 the product default. Candidate context, planning relations, task continuation and
@@ -37,6 +44,11 @@ diagnostics stay intact. The crowded regression's pretty JSON changes from
 90,000-byte compact-output allowance characterizes the historical fixture, not
 the new full carrier. Wire/page limits and the terminal actor's ten-call budget
 do not change. Frozen raw/v0 model comparison controls remain separate.
+
+The benchmark worker rejects explicit historical display selections before
+starting a model. Reproduce historical treatments with the recorded product
+and runner revisions. Current heartbeat and checkpoint preparation use the
+shared C1 producer.
 
 Todo completion, replan-successor return and blocked-completion recovery use the
 existing TypeScript settlement composer for their current continuation plans.
@@ -145,6 +157,17 @@ observations reject promoting the existing bounded envelope unchanged into the
 complete contract. They do **not** establish a current authority-loss bug: the
 recommendation is diagnostic, the unknown field is synthetic, and the complete
 source commitment still distinguishes both inputs. No model benefit is measured.
+
+The release-only host-prompt decision probe composes its realistic external-wait
+case through the existing complete-source TypeScript owner. Thin and brief modes
+receive one checked source instance per probe batch, including complete task and
+stop text; the scenario validator reads the source portfolio directly instead
+of constructing an old compact packet. The four small independent decision
+controls remain synthetic. The frozen raw/v0 model corpus and supported history
+readers are unchanged. This migrates qualification input, not the ordinary CLI
+writer or installed Host: provider execution remains explicitly release opt-in,
+and scripted probe passes do not qualify model behavior, settlement, accepted
+outcomes or complete cost.
 
 ### Differential context
 
@@ -473,6 +496,19 @@ not native session capture or a benchmark/model outcome. A matching outer
 source hash alone previously admitted an unsupported version or invalid inner
 binding through `replan-view`; the reader now uses the existing complete-contract
 validator, while unversioned historical reads retain their decoder.
+A digest-verified staged writeback points to the complete Vision authoring
+inside the settlement plan when the captured contract already shares that
+owner. The reference resolves inside the same response. The executable steps
+and the original capture continue to carry the same bindings and content.
+Explicit detail and reads without a verified capture digest keep inline
+authoring in the writeback contract.
+For a bound periodic replan, the captured review uses the same verified
+outcome navigation as the opening read. It expands related outcomes and gives
+state counts and exact read references for independent outcomes. The original
+capture still supplies every requirement, work link and evidence source. Missing
+or contradictory relationships, changed source revisions, unbound work and
+other replan triggers keep the full review index. This changes review delivery
+and preserves the original action, authoring and settlement contract.
 Successor authoring is now bound to the already-decided Turn before complete
 capture, using the same formatting owner as historical staged reads. The complete
 contract includes original Turn/Goal binding and the obligation to finish the
@@ -570,6 +606,19 @@ design, not a claim that these paths have changed.
 | `turn_driver/decision_capture.py` and `cli_commands/quota_capture.py` | Reuse immutable capture, validated readers and full/delta delivery. Fresh delivery and saved-capture recovery must reconstruct the same contract; do not reuse a continuity baseline for a different projection merely because its Turn identity matches. |
 | `benchmark/runtime/worker.py`, `benchmark/runtime/sessions.py` and `scripts/external_scheduler_worker.py` | Migrate the product entry they actually invoke. Keep evaluation setup and outer wake ownership; do not add benchmark-only conversion or count a managed-host test as attached-host acceptance. |
 
+The current heartbeat generator uses `interaction_contract` for target
+selection, required reads and exact Turn settlement. Saved bootstrap wrappers
+reload that generator on wake. All in-tree generation callers use this route,
+so the old envelope-specific instructions and their prompt budget allowance
+are retired. Previously captured work still uses its recorded recovery reader.
+
+The ordinary quota and Turn producers now call `compose_turn_decision`. The
+[File/SQLite packet-retirement check](../../../../tests/control_plane/test_protocol_packet_retirement_cli.py)
+follows default quota output to its original Complete Turn source and through
+the production Host request and prompt, covering fresh output and replay of
+the original settlement identity. The old envelope still serves recorded
+recovery and the legacy control in the model-behavior corpus.
+
 Before replacing any seam, its implementation PR records source path, field or
 instruction clause, current readers, target owner, representation, recovery and
 retirement condition. Relocation must include reference resolution; an omitted
@@ -657,6 +706,47 @@ readback and downgrade behavior; retain the old reader until the supported
 retention/upgrade boundary is satisfied. No destructive migration is authorized
 by this document alone.
 
+#### C1 slice: Give Host request assembly one owner
+
+**Proposal.** Use the existing Turn Host request builder as the owner of the
+final request shape for fresh dispatch and capture-bound recovery. Host adapters
+and Core can evolve independently only if a change to the request shape has one
+place to land. This slice reduces the places that can disagree about which
+version and source are sent. It makes no latency, token or outcome claim.
+
+| Baseline on `225eb7a244` | Proposed responsibility |
+| --- | --- |
+| [Executor](../../../../loopx/control_plane/turn_driver/executor.py#L202) assembles request fields, then uses a separate staged path to prepare the input for dispatch validation. | The existing builder prepares the request from the selected plan and its bound source before preflight. Dispatch validates that request. Any later change to fields covered by the check must pass the existing check again. |
+| [Capture publication](../../../../loopx/control_plane/turn_driver/decision_capture.py#L134) publishes the saved source and also merges its fields into the request, removing or restoring fields by version. | Capture stages, verifies and publishes the original record, then returns the bound plan. Delete request assembly from capture publication. The builder uses the existing version-specific reader for recorded requests. |
+| [Generic stdio serialization](../../../../loopx/control_plane/turn_driver/host_process_transport.py#L560) uses the presence of `work_contract` to invoke another request-shape conversion. | Serialize the prepared request. Delete shape selection from stdio; keep existing transport limits and filtering of private audit fields. |
+
+Reuse the TypeScript source, identity and authorization checks, the Python
+request builder and the recorded-version readers. Keep validation at its
+current authority and timing boundaries. Keep transport refusal and Quiet-Turn
+skip ahead of capture staging. Before reserving a start or publishing the
+capture, check the staged source and ensure its final request version matches
+the selected generic adapter. Recovery keeps the Session binding and retry
+guidance resolved for the current attempt while taking the work source from the
+recorded capture. Keep existing request/result versions, fields, CLI options,
+journal formats, defaults, and effect/settlement owners. This slice requires
+no negotiation, new protocol family, or new implementation layer. Roll back
+by reverting the extraction; there is no data migration.
+
+Accept the slice only if the request assembly in capture publication and
+the shape inference in stdio are both removed, with no replacement copies in
+the adapters. Compare baseline and candidate on built-in Codex and generic
+stdio: fresh v1, restorable recorded v0/v1, invalid or missing source, and
+unsupported adapter version. Check version, Turn identity, source digest,
+material references and work text, including original scalar values. Exercise
+a failed native retry with its revalidated Session binding, and a Quiet-Turn
+skip with no capture publication or Host launch. Recover a saved result without
+calling Host again, and replay a completed Turn with the original receipt and
+no second writeback or quota debit. Use the
+existing Host cutover, decision capture and recovery fixtures first
+(`test_complete_host_request_cutover.py`, `test_turn_host_decision_capture.py`,
+and the existing journal replay coverage). If both branches cannot be removed
+with these guarantees, drop the slice.
+
 #### Turn consumer preparation and instruction parity
 
 The separate Turn proposal keeps the ordinary quota producer on its recorded
@@ -665,12 +755,13 @@ unmigrated producer must preserve that boundary. Current Turn planning consumes
 its complete source directly and publishes its own immutable capture; pairing a
 newly composed source with an older executor envelope is rejected.
 
-Native selected-task preparation still adapts the same checked source privately
-for `StewardTurnHost.prepare_native_task` and its existing validation receiver.
-That temporary v0 adapter is neither a second published Host input nor a saved
-alternative decision. Migrating this co-deployed preparation API remains part of
-the parent's active-reader retirement; its lease rules stay with their current
-owner and the normal request/capture uses only the complete source.
+Native selected-task preparation passes the checked Complete Turn source as
+`work_contract` to the existing validation receiver, which resolves the
+selected Todo through `turn_host_lineage`. Historical requests carrying
+`turn_envelope` still use the retained decoder. Current preparation, Host
+input and capture use the complete source. The existing lease owner retains
+claim, refusal and recovery.
+[Native managed-session regression](../../../../tests/test_native_steward_turn_host.py)
 
 Native selected-task execution prepares its ordinary managed lease before the
 kernel delivery guard and reuses that proof during post-model validation. A

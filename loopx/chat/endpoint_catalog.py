@@ -17,35 +17,77 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from ..chat_dsh import STEWARD_SEGMENT_ENV
+from .dsh import STEWARD_SEGMENT_ENV, managed_dsh_chat_binding
 from ..control_plane.operator_provider import operator_provider_environ
-from ..control_plane.turn_driver.host_binding import (
-    MANAGED_TURN_HOST,
-    managed_executor_binding,
-)
-from ..kiro_cli_goal_mode import (
+from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
+from ..hosts.kiro_cli import (
     KIRO_CLI_CHAT_ADAPTER_KIND,
     KIRO_CLI_CHAT_AGENT_ID,
     KIRO_CLI_CHAT_DISPLAY_NAME,
 )
 
+OAR_CHAT_ADAPTER_KIND = "oar_runtime"
 
-def managed_host_capability(runtime_root: Path | None = None) -> dict[str, Any]:
+# Additional built-in OAR CLI runtimes not already surfaced by the dedicated
+# built-in rows (codex, antigravity desktop LS, claude-code, dsh).
+OAR_CHAT_RUNTIME_SPECS: tuple[dict[str, str], ...] = (
+    {"agent_id": "opencode", "runtime_id": "opencode", "display_name": "OpenCode", "executable": "opencode"},
+    {"agent_id": "pi", "runtime_id": "pi", "display_name": "Pi", "executable": "pi"},
+    {"agent_id": "kimi", "runtime_id": "kimi", "display_name": "Kimi Code", "executable": "kimi"},
+    {"agent_id": "qwen", "runtime_id": "qwen", "display_name": "Qwen Code", "executable": "qwen"},
+    {"agent_id": "devin", "runtime_id": "devin", "display_name": "Devin", "executable": "devin"},
+    {"agent_id": "factory", "runtime_id": "factory", "display_name": "Factory Droid", "executable": "droid"},
+    {"agent_id": "grok", "runtime_id": "grok", "display_name": "Grok Build", "executable": "grok"},
+    {"agent_id": "codebuddy", "runtime_id": "codebuddy", "display_name": "CodeBuddy Code", "executable": "codebuddy"},
+    {"agent_id": "qoder", "runtime_id": "qoder", "display_name": "Qoder", "executable": "qodercli"},
+    {"agent_id": "agy-cli", "runtime_id": "antigravity", "display_name": "Antigravity CLI", "executable": "agy"},
+)
+
+OAR_CHAT_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
+    spec["agent_id"]: spec for spec in OAR_CHAT_RUNTIME_SPECS
+}
+
+
+def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, Any]]:
+    """Live PATH-probed capability rows for additional built-in OAR CLI runtimes."""
+    rows: list[dict[str, Any]] = []
+    for spec in OAR_CHAT_RUNTIME_SPECS:
+        readiness = _executable_readiness(spec["executable"])
+        if not include_unavailable and readiness.get("available") is not True:
+            continue
+        # Core Chat opens these runtimes read-only. Their native tools currently
+        # have no verified read-only mode, even when the executable is installed.
+        if readiness["available"]:
+            readiness.update(available=False, unavailable_reason="oar_read_only_unavailable")
+        rows.append(
+            {
+                "agent_id": spec["agent_id"],
+                "display_name": spec["display_name"],
+                "adapter_kind": OAR_CHAT_ADAPTER_KIND,
+                "oar_runtime_id": spec["runtime_id"],
+                **readiness,
+                "streaming": True,
+                "resume": True,
+                "interrupt": True,
+                "tool_calls": True,
+                # These OAR CLI runtimes refuse per-session native permission
+                # overrides and cannot enforce a read-only native tool sandbox.
+                "trust_scope": "unrestricted_native",
+                "read_only_enforced": False,
+                "source": "builtin_oar",
+            }
+        )
+    return rows
+
+
+def managed_host_capability(runtime_root: Path | None = None, *, verify_installation: bool = False) -> dict[str, Any]:
     """Project the managed host as a chat endpoint with its own verdict.
 
-    The channel can hold this host through the segment transport, and whether it
-    can launch here is quoted from the governed Turn surface's own executor
-    readback. Streaming, steering and tool calls stay ``False`` because the
-    transport really does not offer them.
+    A machine-store credential and the selected DSH engine are the same inputs
+    the channel uses when it opens a conversation.
     """
-
-    binding = managed_executor_binding(
-        MANAGED_TURN_HOST,
-        # A credential stored from a product surface authenticates this host,
-        # so the availability verdict has to be resolved against the machine
-        # store and not only against the service environment.
-        environ=operator_provider_environ(runtime_root),
-    )
+    environ = operator_provider_environ(runtime_root)
+    binding = managed_dsh_chat_binding(environ, verify_installation=verify_installation)
     profile = binding.get("execution_profile") or {}
     return {
         "agent_id": MANAGED_TURN_HOST,
@@ -53,9 +95,9 @@ def managed_host_capability(runtime_root: Path | None = None) -> dict[str, Any]:
         "adapter_kind": "deepseek_harness_segment",
         "available": binding.get("available") is True,
         "unavailable_reason": binding.get("unavailable_reason"),
-        "streaming": False,
+        "streaming": True,
         "resume": True,
-        "interrupt": False,
+        "interrupt": True,
         "tool_calls": False,
         "trust_scope": "read_only",
         # The channel pins this for its own segments; naming it here keeps the
@@ -107,6 +149,7 @@ def builtin_chat_endpoints(
     claude_bin: str,
     kiro_cli_bin: str,
     runtime_root: Path | None = None,
+    include_unavailable_oar: bool = False,
 ) -> list[dict[str, Any]]:
     """Return the built-in endpoints, managed host included.
 
@@ -199,4 +242,5 @@ def builtin_chat_endpoints(
             "source": "builtin",
         },
         managed_host_capability(runtime_root),
+        *oar_chat_endpoints(include_unavailable=include_unavailable_oar),
     ]

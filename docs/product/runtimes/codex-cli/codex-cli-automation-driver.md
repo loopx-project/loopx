@@ -63,8 +63,7 @@ composing manual probe chains.
 | Repair/replan | Typed control state can preserve, repair, or replace the current route | Host and validation failures route to typed repair/replan; two stalls require a todo or vision delta | Expand real-host negative-path qualification |
 | Privacy | Raw host material stays outside LoopX state | Existing boundaries are strong | Preserve current boundary and add a typed result channel |
 
-This matrix is an implementation checklist, not evidence that the capabilities
-already match.
+This matrix is an implementation checklist.
 
 ## Product Shape
 
@@ -144,7 +143,7 @@ the host-neutral mechanism.
 
 ```text
 1. Resolve project, goal, registered agent, execution mode, and Codex capability.
-2. Run live quota should-run --turn-envelope with observed capabilities.
+2. Run live quota should-run with observed capabilities.
 3. Route user notification, quiet wait, repair, or delivery exactly as decided.
 4. Claim/preserve the selected todo and satisfy workspace guard.
 5. Start or resume one Codex turn with the thin task body and TurnEnvelope.

@@ -13,11 +13,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from loopx.chat_providers import (  # noqa: E402
+from loopx.chat.providers import (  # noqa: E402
     ClaudeCodeAdapter,
     DirectModelAdapter,
     _execute_read_only_tool,
 )
+from loopx.hosts.oar_client import OarSessionClient  # noqa: E402
 
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
@@ -90,9 +91,42 @@ def main() -> None:
         fake.write_text(FAKE_CLAUDE, encoding="utf-8")
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
         observed: list[tuple[str, dict[str, object]]] = []
-        claude = ClaudeCodeAdapter.start(claude_bin=str(fake), work_dir=root)
-        assert claude.capabilities()["tool_scope"] == "read_only"
-        response = claude.start_turn("告诉我下一步", lambda kind, payload: observed.append((kind, payload)))
+        answer = "已确认。请完成两项操作。\n1. 更新 MR 描述\n2. 指定 reviewer"
+        envelope = "<loopx-review-json>" + json.dumps({
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": answer,
+            "proposals": [],
+            "gate": None,
+        }) + "</loopx-review-json>"
+        client = OarSessionClient(
+            runtime_dir=root / "oar-host",
+            idle_ms=30_000,
+            allow_scripted_runtime=True,
+        )
+        opened = client.open_session(
+            {
+                "runtimeId": "scripted",
+                "cwd": str(root),
+                "permissionMode": "read_only",
+                "scriptedTurns": [{"chunks": ["已确认。请完成两项操作。\n", "1. 更新 MR 描述\n2. 指定 reviewer", envelope]}],
+            }
+        )
+        expected_native_id = str(opened["native_session_id"])
+        claude = ClaudeCodeAdapter(
+            claude_bin=str(fake),
+            work_dir=root,
+            session_id="session-fixture",
+            oar_client=client,
+            oar_runtime_id="scripted",
+        )
+        claude._oar_session_key = str(opened["session_key"])
+        try:
+            assert claude.capabilities()["tool_scope"] == "read_only"
+            response = claude.start_turn("告诉我下一步", lambda kind, payload: observed.append((kind, payload)))
+        finally:
+            claude.close_session()
+            client.shutdown()
+            client.close_transport()
         assert response["message"].startswith("已确认"), response
         assert any(kind == "answer.delta" for kind, _ in observed), observed
         visible = "".join(
@@ -103,7 +137,7 @@ def main() -> None:
         assert visible.strip() == response["message"], observed
         assert "<loopx-review-json>" not in visible, visible
         assert not any(kind == "assistant.delta" for kind, _ in observed), observed
-        assert claude.upstream_thread_id == "11111111-1111-4111-8111-111111111111"
+        assert claude.upstream_thread_id == expected_native_id
 
         for provider, expected in (("anthropic", "Anthropic 管家回答。"), ("openai", "OpenAI 管家回答。")):
             adapter = FakeDirectAdapter(

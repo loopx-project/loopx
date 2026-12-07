@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 import threading
+from types import SimpleNamespace
 import urllib.request
 from pathlib import Path
 
@@ -46,9 +48,6 @@ from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.turn_driver import host_binding
-from loopx.control_plane.turn_driver.host_binding import (
-    RUNTIME_PROBE_SCOPE_INTERPRETER,
-)
 from loopx.extensions.lark.cli_resolution import LarkCliResolution
 
 
@@ -162,15 +161,25 @@ def test_the_operator_credential_authenticates_without_selecting_the_executor():
     assert "fixture" not in json.dumps(with_credential)
 
 
-def test_selecting_the_managed_host_runs_the_managed_execution_profile(monkeypatch):
+def test_selecting_the_managed_host_runs_the_managed_execution_profile(tmp_path, monkeypatch):
     """Selection, not discovery, is what puts the channel on the managed host."""
 
+    dsh_bin = tmp_path / "dsh"
+    dsh_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dsh_bin.chmod(0o700)
     monkeypatch.setattr(
-        host_binding, "dsh_runtime_importable", lambda *args, **kwargs: True
+        "loopx.chat.dsh.default_oar_client",
+        lambda: SimpleNamespace(
+            probe_runtime=lambda runtime_id, executable_path=None: {
+                "runtime_id": runtime_id,
+                "available": True,
+                "executable_path": executable_path,
+            }
+        ),
     )
 
     selected = manager_channel_binding(
-        {"LOOPX_MANAGER_ENDPOINT": "dsh", "DEEPSEEK_API_KEY": "fixture"}
+        {"LOOPX_MANAGER_ENDPOINT": "dsh", "DEEPSEEK_API_KEY": "fixture", "OAR_DSH_BIN": str(dsh_bin)}
     )
 
     assert selected["executor_endpoint"] == MANAGER_ENDPOINT_MANAGED == "dsh"
@@ -693,10 +702,21 @@ def _managed_endpoint_failure(tmp_path, monkeypatch, *, runtime_installed):
     probe is pinned here instead of being read from the environment.
     """
 
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
+    dsh_bin = tmp_path / "dsh"
+    if runtime_installed:
+        dsh_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        dsh_bin.chmod(0o700)
+    monkeypatch.setenv("OAR_DSH_BIN", str(dsh_bin))
     monkeypatch.setattr(
-        host_binding,
-        "dsh_runtime_importable",
-        lambda *args, **kwargs: runtime_installed,
+        "loopx.chat.dsh.default_oar_client",
+        lambda: SimpleNamespace(
+            probe_runtime=lambda runtime_id, executable_path=None: {
+                "runtime_id": runtime_id,
+                "available": bool(runtime_installed),
+                "executable_path": executable_path,
+            }
+        ),
     )
     runtime = ChatRuntimeController(
         store=ChatSessionStore(tmp_path / "store"), codex_bin="fixture-codex"
@@ -729,6 +749,61 @@ def test_a_managed_host_without_a_credential_raises_the_credential_gate(
     assert "DEEPSEEK_API_KEY" in error.gate["next_action"]
 
 
+@pytest.mark.parametrize("version", ["0.2.1-rc.6", "0.2.1-rc.4", None], ids=["supported", "outdated", "missing"])
+def test_managed_dsh_chat_and_steward_check_the_selected_native_runtime(tmp_path, monkeypatch, version):
+    from loopx.chat import dsh
+    from loopx.hosts.oar_client import OarSessionClient
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
+    monkeypatch.setenv("LOOPX_MANAGER_ENDPOINT", "dsh")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture")
+    executable = tmp_path / "dsh"
+    if version:
+        executable = write_python_host_fixture(executable, f"""#!{sys.executable}
+import sys
+if sys.argv[1:] == ["--help"]:
+    print("Usage: dsh")
+elif sys.argv[1:] == ["--version"]:
+    print({version!r})
+else:
+    raise SystemExit(9)
+""")
+    monkeypatch.setenv("OAR_DSH_BIN", str(executable))
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda *_: pytest.fail("queried legacy SDK"))
+    client = OarSessionClient(runtime_dir=tmp_path / "oar")
+    monkeypatch.setattr(dsh, "default_oar_client", lambda: client)
+    controller = ChatRuntimeController(store=ChatSessionStore(tmp_path / "store"), codex_bin="unused", claude_bin=sys.executable)
+    session_args = dict(goal_id="fixture-goal", agent_id="dsh", work_dir=tmp_path, objective="fixture", mode="new")
+    try:
+        with monkeypatch.context() as passive:
+            passive.setattr(dsh, "default_oar_client", lambda: pytest.fail("launched unrelated OAR host"))
+            row = next(item for item in controller.capabilities() if item["agent_id"] == "dsh")
+            assert row["available"] is bool(version)
+            assert row["streaming"] is row["interrupt"] is True
+            assert controller.inspect_agent_model_options("claude-code", work_dir=tmp_path)["supported"]
+            passive.delenv("DEEPSEEK_API_KEY")
+            assert manager_channel_binding()["unavailable_reason"] == "operator_credential_unconfigured"
+
+        binding = manager_channel_binding()
+        assert binding["runtime_probe"]["scope"] == ("oar_runtime" if version else "oar_executable")
+        if version == "0.2.1-rc.6":
+            assert binding["available"] is True
+            session, _ = controller.open_session(**session_args)
+            assert controller.adapters[session["session_id"]].capabilities()["streaming"]
+        else:
+            assert binding["available"] is False
+            assert binding["unavailable_reason"] == "oar_dsh_runtime_unavailable"
+            with pytest.raises(CodexChatAgentError) as error:
+                controller.open_session(**session_args)
+            assert "OAR_DSH_BIN" in error.value.gate["next_action"]
+        assert client.list_sessions()["active_sessions"] == 0
+    finally:
+        controller.close()
+        client.shutdown()
+        client.close_transport()
+
+
 def test_missing_runtime_gate_identifies_the_service_environment(
     tmp_path, monkeypatch
 ):
@@ -741,10 +816,10 @@ def test_missing_runtime_gate_identifies_the_service_environment(
 
     assert error.error_code == "agent_endpoint_unavailable"
     assert error.gate["kind"] == "host_tool_gate"
-    assert "service interpreter" in error.gate["next_action"]
+    assert "service environment" in error.gate["next_action"]
     assert "loopx doctor" in error.gate["next_action"]
-    assert "python.executable" in error.gate["next_action"]
-    assert "same environment" in error.gate["next_action"]
+    assert "OAR_DSH_BIN" in error.gate["next_action"]
+    assert "OAR host" in error.gate["next_action"]
 
 
 def test_unknown_endpoint_keeps_the_untyped_lookup_error(tmp_path):
@@ -803,15 +878,25 @@ def test_the_channel_quotes_the_session_mode_instead_of_deriving_it():
     assert binding["session_status"] == "busy"
 
 
-def test_a_channel_without_a_session_reads_as_unbound(monkeypatch):
+def test_a_channel_without_a_session_reads_as_unbound(tmp_path, monkeypatch):
     """A ready managed endpoint is not evidence that the channel is bound."""
 
+    dsh_bin = tmp_path / "dsh"
+    dsh_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dsh_bin.chmod(0o700)
     monkeypatch.setattr(
-        host_binding, "dsh_runtime_importable", lambda *args, **kwargs: True
+        "loopx.chat.dsh.default_oar_client",
+        lambda: SimpleNamespace(
+            probe_runtime=lambda runtime_id, executable_path=None: {
+                "runtime_id": runtime_id,
+                "available": True,
+                "executable_path": executable_path,
+            }
+        ),
     )
 
     binding = manager_channel_binding(
-        {"LOOPX_MANAGER_ENDPOINT": "dsh", "DEEPSEEK_API_KEY": "fixture"}
+        {"LOOPX_MANAGER_ENDPOINT": "dsh", "DEEPSEEK_API_KEY": "fixture", "OAR_DSH_BIN": str(dsh_bin)}
     )
 
     assert binding["available"] is True
@@ -830,8 +915,8 @@ def test_a_channel_without_a_session_reads_as_unbound(monkeypatch):
     )
     assert binding["session_status"] is None
     # The channel quotes the governed Turn surface's probe scope, so a surface
-    # showing `dsh_runtime_unavailable` can say which environment answered.
-    assert binding["runtime_probe"]["scope"] == RUNTIME_PROBE_SCOPE_INTERPRETER
+    # showing `oar_dsh_runtime_unavailable` can say which environment answered.
+    assert binding["runtime_probe"]["scope"] == "oar_runtime"
     assert binding["runtime_probe"]["available"] is True
 
 
@@ -1018,7 +1103,7 @@ def test_every_production_steward_caller_passes_the_machine_defaults() -> None:
     assert len(call_sites) >= 14, call_sites
     assert {path for path, _line, _name, _ok in call_sites} >= {
         "loopx/chat_manager.py",
-        "loopx/chat_manager_context.py",
+        "loopx/chat/manager_context.py",
         "loopx/chat_runtime.py",
         "loopx/extensions/lark/manager_routing.py",
     }

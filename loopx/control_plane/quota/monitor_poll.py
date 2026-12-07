@@ -1,22 +1,14 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 
 from ...agent_registry import registered_agent_ids_from_registry
-from ...turn_identity import normalize_turn_instance_id
 from ..agents.capability_gate import runtime_capabilities_for_cli_projection
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..runtime.time import now_local_iso
-from ..scheduler.monitor_poll_writeback import (
-    resolve_monitor_todo_item,
-    write_monitor_poll_todo_state,
-)
-from ..scheduler.monitor_todo import monitor_todo_is_due
 from ..todos.authoring_scope import plan_todo_authoring_scope
 from ..todos.contract import (
     TODO_TASK_CLASS_MONITOR,
@@ -30,15 +22,36 @@ from ..todos.external_wait_contract import (
 from ..todos.todo_semantics import todo_item_task_class
 from .accounting_admission import quota_accounting_admission
 from .decision_summary import compact_quota_decision, quota_decision_agent_id
+from .monitor_poll_lease_transport import (
+    Payload as Payload,
+    PayloadView as PayloadView,
+    QUOTA_MONITOR_POLL_CLASSIFICATION as QUOTA_MONITOR_POLL_CLASSIFICATION,
+    QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA as QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+    _clean_text as _clean_text,
+    _find_monitor_poll_turn as _find_monitor_poll_turn,
+    _index_digest as _index_digest,
+    _list_items as _list_items,
+    _mapping as _mapping,
+    _monitor_poll_effect_id as _monitor_poll_effect_id,
+    _monitor_poll_receipt_path as _monitor_poll_receipt_path,
+    _normalized_poll_targets as _normalized_poll_targets,
+    _observation_packet as _observation_packet,
+    _opt_int as _opt_int,
+    _opt_str as _opt_str,
+    _persisted_monitor_effect_id as _persisted_monitor_effect_id,
+    _prepend_unique_run as _prepend_unique_run,
+    _provider_writeback as _provider_writeback,
+    _reload_status_after_monitor_writeback as _reload_status_after_monitor_writeback,
+    _request as _request,
+    _status_with_monitor_poll as _status_with_monitor_poll,
+    _str_list as _str_list,
+    current_monitor_lease_proof,
+    find_quota_monitor_poll_turn as find_quota_monitor_poll_turn,
+    resolve_due_monitor_candidate as resolve_due_monitor_candidate,
+    resolve_monitor_poll_target as resolve_monitor_poll_target,
+)
 from .spend_sources import DEFAULT_SLOT_SPEND_SOURCE
 
-Payload = dict[str, object]
-PayloadView = Mapping[str, object]
-
-QUOTA_MONITOR_POLL_CLASSIFICATION = "quota_monitor_poll"
-QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA = (
-    "loopx_quota_monitor_poll_commit_request_v0"
-)
 QUOTA_MONITOR_POLL_COMMIT_RESULT_SCHEMA = (
     "loopx_quota_monitor_poll_commit_result_v0"
 )
@@ -48,48 +61,6 @@ class _NativeMonitorPollRejected(ValueError):
     def __init__(self, message: str, *, diagnostic_code: str) -> None:
         super().__init__(message)
         self.diagnostic_code = diagnostic_code
-
-
-def _now_local() -> str:
-    return now_local_iso()
-
-
-def _mapping(value: object) -> Payload:
-    return {str(key): entry for key, entry in value.items()} if isinstance(value, Mapping) else {}
-
-
-def _clean_text(value: object) -> str | None:
-    return str(value or "").strip() or None
-
-
-def _opt_str(value: object) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _opt_int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _str_list(value: object) -> list[str]:
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return [str(item) for item in value]
-    return []
-
-
-def _list_items(value: object) -> list[object]:
-    return list(value) if isinstance(value, list) else []
-
-
-def _normalized_poll_targets(
-    *, todo_id: str | None, target_key: str | None,
-    result_hash: str | None, turn_instance_id: str | None,
-) -> tuple[str | None, str | None, str | None, str | None]:
-    return (
-        normalize_todo_id(todo_id) if todo_id else None,
-        _clean_text(target_key),
-        _clean_text(result_hash),
-        normalize_turn_instance_id(turn_instance_id),
-    )
 
 
 def _monitor_candidate(value: object) -> Payload | None:
@@ -144,102 +115,6 @@ def _vision_wait_state(before: PayloadView) -> Payload:
     )
 
 
-def resolve_due_monitor_candidate(
-    *,
-    registry_path: Path | None,
-    runtime_root: Path | None,
-    goal_id: str,
-    todo_id: str | None,
-    target_key: str | None,
-) -> Payload:
-    if registry_path is None or not (todo_id or target_key):
-        return {}
-    try:
-        item = resolve_monitor_todo_item(
-            registry_path=registry_path,
-            goal_id=goal_id,
-            runtime_root=runtime_root,
-            todo_id=todo_id,
-            target_key=target_key,
-        )
-    except ValueError:
-        return {}
-    resume_when = normalize_todo_resume_when(item.get("resume_when"))
-    if resume_when and item.get("resume_ready") is None:
-        from ..todos.list_readback import list_goal_todos
-
-        # Target selection returns the stored Todo, where readiness may not be
-        # materialized. Read the canonical evaluation for that same target.
-        selected_id = normalize_todo_id(item.get("todo_id"))
-        if selected_id is None:
-            return {}
-        evaluated = list_goal_todos(
-            registry_path=registry_path,
-            goal_id=goal_id,
-            role="agent",
-            todo_id=selected_id,
-            runtime_root_arg=str(runtime_root) if runtime_root else None,
-        ).get("todo")
-        if (
-            not isinstance(evaluated, dict)
-            or evaluated.get("todo_id") != selected_id
-            or evaluated.get("target_key") != item.get("target_key")
-            or evaluated.get("archive_state") == "archive"
-            or normalize_todo_resume_when(evaluated.get("resume_when")) != resume_when
-        ):
-            return {}
-        item = evaluated
-    if not monitor_todo_is_due(item):
-        return {}
-    return {
-        "due": True,
-        "todo_id": normalize_todo_id(item.get("todo_id")),
-        "target_key": _clean_text(item.get("target_key")),
-        "task_class": todo_item_task_class(item),
-        "claimed_by": normalize_todo_claimed_by(item.get("claimed_by")),
-    }
-
-
-def _monitor_poll_receipt_path(runtime_root: Path, goal_id: str, effect_id: str) -> Path:
-    return (runtime_root / "goals" / goal_id / "runs" / ".transactions" /
-            "quota-monitor-poll" / f"{hashlib.sha256(effect_id.encode()).hexdigest()[:24]}.json")
-
-
-def resolve_monitor_poll_target(
-    *, registry_path: Path | None, runtime_root: Path | None, goal_id: str,
-    target_key: str | None, before: PayloadView, turn_instance_id: str | None,
-    execute: bool, goal_ref: PayloadView | None,
-) -> tuple[str | None, str | None]:
-    due = resolve_due_monitor_candidate(registry_path=registry_path, runtime_root=runtime_root,
-        goal_id=goal_id, todo_id=None, target_key=target_key)
-    if due:
-        return normalize_todo_id(due["todo_id"]), None
-    if not execute or runtime_root is None or not turn_instance_id or not target_key or registry_path is None:
-        return None, None
-    try:
-        item = resolve_monitor_todo_item(registry_path=registry_path, runtime_root=runtime_root,
-            goal_id=goal_id, target_key=target_key)
-    except ValueError:
-        return None, None
-    todo_id = normalize_todo_id(item.get("todo_id"))
-    agent_id = quota_decision_agent_id(_mapping(before))
-    normalized_turn_id = normalize_turn_instance_id(turn_instance_id)
-    effect_id = _monitor_poll_effect_id(runtime_root=runtime_root, goal_id=goal_id,
-        agent_id=agent_id, turn_instance_id=normalized_turn_id,
-        todo_id=todo_id, target_key=target_key, goal_ref=goal_ref)
-    expected_effect = f"quota-monitor-poll:{goal_id}:{agent_id}:{normalized_turn_id}:todo:{todo_id}"
-    if effect_id != expected_effect:
-        # Historical target/turn-only effects can have a null Todo on the wire.
-        # The provider's resolved Todo cannot rewrite their frozen fingerprint.
-        return None, None
-    # Existence is only a transport route to the original operation. TypeScript
-    # validates scope, fingerprint and frozen admission before replay/recovery.
-    # Without that operation, retain current due admission and the original wire.
-    if _monitor_poll_receipt_path(runtime_root, goal_id, effect_id).exists():
-        return todo_id, effect_id
-    return None, None
-
-
 def _runtime_capabilities(before: PayloadView) -> list[str] | None:
     values = _mapping(before.get("agent_identity")).get("runtime_available_capabilities")
     return runtime_capabilities_for_cli_projection(values) if isinstance(values, list) else None
@@ -254,6 +129,7 @@ def _decision_packet(
     registry_path: Path | None = None,
     runtime_root: Path | None = None,
     authorized_due_monitor_poll: bool | None = None,
+    todo_id_explicit: bool = False,
 ) -> Payload:
     before_dict = _mapping(before)
     agent_id = quota_decision_agent_id(before_dict)
@@ -266,6 +142,8 @@ def _decision_packet(
         todo_id=todo_id,
         target_key=target_key,
     )
+    if registry_due:
+        registry_due["todo_id_explicit"] = todo_id_explicit and todo_id is not None
     if authorized_due_monitor_poll is False:
         due_candidates = []
         registry_due = {}
@@ -312,71 +190,6 @@ def _decision_packet(
     }
 
 
-def _observation_packet(
-    *,
-    before: PayloadView,
-    reason_summary: str | None,
-    todo_id: str | None,
-    target_key: str | None,
-    result_hash: str | None,
-    material_change: bool,
-    material_change_scope: str | None,
-    agent_id: str | None = None,
-    settlement_todo_id: str | None = None,
-    cadence: str | None = None,
-    next_due_at: str | None = None,
-    next_agent_todo: str | None = None,
-    next_action_kind: str | None = None,
-    next_task_repository: str | None = None,
-    next_required_capabilities: Sequence[str] | None = None,
-    next_continuation_policy: str | None = None,
-    next_target_key: str | None = None,
-    next_user_todo: str | None = None,
-    next_user_task_class: str | None = None,
-    next_claimed_by: str | None = None,
-    next_agent_priority: str | None = None,
-    next_user_priority: str | None = None,
-    task_lease_idempotency_key: str | None = None,
-    task_lease_expected_version: int | None = None,
-) -> Payload:
-    proof = ({"idempotency_key": task_lease_idempotency_key,
-              "expected_version": task_lease_expected_version}
-             if task_lease_idempotency_key is not None or task_lease_expected_version is not None else None)
-    return {
-        **({"lease_proof": proof} if proof is not None else {}),
-        "actor_agent_id": normalize_todo_claimed_by(agent_id)
-        or quota_decision_agent_id(_mapping(before)),
-        "settlement_todo_id": settlement_todo_id,
-        "reason_summary": reason_summary,
-        "todo_id": todo_id,
-        "target_key": target_key,
-        "result_hash": result_hash,
-        "material_change": material_change,
-        **({"material_change_scope": material_change_scope} if material_change_scope is not None else {}),
-        "cadence": cadence,
-        "next_due_at": next_due_at,
-        "next_agent_todo": next_agent_todo,
-        "next_action_kind": next_action_kind,
-        "next_task_repository": next_task_repository,
-        "next_required_capabilities": list(next_required_capabilities or []),
-        "next_continuation_policy": next_continuation_policy,
-        "next_target_key": next_target_key,
-        "next_user_todo": next_user_todo,
-        "next_user_task_class": next_user_task_class,
-        "next_claimed_by": next_claimed_by,
-        **({"next_agent_priority": next_agent_priority} if next_agent_priority is not None else {}),
-        **({"next_user_priority": next_user_priority} if next_user_priority is not None else {}),
-    }
-
-
-def _index_digest(index_path: Path) -> str | None:
-    try:
-        content = index_path.read_bytes()
-    except FileNotFoundError:
-        return None
-    return f"sha256:{hashlib.sha256(content).hexdigest()}"
-
-
 def _native_result(request: PayloadView) -> Payload:
     try:
         result = effect_runtime_result("quota.monitor_poll.commit", request)
@@ -392,47 +205,6 @@ def _native_result(request: PayloadView) -> Payload:
     ):
         raise RuntimeError("TypeScript quota monitor-poll result shape mismatch")
     return _mapping(result)
-
-
-def _request(
-    *,
-    phase: str,
-    effect_id: str,
-    runtime_root: Path | None,
-    goal_id: str,
-    source: str,
-    generated_at: str,
-    execute: bool,
-    expected_index_digest: str | None,
-    turn_instance_id: str | None,
-    decision: Payload,
-    observation: Payload,
-    provider_receipt: PayloadView | None = None,
-    status_reload_warning: PayloadView | None = None,
-    goal_ref: PayloadView | None = None,
-    source_admission: PayloadView | None = None,
-) -> Payload:
-    return {
-        "schema_version": ("loopx_quota_monitor_poll_commit_request_v1" if observation.get("lease_proof") is not None
-                           else QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA),
-        "phase": phase,
-        "effect_id": effect_id,
-        "runtime_root": str(runtime_root) if runtime_root is not None else None,
-        "goal_id": goal_id,
-        "source": source,
-        "generated_at": generated_at,
-        "execute": execute,
-        "expected_index_digest": expected_index_digest,
-        "turn_instance_id": turn_instance_id,
-        "decision": decision,
-        "observation": observation,
-        "provider_receipt": _mapping(provider_receipt) if provider_receipt is not None else None,
-        "status_reload_warning": (
-            _mapping(status_reload_warning) if status_reload_warning is not None else None
-        ),
-        **({"goal_ref": _mapping(goal_ref)} if goal_ref is not None else {}),
-        **({"source_admission": _mapping(source_admission)} if source_admission is not None else {}),
-    }
 
 
 def build_quota_monitor_poll_event(
@@ -477,7 +249,7 @@ def build_quota_monitor_poll_event(
             runtime_root=None,
             goal_id=goal_id,
             source=source,
-            generated_at=generated_at or _now_local(),
+            generated_at=generated_at or now_local_iso(),
             execute=False,
             expected_index_digest=None,
             turn_instance_id=normalized_turn_id,
@@ -489,178 +261,6 @@ def build_quota_monitor_poll_event(
     if not isinstance(record, Mapping):
         raise TypeError("TypeScript quota monitor-poll preview omitted its record")
     return _mapping(record)
-
-
-def _find_monitor_poll_turn(
-    index_path: Path,
-    *,
-    goal_id: str,
-    agent_id: str | None,
-    turn_instance_id: str,
-    todo_id: str | None = None,
-    target_key: str | None = None,
-    goal_ref: PayloadView | None = None,
-) -> Payload | None:
-    normalized_todo_id = normalize_todo_id(todo_id) if todo_id else None
-    normalized_target_key = _clean_text(target_key)
-    expected_goal_ref = _mapping(goal_ref) if goal_ref is not None else None
-    try:
-        lines = index_path.read_text(encoding="utf-8").split("\n")
-    except OSError:
-        return None
-    for line in reversed(lines):
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(row, dict):
-            continue
-        if (
-            row.get("classification") == QUOTA_MONITOR_POLL_CLASSIFICATION
-            and str(row.get("goal_id") or "") == goal_id
-            and str(row.get("agent_id") or "") == agent_id
-            and str(row.get("turn_instance_id") or "") == turn_instance_id
-            and (
-                row.get("goal_ref") == expected_goal_ref
-                if expected_goal_ref is not None
-                else "goal_ref" not in row
-            )
-            and (
-                normalized_todo_id is None
-                or normalize_todo_id(row.get("todo_id")) == normalized_todo_id
-            )
-            and (
-                normalized_target_key is None
-                or _clean_text(row.get("target_key")) == normalized_target_key
-            )
-        ):
-            return _mapping(row)
-    return None
-
-
-def find_quota_monitor_poll_turn(
-    runtime_root: Path,
-    *,
-    goal_id: str,
-    agent_id: str | None,
-    turn_instance_id: str,
-    todo_id: str | None = None,
-    target_key: str | None = None,
-    goal_ref: PayloadView | None = None,
-) -> Payload | None:
-    """Return the latest matching monitor observation for one heartbeat turn."""
-
-    normalized_turn_id = normalize_turn_instance_id(turn_instance_id)
-    if not normalized_turn_id:
-        return None
-    return _find_monitor_poll_turn(
-        runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
-        goal_id=goal_id,
-        agent_id=agent_id,
-        turn_instance_id=normalized_turn_id,
-        todo_id=todo_id,
-        target_key=target_key,
-        goal_ref=goal_ref,
-    )
-
-
-def _persisted_monitor_effect_id(record: PayloadView | None) -> str | None:
-    if not isinstance(record, Mapping):
-        return None
-    metadata = record.get("quota_monitor_poll_commit")
-    if not isinstance(metadata, Mapping):
-        return None
-    return _clean_text(metadata.get("effect_id"))
-
-
-def _monitor_poll_effect_id(
-    *,
-    runtime_root: Path,
-    goal_id: str,
-    agent_id: str | None,
-    turn_instance_id: str | None,
-    todo_id: str | None,
-    target_key: str | None,
-    goal_ref: PayloadView | None,
-) -> str:
-    if not turn_instance_id:
-        return f"quota-monitor-poll:{goal_id}:{uuid.uuid4().hex}"
-
-    # Reuse a shipped turn-only receipt for an exact monitor identity. This
-    # preserves crash recovery across upgrades while allowing later monitors
-    # in the same settlement Turn to receive their own effect identity.
-    existing = find_quota_monitor_poll_turn(
-        runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        turn_instance_id=turn_instance_id,
-        todo_id=todo_id,
-        target_key=None if todo_id else target_key,
-        goal_ref=goal_ref,
-    )
-    existing_effect_id = _persisted_monitor_effect_id(existing)
-    if existing_effect_id:
-        return existing_effect_id
-
-    base = f"quota-monitor-poll:{goal_id}:{agent_id}:{turn_instance_id}"
-    if todo_id:
-        return f"{base}:todo:{todo_id}"
-    if target_key:
-        target_digest = hashlib.sha256(target_key.encode("utf-8")).hexdigest()
-        return f"{base}:target:sha256:{target_digest}"
-    return base
-
-
-def _prepend_unique_run(target: Payload, key: str, record: Payload) -> None:
-    entries = target.get(key)
-    items = entries if isinstance(entries, list) else []
-    if record not in items:
-        target[key] = [record, *items]
-
-
-def _status_with_monitor_poll(
-    status_payload: PayloadView,
-    *,
-    goal_id: str,
-    index_record: Payload,
-) -> Payload:
-    after_status = deepcopy(_mapping(status_payload))
-    run_history = _mapping(after_status.get("run_history"))
-    for goal in _list_items(run_history.get("goals")):
-        if isinstance(goal, dict) and str(goal.get("id") or "") == goal_id:
-            _prepend_unique_run(goal, "latest_runs", index_record)
-            _prepend_unique_run(goal, "runs", index_record)
-    _prepend_unique_run(run_history, "recent_runs", index_record)
-    after_status["run_history"] = run_history
-    return after_status
-
-
-def _reload_status_after_monitor_writeback(
-    status_payload: PayloadView,
-    *,
-    status_reloader: Callable[[], PayloadView] | None,
-) -> tuple[Payload, Payload | None]:
-    if status_reloader is None:
-        return deepcopy(_mapping(status_payload)), None
-    try:
-        reloaded = status_reloader()
-        if not isinstance(reloaded, dict):
-            raise TypeError("status reloader must return a dictionary")
-    except Exception as exc:  # noqa: BLE001
-        return deepcopy(_mapping(status_payload)), {
-            "schema_version": "monitor_poll_status_reload_warning_v0",
-            "reason": (
-                "monitor todo writeback persisted, but a fresh status "
-                "projection could not be collected"
-            ),
-            "error_type": type(exc).__name__,
-            "persisted_writeback": True,
-            "after_projection_fresh": False,
-            "recommended_action": (
-                "rerun quota should-run to select the persisted successor"
-            ),
-        }
-    return _mapping(reloaded), None
 
 
 def _monitor_poll_failure(
@@ -751,60 +351,13 @@ def _monitor_advancement_authoring_fields(
     }
 
 
-def _provider_writeback(
-    plan: PayloadView,
-    *,
-    registry_path: Path,
-    runtime_root: Path,
-    available_capabilities: list[str] | None = None,
-) -> Payload:
-    lease_proof = _mapping(plan.get("lease_proof"))
-    result = write_monitor_poll_todo_state(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=str(plan.get("goal_id") or ""),
-        generated_at=str(plan.get("generated_at") or ""),
-        execute=plan.get("execute") is True,
-        monitor_effect_id=str(plan.get("monitor_effect_id") or "") or None,
-        todo_id=_opt_str(plan.get("todo_id")),
-        target_key=_opt_str(plan.get("target_key")),
-        result_hash=_opt_str(plan.get("result_hash")),
-        material_change=plan.get("material_change") is True,
-        material_change_scope=_opt_str(plan.get("material_change_scope")),
-        cadence=_opt_str(plan.get("cadence")),
-        next_due_at=_opt_str(plan.get("next_due_at")),
-        reason_summary=_opt_str(plan.get("reason_summary")),
-        next_agent_todo=_opt_str(plan.get("next_agent_todo")),
-        next_action_kind=_opt_str(plan.get("next_action_kind")),
-        next_task_repository=_opt_str(plan.get("next_task_repository")),
-        next_required_capabilities=_str_list(plan.get("next_required_capabilities")),
-        next_continuation_policy=_opt_str(plan.get("next_continuation_policy")),
-        next_target_key=_opt_str(plan.get("next_target_key")),
-        next_user_todo=_opt_str(plan.get("next_user_todo")),
-        next_user_task_class=_opt_str(plan.get("next_user_task_class")),
-        next_claimed_by=_opt_str(plan.get("next_claimed_by")),
-        next_agent_priority=_opt_str(plan.get("next_agent_priority")),
-        next_user_priority=_opt_str(plan.get("next_user_priority")),
-        agent_id=_opt_str(plan.get("agent_id")),
-        task_lease_idempotency_key=_opt_str(lease_proof.get("idempotency_key")),
-        task_lease_expected_version=_opt_int(lease_proof.get("expected_version")),
-        gate_scope_guard=plan.get("gate_scope_guard") is True,
-        available_capabilities=available_capabilities,
-        admitted_resume_when=_opt_str(plan.get("admitted_resume_when")),
-        legacy_batch_version=_opt_int(plan.get("legacy_batch_version")),
-    )
-    if not isinstance(result, dict):
-        raise TypeError("monitor Todo provider returned no writeback receipt")
-    return _mapping(result)
-
-
 def record_quota_monitor_poll_for_decision(
     before: PayloadView,
     status_payload: PayloadView,
     *,
     goal_id: str,
     after_decision: Callable[[Payload], PayloadView],
-    render_markdown: Callable[[Payload], str],
+    render_markdown: Callable[[Payload], str] | None = None,  # Retained for existing callers.
     registry_path: Path | None = None,
     execute: bool = False,
     source: str = DEFAULT_SLOT_SPEND_SOURCE,
@@ -838,8 +391,8 @@ def record_quota_monitor_poll_for_decision(
     status_reloader: Callable[[], PayloadView] | None = None,
     goal_ref: PayloadView | None = None,
     recovery_effect_id: str | None = None,
+    todo_id_explicit: bool = True,
 ) -> Payload:
-    del render_markdown
     safe_todo_id, safe_target_key, safe_result_hash, normalized_turn_id = _normalized_poll_targets(
         todo_id=todo_id, target_key=target_key, result_hash=result_hash,
         turn_instance_id=turn_instance_id,
@@ -860,8 +413,6 @@ def record_quota_monitor_poll_for_decision(
         goal_ref=goal_ref,
     )
     if use_current_task_lease:
-        from .monitor_poll_lease_transport import current_monitor_lease_proof
-
         if not safe_todo_id or not normalized_turn_id or not decision_agent_id:
             raise ValueError("current task lease transport requires exact Turn, Todo, and agent identity")
         task_lease_idempotency_key, task_lease_expected_version = current_monitor_lease_proof(
@@ -896,6 +447,7 @@ def record_quota_monitor_poll_for_decision(
         target_key=safe_target_key,
         registry_path=registry_path,
         runtime_root=runtime_root,
+        todo_id_explicit=todo_id_explicit,
     )
     if auxiliary_settlement_todo is not None:
         decision["auxiliary_settlement_todo"] = {
@@ -928,7 +480,7 @@ def record_quota_monitor_poll_for_decision(
         task_lease_idempotency_key=task_lease_idempotency_key,
         task_lease_expected_version=task_lease_expected_version,
     )
-    generated_at = _now_local()
+    generated_at = now_local_iso()
 
     def failure(reason: str, *, include_capability_retry: bool = False) -> Payload:
         payload = _monitor_poll_failure(

@@ -7,14 +7,33 @@ existing TS owner still owns episode eligibility, analysis identity and judgment
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import wraps
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+from typing import ParamSpec, TypeVar
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...file_lock import exclusive_file_lock
 from .trajectory_assessment import _digest, _write, execute, read_job, request_cancel
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _scoped_effect_runtime(func: Callable[_P, _R]) -> Callable[_P, _R]:
+    @wraps(func)
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with effect_runtime_request_scope():
+            return func(*args, **kwargs)
+
+    return wrapped
 
 DEFAULT_CONFIG = {"model": "gpt-6.1-sol", "effort": "max", "service_tier": "fast", "output_schema_revision": 2, "research_synthesis": True,
                   "research_synthesis_revision": 2}
@@ -72,15 +91,27 @@ def _prepared(record: dict, output_language: str | None = None) -> dict:
     )
 
 
-def _verify_sources(record: dict) -> None:
+def _verify_sources(
+    record: dict,
+    *,
+    staged_sources: dict[str, bytes] | None = None,
+) -> None:
     # One byte observation per declared artifact in this verification only.
     # Check every digest/excerpt; later calls still read and verify fresh bytes.
+    staged_sources = staged_sources or {}
     artifacts: dict[str, list[dict]] = {}
     for source in record["input"]["sources"]:
         artifacts.setdefault(source["artifact"], []).append(source)
     for artifact, sources in artifacts.items():
-        path = _source_path(Path(record["source_root"]), artifact)
-        data = path.read_bytes()
+        if artifact in staged_sources:
+            relative = PurePosixPath(artifact)
+            if relative.is_absolute() or ".." in relative.parts or "\\" in artifact:
+                raise PackUnavailable("invalid_source_path")
+            Path(record["source_root"]).resolve(strict=True)
+            data = staged_sources[artifact]
+        else:
+            path = _source_path(Path(record["source_root"]), artifact)
+            data = path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         lines = None
         for source in sources:
@@ -157,7 +188,7 @@ def _usage_event(line_number: int, event: dict) -> dict | None:
     elif event.get("type") == "token_usage_record":
         payload = _request_usage_record(payload)
     elif event.get("type") == "loopx_input_token_attribution":
-        # Optional host measurement, not a tokenizer or prose classifier.
+        # Optional host measurement.
         # Preserve only binding/counts; raw prompts and packet text stay private.
         payload = {
             key: payload[key] if isinstance(payload[key], str) else None
@@ -309,6 +340,25 @@ def _captured_view(record: dict, field: str) -> dict | None:
     }
 
 
+def _native_outcome_samples(record: dict, capture: dict) -> list | None:
+    """Read the same frozen bytes without extending persisted pack identity."""
+    try:
+        artifact = _source_path(Path(record["source_root"]), capture["artifact"])
+        raw = artifact.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != capture["artifact_sha256"]:
+            return None
+        prepared = effect_runtime_result("benchmark.trajectory.prepare", {
+            "input": record["input"], "config": record["config"],
+            "native_outcomes": json.loads(raw), "include_native_outcome_samples": True,
+        })
+        if prepared.get("native_outcomes") == capture["projection"]:
+            return prepared.get("native_outcome_samples")
+    except (OSError, ValueError, RuntimeError, EffectRuntimeRejected):
+        # Optional readback must not make the frozen summary unavailable.
+        return None
+    return None
+
+
 def _index(owner: Path) -> dict:
     path = owner / "packs.json"
     if not path.exists():
@@ -377,6 +427,7 @@ def _summary(record: dict, reason: str | None, prepared: dict | None = None) -> 
     }
 
 
+@_scoped_effect_runtime
 def register_pack(
     *,
     runtime_root: Path,
@@ -391,6 +442,8 @@ def register_pack(
     include_tool_context: bool = False,
     loopx_input_json: str | None = None,
     native_outcomes_json: str | None = None,
+    loopx_human_attention_start: str | None = None,
+    loopx_human_attention_end: str | None = None,
     base_pack_id: str | None = None,
     case_study_json: Path | None = None,
     select_default: bool = True,
@@ -398,10 +451,29 @@ def register_pack(
     """Trusted operator only; no HTTP/renderer path-registration endpoint."""
     if not title.strip():
         raise ValueError("A case/window title is required")
+    input_value = json.loads(input_path.read_text(encoding="utf-8"))
+    if (loopx_human_attention_start is None) != (loopx_human_attention_end is None):
+        raise ValueError(
+            "LoopX human attention start and end must be supplied together"
+        )
+    if loopx_human_attention_start is not None:
+        from .trajectory_human_attention_capture import (
+            prepare_verified_loopx_human_attention,
+        )
+
+        input_value, staged_attention = prepare_verified_loopx_human_attention(
+            runtime_root=runtime_root,
+            input_value=input_value,
+            source_root=source_root,
+            start=loopx_human_attention_start,
+            end=loopx_human_attention_end,
+        )
+    else:
+        staged_attention = {}
     prepared = effect_runtime_result(
         "benchmark.trajectory.prepare",
         {
-            "input": json.loads(input_path.read_text(encoding="utf-8")),
+            "input": input_value,
             "config": config or DEFAULT_CONFIG,
             "generation_defaults": not config,
             **({"case_study": json.loads(case_study_json.read_text(encoding="utf-8"))}
@@ -417,7 +489,13 @@ def register_pack(
             for k in ("input", "config", "analysis_key", "method_version")
         },
     }
-    _verify_sources(record)
+    _verify_sources(
+        record,
+        staged_sources={
+            artifact: text.encode("utf-8")
+            for artifact, text in staged_attention.items()
+        },
+    )
     if "human_attention" in prepared:
         record["human_attention"] = prepared["human_attention"]
     if "case_study" in prepared:
@@ -463,6 +541,15 @@ def register_pack(
     (owner / "packs").mkdir(parents=True, exist_ok=True, mode=0o700)
     pack_id = _pack_id(owner_goal_id, record)
     with exclusive_file_lock(owner / "packs.lock"):
+        if staged_attention:
+            from .trajectory_human_attention_capture import (
+                publish_verified_loopx_human_attention,
+            )
+
+            publish_verified_loopx_human_attention(
+                source_root=source_root,
+                artifacts=staged_attention,
+            )
         index = _index(owner)
         path = owner / "packs" / f"{pack_id}.json"
         if path.exists():
@@ -479,6 +566,7 @@ def register_pack(
     return {"ok": True, **_summary(record, None)}
 
 
+@_scoped_effect_runtime
 def discover(*, runtime_root: Path, owner_goal_id: str, output_language: str | None = None) -> dict:
     owner = _owner(runtime_root, owner_goal_id)
     index = _index(owner)
@@ -539,10 +627,12 @@ def _public_job(job: dict) -> dict:
     return result
 
 
+@_scoped_effect_runtime
 def inspect_pack(
     *, runtime_root: Path, owner_goal_id: str, pack_id: str | None = None,
     output_language: str | None = None,
     include_continuation: bool = True,
+    include_native_outcome_samples: bool = False,
 ) -> dict:
     owner, record = _resolve(runtime_root, owner_goal_id, pack_id)
     prepared = _prepared(record)
@@ -618,6 +708,11 @@ def inspect_pack(
         **({"result_job": _public_job(result_job)} if result is not None and result_job is not job else {}),
         "applicability": "historical" if reason else "current",
     }
+    native = view.get("native_outcomes")
+    if include_native_outcome_samples and reason is None and native and native["applicability"] == "current":
+        samples = _native_outcome_samples(record, native)
+        if samples is not None:
+            view["native_outcomes"] = {**native, "samples": samples}
     if include_continuation and record.get("base_pack_id"):
         continuation, _ = _continuation(
             runtime_root, owner_goal_id, record, prepared, result, output_language
@@ -680,6 +775,7 @@ def _continuation(runtime_root, owner_goal_id, record, prepared, result, languag
     }, prior if projection["can_reuse"] else None
 
 
+@_scoped_effect_runtime
 def execute_pack(
     *,
     runtime_root: Path,
@@ -739,6 +835,7 @@ def read_citation(
     view = inspect_pack(
         runtime_root=runtime_root, owner_goal_id=owner_goal_id, pack_id=pack_id,
         output_language=output_language,
+        include_native_outcome_samples=True,
     )
     result = view["result"]
     citations = [c for a in (result or {}).get("assessments", []) for c in a["citations"]]
@@ -754,8 +851,10 @@ def read_citation(
     if synthesis:
         citations.extend(c for item in [synthesis["summary"], *synthesis["findings"], *synthesis["next_experiments"]]
                          for c in item["citations"])
-    native = (view.get("native_outcomes") or {}).get("projection") or {}
+    native_readback = view.get("native_outcomes") or {}
+    native = native_readback.get("projection") or {}
     native_citations = [native[key]["citation"] for key in ("initial", "best_valid", "retained", "final_valid") if native.get(key)]
+    native_citations.extend(sample["citation"] for sample in native_readback.get("samples", []))
     improvement = native.get("retained_improvement") or {}
     if improvement.get("baseline"):
         native_citations.append(improvement["baseline"]["citation"])
