@@ -68,6 +68,12 @@ uses the [exact codec](../../loopx/control_plane/quota/context_delivery.ts), and
 leaves native files, locking and lifecycle IO to the
 [Codex adapter](../../loopx/control_plane/turn_driver/codex_context.py).
 
+A staged Codex replan can include `/scheduler_hint/app_automation/host_action`
+in its first read. An explicit `none` from the current capture means the Host
+can proceed to the original replan review without a separate scheduler read.
+If the field is absent, read the scheduler details from the same capture and
+follow any acknowledgement, update or failure action they specify.
+
 ### Keep three meanings of reuse separate
 
 | Mechanism | What it reuses | What it does not prove |

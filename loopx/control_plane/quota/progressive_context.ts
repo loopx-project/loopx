@@ -256,12 +256,23 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
   const visionJudge = includeVisionDetail ? undefined : reusableVisionGapJudge(context);
   const fields = [...exactFields, ...reusableSettlementReadFields(context), ...(visionJudge ? [visionJudge] : [])];
   const workPath: Path = ["interaction_contract", "agent_channel", "work_context"];
-  const work = jsonObject(at(context, workPath));
+  const interaction = jsonObject(context.interaction_contract), channel = jsonObject(interaction?.agent_channel);
+  const work = jsonObject(channel?.work_context);
   const base = [...workPath, "sources"];
   const sources = work?.sources;
   if (!Array.isArray(sources)) return fields;
   const selectedId = jsonObject(context.selected_todo)?.todo_id;
   const selectedSources = sources.filter(value => jsonObject(value)?.source === "selected_todo").length;
+  const plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH));
+  const identity = interaction ? readySettlementIdentity(context, interaction, plan) : undefined;
+  const identityAgent = jsonObject(context.agent_identity)?.agent_id;
+  const agent = context.agent_id ?? identityAgent;
+  const readyForWorkReuse = interaction?.schema_version === "loopx_interaction_contract_v0"
+    && identity !== undefined && orderedSettlementSteps(plan) !== undefined
+    && context.ok === true && context.should_run === true
+    && jsonObject(interaction.user_channel)?.action_required === false
+    && typeof context.goal_id === "string" && context.goal_id === identity.goal_id
+    && typeof agent === "string" && agent === identity.agent_id && (identityAgent === undefined || identityAgent === agent);
   return [...fields, ...sources.flatMap<ReusableReadField>((value, i) => {
     const source = jsonObject(value), content = jsonObject(source?.content);
     if (!content) return [];
@@ -297,9 +308,26 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
         && typeof jsonObject(content.current)?.instructions === "string")
       return [{path: [...path, "current", "instructions"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
     if (source?.source !== "goal_acceptance") return [];
+    const acceptanceFields: ReusableReadField[] = [];
+    const authority = content.source_authority;
+    const route = [context.registry, context.runtime_root, context.goal_id, agent, authority, source.command];
+    // Only the already observed instructions can carry forward. The current
+    // acceptance, adoption, source status and any outstanding read stay current.
+    if (readyForWorkReuse
+        && route.every((part): part is string => typeof part === "string" && part.length > 0)
+        && source.ordering === "before_work" && typeof source.reason === "string"
+        && content.ok !== false && content.status === "loaded" && content.read_complete !== false
+        && content.decision_read_from_provider === true && content.legacy_fallback_used === false
+        && sources.filter(row => jsonObject(row)?.source === "goal_acceptance").length === 1
+        && Array.isArray(channel?.required_reads) && !channel.required_reads.some(row =>
+          jsonObject(row)?.source === "goal_acceptance" || jsonObject(row)?.command === source.command)) {
+      acceptanceFields.push({path: [...base, i, "reason"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+        sourceIdentity: JSON.stringify([...route, context.goal_ref ?? null])});
+    }
     const outcomesPath = [...path, "goal_acceptance_contract", "outcome_requirements", "outcomes"];
     const outcomes = at(context, outcomesPath);
-    return Array.isArray(outcomes) ? outcomes.flatMap((value, index) => {
+    if (!Array.isArray(outcomes)) return acceptanceFields;
+    return [...acceptanceFields, ...outcomes.flatMap((value, index) => {
       const outcome = jsonObject(value), path = [...outcomesPath, index];
       if (typeof outcome?.id !== "string") return [];
       const fields = [{path, freshKeys: ["id", "revision"], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
@@ -322,7 +350,7 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
         });
       }
       return fields;
-    }) : [];
+    })];
   })];
 }
 
@@ -396,6 +424,15 @@ function observedTextAppend(value: unknown, proof: unknown, identity: ReturnType
   return {prefixBytes, suffix: bytes.subarray(prefixBytes).toString("utf8")};
 }
 
+function hasSettledCodexSchedule(app: JsonObject | undefined): boolean {
+  const backoff = jsonObject(app?.stateful_backoff);
+  return app?.host_surface === "codex_app" && app.host_action === "none"
+    && app.host_action_contract === "skip_automation_update_when_apply_needed_false"
+    && backoff?.schema_version === "app_automation_stateful_backoff_v0"
+    && backoff.apply_needed === false && backoff.ack_needed === false
+    && app.ack_hint == null && app.failure_hint == null && app.fallback_hint == null;
+}
+
 /** Supplemental navigation after the required operator read, never an alternate work opening. */
 export function pendingInboxSettlementSelectors(context: JsonObject): string[] | undefined {
   const interaction = jsonObject(context.interaction_contract), plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH));
@@ -414,12 +451,6 @@ export function pendingInboxSettlementSelectors(context: JsonObject): string[] |
   const appPath = ["scheduler_hint", "app_automation"];
   const app = jsonObject(at(context, appPath)), ack = jsonObject(app?.ack_hint), args = jsonObject(ack?.args);
   const binding = jsonObject(ack?.route_binding), identity = jsonObject(plan.identity)!;
-  const backoff = jsonObject(app?.stateful_backoff);
-  const settledSchedule = app?.host_surface === "codex_app" && app.host_action === "none"
-    && app.host_action_contract === "skip_automation_update_when_apply_needed_false"
-    && backoff?.schema_version === "app_automation_stateful_backoff_v0"
-    && backoff.apply_needed === false && backoff.ack_needed === false
-    && app.ack_hint == null && app.failure_hint == null && app.fallback_hint == null;
   const boundAck = app?.host_action === "ack_observed_rrule_without_update"
     && app.host_action_contract === "quota_scheduler_ack_from_matching_host_observation"
     && ack?.schema_version === "app_automation_scheduler_ack_hint_v0" && ack.after === "matching_host_rrule_observed"
@@ -427,7 +458,7 @@ export function pendingInboxSettlementSelectors(context: JsonObject): string[] |
     && ack.execute === true && ack.no_spend === true && args?.host_match_observed === true
     && args.goal_id === identity.goal_id && args.agent_id === identity.agent_id
     && args.turn_instance_id === identity.turn_instance_id;
-  if (!settledSchedule && !boundAck) return undefined;
+  if (!hasSettledCodexSchedule(app) && !boundAck) return undefined;
   const attachmentsPath = [...vision.path.slice(0, -1), "optional_attachments"];
   const attachments = at(context, attachmentsPath);
   // The exact built-in optional attachment has its own supporting route.
@@ -1499,6 +1530,11 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   if (replanRequired && stagedReview) {
     include("replan_action_packet", "review");
     include("replan_action_packet", "guidance");
+    const schedulerPath = ["scheduler_hint", "app_automation"];
+    // The host can act on this complete no-action fact without a detail read.
+    // Actionable or unfamiliar scheduler hints keep their full recovery route.
+    if (context.ok === true && context.should_run === true && hasSettledCodexSchedule(object(at(context, schedulerPath))))
+      include(...schedulerPath, "host_action");
   } else if (inlineReplan) {
     if (inlineVision) {
       // An inline replan has no later writer read to supply these inputs.
