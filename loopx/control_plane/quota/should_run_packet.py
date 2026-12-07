@@ -1039,6 +1039,23 @@ def _resolve_quota_should_run_route(
                         "no quota spend while explicit peer coordination is blocked"
                     ),
                 }
+    if (
+        effective_action == EffectiveAction.NORMAL_RUN.value
+        and not prepared.receipt_bound_todo_id and not due_monitor_attempt
+        and not (agent_lane_next_action or {}).get("todo_id")
+        and isinstance(prepared.goal_frontier_projection.get("vision_recheck_deadline"), dict)
+    ):
+        normal_delivery_allowed = should_run = False
+        effective_action = EffectiveAction.QUOTA_SKIP.value
+        reason = "the unchanged vision is within its bounded recheck window"
+        selected_recommended_action = reason
+        heartbeat_recommendation = {
+            **heartbeat_recommendation,
+            "recommended_mode": effective_action,
+            "notify": "DONT_NOTIFY",
+            "reason": reason,
+            "spend_policy": "no quota spend while waiting for a vision recheck",
+        }
     selected_recommended_action, route_hint_override = run_decision.final_route_guidance(
         effective_action, reason, selected_recommended_action
     )

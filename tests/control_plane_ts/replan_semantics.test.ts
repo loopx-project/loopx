@@ -688,6 +688,30 @@ test("stride format is unconditional across plain and historical off contexts an
   }
 });
 
+test("a scoped ACK gives an unbound as-needed vision a bounded recheck", () => {
+  const at = "2026-08-13T01:00:00.000001Z";
+  const request = {
+    operation: "vision_ack",
+    ack: {agent_id: "agent-a", recorded: true, generated_at: at, semantic_delta: {
+      accepted: true, outcomes: ["fresh_vision_path_outcome"], satisfying_outcomes: ["fresh_vision_path_outcome"],
+      obligation_id: "replan-1111111111111111",
+    }},
+    acceptance_gaps: [{kind: "vision_acceptance_gap", source: "latest_agent_vision",
+      agent_id: "agent-a", advancement_policy: "as_needed", generated_at: at}],
+  };
+  assert.deepEqual(projectReplanSemantics({...request, unbound_vision_observed_at: "2026-08-13T02:00:00Z"}), {
+    acknowledged: true, recheck_deadline: {source: "vision_acceptance_gap", identity: "replan-1111111111111111",
+      next_due_at: "2026-08-13T02:00:00.001Z", candidate_count: 1},
+  });
+  assert.deepEqual(projectReplanSemantics({...request, unbound_vision_observed_at: "2026-08-13T02:00:00.000001Z"}), {
+    acknowledged: false,
+  });
+  // The caller only supplies a clock once it has ruled out a causal wait.
+  assert.deepEqual(projectReplanSemantics(request), {acknowledged: true});
+  assert.deepEqual(projectReplanSemantics({...request, ack: {...request.ack, agent_id: "other-agent"},
+    unbound_vision_observed_at: "2026-08-13T02:00:00.000001Z"}), {acknowledged: false});
+});
+
 test("vision ACK freshness covers its durable run, never later gaps or unknown timestamps", () => {
   const at = "2026-08-13T09:00:00+08:00";
   const ack = {recorded: true, generated_at: at,

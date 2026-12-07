@@ -12,7 +12,7 @@ from ...agents.agent_scope import (
 )
 from ...agents.profile import agent_profile_requires_vision
 from ...agents.runtime_model import peer_work_key, select_peer_for_work
-from ...runtime.time import parse_timestamp
+from ...runtime.time import now_utc_iso, parse_timestamp
 # Refs #4447: the todo contract owns this vocabulary; import it instead of
 # restating the literal in every module that classifies a Todo.
 from ...todos.contract import (
@@ -707,13 +707,23 @@ def _succession_gap_acknowledged(gap_items: list[Payload], latest_replan_ack: Pa
     return _replan_evidence_acknowledged(gap_items, latest_replan_ack, time_key="completed_at")
 
 
-def _vision_gap_acknowledged(acceptance_gaps: list[Payload], latest_replan_ack: Payload | None) -> bool:
-    """Delegate exact acceptance holds and ordinary evidence freshness to TS."""
+def _vision_gap_acknowledgement(
+    acceptance_gaps: list[Payload],
+    latest_replan_ack: Payload | None,
+    *,
+    unbound_vision_observed_at: str | None = None,
+) -> Payload:
+    """Delegate acceptance coverage and its bounded recheck to the TS owner."""
     if not acceptance_gaps or not isinstance(latest_replan_ack, dict):
-        return False
+        return {"acknowledged": False}
     return project_replan_semantics({
         "operation": "vision_ack", "acceptance_gaps": acceptance_gaps, "ack": latest_replan_ack,
-    })["acknowledged"] is True
+        "unbound_vision_observed_at": unbound_vision_observed_at,
+    })
+
+
+def _vision_gap_acknowledged(acceptance_gaps: list[Payload], latest_replan_ack: Payload | None) -> bool:
+    return _vision_gap_acknowledgement(acceptance_gaps, latest_replan_ack)["acknowledged"] is True
 
 
 def _evaluate_long_chain_with_rearm(
@@ -964,6 +974,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     monitor_lane_semantically_valid: bool = True,
     capability_obligation: Payload | None = None,
     vision_settlement_query: bool = False,
+    vision_acknowledgement: Payload | None = None,
     _frontier_counts: dict[str, int] | None = None,
 ) -> Payload | None:
     """Return a compact replan obligation when the goal frontier has no advancement.
@@ -1023,7 +1034,10 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             user_open_count=_open_todo_count(user_todo_summary),
             succession_gap_count=len(succession_gap_items),
             succession_gap_acknowledged=_succession_gap_acknowledged(succession_gap_items, latest_replan_ack),
-            vision_gap_acknowledged=_vision_gap_acknowledged(compact_acceptance_gaps, latest_replan_ack),
+            vision_gap_acknowledged=(
+                vision_acknowledgement["acknowledged"] is True if vision_acknowledgement is not None
+                else _vision_gap_acknowledged(compact_acceptance_gaps, latest_replan_ack)
+            ),
             agent_advancement_count=agent_counts.get("advancement", 0),
             total_frontier_advancement=total_frontier_advancement,
             acceptance_gap_count=len(compact_acceptance_gaps),
@@ -1167,6 +1181,7 @@ def _reconstruct_receipt_bound_candidates(
     frontier_counts: dict[str, int], frontier_replan_obligation: Payload | None,
     frontier_transition_candidate: Payload, receipt_bound_replan_obligation_id: str | None,
     receipt_bound_guard_recorded_at: str | None,
+    unbound_vision_observed_at: str | None,
 ) -> tuple[Payload, Payload | None]:
     if frontier_replan_obligation is None and receipt_bound_replan_obligation_id:
         # Timestamp order cannot identify a predecessor within one writer second.
@@ -1180,6 +1195,9 @@ def _reconstruct_receipt_bound_candidates(
                 work_lane_contract=work_lane_contract, agent_id=agent_id,
                 existing_replan_obligation=None, agent_todo_source_items=agent_todo_source_items,
                 latest_replan_ack=source_ack_candidate, acceptance_gaps=acceptance_gaps,
+                vision_acknowledgement=_vision_gap_acknowledgement(
+                    acceptance_gaps, source_ack_candidate, unbound_vision_observed_at=unbound_vision_observed_at,
+                ),
                 vision_settlement_query=True, _frontier_counts=frontier_counts,
             )
             if _as_dict(source).get("obligation_id") == receipt_bound_replan_obligation_id:
@@ -1353,13 +1371,27 @@ def build_goal_frontier_projection_context_from_status(
             replan_obligation, agent_id=agent_id, registered_agent_ids=registered_agent_ids,
         )
     bounded_research = _as_dict(status_payload.get("bounded_research_frontier"))
+    summary = _as_dict(agent_todo_summary)
+    unbound_vision_observed_at = None
+    if (
+        not vision_wait_state and not selectable_advancement_count
+        and not _blocking_user_open_count(user_todo_summary)
+        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
+        and not safe_non_negative_int(summary.get("current_agent_blocker_count"))
+        and not safe_non_negative_int(summary.get("monitor_due_count"))
+        and any(gap.get("advancement_policy") == "as_needed" for gap in acceptance_gaps)
+    ):
+        unbound_vision_observed_at = receipt_bound_guard_recorded_at or now_utc_iso()
+    vision_acknowledgement = _vision_gap_acknowledgement(
+        acceptance_gaps, effective_replan_ack, unbound_vision_observed_at=unbound_vision_observed_at,
+    )
     frontier_replan_obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary,
         work_lane_contract=work_lane_contract, agent_id=agent_id,
         existing_replan_obligation=replan_obligation, agent_todo_source_items=agent_todo_source_items,
         latest_replan_ack=effective_replan_ack, prior_rearm_ack=prior_rearm_ack,
         current_transition_replan_ack=replan_transition_ack, _frontier_counts=frontier_counts,
-        acceptance_gaps=acceptance_gaps,
+        acceptance_gaps=acceptance_gaps, vision_acknowledgement=vision_acknowledgement,
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
     )
@@ -1388,6 +1420,7 @@ def build_goal_frontier_projection_context_from_status(
         frontier_transition_candidate=frontier_transition_candidate,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        unbound_vision_observed_at=unbound_vision_observed_at,
     )
     if _obligation_satisfied_by_ack(
         frontier_replan_obligation, frontier_transition_ack or effective_replan_ack,
@@ -1417,6 +1450,10 @@ def build_goal_frontier_projection_context_from_status(
         vision_wait_state=vision_wait_state, fallback_gaps=declared_fallback_gaps,
         _frontier_counts=frontier_counts,
     )
+    if not autonomous_replan_is_required(replan_obligation) and (
+        recheck_deadline := _opt_dict(vision_acknowledgement.get("recheck_deadline"))
+    ) is not None:
+        goal_frontier_projection["vision_recheck_deadline"] = recheck_deadline
     if latest_replan_ack_feedback:
         goal_frontier_projection["replan_ack_feedback"] = latest_replan_ack_feedback
     return GoalFrontierProjectionContext({

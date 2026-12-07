@@ -32,6 +32,9 @@ const VISION_TRIGGERS = new Set([
   "vision_acceptance_gap", "vision_checkpoint_missing", "vision_outcome_checkpoint_required",
   "vision_successor_required", "required_agent_vision_missing",
 ]);
+// A scoped review may quiet an unchanged, unbound open vision for one
+// scheduler backoff window. Exact dependency waits are handled separately.
+const VISION_GAP_RECHECK_MICROS = 60n * 60n * 1_000_000n;
 const ACCEPTANCE_HOLD_TRIGGERS = new Set(["goal_acceptance_stale", "goal_acceptance_unbound"]);
 // These review kinds carry no evidence window, capability or lifecycle duty.
 // A vision gap dominates the ordinary outcome gap's discharge policy, so the
@@ -573,8 +576,8 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
   const satisfying = strings(delta.satisfying_outcomes);
   const checkpoints = Array.isArray(delta.trigger_checkpoints) ? delta.trigger_checkpoints.map(object) : [];
   const formalObligation = typeof delta.obligation_id === "string" && /^replan-[a-f0-9]{16}$/.test(delta.obligation_id);
-  const gaps = request.acceptance_gaps.map(value => {
-    const gap = object(value);
+  const acceptanceGaps = request.acceptance_gaps.map(object);
+  const gaps = acceptanceGaps.map(gap => {
     // The owning state removes these duties after objective adoption or a
     // successor Vision. The ACK closing a stage can have the very timestamp
     // that opens its successor duty.
@@ -607,10 +610,31 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
       gap.source === "recent_completed_advancement_todo" ? gap.completed_at : null));
     return observedAt !== null && acknowledgedAt !== null && observedAt <= acknowledgedAt;
   });
-  return {acknowledged: ack.recorded === true && delta.accepted === true &&
+  const acknowledged = ack.recorded === true && delta.accepted === true &&
     outcomes.some(outcome => VISION_OUTCOMES.some(known => known === outcome)) &&
-    acknowledgedAt !== null &&
-    gaps.length > 0 && gaps.every(covered => covered)};
+    acknowledgedAt !== null && gaps.length > 0 && gaps.every(covered => covered);
+  const observedAt = timestamp(request.unbound_vision_observed_at);
+  if (!acknowledged || acknowledgedAt === null || observedAt === null || !formalObligation ||
+      !satisfying.includes("fresh_vision_path_outcome") ||
+      satisfying.some(outcome => outcome === "coverage_backed_no_followup" ||
+        outcome === "coverage_backed_exploration_exhausted") ||
+      !acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&
+        gap.source === "latest_agent_vision" && gap.advancement_policy === "as_needed")) {
+    return {acknowledged};
+  }
+  if (acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&
+      gap.source === "latest_agent_vision" && gap.agent_id !== ack.agent_id)) {
+    return {acknowledged: false};
+  }
+  const dueAt = acknowledgedAt + VISION_GAP_RECHECK_MICROS;
+  if (observedAt < acknowledgedAt || observedAt >= dueAt) return {acknowledged: false};
+  // Round up to a millisecond in the schedule; the eligibility check above
+  // has microsecond precision.
+  const nextDueAt = new Date(Number((dueAt + 999n) / 1000n)).toISOString();
+  return {acknowledged: true, recheck_deadline: {
+    source: "vision_acceptance_gap", identity: delta.obligation_id, next_due_at: nextDueAt,
+    candidate_count: 1,
+  }};
 }
 
 export function projectReplanWriteback(value: unknown): JsonObject {
