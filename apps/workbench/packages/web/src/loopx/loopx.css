@@ -578,10 +578,28 @@
 .steward-tray-supervision { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 0 10px 14px; }
 .steward-tray-supervision .steward-tray-sub { flex: 1 1 180px; white-space: normal; overflow-wrap: anywhere; }
 .steward-tray-supervision .steward-card-err { flex-basis: 100%; }
+.steward-tray-review-note,
+.steward-tray-row-err {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0 0 8px 14px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.steward-tray-review-note { color: var(--muted); }
 .steward-tray-with-action > .steward-tray-row {
-  flex: 1 1 auto;
+  flex: 1 1 180px;
   width: auto;
   min-width: 0;
+}
+.steward-tray-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding-left: 14px;
 }
 .steward-tray-with-action > .steward-tray-stop {
   flex: 0 0 auto;
@@ -597,6 +615,23 @@
   font-size: 12px;
   cursor: pointer;
   flex-shrink: 0;
+  white-space: nowrap;
+}
+.steward-tray-stop:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.steward-tray-stop.is-primary {
+  background: var(--loop-pill-mist-bg);
+  border-color: transparent;
+  color: var(--loop-pill-mist-fg);
+}
+.steward-tray-stop.is-primary:hover:not(:disabled) {
+  background: var(--loop-pill-mist-on-bg);
+}
+.steward-tray-stop:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 @media (max-width: 640px) {
   .steward-card-btn, .steward-tray-stop { min-height: 36px; }

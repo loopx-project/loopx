@@ -2733,6 +2733,22 @@ export class StewardSupervisionService {
     }
   }
 
+  getTaskReviewState(taskId: string): {
+    reviewStatus: string;
+    lastSummary: string | null;
+    lastReviewedTurnId: string | null;
+    reworkCount: number;
+  } | null {
+    const sup = this.getTaskSup(taskId);
+    if (!sup) return null;
+    return {
+      reviewStatus: sup.review_status,
+      lastSummary: sup.last_summary,
+      lastReviewedTurnId: sup.last_reviewed_turn_id,
+      reworkCount: sup.rework_count,
+    };
+  }
+
   status(): StewardSupervisionStatus {
     const retryRows = this.opts.store.db
       .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL ORDER BY next_retry_at ASC`)
