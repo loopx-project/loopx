@@ -1001,11 +1001,24 @@ function monitorObservation(facts: unknown, previousHash: unknown): JsonObject {
 const PR_SIGNAL_VERDICTS = new Set(["APPROVE", "REQUEST_CHANGES", "NONE"]);
 const PR_AUTHOR_MODES = new Set(["include", "exclude"]);
 const SIGNAL_SCOPE_SCHEMA = "steward_signal_monitor_scope_v0";
+const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function normalizeRepositorySlug(value: unknown, label: string): string {
+  const slug = requireNonEmptyString(value, label).trim();
+  if (!REPO_SLUG_PATTERN.test(slug)) {
+    throw new EffectRuntimeRequestError(`invalid ${label}: ${slug}`);
+  }
+  const [owner, repo] = slug.split("/");
+  if (owner === "." || owner === ".." || repo === "." || repo === "..") {
+    throw new EffectRuntimeRequestError(`invalid ${label}: ${slug}`);
+  }
+  return slug;
+}
 
 export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject | null {
   if (value === undefined || value === null) return null;
   const scope = requireJsonObject(value, "steward monitor signal scope");
-  const allowedKeys = new Set(["schema_version", "include_portfolio", "include_inbox", "pr_filter"]);
+  const allowedKeys = new Set(["schema_version", "include_portfolio", "include_inbox", "repositories", "pr_filter"]);
   for (const key of Object.keys(scope)) {
     if (!allowedKeys.has(key)) {
       throw new EffectRuntimeRequestError(`unsupported signal_scope field: ${key}`);
@@ -1018,6 +1031,14 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
   const includeInbox = scope.include_inbox === undefined ? true : scope.include_inbox;
   if (typeof includePortfolio !== "boolean" || typeof includeInbox !== "boolean") {
     throw new EffectRuntimeRequestError("signal_scope include_portfolio and include_inbox must be booleans");
+  }
+  let normalizedRepositories: string[] | null = null;
+  if (scope.repositories !== undefined && scope.repositories !== null) {
+    if (!Array.isArray(scope.repositories) || scope.repositories.length === 0) {
+      throw new EffectRuntimeRequestError("signal_scope.repositories must be a non-empty array");
+    }
+    const slugs = scope.repositories.map((entry) => normalizeRepositorySlug(entry, "signal_scope.repositories[]"));
+    normalizedRepositories = [...new Set(slugs)].sort((a, b) => a.localeCompare(b));
   }
   let normalizedFilter: JsonObject | null = null;
   if (scope.pr_filter !== undefined && scope.pr_filter !== null) {
@@ -1093,6 +1114,7 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
     schema_version: SIGNAL_SCOPE_SCHEMA,
     include_portfolio: includePortfolio,
     include_inbox: includeInbox,
+    ...(normalizedRepositories !== null ? { repositories: normalizedRepositories } : {}),
     ...(normalizedFilter !== null ? { pr_filter: normalizedFilter } : {}),
   };
 }
@@ -1207,24 +1229,93 @@ function collectApprovalSources(item: JsonObject): string[] {
   return [...sources].sort();
 }
 
-function buildApprovalSourceBuckets(items: JsonObject[]): JsonObject {
-  const buckets = new Map<string, Set<number>>();
+function itemRepositorySlug(item: JsonObject): string {
+  return typeof item.repository === "string" ? item.repository.trim() : "";
+}
+
+function compareRepositoryItems(aRaw: unknown, bRaw: unknown): number {
+  const a = jsonObject(aRaw);
+  const b = jsonObject(bRaw);
+  const repoCmp = (a ? itemRepositorySlug(a) : "").localeCompare(b ? itemRepositorySlug(b) : "");
+  if (repoCmp !== 0) return repoCmp;
+  const aNum = a && typeof a.number === "number" && Number.isInteger(a.number) ? a.number : -1;
+  const bNum = b && typeof b.number === "number" && Number.isInteger(b.number) ? b.number : -1;
+  if (aNum !== bNum) return aNum - bNum;
+  const aHead = a && typeof a.headRefOid === "string" ? a.headRefOid : "";
+  const bHead = b && typeof b.headRefOid === "string" ? b.headRefOid : "";
+  return aHead.localeCompare(bHead);
+}
+
+function isMultiRepositoryObservation(
+  signalScope: JsonObject | null,
+  repo: JsonObject | null,
+  items: readonly unknown[] | null,
+): boolean {
+  if (Array.isArray(signalScope?.repositories) && signalScope.repositories.length > 1) {
+    return true;
+  }
+  if (Array.isArray(repo?.repositories) && repo.repositories.length > 1) {
+    return true;
+  }
+  if (items !== null) {
+    const seen = new Set<string>();
+    for (const raw of items) {
+      const obj = jsonObject(raw);
+      const slug = obj ? itemRepositorySlug(obj) : "";
+      if (slug) {
+        seen.add(slug);
+        if (seen.size > 1) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function buildApprovalSourceBuckets(items: JsonObject[], qualifyWithRepository: boolean): JsonObject {
+  if (!qualifyWithRepository) {
+    const buckets = new Map<string, Set<number>>();
+    for (const item of items) {
+      const prNumber = typeof item.number === "number" && Number.isInteger(item.number) ? item.number : null;
+      if (prNumber === null) continue;
+      for (const source of collectApprovalSources(item)) {
+        let numbers = buckets.get(source);
+        if (!numbers) {
+          numbers = new Set<number>();
+          buckets.set(source, numbers);
+        }
+        numbers.add(prNumber);
+      }
+    }
+    return Object.fromEntries(
+      [...buckets.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([bucket, numbers]) => [bucket, [...numbers].sort((a, b) => a - b)]),
+    );
+  }
+  const buckets = new Map<string, Map<string, { repo: string; number: number }>>();
   for (const item of items) {
     const prNumber = typeof item.number === "number" && Number.isInteger(item.number) ? item.number : null;
     if (prNumber === null) continue;
+    const repo = itemRepositorySlug(item);
+    const key = repo ? `${repo}#${prNumber}` : `#${prNumber}`;
     for (const source of collectApprovalSources(item)) {
-      let numbers = buckets.get(source);
-      if (!numbers) {
-        numbers = new Set<number>();
-        buckets.set(source, numbers);
+      let entries = buckets.get(source);
+      if (!entries) {
+        entries = new Map<string, { repo: string; number: number }>();
+        buckets.set(source, entries);
       }
-      numbers.add(prNumber);
+      entries.set(key, { repo, number: prNumber });
     }
   }
   return Object.fromEntries(
     [...buckets.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([bucket, numbers]) => [bucket, [...numbers].sort((a, b) => a - b)]),
+      .map(([bucket, entries]) => [
+        bucket,
+        [...entries.entries()]
+          .sort(([, a], [, b]) => a.repo.localeCompare(b.repo) || a.number - b.number)
+          .map(([key]) => key),
+      ]),
   );
 }
 
@@ -1448,8 +1539,11 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
   if (scopedResult?.observationIncomplete) {
     return incompleteObservation;
   }
-  const scopedRepoItems = scopedResult === null ? null : scopedResult.items;
-  const baseRepoItems = scopedRepoItems ?? rawRepoItems;
+  const multiRepo = isMultiRepositoryObservation(signalScope, repo, rawRepoItems);
+  const scopedRepoItems = scopedResult === null
+    ? null
+    : (multiRepo ? [...scopedResult.items].sort(compareRepositoryItems) : scopedResult.items);
+  const baseRepoItems = scopedRepoItems ?? (multiRepo && rawRepoItems !== null ? [...rawRepoItems].sort(compareRepositoryItems) : rawRepoItems);
   const hashedRepoItems = baseRepoItems === null
     ? null
     : baseRepoItems.map((item) => projectRepositoryItemForMaterialHash(item, usesStalledAgeFilter));
@@ -1480,7 +1574,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     ? new Set(prFilter.effective_verdicts.map(String))
     : null;
   const approvalSourceBuckets = scopedRepoItems !== null && effectiveVerdicts?.has("APPROVE")
-    ? buildApprovalSourceBuckets(scopedRepoItems)
+    ? buildApprovalSourceBuckets(scopedRepoItems, multiRepo)
     : null;
   const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
   return {
