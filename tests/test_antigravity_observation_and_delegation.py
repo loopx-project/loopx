@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 from typing import Any
 
@@ -556,8 +558,8 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
     tick_res = host_runtime.heartbeat_tick(
         Namespace(
             cli_bin="loopx",
-            registry=None,
-            runtime_root=None,
+            registry=str(registry),
+            runtime_root=str(tmp_path / "runtime"),
             goal_id="goal-doc",
             agent_id="antigravity",
             conversation_id="agy-watched",
@@ -618,6 +620,8 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
         PendingInboxAttentionProbe(status="pending", digest="digest-req-1")
     ]
     send_error: list[BaseException | None] = [None]
+    attempted_prompts: list[str] = []
+    admitted = True
 
     monkeypatch.setattr(time, "time", lambda: clock[0])
     monkeypatch.setattr(
@@ -631,22 +635,33 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
         "_probe_cascade_summary",
         lambda _u, _t, _c: ("CASCADE_RUN_STATUS_IDLE", last_turn),
     )
-    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: admitted)
     monkeypatch.setattr(
-        host_runtime, "_probe_pending_inbox_attention", lambda _args: probe_holder[0]
+        host_runtime, "_probe_pending_inbox_attention", lambda _args, _route: probe_holder[0]
     )
+    # A complete trajectory can still omit a send which has reached the host.
+    monkeypatch.setattr(host_runtime, "_rpc_post", lambda *_a, **_kw: {
+        "numTotalSteps": 0, "trajectory": {"cascadeId": "conv-agy-1"},
+    })
 
     def fake_send(url: str, token: str, cid: str, prompt: str) -> None:
+        attempted_prompts.append(prompt)
         if send_error[0] is not None:
             raise send_error[0]
         sent.append({"url": url, "token": token, "cid": cid, "prompt": prompt})
 
     monkeypatch.setattr(host_runtime, "_send_wake_message", fake_send)
 
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{"id": "goal-agy", "repo": str(tmp_path), "coordination": {
+        "registered_agents": ["antigravity"],
+        "thread_agent_bindings": [{"host_surface": "agy", "thread_id": "conv-agy-1", "agent_id": "antigravity"}],
+    }}]}), encoding="utf-8")
+
     def make_args(*, dry_run: bool = False) -> Namespace:
         return Namespace(
             cli_bin="loopx",
-            registry=str(tmp_path / "registry.json"),
+            registry=str(registry),
             runtime_root=str(tmp_path / "runtime"),
             goal_id="goal-agy",
             agent_id="antigravity",
@@ -658,6 +673,11 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
         )
 
     args = make_args()
+
+    admitted = False
+    assert host_runtime.heartbeat_tick(args)["reason"] == "not_admitted"
+    assert not attempted_prompts
+    admitted = True
 
     # 1. Pre-send failure (ConnectionRefusedError wrapped in CodexChatAgentError) releases
     # reservation without committing last_woken_inbox_digest, so 180s later it retries!
@@ -744,10 +764,29 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     assert held_unverified["reason"] == "ambiguous_wake_unverified"
     assert len(sent) == 1
 
+    inflight = json.loads(state_file.read_text(encoding="utf-8"))["inflight_inbox_wake"]
+    # An independent Turn can clear the inbox before the provider receipt appears.
+    # New mail and other watchdog reasons must not overtake that unresolved send.
+    for changed_probe in (
+        PendingInboxAttentionProbe(status="empty"),
+        PendingInboxAttentionProbe(status="pending", digest="digest-req-3"),
+    ):
+        probe_holder[0] = changed_probe
+        clock[0] += 180.0
+        held = host_runtime.heartbeat_tick(args)
+        assert held["reason"] == "ambiguous_wake_unverified"
+        assert json.loads(state_file.read_text(encoding="utf-8"))["inflight_inbox_wake"] == inflight
+        assert len(sent) == 1
+    args.long_idle_seconds = 60
+    assert host_runtime.heartbeat_tick(args)["reason"] == "ambiguous_wake_unverified"
+    assert len(sent) == 1
+    args.long_idle_seconds = 2400
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-2")
+
     # Simulate host actually having recorded the sent prompt in transcript.jsonl ->
     # next tick verifies receipt and promotes digest-req-2 to committed without resending!
     receipt_iso = (
-        datetime.fromtimestamp(clock[0] - 170.0, tz=timezone.utc)
+        datetime.fromtimestamp(inflight["reserved_at"] + 10.0, tz=timezone.utc)
         .isoformat()
         .replace("+00:00", "Z")
     )
@@ -761,7 +800,7 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
                 "type": "USER_INPUT",
                 "status": "DONE",
                 "created_at": receipt_iso,
-                "content": host_runtime.bootstrap_prompt(args),
+                "content": attempted_prompts[-1],
             }
         ],
     )
@@ -782,6 +821,226 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     saved_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert "last_woken_inbox_digest" not in saved_state
 
+    # After reconciling the earlier attempt, a new pending set can wake the same thread.
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-3")
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    assert len(sent) == 2
+    assert len(set(attempted_prompts)) == len(attempted_prompts)
+
+
+def test_watchdog_wakes_for_new_signals_without_repeating_confirmed_mail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    registry = tmp_path / "registry.json"
+    conversation = "fixture-thread"
+    registry.write_text(json.dumps({"goals": [{
+        "id": "delivery", "repo": str(tmp_path), "status": "active",
+        "coordination": {"registered_agents": ["reviewer"], "thread_agent_bindings": [
+            {"agent_id": "reviewer", "host_surface": "agy", "thread_id": conversation},
+        ]},
+    }]}), encoding="utf-8")
+    args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(tmp_path / "runtime"),
+                     goal_id="delivery", agent_id="reviewer", conversation_id=conversation,
+                     state_dir=str(tmp_path / "watchdog"))
+    pending: tuple[str, ...] = ("request-a", "result-b")
+    clock = [time.time()]
+    last_turn = clock[0] - 120
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "synthetic", 9001))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _pid: last_turn - 600)
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    monkeypatch.setattr(host_runtime, "_probe_pending_inbox_attention", lambda *_: SimpleNamespace(
+        status="pending" if pending else "empty",
+        digest=":".join(pending) if pending else None,
+        signal_keys=pending,
+    ))
+    wakes: list[str] = []
+    monkeypatch.setattr(host_runtime, "_send_wake_message", lambda _u, _t, cid, _prompt: wakes.append(cid))
+
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    pending = ("request-a",)
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+
+    pending = ("request-a", "new-request")
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    pending = ("request-a", "result-b", "new-request")
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    assert wakes == [conversation, conversation]
+
+    pending = ()
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    pending = ("result-b",)
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    assert wakes == [conversation, conversation, conversation]
+
+
+@pytest.mark.parametrize("revocation", ["unbound", "reassigned", "agent_removed", "after_admission", "goal_stopped"])
+def test_watchdog_requires_current_authorized_route_for_restart_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revocation: str,
+) -> None:
+    registry = tmp_path / "registry.json"
+    coordination = {
+        "registered_agents": ["other"] if revocation == "agent_removed" else ["reviewer", "other"],
+        "thread_agent_bindings": [] if revocation == "unbound" else [{
+            "agent_id": "other" if revocation == "reassigned" else "reviewer",
+            "host_surface": "agy",
+            "thread_id": "fixture-thread",
+        }],
+    }
+    goal = {"id": "delivery", "repo": str(tmp_path), "coordination": coordination}
+    snapshot = {"goals": [goal]}
+    registry.write_text(json.dumps(snapshot), encoding="utf-8")
+    args = Namespace(
+        cli_bin="loopx", registry=str(registry), runtime_root=str(tmp_path / "runtime"),
+        goal_id="delivery", agent_id="reviewer", conversation_id="fixture-thread",
+        state_dir=str(tmp_path / "watchdog"),
+    )
+
+    def admit(_args: Namespace) -> bool:
+        if revocation == "after_admission":
+            coordination["thread_agent_bindings"] = []
+        if revocation == "goal_stopped":
+            goal["status"] = "stopped"
+        if revocation in {"after_admission", "goal_stopped"}:
+            registry.write_text(json.dumps(snapshot), encoding="utf-8")
+        return True
+
+    last_turn = time.time() - 120
+    monkeypatch.setattr(host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "fixture", 9001))
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_args: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _pid: last_turn + 60)
+    monkeypatch.setattr(host_runtime, "_admitted", admit)
+    dispatched = []
+    monkeypatch.setattr(host_runtime, "_send_wake_message", lambda *values: dispatched.append(values))
+
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    assert dispatched == []
+    assert host_runtime._read_state(args) == {}
+
+
+@pytest.mark.parametrize(("total_steps", "receipt_step"), [(1, 0), (140, 11), (140, 12), (450, 290)])
+def test_restart_wake_reserves_peer_mail_arriving_during_admission(tmp_path, monkeypatch, total_steps, receipt_step):
+    from loopx.control_plane.collaboration.peers import request
+
+    _isolate_env(tmp_path, monkeypatch)
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    goal, sender, receiver, conversation = "review", "requester", "reviewer", "fixture-thread"
+    registry.write_text(json.dumps({"goals": [{"id": goal, "repo": str(tmp_path), "status": "active",
+        "coordination": {"registered_agents": [sender, receiver], "thread_agent_bindings": [
+            {"host_surface": "agy", "thread_id": conversation, "agent_id": receiver},
+        ]}}]}), encoding="utf-8")
+    args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(runtime),
+                     goal_id=goal, agent_id=receiver, conversation_id=conversation,
+                     state_dir=str(tmp_path / "watchdog"))
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review a change",
+             "context": "Verify the original facts", "constraints": [], "inputs": [],
+             "acceptance": ["Check the change"], "return_requirement": "Report a finding"}
+    sent: list[str] = []
+    visible: list[dict[str, Any]] = []
+    page_requests: list[tuple[int, int]] = []
+
+    class LanguageServer(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "SendUserCascadeMessage":
+                sent.append(payload["items"][0]["text"])
+                body = b"{" if len(sent) == 1 else b"{}"
+            elif method == "GetCascadeTrajectory":
+                body = json.dumps({"numTotalSteps": len(visible), "trajectory": {"cascadeId": conversation}}).encode()
+            elif method == "GetCascadeTrajectorySteps":
+                start, end = payload["stepOffset"], payload["endIndex"]
+                page_requests.append((start, end))
+                body = json.dumps({"steps": visible[start:min(end, start + 64)]}).encode()
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    def admit(_args):
+        assert pending_inbox_attention_digest(runtime_root=runtime, registry_path=registry,
+                                             goal_id=goal, agent_id=receiver) is None
+        request(runtime, registry, goal, sender, receiver, "during-admission", brief)
+        return True
+
+    clock = [time.time()]
+    last_turn = clock[0] - 120
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _: last_turn + 60)
+    monkeypatch.setattr(host_runtime, "_admitted", admit)
+    with ThreadingHTTPServer(("127.0.0.1", 0), LanguageServer) as server:
+        runner = Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        monkeypatch.setattr(host_runtime, "_discover_endpoint",
+                            lambda: (f"http://127.0.0.1:{server.server_port}", "fixture", 9001))
+        try:
+            first = host_runtime.heartbeat_tick(args)
+            assert first["action"] == "send_failed" and first["reason"] == "ls_restarted_since_last_turn"
+            reserved = host_runtime._read_state(args).get("inflight_inbox_wake")
+            monkeypatch.setattr(host_runtime, "_admitted", lambda _: True)
+            second = host_runtime.heartbeat_tick(args)
+            assert sent and len(sent) == 1
+            assert second["reason"] == "ambiguous_wake_unverified"
+            assert reserved["state"] == "ambiguous" and reserved["signal_keys"]
+            def idle_step(index):
+                return {
+                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+                }
+
+            visible.extend(idle_step(index) for index in range(total_steps))
+            visible[receipt_step] = {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userResponse": sent[0]},
+                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": receipt_step},
+                             "createdAt": datetime.fromtimestamp(clock[0], tz=timezone.utc).isoformat()},
+            }
+            if total_steps > 140:
+                visible[2] = {
+                    **visible[receipt_step],
+                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2},
+                                 "createdAt": datetime.fromtimestamp(clock[0] - 20, tz=timezone.utc).isoformat()},
+                }
+            for _ in range(8):
+                before = len(page_requests)
+                assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+                assert len(page_requests) - before <= 2
+                state = host_runtime._read_state(args)
+                if "inflight_inbox_wake" not in state:
+                    break
+                # Simulate more model steps arriving while the historical scan progresses.
+                if total_steps > 140:
+                    visible.extend(idle_step(index) for index in range(len(visible), len(visible) + 8))
+            assert "inflight_inbox_wake" not in state
+            assert state["last_woken_inbox_digest"] == reserved["digest"]
+            assert len(state["confirmed_deliveries"]) == len(sent) == 1
+            assert all(end - start <= 128 for start, end in page_requests)
+            if total_steps > 140:
+                assert [start for start, _ in page_requests if start <= receipt_step] == [0, 64, 128, 192, 256]
+
+            request(runtime, registry, goal, sender, receiver, "after-recovery", brief)
+            clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+            assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+            assert len(sent) == 2
+            clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+            assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+            assert len(sent) == 2
+        finally:
+            server.shutdown()
+            runner.join(timeout=5)
+
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("backend", ["file", "sqlite"])
@@ -798,6 +1057,7 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
 ) -> None:
     """End-to-end File + SQLite CLI verification of Antigravity peer route, inbox wake digest, and turn-bound peer-return consumption."""
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.paths import global_registry_path
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
         GOAL_ID,
@@ -895,7 +1155,7 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
             [
                 sys.executable,
                 "-m",
-                "loopx.cli",
+                "loopx.entrypoint",
                 "--registry",
                 str(registry),
                 "--runtime-root",
@@ -958,6 +1218,121 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         agent_id=AGENT_ID,
     )
     assert isinstance(digest_before, str) and len(digest_before) == 64
+    global_registry_path(runtime).write_bytes(registry.read_bytes())
+    args = Namespace(
+        cli_bin=str(Path(sys.executable).with_name("loopx")),
+        runtime_root=str(runtime),
+        registry="@host-global",
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        conversation_id="agy-worker-conv",
+        state_dir=str(tmp_path / "watchdog-state"),
+    )
+    observed_inbox = host_runtime._probe_pending_inbox_attention(args, host_runtime._watchdog_route(args))
+    assert observed_inbox.digest == digest_before
+    assert observed_inbox.signal_keys
+    accepted_prompts: list[str] = []
+    visible_steps: list[dict[str, Any]] = []
+    last_turn = time.time() - 120
+    last_turn_iso = datetime.fromtimestamp(last_turn, tz=timezone.utc).isoformat()
+
+    class LanguageServer(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = self.path.rsplit("/", 1)[-1]
+            if payload.get("cascadeId", payload.get("conversationId")) != "agy-worker-conv":
+                self.send_error(404)
+                return
+            response: dict[str, Any] | None
+            if method == "GetConversation":
+                response = {"id": "agy-worker-conv", "state": {
+                    "runState": "RUN_STATE_IDLE", "updateTime": last_turn_iso,
+                }}
+            elif method == "GetCascadeTrajectory":
+                response = {"numTotalSteps": len(visible_steps), "trajectory": {"cascadeId": "agy-worker-conv"}}
+            elif method == "GetCascadeTrajectorySteps":
+                response = {"steps": visible_steps}
+            elif method == "SendUserCascadeMessage":
+                accepted_prompts.append(payload["items"][0]["text"])
+                response = None  # The host accepted the input before returning a malformed response.
+            else:
+                self.send_error(400)
+                return
+            body = b"{" if response is None else json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), LanguageServer) as server, monkeypatch.context() as host:
+        runner = Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            host.chdir(workspace)
+            host.setenv("LOOPX_USAGE_PING", "0")
+            host.setenv(ANTIGRAVITY_BRAIN_ROOT_ENV, str(brain))
+            host.setenv("ANTIGRAVITY_CONVERSATION_ID", "agy-worker-conv")
+            host.delenv("CODEX_THREAD_ID", raising=False)
+            url = f"http://127.0.0.1:{server.server_port}"
+            ls_started = last_turn + 60 if backend == "file" else last_turn - 60
+
+            def tick() -> dict[str, Any]:
+                child = subprocess.run(
+                    [sys.executable, "-c", """
+from argparse import Namespace
+import json, sys
+from loopx.hosts.agy import host_runtime
+packet = json.load(sys.stdin)
+host_runtime._discover_endpoint = lambda: (packet['url'], 'csrf-synth', 9001)
+host_runtime._process_start_epoch = lambda _pid: packet['ls_started']
+print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
+"""],
+                    input=json.dumps({"url": url, "ls_started": ls_started, "args": vars(args)}),
+                    capture_output=True, text=True, timeout=60, check=True,
+                )
+                return json.loads(child.stdout)
+
+            installed_cli = args.cli_bin
+            unavailable_core = tmp_path / "unavailable-core"
+            unavailable_core.write_text(f"#!{sys.executable}\nraise SystemExit(23)\n", encoding="utf-8")
+            unavailable_core.chmod(0o700)
+            args.cli_bin = str(unavailable_core)
+            unavailable = tick()
+            assert unavailable["action"] == "skipped"
+            assert unavailable["reason"] == "scheduler_admission_unavailable"
+            assert accepted_prompts == []
+            assert host_runtime._read_state(args) == {}
+
+            args.cli_bin = installed_cli
+            first = tick()
+            assert first["action"] == "send_failed"
+            assert first["reason"] == ("ls_restarted_since_last_turn" if backend == "file" else "pending_inbox_attention")
+            assert len(accepted_prompts) == 1
+            assert tick()["reason"] == "ambiguous_wake_unverified"
+            assert len(accepted_prompts) == 1
+
+            visible_steps.append({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userResponse": accepted_prompts[0]},
+                "metadata": {"createdAt": datetime.now(timezone.utc).isoformat()},
+            })
+            args.agent_id = reviewer
+            assert tick()["action"] == "skipped"
+            args.agent_id = AGENT_ID
+            assert len(accepted_prompts) == 1
+            state = host_runtime._read_state(args)
+            assert "inflight_inbox_wake" not in state
+            assert state["last_woken_inbox_digest"] == digest_before
+            assert len(state["confirmed_deliveries"]) == 1
+            assert state["confirmed_deliveries"][0]["agent_id"] == AGENT_ID
+            assert state["confirmed_deliveries"][0]["inbox_signal_keys"] == list(observed_inbox.signal_keys)
+        finally:
+            server.shutdown()
+            runner.join(timeout=5)
+    args.conversation_id = "unbound-conversation"
+    assert host_runtime._probe_pending_inbox_attention(args, host_runtime._watchdog_route(args)).status == "unavailable"
 
     run_cli(
         "manager-inbox",
@@ -1137,7 +1512,7 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         )
     )
     if ack_argv and ack_argv[0] == "loopx":
-        ack_argv = [sys.executable, "-m", "loopx.cli", *ack_argv[1:]]
+        ack_argv = [sys.executable, "-m", "loopx.entrypoint", *ack_argv[1:]]
     ack_proc = subprocess.run(
         ack_argv,
         cwd=workspace,

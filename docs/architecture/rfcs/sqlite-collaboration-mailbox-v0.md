@@ -70,6 +70,20 @@ An adopted request keeps its original receiver and linked Todo after the Todo ch
 
 ## Failure acceptance
 
+The standalone Core distribution ships the Antigravity Language Server RPC, trajectory paging and host error contract used by the watchdog. Workspace uses the same transport and keeps the existing error import available.
+
+Where a bound Antigravity watchdog is active, it checks the addressed Agent's mailbox when the conversation is idle and asks Core for scheduler admission. With pending mail, a Language Server restart and an inbox wake use the same durable reservation. One wake may be in flight per conversation. A successful send response or an exact Host receipt resolves it against the original Goal and Agent. A lost or malformed response, an empty trajectory, and changes to pending mail leave the attempt open for verification. A connection refused before the request reaches the Host releases the reservation for a later admitted attempt. The ordinary Inbox remains readable on reconnect. [Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
+
+The watchdog resolves its registry and runtime through the same rules as the CLI, including `@host-global`. It uses the same project registry reader as Core collaboration, including `source_session_v1`. Every new wake, including restart and idle recovery, requires a current conversation binding to a registered Agent whose Goal permits continuation. Once admitted, re-read the Inbox under the conversation wake lock and recheck the binding before reserving the send. Pending mail that arrived during admission is covered by the same reservation. Existing in-flight attempts can still be reconciled against their saved scope after a binding changes.
+
+An ambiguous wake checks the latest Host steps and advances one historical page per tick. It saves the scan position with the original reservation and applies the observation only if that reservation is still current. Read failures leave the position unchanged. This lets the watchdog find an exact original receipt outside the latest 128 steps while the trajectory grows. The provider's lack of a matching receipt leaves the original attempt pending. A loopback Host test recovers a receipt behind multiple pages and sends the next wake once.
+
+A failed or unreadable scheduler observation leaves new mail pending and creates no wake reservation. A later tick can retry admission against the same Inbox. The `source_session_v1` registry supports lifecycle readback. Its generic governed scheduler continues to refuse execution for that profile.
+
+Two installed Core rehearsals used a real SQLite mailbox and scheduler with a loopback Antigravity Language Server. A committed the request while B's host was offline. Once the bound conversation was idle and reachable, the next watchdog tick woke it without a resend. One run received the send acknowledgement. In the other, a malformed acknowledgement left a pending wake until a new watchdog process read the exact Host receipt. Each run sent one wake, carried the original request through adoption and return, and recorded one terminal consumption in A's original Turn. The loopback exercises the Host protocol and scheduler. A live Antigravity client and model-driven follow-through still need qualification.
+
+The watchdog saves opaque, scoped signal keys with the original wake attempt and promotes them only on confirmed delivery. An Inbox observation covered by the retained wake receipts adds no new Inbox wake, even when some previously visible results are temporarily absent. Newly observed mail can still wake the Agent while another result is unavailable. A confirmed empty Inbox clears the matching deduplication keys, and older receipts without keys use the existing page digest. The existing eight-delivery history bounds this suppression window.
+
 | Injection | Required observation after restart |
 |---|---|
 | Exit before publication commits, or lose the response after commit | The former leaves no visible request. Retrying the latter with the same operation returns one ID and one recipient entry. |
