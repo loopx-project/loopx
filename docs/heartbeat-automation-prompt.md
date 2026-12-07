@@ -726,8 +726,10 @@ retain its identity, and read back its prompt/status. Otherwise call it only whe
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args`; current payloads use
 `quota scheduler-ack-current` so LoopX re-reads the latest hint and owns the
-progression/reset state. The ACK settles that RRULE; an immediate final guard
-may verify the same target but must not be treated as another elapsed poll.
+progression/reset state. The ACK settles that RRULE. Its
+`post_ack_contract.owner=host` scopes the wait to the next scheduling decision.
+Follow the original Turn contract for work and settlement still due. An immediate
+final guard may verify the same target without advancing the poll clock.
 Attempt the host update at most once per hint and
 turn. If it fails or times out, do not retry or ACK; run
 `scheduler_hint.app_automation.failure_hint.cli_args` once to persist the failed
