@@ -30,9 +30,9 @@ def _tokens(input_tokens, cached_input_tokens, output_tokens):
     return dict(input_tokens=input_tokens, cached_input_tokens=cached_input_tokens, output_tokens=output_tokens)
 
 
-def _request(response, usage, turn, thread):
+def _request(response, usage, turn, thread, *, turn_id=TURN):
     return _row("token_usage_record", {
-        "session_id": SESSION, "thread_id": SESSION, "turn_id": TURN, "root_turn_id": TURN,
+        "session_id": SESSION, "thread_id": SESSION, "turn_id": turn_id, "root_turn_id": turn_id,
         "response_id": response, "usage": _tokens(*usage), "turn_token_usage": _tokens(*turn),
         "thread_token_usage": _tokens(*thread),
     })
@@ -120,3 +120,185 @@ def test_wrong_header_and_archived_source_cannot_supply_an_opening(tmp_path, ind
         connection.execute("UPDATE threads SET archived=1 WHERE id=?", (SESSION,))
         connection.commit()
     assert CodexResumeUsageCapture.before_launch(tmp_path, SESSION) is None
+
+
+def _token_count_event(total, last):
+    return _event("token_count", info={
+        "total_token_usage": _tokens(*total),
+        "last_token_usage": _tokens(*last),
+    })
+
+
+def test_compaction_turn_and_subsequent_resumed_turns_preserve_billed_usage_and_reject_tampering(
+    tmp_path, indexed_rollout,
+):
+    """Codex excludes compaction requests from event_msg token_count totals while including them in token_usage_record."""
+    # Turn 1: triggers mid-turn compaction (compact_req = 250 in / 0 cache / 5 out excluded from token_count total).
+    capture_compacting = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture_compacting is not None
+
+    turn1_rows = [
+        _event("task_started", turn_id=TURN, root_turn_id=TURN),
+        _row("turn_context", {"turn_id": TURN, "model": "fixture-model"}),
+        _row("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": PROMPT}]}),
+        _request("c1", (400, 300, 20), (400, 300, 20), (1600, 600, 100)),
+        _token_count_event((1600, 600, 100), (400, 300, 20)),
+        # Internal compaction LLM call advances token_usage_record, followed by compacted + zero-delta token_count.
+        _request("c_compact", (250, 0, 5), (650, 300, 25), (1850, 600, 105)),
+        _row("compacted", {"message": "", "replacement_history": []}),
+        _row("turn_context", {"turn_id": TURN, "model": "fixture-model"}),
+        _token_count_event((1600, 600, 100), (0, 0, 0)),
+        # Post-compaction normal response advances both streams by (120, 80, 10).
+        _request("c2", (120, 80, 10), (770, 380, 35), (1970, 680, 115)),
+        _token_count_event((1720, 680, 110), (120, 80, 10)),
+        _token_count_event((1720, 680, 110), (120, 80, 10)),  # duplicate notification tolerated
+        _event("task_complete", turn_id=TURN, root_turn_id=TURN),
+    ]
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(turn1_rows))
+
+    terminal_turn1 = {"input_tokens": 1720, "cache_tokens": 680, "output_tokens": 110, "model": "fixture-model"}
+    observed_turn1 = capture_compacting.read_attempt(PROMPT, terminal_turn1)
+    assert observed_turn1 == {
+        "input_tokens": 770,
+        "cache_tokens": 380,
+        "output_tokens": 35,
+        "model": "fixture-model",
+    }
+    # Spoofed terminal still fails closed even when compaction occurred.
+    assert capture_compacting.read_attempt(PROMPT, {**terminal_turn1, "input_tokens": 1721}) is None
+
+    # Turn 2: subsequent normal resumed turn in the same thread inherits the (250, 0, 5) compaction offset.
+    capture_next = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture_next is not None
+    next_turn_id = "fixture-post-compaction-turn"
+    next_prompt = "Continue optimization after compaction."
+    turn2_rows = [
+        _event("task_started", turn_id=next_turn_id, root_turn_id=next_turn_id),
+        _row("turn_context", {"turn_id": next_turn_id, "model": "fixture-model"}),
+        _row("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": next_prompt}]}),
+        _request("n1", (300, 260, 15), (300, 260, 15), (2270, 940, 130), turn_id=next_turn_id),
+        _token_count_event((2020, 940, 125), (300, 260, 15)),
+        _request("n2", (200, 180, 12), (500, 440, 27), (2470, 1120, 142), turn_id=next_turn_id),
+        _token_count_event((2220, 1120, 137), (200, 180, 12)),
+        _event("task_complete", turn_id=next_turn_id, root_turn_id=next_turn_id),
+    ]
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(turn2_rows))
+
+    terminal_turn2 = {"input_tokens": 2220, "cache_tokens": 1120, "output_tokens": 137, "model": "fixture-model"}
+    observed_turn2 = capture_next.read_attempt(next_prompt, terminal_turn2)
+    assert observed_turn2 == {
+        "input_tokens": 500,
+        "cache_tokens": 440,
+        "output_tokens": 27,
+        "model": "fixture-model",
+    }
+
+    # Turn 3 (negative): an unexplained gap growth without a compacted record must still be rejected.
+    capture_unexplained = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture_unexplained is not None
+    bad_turn_id = "fixture-unexplained-gap-turn"
+    bad_rows = [
+        _event("task_started", turn_id=bad_turn_id, root_turn_id=bad_turn_id),
+        _row("turn_context", {"turn_id": bad_turn_id, "model": "fixture-model"}),
+        _row("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": next_prompt}]}),
+        _request("b1", (100, 50, 8), (100, 50, 8), (2570, 1170, 150), turn_id=bad_turn_id),
+        _request("b_unexplained", (50, 0, 2), (150, 50, 10), (2620, 1170, 152), turn_id=bad_turn_id),
+        _token_count_event((2320, 1170, 145), (100, 50, 8)),
+        _event("task_complete", turn_id=bad_turn_id, root_turn_id=bad_turn_id),
+    ]
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(bad_rows))
+    assert capture_unexplained.read_attempt(
+        next_prompt, {"input_tokens": 2320, "cache_tokens": 1170, "output_tokens": 145, "model": "fixture-model"}
+    ) is None
+
+
+@pytest.mark.parametrize("tamper", [
+    None,
+    "embedded_full_record_consistent",
+    "missing_last_ordinary_request",
+    "missing_first_ordinary_request",
+    "missing_compaction_request",
+    "mismatched_compaction_response_id",
+    "embedded_latest_record_wrong_response_id",
+    "embedded_latest_record_wrong_session_id",
+    "embedded_latest_record_wrong_turn_id",
+    "embedded_latest_record_wrong_root_turn_id",
+    "embedded_latest_record_wrong_turn_usage",
+    "embedded_latest_record_wrong_thread_usage",
+])
+def test_compaction_surplus_cannot_mask_missing_ordinary_or_compaction_request(
+    tmp_path, indexed_rollout, tamper,
+):
+    """A large compaction request must never mask a missing request or conflicting embedded compaction snapshot."""
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture is not None
+
+    r1 = _request("m1", (600, 300, 35), (600, 300, 35), (1800, 600, 115))
+    tc1 = _token_count_event((1800, 600, 115), (600, 300, 35))
+    # Compaction request (500, 200, 30) is strictly larger than last ordinary request (120, 80, 10).
+    r_comp = _request("m_compact", (500, 200, 30), (1100, 500, 65), (2300, 800, 145))
+    comp_payload = {
+        "compaction_response_id": "m_wrong" if tamper == "mismatched_compaction_response_id" else "m_compact",
+        "message": "",
+        "replacement_history": [],
+    }
+    if tamper and tamper.startswith("embedded_"):
+        embedded = dict(r_comp["payload"])
+        if tamper == "embedded_latest_record_wrong_response_id":
+            embedded["response_id"] = "m_other"
+        elif tamper == "embedded_latest_record_wrong_session_id":
+            embedded["session_id"] = "other-session"
+        elif tamper == "embedded_latest_record_wrong_turn_id":
+            embedded["turn_id"] = "other-turn"
+        elif tamper == "embedded_latest_record_wrong_root_turn_id":
+            embedded["root_turn_id"] = "other-root-turn"
+        elif tamper == "embedded_latest_record_wrong_turn_usage":
+            embedded["turn_token_usage"] = _tokens(1101, 500, 65)
+        elif tamper == "embedded_latest_record_wrong_thread_usage":
+            embedded["thread_token_usage"] = _tokens(2301, 800, 145)
+        comp_payload["latest_token_usage_record"] = embedded
+    comp = _row("compacted", comp_payload)
+    tc_comp = _token_count_event((1800, 600, 115), (0, 0, 0))
+    r2 = _request("m2", (120, 80, 10), (1220, 580, 75), (2420, 880, 155))
+    tc2 = _token_count_event((1920, 680, 125), (120, 80, 10))
+
+    body_rows = [r1, tc1, r_comp, comp, tc_comp, r2, tc2]
+    if tamper == "missing_last_ordinary_request":
+        # Remove only r2 while keeping tc2, terminal (1920, 680, 125), compacted, and task_complete.
+        body_rows = [r1, tc1, r_comp, comp, tc_comp, tc2]
+    elif tamper == "missing_first_ordinary_request":
+        r_comp_shifted = _request("m_compact", (500, 200, 30), (500, 200, 30), (2300, 800, 145))
+        r2_shifted = _request("m2", (120, 80, 10), (620, 280, 40), (2420, 880, 155))
+        body_rows = [tc1, r_comp_shifted, comp, tc_comp, r2_shifted, tc2]
+    elif tamper == "missing_compaction_request":
+        r2_no_comp = _request("m2", (120, 80, 10), (720, 380, 45), (1920, 680, 125))
+        body_rows = [r1, tc1, comp, tc_comp, r2_no_comp, tc2]
+
+    rows = [
+        _event("task_started", turn_id=TURN, root_turn_id=TURN),
+        _row("turn_context", {"turn_id": TURN, "model": "fixture-model"}),
+        _row("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": PROMPT}]}),
+        *body_rows,
+        _event("task_complete", turn_id=TURN, root_turn_id=TURN),
+    ]
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(rows))
+
+    terminal = {"input_tokens": 1920, "cache_tokens": 680, "output_tokens": 125, "model": "fixture-model"}
+    observed = capture.read_attempt(PROMPT, terminal)
+    if tamper in (None, "embedded_full_record_consistent"):
+        assert observed == {
+            "input_tokens": 1220,
+            "cache_tokens": 580,
+            "output_tokens": 75,
+            "model": "fixture-model",
+        }
+    else:
+        assert observed is None

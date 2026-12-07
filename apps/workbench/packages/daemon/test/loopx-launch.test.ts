@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { imagePathNote } from '../src/attachments.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
+import { HttpError } from '../src/errors.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 
 // A core shaped like the real one: projects carry an opaque reference and a title, never a path,
@@ -92,7 +94,7 @@ const interrupted = (turnId: string) => ({ type: 'turn.error', turnId, data: { c
 const rejects = (p: Promise<unknown>, status: number, code?: string) =>
   assert.rejects(p, (err: any) => err.status === status && (code === undefined || err.details?.code === code));
 
-test('a directory inside LOOCHAT_WORKDIRS works with or without pre-granted --scan-path, while outside or missing dirs are rejected', async () => {
+test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-granted --scan-path, while outside or missing dirs are rejected', async () => {
   const { service } = harness();
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
   assert.equal(preview.workspace, granted);
@@ -105,7 +107,7 @@ test('a directory inside LOOCHAT_WORKDIRS works with or without pre-granted --sc
   assert.equal(proposals.get(ungrantedPreview.proposalId).normalized_parameters.workspace_path, other);
   assert.equal(proposals.get(ungrantedPreview.proposalId).normalized_parameters.workspace_ref, workspaceRef(other));
 
-  // Outside LOOCHAT_WORKDIRS or missing directories are still strictly rejected with 400.
+  // Outside LOOPX_WORKBENCH_WORKDIRS or missing directories are still strictly rejected with 400.
   const outside = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-outside-')));
   await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400);
   await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);
@@ -135,6 +137,36 @@ test('a launch whose first message failed sends it on retry instead of reporting
   const again = await service.apply({ proposalId: preview.proposalId });
   assert.equal(again.reused, true);
   assert.equal(turns.length, 1, 'not sent twice');
+});
+
+test('pictures a launch carries go with its first message for an agent that reads them; for one that cannot they are stored with the conversation and named in the text, and the Goal is created all the same', async () => {
+  const pictures = [{ data: 'AAAA', mimeType: 'image/png' }];
+  const launchWithPictures = (reads: boolean) => {
+    const manager = fakeManager();
+    const stored = { images: [{ data: 'AAAA', mimeType: 'image/png', path: `/data/attachments/img-${reads ? 1 : 2}.png` }] };
+    const sent: Array<{ text: string; images: unknown }> = [];
+    Object.assign(manager.api, {
+      getThread: () => ({ agent: 'codex', model: 'm' }),
+      checkImages: async () => { if (!reads) throw new HttpError(400, 'this agent does not read images'); },
+      attachments: { save: (_id: string, images: unknown) => { assert.deepEqual(images, pictures); return stored; } },
+      startTurn: async (_id: string, input: { text: string; images: unknown }) => { sent.push(input); return { turnId: 'turn-1' }; },
+    });
+    return { ...harness('none', { manager }), sent, stored };
+  };
+  const seeing = launchWithPictures(true);
+  let preview = await seeing.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
+  const done = await seeing.service.apply({ proposalId: preview.proposalId, agent: 'codex', images: pictures });
+  assert.equal(done.threadId, 't1');
+  assert.equal(seeing.sent.length, 1);
+  assert.equal(seeing.sent[0]!.images, pictures, 'sent as pictures');
+  assert.equal(seeing.sent[0]!.text, `开始推进 Goal「${preview.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`);
+  // An agent that cannot read pictures still gets its Goal: the pictures are stored with the conversation and named in the text.
+  const blind = launchWithPictures(false);
+  preview = await blind.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
+  await blind.service.apply({ proposalId: preview.proposalId, agent: 'codex', images: pictures });
+  assert.equal(blind.sent.length, 1, 'the first message goes out');
+  assert.equal(blind.sent[0]!.images.length, 0);
+  assert.ok(blind.sent[0]!.text.endsWith(imagePathNote(blind.stored.images)), 'with where the pictures are kept');
 });
 
 test('joining a Goal works in its registered root, read-only unless the Goal was created writable here', async () => {

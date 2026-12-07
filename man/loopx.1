@@ -1,4 +1,4 @@
-.TH LOOPX 1 "" "LoopX 2.4.1" "User Commands"
+.TH LOOPX 1 "" "LoopX 2.4.2" "User Commands"
 .SH NAME
 loopx \- control-plane helper for long-running agent work
 .SH SYNOPSIS
@@ -108,6 +108,9 @@ Preview an explicit local\-state path migration or receipt\-bound rollback; stop
 .TP
 \fBloopx todo \-\-help\fR
 Show todo lifecycle commands.
+.TP
+\fBloopx remote\-authority inspect \-\-goal\-id <goal\-id> \-\-agent\-id <agent\-id>\fR
+Read a configured remote probe Todo and report safe diagnostics; never admit execution.
 .TP
 \fBloopx coordination\-shadow \-\-help\fR
 Inspect, bootstrap, or revision\-fenced rollback the default\-off Stage 2C file shadow.

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from importlib.metadata import PathDistribution
+from importlib.metadata import PackageNotFoundError, PathDistribution
 import json
 import os
 from pathlib import Path
@@ -526,6 +526,71 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
 
 
 @pytest.mark.parametrize(
+    ("version_header", "lookup_fails"),
+    [
+        pytest.param(b"Version: \xff\n", False, id="non-utf8"),
+        pytest.param(b"Version: \xff\n", True, id="non-utf8-fails-during-lookup"),
+        pytest.param(b"", False, id="missing-version"),
+    ],
+)
+def test_installed_companion_with_invalid_version_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version_header: bytes, lookup_fails: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from loopx import python_install_owner
+    from loopx.capabilities import catalog
+    from loopx.capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
+
+    core_info = tmp_path / "loopx_core-2.4.1.dist-info"
+    core_info.mkdir()
+    (core_info / "METADATA").write_text("Name: loopx-core\nVersion: 2.4.1\n", encoding="utf-8")
+    companion = "loopx-capability-issue-fix"
+    companion_info = tmp_path / "loopx_capability_issue_fix-2.4.1.dist-info"
+    companion_info.mkdir()
+    (companion_info / "METADATA").write_bytes(b"Name: loopx-capability-issue-fix\n" + version_header)
+    member = tmp_path / "loopx/capabilities/issue_fix/workflow_plan.py"
+    member.parent.mkdir(parents=True)
+    member.touch()
+    (companion_info / "RECORD").write_text(f"{member.relative_to(tmp_path).as_posix()},,\n", encoding="utf-8")
+    installed = {"loopx-core": PathDistribution(core_info), companion: PathDistribution(companion_info)}
+
+    def lookup(name: str) -> PathDistribution:
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        if lookup_fails and name == companion:
+            installed[name].read_text("METADATA")
+        return installed[name]
+
+    def discover(*, name: str) -> list[PathDistribution]:
+        assert name == companion
+        return [installed[name]]
+
+    monkeypatch.setattr(python_install_owner, "distribution", lookup)
+    monkeypatch.setattr(python_install_owner.Distribution, "discover", discover)
+    monkeypatch.setattr(catalog, "find_spec", lambda _: None)
+    monkeypatch.setattr(python_install_owner, "find_spec", lambda _: SimpleNamespace(origin=str(member)))
+    monkeypatch.setattr(python_install_owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
+
+    state = python_install_owner.inspect_builtin_capability_distribution(
+        companion, ("loopx.capabilities.issue_fix.workflow_plan",), builtin_cli_present=False,
+    )
+    assert state["installed"] is True
+    assert state["ready"] is False
+    assert state["version"] is None
+    assert state["reasons"] == ["invalid_companion_metadata"]
+    packet = catalog.build_capability_catalog_packet()
+    capability = next(row for row in packet["capabilities"] if row["id"] == "issue-fix")
+    provider = next(row for row in packet["providers"] if row["id"] == companion)
+    assert provider["unavailable_reason"] == "invalid_companion_metadata"
+    assert capability["provider_id"] == companion
+    assert capability["provider_state"] == {
+        "declared": True, "installed": True, "enabled": True, "ready": False,
+    }
+    assert not issue_fix_workflow_installed(builtin_cli_present=False)
+
+
+@pytest.mark.parametrize(
     "raw_direct_url",
     [
         "{corrupt-json",
@@ -559,6 +624,7 @@ def test_inspect_builtin_capability_distribution_handles_corrupt_direct_url_meta
 
     fake_dist = SimpleNamespace(
         version="2.4.1",
+        metadata={"Version": "2.4.1"},
         read_text=_read_text,
         files=[],
         locate_file=lambda path: package_parent / str(path),

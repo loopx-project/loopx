@@ -24,6 +24,7 @@ from .effective_action import EffectiveAction
 from .error_codes import HeartbeatReceiptIdentityConflictError
 from .execution_preparation import quota_prepared_lease_receipt_fields
 from .heartbeat_receipt import (
+    heartbeat_admission_next_action_details,
     heartbeat_admission_resume_details,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
@@ -537,6 +538,9 @@ def quota_rollout_details(
     }
     if closeout_required:
         details.update(heartbeat_admission_resume_details(todo_id=todo_id, selected_todo=selected_todo))
+        details.update(heartbeat_admission_next_action_details(
+            todo_id=todo_id, agent_id=getattr(args, "agent_id", None), lane=payload.get("agent_lane_next_action"),
+        ))
     recovery = payload.get("unsettled_host_turn_recovery")
     if (
         not getattr(args, "scheduler_observation", False)

@@ -23,7 +23,7 @@ for (const adapter of ['claude', 'agy']) test(`${adapter}: independent account c
   const email = adapter === 'claude' ? 'new@example.com' : 'agy-new@example.com';
   const fixture = fileURLToPath(new URL('../../daemon/test/fixtures/fake-claude-auth.mjs', import.meta.url));
   const daemon = await startDaemon({
-    LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: adapter, adapter, command: [adapter === 'claude' ? 'fake-claude' : 'fake-agy'], env: adapter === 'claude' ? { CLAUDE_CONFIG_DIR: source, LOOCHAT_CLAUDE_BIN: fixture } : { HOME: source, LOOCHAT_AGY_HOME: config } }] }),
+    LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: adapter, adapter, command: [adapter === 'claude' ? 'fake-claude' : 'fake-agy'], env: adapter === 'claude' ? { CLAUDE_CONFIG_DIR: source, LOOPX_WORKBENCH_CLAUDE_BIN: fixture } : { HOME: source, LOOPX_WORKBENCH_AGY_HOME: config } }] }),
   });
   let browser;
   try {
@@ -39,9 +39,9 @@ for (const adapter of ['claude', 'agy']) test(`${adapter}: independent account c
         page.on('pageerror', error => errors.push(String(error)));
         const mode = `${mobile ? 'phone' : 'desktop'}-${colorScheme}`;
         const shot = async name => {
-          if (!process.env.LOOCHAT_E2E_SHOTS_DIR) return;
-          mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-          await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `accounts-${adapter}-${mode}-${name}.png`), animations: 'disabled' });
+          if (!process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) return;
+          mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+          await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `accounts-${adapter}-${mode}-${name}.png`), animations: 'disabled' });
         };
         await openUi(page, daemon);
         await page.evaluate(() => { location.hash = '#/agents'; });

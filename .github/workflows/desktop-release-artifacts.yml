@@ -9,8 +9,10 @@ on:
       - "examples/desktop-icon-alpha-smoke.py"
       - "examples/desktop-release-workflow-smoke.py"
       - "scripts/desktop_macos_signing.py"
+      - "scripts/desktop_node_sidecar.py"
       - "scripts/desktop_release_artifacts.py"
       - "tests/desktop/test_desktop_signing_workflow.py"
+      - "tests/desktop/test_node_sidecar.py"
   release:
     types: [published]
   workflow_dispatch:

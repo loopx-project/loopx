@@ -75,7 +75,7 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
   await box.getByRole('button', { name: '接力继续' }).waitFor();
   await box.getByRole('button', { name: '取消' }).waitFor();
 
-  const shotDir = process.env.LOOCHAT_FORK_SHOTS;
+  const shotDir = process.env.LOOPX_WORKBENCH_FORK_SHOTS;
   if (shotDir) {
     mkdirSync(shotDir, { recursive: true });
     await page.waitForTimeout(250);
@@ -94,8 +94,9 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
   // Opens new handoff thread nested under parent topic with 12px handoff icon; anchor never leaks.
   await page.locator('.markdown').filter({ hasText: '子话题讨论' }).last().waitFor({ timeout: 10_000 });
   assert.equal(await page.locator('.row.user').count(), 1, 'no root turns replayed');
-  assert.equal(await page.locator('.row.user').filter({ hasText: '<loochat-fork-anchor>' }).count(), 0);
-  await page.locator('.sidebar-inner .handover-member .fork-kind-ico[aria-label="接力继续"]').first().waitFor({ timeout: 10_000 });
+  assert.equal(await page.locator('.row.user').filter({ hasText: '<loopx-context kind="fork-anchor">' }).count(), 0);
+  await page.locator('.sidebar-inner .handover-member .handover-member-badge .fork-kind-ico[aria-label="接力继续"]').first().waitFor({ timeout: 10_000 });
+  await page.locator('.sidebar-inner .handover-member', { hasText: '子话题讨论' }).locator('.handover-member-badge .agent-mark').first().waitFor({ timeout: 5_000 });
 
   // Reopen from root via topbar ... -> 接力继续, switch Agent to agy, and click empty circular send ("接力继续").
   await page.locator('.sidebar-inner').getByText('主线重构').first().click();
@@ -107,10 +108,11 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
   await box.getByRole('button', { name: '接力继续' }).click();
   await box.waitFor({ state: 'detached', timeout: 10_000 });
 
-  // Continues immediately on the switched agent (agy) with 0-token anchor + paired loochat history.
+  // Continues immediately on the switched agent (agy) with 0-token anchor + paired loopx-context history.
   await page.locator('.topbar-title', { hasText: '主线重构（继续）' }).waitFor({ timeout: 10_000 });
+  await page.locator('.sidebar-inner .handover-member', { hasText: '主线重构（继续）' }).locator('.handover-member-badge .agent-mark[aria-label*="Antigravity"]').first().waitFor({ timeout: 5_000 });
   await page.locator('.markdown').filter({ hasText: 'echo:接着上面的事情继续做' }).last().waitFor({ timeout: 10_000 });
-  assert.equal(await page.locator('.row.user').filter({ hasText: '<loochat-fork-anchor>' }).count(), 0);
+  assert.equal(await page.locator('.row.user').filter({ hasText: '<loopx-context kind="fork-anchor">' }).count(), 0);
 
   const allThreads = await (await api(daemon, '/api/threads')).json();
   const continued = allThreads.find((t) => t.title === '主线重构（继续）');
@@ -120,9 +122,9 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
   assert.equal(continued.forkKind, 'handoff');
   const contEvents = await (await api(daemon, `/api/threads/${continued.id}/events`)).json();
   const firstStart = contEvents.find((e) => e.type === 'turn.started');
-  assert.match(String(firstStart.data.text), /<loochat-fork-anchor>/);
+  assert.match(String(firstStart.data.text), /<loopx-context kind="fork-anchor">/);
   assert.match(String(firstStart.data.text), /主线第一轮讨论方案 A 与 C/);
-  assert.match(String(firstStart.data.text), new RegExp(`loochat history ${root.id} --turns 6`));
+  assert.match(String(firstStart.data.text), new RegExp(`loopx-context history ${root.id} --turns 6`));
 
   // Promote a derived child out to a standalone top-level topic via right-click menu.
   const childRow = page.locator('.sidebar-inner .handover-member', { hasText: '子话题讨论' }).first();
@@ -189,9 +191,10 @@ test('reply-footer fork icon does Codex 1-click native fork and nests under pare
   const topicToggle = page.locator('.sidebar-inner .handover-group', { hasText: '两轮对话' }).locator('.handover-toggle').first();
   await topicToggle.locator('.stack-line .stack-chip').first().waitFor({ timeout: 5_000 });
   assert.equal(await topicToggle.getByText(/并行/).count(), 0, 'drawer toggle uses Coding Agent icon stack instead of text label');
-  await page.locator('.sidebar-inner .handover-member .fork-kind-ico[aria-label="原生分叉"]').first().waitFor({ timeout: 5_000 });
+  await page.locator('.sidebar-inner .handover-member .handover-member-badge .fork-kind-ico[aria-label="原生分叉"]').first().waitFor({ timeout: 5_000 });
+  await page.locator('.sidebar-inner .handover-member', { hasText: '两轮对话（分叉）' }).locator('.handover-member-badge .agent-mark').first().waitFor({ timeout: 5_000 });
 
-  const shotDir = process.env.LOOCHAT_FORK_SHOTS;
+  const shotDir = process.env.LOOPX_WORKBENCH_FORK_SHOTS;
   if (shotDir) {
     mkdirSync(shotDir, { recursive: true });
     await page.waitForTimeout(200);
@@ -276,12 +279,12 @@ test('packaged fresh upgrade migrates project handoffs titled 助手 and already
   const upgradeRoot = mkdtempSync(join(tmpdir(), 'loochat-legacy-upgrade-e2e-'));
   const dataDir = join(upgradeRoot, 'data');
   const workdir = join(upgradeRoot, 'work');
-  const shotDir = process.env.LOOCHAT_LEGACY_SHOTS_DIR;
+  const shotDir = process.env.LOOPX_WORKBENCH_LEGACY_SHOTS_DIR;
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(workdir, { recursive: true });
   if (shotDir) mkdirSync(shotDir, { recursive: true });
 
-  const startUpgradeDaemon = () => startDaemon({ LOOCHAT_DATA_DIR: dataDir, LOOCHAT_WORKDIRS: workdir });
+  const startUpgradeDaemon = () => startDaemon({ LOOPX_WORKBENCH_DATA_DIR: dataDir, LOOPX_WORKBENCH_WORKDIRS: workdir });
   let seedDaemon;
   let boot1;
   let boot2;
@@ -415,7 +418,7 @@ test('packaged v1 upgrade clears v1-grouped custom assistants and preserves prom
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(workdir, { recursive: true });
 
-  const startUpgradeDaemon = () => startDaemon({ LOOCHAT_DATA_DIR: dataDir, LOOCHAT_WORKDIRS: workdir });
+  const startUpgradeDaemon = () => startDaemon({ LOOPX_WORKBENCH_DATA_DIR: dataDir, LOOPX_WORKBENCH_WORKDIRS: workdir });
   let seedDaemon;
   let boot1;
   let boot2;
@@ -571,7 +574,7 @@ test('inline handoff composer supports pasting and picking images, blocks text-o
 
   await page.locator('.topbar-title', { hasText: '接力贴图主线（继续）' }).waitFor({ timeout: 10_000 });
   await page.locator('.row.user .sent-images img').first().waitFor({ timeout: 10_000 });
-  assert.equal(await page.locator('.row.user').filter({ hasText: '<loochat-fork-anchor>' }).count(), 0);
+  assert.equal(await page.locator('.row.user').filter({ hasText: '<loopx-context kind="fork-anchor">' }).count(), 0);
 
   const created = (await (await api(daemon, '/api/threads')).json()).find((t) => t.title === '接力贴图主线（继续）');
   assert.ok(created, 'image-only handoff thread exists');
@@ -579,7 +582,7 @@ test('inline handoff composer supports pasting and picking images, blocks text-o
   const events = await (await api(daemon, `/api/threads/${created.id}/events`)).json();
   const start = events.find((e) => e.type === 'turn.started');
   assert.equal(start?.data?.images?.length, 1);
-  assert.match(String(start?.data?.text ?? ''), /<loochat-fork-anchor>/);
+  assert.match(String(start?.data?.text ?? ''), /<loopx-context kind="fork-anchor">/);
 });
 
 test('inline handoff composer discards delayed model refresh from the previous agent after switching agents', async () => {

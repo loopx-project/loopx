@@ -31,7 +31,7 @@ loopx workflow-skills --install
 loopx doctor
 ```
 
-You need Python 3.11+ and Node.js 22.22.3+ (24 LTS recommended). See
+You need Python 3.11+ and Node.js 24.21.0+ (24 LTS). See
 [Installing LoopX](installing-loopx.md) for pipx, uv, the no-clone installer,
 and upgrades. Choose one installation owner rather than layering another copy
 over a working installation. Open or restart the agent host after registering

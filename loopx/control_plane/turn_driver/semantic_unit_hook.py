@@ -119,7 +119,7 @@ def _run_semantic_unit_obs_command(
     obs["truncated"] = run_result["truncated"]
     obs["output"] = run_result.get("prefetched_output", "")
     obs["latency_ms"] = run_result["latency_ms"]
-    return obs, True
+    return obs, run_result.get("executed") is not False
 
 
 def _format_semantic_unit_hook_output(
@@ -131,8 +131,8 @@ def _format_semantic_unit_hook_output(
     if receipt.get("operator") == "FoldToReceipt" and isinstance(receipt.get("replacement_text"), str):
         additional_context = str(receipt["replacement_text"])
     else:
-        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False)
-        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False)
+        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False, sort_keys=True)
+        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False, sort_keys=True)
         reason_note = str(
             receipt.get("error_observation") or "Semantic-unit fold kept raw context intact (KeepRaw)."
         )
@@ -244,7 +244,9 @@ def _evaluate_semantic_unit_fold(
     )
     baseline_text = fold_req.get("baseline_text")
     if baseline_tokens is None and isinstance(baseline_text, str):
-        measured_base = count_verifiable_tokens(baseline_text, encoding_name=encoding_name, token_counter=token_counter)
+        measured_base = count_verifiable_tokens(
+            baseline_text, encoding_name=encoding_name, token_counter=token_counter, allow_fold_fallback=True,
+        )
         if measured_base is not None:
             baseline_tokens = measured_base[0]
             if tokenizer_meta is None:
@@ -304,7 +306,9 @@ def _evaluate_semantic_unit_fold(
         preview = call_fold(rep_tokens=1, min_sav=1, cold_amort=0, tok_meta=tokenizer_meta)
         preview_text = preview.get("replacement_text")
         measured_rep = (
-            count_verifiable_tokens(preview_text, encoding_name=encoding_name, token_counter=token_counter)
+            count_verifiable_tokens(
+                preview_text, encoding_name=encoding_name, token_counter=token_counter, allow_fold_fallback=True,
+            )
             if isinstance(preview_text, str)
             else None
         )

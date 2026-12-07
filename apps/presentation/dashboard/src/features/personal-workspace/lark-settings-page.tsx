@@ -92,10 +92,18 @@ function larkConnectionHealth(connection: LarkGoalConnection, t: WorkspaceTransl
       case "historical_context_only": detail = "lark.health.historicalContextDetail"; break;
       case "bot_message":
       case "self_message": detail = "lark.health.botContextDetail"; break;
+      case "bot_loop_hop_limit":
+      case "bot_loop_cooldown": detail = "lark.health.botLoopGuardedDetail"; break;
       case "human_identity_unverified": detail = "lark.health.senderUnverifiedDetail"; break;
     }
     return {
-      label: t(reason === "human_identity_unverified" ? "lark.health.senderUnverified" : "lark.health.contextCaptured"),
+      label: t(
+        reason === "human_identity_unverified"
+          ? "lark.health.senderUnverified"
+          : (reason === "bot_loop_hop_limit" || reason === "bot_loop_cooldown")
+            ? "lark.health.botLoopGuarded"
+            : "lark.health.contextCaptured"
+      ),
       detail: t(detail),
       state: reason === "human_identity_unverified" ? "not_ready" : "ready",
     };
@@ -109,6 +117,17 @@ function larkConnectionHealth(connection: LarkGoalConnection, t: WorkspaceTransl
   }
   if (connection.last_event_status === "ignored" && connection.last_event_reason === "self_message") {
     return { label: t("lark.health.listening"), detail: t("lark.health.ignoredSelf"), state: "ready" };
+  }
+  if (
+    connection.last_event_status === "ignored"
+    && (connection.last_event_reason === "bot_loop_hop_limit"
+      || connection.last_event_reason === "bot_loop_cooldown")
+  ) {
+    return {
+      label: t("lark.health.botLoopGuarded"),
+      detail: t("lark.health.botLoopGuardedDetail"),
+      state: "ready",
+    };
   }
   if (
     connection.health_error_code === "lark_event_route_mismatch"

@@ -1,0 +1,111 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { askPaths, pathStat, resetPathPresence, type AskPaths, type PathKind } from '../src/path-presence.js';
+
+const settled = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test('paths are asked about together, a moment later, once; what is there is remembered for half an hour, what is missing for two minutes, or sooner when anything new is asked, no answer for one', async context => {
+  resetPathPresence();
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const asks: string[][] = [];
+  let answer: (paths: string[]) => Promise<Array<{ path: string; kind: PathKind }>> = async paths => paths.map(path => ({ path, kind: path.endsWith('.png') ? 'image' : 'missing' }));
+  const ask: AskPaths = async paths => { asks.push(paths); return answer(paths); };
+  askPaths('t', ['/a.png', '/b.ts'], ask);
+  askPaths('t', ['/a.png', '/c.md'], ask);
+  askPaths('other', ['/a.png'], ask);
+  assert.equal(pathStat('t', '/a.png'), undefined, 'nothing is known before the answer');
+  assert.deepEqual(asks, [], 'not at once');
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks.map(paths => [...paths].sort()).sort(), [['/a.png'], ['/a.png', '/b.ts', '/c.md']], 'one ask per conversation, each path once');
+  assert.deepEqual(pathStat('t', '/a.png'), { kind: 'image' });
+  assert.deepEqual(pathStat('t', '/b.ts'), { kind: 'missing' });
+  // Known paths are not asked about again; a missing one is after two minutes, a file still is not after ten.
+  asks.length = 0;
+  askPaths('t', ['/a.png', '/b.ts'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks, []);
+  // A missing one goes along with the next new question: the agent may have written it since.
+  answer = async paths => paths.map(path => ({ path, kind: path.endsWith('.png') ? 'image' : 'missing' }));
+  askPaths('t', ['/d.md'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks.map(paths => [...paths].sort()), [['/b.ts', '/c.md', '/d.md']], 'asked again with the new one');
+  askPaths('t', ['/b.ts'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks.map(paths => [...paths].sort()), [['/b.ts', '/c.md', '/d.md']], 'an answer of missing again is not asked for at once');
+  context.mock.timers.tick(2 * 60e3 + 1);
+  asks.length = 0;
+  askPaths('t', ['/a.png', '/b.ts'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks.map(paths => [...paths].sort()), [['/b.ts', '/c.md', '/d.md']], 'expired, each on its own');
+  context.mock.timers.tick(10 * 60e3);
+  asks.length = 0;
+  askPaths('t', ['/a.png'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks, [], 'half an hour for what is there');
+  // No answer: asked again in a minute, not at once; a refusal is not a link.
+  answer = async () => { throw new Error('offline'); };
+  asks.length = 0;
+  const missing = ['/b.ts', '/c.md', '/d.md', '/new.txt'];
+  askPaths('t', ['/new.txt'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks.map(paths => [...paths].sort()), [missing]);
+  assert.equal(pathStat('t', '/new.txt'), undefined, 'still unknown');
+  askPaths('t', ['/new.txt'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks.map(paths => [...paths].sort()), [missing], 'not at once');
+  context.mock.timers.tick(60e3 + 1);
+  asks.length = 0;
+  askPaths('t', ['/new.txt'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks, [['/new.txt']], 'asked again in a minute');
+  resetPathPresence();
+});
+
+test('a path that is there but closed to the conversation opens when an answer names it: a finished answer asks about its own words at once, otherwise it goes along with the next new question', async context => {
+  resetPathPresence();
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const asks: string[][] = [];
+  let closed = true;
+  const ask: AskPaths = async paths => { asks.push(paths); return paths.map(path => ({ path, kind: closed ? 'denied' : 'file' })); };
+  // Named first in a person's own words: the daemon has no answer to vouch for it yet.
+  askPaths('t', ['/out/x.md'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks, [['/out/x.md']]);
+  assert.deepEqual(pathStat('t', '/out/x.md'), { kind: 'denied' }, 'no link yet');
+  asks.length = 0;
+  askPaths('t', ['/out/x.md'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks, [], 'not at once without news');
+  closed = false;
+  askPaths('t', ['/out/x.md'], ask, true);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks, [['/out/x.md']], 'a finished answer asks again at once');
+  assert.deepEqual(pathStat('t', '/out/x.md'), { kind: 'file' });
+  // Another closed one goes along with the next new question.
+  closed = true;
+  asks.length = 0;
+  askPaths('t', ['/out/y.md'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(pathStat('t', '/out/y.md'), { kind: 'denied' });
+  asks.length = 0;
+  closed = false;
+  askPaths('t', ['/new.txt'], ask);
+  context.mock.timers.tick(60);
+  await settled();
+  assert.deepEqual(asks.map(paths => [...paths].sort()), [['/new.txt', '/out/y.md']], 'the closed one goes along');
+  assert.deepEqual(pathStat('t', '/out/y.md'), { kind: 'file' });
+  resetPathPresence();
+});

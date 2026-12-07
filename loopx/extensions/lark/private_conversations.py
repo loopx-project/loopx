@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 import re
 import time
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 import zlib
 
 from ...capabilities.native_chat.external_conversations import (
@@ -149,24 +149,27 @@ class LarkPrivateConversations(
         self.steward_reports = LarkStewardReports(self)
         setattr(controller, "steward_report_provider", self.steward_reports)
 
-    def profiles(self) -> dict[str, dict[str, str]]:
+    def profiles(self) -> dict[str, dict[str, Any]]:
         """Discover current App configuration, never authorize a conversation."""
         bindings = self.bindings.read()["bindings"]
         if not bindings:
             return {}
         apps = self.configured_profile_apps()
-        profiles: dict[str, dict[str, str]] = {}
+        profiles: dict[str, dict[str, Any]] = {}
         for row in bindings:
             transport_ref = str(row["transport_ref"])
             app_id = apps.get(transport_ref, "")
             if row.get("enabled") is not True or not app_id or identity_ref(app_id) != row["provider_ref"]:
                 continue
-            profiles[transport_ref] = {
+            entry: dict[str, Any] = {
                 "cli_bin": self.cli_bin, "provider_ref": str(row["provider_ref"]),
                 "bot_app_id": app_id, "audience": str(row.get("audience", "owner")),
                 "context_kind": str(row["context_kind"]), "binding_id": str(row["binding_id"]),
                 "consumer_ref": hashlib.sha256(app_id.encode("utf-8")).hexdigest()[:32],
             }
+            if row.get("audience") == "group" and isinstance(row.get("group_refs"), list):
+                entry["group_refs"] = [str(ref) for ref in row["group_refs"]]
+            profiles[transport_ref] = entry
         return profiles
 
     def configured_profile_apps(self, *, cli_bin: str | None = None) -> dict[str, str]:
@@ -499,7 +502,11 @@ class LarkPrivateConversations(
             "reply": {
                 "enabled": True, "sender_profile": profile, "sender_identity": "bot",
                 "bot_display_name": observation["bot_display_name"], "chat_id": chat_id,
-                "placement_policy": "source_thread" if source.get("group_ref") else "source_context",
+                "placement_policy": (
+                    "source_thread"
+                    if source.get("group_ref") and str(event.get("chat_mode") or "").strip().lower() == "topic"
+                    else "source_context"
+                ),
                 "received_reaction_emoji": "Get" if self.reaction_feedback else "",
                 "received_reaction_policy": "retain",
                 "processing_reaction_emoji": "OnIt" if self.reaction_feedback else "",
@@ -1389,10 +1396,22 @@ class LarkPrivateConversations(
                 store.events_after(sid, tid, None)
                 if turn.get("error_code") in {"host_gate", "response_timeout", "resume_failed"} else []
             )
+            has_attachments = bool(
+                turn.get("attachments") or native.get("attachments") or record.get("attachments")
+            )
+            recovery_meta = _mapping(native.get("context_recovery") or record.get("context_recovery"))
+            exhausted_preparation = any(
+                isinstance(recovery_meta.get(key), int)
+                and not isinstance(recovery_meta.get(key), bool)
+                and recovery_meta.get(key) >= 3
+                for key in ("preparation_attempt", "quota_attempt", "routing_attempt")
+            )
             preparation_recovery = (
                 _mapping(record["source"]).get("private_human_message") is True
                 and _mapping(selected["binding"]).get("context_kind") in {"project", "steward"}
                 and not native.get("agent_target")
+                and not has_attachments
+                and not exhausted_preparation
             )
             return manager_failure_reply(turn, phase_events=events, preparation_recovery=preparation_recovery)[1] + " 原会话已保留。", False, None
         if turn["status"] == "completed":

@@ -52,6 +52,10 @@ def base_env(root: Path) -> tuple[dict[str, str], Path, Path]:
         "PATH": os.environ.get("PATH", ""),
         "SHELL": "/bin/zsh",
     }
+    if not env.get("npm_config_cache") and not env.get("NPM_CONFIG_CACHE"):
+        host_npm_cache = Path.home() / ".npm"
+        if host_npm_cache.is_dir():
+            env["npm_config_cache"] = str(host_npm_cache)
     return env, bin_dir, releases_dir
 
 

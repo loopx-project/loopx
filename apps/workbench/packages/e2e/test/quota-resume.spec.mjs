@@ -36,8 +36,8 @@ before(async () => {
   setQuota(10);
   daemon = await startDaemon({
     // Fast ticks and a short grace keep the recovery within a test run; production keeps 30 s / 2 min.
-    LOOCHAT_RESUME_TICK_MS: '1000', LOOCHAT_RESUME_GRACE_MS: '1000',
-    LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [
+    LOOPX_WORKBENCH_RESUME_TICK_MS: '1000', LOOPX_WORKBENCH_RESUME_GRACE_MS: '1000',
+    LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [
       { id: 'agy', adapter: 'agy', label: 'Agent 1', command: ['fake-agy'], env: { FAKE_HANDOVER_QUOTA: join(dir, 'agy.json'), FAKE_HANDOVER_EXHAUST_ONCE: join(dir, 'exhausted-convs') } },
       { id: 'agy2', adapter: 'agy', label: 'Agent 2', command: ['fake-agy'], env: { FAKE_HANDOVER_QUOTA: join(dir, 'agy2.json') } },
     ] }),

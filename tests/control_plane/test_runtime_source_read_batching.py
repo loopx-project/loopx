@@ -394,3 +394,19 @@ def test_unsettled_or_failed_hash_records_no_digest(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "read_bytes", original)
     assert _fresh_process_fingerprint() == serial_fingerprint(root)
     assert not namespace.exists(), "the memo never creates the runtime namespace"
+
+
+def test_fold_meter_worker_and_modules_invalidate_same_path_revision(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime, "_control_plane_root", lambda: tmp_path)
+    paths = [tmp_path / "measure-worker.cjs", tmp_path / "meter_assets/cjs/encoding/o200k_base.js"]
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"first")
+    previous = runtime._runtime_fingerprint()
+    for path in paths:
+        path.write_bytes(b"other")
+        current = runtime._runtime_fingerprint()
+        assert current != previous
+        previous = current
+    (tmp_path / "unrelated.js").write_bytes(b"ignored")
+    assert runtime._runtime_fingerprint() == previous

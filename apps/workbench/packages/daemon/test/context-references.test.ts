@@ -16,7 +16,7 @@ import { ThreadManager } from '../src/threads.js';
 import { sessionEnvironment } from '../src/adapters/types.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const wire = (reference: unknown) => `<loochat-references>\n${JSON.stringify([reference])}\n</loochat-references>\n\nCompare the discussion.`;
+const wire = (reference: unknown) => `<loopx-context kind="references">\n${JSON.stringify([reference])}\n</loopx-context>\n\nCompare the discussion.`;
 
 test('reference API and CLI: explicit scope, fixed history, pagination, long answers and missing sources', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-references-'));
@@ -62,11 +62,11 @@ test('reference API and CLI: explicit scope, fixed history, pagination, long ans
     assert.throws(() => manager.references.prepare(recipient.id, wire(reference), false), /separate attachment/);
     assert.throws(() => manager.references.prepare(recipient.id, wire(reference), true), /separate attachment/, 'human-looking wire alone has no authority');
     const prepared = manager.references.prepare(recipient.id, wire(reference), true, undefined, [reference.id]);
-    assert.match(prepared.text, /loochat references/);
+    assert.match(prepared.text, /loopx-context references/);
     assert.throws(() => manager.references.read(recipient.id, { id: reference.id }), /not attached/, 'validation does not grant a rejected send');
     await send(recipient.id, wire(reference), [reference.id]);
     const env = tools.environment(recipient.id)!;
-    const cli = (...args: string[]) => new Promise<any>((resolve, reject) => execFile(process.execPath, [join(here, '../bin/loochat'), 'references', reference.id, ...args], { env: sessionEnvironment({}, env) }, (err, stdout, stderr) => err ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))));
+    const cli = (...args: string[]) => new Promise<any>((resolve, reject) => execFile(process.execPath, [join(here, '../bin/loopx-context'), 'references', reference.id, ...args], { env: sessionEnvironment({}, env) }, (err, stdout, stderr) => err ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))));
     store.appendEvent(source.id, 'turn-new', 'turn.started', { text: 'must not enter the snapshot' });
     store.appendEvent(source.id, 'turn-2', 'message.delta', { text: 'late text' });
     const page = await cli('--turns', '1');

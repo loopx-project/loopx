@@ -1048,3 +1048,456 @@ def test_disabled_route_inbox_message_resolution_fails_closed(
             config_path=collector,
             message_id="om_public_fixture_disabled",
         )
+
+
+def test_read_material_disposition_obeys_explicit_source_and_ambiguous_identity(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import read_routed_material_review
+
+    project, config, alpha, beta = _two_route_config(tmp_path)
+    event = {"schema_version": "lark_event_inbox_event_v0", "message_id": "om_shared", "content": "Example"}
+
+    def lookup(route_key: str | None = None) -> dict:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id="om_shared", route_key=route_key
+        )
+
+    assert lookup()["status"] == "not_captured"
+    ingest_routed_lark_event_inbox(project=project, config_path=config, events=[{**event, "chat_id": alpha}], execute=True)
+    assert lookup("requirements-beta")["status"] == "not_captured"
+    assert lookup() == lookup("requirements-alpha")
+    ingest_routed_lark_event_inbox(project=project, config_path=config, events=[{**event, "chat_id": beta}], execute=True)
+    assert lookup()["status"] == "ambiguous_route"
+    assert lookup("requirements-alpha")["status"] != "ambiguous_route"
+
+
+def test_read_material_disposition_preserves_unavailable_status_across_paused_routes(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import (
+        read_routed_material_review,
+        settle_routed_lark_event_inbox_material_review,
+    )
+
+    project, config, alpha, _beta = _two_route_config(tmp_path)
+    route_paths = [
+        project / ".loopx/config/lark/requirements-alpha.json",
+        project / ".loopx/config/lark/requirements-beta.json",
+    ]
+    for path in route_paths:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["material_review"] = {"enabled": True}
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_paused_hist",
+                "content": "Material: historical doc",
+                "chat_id": alpha,
+                "sender_type": "user",
+            }
+        ],
+        execute=True,
+    )
+    settle_routed_lark_event_inbox_material_review(
+        project=project,
+        config_path=config,
+        message_id="om_paused_hist",
+        no_follow_up_reason="Recorded before pause.",
+        execute=True,
+    )
+
+    def lookup(message_id: str = "om_paused_hist", route_key: str | None = None) -> dict[str, Any]:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id=message_id, route_key=route_key
+        )
+
+    committed = lookup()
+    assert committed["ok"] is True
+    assert committed["status"] == "committed"
+    assert lookup(route_key="requirements-alpha") == committed
+    assert lookup("om_truly_missing")["status"] == "not_captured"
+
+    inbox_root = project / ".loopx/inbox"
+    saved_configs = [(path, path.read_text(encoding="utf-8")) for path in [config, *route_paths]]
+    for path, raw in saved_configs:
+        payload = json.loads(raw)
+        payload["enabled"] = False
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+    before_bytes = {p: p.read_bytes() for p in inbox_root.rglob("*") if p.is_file()}
+    auto_paused = lookup()
+    explicit_paused = lookup(route_key="requirements-alpha")
+    after_bytes = {p: p.read_bytes() for p in inbox_root.rglob("*") if p.is_file()}
+    assert before_bytes == after_bytes
+    assert auto_paused == {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "inbox_unavailable",
+        "write_performed": False,
+    }
+    assert explicit_paused == auto_paused
+
+    for path, raw in saved_configs:
+        path.write_text(raw, encoding="utf-8")
+
+    assert lookup() == committed
+    assert lookup(route_key="requirements-alpha") == committed
+    assert lookup("om_truly_missing") == {
+        "ok": True,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "not_captured",
+        "write_performed": False,
+    }
+
+
+def test_read_material_disposition_raises_config_unavailable_when_bound_config_missing(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.routed_inbox import (
+        LarkInboxConfigUnavailableError,
+        read_routed_material_review,
+    )
+
+    project, config, _alpha, _beta = _two_route_config(tmp_path)
+    missing_route = project / ".loopx/config/lark/requirements-alpha.json"
+    saved = missing_route.read_text(encoding="utf-8")
+    missing_route.unlink()
+    with pytest.raises(LarkInboxConfigUnavailableError):
+        read_routed_material_review(
+            project=project, config_path=config, message_id="om_valid_id"
+        )
+    missing_route.write_text(saved, encoding="utf-8")
+    assert (
+        read_routed_material_review(
+            project=project, config_path=config, message_id="om_valid_id"
+        )["status"]
+        == "not_captured"
+    )
+    with pytest.raises(ValueError) as exc_info:
+        read_routed_material_review(
+            project=project, config_path=config, message_id="../bad id!"
+        )
+    assert type(exc_info.value) is ValueError
+
+
+def test_read_material_disposition_fails_closed_when_enabled_route_unreadable(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.routed_inbox import (
+        read_routed_material_review,
+        resolve_routed_lark_inbox_config,
+        settle_routed_lark_event_inbox_material_review,
+    )
+
+    project, config, alpha, beta = _two_route_config(tmp_path)
+    beta_cfg_path = project / ".loopx/config/lark/requirements-beta.json"
+    for path in (
+        project / ".loopx/config/lark/requirements-alpha.json",
+        beta_cfg_path,
+    ):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["material_review"] = {"enabled": True}
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    beta_inbox = load_lark_event_inbox_config(project=project, config_path=beta_cfg_path)["inbox_path"]
+    assert beta_inbox is not None
+
+    def lookup(message_id: str, route_key: str | None = None) -> dict[str, Any]:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id=message_id, route_key=route_key
+        )
+
+    # 1. Genuine missing message across healthy enabled routes -> not_captured.
+    assert lookup("om_missing_healthy") == {
+        "ok": True,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "not_captured",
+        "write_performed": False,
+    }
+
+    # 2. Single hit on alpha only -> committed.
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_shared_unreadable",
+                "content": "Material: route parity",
+                "chat_id": alpha,
+                "sender_type": "user",
+            }
+        ],
+        execute=True,
+    )
+    settle_routed_lark_event_inbox_material_review(
+        project=project,
+        config_path=config,
+        message_id="om_shared_unreadable",
+        no_follow_up_reason="Settled on alpha.",
+        execute=True,
+    )
+    committed_alpha = lookup("om_shared_unreadable")
+    assert committed_alpha["ok"] is True
+    assert committed_alpha["status"] == "committed"
+    assert lookup("om_shared_unreadable", route_key="requirements-alpha") == committed_alpha
+    assert lookup("om_shared_unreadable", route_key="requirements-beta")["status"] == "not_captured"
+
+    # 3a. Non-file directory occupying a message path in beta when alpha lacks it:
+    #     automatic lookup fails closed with readback_unavailable (never not_captured),
+    #     while explicit alpha still reads not_captured and explicit beta reads readback_unavailable.
+    beta_inbox.mkdir(parents=True, exist_ok=True)
+    (beta_inbox / "om_dir_only.json").mkdir()
+    assert lookup("om_dir_only") == {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "readback_unavailable",
+        "write_performed": False,
+    }
+    assert lookup("om_dir_only", route_key="requirements-alpha")["status"] == "not_captured"
+    assert lookup("om_dir_only", route_key="requirements-beta")["status"] == "readback_unavailable"
+
+    # Symlink occupying a message path in beta also fails closed on automatic and explicit lookup.
+    (beta_inbox / "om_symlink_only.json").symlink_to(beta_inbox / "missing_target.json")
+    assert lookup("om_symlink_only") == {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "readback_unavailable",
+        "write_performed": False,
+    }
+    assert lookup("om_symlink_only", route_key="requirements-beta") == {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "readback_unavailable",
+        "write_performed": False,
+    }
+
+    # 3b. Ingest om_shared_unreadable into beta, save its JSON, then replace with a directory:
+    #     automatic lookup fails closed with readback_unavailable (never alpha's committed receipt!),
+    #     explicit alpha still returns committed, explicit beta returns readback_unavailable,
+    #     and mutating route resolution also refuses to pick alpha blindly.
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_shared_unreadable",
+                "content": "Material: route parity beta",
+                "chat_id": beta,
+                "sender_type": "user",
+            }
+        ],
+        execute=True,
+    )
+    beta_event_file = beta_inbox / "om_shared_unreadable.json"
+    saved_beta_bytes = beta_event_file.read_bytes()
+    beta_event_file.unlink()
+    beta_event_file.mkdir()
+
+    assert lookup("om_shared_unreadable") == {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "readback_unavailable",
+        "write_performed": False,
+    }
+    assert lookup("om_shared_unreadable", route_key="requirements-alpha") == committed_alpha
+    assert lookup("om_shared_unreadable", route_key="requirements-beta")["status"] == "readback_unavailable"
+    with pytest.raises(ValueError, match="must resolve to exactly one configured Lark inbox route"):
+        resolve_routed_lark_inbox_config(
+            project=project, config_path=config, message_id="om_shared_unreadable"
+        )
+
+    # 4. Restore the regular file on beta -> automatic lookup immediately returns ambiguous_route.
+    beta_event_file.rmdir()
+    beta_event_file.write_bytes(saved_beta_bytes)
+    assert lookup("om_shared_unreadable") == {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "ambiguous_route",
+        "write_performed": False,
+    }
+
+
+def test_read_material_disposition_explicit_route_rejects_dangling_symlink_and_recovers(
+    tmp_path: Path,
+) -> None:
+    import os
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.routed_inbox import (
+        read_routed_material_review,
+        settle_routed_lark_event_inbox_material_review,
+    )
+
+    project, config, _alpha, beta = _two_route_config(tmp_path)
+    beta_cfg_path = project / ".loopx/config/lark/requirements-beta.json"
+    for path in (
+        project / ".loopx/config/lark/requirements-alpha.json",
+        beta_cfg_path,
+    ):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["material_review"] = {"enabled": True}
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    beta_inbox = load_lark_event_inbox_config(project=project, config_path=beta_cfg_path)["inbox_path"]
+    assert beta_inbox is not None
+
+    def lookup(message_id: str, route_key: str | None = None) -> dict[str, Any]:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id=message_id, route_key=route_key
+        )
+
+    # Genuine missing remains not_captured.
+    assert lookup("om_pending_symlink", route_key="requirements-beta") == {
+        "ok": True,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "not_captured",
+        "write_performed": False,
+    }
+
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_pending_symlink",
+                "content": "Material: symlink parity",
+                "chat_id": beta,
+                "sender_type": "user",
+            }
+        ],
+        execute=True,
+    )
+    event_file = beta_inbox / "om_pending_symlink.json"
+    saved_bytes = event_file.read_bytes()
+
+    # Replace with dangling symlink -> both automatic and explicit route_key fail closed.
+    event_file.unlink()
+    event_file.symlink_to(beta_inbox / "does_not_exist.json")
+    expected_unavailable = {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "readback_unavailable",
+        "write_performed": False,
+    }
+    assert lookup("om_pending_symlink") == expected_unavailable
+    assert lookup("om_pending_symlink", route_key="requirements-beta") == expected_unavailable
+    assert lookup("om_pending_symlink", route_key="requirements-alpha")["status"] == "not_captured"
+
+    # Unreadable regular file (chmod 000) also returns readback_unavailable when enforced by OS.
+    if os.name != "nt" and os.geteuid() != 0:
+        event_file.unlink()
+        event_file.write_bytes(saved_bytes)
+        event_file.chmod(0)
+        try:
+            assert lookup("om_pending_symlink") == expected_unavailable
+            assert lookup("om_pending_symlink", route_key="requirements-beta") == expected_unavailable
+        finally:
+            event_file.chmod(0o600)
+
+    # Restore regular file -> both automatic and explicit lookups return pending, then committed.
+    if event_file.is_symlink():
+        event_file.unlink()
+    event_file.write_bytes(saved_bytes)
+    expected_pending = {
+        "ok": True,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "pending",
+        "write_performed": False,
+    }
+    assert lookup("om_pending_symlink") == expected_pending
+    assert lookup("om_pending_symlink", route_key="requirements-beta") == expected_pending
+
+    settle_routed_lark_event_inbox_material_review(
+        project=project,
+        config_path=config,
+        message_id="om_pending_symlink",
+        no_follow_up_reason="Settled after restore.",
+        execute=True,
+    )
+    assert lookup("om_pending_symlink", route_key="requirements-beta")["status"] == "committed"
+
+
+def test_routed_material_lookup_verifies_candidate_events_before_reporting_ambiguous(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.routed_inbox import (
+        ingest_routed_lark_event_inbox,
+        read_routed_material_review,
+    )
+
+    project, config, alpha, beta = _two_route_config(tmp_path)
+    alpha_cfg = project / ".loopx/config/lark/requirements-alpha.json"
+    beta_cfg = project / ".loopx/config/lark/requirements-beta.json"
+    for path in (alpha_cfg, beta_cfg):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["material_review"] = {"enabled": True}
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+    alpha_inbox = load_lark_event_inbox_config(project=project, config_path=alpha_cfg)["inbox_path"]
+    beta_inbox = load_lark_event_inbox_config(project=project, config_path=beta_cfg)["inbox_path"]
+    assert alpha_inbox is not None and beta_inbox is not None
+
+    def lookup(message_id: str, route_key: str | None = None) -> dict[str, Any]:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id=message_id, route_key=route_key
+        )
+
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_dup_invalid_check",
+                "content": "Material: route alpha",
+                "chat_id": alpha,
+                "sender_type": "user",
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_dup_invalid_check",
+                "content": "Material: route beta",
+                "chat_id": beta,
+                "sender_type": "user",
+            },
+        ],
+        execute=True,
+    )
+    alpha_file = alpha_inbox / "om_dup_invalid_check.json"
+    beta_file = beta_inbox / "om_dup_invalid_check.json"
+    alpha_valid = alpha_file.read_bytes()
+    beta_valid = beta_file.read_bytes()
+
+    # 3) Two valid captures -> ambiguous_route.
+    ambiguous = lookup("om_dup_invalid_check")
+    assert ambiguous["ok"] is False
+    assert ambiguous["status"] == "ambiguous_route"
+
+    # 2) One valid + one invalid capture -> readback_unavailable (not ambiguous_route).
+    beta_file.write_text("{}", encoding="utf-8")
+    one_invalid = lookup("om_dup_invalid_check")
+    assert one_invalid["ok"] is False
+    assert one_invalid["status"] == "readback_unavailable"
+
+    # 1) Two invalid captures ("" and "{}") -> readback_unavailable (not ambiguous_route).
+    alpha_file.write_text("", encoding="utf-8")
+    both_invalid = lookup("om_dup_invalid_check")
+    assert both_invalid["ok"] is False
+    assert both_invalid["status"] == "readback_unavailable"
+    assert lookup("om_dup_invalid_check", route_key="requirements-alpha")["status"] == "readback_unavailable"
+    assert lookup("om_dup_invalid_check", route_key="requirements-beta")["status"] == "readback_unavailable"
+
+    # Mismatched message_id inside valid event JSON also fails closed as readback_unavailable.
+    alpha_file.write_bytes(alpha_valid)
+    mismatched_payload = json.loads(beta_valid.decode("utf-8"))
+    mismatched_payload["message_id"] = "om_other"
+    beta_file.write_text(json.dumps(mismatched_payload), encoding="utf-8")
+    assert lookup("om_dup_invalid_check")["status"] == "readback_unavailable"
+
+    # Restoring both valid captures brings back ambiguous_route.
+    beta_file.write_bytes(beta_valid)
+    assert lookup("om_dup_invalid_check")["status"] == "ambiguous_route"

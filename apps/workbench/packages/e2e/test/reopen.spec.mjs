@@ -12,7 +12,7 @@ let browser;
 let page;
 let dataDir;
 let workdir;
-const shots = process.env.LOOCHAT_E2E_SHOTS_DIR;
+const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR;
 
 /** Long thoughts must not change the number of answer summaries in a page. */
 const LONG_TURN = 21_000;
@@ -50,7 +50,7 @@ before(async () => {
   });
   store.close();
 
-  daemon = await startDaemon({ LOOCHAT_DATA_DIR: dataDir, LOOCHAT_WORKDIRS: workdir });
+  daemon = await startDaemon({ LOOPX_WORKBENCH_DATA_DIR: dataDir, LOOPX_WORKBENCH_WORKDIRS: workdir });
   browser = await launchBrowser();
   if (shots) mkdirSync(shots, { recursive: true });
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, permissions: ['clipboard-read', 'clipboard-write'] });

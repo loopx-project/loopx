@@ -1,6 +1,7 @@
 """Provider-neutral reward-memory architecture contracts."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from importlib import import_module
 from typing import Any
 
@@ -64,6 +65,39 @@ _EXPORTS = {
     "run_configured_turn_outcome_ingest": "outcome_lifecycle",
     "run_configured_turn_outcome_ingest_fail_open": "outcome_lifecycle",
 }
+
+
+def reward_memory_automatic_ingest_for_agent(
+    goal: Mapping[str, Any], agent_id: str | None
+) -> bool:
+    """Return whether one Agent may receive automatic-ingest prompt guidance.
+
+    Desired policy is a cheap off switch. Active admission reuses the runtime
+    resolver so the prompt requires this exact Agent's current config binding
+    and verified enablement receipt. The resolver is read-only and never calls
+    the configured provider.
+    """
+
+    from ...control_plane.reward_memory import reward_memory_goal_policy
+
+    policy = reward_memory_goal_policy(goal, agent_id=agent_id)
+    if (
+        not policy["enabled"]
+        or policy["automation"].get("automatic_ingest") is not True
+        or not isinstance(agent_id, str)
+        or not agent_id.strip()
+    ):
+        return False
+    from .experiment import resolve_goal_reward_memory_experiment
+
+    try:
+        status, _ = resolve_goal_reward_memory_experiment(
+            goal=goal, agent_id=agent_id
+        )
+    except ValueError:
+        # Legacy alias-only registrations and malformed identities fail closed.
+        return False
+    return status.get("available") is True and status.get("automatic_ingest") is True
 
 
 def __getattr__(name: str) -> Any:

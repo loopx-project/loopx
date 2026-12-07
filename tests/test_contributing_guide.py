@@ -17,9 +17,14 @@ CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
 NODE_REQUIREMENT_SURFACES = (
     "README.md",
     "README.zh-CN.md",
+    "README.ja.md",
     "CONTRIBUTING.md",
     "pyproject.toml",
     "docs/guides/installing-loopx.md",
+    "docs/reference/protocols/host-integration-surface-v0.md",
+    "docs/development/frontend-delivery.md",
+    "apps/desktop/loopx-control-plane/README.md",
+    "packages/loopx-core/README.md",
     "loopx/entrypoint.py",
 )
 
@@ -51,6 +56,11 @@ def test_node_minimum_is_stated_once_everywhere() -> None:
             f"{workflow.name} pins Node.js {sorted(pinned)}; exact pins qualify the "
             f"minimum {MINIMUM_NODE_VERSION_TEXT}, other lanes use a major version"
         )
+        if workflow.name == "python-tests.yml":
+            assert pinned == {MINIMUM_NODE_VERSION_TEXT}, (
+                f"{workflow.name} must qualify the unified {MINIMUM_NODE_VERSION_TEXT} "
+                f"floor, got {sorted(pinned)}"
+            )
 
 
 def test_contributing_ci_table_lists_every_workflow() -> None:

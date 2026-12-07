@@ -129,6 +129,15 @@ export function resolveLaneRecommendation(value: unknown): JsonObject {
     return reject("next_action_task_unavailable",
       "This Turn is bound to autonomous replan, so --next-action cannot edit a Todo step; use --recommended-action for replan guidance while preserving the original Turn and replan obligation");
   }
+  if (settlement?.binding_kind === "todo") {
+    const admitted = write.admitted_basis;
+    if (admitted != null && (typeof admitted !== "string" || !ENVELOPED_SHA256_PATTERN.test(admitted) || admitted !== basis)) {
+      return reject("next_action_basis_conflict", "Next Action task or lane read basis changed since admission; settle the original Turn without --next-action, then use a fresh guard for the next step");
+    }
+    if (admitted == null && expected === null) {
+      return reject("next_action_basis_conflict", "The original Turn has no recorded Next Action read basis; settle without --next-action, or reread status and explicitly fence a compatible legacy write");
+    }
+  }
   if (expected && expected !== basis) {
     return reject("next_action_basis_conflict", "Next Action task or lane read basis changed; reread status and rejudge before retrying");
   }

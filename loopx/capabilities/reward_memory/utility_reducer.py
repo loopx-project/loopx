@@ -9,202 +9,69 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
-import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from pathlib import PurePosixPath, PureWindowsPath
-from typing import TypedDict
 
 from .memory_utility import (
-    ATTRIBUTION_LEVELS,
+    ATTRIBUTION_LEVELS as ATTRIBUTION_LEVELS,
     RewardMemoryUtilityObservationValidationError,
-    _SCOPE_FIELDS,
+    _SCOPE_FIELDS as _SCOPE_FIELDS,
     validate_reward_memory_utility_observation,
 )
-
-
-MEMORY_UTILITY_PROJECTION_SCHEMA_VERSION = "memory_utility_projection_v0"
-MEMORY_UTILITY_REDUCER_VERSION = "memory_utility_reducer_v0"
-
-UTILITY_MIN = -1.0
-UTILITY_MAX = 1.0
-MAX_PROJECTION_SUBJECTS = 128
-MAX_PROJECTION_HISTORY = 256
-MAX_PROJECTION_REJECTIONS = 64
-MAX_PROJECTION_OBSERVATIONS = 1024
-MAX_CONFLICT_FINGERPRINTS = 16
-MAX_REVIEW_REASON_CODES = 12
-MAX_HISTORY_EVIDENCE_REFS = 16
-
-_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$")
-_MEMORY_DIGEST_RE = re.compile(r"^(?:[0-9a-f]{16}|sha256:[0-9a-f]{64})$")
-_OBSERVATION_ID_RE = re.compile(r"^muo_[0-9a-f]{64}$")
-_CONFLICT_FINGERPRINT_RE = re.compile(r"^muof_[0-9a-f]{64}$")
-_EVIDENCE_ORDER = (
-    "insufficient",
-    "evaluator_inference",
-    "deterministic_effect",
-    "controlled_replay",
-    "owner_correction",
+from .utility_projection_validation import (
+    MAX_CONFLICT_FINGERPRINTS as MAX_CONFLICT_FINGERPRINTS,
+    MAX_HISTORY_EVIDENCE_REFS as MAX_HISTORY_EVIDENCE_REFS,
+    MAX_PROJECTION_HISTORY as MAX_PROJECTION_HISTORY,
+    MAX_PROJECTION_OBSERVATIONS as MAX_PROJECTION_OBSERVATIONS,
+    MAX_PROJECTION_REJECTIONS as MAX_PROJECTION_REJECTIONS,
+    MAX_PROJECTION_SUBJECTS as MAX_PROJECTION_SUBJECTS,
+    MAX_REVIEW_REASON_CODES as MAX_REVIEW_REASON_CODES,
+    MEMORY_UTILITY_PROJECTION_SCHEMA_VERSION as MEMORY_UTILITY_PROJECTION_SCHEMA_VERSION,
+    MEMORY_UTILITY_REDUCER_VERSION as MEMORY_UTILITY_REDUCER_VERSION,
+    UTILITY_MAX as UTILITY_MAX,
+    UTILITY_MIN as UTILITY_MIN,
+    _CONFLICT_FINGERPRINT_RE as _CONFLICT_FINGERPRINT_RE,
+    _CONFLICT_REJECTION_FIELDS as _CONFLICT_REJECTION_FIELDS,
+    _EVIDENCE_ORDER as _EVIDENCE_ORDER,
+    _EVIDENCE_RANK as _EVIDENCE_RANK,
+    _LABEL_DIRECTIONS as _LABEL_DIRECTIONS,
+    _MEMORY_DIGEST_RE as _MEMORY_DIGEST_RE,
+    _OBSERVATION_ID_RE as _OBSERVATION_ID_RE,
+    _PROJECTION_BOOL_FIELDS as _PROJECTION_BOOL_FIELDS,
+    _PROJECTION_COUNT_FIELDS as _PROJECTION_COUNT_FIELDS,
+    _PROJECTION_FALSE_FIELDS as _PROJECTION_FALSE_FIELDS,
+    _PROJECTION_FIELDS as _PROJECTION_FIELDS,
+    _PROJECTION_STATUSES as _PROJECTION_STATUSES,
+    _REF_RE as _REF_RE,
+    _REJECTED_ZERO_COUNT_FIELDS as _REJECTED_ZERO_COUNT_FIELDS,
+    _REVIEW_ACTIONS as _REVIEW_ACTIONS,
+    _REVIEW_PROPOSAL_FIELDS as _REVIEW_PROPOSAL_FIELDS,
+    _REVIEW_STATES as _REVIEW_STATES,
+    _SUBJECT_PARITY_FIELDS as _SUBJECT_PARITY_FIELDS,
+    _UTILITY_LABEL_ORDER as _UTILITY_LABEL_ORDER,
+    _ReducerContext as _ReducerContext,
+    _assert_canonical_list as _assert_canonical_list,
+    _bounded as _bounded,
+    _enum as _enum,
+    _exact_fields as _exact_fields,
+    _finite_float as _finite_float,
+    _memory_digests as _memory_digests,
+    _non_negative_int as _non_negative_int,
+    _object as _object,
+    _observation_from_history as _observation_from_history,
+    _observation_ref as _observation_ref,
+    _opaque_refs as _opaque_refs,
+    _ref as _ref,
+    _scope as _scope,
+    _str_list as _str_list,
+    _timestamp as _timestamp,
+    _validate_projection_header as _validate_projection_header,
+    _validate_projection_history as _validate_projection_history,
+    _validate_projection_rejections as _validate_projection_rejections,
+    _validate_projection_review_proposals as _validate_projection_review_proposals,
+    _validate_projection_status as _validate_projection_status,
+    validate_reward_memory_utility_projection as validate_reward_memory_utility_projection,
 )
-_EVIDENCE_RANK = {name: index for index, name in enumerate(_EVIDENCE_ORDER)}
-_LABEL_DIRECTIONS = {"helpful": 1.0, "harmful": -1.0, "neutral": 0.0}
-_UTILITY_LABEL_ORDER = ("helpful", "harmful", "neutral", "unknown")
-_PROJECTION_STATUSES = frozenset({"ready", "empty", "review_required", "rejected"})
-_REVIEW_STATES = frozenset(
-    {"none", "attenuation_proposed", "conflict", "unresolved_attribution"}
-)
-_REVIEW_ACTIONS = frozenset(
-    {"none", "attenuate_or_review", "manual_review", "collect_attribution"}
-)
-_PROJECTION_BOOL_FIELDS = (
-    "ok", "projection_ready", "observation_history_truncated", "read_only",
-)
-_PROJECTION_FALSE_FIELDS = (
-    "grants_new_action_authority", "provider_write_performed",
-    "external_writes_performed", "raw_content_captured",
-)
-_PROJECTION_COUNT_FIELDS = (
-    "accepted_observation_count", "duplicate_observation_count",
-    "conflicting_observation_count", "rejected_observation_count",
-    "lineage_observation_count", "subject_count", "item_subject_count",
-    "set_subject_count", "unresolved_lineage_count",
-)
-_REJECTED_ZERO_COUNT_FIELDS = tuple(
-    key for key in _PROJECTION_COUNT_FIELDS if key != "rejected_observation_count"
-)
-_PROJECTION_FIELDS = frozenset({
-    "schema_version", "status", "reducer_version", "reducer_identity", "scope",
-    "retrieval_snapshot_ref", "policy_snapshot_ref", "last_observed_at",
-    "last_observation_id", "subjects", "observation_history", "rejections",
-    "review_proposals", *_PROJECTION_BOOL_FIELDS, *_PROJECTION_FALSE_FIELDS,
-    *_PROJECTION_COUNT_FIELDS,
-})
-_SUBJECT_PARITY_FIELDS = (
-    "utility_estimate", "effective_utility_label", "effective_evidence_basis",
-    "confidence", "uncertainty", "support", "evidence_strength",
-    "evidence_label_summary", "observation_count", "review",
-)
-_CONFLICT_REJECTION_FIELDS = frozenset({
-    "observation_id", "reason_codes", "delivery_count", "delivery_fingerprints",
-    "delivery_fingerprints_truncated", "quarantine_proposed",
-    "automatic_deletion", "action_authority_granted",
-})
-_REVIEW_PROPOSAL_FIELDS = frozenset({
-    "subject_id", "attribution_level", "memory_ref_digests", "state",
-    "proposed_action", "reason_codes", "quarantine_proposed",
-    "automatic_deletion", "action_authority_granted",
-})
-
-
-class _ReducerContext(TypedDict):
-    scope: dict[str, str]
-    retrieval_snapshot_ref: str
-    policy_snapshot_ref: str
-    reducer_version: str
-
-
-def _object(value: object, label: str) -> Mapping[str, object]:
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{label} must be an object")
-    return value
-
-
-def _enum(value: object, allowed: frozenset[str], label: str) -> str:
-    if not isinstance(value, str) or value not in allowed:
-        raise ValueError(f"{label} is invalid")
-    return value
-
-
-def _exact_fields(value: Mapping[str, object], expected: frozenset[str], label: str) -> None:
-    keys = set(value)
-    if any(not isinstance(key, str) for key in keys):
-        raise ValueError(f"{label} fields must be strings")
-    if keys != expected:
-        missing, unknown = sorted(expected - keys), sorted(keys - expected)
-        raise ValueError(f"{label} has invalid fields: missing={missing}, unknown={unknown}")
-
-
-def _non_negative_int(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{label} must be a non-negative integer")
-    return value
-
-
-def _str_list(value: object, label: str) -> list[str]:
-    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
-        raise ValueError(f"{label} must be a list of strings")
-    result: list[str] = []
-    for item in value:
-        if not isinstance(item, str):
-            raise ValueError(f"{label} must be a list of strings")
-        result.append(item)
-    return result
-
-
-def _assert_canonical_list(result: list[str], raw: list[object], label: str) -> list[str]:
-    if result != raw or result != sorted(result) or len(set(result)) != len(result):
-        raise ValueError(f"{label} must be sorted, unique, and canonical")
-    return result
-
-
-def _ref(value: object, label: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{label} must be an opaque public-safe reference")
-    result = value.strip()
-    if (
-        result != value
-        or not _REF_RE.fullmatch(result)
-        or "://" in result
-        or PurePosixPath(result).is_absolute()
-        or PureWindowsPath(result).is_absolute()
-    ):
-        raise ValueError(f"{label} must be an opaque public-safe reference")
-    return result
-
-
-def _observation_ref(value: object, label: str) -> str:
-    result = _ref(value, label)
-    if not _OBSERVATION_ID_RE.fullmatch(result):
-        raise ValueError(f"{label} must be a canonical observation id")
-    return result
-
-
-def _memory_digests(value: object, label: str) -> list[str]:
-    if not isinstance(value, list) or not value or len(value) > 16:
-        raise ValueError(f"{label} must contain between 1 and 16 memory digests")
-    result: list[str] = []
-    for item in value:
-        digest = _ref(item, label)
-        if not _MEMORY_DIGEST_RE.fullmatch(digest):
-            raise ValueError(f"{label} must contain canonical memory digests")
-        result.append(digest)
-    return _assert_canonical_list(result, value, label)
-
-
-def _opaque_refs(value: object, label: str, *, maximum: int, minimum: int = 0) -> list[str]:
-    if not isinstance(value, list) or not minimum <= len(value) <= maximum:
-        raise ValueError(f"{label} must contain between {minimum} and {maximum} opaque references")
-    return _assert_canonical_list([_ref(item, f"{label}[]") for item in value], value, label)
-
-
-def _scope(value: object, label: str = "scope") -> dict[str, str]:
-    raw = _object(value, label)
-    _exact_fields(raw, _SCOPE_FIELDS, label)
-    return {key: _ref(raw.get(key), f"{label}.{key}") for key in sorted(_SCOPE_FIELDS)}
-
-
-def _timestamp(value: object, label: str) -> str:
-    if not isinstance(value, str) or value.strip() != value:
-        raise ValueError(f"{label} must be an ISO timestamp")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError(f"{label} must be an ISO timestamp") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError(f"{label} must include a timezone")
-    return value
 
 
 def _observation_order_key(observation: Mapping[str, object]) -> tuple[datetime, str, str]:
@@ -462,24 +329,6 @@ def _latest(observations: Sequence[Mapping[str, object]]) -> tuple[str | None, s
         return None, None
     latest = max(observations, key=_observation_order_key)
     return str(latest["created_at"]), str(latest["observation_id"])
-
-
-def _bounded(value: float, lower: float, upper: float) -> float:
-    return round(min(upper, max(lower, value)), 6)
-
-
-def _finite_float(value: object, label: str) -> float:
-    """Convert a projection number without allowing overflow to escape validation."""
-
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a finite number")
-    try:
-        result = float(value)
-    except (OverflowError, TypeError, ValueError) as exc:
-        raise ValueError(f"{label} must be a finite number") from exc
-    if not math.isfinite(result):
-        raise ValueError(f"{label} must be a finite number")
-    return result
 
 
 def _combined_confidence(observations: Sequence[Mapping[str, object]]) -> float:
@@ -779,389 +628,6 @@ def reduce_reward_memory_utility_observations(
         last_observation_id=latest_id,
     )
     return validate_reward_memory_utility_projection(projection)
-
-
-def _observation_from_history(entry: Mapping[str, object], context: _ReducerContext) -> dict[str, object]:
-    """Rebuild the canonical observation fields retained in projection history."""
-
-    normalized = validate_reward_memory_utility_observation({
-        "schema_version": "memory_utility_observation_v0",
-        "observation_id": entry["observation_id"],
-        "scope": dict(context["scope"]),
-        "application_receipt_id": entry["application_receipt_id"],
-        "memory_ref_digests": _str_list(entry["memory_ref_digests"], "memory_ref_digests"),
-        "retrieval_snapshot_ref": context["retrieval_snapshot_ref"],
-        "policy_snapshot_ref": context["policy_snapshot_ref"],
-        "outcome_ref": entry["outcome_ref"],
-        "utility_label": entry["utility_label"],
-        "attribution_level": entry["attribution_level"],
-        "evidence_basis": entry["evidence_basis"],
-        "confidence": entry["confidence"],
-        "reason_codes": _str_list(entry["reason_codes"], "reason_codes"),
-        "evidence_refs": _str_list(entry["evidence_refs"], "evidence_refs"),
-        "evaluator_ref": entry["evaluator_ref"],
-        "evaluation_version": entry["evaluation_version"],
-        "created_at": entry["created_at"],
-        "grants_new_action_authority": False,
-        "provider_write_performed": False,
-        "external_writes_performed": False,
-        "raw_content_captured": False,
-    })
-    if not isinstance(normalized, Mapping):
-        raise ValueError("history observation did not normalize to an object")
-    return {str(key): value for key, value in normalized.items()}
-
-
-def _validate_projection_header(raw: Mapping[str, object]) -> tuple[str, _ReducerContext, dict[str, int]]:
-    _exact_fields(raw, _PROJECTION_FIELDS, "projection")
-    if raw.get("schema_version") != MEMORY_UTILITY_PROJECTION_SCHEMA_VERSION:
-        raise ValueError("projection.schema_version mismatch")
-    status = _enum(raw.get("status"), _PROJECTION_STATUSES, "projection.status")
-    for key in _PROJECTION_BOOL_FIELDS:
-        if not isinstance(raw.get(key), bool):
-            raise ValueError(f"projection.{key} must be a boolean")
-    if raw["read_only"] is not True:
-        raise ValueError("projection.read_only must be true")
-    for key in _PROJECTION_FALSE_FIELDS:
-        if raw.get(key) is not False:
-            raise ValueError(f"projection.{key} must be false")
-    context = _normalized_context(
-        scope=raw.get("scope"),
-        retrieval_snapshot_ref=raw.get("retrieval_snapshot_ref"),
-        policy_snapshot_ref=raw.get("policy_snapshot_ref"),
-        reducer_version=raw.get("reducer_version"),
-    )
-    if raw.get("reducer_identity") != reward_memory_utility_reducer_identity(**context):
-        raise ValueError("projection.reducer_identity is invalid")
-    counts = {key: _non_negative_int(raw.get(key), f"projection.{key}") for key in _PROJECTION_COUNT_FIELDS}
-    if counts["accepted_observation_count"] > MAX_PROJECTION_OBSERVATIONS:
-        raise ValueError("projection.accepted_observation_count exceeds the input limit")
-    if (
-        counts["duplicate_observation_count"]
-        > MAX_PROJECTION_OBSERVATIONS - counts["accepted_observation_count"]
-    ):
-        raise ValueError("projection.duplicate_observation_count exceeds delivery limit")
-    for key in ("conflicting_observation_count", "rejected_observation_count"):
-        if counts[key] > MAX_PROJECTION_OBSERVATIONS:
-            raise ValueError(f"projection.{key} exceeds the input limit")
-    if raw["last_observed_at"] is not None:
-        _timestamp(raw["last_observed_at"], "projection.last_observed_at")
-    if raw["last_observation_id"] is not None:
-        _observation_ref(raw["last_observation_id"], "projection.last_observation_id")
-    return status, context, counts
-
-
-def _validate_projection_status(
-    raw: Mapping[str, object],
-    counts: Mapping[str, int],
-    subjects: Sequence[Mapping[str, object]],
-    status: str,
-) -> None:
-    if status == "rejected":
-        if raw["ok"] is not False or raw["projection_ready"] is not False:
-            raise ValueError("rejected projection has invalid readiness state")
-        if any(counts[key] for key in _REJECTED_ZERO_COUNT_FIELDS):
-            raise ValueError("rejected projection must not contain accepted state")
-        if subjects or raw["last_observed_at"] is not None or raw["last_observation_id"] is not None:
-            raise ValueError("rejected projection must not contain subjects or history")
-    elif raw["ok"] is not True:
-        raise ValueError("accepted projection must have ok=true")
-    if status == "ready" and (
-        counts["accepted_observation_count"] < 1
-        or counts["conflicting_observation_count"]
-        or counts["rejected_observation_count"]
-        or raw["projection_ready"] is not True
-    ):
-        raise ValueError("ready projection has conflicting state")
-    if status == "review_required":
-        if raw["projection_ready"] is not False:
-            raise ValueError("review-required projection must not be ready")
-        if not counts["conflicting_observation_count"] and not any(
-            _object(subject["review"], "subject.review")["state"] == "conflict" for subject in subjects
-        ):
-            raise ValueError("review-required projection has no review trigger")
-    if status == "empty" and (
-        counts["accepted_observation_count"]
-        or counts["duplicate_observation_count"]
-        or counts["conflicting_observation_count"]
-        or counts["rejected_observation_count"]
-        or subjects
-        or raw["projection_ready"] is not False
-    ):
-        raise ValueError("empty projection has observation state")
-
-
-def _validate_projection_history(
-    raw: Mapping[str, object],
-    counts: Mapping[str, int],
-    context: _ReducerContext,
-    status: str,
-    subject_by_id: Mapping[str, Mapping[str, object]],
-    validate_history_entry: Callable[[object, int], None],
-) -> None:
-    history = raw.get("observation_history")
-    if not isinstance(history, list) or len(history) > MAX_PROJECTION_HISTORY:
-        raise ValueError("projection.observation_history must be bounded")
-    if status == "rejected" and history:
-        raise ValueError("rejected projection must not contain observation history")
-    history_observations: list[dict[str, object]] = []
-    history_subject_counts: dict[str, int] = {}
-    history_by_subject: dict[str, list[dict[str, object]]] = {}
-    history_ids: list[str] = []
-    for index, entry_value in enumerate(history):
-        validate_history_entry(entry_value, index)
-        entry = _object(entry_value, f"projection.observation_history[{index}]")
-        history_ids.append(str(entry["observation_id"]))
-        try:
-            normalized_entry = _observation_from_history(entry, context)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"projection.observation_history[{index}] is not canonical") from exc
-        if entry["observation_fingerprint"] != _observation_fingerprint(normalized_entry):
-            raise ValueError(f"projection.observation_history[{index}].observation_fingerprint is invalid")
-        expected_subject_id, _, _ = _subject_id(normalized_entry)
-        if entry["subject_id"] != expected_subject_id:
-            raise ValueError(f"projection.observation_history[{index}].subject_id is invalid")
-        if expected_subject_id not in subject_by_id:
-            raise ValueError(f"projection.observation_history[{index}] references an unknown subject")
-        history_observations.append(normalized_entry)
-        history_subject_counts[expected_subject_id] = history_subject_counts.get(expected_subject_id, 0) + 1
-        history_by_subject.setdefault(expected_subject_id, []).append(normalized_entry)
-    if len(history_ids) != len(set(history_ids)):
-        raise ValueError("projection.observation_history contains duplicate ids")
-    expected_truncated = counts["accepted_observation_count"] > MAX_PROJECTION_HISTORY
-    if raw["observation_history_truncated"] != expected_truncated:
-        raise ValueError("projection.observation_history_truncated is inconsistent")
-    expected_length = MAX_PROJECTION_HISTORY if expected_truncated else counts["accepted_observation_count"]
-    if len(history) != expected_length:
-        raise ValueError("projection.observation_history length is inconsistent")
-    if history_observations != sorted(history_observations, key=_observation_order_key):
-        raise ValueError("projection.observation_history is not chronologically ordered")
-    for subject_id, observed_count in history_subject_counts.items():
-        subject_count = _non_negative_int(
-            subject_by_id[subject_id]["observation_count"], "observation_count"
-        )
-        if observed_count > subject_count:
-            raise ValueError("projection history exceeds subject observation count")
-    for subject_id, subject in subject_by_id.items():
-        subject_history = history_by_subject.get(subject_id, [])
-        if not subject_history:
-            raise ValueError(f"projection subject {subject_id} is missing observation history")
-        if subject["observation_count"] != len(subject_history) and not raw["observation_history_truncated"]:
-            raise ValueError(f"projection subject {subject_id} observation count is inconsistent")
-        for entry in subject_history:
-            if entry["attribution_level"] != subject["attribution_level"]:
-                raise ValueError(f"projection subject {subject_id} attribution level is inconsistent")
-            if entry["memory_ref_digests"] != subject["memory_ref_digests"]:
-                raise ValueError(f"projection subject {subject_id} memory digests are inconsistent")
-        if not raw["observation_history_truncated"]:
-            digests = tuple(_str_list(subject["memory_ref_digests"], "memory_ref_digests"))
-            expected_subject = _reduce_subject(
-                subject_id, str(subject["attribution_level"]), digests, subject_history
-            )
-            for key in _SUBJECT_PARITY_FIELDS:
-                if subject[key] != expected_subject[key]:
-                    raise ValueError(f"projection subject {subject_id} {key} is inconsistent")
-        expected_subject_last_at, expected_subject_last_id = _latest(subject_history)
-        if (
-            subject["last_observed_at"] != expected_subject_last_at
-            or subject["last_observation_id"] != expected_subject_last_id
-        ):
-            raise ValueError(
-                f"projection subject {subject_id} latest observation fields are inconsistent"
-            )
-    if history_observations:
-        expected_last_at, expected_last_id = _latest(history_observations)
-        if raw["last_observed_at"] != expected_last_at or raw["last_observation_id"] != expected_last_id:
-            raise ValueError("projection latest observation fields are inconsistent")
-    elif raw["last_observed_at"] is not None or raw["last_observation_id"] is not None:
-        raise ValueError("projection latest observation fields require history")
-
-
-def _validate_projection_rejections(
-    raw: Mapping[str, object], counts: Mapping[str, int], status: str
-) -> None:
-    rejections = raw.get("rejections")
-    if not isinstance(rejections, list) or len(rejections) > MAX_PROJECTION_REJECTIONS:
-        raise ValueError("projection.rejections must be bounded")
-    conflict_count = counts["conflicting_observation_count"]
-    rejection_ids: list[str] = []
-    rejection_delivery_counts: list[int] = []
-    known_duplicate_lower_bound = 0
-    for index, rejection in enumerate(rejections):
-        item = _object(rejection, f"projection.rejections[{index}]")
-        if set(item) - _CONFLICT_REJECTION_FIELDS or "reason_codes" not in item:
-            raise ValueError("projection rejection shape is invalid")
-        if status == "rejected":
-            if set(item) != {"reason_codes"}:
-                raise ValueError("rejected projection has delivery details")
-        elif conflict_count and set(item) != _CONFLICT_REJECTION_FIELDS:
-            raise ValueError("conflicting projection rejection shape is invalid")
-        if "observation_id" in item:
-            rejection_ids.append(
-                _observation_ref(item["observation_id"], "projection rejection observation_id")
-            )
-        reason_codes = _opaque_refs(
-            item["reason_codes"], f"projection.rejections[{index}].reason_codes",
-            maximum=MAX_REVIEW_REASON_CODES, minimum=1,
-        )
-        if conflict_count and "conflicting_observation_delivery" not in reason_codes:
-            raise ValueError("conflicting rejection reason is missing")
-        delivery_count: int | None = None
-        if "delivery_count" in item:
-            value = item["delivery_count"]
-            if isinstance(value, bool) or not isinstance(value, int) or value < 2:
-                raise ValueError("projection rejection delivery_count is invalid")
-            delivery_count = value
-            rejection_delivery_counts.append(value)
-        truncated = item.get("delivery_fingerprints_truncated")
-        if "delivery_fingerprints_truncated" in item and not isinstance(truncated, bool):
-            raise ValueError("projection rejection truncation flag is invalid")
-        if "delivery_fingerprints" in item:
-            fingerprints = _opaque_refs(
-                item["delivery_fingerprints"], f"projection.rejections[{index}].delivery_fingerprints",
-                maximum=MAX_CONFLICT_FINGERPRINTS, minimum=2,
-            )
-            if any(not _CONFLICT_FINGERPRINT_RE.fullmatch(v) for v in fingerprints):
-                raise ValueError("projection rejection fingerprint is invalid")
-            if delivery_count is not None and delivery_count < len(fingerprints):
-                raise ValueError("projection rejection delivery_count is too small")
-            if truncated is False and delivery_count is not None:
-                known_duplicate_lower_bound += delivery_count - len(fingerprints)
-            if truncated is True and (
-                len(fingerprints) != MAX_CONFLICT_FINGERPRINTS
-                or (delivery_count is not None and delivery_count <= len(fingerprints))
-            ):
-                raise ValueError("projection rejection truncation flag is inconsistent")
-        elif conflict_count:
-            raise ValueError("conflicting rejection fingerprints are missing")
-        if conflict_count:
-            if item["quarantine_proposed"] is not True:
-                raise ValueError("conflicting rejection must propose quarantine")
-            if item["automatic_deletion"] is not False or item["action_authority_granted"] is not False:
-                raise ValueError("conflicting rejection boundary is invalid")
-    if len(rejection_ids) != len(set(rejection_ids)):
-        raise ValueError("projection rejections contain duplicate observation ids")
-    if counts["duplicate_observation_count"] < known_duplicate_lower_bound:
-        raise ValueError("projection duplicate count is below known delivery duplicates")
-    if conflict_count == 0:
-        if status == "rejected":
-            if not rejections or counts["rejected_observation_count"] < 1:
-                raise ValueError("rejected projection must include a rejection reason")
-        elif rejections or counts["rejected_observation_count"]:
-            raise ValueError("projection has rejected deliveries without conflicts")
-    else:
-        if len(rejections) != min(conflict_count, MAX_PROJECTION_REJECTIONS):
-            raise ValueError("projection rejection count does not match conflicts")
-        if counts["rejected_observation_count"] < conflict_count * 2:
-            raise ValueError("projection rejected count is inconsistent with conflicts")
-        if (
-            len(rejections) == conflict_count
-            and len(rejection_delivery_counts) == len(rejections)
-            and counts["rejected_observation_count"] != sum(rejection_delivery_counts)
-        ):
-            raise ValueError("projection rejected count does not match delivery facts")
-
-
-def _validate_projection_review_proposals(
-    raw: Mapping[str, object],
-    status: str,
-    subjects: Sequence[Mapping[str, object]],
-    subject_by_id: Mapping[str, Mapping[str, object]],
-) -> None:
-    proposals = raw.get("review_proposals")
-    if not isinstance(proposals, list) or len(proposals) > MAX_PROJECTION_SUBJECTS:
-        raise ValueError("projection.review_proposals must be bounded")
-    expected_proposal_subjects = {
-        str(subject["subject_id"]): subject
-        for subject in subjects
-        if _object(subject["review"], "subject.review")["state"] != "none"
-    }
-    seen_proposal_subjects: set[str] = set()
-    for index, proposal_value in enumerate(proposals):
-        label = f"projection.review_proposals[{index}]"
-        proposal = _object(proposal_value, label)
-        _exact_fields(proposal, _REVIEW_PROPOSAL_FIELDS, label)
-        proposal_subject_id = _ref(proposal["subject_id"], "review proposal subject_id")
-        if proposal_subject_id in seen_proposal_subjects:
-            raise ValueError("projection review proposals contain duplicate subjects")
-        seen_proposal_subjects.add(proposal_subject_id)
-        proposal_subject = subject_by_id.get(proposal_subject_id)
-        if proposal_subject is None:
-            raise ValueError("review proposal references an unknown subject")
-        subject_review = _object(proposal_subject["review"], "subject.review")
-        if subject_review["state"] == "none":
-            raise ValueError("review proposal references a subject without review")
-        _enum(proposal["attribution_level"], ATTRIBUTION_LEVELS, "review proposal attribution_level")
-        _memory_digests(proposal["memory_ref_digests"], "review proposal memory_ref_digests")
-        _enum(proposal["state"], _REVIEW_STATES, "review proposal state")
-        _enum(proposal["proposed_action"], _REVIEW_ACTIONS, "review proposal action")
-        _opaque_refs(proposal["reason_codes"], f"{label}.reason_codes", maximum=MAX_REVIEW_REASON_CODES)
-        if not isinstance(proposal["quarantine_proposed"], bool):
-            raise ValueError("review proposal quarantine flag is invalid")
-        if proposal["quarantine_proposed"] != (proposal["state"] == "conflict"):
-            raise ValueError("review proposal quarantine flag is inconsistent")
-        if proposal["automatic_deletion"] is not False or proposal["action_authority_granted"] is not False:
-            raise ValueError("review proposal boundary is invalid")
-        if proposal["attribution_level"] != proposal_subject["attribution_level"]:
-            raise ValueError("review proposal attribution level is inconsistent")
-        if proposal["memory_ref_digests"] != proposal_subject["memory_ref_digests"]:
-            raise ValueError("review proposal memory digests are inconsistent")
-        for key in ("state", "proposed_action", "reason_codes", "quarantine_proposed"):
-            if proposal[key] != subject_review[key]:
-                raise ValueError(f"review proposal {key} is inconsistent")
-    if seen_proposal_subjects != set(expected_proposal_subjects):
-        raise ValueError("review proposals do not match subject review state")
-    if status == "rejected" and proposals:
-        raise ValueError("rejected projection must not contain review proposals")
-
-
-def validate_reward_memory_utility_projection(projection: Mapping[str, object]) -> dict[str, object]:
-    """Validate and return a normalized public utility projection."""
-
-    # Keep readback rules in their own bounded module while retaining this
-    # compatibility entry point for existing callers.
-    from .utility_projection_validation import (
-        _validate_aggregate_subject_semantics,
-        _validate_history_entry,
-        _validate_subject,
-    )
-
-    raw = _object(projection, "projection")
-    status, context, counts = _validate_projection_header(raw)
-    raw_subjects = raw.get("subjects")
-    if not isinstance(raw_subjects, list) or len(raw_subjects) > MAX_PROJECTION_SUBJECTS:
-        raise ValueError("projection.subjects must be a bounded list")
-    seen_subject_ids: set[str] = set()
-    subjects: list[Mapping[str, object]] = []
-    subject_by_id: dict[str, Mapping[str, object]] = {}
-    for index, subject_value in enumerate(raw_subjects):
-        subject = _object(subject_value, f"projection.subjects[{index}]")
-        _validate_subject(subject, index, seen_subject_ids)
-        _validate_aggregate_subject_semantics(subject, f"projection.subjects[{index}]")
-        subjects.append(subject)
-        subject_by_id[str(subject["subject_id"])] = subject
-
-    item_count, set_count, unresolved_count = _attribution_counts(subjects)
-    for key, actual in (
-        ("subject_count", len(subjects)),
-        ("item_subject_count", item_count),
-        ("set_subject_count", set_count),
-        ("unresolved_lineage_count", unresolved_count),
-    ):
-        if counts[key] != actual:
-            raise ValueError(f"projection.{key} does not match subjects")
-    if counts["accepted_observation_count"] != sum(
-        _non_negative_int(item["observation_count"], "observation_count") for item in subjects
-    ):
-        raise ValueError("projection.accepted_observation_count does not match subjects")
-    if counts["lineage_observation_count"] != counts["accepted_observation_count"]:
-        raise ValueError("projection.lineage_observation_count does not match accepted observations")
-
-    _validate_projection_status(raw, counts, subjects, status)
-    _validate_projection_history(raw, counts, context, status, subject_by_id, _validate_history_entry)
-    _validate_projection_rejections(raw, counts, status)
-    _validate_projection_review_proposals(raw, status, subjects, subject_by_id)
-    return dict(raw)
 
 
 # Compatibility-friendly names for callers that prefer a builder or a shorter reducer name.

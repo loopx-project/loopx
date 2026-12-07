@@ -233,6 +233,9 @@ def turn_discovery_rows(
         if allow_header_probe
         else host._strict_terminal_turn_discovery
     )
+    # Full-JSON-validated terminal observations may safely warm non-strict
+    # discovery, while header-probed observations never flow into strict reads.
+    mirror_to = None if allow_header_probe else host._terminal_turn_discovery
     for path, observation, _ in discovery.rows_with_fingerprints(
         turns_dir,
         paths,
@@ -240,6 +243,7 @@ def turn_discovery_rows(
         project=terminal,
         known_fingerprints=known_fingerprints,
         copy_cached=False,
+        mirror_to=mirror_to,
     ):
         yield path, observation, fresh.pop(path, None)
 

@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ...control_plane.runtime.node_probe import resolve_node_executable
 from .event_inbox import (
     ROUTE_KEY_PATTERN,
     SAFE_PROFILE_PATTERN,
@@ -474,10 +475,10 @@ def _executable_prefix(executable: str) -> list[str]:
     except (OSError, UnicodeDecodeError):
         return [executable]
     if first_line == "#!/usr/bin/env node":
-        node = shutil.which("node")
+        node = resolve_node_executable()
         if node is None:
             raise ValueError(
-                "lark-cli uses a Node wrapper but node is not available on PATH"
+                "lark-cli uses a Node wrapper but the selected Node executable is unavailable"
             )
         return [node, executable]
     return [executable]
