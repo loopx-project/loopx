@@ -104,6 +104,9 @@ def extension_runtime(manifest: Mapping[str, Any]) -> Mapping[str, Any]:
     runtime = manifest.get("runtime")
     if not isinstance(runtime, Mapping):
         raise ValueError("extension manifest does not declare an executable runtime")
+    # Older manifests accepted true as one second. Preserve the snapshot and its revision.
+    if runtime.get("timeout_seconds") is True:
+        return {**runtime, "timeout_seconds": 1}
     return runtime
 
 
