@@ -207,6 +207,18 @@ def test_all_known_upgrade_roots_are_registry_owned_and_do_not_create_stores(tmp
     with pytest.raises(ValueError, match="Both default LoopX registries exist"):
         authority_archive.authority_upgrade_roots(project_registry, None, all_known=True)
     assert authority_archive.authority_upgrade_roots(project_registry, str(common), all_known=True) == roots
+    # Global or project registries without common_runtime_root still resolve under explicit override.
+    no_runtime_project = tmp_path / "project-default-runtime"
+    (no_runtime_project / ".loopx").mkdir(parents=True)
+    no_runtime_registry = no_runtime_project / ".loopx" / "registry.json"
+    no_runtime_registry.write_text(json.dumps({"goals": [{"id": "default-rooted"}]}), encoding="utf-8")
+    global_registry.write_text(json.dumps({"goals": [
+        {"id": "markdown-only", "source_registry": str(project_registry)},
+        {"id": "default-rooted", "source_registry": str(no_runtime_registry)},
+    ]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Both default LoopX registries exist"):
+        authority_archive.authority_upgrade_roots(global_registry, None, all_known=True)
+    assert authority_archive.authority_upgrade_roots(global_registry, str(common), all_known=True) == roots
 
 
 @pytest.mark.parametrize("execute", [False, True])

@@ -741,7 +741,8 @@ def authority_upgrade_roots(registry_path: Path, runtime_root_arg: str | None,
     selected = resolve_runtime_root(registry, override, registry_path=registry_path).resolve()
     roots = {selected}
     if all_known:
-        roots.add(resolve_runtime_root(registry, registry_path=registry_path).resolve())
+        if registry.get("common_runtime_root"):
+            roots.add(resolve_runtime_root(registry, registry_path=registry_path).resolve())
         common = Path(override).expanduser().resolve() if override else select_default_runtime_root().resolve()
         roots.add(common)
         global_path = global_registry_path(common)
@@ -755,7 +756,9 @@ def authority_upgrade_roots(registry_path: Path, runtime_root_arg: str | None,
                 raise ValueError("Registered source_registry must be absolute for automatic upgrade")
             # A disconnected checkout does not hide the common runtime store.
             if path.exists():
-                roots.add(resolve_runtime_root(read_activation_upgrade_registry(path), registry_path=path).resolve())
+                source_registry = read_activation_upgrade_registry(path)
+                if source_registry.get("common_runtime_root"):
+                    roots.add(resolve_runtime_root(source_registry, registry_path=path).resolve())
     return sorted(str(root) for root in roots)
 
 
