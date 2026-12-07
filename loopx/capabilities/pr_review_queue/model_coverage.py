@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 from .review_body import parse_model_reviewer_line, reviewer_declaration_lines
@@ -46,45 +46,3 @@ def published_review_model(body: object) -> tuple[str, str] | None:
         return None
     family = _model_family(declaration.model, declaration.provider)
     return (family, declaration.source) if family else None
-
-
-def needs_cross_model_review(
-    *, family: str, history: dict[str, Any],
-    independent_coverage_ids: Sequence[int], independent_activity_ids: Sequence[int],
-    model_reports: Sequence[tuple[str, str] | None],
-) -> bool:
-    """Detect missing model coverage from one complete exact-head snapshot.
-
-    The history owner supplies current account activity and qualified
-    conclusions. Another family's submission can trigger a second opinion.
-    Suppressing it requires qualified coverage from the invoking family.
-    """
-    author = history["author"].casefold()
-    head = history["head"].casefold()
-    coverage_ids = set(independent_coverage_ids)
-    activity_ids = set(independent_activity_ids)
-    other_family_review = False
-    for row, declared in zip(history["reviews"], model_reports, strict=True):
-        if (row["head"].casefold() != head or row["state"] not in
-                {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}):
-            continue
-        review_id = row["review_id"]
-        if type(review_id) is not int or review_id <= 0 or declared is None:
-            continue
-        reviewed_family, source = declared
-        if row["login"].casefold() == author:
-            if row["state"] == "COMMENTED" and row["conclusion"]["valid"]:
-                if reviewed_family != family:
-                    other_family_review = True
-                elif source == "runtime_reported":
-                    # A shared author login cannot establish GitHub independence.
-                    # A complete review already published by this model family
-                    # still prevents repeat assignment to the same model.
-                    return False
-            continue
-        if reviewed_family == family:
-            if review_id in coverage_ids:
-                return False
-        elif review_id in coverage_ids or review_id in activity_ids:
-            other_family_review = True
-    return other_family_review
