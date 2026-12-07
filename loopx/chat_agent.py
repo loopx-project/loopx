@@ -585,6 +585,7 @@ class CodexChatAgentSession:
         _compatibility_catalog_path: Path | None = None,
         has_history_import: bool = False,
         requires_native_turn_options: bool = False,
+        managed_context_reader: bool = False,
         implicit_codex_home: Path | None = None,
         thread_name: str | None = None,
         oar_client: Any = None,
@@ -638,6 +639,10 @@ class CodexChatAgentSession:
             # The native filesystem helper re-executes this binary. A symlink
             # under the user's home must not require opening that directory.
             resolved = str(Path(resolved).resolve())
+        if managed_context_reader:
+            from .control_plane.turn_driver.native_context_profile import native_context_stdio_config
+
+            host_config = native_context_stdio_config(host_config)
         owner_git_write = (project_context is not None and not permissions_profile
             and selected_sandbox == "workspace-write"
             and (root / ".git").is_dir() and not (root / ".git").is_symlink())
@@ -1060,6 +1065,7 @@ class CodexChatAgentSession:
                     account_runtime_root=account_runtime_root,
                     account_consumer=account_consumer,
                     requires_native_turn_options=requires_native_turn_options,
+                    managed_context_reader=managed_context_reader,
                     _compatibility_catalog_path=catalog_path,
                 )
         except Exception:

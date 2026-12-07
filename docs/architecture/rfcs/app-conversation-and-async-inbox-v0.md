@@ -2119,30 +2119,40 @@ An Antigravity owner request can finish natively while Core retains a transport
 failure. The original reply worker may adopt that existing answer, without
 admitting another Turn, sending native input or cancelling an invocation. The
 typed conversation owner requires the original private steward binding, source,
-failed Turn and current grant, with no attachments, steering, stop/new command
-or attached-host routing. The provider read must cover a stable, idle trajectory,
-its latest input and one fully settled native execution ending in a normal final
-response. Correlation requires the exact Core source context, original message
-and input time inside the failed Turn. New inputs additionally persist the
-pre-send prompt hash and native start index in the existing `turn.started` event.
-Missing, conflicting or stream-error evidence keeps the request pending.
+failed Turn, current grant and known attachment presence, with no steering,
+stop/new command or attached-host routing. Requests carrying verified image or
+rich-post attachments remain eligible for this read-only result adoption when
+Core verifies the saved attachment bytes against the original Turn and the
+provider readback matches the frozen source body, attachment list, admitted
+message (including verified reply-context text when present), absence of an
+attachment degradation notice and non-deleted status. The provider read must
+cover a stable, idle trajectory, its latest input and one fully settled native
+execution ending in a normal final response. Correlation requires the exact
+Core source context, original message and input time inside the failed Turn.
+New inputs additionally persist the pre-send prompt hash and native start index
+in the existing `turn.started` event. Missing, conflicting or stream-error
+evidence keeps the request pending.
 
 The existing request journal freezes the adopted result and rendered message before appending one
 deterministic canonical Chat message. The original failed Turn, events and
-delivered failure notice remain unchanged. Lark uses a distinct phase in the
-same Inbox intent/readback path; a crash resumes the same message and receipt.
-An unknown post-write acknowledgement remains owed and cannot cause a blind
-resend. Invalid action metadata preserves the answer with an explicit gate and
-submits none of its actions. Recovery itself does not execute even valid action
-metadata. Such work remains pending after the recovered prose is delivered;
-answer restoration does not certify the requested business or handoff complete.
-Cancellation failure retains the primary provider error and unconfirmed cleanup.
+delivered failure notice (including any in-thread failure reply) remain
+unchanged; Lark delivers the recovered answer through a distinct phase on the
+same Inbox intent/readback path using the private conversation's existing
+primary `chat_root` delivery route, and a crash resumes the same message and
+receipt. An unknown post-write acknowledgement remains owed and cannot cause a
+blind resend. Invalid action metadata preserves the answer with an explicit gate
+and submits none of its actions. Recovery itself does not execute even valid
+action metadata. Such work remains pending after the recovered prose is
+delivered; answer restoration does not certify the requested business or handoff
+complete. Cancellation failure retains the primary provider error and
+unconfirmed cleanup.
 
 After the original answer is independently delivered and its native result is
-matched, a malformed batch containing only handoffs with bounded textual briefs
-can reserve one **format review** through the original Session queue. Fresh
-original native input/answer hashes, current binding, source readback and an
-idle queue are required. Handoff `inputs` identify shared relative files;
+matched, a text-only (no-attachment) request with a malformed batch containing
+only handoffs with bounded textual briefs can reserve one **format review**
+through the original Session queue. Requests with attachments remain excluded
+from format review, replay and redispatch. Fresh original native input/answer
+hashes, current binding, source readback and an idle queue are required. Handoff `inputs` identify shared relative files;
 put PR, issue and other web links in `context`. When a brief is otherwise valid
 and every input is a plain HTTPS link without credentials, a query or a fragment,
 the reserved review on the original adapter retains the entire original brief

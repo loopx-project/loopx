@@ -546,6 +546,11 @@ def _hard_lease_execution_bound(
         _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
         if prepared_lease == observed:
             return True
+    if snapshot["todo"].get("status") == "done" and prepared_lease is None:
+        # Admitted with claim_required, so there is no prepared generation to
+        # compare. The completed-Todo check below requires this Turn's own
+        # completion receipt, which needed the Todo's lease to be written.
+        return True
     if not todo_open and _recovery_lease_bound(
         prepared_lease=prepared_lease,
         requested_proof=requested_proof,

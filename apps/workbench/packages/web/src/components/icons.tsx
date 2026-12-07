@@ -123,6 +123,12 @@ export const IconBack = (p: { size?: number }) => (
     <path d="M15 5l-7 7 7 7" />
   </Svg>
 );
+export const IconCornerUpLeft = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M9 14L4 9l5-5" />
+    <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+  </Svg>
+);
 export const IconTerminal = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M5 7l4 4-4 4M12 17h7" />
