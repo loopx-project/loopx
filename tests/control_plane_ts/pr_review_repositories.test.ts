@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   normalizePrReviewConfiguration,
+  orderPrReviewQueue,
   prReviewConfiguration,
 } from "../../loopx/control_plane/capabilities/pr_review_order.ts";
 
@@ -108,4 +109,89 @@ test("repositories patch and resolve preserve default-off parity and dual-agent 
     registered_agents: ["review-a", "review-b"],
   });
   assert.deepEqual(clearedResolved.repositories, []);
+});
+
+test("repositories preserves exact declared insertion order without alphabetical sorting", () => {
+  const highFirst = normalizePrReviewConfiguration(
+    {
+      repositories: ["Org/Z-High-Priority", "org/a-main", "org/high-priority", "org/main"],
+    },
+    true,
+  );
+  assert.deepEqual(highFirst, {
+    repositories: ["org/z-high-priority", "org/a-main", "org/high-priority", "org/main"],
+  });
+
+  const privateFirst = normalizePrReviewConfiguration(
+    {
+      repositories: ["org/high-priority", "org/main"],
+    },
+    true,
+  );
+  assert.deepEqual(privateFirst, {
+    repositories: ["org/high-priority", "org/main"],
+  });
+});
+
+test("orderPrReviewQueue enforces strict repository priority tiers under forward and reverse", () => {
+  const items = [
+    // Already sorted by scheduling_sort_key across repos:
+    // index 0: public external PR #1 (oldest, highest within single-repo forward)
+    {index: 0, repository: "org/public-core", review_action_kind: "review_pull_request_exact_head"},
+    // index 1: private owner PR #10 (older within private)
+    {index: 1, repository: "Org/Private-Verify-Trees", review_action_kind: "review_pull_request_exact_head"},
+    // index 2: public PR #2 (newer within public)
+    {index: 2, repository: "org/public-core", review_action_kind: "review_pull_request_exact_head"},
+    // index 3: private PR #20 (newer within private)
+    {index: 3, repository: "org/private-verify-trees", review_action_kind: "review_pull_request_exact_head"},
+    // index 4: unmatched repo actionable PR
+    {index: 4, repository: "org/unlisted", review_action_kind: "review_pull_request_exact_head"},
+    // index 5: private inactive/draft PR
+    {index: 5, repository: "org/private-verify-trees", review_action_kind: null},
+    // index 6: public inactive/draft PR
+    {index: 6, repository: "org/public-core", review_action_kind: null},
+  ];
+  const privateFirst = ["org/private-verify-trees", "org/public-core"];
+  const publicFirst = ["org/public-core", "org/private-verify-trees"];
+
+  // Forward: private actionable [1, 3], public actionable [0, 2], unmatched [4], then inactive by tier [5, 6].
+  assert.deepEqual(
+    orderPrReviewQueue({items, review_order: "forward", repositories: privateFirst}),
+    {indices: [1, 3, 0, 2, 4, 5, 6]},
+  );
+
+  // Reverse: private actionable reversed [3, 1], public actionable reversed [2, 0], unmatched [4], inactive [5, 6].
+  assert.deepEqual(
+    orderPrReviewQueue({items, review_order: "reverse", repositories: privateFirst}),
+    {indices: [3, 1, 2, 0, 4, 5, 6]},
+  );
+
+  // Swapping repositories flips which repo tier comes first under both forward and reverse.
+  assert.deepEqual(
+    orderPrReviewQueue({items, review_order: "forward", repositories: publicFirst}),
+    {indices: [0, 2, 1, 3, 4, 6, 5]},
+  );
+  assert.deepEqual(
+    orderPrReviewQueue({items, review_order: "reverse", repositories: publicFirst}),
+    {indices: [2, 0, 3, 1, 4, 6, 5]},
+  );
+
+  // Single-repo / empty repositories retains exact legacy global forward/reverse ordering.
+  assert.deepEqual(
+    orderPrReviewQueue({items, review_order: "forward", repositories: []}),
+    {indices: [0, 1, 2, 3, 4, 5, 6]},
+  );
+  assert.deepEqual(
+    orderPrReviewQueue({items, review_order: "reverse", repositories: ["org/public-core"]}),
+    {indices: [4, 3, 2, 1, 0, 5, 6]},
+  );
+  assert.deepEqual(
+    orderPrReviewQueue({items, review_order: "reverse", repositories: ["Org/Public-Core", "org/public-core"]}),
+    {indices: [4, 3, 2, 1, 0, 5, 6]},
+  );
+
+  assert.throws(
+    () => orderPrReviewQueue({items: [{index: 0, repository: 42, review_action_kind: null}], review_order: "forward"}),
+    /repository/,
+  );
 });

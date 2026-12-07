@@ -1220,6 +1220,9 @@ def collect_doctor(
         capture_host_diagnostics_detail,
         collect_capture_host_diagnostics,
     )
+    from .capabilities.machine_configuration.verify_tree_packs import (
+        collect_verify_tree_pack_doctor_diagnostics,
+    )
     from .control_plane.agents.host_delivery_diagnosis import (
         collect_host_delivery_diagnosis_route,
         host_delivery_diagnosis_check,
@@ -1231,6 +1234,10 @@ def collect_doctor(
     )
 
     decision_context_capture = collect_capture_host_diagnostics(selected_runtime_root)
+    verify_tree_packs_check, verify_tree_packs = collect_verify_tree_pack_doctor_diagnostics(
+        selected_runtime_root,
+        repo_root=repo_root,
+    )
     typescript_control_plane = collect_effect_runtime_readiness(deep=deep)
     oar_runtime = _oar_runtime_from_effect_readiness(typescript_control_plane)
     typescript_runtime_required = True
@@ -1385,6 +1392,7 @@ def collect_doctor(
             "ok": bool(decision_context_capture["healthy"]),
             "detail": capture_host_diagnostics_detail(decision_context_capture),
         },
+        verify_tree_packs_check,
         {
             "id": "typescript_effect_runtime_ready",
             "required": typescript_runtime_required,
@@ -1517,6 +1525,8 @@ def collect_doctor(
     }
     if companions:
         payload["companion_distributions"] = companions
+    if verify_tree_packs is not None:
+        payload["verify_tree_packs"] = verify_tree_packs
     if companion_fix:
         payload["fix"] = f"{companion_fix}\n{payload['fix']}"
     if canonical_agent_type == "zcode":
@@ -1705,6 +1715,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
                 f"- {item.get('distribution')}: version=`{item.get('version')}`, "
                 f"core_version=`{item.get('core_version')}`, ready=`{item.get('ready')}`, "
                 f"reason=`{item.get('reason')}`"
+            )
+    verify_tree_packs = payload.get("verify_tree_packs")
+    if isinstance(verify_tree_packs, list) and verify_tree_packs:
+        lines.extend(["", "## VerifyTree Packs"])
+        for pack in verify_tree_packs:
+            if not isinstance(pack, dict):
+                continue
+            lines.append(
+                f"- `{pack.get('pack_id')}` (`{pack.get('repository')}`): "
+                f"status=`{pack.get('status')}`, access_mode=`{pack.get('access_mode')}`, "
+                f"tiers=`{','.join(pack.get('tiers') or [])}`"
             )
     provenance = cast(dict[str, Any], payload.get("release_provenance")) if isinstance(payload.get("release_provenance"), dict) else {}
     if provenance:
