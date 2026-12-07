@@ -131,16 +131,59 @@ export const isLoopxRow = (thread: Thread): boolean =>
   Boolean(thread.external ? thread.external.loopx : (thread.loopxInfo || goalOf(thread)));
 
 export type SidebarKindFilter = 'all' | 'main' | 'ordinary';
+export type SidebarTabKind = 'ordinary' | 'main';
 
-/** Stored kind filter; legacy `'ordinary'` falls back to `'all'` now that Loop is an inline toggle. */
-export function savedKindFilter(value: string | null): SidebarKindFilter {
-  return value === 'main' ? 'main' : 'all';
+/** Stored tab choice; legacy `'all'` or unknown values return null so `resolveSidebarTabKind` picks the right tab. */
+export function savedKindFilter(value: string | null): SidebarTabKind | null {
+  return value === 'main' || value === 'ordinary' ? value : null;
 }
 
 export function filterThreadsByKind(threads: Thread[], filter: SidebarKindFilter): Thread[] {
   if (filter === 'main') return threads.filter(isLoopxRow);
   if (filter === 'ordinary') return threads.filter((thread) => !isLoopxRow(thread));
   return threads;
+}
+
+/** Which of the two conversation tabs owns the selected thread (including nested forks, team members and dispatched tasks). */
+export function threadSidebarKind(
+  selectedId: string | null,
+  rows: Thread[],
+  opts?: {
+    forks?: ReadonlyMap<string, ForkSubchatItem[]>;
+    members?: ReadonlyMap<string, Thread[]>;
+    dispatchedChildren?: ReadonlyMap<string, Thread[]>;
+  },
+): SidebarTabKind | null {
+  if (!selectedId) return null;
+  for (const row of rows) {
+    if (
+      row.id === selectedId ||
+      (opts?.forks?.get(row.id)?.some((f) => f.thread.id === selectedId) ?? false) ||
+      (opts?.members?.get(row.id)?.some((m) => m.id === selectedId) ?? false) ||
+      (opts?.dispatchedChildren?.get(row.id)?.some((d) => d.id === selectedId) ?? false)
+    ) {
+      return isLoopxRow(row) ? 'main' : 'ordinary';
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the active sidebar conversation tab (`ordinary` = Chat, `main` = loop) so the tabs stay
+ * mutually exclusive without stranding a loop-only workspace on an empty Chat tab on first load.
+ */
+export function resolveSidebarTabKind(opts: {
+  stored: SidebarTabKind | null;
+  mainDraftActive?: boolean;
+  selectedKind: SidebarTabKind | null;
+  rows: Thread[];
+}): SidebarTabKind {
+  if (opts.stored) return opts.stored;
+  if (opts.mainDraftActive) return 'main';
+  if (opts.selectedKind) return opts.selectedKind;
+  if (opts.rows.some((row) => !isLoopxRow(row))) return 'ordinary';
+  if (opts.rows.some(isLoopxRow)) return 'main';
+  return 'ordinary';
 }
 
 export interface SidebarStatusPartition {

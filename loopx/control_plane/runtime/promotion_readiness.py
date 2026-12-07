@@ -15,7 +15,7 @@ PROMOTION_READINESS_RECOMMENDED_ACTION = (
 )
 PROMOTION_READINESS_RECOMMENDED_ACTION_DASHBOARD_SKIPPED = (
     "Canary promotion-readiness smoke passed for the installed release boundary; "
-    "dashboard readiness was skipped because apps/presentation/dashboard is not "
+    "dashboard readiness was skipped because the legacy dashboard source tree is not "
     "shipped in the release snapshot."
 )
 

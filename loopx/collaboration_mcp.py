@@ -46,6 +46,7 @@ from .control_plane.turn_driver.lane_fence import (
     turn_lane_liveness, turn_lane_target,
 )
 from .control_plane.collaboration import delegation_results, delegation_stop_lease, delegation_validation
+from .control_plane.collaboration.mcp_errors import mailbox_tool
 from .control_plane.collaboration.delegation_inventory import (
     DELEGATION_HOST_PROCESS_SUFFIX, DELEGATION_STOP_RECEIPT_SUFFIX,
 )
@@ -59,7 +60,7 @@ from .control_plane.collaboration.inbox import (
     _entry, _hash, _read, _receipt, _root, _write, acknowledge, normalize_request,
 )
 from .control_plane.collaboration.peers import (
-    InboxReadResponseAmbiguous, _goal, consume_return, read_inbox,
+    _goal, consume_return, read_inbox,
     read_turn_peer_returns, request, require_operation_id,
 )
 from .control_plane.collaboration.source_grant_observation import (
@@ -218,7 +219,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         # Revocation is read on every tool call, including a long-lived server.
         _goal(registry, goal_id, agent_id)
 
-    @server.tool()
+    @mailbox_tool(server)
     def read_context(cursor: str | None = None, *, request_id: str | None = None) -> dict:
         """Read pending requests, material version checks and unconsumed peer results.
 
@@ -230,20 +231,15 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         In a bound Turn, use consume_peer_result for evaluated peer results on this page.
         Include read_token when the result supplies it.
         """
-        try:
-            result = read_inbox(
-                root, registry, goal_id, agent_id, workspace=workspace, cursor=cursor,
-                request_id=request_id, turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref,
-            )
-        except InboxReadResponseAmbiguous as exc:
-            from mcp.server.fastmcp.exceptions import ToolError
-
-            raise ToolError(json.dumps(exc.result, ensure_ascii=False)) from exc
+        result = read_inbox(
+            root, registry, goal_id, agent_id, workspace=workspace, cursor=cursor,
+            request_id=request_id, turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref,
+        )
         result["instruction"] += " " + collaboration_answer_instruction()
         return result
 
     if turn_instance_id is not None:
-        @server.tool()
+        @mailbox_tool(server)
         def read_peer_returns(cursor: str | None = None) -> dict:
             """Read only peer results for this bound work Turn.
             Follow next_cursor in this Turn, or omit it to start a fresh scan.
@@ -254,7 +250,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
                 root, registry, goal_id, agent_id,
                 turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref, cursor=cursor)}
 
-    @server.tool()
+    @mailbox_tool(server)
     def assess_request(
         request_id: str,
         decision: Literal["adopt", "defer", "reject", "no_change"],
@@ -270,7 +266,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             request_revision_digest=request_digest,
         )
 
-    @server.tool()
+    @mailbox_tool(server)
     def link_work(request_id: str, todo_ids: list[str] | None = None,
                   evidence_ids: list[str] | None = None) -> dict:
         """Link this request to your existing Core work or opaque evidence IDs.
@@ -287,7 +283,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             todo_ids or [], evidence_ids or [], caller_goal_ref=caller_goal_ref,
         )
 
-    @server.tool(description=(
+    @mailbox_tool(server, description=(
         "Request same-Goal peer help/review with a collaboration_brief_v0 and stable retry id. "
         "Brief fields: schema_version, purpose, context, constraints (strings), inputs "
         "(relative ref, description, optional sha256), acceptance (nonempty strings), "
@@ -307,7 +303,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             brief, parent_request_id, caller_goal_ref=caller_goal_ref,
         )
 
-    @server.tool(description=(
+    @mailbox_tool(server, description=(
         "Return a conclusion to the original requester. For a later changed fact, "
         "append an update with a stable update_id; retry with the same id and text. "
         "For a bound-owner App return, attachment_refs explicitly attaches up to four "
@@ -339,7 +335,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         )
 
     if caller_goal_ref is not None:
-        @server.tool()
+        @mailbox_tool(server)
         def control_peer_request(request_id: str, receiver_agent_id: str,
                                  operation: Literal["inspect", "revise", "cancel", "recover"],
                                  parameters: dict | None = None, execute: bool = False) -> dict:
@@ -357,7 +353,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
                 receiver_agent_id=receiver_agent_id, request_id=request_id, actor_agent_id=agent_id,
                 operation=operation, parameters=parameters, execute=execute)
 
-    @server.tool()
+    @mailbox_tool(server)
     def original_conversation_collaboration(
         operation: Literal["discover", "request", "control"], parameters: dict,
         chat_url: str = "http://127.0.0.1:8767",
@@ -376,7 +372,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         return original_conversation_request(root, registry, goal_id, agent_id,
             operation=operation, parameters=parameters, chat_url=chat_url, caller_goal_ref=caller_goal_ref)
 
-    @server.tool()
+    @mailbox_tool(server)
     def consume_peer_result(
         request_id: str,
         disposition: Literal["accepted", "deferred", "rejected"],

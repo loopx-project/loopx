@@ -97,6 +97,8 @@ from .journal_store import (
 )
 from .lane_fence import single_executor_per_turn_lane
 from .recovery import (
+    CLI_START_REPLAY_GUIDANCE,
+    CliStartReplay,
     assess_locked_turn_recovery,
     build_turn_recovery_audit,
     host_attempt_requirements,
@@ -1545,6 +1547,33 @@ def _admit_host_start(
     )
 
 
+def _read_retained_turn_result(
+    plan: Mapping[str, Any], journal: Mapping[str, Any], *,
+    request: Mapping[str, Any],
+    journal_path: Path,
+    goal_id: str,
+    agent_id: str,
+    turn_key: str,
+    project: Path,
+    quiet_options: Mapping[str, Any],
+    empty_effects: dict[str, bool],
+    recovery_decision: Mapping[str, Any],
+    post_settlement: PostSettlement | None,
+) -> dict[str, Any]:
+    """Return the terminal receipt and read back any owed capability result under the journal lock."""
+    payload = attach_turn_replay_epoch_metadata(
+        execution_payload(plan, journal, execute=True, replayed=True, effects=empty_effects),
+        plan=plan, request=request, journal_path=journal_path,
+        goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, project=project,
+        options=quiet_options, existing_journal=journal,
+    )
+    payload.update(recover_post_settlement(plan=plan, post_settlement=post_settlement, journal=journal))
+    payload["recovery"] = build_turn_recovery_audit(
+        recovery_decision, journal, status="finished", host_invoked=False,
+    )
+    return payload
+
+
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1562,6 +1591,7 @@ def run_loopx_turn_once(
     retry_failed: bool = False,
     resume_existing_turn: bool = False,
     explicit_replay: bool = False,
+    cli_start_replay: CliStartReplay | None = None,
     decision_capture_payload: Mapping[str, Any] | None = None,
     require_decision_capture: bool = False,
     task_validator: TaskValidator | None = None,
@@ -1678,6 +1708,8 @@ def run_loopx_turn_once(
 
     with exclusive_file_lock(journal_path):
         journal = _load_journal(journal_path)
+        if cli_start_replay is not None:
+            cli_start_replay.require_plan(journal.get("plan") if journal is not None else None)
         # Settlement recovery uses its cached host result and must not reserve
         # another interval. A new host attempt, including failed-result retry,
         # goes through admission before any host or journal attempt mutation.
@@ -1709,7 +1741,7 @@ def run_loopx_turn_once(
                 turn_key=turn_key,
                 retry_failed=retry_failed,
                 session_binding_resolver=session_binding_resolver,
-                recover_original_result=partial(
+                recover_original_result=(lambda: False) if cli_start_replay is not None else partial(
                     _recover_original_role_result, journal, plan, request, runner=host_runner,
                     resume_existing_turn=resume_existing_turn, task_validator=task_validator,
                     completion_lifecycle_configured=completion_lifecycle_configured,
@@ -1719,22 +1751,15 @@ def run_loopx_turn_once(
             needs_host = needs_host and not original_result_recovered
             recovery_decision = assessment.decision
             action = recovery_decision.get("action")
+            if cli_start_replay is not None and action != "return_existing":
+                raise ValueError(f"The original dispatch has no replayable terminal result. {CLI_START_REPLAY_GUIDANCE}")
             if action == "return_existing":
-                payload = attach_turn_replay_epoch_metadata(
-                    execution_payload(
-                        plan, journal, execute=True, replayed=True, effects=empty_effects,
-                    ),
-                    plan=plan, request=request, journal_path=journal_path,
+                return _read_retained_turn_result(
+                    plan, journal, request=request, journal_path=journal_path,
                     goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, project=project,
-                    options=quiet_options, existing_journal=journal,
+                    quiet_options=quiet_options, empty_effects=empty_effects,
+                    recovery_decision=recovery_decision, post_settlement=post_settlement,
                 )
-                payload.update(recover_post_settlement(
-                    plan=plan, post_settlement=post_settlement, journal=journal,
-                ))
-                payload["recovery"] = build_turn_recovery_audit(
-                    recovery_decision, journal, status="finished", host_invoked=False,
-                )
-                return payload
             request = require_turn_recovery_continuation(assessment)
         else:
             quiet_early, request = resolve_quiet_wait_or_replay_before_admission(
