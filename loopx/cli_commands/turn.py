@@ -122,6 +122,13 @@ def _handle_turn_command_scoped(
         if preparation_state_written is not False and effects.get("state_written") is not True:
             effects["state_written"] = preparation_state_written
     try:
+        host_recovery = None
+        recovery_command = getattr(args, "host_recovery_command_json", None)
+        if recovery_command is not None:
+            from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
+            if args.host != "generic-cli" or not getattr(args, "validation_command_json", None):
+                raise ValueError("--host-recovery-command-json requires generic-cli and --validation-command-json")
+            host_recovery = GenericHostRecoveryDescriptor.parse(recovery_command)
         args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
         if args.host == "oar":
             from ..control_plane.turn_driver.oar_turn_host import normalize_oar_turn_runtime_id
@@ -751,6 +758,7 @@ def _handle_turn_command_scoped(
                 recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,
                 cli_start_replay=cli_start_replay,
+                host_recovery=host_recovery,
             )
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")

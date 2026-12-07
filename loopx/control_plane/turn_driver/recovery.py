@@ -26,6 +26,7 @@ from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
 )
+from .transaction import TRANSACTION_PHASES
 from .turn_journal_runtime import interpret_turn_journal_projection
 
 
@@ -142,6 +143,23 @@ def assess_existing_turn_recovery(
         request=resolved_request,
         error=resolved_error,
     )
+
+
+def accept_recovered_host_result(
+    journal: dict[str, Any], plan: Mapping[str, Any], result: Mapping[str, Any] | None, *,
+    validator: Callable[..., dict[str, Any]], completion_lifecycle_configured: bool,
+    persist_journal: Callable[[Mapping[str, Any]], None],
+) -> bool:
+    if result is None:
+        return False
+    validation = validator(plan, result, completion_lifecycle_configured=completion_lifecycle_configured)
+    if not validation.get("ok"):
+        return False
+    accepted = validation["result"]
+    journal.update(host_result=accepted, result_kind=accepted["result_kind"],
+        completed_phases=list(TRANSACTION_PHASES[:2]))
+    persist_journal(journal)
+    return True
 
 
 def assess_locked_turn_recovery(
