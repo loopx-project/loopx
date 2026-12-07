@@ -40,7 +40,7 @@
     "d_when_default_off_max": 12.0,
     "b_when_dual_stack_or_ci_over_budget_max": 16.0,
     "c_when_kv_cache_or_control_tax_regression_max": 12.0,
-    "enforcement_rule": "Any battleline lacking reproducible paired public baseline evidence is capped at C <= 15/25; any capability shipped behind an opt-in or default-off flag (including unretired dual stacks) is capped at D <= 12/25; any battleline carrying unretired Python/TS dual-stack twins or exceeding two-tier VerifyTree CI budgets (>8m PR or >40m Nightly) is capped at B <= 16/25; any battleline exhibiting measured KV-cache prefix destruction, >5% control-plane tax, or unresolved wall-clock regression is capped at C <= 12/25."
+    "enforcement_rule": "Any battleline lacking reproducible paired public baseline evidence is capped at C <= 15/25; any capability shipped behind an opt-in or default-off flag (including unretired dual stacks) is capped at D <= 12/25; any battleline carrying unretired Python/TS dual-stack twins or exceeding two-tier VerifyTree CI budgets (>8m PR or >40m Nightly) is capped at B <= 16/25; any battleline exhibiting measured KV-cache prefix destruction, >5% control-plane tax, or unresolved wall-clock regression is capped at C <= 12/25; future rubrics enabling require_held_out_verify_tree_attestation or b_held_out_verify_tree_cap cap B <= 16/25 when a candidate lacks a valid passing held_out_verify_tree_attestation_v0 receipt matching its commit SHA (historical v0.1.3..v2.4.0 series remain untouched)."
   },
   "archived_rubrics": {
     "rubric_v0": {
@@ -382,8 +382,8 @@
         },
         {
           "id": "3.2",
-          "name": "Out-of-tree deterministic Merge, Visual & Benchmark verifier isolation (anti-reward-hacking)",
-          "name_zh": "树外确定性合入门禁、视觉验证与基准挂载防篡改审计",
+          "name": "Out-of-tree deterministic Merge, Visual & cross-repo held-out VerifyTree isolation (loopx-project/loopx-verify-trees pinned L2/L3 without Git Submodule; L0/L1 public baseline fallback)",
+          "name_zh": "树外确定性合入门禁、视觉验证与跨仓防刷分留出验证隔离（loopx-project/loopx-verify-trees L2/L3 无 Git Submodule 钉选；未挂载平滑降级至 L0/L1 公开基线）",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
@@ -406,8 +406,8 @@
         },
         {
           "id": "3.4",
-          "name": "Held-out Kendall tau-b fast-yardstick calibration & controlled Domain RSI loop (T07)",
-          "name_zh": "留出集 Kendall τ_b 快尺校准与受控领域自进化闭环（T07）",
+          "name": "Held-out Kendall tau-b fast-yardstick calibration, cross-repo L2/L3 VerifyTree physical isolation (loopx-verify-trees, no Git Submodule, L0/L1 public fallback) & controlled Domain RSI loop (T07)",
+          "name_zh": "留出集 Kendall τ_b 快尺校准、跨仓 L2/L3 VerifyTree 物理隔离（loopx-verify-trees 无 Git Submodule、L0/L1 公开基线降级）与受控领域自进化闭环（T07）",
           "target_generation_major": 3,
           "tier": "3.x_horizon",
           "open_source_license_scope": "apache_2_0_in_repo",
@@ -774,25 +774,27 @@
       "battlelines": [
         {
           "id": "8.1",
-          "name": "Protected domain capability packs (domain_pack_contract_v0), human gates & third-party SDK",
-          "name_zh": "受保护领域能力包（domain_pack_contract_v0）、人工确认门与扩展 SDK",
+          "name": "Protected domain capability packs (domain_pack_contract_v0), VerifyTree externalPackBindings (L0/L1 open core vs L2/L3 private packs first self-bootstrapped case), human gates & third-party SDK",
+          "name_zh": "受保护领域能力包（domain_pack_contract_v0）、VerifyTree externalPackBindings（L0/L1 开源核与 L2/L3 私有包首个自举案例）、人工确认门与扩展 SDK",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
           "rfc_refs": [
             "S8"
-          ]
+          ],
+          "open_protocol_core_criteria": "Apache-2.0 permanently owns domain_pack_contract_v0, VerifyTree externalPackBindings schema & L0/L1 public core suites (first self-bootstrapped public/private pack case); private loopx-verify-trees owns pinned L2/L3 held-out packs without Git Submodule, and unmounted contributors degrade cleanly to the L0/L1 public baseline."
         },
         {
           "id": "8.2",
-          "name": "Two-tier VerifyTree CI (<8m PR / <40m Nightly), subtraction ratchets, exact-head pr-review, a/b eval gate & attested artifacts",
-          "name_zh": "双层 Verify Tree 门禁（PR <8m / Nightly <40m）、架构减法棘轮、精确头 pr-review、a/b 评估门与制品签名",
+          "name": "Two-tier VerifyTree CI (<8m PR / <40m Nightly), subtraction ratchets, exact-head pr-review, a/b eval gate & held_out_verify_tree_attestation_v0 attested artifacts",
+          "name_zh": "双层 Verify Tree 门禁（PR <8m / Nightly <40m）、架构减法棘轮、精确头 pr-review、a/b 评估门与 held_out_verify_tree_attestation_v0 留出验证签名制品",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
           "rfc_refs": [
             "S12"
-          ]
+          ],
+          "future_candidate_scoring_criteria": "Future designated rubrics/candidates require a public-safe held_out_verify_tree_attestation_v0 receipt matching candidate_core_sha with exit_code == 0 and failed_count == 0 (rejecting unexpected fields, local paths, and suites/... private snippets) to unlock B > 16/25; omitted, mismatched, or failing attestations enforce the B <= 16/25 cap (L0/L1 public baseline degradation), while historical v0.1.3..v2.4.0 records remain untouched."
         },
         {
           "id": "8.3",
@@ -816,7 +818,7 @@
             "S13",
             "G5"
           ],
-          "open_protocol_core_criteria": "Apache-2.0 permanently owns domain_pack_contract_v0, PR/merge/canary/a+b qualification gates, and portable open artifacts with zero vendor lock-in; private loopx-cloud owns SaaS/BYOC billing, SOC2/audit trails, org SSO/RBAC, and managed FDE enterprise onboarding connectors."
+          "open_protocol_core_criteria": "Apache-2.0 permanently owns domain_pack_contract_v0, VerifyTree externalPackBindings & L0/L1 public core suites (first self-bootstrapped public/private pack case), PR/merge/canary/a+b qualification gates, held_out_verify_tree_attestation_v0 public-safe receipt verification, and portable open artifacts with zero vendor lock-in; private loopx-verify-trees & loopx-cloud own pinned L2/L3 held-out packs (isolated without Git Submodule; unmounted contributors degrade cleanly to L0/L1), SaaS/BYOC billing, SOC2/audit trails, org SSO/RBAC, and managed FDE enterprise onboarding connectors."
         }
       ]
     }

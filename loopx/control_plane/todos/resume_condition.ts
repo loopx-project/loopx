@@ -1001,6 +1001,7 @@ function externalWaitMetadata(
   dependency: TodoItem,
   spec: ResumeSpec,
   byId: Map<string, TodoItem>,
+  rearm: boolean,
 ): { updates: JsonObject; baselineGeneration: number | null } {
   const updates: JsonObject = { resume_when: spec.normalized };
   if (spec.kind !== "monitor_changed") {
@@ -1009,14 +1010,21 @@ function externalWaitMetadata(
   }
   const sameCondition = waitingTodo.resume_when === spec.normalized;
   const currentCondition = conditionFor(waitingTodo, spec, byId, [], null, null);
-  if (sameCondition && currentCondition.satisfied === true) {
+  const sameConditionSatisfied = sameCondition && currentCondition.satisfied === true;
+  if (rearm && !sameConditionSatisfied) {
     throw new EffectRuntimeRequestError(
-      "clear the satisfied resume_when before re-arming the same monitor wait",
+      "re-arming a monitor wait requires the same satisfied monitor condition",
+      "external_wait_rearm_condition_invalid",
+    );
+  }
+  if (sameConditionSatisfied && !rearm) {
+    throw new EffectRuntimeRequestError(
+      "clear the satisfied resume_when with --clear-resume-when in the update that re-arms the same monitor wait",
       "external_wait_satisfied_condition_requires_clear",
     );
   }
   const baselineGeneration =
-    sameCondition && waitingTodo.resume_monitor_generation !== undefined
+    sameCondition && !rearm && waitingTodo.resume_monitor_generation !== undefined
       ? waitingTodo.resume_monitor_generation
       : spec.scope
       ? monitorScopeGeneration(dependency.material_change_scope_generations, spec.scope)
@@ -1025,7 +1033,7 @@ function externalWaitMetadata(
   return { updates, baselineGeneration };
 }
 
-export function planTodoExternalWaitTransition(value: unknown): JsonObject {
+export function planTodoExternalWaitTransition(value: unknown, rearm = false): JsonObject {
   const request = requireJsonObject(value, "todo_external_wait_request");
   if (request.schema_version !== TODO_EXTERNAL_WAIT_REQUEST_SCHEMA_VERSION) {
     throw new EffectRuntimeRequestError("Todo external-wait request schema mismatch");
@@ -1040,10 +1048,10 @@ export function planTodoExternalWaitTransition(value: unknown): JsonObject {
   );
   const dependency = externalWaitDependency(spec, waiting.todoId, byId);
   const successors = externalWaitSuccessors(request, waiting.todoId, byId);
-  const metadata = externalWaitMetadata(waiting.todo, dependency, spec, byId);
+  const metadata = externalWaitMetadata(waiting.todo, dependency, spec, byId, rearm);
   return {
     schema_version: TODO_EXTERNAL_WAIT_TRANSITION_SCHEMA_VERSION,
-    state: waiting.todo.resume_when === spec.normalized ? "already_waiting" : "waiting",
+    state: !rearm && waiting.todo.resume_when === spec.normalized ? "already_waiting" : "waiting",
     todo_id: waiting.todoId,
     resume_when: spec.normalized,
     resume_kind: spec.kind,

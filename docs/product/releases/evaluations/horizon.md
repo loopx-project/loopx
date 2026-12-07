@@ -12,7 +12,7 @@ Canonical generational rubric (`loopx_commander_horizon_v0` / `rubric_v1`, unifo
 | Dim | Focus | Hard Anti-Bloat Cap (`rubric_v1`) |
 |---|---|---|
 | **A** (0-25) | Architecture, typed state kernel & formal soundness | Grounded in single-owner contract, subtraction hygiene & failure-mode closure |
-| **B** (0-25) | Engineering determinism, VerifyTree gates & anti-tamper isolation | **Max 16/25** when `dual_stack_or_ci_over_budget == true` (unretired Python/TS dual stacks or `>8m` PR / `>40m` Nightly CI) |
+| **B** (0-25) | Engineering determinism, VerifyTree gates & anti-tamper isolation | **Max 16/25** when `dual_stack_or_ci_over_budget == true` (unretired Python/TS dual stacks or `>8m` PR / `>40m` Nightly CI); on designated future rubrics (`require_held_out_verify_tree_attestation` / `b_held_out_verify_tree_cap`), **Max 16/25** without a valid passing `held_out_verify_tree_attestation_v0` receipt matching candidate commit SHA (clean degradation to L0/L1 public baseline; historical `v0.1.3..v2.4.0` untouched) |
 | **C** (0-25) | Paired causality, external benchmark uplift & complete-cost ROI | **Max 15/25** when `paired_public_evidence == false`; **Max 12/25** when `kv_cache_or_control_tax_regression == true` (`>5%` tax or prefix cache churn) |
 | **D** (0-25) | Default-on product usability, ergonomics & ecosystem adoption | **Max 12/25** when `default_off == true` (including unretired legacy product stacks) |
 
@@ -47,9 +47,9 @@ Canonical generational rubric (`loopx_commander_horizon_v0` / `rubric_v1`, unifo
 | `2.5` | D2 | `2.x_core` | `apache_2_0_in_repo` | VerifyTree-gated semantic compaction (KeepRaw -> FoldToReceipt -> EpochReset / Stage-then-Swap) preserving parent KV-cache | 42.0 | 76.0 | 88.0 |
 | `2.6` | D2 | `4.x_north_star` | `apache_2_0_in_repo` | Recoverable history working sets & multiscale predictive control state (T09) | 25.0 | 54.0 | 82.0 |
 | `3.1` | D3 | `2.x_core` | `apache_2_0_in_repo` | Non-scalar Target/Yardstick/Stride co-decision & proxy-vs-native reversal detection | 59.0 | 80.0 | 92.0 |
-| `3.2` | D3 | `2.x_core` | `apache_2_0_in_repo` | Out-of-tree deterministic Merge, Visual & Benchmark verifier isolation (anti-reward-hacking) | 72.0 | 86.0 | 96.0 |
+| `3.2` | D3 | `2.x_core` | `apache_2_0_in_repo` | Out-of-tree deterministic Merge, Visual & cross-repo held-out VerifyTree isolation (`loopx-project/loopx-verify-trees` pinned L2/L3 without Git Submodule; L0/L1 public baseline fallback) | 72.0 | 86.0 | 96.0 |
 | `3.3` | D3 | `2.x_core` | `apache_2_0_in_repo` | Authority source registry, material lifecycle & decision provenance binding | 62.0 | 80.0 | 92.0 |
-| `3.4` | D3 | `3.x_horizon` | `apache_2_0_in_repo` | Held-out Kendall tau-b fast-yardstick calibration & controlled Domain RSI loop (T07) | 30.0 | 70.0 | 86.0 |
+| `3.4` | D3 | `3.x_horizon` | `apache_2_0_in_repo` | Held-out Kendall tau-b fast-yardstick calibration, cross-repo L2/L3 VerifyTree physical isolation (`loopx-verify-trees`, no Git Submodule, L0/L1 public fallback) & controlled Domain RSI loop (T07) | 30.0 | 70.0 | 86.0 |
 | `3.5` | D3 | `4.x_north_star` | `apache_2_0_in_repo` | Causal memory utility attribution, contrastive curriculum & active experiment design (T04/T06/T08) | 24.0 | 54.0 | 84.0 |
 | `4.1` | D4 | `2.x_core` | `apache_2_0_in_repo` | Steward async manager_context inbox, read_peer_returns & original-route return closure | 71.0 | 86.0 | 95.0 |
 | `4.2` | D4 | `2.x_core` | `apache_2_0_in_repo` | Small-team 2-3 worker two-cycle dependency collaboration, handoff & recovery (G1/G2/R2) | 61.0 | 84.0 | 94.0 |
@@ -71,8 +71,8 @@ Canonical generational rubric (`loopx_commander_horizon_v0` / `rubric_v1`, unifo
 | `7.1` | D7 | `2.x_core` | `apache_2_0_in_repo` | Benchmark toolkit, quiescent same-state checkpoint (tau_B) & matched Stop-Hook isolation | 64.0 | 84.0 | 94.0 |
 | `7.2` | D7 | `2.x_core` | `apache_2_0_in_repo` | Six public benchmarks reproducible paired net uplift (Delta J > 0) & complete-cost accounting | 46.0 | 78.0 | 92.0 |
 | `7.3` | D7 | `3.x_horizon` | `open_protocol_core` | Anytime-valid sequential inference (e-processes / confidence sequences) & scientific campaign infrastructure | 28.0 | 66.0 | 87.0 |
-| `8.1` | D8 | `2.x_core` | `apache_2_0_in_repo` | Protected domain capability packs (domain_pack_contract_v0), human gates & third-party SDK | 58.0 | 76.0 | 91.0 |
-| `8.2` | D8 | `2.x_core` | `apache_2_0_in_repo` | Two-tier VerifyTree CI (<8m PR / <40m Nightly), subtraction ratchets, exact-head pr-review, a/b eval gate & attested artifacts | 63.0 | 88.0 | 96.0 |
+| `8.1` | D8 | `2.x_core` | `apache_2_0_in_repo` | Protected domain capability packs (`domain_pack_contract_v0`), VerifyTree `externalPackBindings` (L0/L1 open core vs L2/L3 private packs first self-bootstrapped case), human gates & third-party SDK | 58.0 | 76.0 | 91.0 |
+| `8.2` | D8 | `2.x_core` | `apache_2_0_in_repo` | Two-tier VerifyTree CI (<8m PR / <40m Nightly), subtraction ratchets, exact-head pr-review, a/b eval gate & `held_out_verify_tree_attestation_v0` attested artifacts | 63.0 | 88.0 | 96.0 |
 | `8.3` | D8 | `2.x_core` | `apache_2_0_in_repo` | Global contributor ladder governance, complexity ratchets & zero-Any type-safety baseline | 65.0 | 80.0 | 92.0 |
 | `8.4` | D8 | `3.x_horizon` | `open_protocol_core` | Independent external adoption funnel, reproducible cases & Apache-2.0 OSS / loopx-cloud commercial boundary | 50.0 | 68.0 | 89.0 |
 
@@ -82,7 +82,9 @@ Canonical generational rubric (`loopx_commander_horizon_v0` / `rubric_v1`, unifo
 - **`4.5`**: Apache-2.0 permanently owns single-writer claim/lease, handoff envelope, returning-worker fencing, and shared budget contracts; private loopx-cloud owns multi-region hosted worker fleets, encrypted secret brokering, and cross-tenant scheduler placement.
 - **`4.6`**: Apache-2.0 permanently owns bounded projection contracts, fairness/anti-loop schemas, and self-hosted small-cohort execution; private loopx-cloud owns 10-to-100+ hosted cohort control, quota billing/metering, and elastic fleet autoscaling.
 - **`7.3`**: Apache-2.0 permanently owns the open benchmark toolkit, quiescent tau_B & Stop-Hook anti-confounding contracts, and anytime-valid e-process verification scripts; enterprise hosted replay clusters, confidential customer dataset vaults, and regression dashboards belong to loopx-cloud.
-- **`8.4`**: Apache-2.0 permanently owns domain_pack_contract_v0, PR/merge/canary/a+b qualification gates, and portable open artifacts with zero vendor lock-in; private loopx-cloud owns SaaS/BYOC billing, SOC2/audit trails, org SSO/RBAC, and managed FDE enterprise onboarding connectors.
+- **`8.1` (`domain_pack_contract_v0` first self-bootstrapped case)**: Apache-2.0 permanently owns `domain_pack_contract_v0`, VerifyTree `externalPackBindings` manifest contract, and L0/L1 public verification core; external L2/L3 held-out packs (`loopx-project/loopx-verify-trees`) remain physically isolated without Git Submodule and unmounted contributors degrade cleanly to L0/L1.
+- **`8.2` (`held_out_verify_tree_attestation_v0` future candidate scoring)**: Future designated rubrics/candidates require a public-safe `held_out_verify_tree_attestation_v0` receipt (`pack_id`, `tier`, `candidate_core_sha`, `pinned_tree_sha`, `manifest_sha256`, `passed_count`, `failed_count`, `skipped_count`, `exit_code`, `generated_at`, `attestation_sha256`; no unexpected/private fields, local paths, or `suites/...` snippets) matching candidate commit SHA with `exit_code == 0` and `failed_count == 0` to unlock `B > 16/25`; omitted, mismatched, or failing attestations enforce `B <= 16/25` (L0/L1 fallback), while `v0.1.3..v2.4.0` records stay untouched.
+- **`8.4`**: Apache-2.0 permanently owns `domain_pack_contract_v0`, VerifyTree `externalPackBindings` & L0/L1 public core suites (first self-bootstrapped public/private pack case), PR/merge/canary/a+b qualification gates, `held_out_verify_tree_attestation_v0` public-safe receipt verification, and portable open artifacts with zero vendor lock-in; private `loopx-verify-trees` & `loopx-cloud` own pinned L2/L3 held-out packs (isolated without Git Submodule; unmounted contributors degrade cleanly to L0/L1), SaaS/BYOC billing, SOC2/audit trails, org SSO/RBAC, and managed FDE enterprise onboarding connectors.
 
 ## Major `(a)` Exit Gates (`2.x -> 3.0` & `3.x -> 4.0`)
 
