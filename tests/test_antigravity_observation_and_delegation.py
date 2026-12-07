@@ -840,11 +840,21 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         }
     ]
     registry.write_text(json.dumps(configured), encoding="utf-8")
+    repository_bound = scheduler == ["--runtime-profile", "antigravity_app"]
+    origin = "https://github.com/example/inbox-fixture.git"
+    if repository_bound:
+        state = project / configured["goals"][0]["state_file"]
+        state.write_text(state.read_text().replace(
+            "action_kind=validate -->",
+            "action_kind=validate task_domain=code task_repository=git:github.com/example/inbox-fixture -->",
+        ))
     _initialize_fixture_authority(
         project, runtime, provider=backend, handoff_mode="hard_lease"
     )
 
     subprocess.run(["git", "init", "-q", str(project)], check=True)
+    if repository_bound:
+        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", origin], check=True)
     subprocess.run(
         [
             "git",
@@ -1055,6 +1065,11 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         AGENT_ID,
     )
     assert claim["ok"] is True
+    lease = run_cli(
+        "task-lease", "inspect", "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
+    )
+    assert lease["ok"] is True
+    assert bool(lease["lease"].get("write_workspace")) is repository_bound
     guard = run_cli(
         "quota",
         "should-run",
@@ -1071,6 +1086,18 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         "auto",
     )
     assert guard["ok"] is True
+
+    if repository_bound:
+        remote = ["git", "-C", str(workspace), "remote", "set-url", "origin"]
+        subprocess.run([*remote, "https://github.com/example/other-fixture.git"], check=True)
+        try:
+            changed = run_cli(
+                "manager-inbox", "read", "--attention-only",
+                "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+            )
+            assert "acknowledge_command" not in changed["peer_returns"]["items"][0]
+        finally:
+            subprocess.run([*remote, origin], check=True)
 
     # Bound read in same workspace & same ANTIGRAVITY_CONVERSATION_ID yields acknowledge_command!
     bound_read = run_cli(
@@ -1091,6 +1118,8 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         assert "acknowledge_command" not in ret_item
         return
     assert "acknowledge_command" in ret_item
+    journal_path, = (runtime / "context-delivery").glob("*/agy-inbox-turn.json")
+    assert "inbox_workspace" not in json.loads(journal_path.read_text())
 
     # Negative cases: wrong cwd, wrong --turn-instance-id, or foreign ANTIGRAVITY_CONVERSATION_ID refuse binding!
     wrong_cwd = run_cli(
@@ -1104,6 +1133,13 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         cwd=project,
     )
     assert "acknowledge_command" not in wrong_cwd["peer_returns"]["items"][0]
+    child = workspace / "subdirectory"
+    child.mkdir()
+    child_read = run_cli(
+        "manager-inbox", "read", "--attention-only",
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, cwd=child,
+    )
+    assert "acknowledge_command" not in child_read["peer_returns"]["items"][0]
 
     wrong_turn = run_cli(
         "manager-inbox",
