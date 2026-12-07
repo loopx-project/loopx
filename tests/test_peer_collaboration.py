@@ -2325,8 +2325,10 @@ def test_cold_reverse_export_validates_sqlite_only_receiver_decision(scenario, d
 
 @pytest.mark.parametrize(
     ("source_format", "backend"),
-    [("sqlite", "file"), ("file", "sqlite"), ("sqlite", "sqlite"), ("mixed", "file"), ("mixed", "sqlite")],
-    ids=["reverse-export", "file-import", "sqlite-copy", "legacy-export", "legacy-copy"],
+    [("sqlite", "file"), ("file", "sqlite"), ("sqlite", "sqlite"), ("mixed", "file"), ("mixed", "sqlite"),
+     ("restored", "file"), ("restored", "sqlite")],
+    ids=["reverse-export", "file-import", "sqlite-copy", "legacy-export", "legacy-copy",
+         "retained-consumption-export", "retained-consumption-copy"],
 )
 def test_cold_conversion_requires_matching_delivery_and_consumption_turn(scenario, source_format, backend):
     from contextlib import closing
@@ -2351,13 +2353,15 @@ def test_cold_conversion_requires_matching_delivery_and_consumption_turn(scenari
                                   turn_instance_id=original_turn, caller_goal_ref=None, cursor=None)
     offered, = page["items"]
     token = offered["read_token"]
+    sqlite_owner = _root(root)
+    database = sqlite_owner / DATABASE
+    before_consumption = database.read_bytes() if source_format == "restored" else None
     assert consume_return(root, "delivery", "builder", rid, registry=registry, turn_instance_id=original_turn,
                           disposition="accepted", read_token=token)["status"] == "consumed"
 
     file_root = root / "known-good-file"
     file_owner = _root(file_root)
     file_owner.parent.mkdir(parents=True)
-    sqlite_owner = _root(root)
     assert convert(sqlite_owner, file_owner, "file") == (1, 1)
     assert consume_return(file_root, "delivery", "builder", rid, registry=registry,
                           turn_instance_id=original_turn, disposition="accepted", read_token=token)["replay"]
@@ -2368,8 +2372,28 @@ def test_cold_conversion_requires_matching_delivery_and_consumption_turn(scenari
         source, observed = file_owner, file_owner / retained
         consumed = json.loads(observed.read_text(encoding="utf-8"))
         observed.write_text(json.dumps({**consumed, "turn_instance_id": different_turn}), encoding="utf-8")
+    elif before_consumption is not None:
+        source, observed = sqlite_owner, sqlite_owner / retained
+        database.write_bytes(before_consumption)
+        original_receipt = observed.read_bytes()
+        same_turn_root = root / "restored-same-turn"
+        same_turn_owner = _root(same_turn_root)
+        same_turn_owner.parent.mkdir(parents=True)
+        convert(source, same_turn_owner, backend)
+        assert consume_return(same_turn_root, "delivery", "builder", rid, registry=registry,
+                              turn_instance_id=original_turn, disposition="accepted", read_token=token)["replay"]
+        assert database.read_bytes() == before_consumption and observed.read_bytes() == original_receipt
+
+        # A later legitimate Turn completes the result. Restore only the older database.
+        observed.unlink()
+        later_page = read_turn_peer_returns(root, registry, "delivery", "builder",
+                                            turn_instance_id=different_turn, caller_goal_ref=None, cursor=None)
+        later, = later_page["items"]
+        assert consume_return(root, "delivery", "builder", rid, registry=registry, turn_instance_id=different_turn,
+                              disposition="accepted", read_token=later["read_token"])["status"] == "consumed"
+        database.write_bytes(before_consumption)
     else:
-        source, observed = sqlite_owner, sqlite_owner / DATABASE
+        source, observed = sqlite_owner, database
         (sqlite_owner / retained).unlink()
         with closing(sqlite3.connect(observed)) as db, db:
             db.execute("UPDATE results SET consumed=json_set(consumed, '$.turn_instance_id', ?) WHERE request_id=?",
@@ -2387,6 +2411,8 @@ def test_cold_conversion_requires_matching_delivery_and_consumption_turn(scenari
         convert(source, rejected, backend)
     assert not rejected.exists()
     assert observed.read_bytes() == original_bytes
+    if before_consumption is not None:
+        assert database.read_bytes() == before_consumption
 
 
 def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):
