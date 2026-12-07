@@ -1,4 +1,3 @@
-import type { HandoverLink } from './handover-mode.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { StoredEvent } from './events.js';
 import { compactDeltas, replaceMessageTail, toolText } from './events.js';
@@ -7,7 +6,6 @@ import { HttpError } from './errors.js';
 import { diffStats } from './history-diff.js';
 import { realpath } from 'node:fs/promises';
 import { outputPath } from './outputs.js';
-import { handoverPreview } from './handover.js';
 
 /** Read-model events are explicitly distinct from the complete event log. */
 export interface HistoryEvent extends Omit<StoredEvent, 'type'> { type: string }
@@ -40,18 +38,71 @@ const hasOutput = (output: unknown, content: unknown): boolean => {
     || p?.type === 'content' && p.content?.type === 'text' && String(p.content.text ?? '').length > 0);
 };
 
+const IMAGE_PATH_TOKEN_RE = /(?<![A-Za-z0-9_.:/])(?:file:\/\/\/?|\/(?!\/)|\.{1,2}\/|[A-Za-z0-9_.-]+\/)[^\s"'`<>()[\]{},;]+?\.(?:png|jpe?g|gif|webp|avif|svg)(?=$|[\s"'`<>()[\]{},;?:!])/gi;
+const ATTACHMENT_IMG_RE = /\/attachments\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.(?:png|jpe?g|gif|webp)$/i;
+const REMOTE_IMG_RE = /^(?:https?:|data:|blob:|\/\/)/i;
+const MAX_TOOL_IMAGES = 16;
+
+function extractToolImagePaths(data: Record<string, any>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    if (out.length >= MAX_TOOL_IMAGES) return;
+    let p = raw.trim().replace(/^["'`(<]+|["'`)>,.;:!?]+$/g, '');
+    if (!p || REMOTE_IMG_RE.test(p)) return;
+    if (/^file:\/\//i.test(p)) {
+      try { p = decodeURIComponent(p.slice('file://'.length)); } catch { p = p.slice('file://'.length); }
+    }
+    p = p.replace(/[?#].*$/, '').trim();
+    if (!p || !/\.(?:png|jpe?g|gif|webp|avif|svg)$/i.test(p) || ATTACHMENT_IMG_RE.test(p)) return;
+    if (seen.has(p)) return;
+    seen.add(p);
+    out.push(p);
+  };
+  const scanString = (text: string) => {
+    if (!text || text.length > 8000) return;
+    if (!/\.(?:png|jpe?g|gif|webp|avif|svg)\b/i.test(text)) return;
+    IMAGE_PATH_TOKEN_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = IMAGE_PATH_TOKEN_RE.exec(text))) {
+      push(m[0]);
+      if (out.length >= MAX_TOOL_IMAGES) break;
+    }
+  };
+  const scanUnknown = (value: unknown, depth = 0) => {
+    if (depth > 4 || value === null || value === undefined || out.length >= MAX_TOOL_IMAGES) return;
+    if (typeof value === 'string') { scanString(value); return; }
+    if (Array.isArray(value)) { for (const item of value.slice(0, 40)) scanUnknown(item, depth + 1); return; }
+    if (typeof value === 'object') { for (const val of Object.values(value as Record<string, unknown>).slice(0, 40)) scanUnknown(val, depth + 1); }
+  };
+  if (typeof data.title === 'string') scanString(data.title);
+  if (data.input !== undefined) scanUnknown(data.input);
+  if (data.output !== undefined) scanUnknown(data.output);
+  if (Array.isArray(data.content)) scanUnknown(data.content);
+  return out;
+}
+
 /** Partition with the same work/answer boundaries as the timeline; no translated UI strings. */
 export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEvent[]; blocks: Map<number, HistoryEvent[]> } {
   const summary: HistoryEvent[] = [];
   const blocks = new Map<number, HistoryEvent[]>();
+  const blockImages = new Map<number, string[]>();
+  const recordBlockImages = (seq: number, imgs: unknown) => {
+    if (!Array.isArray(imgs) || imgs.length === 0) return;
+    const list = blockImages.get(seq) ?? [];
+    for (const item of imgs) {
+      if (typeof item === 'string' && item && !list.includes(item) && list.length < MAX_TOOL_IMAGES) list.push(item);
+    }
+    if (list.length) blockImages.set(seq, list);
+  };
   let block: HistoryEvent | undefined;
   let answer: HistoryEvent[] = [];
   let lastNote: HistoryEvent[] = [];
   const tools = new Map<string, { block: HistoryEvent; data: Record<string, any> }>();
   const plans = new Set<string>();
   const flushAnswer = () => { summary.push(...answer); answer = []; };
-  const finish = () => {
-    if (!answer.length && block && lastNote.length) {
+  const finish = (stopped = false) => {
+    if (!stopped && !answer.length && block && lastNote.length) {
       const entries = blocks.get(block.seq)!;
       const remove = new Set(lastNote.map(e => e.seq));
       blocks.set(block.seq, entries.filter(e => !remove.has(e.seq)));
@@ -78,6 +129,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
       if (ev.type === 'history.tool.start') {
         block.data.count = Number(block.data.count) + 1;
         tools.set(String(ev.data.id), { block, data: { ...ev.data } });
+        recordBlockImages(block.seq, ev.data.images);
       }
       continue;
     }
@@ -88,6 +140,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
         Object.assign(tool.data, ev.data);
         tool.block.data.version = ev.seq;
         tool.block.data.endedAt = ev.ts;
+        recordBlockImages(tool.block.seq, ev.data.images);
       }
       continue;
     }
@@ -97,7 +150,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
       if (!plan || !plans.has(id)) { flushAnswer(); block = undefined; lastNote = []; }
       if (plan) plans.add(id);
     }
-    if (ev.type === 'turn.done' || ev.type === 'turn.error') finish();
+    if (ev.type === 'turn.done' || ev.type === 'turn.error') finish(ev.type === 'turn.done' && ev.data.stopReason === 'cancelled');
     summary.push(ev);
   }
   flushAnswer();
@@ -105,6 +158,11 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
   for (const { block: owner, data } of tools.values()) {
     if (data.status !== 'completed') continue;
     (owner.data.files as unknown[]).push(...(data.files ?? []));
+  }
+  for (const ev of summary) {
+    if (ev.type !== 'history.work') continue;
+    const imgs = blockImages.get(ev.seq);
+    if (imgs && imgs.length) ev.data.images = imgs;
   }
   return { summary, blocks };
 }
@@ -200,6 +258,8 @@ export class HistoryStore {
       const projected: Record<string, unknown> = { id: data.id, detail: { turnId, id: detail.id, version: seq } };
       for (const field of ['kind', 'status', 'title']) if (data[field]) projected[field] = String(data[field]).slice(0, 240);
       if (diffs.length) projected.files = diffs.map(p => ({ path: String(p.path ?? ''), created: typeof p.oldText !== 'string', ...diffStats(typeof p.oldText === 'string' ? p.oldText : null, typeof p.newText === 'string' ? p.newText : ''), detail: { turnId, id: detail!.id, version: seq } }));
+      const images = extractToolImagePaths(data);
+      if (images.length) projected.images = images;
       view = { ...ev, type: `history.${ev.type}`, data: projected };
     } else if (ev.type === 'reasoning.delta' && turnId) {
       const prior = this.db.prepare("SELECT * FROM history_details WHERE thread_id=? AND turn_id=? AND kind='thought' AND end_seq=?")
@@ -226,8 +286,8 @@ export class HistoryStore {
   latest(thread: string): number {
     return Number((this.db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM events WHERE thread_id=?').get(thread) as any).n);
   }
-  private rows(thread: string, start: number, end: number, hiddenStart = 0): HistoryEvent[] {
-    return (this.db.prepare('SELECT thread_id, turn_id, seq, type, ts, CASE WHEN seq=? AND type=\'turn.started\' THEN \'{"text":"","handoverCollapsed":true}\' ELSE data END AS data FROM history_rows WHERE thread_id=? AND seq>=? AND seq<? AND ' + visibleVoice('history_rows') + ' ORDER BY seq').all(hiddenStart, thread, start, end) as unknown as Row[]).map(eventOf);
+  private rows(thread: string, start: number, end: number): HistoryEvent[] {
+    return (this.db.prepare('SELECT thread_id, turn_id, seq, type, ts, data FROM history_rows WHERE thread_id=? AND seq>=? AND seq<? AND ' + visibleVoice('history_rows') + ' ORDER BY seq').all(thread, start, end) as unknown as Row[]).map(eventOf);
   }
   private bounds(thread: string, turn: string): { start: number; end: number } {
     const row = this.db.prepare("SELECT seq FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread, turn) as { seq: number } | undefined;
@@ -265,7 +325,7 @@ export class HistoryStore {
     return promise;
   }
   /** Read only event envelopes to locate answers. Never parse tool payloads or build projections. */
-  private directSummary(thread: string, start: number, end: number, hiddenStart = 0): HistoryEvent[] {
+  private directSummary(thread: string, start: number, end: number): HistoryEvent[] {
     // Collapse text/thinking runs before returning metadata to JS. The window reads no data column.
     const spans = this.db.prepare(`WITH ordered AS (
       SELECT thread_id, turn_id, seq, type, ts, LAG(type) OVER (ORDER BY seq) AS previous
@@ -296,7 +356,6 @@ export class HistoryStore {
         if (row.end_ts) data.endedAt = row.end_ts;
         data.detail = { turnId: row.turn_id, id: row.seq, version: data.version };
       }
-      else if (type === 'turn.started' && row.seq === hiddenStart) data = { text: '', handoverCollapsed: true };
       else if (type !== 'message.delta') {
         data = JSON.parse(String((type === 'approval.request' ? readApproval : type === 'turn.started' ? readStart : read).get(thread, row.seq)!.data));
       }
@@ -319,7 +378,7 @@ export class HistoryStore {
     }
     return out;
   }
-  private turnView(thread: string, turn: string | null, start: number, end: number, hiddenStart = 0): HistoryEvent[] {
+  private turnView(thread: string, turn: string | null, start: number, end: number): HistoryEvent[] {
     if (turn) {
       const first = this.db.prepare("SELECT thread_id, turn_id, seq, type, ts, '{}' AS data FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread, turn) as unknown as Row | undefined;
       const marker = first && this.summaryEvent(eventOf(first));
@@ -331,8 +390,8 @@ export class HistoryStore {
     }
     // Existing projections are optional. Missing ones must never delay the first response.
     const covered = this.db.prepare('SELECT 1 FROM history_coverage WHERE thread_id=? AND start_seq<=? AND end_seq>=?').get(thread, start, end - 1);
-    if (!covered) return this.directSummary(thread, start, end, hiddenStart);
-    const rows = compactHistory(this.rows(thread, start, end, hiddenStart));
+    if (!covered) return this.directSummary(thread, start, end);
+    const rows = compactHistory(this.rows(thread, start, end));
     const done = rows.some(e => e.type === 'turn.done' || e.type === 'turn.error');
     if (!done) {
       const resolved = new Set(rows.filter(e => e.type === 'approval.resolved').map(e => e.data.approvalId));
@@ -356,12 +415,9 @@ export class HistoryStore {
       ORDER BY e.seq ${order} LIMIT 9`).all(thread, end, after) as { seq: number; turn_id: string | null }[];
   }
   /**
-   * The newest eight turns before `before`, or with `forward` the eight right after `after`, so a
-   * conversation read from its beginning (the next segment of a handover chain) is paged the way it
-   * happened. A forward page that is not the last gives the `after` of the next one as `nextCursor`.
+   * The newest eight turns before `before`, or with `forward` the eight right after `after`.
    */
-  async page(thread: string, before?: number, after = 0, chain = false, forward = false): Promise<HistoryPage> {
-    const hiddenStart = chain ? this.handoverStart(thread) : 0;
+  async page(thread: string, before?: number, after = 0, forward = false): Promise<HistoryPage> {
     const snapshotSeq = this.latest(thread);
     let end = Math.min(before ?? snapshotSeq + 1, snapshotSeq + 1);
     // Each committed utterance is a page boundary, so opening a long call does not eagerly load its entire transcript.
@@ -378,10 +434,10 @@ export class HistoryStore {
     // A usage reading can precede all eight visible turns; paging must not erase the meter.
     const usage = this.db.prepare("SELECT * FROM events WHERE thread_id=? AND type='usage.updated' AND seq<? ORDER BY seq DESC LIMIT 1").get(thread, start) as unknown as Row | undefined;
     if (usage && !after) events.push(eventOf(usage));
-    if (!selected.length) events.push(...this.directSummary(thread, start, end, hiddenStart));
+    if (!selected.length) events.push(...this.directSummary(thread, start, end));
     else {
-      events.push(...this.directSummary(thread, start, selected[0].seq, hiddenStart));
-      selected.forEach((s, i) => events.push(...this.turnView(thread, s.turn_id, s.seq, selected[i + 1]?.seq ?? end, hiddenStart)));
+      events.push(...this.directSummary(thread, start, selected[0].seq));
+      selected.forEach((s, i) => events.push(...this.turnView(thread, s.turn_id, s.seq, selected[i + 1]?.seq ?? end)));
     }
     // Read only the indexed turn boundaries, never the message/tool payloads. Paging keeps
     // the initial index; live turn.started events extend it in the client.
@@ -429,39 +485,6 @@ export class HistoryStore {
     const row = this.db.prepare("SELECT json_extract(data, '$.text') AS prompt FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' AND json_extract(data, '$.handover') IS NOT NULL LIMIT 1").get(thread, turn);
     if (!row) throw new HttpError(404, 'handover summary not found');
     return { ...this.handoverText(thread, turn, offset, snapshot), prompt: String(row.prompt ?? '') };
-  }
-  private handoverStart(thread: string): number {
-    const record = this.db.prepare('SELECT handover, created_at FROM threads WHERE id=?').get(thread);
-    // Read as part of a chain, the first turn of a handed-over segment is its folded card, whether the
-    // relay was automatic or by hand. Read on its own (not a chain), nothing is hidden.
-    if (!record?.handover || (JSON.parse(String(record.handover)) as HandoverLink).detached) return 0;
-
-    return Number(this.db.prepare(`SELECT e.seq FROM events e JOIN threads t ON t.id=e.thread_id
-      WHERE e.thread_id=? AND t.handover IS NOT NULL AND e.type='turn.started' ORDER BY e.seq LIMIT 1`).get(thread)?.seq ?? 0);
-  }
-
-  /** The merged view never receives the first handover prompt until its separator is opened. */
-  handoverEvent(event: HistoryEvent): HistoryEvent {
-    return event.type === 'turn.started' && event.seq === this.handoverStart(event.threadId)
-      ? { ...event, data: { text: '', handoverCollapsed: true } } : event;
-  }
-
-  handoverInfo(thread: string, full = false) {
-    const link = this.db.prepare('SELECT handover FROM threads WHERE id=?').get(thread)?.handover;
-    if (!link) throw new HttpError(404, 'no handover source');
-    const source = JSON.parse(String(link)) as { sourceId: string; agent: string; title: string; method?: 'resume' | 'summary' };
-    const first = Number(this.db.prepare("SELECT seq FROM events WHERE thread_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread)?.seq ?? 0);
-    // Folded, only the start of the text is read: enough for a preview and its size, not the whole brief.
-    const row = this.db.prepare(`SELECT turn_id, ${full ? "COALESCE(json_extract(data, '$.displayText'), json_extract(data, '$.text'))" : "substr(COALESCE(json_extract(data, '$.displayText'), json_extract(data, '$.text')), 1, 1200)"} AS text,
-      length(COALESCE(json_extract(data, '$.displayText'), json_extract(data, '$.text'))) AS size
-      FROM events WHERE thread_id=? AND seq=?`).get(thread, first);
-    const error = this.db.prepare(`SELECT json_extract(data, '$.code') AS code FROM events WHERE thread_id=? AND type='turn.error'
-      AND turn_id=(SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' ORDER BY seq DESC LIMIT 1) ORDER BY seq DESC LIMIT 1`)
-      .get(source.sourceId, source.sourceId);
-    const text = typeof row?.text === 'string' ? row.text : '';
-    return { source, method: source.method ?? null, turnId: row?.turn_id ?? null, reason: typeof error?.code === 'string' ? error.code : null,
-      size: Number(row?.size ?? 0), preview: handoverPreview(text),
-      ...(full ? { text } : {}) };
   }
 
   /** Merge only answer text, without loading tool payloads or building write-side projections. */
@@ -534,29 +557,28 @@ export class HistoryStore {
       nextOffset: next < answer.length ? next : null };
   }
   /** Reconnect replaces affected turns from a bounded snapshot, never replays tool payloads. */
-  async since(thread: string, after: number, chain = false): Promise<{ events: HistoryEvent[]; turns: string[]; snapshotSeq: number }> {
+  async since(thread: string, after: number): Promise<{ events: HistoryEvent[]; turns: string[]; snapshotSeq: number }> {
     const snapshotSeq = this.latest(thread);
-    const hiddenStart = chain ? this.handoverStart(thread) : 0;
     const turns = (this.db.prepare('SELECT DISTINCT turn_id FROM events WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NOT NULL').all(thread, after, snapshotSeq) as { turn_id: string }[]).map(r => r.turn_id);
     const events: HistoryEvent[] = [];
     for (const turn of turns) {
       const { start, end } = this.bounds(thread, turn);
       const until = Math.min(end, snapshotSeq + 1);
-      events.push(...this.turnView(thread, turn, start, until, hiddenStart).filter(e => e.turnId === turn));
+      events.push(...this.turnView(thread, turn, start, until).filter(e => e.turnId === turn));
     }
     const global = this.db.prepare('SELECT * FROM events WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NULL AND ' + visibleVoice('events') + ' ORDER BY seq').all(thread, after, snapshotSeq) as unknown as Row[];
     events.push(...global.map(eventOf));
     events.sort((a,b) => a.seq - b.seq);
     return { events, turns, snapshotSeq };
   }
-  async work(thread: string, turn: string, block: number, cursor = 0, _expectedVersion?: number, chain = false): Promise<{ events: HistoryEvent[]; files: unknown[]; version: number; nextCursor: number | null }> {
+  async work(thread: string, turn: string, block: number, cursor = 0, _expectedVersion?: number): Promise<{ events: HistoryEvent[]; files: unknown[]; version: number; nextCursor: number | null }> {
     const { start, end } = this.bounds(thread, turn);
     // A stale expectedVersion is accepted: a running turn's end keeps moving, and the entry
     // list only ever grows, so a cursor still names the same window. Rejecting it made live
     // work panels page back to the start on every refresh. The returned version is current,
     // so the next continuation continues from what the server now knows.
     await this.ensure(thread, start, end);
-    const rows = compactHistory(this.rows(thread, start, end, chain ? this.handoverStart(thread) : 0));
+    const rows = compactHistory(this.rows(thread, start, end));
     const partition = partitionHistory(rows);
     const entries = partition.blocks.get(block);
     if (!entries) throw new HttpError(404, 'work block not found');
@@ -571,7 +593,8 @@ export class HistoryStore {
     }
     const next = cursor + 100;
     const terminal = rows.find(e => e.type === 'turn.done' || e.type === 'turn.error');
-    return { events: [rows.find(e => e.type === 'turn.started')!, ...list.slice(cursor, next), ...(terminal ? [terminal] : [])], files: (partition.summary.find(e => e.type === 'history.work' && e.seq === block)?.data.files ?? []) as unknown[], version: end - 1, nextCursor: next < list.length ? next : null };
+    const workTerminal = terminal ? [{ ...terminal, data: { ...terminal.data, workDetail: true } }] : [];
+    return { events: [rows.find(e => e.type === 'turn.started')!, ...list.slice(cursor, next), ...workTerminal], files: (partition.summary.find(e => e.type === 'history.work' && e.seq === block)?.data.files ?? []) as unknown[], version: end - 1, nextCursor: next < list.length ? next : null };
   }
   async detail(thread: string, turn: string, id: number, offset = 0, expectedVersion?: number, path?: string): Promise<Record<string, unknown>> {
     const { start, end } = this.bounds(thread, turn);

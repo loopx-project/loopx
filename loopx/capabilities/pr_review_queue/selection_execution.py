@@ -26,10 +26,14 @@ def _independently_reviewed(item: Mapping[str, Any]) -> bool:
         and evidence.get("head_oid") == item.get("head_oid")
 
 
-def review_action_kind(item: Mapping[str, Any]) -> str | None:
+def review_action_kind(
+    item: Mapping[str, Any], *, cross_model_review_needed: bool = False
+) -> str | None:
     state = str(item.get("state") or "").upper()
     if item.get("is_draft") is True or state == "CLOSED":
         return None
+    if state == "OPEN" and cross_model_review_needed:
+        return "rereview_pull_request_exact_head"
     conclusion = item.get("review_conclusion")
     conclusion = conclusion if isinstance(conclusion, Mapping) else {}
     if conclusion.get("valid") is True:
@@ -82,15 +86,19 @@ def materialize_review_execution(
     readiness_observations: Mapping[str, Mapping[str, Any]] | None = None,
     repository: str | None = None,
     review_threads: Mapping[str, Any] | None = None,
+    cross_model_review_needed: bool = False,
+    private_verify_tree_mount: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    action_kind = review_action_kind(item)
+    action_kind = review_action_kind(item, cross_model_review_needed=cross_model_review_needed)
     key = exact_head_key(item)
+    item_repository = str(item.get("repository") or "").strip() or None
+    effective_repository = item_repository or repository
     readiness_observation: dict[str, Any] | None = None
-    if action_kind == "qualify_pull_request_merge_readiness" and key and repository:
-        observed = (readiness_observations or {}).get(observation_key(repository, key))
+    if action_kind == "qualify_pull_request_merge_readiness" and key and effective_repository:
+        observed = (readiness_observations or {}).get(observation_key(effective_repository, key))
         if observed:
             material_state = readiness_material_state(
-                repository=repository,
+                repository=effective_repository,
                 item=item,
                 review_threads=review_threads or {},
                 wait_for_ci=item.get("wait_for_ci") is not False,
@@ -124,8 +132,7 @@ def materialize_review_execution(
         "merge_readiness_observation": readiness_observation,
     }
     if not action_kind:
-        # No action is an inventory decision, not evidence that a review exists.
-        # Keep its explanation beside selection so every presentation uses the
+                # Keep its explanation beside selection so every presentation uses the
         # same lifecycle/conclusion facts without granting another action.
         if item.get("is_draft") is True:
             instruction = "Draft PR: read back submission state and any recorded conclusion."
@@ -149,19 +156,22 @@ def materialize_review_execution(
 
     number = item.get("number")
     actionable_item = dict(item) | result
+    repo_flag = f" --repo {item_repository}" if item_repository else ""
     return result | {
         "review_goal": (
             "Run a fresh exact-head audit despite the valid prior conclusion. "
             if fresh_audit_requested
+            else "The current head needs review coverage from the invoking model family. "
+            if cross_model_review_needed
             else ""
         ) + "Follow review_execution_contract.decision_procedure: establish the goal and "
         "specification first, then execute this exact-head review_plan and its evidence commands.",
         "evidence_commands": [
-            f"gh pr view {number} --json title,body,files,commits,headRefOid,updatedAt" + (",statusCheckRollup" if item.get("wait_for_ci", True) else ""),
-            f"gh pr diff {number} --name-only",
-            f"gh pr diff {number} --patch",
-            f"gh pr view {number} --json headRefOid,updatedAt",
+            f"gh pr view {number}{repo_flag} --json title,body,files,commits,headRefOid,updatedAt" + (",statusCheckRollup" if item.get("wait_for_ci", True) else ""),
+            f"gh pr diff {number}{repo_flag} --name-only",
+            f"gh pr diff {number}{repo_flag} --patch",
+            f"gh pr view {number}{repo_flag} --json headRefOid,updatedAt",
         ],
-        "review_plan": build_review_plan(actionable_item),
+        "review_plan": build_review_plan(actionable_item, private_verify_tree_mount=private_verify_tree_mount),
         "review_template": build_review_template(actionable_item),
     }

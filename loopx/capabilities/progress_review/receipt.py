@@ -17,6 +17,7 @@ import re
 import tempfile
 from typing import Any
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
+from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...control_plane.work_items.progress_review_policy import (
     PROGRESS_REVIEW_PENDING_REASON,
     PROGRESS_REVIEW_SIGNALS as PROGRESS_REVIEW_SIGNAL_KEYS,
@@ -400,24 +401,25 @@ def load_progress_review_receipts(
         return [], 0
     receipts: list[dict[str, Any]] = []
     rejected = 0
-    for path in sorted(root.glob("*.json")):
-        if path.is_symlink() or not path.is_file():
-            rejected += 1
-            continue
-        try:
-            with path.open("rb") as handle:
-                raw = handle.read(MAX_RECEIPT_BYTES + 1)
-            if len(raw) > MAX_RECEIPT_BYTES:
-                raise ValueError("oversized receipt")
-            normalized = normalize_progress_review_receipt(json.loads(raw))
-            if normalized["goal_id"] != goal_id.strip() or path.stem != normalized[
-                "event_id"
-            ]:
-                raise ValueError("receipt identity does not match its path")
-        except (OSError, ValueError, TypeError, UnicodeDecodeError):
-            rejected += 1
-            continue
-        receipts.append(normalized)
+    with effect_runtime_request_scope():
+        for path in sorted(root.glob("*.json")):
+            if path.is_symlink() or not path.is_file():
+                rejected += 1
+                continue
+            try:
+                with path.open("rb") as handle:
+                    raw = handle.read(MAX_RECEIPT_BYTES + 1)
+                if len(raw) > MAX_RECEIPT_BYTES:
+                    raise ValueError("oversized receipt")
+                normalized = normalize_progress_review_receipt(json.loads(raw))
+                if normalized["goal_id"] != goal_id.strip() or path.stem != normalized[
+                    "event_id"
+                ]:
+                    raise ValueError("receipt identity does not match its path")
+            except (OSError, ValueError, TypeError, UnicodeDecodeError):
+                rejected += 1
+                continue
+            receipts.append(normalized)
     receipts.sort(key=progress_review_receipt_order_key, reverse=True)
     return receipts[: max(1, int(limit))], rejected
 

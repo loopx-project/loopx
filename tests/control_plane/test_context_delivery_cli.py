@@ -4,8 +4,10 @@ These tests qualify the CLI and RPC, not native Host retention observation.
 """
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -22,9 +24,39 @@ from loopx.control_plane.quota.turn_envelope import (
     build_turn_envelope, prepare_context_delivery, restore_context_delivery,
 )
 from test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, TODO_ID,
-    _heartbeat_receipt_count, _run_cli, _spend_run_count, _write_fixture,
+    AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID,
+    _heartbeat_receipt_count, _run_cli as _run_cli_subprocess, _spend_run_count, _write_fixture,
 )
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = REPO_ROOT,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        return _run_cli_subprocess(registry_path, runtime, *args, cwd=cwd, raw_guard=raw_guard)
+    from loopx.entrypoint import main as loopx_entrypoint_main
+
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args]
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    previous = Path.cwd()
+    os.chdir(cwd)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                rc = loopx_entrypoint_main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        os.chdir(previous)
+    return rc, json.loads(stdout.getvalue())
 
 
 def _native_reader_args(command):
@@ -239,14 +271,24 @@ def test_resumed_task_keeps_its_condition_without_expanding_diagnostic_siblings(
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
         "--turn-instance-id", "mixed-diagnostics", cwd=project)
     assert code == 0 and guard["should_run"], guard
+    assert guard["schema_version"] == "loopx_turn_envelope_v1"
     summary = guard["agent_todo_summary"]
-    assert [item["todo_id"] for item in summary["backlog_items"]] == ["todo_work_1"]
-    condition = summary["backlog_items"][0]["resume_condition"]
+    # The complete writer retains the original bounded source rows. It no
+    # longer emits the legacy display projection as its canonical decision.
+    assert [item["todo_id"] for item in summary["backlog_items"]] == [TODO_ID, "todo_work_1"]
+    condition = summary["backlog_items"][1]["resume_condition"]
     assert condition["satisfied"] and condition["target_todo_id"] == "todo_dependency"
     assert len(summary["first_executable_items"]) == 3
     candidates = guard["capability_gate"]["runnable_candidates"]
     assert {row["todo_id"] for row in candidates} == {row["todo_id"] for row in todos[:8]}
     assert all(row["title"].endswith("Final condition: stop before publication.") for row in candidates)
+    # The shared historical display owner still isolates the exceptional row;
+    # no resumed row expands known diagnostic siblings in that projection.
+    from loopx.control_plane.quota.cli_projection import compact_quota_should_run_cli_payload
+    displayed = compact_quota_should_run_cli_payload(deepcopy(guard))["agent_todo_summary"]
+    assert [item["todo_id"] for item in displayed["backlog_items"]] == ["todo_work_1"]
+    assert displayed["backlog_items"][0]["resume_condition"] == condition
+    assert len(displayed["first_executable_items"]) == 3
     assert state.read_bytes() == before and _spend_run_count(runtime) == 0
     code, detailed = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID,
         "--todo-id", "todo_work_7", cwd=project)
@@ -380,7 +422,7 @@ def test_real_cli_host_rendezvous_sends_delta_and_keeps_same_capture_full(tmp_pa
     scope = dict(goal_id=GOAL_ID, agent_id=AGENT_ID, session_id="host-session", context_epoch="epoch-1")
     saved = []
 
-    def invoke(host_request, *, opt_in=True, native_context=False, setting="on"):
+    def invoke(host_request, *, opt_in=True, native_context=False, setting="on", via_subprocess=False):
         with tempfile.TemporaryDirectory(prefix="context-host-", dir="/tmp") as short:
             endpoint = Path(short).resolve() / "host.sock"
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
@@ -413,19 +455,19 @@ def test_real_cli_host_rendezvous_sends_delta_and_keeps_same_capture_full(tmp_pa
                         "--context-delivery", setting,
                         "--decision-output-root", str(root), "--decision-handoff-socket", str(endpoint),
                         *(["--codex-context-dir", str(native_directory)] if native_context else []),
-                        *(["--turn-envelope"] if surface == "turn_envelope" else []), cwd=project)
+                        cwd=project, via_subprocess=via_subprocess)
                     path, raw = future.result(timeout=30)
         assert code == 0, wire
         assert path.read_bytes() == raw
         saved.append((path, raw))
         return wire, path.parent
 
-    cold, first = invoke({"scope": scope})
+    cold, first = invoke({"scope": scope}, via_subprocess=True)
     assert cold["mode"] == "full"
     assert source_ref in json.dumps(cold["context"])
     assert json.loads((first / "projection.json").read_bytes()) == cold["context"]
     warm, second = invoke({"scope": scope, "baseline": cold,
-        "retained": {"complete": True, "target": cold["target"]}})
+        "retained": {"complete": True, "target": cold["target"]}}, via_subprocess=True)
     assert warm["mode"] == "delta"
     assert source_ref not in json.dumps(warm["changes"])
     projection = json.loads((second / "projection.json").read_bytes())
@@ -484,6 +526,87 @@ def test_optional_capture_projection_failure_falls_back_without_hiding_source(tm
         "goal_id": "fixture", "agent_id": "agent", "session_id": "session", "context_epoch": "epoch"}},
         goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id="fixture-capture") is payload
     assert json.loads((tmp_path / "projection.json").read_bytes()) == payload
+
+
+@pytest.mark.parametrize("case", ["inline", "stateless_inline", "observed_schedule", "schedule_change", "large_todo", "small_output"])
+def test_c1_work_opening_carries_current_inputs_or_preserves_the_reader(tmp_path, monkeypatch, case):
+    from loopx.control_plane.turn_driver.codex_context import codex_context_hook
+    from test_quota_settlement_cli import _initialize_fixture_authority
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path)
+    if case == "large_todo":
+        source = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+        original = source.read_text(encoding="utf-8")
+        source.write_text(original.replace("Validate and settle the selected delivery.",
+            "Validate the current decision, then preserve each obligation. " * 60), encoding="utf-8")
+    _initialize_fixture_authority(project, runtime, provider="sqlite", handoff_mode="hard_lease")
+    binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID)
+    rc, claim = _run_cli(registry, runtime, "todo", "claim", *binding, "--claimed-by", AGENT_ID, cwd=project)
+    assert rc == 0 and claim["ok"]
+    native, captures = tmp_path / "native", tmp_path / "captured"
+    native.mkdir(mode=0o700)
+    captures.mkdir()
+    session = "inline-work-session"
+    profile = ("--runtime-profile", "generic_cli")
+    if case in {"observed_schedule", "schedule_change"}:
+        from examples.control_plane.quota_plan_fixtures import write_codex_heartbeat_fixture
+        host_root = tmp_path / "host"
+        monkeypatch.setenv("CODEX_HOME", str(host_root))
+        session = "scheduler-fixture"
+        profile = ("--codex-app",)
+        interval = 3 if case == "observed_schedule" else 60
+        write_codex_heartbeat_fixture(host_root, goal_id=GOAL_ID, agent_id=AGENT_ID,
+            rrule=f"FREQ=MINUTELY;INTERVAL={interval}")
+    monkeypatch.setenv("CODEX_THREAD_ID", session)
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "on" if case != "stateless_inline" else "auto")
+    monkeypatch.setenv("LOOPX_EXECUTION_MODE", "heartbeat")
+    codex_context_hook(str(native), {"session_id": session, "cwd": str(project),
+        "hook_event_name": "SessionStart", "source": "startup"})
+    turn = "inline-work"
+    limit = ("--max-page-output-bytes", "5000") if case == "small_output" else ()
+    delivery = ("--context-delivery", "auto") if case == "stateless_inline" else (
+        "--context-delivery", "on", "--codex-context-dir", str(native))
+    rc, view = _run_cli(registry, runtime, "quota", "should-run", *profile, *binding,
+        "--turn-instance-id", turn, "--decision-output-root", str(captures), *delivery, *limit,
+        cwd=project)
+    assert rc == 0 and view["ok"], view
+    original, = captures.rglob("decision.json")
+    complete = json.loads(original.read_bytes())
+    assert complete["normal_delivery_allowed"] and complete["heartbeat_receipt"]["turn_instance_id"] == turn
+    recovery = read_context_read_reference(view["recovery"]["reference_file"])[1]
+    assert hashlib.sha256(Path(recovery["path"]).read_bytes()).hexdigest() == recovery["sha256"]
+    if case in {"inline", "stateless_inline", "observed_schedule"}:
+        opening = view["work_opening"]
+        interaction = complete["interaction_contract"]
+        plan = interaction["cli_channel"]["settlement_plan"]
+        writeback = next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
+        assert opening["selected_todo"] == complete["selected_todo"]
+        assert opening["settlement_identity"] == plan["identity"]
+        assert opening["settlement_command"] == writeback["semantic_closeout_command_template"]
+        assert view["before_work"]["work_context"] == interaction["agent_channel"]["work_context"]
+        assert view["before_work"]["execution_preparation"] == interaction["cli_channel"]["execution_preparation"]
+        assert view["before_work"]["work_lane_contract"] == complete["work_lane_contract"]
+        assert len(json.dumps(opening, ensure_ascii=False, separators=(",", ":")).encode()) <= 2048
+        if case == "observed_schedule":
+            schedule = view["before_work"]["app_automation"]
+            assert schedule["host_action"] == "ack_observed_rrule_without_update"
+            reader = shlex.split(view["recovery"]["command"])
+            rc, page = _run_cli(registry, runtime, *reader[reader.index("quota"):],
+                "--select", schedule["supporting_material_pointer"], cwd=project)
+            assert rc == 0 and page["eof"]
+            app = json.loads(page["content"])["selections"][0]["value"]
+            assert app == complete["scheduler_hint"]["app_automation"]
+            assert app["ack_hint"]["args"]["turn_instance_id"] == turn
+    else:
+        assert "work_opening" not in view and "before_work" not in view
+        assert "context-read" in view["recovery"]["command"]
+        if case == "schedule_change":
+            app = complete["scheduler_hint"]["app_automation"]
+            assert app["host_action"] == "update_current_heartbeat_rrule" and app["failure_hint"]["cli_args"]
+        if case == "small_output":
+            assert len(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 5000
+    assert _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -648,16 +771,17 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
     from hashlib import sha256
 
     from loopx.cli import build_parser
-    from loopx.cli_commands import quota, quota_context_reader
+    from loopx.cli_commands import quota, quota_context_reader, quota_result_delivery
     from loopx.control_plane.turn_driver import codex_context
 
     args = build_parser().parse_args(["--format", "json", "quota", "should-run",
         "--goal-id", "fixture", "--agent-id", "worker", "--context-delivery", "on", "--codex-app", "--codex-context-dir", str(tmp_path)])
     original = {"ok": True, "goal_id": "fixture", "agent_identity": {"agent_id": "worker"},
         "heartbeat_receipt": {"turn_instance_id": "original-turn", "status": "committed"}}
-    monkeypatch.setattr(quota, "handoff_decision",
+    monkeypatch.setattr(quota_result_delivery, "handoff_decision",
         lambda *args, capture_sha256: ({"scope": "host-request"}, capture_sha256))
-    monkeypatch.setattr(quota, "_project_quota_cli_payload", lambda payload, *args, **kwargs: payload)
+    monkeypatch.setattr(quota_result_delivery, "compose_quota_work_contract", lambda payload, *args, **kwargs: payload)
+    monkeypatch.setattr(quota_result_delivery, "_project_quota_cli_payload", lambda payload, *args, **kwargs: payload)
 
     def competing(*args, **kwargs):
         pytest.fail("explicit native observation must not compose two projection owners")
@@ -673,26 +797,44 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
     def unavailable_directory(**kwargs):
         raise OSError("native directory unavailable")
 
-    def unavailable_reference(*args, **kwargs):
+    reference_attempts = []
+
+    def unavailable_reference(path, _digest, **kwargs):
+        reference_attempts.append(path)
         raise OSError("synthetic reader metadata unavailable")
 
-    monkeypatch.setattr(quota, "project_captured_context", competing)
+    monkeypatch.setattr(quota_result_delivery, "project_captured_context", competing)
     monkeypatch.setattr(codex_context, "prepare_codex_context", native)
     if native_failure == "directory":
         monkeypatch.setattr(codex_context, "codex_context_directory", unavailable_directory)
     elif native_failure == "reader_reference":
         monkeypatch.setattr(quota_context_reader, "write_context_read_reference", unavailable_reference)
     printed = []
+    transport_failure = native_failure in {"projection", "directory"}
     assert quota._emit_quota_result(original, args, context=None, registry_path=tmp_path / "absent.json",
         heartbeat_turn_id=None, usage_quota_started=0, capture_directory=tmp_path,
-        detail_sections=frozenset(), print_payload=lambda value, *args: printed.append(value)) == (1 if native_failure else 0)
-    if native_failure:
+        detail_sections=frozenset(), print_payload=lambda value, *args: printed.append(value)) == int(transport_failure)
+    if transport_failure:
         assert len(printed) == 1 and printed[0]["ok"] is False
         assert printed[0]["error_code"] == "quota_decision_transport_failed"
         assert printed[0]["heartbeat_receipt"] == original["heartbeat_receipt"]
         saved = tmp_path / "decision.json"
         assert printed[0]["captured_decision"]["path"] == str(saved)
         assert printed[0]["captured_decision"]["sha256"] == sha256(saved.read_bytes()).hexdigest()
+    elif native_failure == "reader_reference":
+        assert reference_attempts == [tmp_path / "delivery.json"]
+        [fallback] = printed
+        assert fallback["ok"] and "reference_file" not in fallback
+        assert fallback["sha256"] == sha256((tmp_path / "delivery.json").read_bytes()).hexdigest()
+        reader = (
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", fallback["command"]]
+            if os.name == "nt" else shlex.split(fallback["command"])
+        )
+        page = json.loads(subprocess.run(
+            reader, capture_output=True, check=True, timeout=15,
+        ).stdout)
+        assert page["ok"] and page["eof"] and page["sha256"] == fallback["sha256"]
+        assert json.loads(page["content"]) == {"native_projection": original}
     else:
         assert len(printed) == 1 and "content" not in printed[0]
         reference = read_context_read_reference(printed[0]["reference_file"])[1]
@@ -1009,3 +1151,31 @@ def test_file_delta_requires_a_different_source_even_for_identical_content():
     legacy = {**warm, "base": current["target"]}
     recovered = restore_context_delivery(legacy, baseline=current, current=current)
     assert recovered["mode"] == "full" and recovered["context"] == body
+
+
+def test_project_captured_context_preserves_full_view_and_recovery_when_retained_empty(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import project_captured_context
+
+    scope = {"goal_id": "fixture", "agent_id": "agent", "session_id": "session", "context_epoch": "epoch"}
+    payload = {"ok": True, "goal_id": "fixture", "requirements": "Keep full recovery view."}
+    cold_dir = tmp_path / "cold"
+    cold_dir.mkdir()
+    cold = project_captured_context(payload, directory=cold_dir, request={"scope": scope},
+        goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id="capture-1")
+    assert cold["schema_version"] == "context_delivery_v1" and cold["mode"] == "full"
+    assert cold["context"] == payload
+    assert cold["recovery"]["path"] == str(cold_dir / "projection.json")
+
+    for index, request in enumerate((
+        {"scope": scope, "retained": []},
+        {"scope": scope, "baseline": cold, "retained": []},
+    )):
+        req_dir = tmp_path / f"req-{index}"
+        req_dir.mkdir()
+        projected = project_captured_context(payload, directory=req_dir, request=request,
+            goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id=f"capture-{index + 2}")
+        assert projected["schema_version"] == "context_delivery_v1"
+        assert projected["mode"] == "full"
+        assert projected["context"] == payload
+        assert projected["recovery"]["path"] == str(req_dir / "projection.json")
+        assert projected["recovery"]["sha256"] == hashlib.sha256((req_dir / "projection.json").read_bytes()).hexdigest()

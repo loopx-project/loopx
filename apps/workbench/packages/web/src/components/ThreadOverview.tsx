@@ -71,6 +71,7 @@ type OverviewProps = {
   onOpenDiff: (file: ChangedFile) => void;
   onOpenFile: (path: string) => Promise<void>;
   onPreview: (path: string) => void;
+  onOpenPicture?: (path: string, name: string) => void;
   onOpenTrace: () => void;
   onClose: () => void;
   onViewAll: (section: OverviewSection, returnToPreview?: boolean) => void;
@@ -79,12 +80,14 @@ type OverviewProps = {
   detail?: OverviewSection;
   /** Drawn above the sections: what the conversation is on besides files and agents (its LoopX Goal). */
   goal?: ReactNode;
+  /** Expanded Goal readers use a bounded scroll region instead of the pinned preview height. */
+  goalExpanded?: boolean;
 };
 type Layout = { height: number; sections: Section[]; counts: Partial<Record<Section, number>> };
 
 /** Preview counts are chosen once per opening; refreshes keep the same slots and footer. */
 export function ThreadOverview(props: OverviewProps) {
-  const { api, threadId, updatedAt, active, team, agents, plan, roots, loadFile, onOpenMember, onOpenDiff, onOpenFile, onPreview, onOpenTrace, onClose, onViewAll, onLoadingChange, persistent = false, detail, goal } = props;
+  const { api, threadId, updatedAt, active, team, agents, plan, roots, loadFile, onOpenMember, onOpenDiff, onOpenFile, onPreview, onOpenPicture, onOpenTrace, onClose, onViewAll, onLoadingChange, persistent = false, detail, goal, goalExpanded = false } = props;
   const reading = useOverviewReading(api, threadId, updatedAt, active);
   const { outputs, stats, loading, failed } = reading;
   const ready = Boolean(outputs || failed);
@@ -134,7 +137,7 @@ export function ThreadOverview(props: OverviewProps) {
   }, [detail]);
 
   useLayoutEffect(() => {
-    if (detail || !ready || !root.current) return;
+    if (detail || goalExpanded || !ready || !root.current) return;
     // The sections are pinned per opening so refreshes keep their slots — but the panel must
     // still grow when what it holds grows: a section that lands late (the team usually arrives
     // after the outputs) or a group that gains a row (the team goes from one member to two).
@@ -156,7 +159,7 @@ export function ThreadOverview(props: OverviewProps) {
     const viewport = window.visualViewport;
     const bottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight);
     const trigger = document.querySelector('.topbar-overview');
-    const top = panel.classList.contains('anchored-pop') && trigger ? trigger.getBoundingClientRect().bottom + 8 : panel.getBoundingClientRect().top;
+    const top = panel.classList.contains('anchored-pop') && trigger ? trigger.getBoundingClientRect().bottom + 8 : el.getBoundingClientRect().top;
     const hard = Math.max(0, bottom - top - 12);
     const composer = document.querySelector('.composer-slot, .composer');
     const preferred = composer ? composer.getBoundingClientRect().top - top - 12 : hard;
@@ -199,7 +202,7 @@ export function ThreadOverview(props: OverviewProps) {
       const selected = take(id, detail ? pictures.filter(file => matches(rel(file.path))) : pictures);
       matched = selected.length;
       summary = gonePictures.length ? t('overview.missingImages', gonePictures.length) : String(pictures.length);
-      rows = <>{selected.map(file => file.missing ? <FileLine key={file.path} path={rel(file.path)} full={file.path} missing locked onOpen={() => {}} /> : <Picture key={file.path} path={file.path} name={rel(file.path)} load={loadFile} enabled={Boolean(detail || layout)} />)}{pad(id, selected.length)}</>;
+      rows = <>{selected.map(file => file.missing ? <FileLine key={file.path} path={rel(file.path)} full={file.path} missing locked onOpen={() => {}} /> : <Picture key={file.path} path={file.path} name={rel(file.path)} load={loadFile} onOpen={onOpenPicture} enabled={Boolean(detail || layout)} />)}{pad(id, selected.length)}</>;
     } else {
       const selected = take(id, detail ? files.filter(file => matches(rel(file.path))) : files);
       matched = selected.length;
@@ -225,10 +228,11 @@ export function ThreadOverview(props: OverviewProps) {
     onKeyDown={event => { if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('[role="dialog"]'))) { event.stopPropagation(); onClose(); } }}>
     <header className="overview-details-head"><button className="icon-btn glass-control" aria-label={t('common.back')} onClick={onClose}><IconBack size={21} /></button><h1 ref={heading} tabIndex={-1}>{t(detail === 'all' ? 'overview.label' : `overview.${detail}`)}</h1></header>
     <div className="overview-details-scroll"><div className="overview-details-toolbar"><label className="overview-details-search"><IconSearch size={16} /><input value={search} aria-label={t('overview.search')} placeholder={t('overview.search')} onChange={event => setSearch(event.target.value)} /></label>{footer}</div>
-      {!outputs && <p className="overview-empty" role={failed ? 'alert' : 'status'}>{t(failed ? 'overview.failed' : 'common.loading')}</p>}{content}{!available.length && outputs && !failed && <p className="overview-empty">{t('overview.empty')}</p>}
+      {detail === 'all' && goal}
+      {!outputs && <p className="overview-empty" role={failed ? 'alert' : 'status'}>{t(failed ? 'overview.failed' : 'common.loading')}</p>}{content}{!available.length && !(detail === 'all' && goal) && outputs && !failed && <p className="overview-empty">{t('overview.empty')}</p>}
     </div>
   </div>;
-  return <div ref={root} className="thread-overview" data-ready={ready && Boolean(layout)} data-limit={limit} aria-busy={loading} style={{ height: layout?.height }}>
+  return <div ref={root} className={`thread-overview${goalExpanded ? ' with-goal-details' : ''}`} data-ready={ready && (goalExpanded || Boolean(layout))} data-limit={limit} aria-busy={loading} style={{ height: goalExpanded ? undefined : layout?.height }}>
     <div className="overview-content">{goal}{content}{failed && !outputs && <p className="overview-empty" role="status">{t('overview.failed')}</p>}{!sections.length && !goal && ready && !failed && <p className="overview-empty">{t(available.length ? 'overview.newContent' : 'overview.empty')}</p>}</div>{footer}
   </div>;
 }
@@ -341,7 +345,7 @@ function PathName({ path }: { path: string }) {
 
 /** A thumbnail, fetched while it is on screen; the full picture opens over everything. A file that
  *  exists but cannot be read keeps its square, grey, with the reason on hover. */
-function Picture({ path, name, load, enabled = true }: { path: string; name: string; load: (path: string) => Promise<Blob>; enabled?: boolean }) {
+function Picture({ path, name, load, onOpen, enabled = true }: { path: string; name: string; load: (path: string) => Promise<Blob>; onOpen?: (path: string, name: string) => void; enabled?: boolean }) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [large, setLarge] = useState(false);
@@ -359,7 +363,7 @@ function Picture({ path, name, load, enabled = true }: { path: string; name: str
   // on the picture background instead, with room around it.
   const vector = /\.svgz?$/i.test(path);
   return <>
-    <button type="button" className={`overview-row overview-picture-row${vector ? ' vector' : ''}${error ? ' failed' : ''}`} title={error ? `${name}\n${error}` : name} disabled={!url} onClick={() => setLarge(true)}>
+    <button type="button" className={`overview-row overview-picture-row${vector ? ' vector' : ''}${error ? ' failed' : ''}`} title={error ? `${name}\n${error}` : name} disabled={!url} onClick={() => (onOpen ? onOpen(path, name) : setLarge(true))}>
       <span className="overview-picture-mini">{url ? <img src={url} alt="" /> : <IconImage size={15} />}</span><PathName path={name} />{error && <span className="overview-gone">{t('view.noPreview')}</span>}
     </button>
     {large && url && <Lightbox url={url} name={name} onClose={() => setLarge(false)} />}

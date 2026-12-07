@@ -14,6 +14,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from loopx.collaboration_mcp import Delegations
+from test_delegation_cli import cli
 from test_local_delegation import brief, service as delegation_service, wait
 
 service = delegation_service
@@ -283,6 +284,23 @@ def test_original_task_revalidation_repairs_output_without_repeating_host(servic
     assert "task_failure" not in accepted
     assert (root / "analyst/initial/host-invocations").read_text() == "1"
     assert json.loads(runner.path("analysis-1").read_text())["turn_key"] == key
+
+    original_record = runner.path("analysis-1").read_bytes()
+    output.write_text("{}")
+    try:
+        status, problem = cli(runner, "read", "--operation-id", "analysis-1")
+        assert status == 1 and problem["ok"] is False
+        failure = problem["goal_acceptance_validation_failure"]
+        assert failure["schema_version"] == "goal_acceptance_validation_failure_v0"
+        assert failure["criterion_id"] == "analyst-initial"
+        assert failure["validation_status"] == "command_failed"
+        assert failure["exit_code"] == 1
+        assert str(root) not in json.dumps(problem)
+        assert runner.path("analysis-1").read_bytes() == original_record
+        assert (root / "analyst/initial/host-invocations").read_text() == "1"
+    finally:
+        output.write_bytes(saved)
+    assert runner.read("analysis-1")["status"] == "accepted"
     with pytest.raises(ValueError, match="original independent task failure"):
         runner.revalidate("analysis-1")
 

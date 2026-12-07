@@ -66,6 +66,23 @@ def test_capture_resolves_nested_root_once_but_reads_all_original_facts(workspac
     assert owner.capture_delivery_workspace(canonical)["workspace_kind"] == "canonical_checkout"
 
 
+def test_delivery_snapshot_uses_requested_checkout_inside_git_hook(workspaces, monkeypatch):
+    canonical, peer, nested = workspaces
+    git(peer, "commit", "-q", "--allow-empty", "-m", "Peer delivery")
+    expected = owner.capture_delivery_workspace(nested)
+    assert expected["workspace_kind"] == "independent_git_worktree"
+    assert expected["workspace_revision_digest"] != owner.capture_delivery_workspace(canonical)["workspace_revision_digest"]
+
+    monkeypatch.setenv("GIT_DIR", str(canonical / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(canonical))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(canonical / ".git"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "remote.origin.url")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/example/parent.git")
+
+    assert owner.capture_delivery_workspace(nested) == expected
+
+
 def test_single_agent_guidance_does_not_impose_multi_peer_workspace_gate(workspaces):
     canonical, peer, _ = workspaces
     todo = {"task_repository": "git:github.com/example/workspace", "required_write_scopes": ["src/**"]}
@@ -134,11 +151,20 @@ def test_goal_repository_fallback_resolves_each_worktree_once(workspaces, monkey
         selected_todo={"required_write_scopes": ["src/**"]}, current_path=nested,
     ) is None
     assert sum(args == ("rev-parse", "--show-toplevel") for _, args in calls) == 2
+    canonical_subdir = canonical / "ordinary-subdir"
+    canonical_subdir.mkdir()
+    guard = owner.build_agent_workspace_guard(
+        {"repo": str(canonical)}, {"agent_id": "peer", "registered_agents": ["lead", "peer"]},
+        selected_todo={"action_kind": "validate", "required_write_scopes": ["src/**"]},
+        current_path=canonical_subdir,
+    )
+    assert guard is not None and guard["current_workspace"] == "canonical_checkout"
 
 
-def test_foreign_worktree_explains_missing_cross_repository_binding(workspaces, tmp_path):
+@pytest.mark.parametrize("nested", [False, True])
+def test_foreign_worktree_explains_missing_cross_repository_binding(workspaces, tmp_path, nested):
     canonical, _, _ = workspaces
-    foreign = tmp_path / "foreign"
+    foreign = (canonical if nested else tmp_path) / "foreign"
     foreign.mkdir()
     git(foreign, "init", "-q")
     git(foreign, "remote", "add", "origin", "https://github.com/example/foreign.git")
@@ -192,13 +218,15 @@ def test_foreign_worktree_progressive_initial_read_surfaces_missing_binding_guid
     git(project, "remote", "add", "origin", "https://github.com/example/workspace.git")
     git(project, "commit", "-q", "--allow-empty", "-m", "Initial goal commit")
 
-    foreign = tmp_path / "foreign-repo"
-    foreign.mkdir()
-    git(foreign, "init", "-q")
-    git(foreign, "config", "user.name", "Git fact fixture")
-    git(foreign, "config", "user.email", "fixture@example.test")
-    git(foreign, "remote", "add", "origin", "https://github.com/example/foreign.git")
-    git(foreign, "commit", "-q", "--allow-empty", "-m", "Initial foreign commit")
+    foreign_repo = tmp_path / "foreign-repo"
+    foreign_repo.mkdir()
+    git(foreign_repo, "init", "-q")
+    git(foreign_repo, "config", "user.name", "Git fact fixture")
+    git(foreign_repo, "config", "user.email", "fixture@example.test")
+    git(foreign_repo, "remote", "add", "origin", "https://github.com/example/foreign.git")
+    git(foreign_repo, "commit", "-q", "--allow-empty", "-m", "Initial foreign commit")
+    foreign = project / "foreign-worktree"
+    git(foreign_repo, "worktree", "add", "-q", "--detach", str(foreign))
 
     runtime = tmp_path / "runtime"
     goal_id = "foreign-repo-hint-fixture"

@@ -1,16 +1,72 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdtemp, open, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 
-import { readReceiptLogSnapshot as read } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
+import {
+  isDeeplyFrozenReceiptLogRecords,
+  readReceiptLogSnapshot as read,
+} from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
 
 async function fixture(run: (path: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "loopx-receipt-history-"));
   try { await run(join(root, "history.jsonl")); }
   finally { await rm(root, {recursive: true, force: true}); }
 }
+
+test("overlapping reads share only identical bytes and decoding rules", { timeout: 15000 }, async (t) => {
+  const originalRead = fs.readFile;
+  for (const scenario of ["identical", "rewritten tail", "different schema"]) {
+    await fixture(async (path) => {
+      // A complete row large enough to yield during decoding, then a torn tail.
+      const prefix = JSON.stringify({ schema_version: "v0", pad: "x".repeat(1024 * 1024) }) + "\n";
+      const tail = (id: string) => JSON.stringify({ schema_version: "v0", id });
+      await writeFile(path, prefix + tail("a"));
+      const firstRead = Promise.withResolvers<void>();
+      const bothRead = Promise.withResolvers<void>();
+      let reads = 0;
+      // Real file reads, released together so both snapshots have captured
+      // their own bytes before either decode can install a completed prefix.
+      const hook = t.mock.method(fs, "readFile", async (file: string) => {
+        const current = await originalRead(file);
+        if (++reads === 1) firstRead.resolve();
+        else bothRead.resolve();
+        await bothRead.promise;
+        return current;
+      });
+      syncBuiltinESMExports();
+      try {
+        const a = read(path, "v0");
+        await firstRead.promise;
+        if (scenario === "rewritten tail") await writeFile(path, prefix + tail("b"));
+        const b = read(path, scenario === "different schema" ? "v1" : "v0");
+        const [first, second] = await Promise.all([a, b]);
+        assert.equal(reads, 2);
+        assert.equal(first!.records[1].id, "a");
+        assert.equal(first!.unterminatedRecordLine, 2);
+        if (scenario === "identical") {
+          assert.equal(first!.records[1], second!.records[1]);
+          const later = (await read(path, "v0"))!;
+          assert.notEqual(later.records[1], first!.records[1]);
+          assert.deepEqual(later.records[1], first!.records[1]);
+        } else if (scenario === "rewritten tail") {
+          assert.equal(second!.records[1].id, "b");
+          assert.equal(second!.unterminatedRecordLine, 2);
+        } else {
+          assert.deepEqual(second!.records, []);
+          assert.equal(second!.firstErrorLine, 1);
+        }
+      } finally {
+        bothRead.resolve();
+        hook.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  }
+});
 
 test("fresh disk bytes own reuse: append retains old records without changing old snapshots", async () => {
   await fixture(async (path) => {
@@ -202,5 +258,127 @@ test("eviction and concurrent cold readers affect cost, never evidence", async (
     const evicted = (await read(path))!;
     assert.deepEqual(evicted.records, a!.records);
     assert.notEqual(evicted.records, a!.records);
+  });
+});
+
+test("alternating large logs reuse verified records and still reread both sides of the cutoff", async () => {
+  await fixture(async (path) => {
+    const peer = path + ".peer";
+    const marker = '{"id":"start"}\n';
+    const paddingBlocks = 3;
+    const padding = Buffer.alloc(1024 * 1024, 32);
+    padding[padding.length - 1] = 10;
+    const log = await open(path, "w");
+    try {
+      await log.writeFile(marker);
+      for (let i = 0; i < paddingBlocks; i++) await log.writeFile(padding);
+      await log.writeFile('{"id":"last"}\n');
+    } finally {
+      await log.close();
+    }
+    const opts = { maxRetainedBytes: 4 * 1024 * 1024 };
+    await copyFile(path, peer);
+    await read(path, undefined, [], opts);
+    await read(peer, undefined, [], opts);
+    const first = (await read(path, undefined, [], opts))!;
+    const second = (await read(peer, undefined, [], opts))!;
+    const updated = await open(path, "r+");
+    try {
+      await updated.write('{"id":"edit"}\n', marker.length + paddingBlocks * padding.length, "utf8");
+    } finally {
+      await updated.close();
+    }
+    const changedTail = (await read(path, undefined, [], opts))!;
+    assert.equal(changedTail.records[0], first.records[0]);
+    assert.deepEqual(changedTail.records.map(record => record.id), ["start", "edit"]);
+    assert.equal((await read(peer, undefined, [], opts))!.records[0], second.records[0]);
+    const rewritten = await open(path, "r+");
+    try {
+      await rewritten.write('{"id":"other"}\n', 0, "utf8");
+    } finally {
+      await rewritten.close();
+    }
+    assert.deepEqual((await read(path, undefined, [], opts))!.records.map(record => record.id), ["other", "edit"]);
+    assert.deepEqual(first.records.map(record => record.id), ["start", "last"]);
+  });
+});
+
+test("peer-preserving retention keeps alternating logs warm without thrashing or hiding rewrites", async () => {
+  await fixture(async (path) => {
+    for (let i = 0; i < 4; i++) {
+      const clearPath = `${path}.clear-${i}`;
+      await writeFile(clearPath, `{"clear":${i}}\n`);
+      await read(clearPath);
+    }
+    const peer = path + ".peer";
+    const row = Buffer.from(JSON.stringify({ pad: "x".repeat(512 * 1024 - 24) }) + "\n");
+    const writeLog = async (target: string, count: number, tag: string) => {
+      const handle = await open(target, "w");
+      try {
+        for (let i = 0; i < count; i++) await handle.writeFile(row);
+        await handle.writeFile(JSON.stringify({ id: tag }) + "\n");
+      } finally {
+        await handle.close();
+      }
+    };
+    await writeLog(path, 5, "primary-tail");
+    await writeLog(peer, 5, "peer-tail");
+
+    // 1) With sufficient total budget (> a + b), alternating logs keep 100% of
+    // both snapshots resident (exact .records reference reuse).
+    const comfy = { maxRetainedBytes: 6 * 1024 * 1024 };
+    const comfyPrimary1 = (await read(path, undefined, [], comfy))!;
+    const comfyPeer1 = (await read(peer, undefined, [], comfy))!;
+    const comfyPrimary2 = (await read(path, undefined, [], comfy))!;
+    const comfyPeer2 = (await read(peer, undefined, [], comfy))!;
+    assert.equal(comfyPrimary2.records, comfyPrimary1.records);
+    assert.equal(comfyPeer2.records, comfyPeer1.records);
+    assert.equal(comfyPrimary1.records.length, 6);
+
+    // 2) Under a tight 4 MiB budget where resident primary (~2.5 MiB) + new
+    // peer (~2.5 MiB) exceed the cap, peer fits into the 1.5 MiB headroom
+    // instead of evicting primary; appends remain immediately visible.
+    const tight = { maxRetainedBytes: 4 * 1024 * 1024 };
+    for (let i = 0; i < 4; i++) {
+      const resetPath = `${path}.tight-reset-${i}`;
+      await writeFile(resetPath, `{"reset":${i}}\n`);
+      await read(resetPath, undefined, [], tight);
+    }
+    const tightPrimary1 = (await read(path, undefined, [], tight))!;
+    const tightPeer1 = (await read(peer, undefined, [], tight))!;
+    const tightPrimary2 = (await read(path, undefined, [], tight))!;
+    const tightPeer2 = (await read(peer, undefined, [], tight))!;
+    assert.equal(tightPrimary2.records, tightPrimary1.records);
+    assert.equal(tightPeer2.records[0], tightPeer1.records[0]);
+    assert.equal(tightPeer2.records.at(-1)?.id, "peer-tail");
+
+    await appendFile(peer, JSON.stringify({ id: "peer-new" }) + "\n");
+    const grownPeer = (await read(peer, undefined, [], tight))!;
+    assert.equal(grownPeer.records[0], tightPeer1.records[0]);
+    assert.equal(grownPeer.records.at(-1)?.id, "peer-new");
+  });
+});
+
+test("certifies only reader-owned deeply frozen record arrays", async () => {
+  await fixture(async (path) => {
+    await writeFile(path, JSON.stringify({ code_refs: { pr_ref: "owner/repo#7" } }) + "\n");
+    const committed = (await read(path))!;
+    assert.equal(isDeeplyFrozenReceiptLogRecords(committed.records), true);
+    assert.equal(Object.isFrozen(committed.records[0].code_refs), true);
+
+    const shallowCopy = Object.freeze([...committed.records]);
+    assert.equal(isDeeplyFrozenReceiptLogRecords(shallowCopy), false);
+
+    const externalShallowFrozen = Object.freeze([
+      Object.freeze({ code_refs: { pr_ref: "owner/repo#7" } }),
+    ]);
+    assert.equal(isDeeplyFrozenReceiptLogRecords(externalShallowFrozen), false);
+
+    // Unterminated valid tail rows are also recursively frozen by decodeLine.
+    await appendFile(path, JSON.stringify({ code_refs: { pr_ref: "owner/repo#8" } }));
+    const withTail = (await read(path))!;
+    assert.equal(withTail.unterminatedRecordLine, 2);
+    assert.equal(isDeeplyFrozenReceiptLogRecords(withTail.records), true);
+    assert.equal(Object.isFrozen(withTail.records[1].code_refs), true);
   });
 });

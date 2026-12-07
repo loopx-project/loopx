@@ -14,7 +14,7 @@
   letter-spacing: -0.01em;
 }
 .ext-board-stale { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-pill); color: var(--warn); font-size: 11px; line-height: 1.5; white-space: nowrap; }
-.ext-board-filters { display: flex; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.ext-board-filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .ext-board-filter {
   display: inline-flex;
   align-items: center;
@@ -166,7 +166,7 @@
 .ext-board-narrow { width: calc(100% - 32px); padding-top: 16px; }
 .ext-board-narrow .ext-board-head { gap: 14px; margin-bottom: 16px; }
 .ext-board-narrow .ext-board-title { font-size: 24px; }
-.ext-board-narrow .ext-board-filters { width: 100%; justify-content: flex-start; gap: 6px; margin-left: 0; }
+.ext-board-narrow .ext-board-filters { width: 100%; flex-wrap: wrap; justify-content: flex-start; gap: 6px; margin-left: 0; overflow-x: visible; padding-right: 0; -webkit-mask-image: none; mask-image: none; }
 .ext-board-narrow .ext-board-columns { grid-template-columns: minmax(0, 1fr); overflow: visible; }
 .ext-board-narrow .ext-board-filter { height: 36px; min-height: 36px; padding: 6px 10px; gap: 5px; }
 .ext-board-narrow .ext-board-tabs { padding-right: 24px; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
@@ -223,10 +223,16 @@
 .ext-board-narrow .ext-board-pins { margin-top: -4px; gap: 6px; }
 .ext-board-narrow .ext-board-pin { min-height: 36px; }
 
-/* On phones both rows scroll sideways; the right edge fades so that is plain, and the end padding clears the fade. */
-.ext-board-narrow .ext-board-filters, .ext-board-narrow .ext-board-pins { padding-right: 28px; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }
+/* On phones the pinned project row scrolls sideways; the right edge fades so that is plain, and the end padding clears the fade. */
+.ext-board-narrow .ext-board-pins { padding-right: 28px; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }
 .ext-board-narrow .ext-board-pins { margin-right: 0; }
 .ext-board-narrow .ext-board-action { width: 36px; padding: 0; justify-content: center; }
 .ext-board-narrow .ext-board-action > span { display: none; }
 .ext-board-action.is-busy svg { animation: ext-board-breathe 1.2s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .ext-board-action.is-busy svg { animation: none; } }
+
+/* The Goal shares the tag row; its full name remains available on hover. */
+.ext-board-goal { display: flex; flex: 1; max-width: 100%; }
+.ext-board-goal-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ext-board-goal-status { flex-shrink: 0; }
+.ext-board-filters { max-width: 100%; }

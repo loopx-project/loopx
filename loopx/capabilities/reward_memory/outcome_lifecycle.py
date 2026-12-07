@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -11,8 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from ...control_plane.runtime.public_safety import public_safe_compact_text
-from ...history import load_registry
-from ...materials import find_registry_goal, goal_repo
 from ..context_providers.base import ContextProvider
 from .experiment import (
     resolve_reward_memory_experiment,
@@ -25,6 +22,7 @@ from .scoped_feedback import (
     SCOPED_FEEDBACK_EVENT_SCHEMA_VERSION,
     ingest_scoped_feedback_reward_memory_event,
 )
+from .sidecar_paths import _goal_repo, _identity_token
 
 
 TURN_REWARD_MEMORY_REFLECTION_SCHEMA_VERSION = "turn_reward_memory_reflection_v1"
@@ -37,7 +35,6 @@ TURN_REWARD_MEMORY_SIDECAR_SCHEMA_VERSION = "turn_reward_memory_sidecar_v0"
 LEGACY_PENDING_MIGRATION_SCHEMA_VERSION = (
     "turn_reward_memory_legacy_pending_migration_v0"
 )
-_SAFE_PATH_TOKEN = re.compile(r"[^A-Za-z0-9._-]+")
 _PENDING_PROVIDER_STATUSES = {
     "committed_pending",
     "provider_unavailable",
@@ -89,23 +86,6 @@ def _base(
         "provider_failure_is_user_gate": False,
         "grants_new_action_authority": False,
     }
-
-
-def _identity_token(value: str, *, fallback: str) -> str:
-    readable = _SAFE_PATH_TOKEN.sub("-", str(value or "")).strip("-") or fallback
-    digest = hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()[:12]
-    return f"{readable[:60]}-{digest}"
-
-
-def _goal_repo(registry_path: Path, goal_id: str) -> Path:
-    goal = find_registry_goal(load_registry(registry_path), goal_id)
-    resolved = goal_repo(goal) if goal else None
-    if resolved is None:
-        raise ValueError(f"goal `{goal_id}` repository is unavailable")
-    repo = Path(resolved)
-    if not repo.is_dir():
-        raise ValueError(f"goal `{goal_id}` repository is unavailable")
-    return repo
 
 
 def turn_outcome_ingest_sidecar_path(

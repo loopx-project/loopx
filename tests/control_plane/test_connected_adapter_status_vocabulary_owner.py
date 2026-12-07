@@ -79,38 +79,24 @@ def test_the_owner_is_the_only_definition_left() -> None:
 
 
 def test_the_owner_is_not_a_registered_vocabulary_owner() -> None:
-    """The owner docstring claims these sets are not in the registry; pin that claim.
+    """Check the local module's registration and the shape of its values.
 
-    The docstring was corrected to stop claiming the registry's `owner_exclusivity`
-    policy enforces the single owner here. A claim like that decays silently, so the
-    claim itself is checked: no registered vocabulary lists these values, no
-    registered owner points at this module, and the hyphenated values would fail the
-    registry's `value_shape` anyway.
+    A literal such as `connected` can also belong to a separate SSH contract.
     """
     registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    owner_path = adapter_status_vocabulary.__name__.replace(".", "/") + ".py"
 
-    registered_values = {
-        value
-        for vocabulary in registry["vocabularies"].values()
-        for value in vocabulary["values"]
-    }
-    owned_values = set(adapter_status_vocabulary.CONNECTED_ADAPTER_STATUSES) | set(
-        adapter_status_vocabulary.CONNECTED_DELIVERY_ADAPTER_STATUSES
-    )
-    assert not owned_values & registered_values, sorted(
-        owned_values & registered_values
-    )
-
-    registered_owners = [
+    registered_here = [
         owner
         for vocabulary in registry["vocabularies"].values()
         for owner in vocabulary["owners"].values()
-        if owner
+        if owner and owner.partition("::")[0] == owner_path
     ]
-    assert not [
-        owner for owner in registered_owners if "adapter_status_vocabulary" in owner
-    ], registered_owners
+    assert not registered_here, registered_here
 
+    owned_values = set(adapter_status_vocabulary.CONNECTED_ADAPTER_STATUSES) | set(
+        adapter_status_vocabulary.CONNECTED_DELIVERY_ADAPTER_STATUSES
+    )
     hyphenated = {value for value in owned_values if "-" in value}
     assert hyphenated == {
         "connected-read-only",

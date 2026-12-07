@@ -1,3 +1,4 @@
+import {peerMessage, peerMessageNames, peerReturnRoute, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -8,12 +9,15 @@ import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {atomicWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
+import {normalizeManagerReturnDeliveryAttempt, returnReconciliationMode} from "./return_delivery.ts";
+import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {isCanonicalTodoId} from "../todos/identity.ts";
-import {jsonObject, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
+import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 import {decideCollaborationLifecycle} from "./goal_instance_lifecycle.ts";
 import {inspectCollaborationInboxReceipts, projectReceiverFollowthrough} from "./inbox_receipts.ts";
 import {recordControlledRequestRead} from "./request_control.ts";
-import {planCollaborationResult} from "./result_publication.ts";
+import {planCollaborationResult, returnMessageId} from "./result_publication.ts";
+import {confirmedTerminalReturn, terminalReturnIdentityConflict, TERMINAL_RETURN_READBACK_SUFFIX} from "./terminal_return_readback.ts";
 import {CONVERSATION_ENTRY_SCHEMA, normalizeOriginalConversationRecipient, verifyOriginalConversationReturnRoute} from "./semantic_request.ts";
 import {projectDelegationTurnContext, projectDelegationTurnItem, projectDelegationTurnItems} from "./turn_context.ts";
 import {isNativeChildResultCursor, nativeChildResultInbox} from "../capabilities/native_child_result_inbox.ts";
@@ -26,7 +30,13 @@ const DELIVERY_STATUSES: ReadonlySet<string> = new Set(deliveryContract.delivery
 const DELIVERY_ERRORS: ReadonlySet<string> = new Set(deliveryContract.delivery_errors);
 const RESULT_KEY = /^(?:decision|conclusion)(?:-[0-9]{8})?$/;
 const TURN_INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
-type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: JsonObject; exact: boolean; recipient?: JsonObject}>;
+const INBOX_PAGE_SIZE = 20;
+const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with items on every page, including pages with no full briefs. " +
+  "For an incoming summary, use the unfiltered read command with --request-id for the full current brief before working on or returning it. " +
+  "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
+  "An unavailable_count above zero requires receipt recovery.";
+type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: JsonObject; exact: boolean;
+  recipient?: JsonObject; originalChatRoute?: JsonObject}>;
 type ReturnDelivery = Readonly<{key: string; request: JsonObject; reply: JsonObject}>;
 type PeerReturnPage = Readonly<{scope: string; afterOperation: string; afterResult: string}>;
 
@@ -54,6 +64,9 @@ function requestId(value: unknown): string {
   return value;
 }
 function readRecord(path: string): JsonObject {
+  return peerMessage(path) ?? readFileRecord(path);
+}
+function readFileRecord(path: string): JsonObject {
   const fd = openSync(toNamespacedPath(path), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
@@ -88,9 +101,10 @@ function readRecord(path: string): JsonObject {
     return requireJsonObject(parsed, "manager context record");
   } finally { closeSync(fd); }
 }
-function names(folder: string): string[] {
-  try { return readdirSync(toNamespacedPath(folder)).sort(); }
-  catch (error) { if (missing(error)) return []; throw error; }
+function names(folder: string, resultsAfter?: string): string[] {
+  const messages = peerMessageNames(folder, resultsAfter);
+  try { return [...new Set([...readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")), ...messages])].sort(); }
+  catch (error) { if (missing(error)) return messages.sort(); throw error; }
 }
 function target(source: InboxSource, agent = source.agent): JsonObject {
   if (source.recipient) return {recipient: source.recipient};
@@ -111,11 +125,33 @@ function sourceRecord(row: JsonObject): JsonObject {
   return row;
 }
 function entry(source: InboxSource, id: string, agent = source.agent): JsonObject {
-  const row = readRecord(entryPath(source, id, agent));
+  const path = entryPath(source, id, agent);
+  if (!source.originalChatRoute) return scopedEntry(source, id, agent, readRecord(path));
+  const row = scopedEntry(source, id, agent, readFileRecord(path));
+  const route = readFileRecord(join(source.root, "roundtrips", id + ".json"));
+  if (!equal(route, source.originalChatRoute) || !matchesOriginalChatRoute(route, row)) {
+    fail("context return route changed during read");
+  }
+  return row;
+}
+function scopedEntry(source: InboxSource, id: string, agent: string, row: JsonObject): JsonObject {
   if (Object.entries({...identity(source, agent), request_id: id}).some(([key, value]) => !equal(row[key], value))) {
     fail("context receipt scope mismatch");
   }
   return sourceRecord(row);
+}
+function matchesOriginalChatRoute(route: JsonObject, row: JsonObject): boolean {
+  return (row.source_kind !== "peer" || Object.hasOwn(row, "recipient")) &&
+    ["request_id", "goal_id", "agent_id", "source_id", "goal_ref"].every(key => equal(row[key], route[key]));
+}
+function findOriginalChatRoute(source: InboxSource, id: string): JsonObject | undefined {
+  try {
+    const route = readFileRecord(join(source.root, "roundtrips", id + ".json"));
+    if (route.kind === "peer" || ![route.session_id, route.client_turn_id, route.channel_id]
+      .every(value => typeof value === "string" && value.length > 0)) return;
+    const row = scopedEntry(source, id, source.agent, readFileRecord(entryPath(source, id)));
+    if (matchesOriginalChatRoute(route, row)) return route;
+  } catch (error) { if (!recordFailure(error)) throw error; }
 }
 function pendingEntry(source: InboxSource, path: string): JsonObject {
   const id = basename(path, ".json"), row = readRecord(path);
@@ -147,9 +183,15 @@ function observe(path: string): JsonObject {
     return {state: "unavailable"};
   }
 }
-function resultKeys(folder: string): string[] {
-  return names(folder).filter(name => name.endsWith(".json") && RESULT_KEY.test(name.slice(0, -5)))
-    .map(name => name.slice(0, -5)).sort((left, right) => {
+function resultKeys(folder: string, includeDeliveryFiles = false): string[] {
+  const keys = new Set<string>();
+  for (const name of names(folder)) {
+    if (!name.endsWith(".json")) continue;
+    const key = includeDeliveryFiles && name.endsWith(".delivery.json")
+      ? name.slice(0, -".delivery.json".length) : name.slice(0, -5);
+    if (RESULT_KEY.test(key)) keys.add(key);
+  }
+  return [...keys].sort((left, right) => {
       const rank = (key: string) => key === "decision" ? 0 : key === "conclusion" ? 1 : 2;
       return rank(left) - rank(right) || (left < right ? -1 : left > right ? 1 : 0);
     });
@@ -161,14 +203,15 @@ function resultObservation(key: string, reply: JsonObject): JsonObject {
   if (/[\uD800-\uDFFF]/u.test(text)) fail("invalid reply text encoding");
   return {key, value: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
     "decision", "result_key", "previous_result_key", "update_id", "attachments", "request_revision",
-    "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version"].filter(field => Object.hasOwn(reply, field)).map(field => [field, reply[field]])),
+    "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id"].filter(field => Object.hasOwn(reply, field)).map(field => [field, reply[field]])),
   text_chars: [...text].length, text_sha256: createHash("sha256").update(text).digest("hex")};
 }
 function receiptState(root: string, row: JsonObject): JsonObject {
   const id = requestId(row.request_id), folder = join(root, "replies", id);
+  const route = join(root, "roundtrips", id + ".json");
   const observation: JsonObject = {request: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref"]
     .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
-  route_present: present(join(root, "roundtrips", id + ".json")),
+  route_present: present(route) || (row.source_kind === "peer" && row.recipient === undefined && peerReturnRoute(id) !== null),
   decision: observe(join(root, "decisions", id + ".json")), conclusion: observe(join(folder, "conclusion.json"))};
   if (Object.hasOwn(row, "request_control")) {
     observation.request = row;
@@ -203,7 +246,31 @@ function inboxItem(row: JsonObject, state: JsonObject): JsonObject {
   else if (view) item.next_action = view.receiver_instruction;
   return item;
 }
+function deliveredRemainderSummary(source: InboxSource, row: JsonObject, state: JsonObject): JsonObject | null {
+  if (state.kind !== "awaiting_conclusion" || !state.remaining_work) return null;
+  const control = jsonObject(state.request_control_view);
+  if (control?.active_reservation != null || jsonObject(jsonObject(state.readback)?.read)?.status === "unavailable") {
+    return null;
+  }
+  const links = linksReceipt(source.root, row);
+  if (links.unavailable) return null;
+  try {
+    const results = agendaResults(source.root, row);
+    const latest = results.filter(result => result.request_revision === (control?.revision ?? 1)).at(-1);
+    return latest?.status === "delivered"
+      ? projectDelegationTurnItem(delegationObservation("incoming", row, state, links, results))
+      : null;
+  } catch (error) {
+    if (!recordFailure(error)) throw error;
+    return null;
+  }
+}
+
 async function pendingPage(source: InboxSource, params: JsonObject): Promise<JsonObject> {
+  const attentionOnly = params.attention_only === true;
+  if (attentionOnly && (source.recipient || params.request_id != null)) {
+    fail("attention-only Inbox reads require a Goal inbox without an exact request selector");
+  }
   if (params.request_id != null) {
     if (params.cursor != null || params.operation_cursor != null) fail("an exact request read cannot use inbox cursors");
     let row: JsonObject;
@@ -214,29 +281,60 @@ async function pendingPage(source: InboxSource, params: JsonObject): Promise<Jso
     return {ok: true, request_id: params.request_id, items: [inboxItem(row, receiptState(source.root, row))],
       has_more: false, next_cursor: null, instruction: TRIAGE + " This is an exact source read, including concluded requests; it does not reopen their work."};
   }
-  const scope = digest(source.exact ? ["pending_requests_v1", params.runtime_root, target(source)]
-    : ["pending_requests_v1", params.runtime_root, source.goal, source.agent]);
+  const scopeFor = (kind: string) => digest(source.exact ? [kind, params.runtime_root, target(source)]
+    : [kind, params.runtime_root, source.goal, source.agent]);
+  // Operation handoffs retain their existing Goal/Agent cursor scope in both views.
+  const operationCursorScope = scopeFor("pending_requests_v1");
+  const scope = attentionOnly ? scopeFor("pending_attention_v2") : operationCursorScope;
+  const outgoingScope = attentionOnly ? scopeFor("pending_outgoing_v1") : null;
   let after = "";
   if (params.cursor != null) {
-    if (typeof params.cursor !== "string" || !/^1:[a-f0-9]{64}:[a-f0-9]{64}$/.test(params.cursor)) fail("invalid pending request cursor");
+    if (typeof params.cursor !== "string" || !/^1:[a-f0-9]{64}:(?:[a-f0-9]{64}|start)$/.test(params.cursor)) {
+      fail("invalid pending request cursor");
+    }
     const [, suppliedScope, suppliedAfter] = params.cursor.split(":");
-    if (suppliedScope !== scope) fail("pending request cursor scope mismatch");
+    if (outgoingScope === suppliedScope) {
+      const outgoing = await outgoingSummaryPage(source, outgoingScope, suppliedAfter === "start" ? "" : suppliedAfter, INBOX_PAGE_SIZE);
+      return {ok: true, items: [], open_request_summaries: outgoing.items, has_more: outgoing.next_cursor !== null,
+        next_cursor: outgoing.next_cursor, unavailable_count: outgoing.unavailable_count,
+        _cursor_scope: operationCursorScope,
+        _outgoing_continuation: true,
+        instruction: "Review these sent request summaries against the current work. Follow next_cursor when supplied. " +
+          "An unavailable_count above zero requires receipt recovery. This page records no request reads, result delivery or consumption."};
+    }
+    if (suppliedScope !== scope || suppliedAfter === "start") fail("pending request cursor scope mismatch");
     after = suppliedAfter;
   }
-  const folder = join(source.root, "entries", digest(target(source))), items: JsonObject[] = [];
+  const folder = join(source.root, "entries", digest(target(source)));
+  const entries: {item: JsonObject; summary: boolean}[] = [];
   for (const [index, name] of names(folder).entries()) {
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5)) || name.slice(0, -5) <= after) continue;
     const row = pendingEntry(source, join(folder, name)), state = receiptState(source.root, row);
     if (state.kind === "settled" && !(source.recipient && params.include_settled === true)
         || !lifecycle(source, "inbox_observe", row)) continue;
-    items.push(inboxItem(row, state));
-    if (items.length === 21) break;
+    const summary = attentionOnly ? deliveredRemainderSummary(source, row, state) : null;
+    entries.push({item: summary ?? inboxItem(row, state), summary: summary !== null});
+    if (entries.length > INBOX_PAGE_SIZE) break;
   }
-  return {ok: true, items: items.slice(0, 20), has_more: items.length > 20,
-    next_cursor: items.length > 20 ? `1:${scope}:${items[19].request_id}` : null, _cursor_scope: scope,
-    instruction: TRIAGE + " Follow next_cursor to read later pending requests. Restart without a cursor " +
-      "to discover new requests before it. The end of a page sequence is not work completion."};
+  const page = entries.slice(0, INBOX_PAGE_SIZE);
+  const moreIncoming = entries.length > page.length;
+  const outgoing = !moreIncoming && outgoingScope !== null
+    ? await outgoingSummaryPage(source, outgoingScope, "", 0) : null;
+  const nextCursor = moreIncoming ? `1:${scope}:${page.at(-1)!.item.request_id}` : outgoing?.next_cursor ?? null;
+  const incomingAttentionContinuation = attentionOnly && after !== "";
+  return {ok: true, items: page.filter(entry => !entry.summary).map(entry => entry.item),
+    ...(attentionOnly ? {open_request_summaries: page.filter(entry => entry.summary).map(entry => entry.item)} : {}),
+    ...(outgoing && nextCursor === null && outgoing.unavailable_count > 0
+      ? {unavailable_count: outgoing.unavailable_count} : {}),
+    has_more: nextCursor !== null, next_cursor: nextCursor, _cursor_scope: operationCursorScope,
+    ...(incomingAttentionContinuation ? {_incoming_attention_continuation: true} : {}),
+    instruction: TRIAGE + (attentionOnly ? ATTENTION_GUIDANCE : "") +
+      " Follow next_cursor to read later pending requests. " +
+      (incomingAttentionContinuation
+        ? "The opening page carries the unfinished-delegation agenda. Restart without a cursor for a fresh agenda and newly arrived requests. "
+        : "Restart without a cursor to discover new requests before it. ") +
+      "The end of a page sequence is not work completion."};
 }
 function inspectResult(root: string, row: JsonObject, key: string, reply: JsonObject,
     observations?: JsonObject[]): JsonObject | null {
@@ -255,8 +353,9 @@ function inspectResult(root: string, row: JsonObject, key: string, reply: JsonOb
 }
 function returnConsumed(root: string, key: string, row: JsonObject, reply: JsonObject, agent: unknown): boolean {
   const path = join(root, "replies", requestId(row.request_id), key + ".consumed.json");
-  if (!present(path)) return false;
-  const saved = readRecord(path), expected: JsonObject = {request_id: row.request_id,
+  const saved = present(path) ? readRecord(path) : peerMessage(path);
+  if (!saved) return false;
+  const expected: JsonObject = {request_id: row.request_id,
     ...(row.recipient ? {recipient: row.recipient, requester: row.requester} : {goal_id: row.goal_id,
       agent_id: agent, ...(Object.hasOwn(row, "goal_ref") ? {goal_ref: row.goal_ref} : {})}),
     ...(Object.hasOwn(reply, "result_key") ? {result_key: key} : {})};
@@ -280,14 +379,17 @@ function outgoingEntry(source: InboxSource, operation: JsonObject): JsonObject {
       || conversation && !equal(row.requester, requester)) fail("peer return scope mismatch");
   return row;
 }
+const PEER_RETURN_CURSOR = /^1:([a-f0-9]{64}):([a-f0-9]{64}):(conclusion(?:-[0-9]{8})?)$/u;
+
 function peerReturnPage(source: InboxSource, params: JsonObject): PeerReturnPage | null {
   if (params.turn_instance_id == null && params.cursor == null) return null;
   const turn = requireNonEmptyString(params.turn_instance_id, "work Turn identity");
-  if (!TURN_INSTANCE_ID.test(turn) || params.mark_read !== true) fail("a bound peer result read is required");
+  if (!TURN_INSTANCE_ID.test(turn)) fail("work Turn identity is invalid");
+  if (params.mark_read !== true) fail("a bound peer result read is required");
   const scope = digest(["peer_returns_v1", source.root, target(source), turn]);
   if (params.cursor == null) return {scope, afterOperation: "", afterResult: ""};
   const match = typeof params.cursor === "string"
-    ? /^1:([a-f0-9]{64}):([a-f0-9]{64}):(conclusion(?:-[0-9]{8})?)$/u.exec(params.cursor)
+    ? PEER_RETURN_CURSOR.exec(params.cursor)
     : null;
   if (!match) fail("invalid peer result cursor");
   const [, suppliedScope, afterOperation, afterResult] = match;
@@ -301,7 +403,7 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   if (source.recipient) return {view: {items: [], has_more: false}, deliveries};
   let nextCursor: string | undefined;
   const folder = join(source.root, "peer-operations", digest(target(source)));
-  for (const [index, name] of names(folder).entries()) {
+  for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
@@ -317,7 +419,12 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
       const reply = readRecord(join(replies, key + ".json")), inspected = inspectResult(source.root, row, key, reply);
       if (["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "recipient", "requester"].some(field => Object.hasOwn(row, field) && !equal(reply[field], row[field]))
           || reply.phase !== "conclusion" || !inspected) fail("peer reply identity conflict");
-      const route = readRecord(join(source.root, "roundtrips", String(row.request_id) + ".json"));
+      const routePath = join(source.root, "roundtrips", String(row.request_id) + ".json");
+      const canonicalRoute = conversation ? null : peerReturnRoute(requestId(row.request_id));
+      const route = canonicalRoute ?? readRecord(routePath);
+      if (canonicalRoute && present(routePath) && !equal(readRecord(routePath), canonicalRoute)) {
+        fail("peer return route identity conflict");
+      }
       if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
       if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
           || returnConsumed(source.root, key, row, reply, source.agent)) continue;
@@ -340,36 +447,130 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   return {view: {items: items.slice(0, 20), has_more: hasMore,
     ...(hasMore && nextCursor ? {next_cursor: nextCursor} : {})}, deliveries};
 }
-function replyStatuses(root: string, row: JsonObject): JsonObject[] {
+function peerDeliveryScope(row: JsonObject): JsonObject {
+  return {status: "delivered",
+    ...(row.recipient !== undefined ? {requester: row.requester, recipient: row.recipient}
+      : Object.hasOwn(row, "goal_ref") ? {goal_ref: row.goal_ref} : {})};
+}
+
+function partialDeliveryMatches(row: JsonObject, key: string, state: JsonObject): boolean {
+  if (row.source_kind === "peer" && state.kind === "requester_cli_read") {
+    return Object.entries({...peerDeliveryScope(row), request_id: row.request_id, result_key: key})
+      .every(([field, value]) => equal(state[field], value));
+  }
+  return state.message_id === returnMessageId(requestId(row.request_id), key);
+}
+
+function replyStatuses(root: string, row: JsonObject, reconciliation = false): JsonObject[] {
   const folder = join(root, "replies", requestId(row.request_id));
-  return resultKeys(folder).map(key => {
+  return resultKeys(folder, reconciliation).map(key => {
     const phase = key === "decision" || key.startsWith("decision-") ? "decision" : "conclusion";
     const identity = {phase, ...(key !== phase ? {result_key: key} : {})};
-    let reply: JsonObject, state: JsonObject;
+    let reply: JsonObject, state: JsonObject, attemptEvidence: JsonObject | null = null;
+    const unreadable = {...identity, status: "explicit_unverified", created_at: null, delivered_at: null, error: "delivery_state_unreadable"};
     try {
       reply = readRecord(join(folder, key + ".json"));
       const path = join(folder, key + ".delivery.json");
-      state = present(path) ? readRecord(path) : {};
+      const hasReceipt = present(path);
+      state = hasReceipt ? readRecord(path) : {};
+      if (reconciliation && hasReceipt && !Object.hasOwn(state, "status")) fail("return receipt missing status");
+      if (reconciliation && (["request_id", "goal_id", "agent_id", "source_id", "goal_ref"].some(
+        field => !equal(row[field], reply[field])) || reply.phase !== phase || (reply.result_key ?? phase) !== key ||
+        state.goal_ref != null && !equal(state.goal_ref, row.goal_ref) || state.result_key != null && state.result_key !== key)) {
+        fail("return evidence identity mismatch");
+      }
+      if (reconciliation && state.attempt != null) {
+        const attempt = normalizeManagerReturnDeliveryAttempt(state.attempt);
+        attemptEvidence = {provider: attempt.provider, intent_digest: attempt.intent_digest,
+          provider_receipt: attempt.provider_receipt, has_locator: attempt.message_ref !== null};
+      }
     } catch (error) {
       if (!recordFailure(error)) throw error;
-      return {...identity, status: "explicit_unverified", created_at: null, delivered_at: null, error: "delivery_state_unreadable"};
+      return unreadable;
     }
     let status = Object.hasOwn(state, "status") ? state.status : "queued", error = state.error ?? null;
-    if (jsonObject(status) || Array.isArray(status) || jsonObject(error) || Array.isArray(error)) {
+    if (!reconciliation && (jsonObject(status) || Array.isArray(status) || jsonObject(error) || Array.isArray(error))) {
       fail("invalid return delivery state");
     }
     if (typeof status !== "string" || !DELIVERY_STATUSES.has(status)
         || error !== null && (typeof error !== "string" || !DELIVERY_ERRORS.has(error))) {
       status = "explicit_unverified"; error = "delivery_state_unreadable";
     }
+    if (status === "delivered" && row.source_kind !== "peer"
+        && terminalReturnIdentityConflict(state, requestId(row.request_id), key)) {
+      let deliveredAt: string | null = null;
+      try {
+        const readback = observe(join(folder, key + TERMINAL_RETURN_READBACK_SUFFIX));
+        if (readback.state === "read") {
+          const route = readRecord(join(root, "roundtrips", requestId(row.request_id) + ".json"));
+          deliveredAt = confirmedTerminalReturn(readback.value as JsonObject, state, reply, route);
+        }
+      } catch (failure) { if (!recordFailure(failure)) throw failure; }
+      return {...identity, status: deliveredAt === null ? "explicit_unverified" : "delivered",
+        created_at: reply.created_at ?? null, delivered_at: deliveredAt,
+        error: deliveredAt === null ? "manager_return_payload_conflict" : null};
+    }
+    if (status === "delivered" && phase === "conclusion" && reply.remaining_work != null
+        && !partialDeliveryMatches(row, key, state)) {
+      if (reconciliation) return unreadable;
+      fail("partial delegation result delivery scope mismatch");
+    }
     return {...identity, status, created_at: reply.created_at ?? null,
       delivered_at: typeof state.delivered_at === "string" && [...state.delivered_at].length <= 80 ? state.delivered_at : null,
-      error, ...(state.verification === "reconciled_after_restart" ? {verification: state.verification} : {})};
+      error, ...(reconciliation ? {mode: returnReconciliationMode({...state, status}),
+        unverified_since: error === "delivery_state_unreadable" ? null : state.unverified_since ?? null, attempt_evidence: attemptEvidence} : {}),
+      ...(state.verification === "reconciled_after_restart" ? {verification: state.verification} : {})};
   });
 }
-function agendaResults(root: string, row: JsonObject): JsonObject[] {
+/** Owner-local read of the current Goal/Agent. Count all open effects before paging. */
+async function returnReconciliation(source: InboxSource, params: JsonObject): Promise<JsonObject> {
+  const offset = requireInteger(params.offset, "offset"), limit = requireInteger(params.limit, "limit");
+  const deadline = params.escalate_after_seconds == null ? null : requireInteger(params.escalate_after_seconds, "escalation age");
+  if (!Number.isSafeInteger(offset) || offset < 0 || limit < 1 || limit > 12 ||
+      deadline !== null && (!Number.isSafeInteger(deadline) || deadline < 0)) fail("invalid reconciliation bounds");
+  const observedAt = requireNonEmptyString(params.observed_at, "observation time");
+  const now = parseTodoTimestampMicros(observedAt);
+  if (now === null) fail("invalid reconciliation observation time");
+  const folder = join(source.root, "entries", digest(target(source)));
+  const files = params.request_id == null ? names(folder) : [requestId(params.request_id) + ".json"];
+  const rows: JsonObject[] = [];
+  let open = 0, unknownAge = 0, unreadable = 0, due = 0, oldestKnown: number | null = null;
+  for (const [i, name] of files.entries()) {
+    if (i > 0 && i % 128 === 0) await yieldToRuntime();
+    if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5))) continue;
+    try {
+      const row = entry(source, name.slice(0, -5));
+      if (row.source_kind === "peer" || !lifecycle(source, "history_inspect", row)) continue;
+      for (const reply of replyStatuses(source.root, row, true)) {
+        const mode = reply.status === "explicit_unverified" ? "manual" : reply.mode;
+        if (!mode) continue;
+        const since = typeof reply.unverified_since === "string" && reply.unverified_since.length <= 64
+          ? parseTodoTimestampMicros(reply.unverified_since) : null;
+        const age = since !== null && since <= now ? Number((now - since) / 1_000_000n) : null;
+        const escalate = deadline !== null && age !== null ? age >= deadline : null;
+        if (age === null) unknownAge++;
+        else oldestKnown = Math.max(oldestKnown ?? 0, age);
+        if (escalate) due++;
+        if (open >= offset && rows.length < limit) rows.push({request_id: row.request_id,
+          result_key: reply.result_key ?? reply.phase, status: reply.status, mode, reason: reply.error,
+          attempt_evidence: reply.attempt_evidence ?? null,
+          unverified_since: since === null ? null : reply.unverified_since, age_seconds: age, escalation_due: escalate});
+        open++;
+      }
+    } catch (error) {
+      if (!recordFailure(error)) throw error;
+      unreadable++;
+    }
+  }
+  return {ok: true, goal_id: source.goal, goal_ref: source.scope.current_goal_ref, agent_id: source.agent,
+    request_id: params.request_id ?? null, observed_at: observedAt, rows, open_count: open, unknown_age_count: unknownAge,
+    oldest_known_age_seconds: oldestKnown, escalate_after_seconds: deadline, escalation_due_count: deadline === null ? null : due,
+    unreadable_requests: unreadable, scan_complete: unreadable === 0, next_offset: offset + rows.length < open ? offset + rows.length : null};
+}
+
+function agendaResults(root: string, row: JsonObject, returns = replyStatuses(root, row)): JsonObject[] {
   const folder = join(root, "replies", requestId(row.request_id));
-  const statuses = new Map(replyStatuses(root, row).map(status => [status.result_key ?? status.phase, status.status]));
+  const statuses = new Map(returns.map(status => [status.result_key ?? status.phase, status]));
   const replies = resultKeys(folder).map(key => ({key, reply: readRecord(join(folder, key + ".json"))}));
   // Reuse immutable request-local observations; each result still goes through
   // the publication validator and its current delivery/consumption readback.
@@ -377,7 +578,9 @@ function agendaResults(root: string, row: JsonObject): JsonObject[] {
   return replies.flatMap(({key, reply}) => {
     if (reply.phase !== "conclusion") return [];
     if (!inspectResult(root, row, key, reply, observations)) fail("delegation result identity unavailable");
-    return [{result_key: key, request_revision: reply.request_revision ?? 1, status: statuses.get(key),
+    const delivery = statuses.get(key);
+    return [{result_key: key, request_revision: reply.request_revision ?? 1, status: delivery?.status,
+      ...(delivery?.error === "manager_return_payload_conflict" ? {error: delivery.error} : {}),
       consumed: row.source_kind === "peer" && returnConsumed(root, key, row, reply, row.source_agent_id)}];
   });
 }
@@ -391,6 +594,58 @@ function linksReceipt(root: string, row: JsonObject): {value: JsonObject; unavai
     && validRefs("todo_ids", isCanonicalTodoId) && validRefs("evidence_ids", ref => ENVELOPED_SHA256_PATTERN.test(ref));
   return {value: valid ? value : {}, unavailable: !valid};
 }
+function delegationObservation(direction: "incoming" | "outgoing", row: JsonObject, state: JsonObject,
+    links: ReturnType<typeof linksReceipt>, results: JsonObject[], evidenceUnavailable = links.unavailable): JsonObject {
+  const view = jsonObject(state.request_control_view);
+  const receipt: JsonObject = {kind: state.kind, recorded_decision: state.recorded_decision};
+  if (state.remaining_work) receipt.remaining_work = state.remaining_work;
+  if (view) receipt.request_control_view = {control_state: view.control_state, active_reservation: view.active_reservation,
+    revision: view.revision, revision_digest: view.revision_digest, brief: {purpose: (view.brief as JsonObject).purpose}};
+  return {direction, request: {...Object.fromEntries(["request_id", "agent_id", "source_kind", "source_agent_id", "goal_ref", "recipient"]
+    .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
+    purpose: (jsonObject(row.brief)?.purpose || [...(row.message as string ?? "")].slice(0, 2000).join(""))},
+    receipt, todo_ids: links.value.todo_ids ?? [], evidence_unavailable: evidenceUnavailable, results};
+}
+
+function agendaEntry(source: InboxSource, direction: "incoming" | "outgoing", path: string): JsonObject | null {
+  const row = direction === "incoming" ? pendingEntry(source, path) : outgoingEntry(source, readRecord(path));
+  if (row.schema_version === CONVERSATION_ENTRY_SCHEMA) {
+    verifyOriginalConversationReturnRoute({entry: row,
+      route: readRecord(join(source.root, "roundtrips", String(row.request_id) + ".json"))});
+    return row;
+  }
+  return lifecycle(source, "inbox_observe", row) ? row : null;
+}
+
+function observeDelegation(source: InboxSource, direction: "incoming" | "outgoing", row: JsonObject): JsonObject {
+  const state = receiptState(source.root, row), links = linksReceipt(source.root, row);
+  let results: JsonObject[] = [], evidenceUnavailable = links.unavailable;
+  try { results = agendaResults(source.root, row); }
+  catch (error) { if (!recordFailure(error)) throw error; evidenceUnavailable = true; }
+  return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
+}
+
+async function outgoingSummaryPage(source: InboxSource, scope: string, after: string, limit: number) {
+  const folder = join(source.root, "peer-operations", digest(target(source))), items: JsonObject[] = [];
+  let unavailableCount = 0, cursorAfter = after;
+  for (const [index, name] of names(folder).entries()) {
+    if (index > 0 && index % 128 === 0) await yieldToRuntime();
+    const key = name.slice(0, -5);
+    if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(key) || key <= after) continue;
+    let row: JsonObject | null;
+    try { row = agendaEntry(source, "outgoing", join(folder, name)); }
+    catch (error) { if (!recordFailure(error)) throw error; unavailableCount++; continue; }
+    const item = row ? projectDelegationTurnItem(observeDelegation(source, "outgoing", row)) : null;
+    if (!item) continue;
+    if (items.length === limit) {
+      return {items, unavailable_count: unavailableCount, next_cursor: `1:${scope}:${cursorAfter || "start"}`};
+    }
+    items.push(item);
+    cursorAfter = key;
+  }
+  return {items, unavailable_count: unavailableCount, next_cursor: null};
+}
+
 async function turnContext(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   let complete = true, unavailable = 0;
   const batches: JsonObject[] = [], observations: JsonObject[] = [];
@@ -401,28 +656,11 @@ async function turnContext(source: InboxSource, params: JsonObject): Promise<Jso
     complete &&= paths.length <= 2000;
     for (const [index, name] of paths.slice(0, 2000).entries()) {
       if (index > 0 && index % 128 === 0) await yieldToRuntime();
-      let row: JsonObject;
-      try {
-        if (direction === "incoming") row = pendingEntry(source, join(folder, name));
-        else row = outgoingEntry(source, readRecord(join(folder, name)));
-        if (row.schema_version === CONVERSATION_ENTRY_SCHEMA) {
-          verifyOriginalConversationReturnRoute({entry: row,
-            route: readRecord(join(source.root, "roundtrips", String(row.request_id) + ".json"))});
-        } else if (!lifecycle(source, "inbox_observe", row)) continue;
-      } catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
-      const state = receiptState(source.root, row), links = linksReceipt(source.root, row);
-      let results: JsonObject[] = [], evidenceUnavailable = links.unavailable;
-      try { results = agendaResults(source.root, row); }
-      catch (error) { if (!recordFailure(error)) throw error; evidenceUnavailable = true; }
-      const view = jsonObject(state.request_control_view);
-      const receipt: JsonObject = {kind: state.kind, recorded_decision: state.recorded_decision};
-      if (state.remaining_work) receipt.remaining_work = state.remaining_work;
-      if (view) receipt.request_control_view = {control_state: view.control_state, active_reservation: view.active_reservation,
-        revision: view.revision, revision_digest: view.revision_digest, brief: {purpose: (view.brief as JsonObject).purpose}};
-      observations.push({direction, request: {...Object.fromEntries(["request_id", "agent_id", "source_kind", "source_agent_id", "goal_ref", "recipient"]
-        .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
-      purpose: (jsonObject(row.brief)?.purpose || [...(row.message as string ?? "")].slice(0, 2000).join(""))},
-      receipt, todo_ids: links.value.todo_ids ?? [], evidence_unavailable: evidenceUnavailable, results});
+      let row: JsonObject | null;
+      try { row = agendaEntry(source, direction, join(folder, name)); }
+      catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
+      if (!row) continue;
+      observations.push(observeDelegation(source, direction, row));
       if (observations.length === 128) flush();
     }
   }
@@ -457,7 +695,11 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
         const plan = recordControlledRequestRead({entry: stored, actor_agent_id: row.agent_id, actor_recipient: source.recipient,
           observed_at: params.observed_at, revision: row.request_revision, revision_digest: row.request_revision_digest,
           legacy_assessment: observation.value ?? null, legacy_assessment_unavailable: observation.state === "unavailable"});
-        if (plan.changed) await atomicWriteJson(entryPath(source, id), plan.entry as JsonObject);
+        if (plan.changed) {
+          const path = entryPath(source, id);
+          updatePeerReceiver(path, plan.entry as JsonObject);
+          await atomicWriteJson(path, plan.entry as JsonObject);
+        }
         return plan.readback as JsonObject;
       }
       if (!present(readPath)) await atomicWriteJson(readPath,
@@ -484,14 +726,18 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
       if (stored.source_agent_id !== source.agent) fail("peer return scope mismatch");
       if (!conversation) lifecycle(source, "read_record", stored);
       const prior = present(path) ? readRecord(path) : null;
-      const identity = {status: "delivered",
-        ...(Object.hasOwn(reply, "result_key") ? {result_key: key} : {}),
-        ...(conversation ? {requester: stored.requester, recipient: stored.recipient}
-          : Object.hasOwn(stored, "goal_ref") ? {goal_ref: stored.goal_ref} : {})};
-      if (prior && Object.entries(identity).some(([field, value]) => !equal(prior[field], value))) {
+      const scope = peerDeliveryScope(stored);
+      const identity = {...scope, request_id: id, result_key: key};
+      const bound = prior !== null && Object.hasOwn(prior, "request_id");
+      const expected = bound ? identity
+        : {...scope, ...(Object.hasOwn(reply, "result_key") || Object.hasOwn(prior ?? {}, "result_key")
+          ? {result_key: key} : {})};
+      if (prior && Object.entries(expected).some(([field, value]) => !equal(prior[field], value))) {
         fail("peer return delivery receipt scope mismatch");
       }
-      const priorTurn = jsonObject(prior?.model_turn);
+      // An older receipt may come from another request in the same scope.
+      // Bind it on a fresh delivery of this result without inheriting its Turn.
+      const priorTurn = bound ? jsonObject(prior?.model_turn) : null;
       const sameTurn = turn !== null && priorTurn?.turn_instance_id === turn;
       const priorToken = sameTurn ? priorTurn?.read_token : undefined;
       if (priorToken !== undefined && (typeof priorToken !== "string" || !BARE_SHA256_PATTERN.test(priorToken))) {
@@ -500,9 +746,9 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
       // Stamping the Turn can succeed before the focused response reaches its caller.
       // The same result retains its token on reread, including across host restarts.
       const token = priorToken ?? (turn !== null && params.operation === "returns" ? randomBytes(32).toString("hex") : undefined);
-      if (!prior || turn !== null && (!sameTurn || token !== priorToken)) {
+      if (!bound || turn !== null && (!sameTurn || token !== priorToken)) {
         await atomicWriteJson(path, {...identity,
-          delivered_at: prior?.delivered_at ?? params.observed_at, kind: "requester_cli_read",
+          delivered_at: (bound ? prior?.delivered_at : null) ?? params.observed_at, kind: "requester_cli_read",
           ...(turn !== null ? {model_turn: {turn_instance_id: turn,
             supplied_at: sameTurn ? priorTurn?.supplied_at : params.observed_at,
             ...(token !== undefined ? {read_token: token} : {})}} : {})});
@@ -538,40 +784,87 @@ export async function readCollaborationInbox(params: JsonObject): Promise<JsonOb
   const runtime = requireNonEmptyString(params.runtime_root, "runtime root");
   if (!isAbsolute(runtime)) fail("inbox runtime root must be absolute");
   const root = toNamespacedPath(join(runtime, ".local", "manager-context"));
-  const operation = requireStringLiteral(params.operation, ["pending", "turn_context", "turn_start", "receiver_read",
-    "record_read", "returns", "receipt_states"], "inbox read operation");
-  if (operation === "receipt_states") {
-    if (!Array.isArray(params.rows) || params.rows.length > 128) fail("bounded inbox requests are required");
-    const rows = params.rows.map(row => requireJsonObject(row, "inbox request"));
-    const items = rows.map(row => receiptState(root, row));
-    if (params.include_agenda !== true) return {items};
-    return {items, agenda_items: rows.map((request, index) => {
-      const links = linksReceipt(root, request);
-      let results: JsonObject[] = [], unavailable = links.unavailable;
-      try { results = agendaResults(root, request); }
-      catch (error) { if (!recordFailure(error)) throw error; unavailable = true; }
-      return projectDelegationTurnItem({direction: "outgoing", request: {...request,
-        purpose: jsonObject(request.brief)?.purpose ?? ""}, receipt: items[index],
-      todo_ids: links.value.todo_ids ?? [], evidence_unavailable: unavailable, results});
-    })};
+  const recordsReads = params.operation === "record_read" || params.operation === "receiver_read"
+    || params.operation === "returns" && params.mark_read === true;
+  // Exact File reads may complete during a peer-store outage. A mixed page or
+  // a peer projection still needs the SQLite owner to establish completeness.
+  const exactRead = (params.operation === "pending" || params.operation === "receiver_read") && params.request_id != null;
+  const exactReceipt = params.operation === "record_read" && Array.isArray(params.items) && params.items.length === 1
+    && Array.isArray(params.deliveries) && params.deliveries.length === 0
+    && (params.native_child_result_ids === undefined ||
+      Array.isArray(params.native_child_result_ids) && params.native_child_result_ids.length === 0);
+  if (params.include_context !== true && (exactRead || exactReceipt)) {
+    const source = inboxSource(root, params);
+    if (!source.recipient) {
+      const id = requestId(exactRead ? params.request_id : requireJsonObject((params.items as unknown[])[0], "supplied request").request_id);
+      const originalChatRoute = findOriginalChatRoute(source, id);
+      if (originalChatRoute) return readInbox(runtime, root, params, {...source, originalChatRoute});
+    }
   }
+  return withPeerMailbox(root, recordsReads, () => readInbox(runtime, root, params));
+}
+
+function inboxSource(root: string, params: JsonObject): InboxSource {
   const scope = requireJsonObject(params.scope, "Goal scope");
   const conversation = scope.profile_id === "original_conversation_v0";
   if (scope.profile_id !== null && scope.profile_id !== "source_session_v1" && !conversation) fail("unsupported collaboration profile");
-  if (conversation && (!["pending", "receiver_read", "record_read"].includes(operation) || params.include_context === true)) fail("unsupported original conversation read operation");
-  const source: InboxSource = {root, goal: conversation ? "" : requireNonEmptyString(params.goal_id, "Goal"),
+  return {root, goal: conversation ? "" : requireNonEmptyString(params.goal_id, "Goal"),
     agent: conversation ? "" : requireNonEmptyString(params.agent_id, "Agent"), scope, exact: conversation || scope.profile_id === "source_session_v1",
     ...(conversation ? {recipient: normalizeOriginalConversationRecipient(scope.recipient)} : {})};
+}
+
+async function readInbox(runtime: string, root: string, params: JsonObject, fileSource?: InboxSource): Promise<JsonObject> {
+  const operation = requireStringLiteral(params.operation, ["pending", "turn_context", "turn_start", "receiver_read",
+    "record_read", "returns", "receipt_states", "reconciliation"], "inbox read operation");
+  if (operation === "receipt_states") {
+    if (!Array.isArray(params.rows) || params.rows.length > 128) fail("bounded inbox requests are required");
+    const rows = params.rows.map(row => requireJsonObject(row, "inbox request"));
+    if (params.return_statuses_only === true) {
+      return {return_items: rows.map(row => replyStatuses(root, row))};
+    }
+    const items = rows.map(row => receiptState(root, row));
+    if (params.include_agenda !== true) return {items};
+    const returnItems: JsonObject[][] = [];
+    const agendaItems = rows.map((request, index) => {
+      const links = linksReceipt(root, request);
+      let returns: JsonObject[] = [], results: JsonObject[] = [], unavailable = links.unavailable;
+      try {
+        returns = replyStatuses(root, request);
+        results = agendaResults(root, request, returns);
+      } catch (error) {
+        if (!recordFailure(error)) throw error;
+        unavailable = true;
+      }
+      returnItems.push(returns);
+      return projectDelegationTurnItem({direction: "outgoing", request: {...request,
+        purpose: jsonObject(request.brief)?.purpose ?? ""}, receipt: items[index],
+      todo_ids: links.value.todo_ids ?? [], evidence_unavailable: unavailable, results});
+    });
+    return {items, agenda_items: agendaItems, return_items: returnItems};
+  }
+  const source = fileSource ?? inboxSource(root, params);
+  const conversation = source.recipient !== undefined;
+  if (conversation && (!["pending", "receiver_read", "record_read"].includes(operation) || params.include_context === true)) fail("unsupported original conversation read operation");
+  if (operation === "reconciliation") return returnReconciliation(source, params);
   const observedAt = requireNonEmptyString(params.observed_at, "Inbox observation time");
   if ([...observedAt].length > 80) fail("Inbox observation time is too long");
   if (operation === "turn_context" || operation === "turn_start" || operation === "receiver_read" || params.include_context === true) {
     requireNonEmptyString(params.read_command, "Inbox read command");
   }
   if (operation === "record_read") return recordReads(source, params);
-  if (operation === "returns") {
-    const offered = await collectReturns(source, peerReturnPage(source, params));
-    if (params.mark_read === true) {
-      const recorded = await recordReads(source, {...params, items: [], deliveries: offered.deliveries});
+  const peerContinuation = operation === "receiver_read"
+    && typeof params.cursor === "string" && PEER_RETURN_CURSOR.test(params.cursor);
+  if (peerContinuation && (conversation || params.request_id != null || params.operation_cursor != null)) {
+    fail("peer result continuation requires the same Goal inbox without other selectors");
+  }
+  if (operation === "returns" || peerContinuation) {
+    const query = peerContinuation ? {...params, operation: "returns", mark_read: true} : params;
+    const offered = await collectReturns(source, peerReturnPage(source, query));
+    if (query.mark_read === true) {
+      const recorded = await recordReads(source, {...query, items: [], deliveries: offered.deliveries});
+      if (peerContinuation) return {result: {ok: true, items: [], next_cursor: null,
+        has_more: false, peer_returns: offered.view, instruction: TRIAGE},
+        completed: true, peer_return_continuation: true, ...recorded};
       const tokens = jsonObject(recorded.peer_read_tokens);
       if (tokens) for (const item of offered.view.items as JsonObject[]) {
         item.read_token = tokens[`${item.request_id}:${item.result_key ?? "conclusion"}`];
@@ -588,7 +881,21 @@ export async function readCollaborationInbox(params: JsonObject): Promise<JsonOb
     : await pendingPage(source, {...params, runtime_root: resolve(runtime)});
   const cursorScope = page._cursor_scope;
   delete page._cursor_scope;
-  const returns = params.request_id == null && !nativeCursor ? await collectReturns(source) : {view: {items: []}, deliveries: []};
+  const outgoingContinuation = page._outgoing_continuation === true;
+  const incomingAttentionContinuation = page._incoming_attention_continuation === true;
+  delete page._outgoing_continuation;
+  delete page._incoming_attention_continuation;
+  if (outgoingContinuation && operation !== "turn_start") {
+    return {result: page, cursor_scope: cursorScope, ...(operation === "receiver_read"
+      ? {completed: true, read_receipts: [], followthrough: [], outgoing_continuation: true} : {})};
+  }
+  const boundReader = operation === "receiver_read" && params.turn_instance_id != null && !conversation;
+  // Attention request cursors advance only the request pages. Peer results
+  // are offered on the opening page and continued by their own cursor above.
+  const includeReturns = params.request_id == null && !nativeCursor
+    && (params.attention_only !== true || params.cursor == null);
+  const returns = includeReturns ? await collectReturns(source,
+    boundReader ? peerReturnPage(source, {...params, cursor: null, mark_read: true}) : null) : {view: {items: []}, deliveries: []};
   if ((returns.view.items as unknown[]).length) page.peer_returns = returns.view;
   const nativeResults = params.request_id == null && !conversation
     ? await nativeChildResultInbox({operation: "list", runtime_root: runtime,
@@ -614,6 +921,8 @@ export async function readCollaborationInbox(params: JsonObject): Promise<JsonOb
         : "This page contains no deliverable host-native child results."),
   };
   if (operation === "turn_start") return {result: page, cursor_scope: cursorScope, context: await turnContext(source, params)};
+  const continuation = nativeCursor ? {native_child_continuation: true}
+    : incomingAttentionContinuation ? {incoming_attention_continuation: true} : {};
   if (operation === "receiver_read") {
     const work = receiverWork(source, page.items as JsonObject[]);
     if (conversation) work.needsProvider = false;
@@ -626,10 +935,11 @@ export async function readCollaborationInbox(params: JsonObject): Promise<JsonOb
       }
       const final = await recordReads(source, {...params, items: page.items, deliveries: returns.deliveries,
         native_child_result_ids: nativeResultIds,
-        work_observations: work.observations, include_context: !conversation && !nativeCursor && params.request_id == null});
-      return {result: page, cursor_scope: cursorScope, completed: true, ...(nativeCursor ? {native_child_continuation: true} : {}), ...final};
+        work_observations: work.observations,
+        include_context: !conversation && !nativeCursor && !incomingAttentionContinuation && params.request_id == null});
+      return {result: page, cursor_scope: cursorScope, completed: true, ...continuation, ...final};
     }
   }
-  return {result: page, cursor_scope: cursorScope, ...(nativeCursor ? {native_child_continuation: true} : {}), ...(operation === "receiver_read"
+  return {result: page, cursor_scope: cursorScope, ...continuation, ...(operation === "receiver_read"
     ? {deliveries: returns.deliveries, native_child_result_ids: nativeResultIds} : {})};
 }

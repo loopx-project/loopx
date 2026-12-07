@@ -1,9 +1,11 @@
 """Receiver recovery through real CLI processes and identity-bound MCP stdio."""
 
 import asyncio
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 
@@ -11,10 +13,12 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from loopx.control_plane.collaboration.inbox import acknowledge
+from loopx.control_plane.collaboration.inbox import _root, acknowledge
+from loopx.control_plane.collaboration.peer_mailbox import DATABASE
 from loopx.control_plane.collaboration.peers import read_inbox, request
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.goals.activation import GoalActivationState, build_goal_activation
+from scripts.convert_peer_mailbox import convert
 
 
 @pytest.fixture
@@ -46,6 +50,68 @@ def inbox(tmp_path):
     return tmp_path, registry, seed, brief
 
 
+@pytest.fixture(params=["sqlite", "legacy-file"])
+def pagination_inbox(inbox, request):
+    root, registry, seed_sqlite, brief = inbox
+
+    def seed(count):
+        expected = seed_sqlite(count)
+        if request.param == "legacy-file":
+            owner = _root(root)
+            snapshot = owner.rename(owner.with_name("sqlite-snapshot"))
+            assert convert(snapshot, owner, "file") == (count, 0)
+            assert not (owner / DATABASE).exists()
+        return expected
+
+    return root, registry, seed, brief
+
+
+def entry_path(root, request_id):
+    return next((_root(root) / "entries").glob(f"*/{request_id}.json"))
+
+
+@contextmanager
+def without_pending_entry(root, request_id):
+    """Hide one delivered fixture entry from both Inbox stores until it arrives."""
+    path = entry_path(root, request_id)
+    projection = path.read_bytes()
+    database = _root(root) / DATABASE
+    row = None
+    if database.is_file():
+        with closing(sqlite3.connect(database)) as db, db:
+            row = db.execute("""
+                SELECT request_id, sender_scope, operation, receiver_scope, delivered_at, receiver_override, body
+                FROM requests WHERE request_id=? AND receiver_scope=?
+            """, (request_id, path.parent.name)).fetchone()
+            assert row is not None
+            assert db.execute("DELETE FROM requests WHERE request_id=?", (request_id,)).rowcount == 1
+    path.unlink()
+    try:
+        yield
+    finally:
+        if row is not None:
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("""
+                    INSERT INTO requests
+                        (request_id, sender_scope, operation, receiver_scope, delivered_at, receiver_override, body)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, row)
+        path.write_bytes(projection)
+
+
+def corrupt_pending_entry(root, path, body):
+    database = _root(root) / DATABASE
+    if database.is_file():
+        # Preserve the valid compatibility projection so a fallback would
+        # incorrectly pass the read and fail the CLI assertion.
+        with closing(sqlite3.connect(database)) as db, db:
+            assert db.execute("""
+                UPDATE requests SET receiver_override=? WHERE request_id=? AND receiver_scope=?
+            """, (body, path.stem, path.parent.name)).rowcount == 1
+    else:
+        path.write_text(body, encoding="utf-8")
+
+
 def cli(root, registry, action="read", *args, agent="receiver", goal="delivery", ok=True):
     result = subprocess.run([
         sys.executable, "-m", "loopx.cli",
@@ -66,6 +132,104 @@ def read_ids(root):
 
 def ids(page):
     return [row["request_id"] for row in page["items"]]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.collaboration.peers import return_result
+    from loopx.control_plane.turn_driver.codex_context import codex_context_hook
+    from loopx.thread_agent_binding import bind_thread_agent_in_registry
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
+    from tests.control_plane.test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _write_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, root, registry = _write_fixture(tmp_path)
+    config = json.loads(registry.read_bytes())
+    goal, = config["goals"]
+    goal["coordination"]["registered_agents"].append("reviewer")
+    registry.write_text(json.dumps(config))
+    initialize_canonical_source_fixture(root, GOAL_ID, state_path=project / goal["state_file"],
+                                        provider=provider, handoff_mode="hard_lease")
+    session = "inbox-pagination-session"
+    bind_thread_agent_in_registry(registry_path=registry, goal_id=GOAL_ID, agent_id=AGENT_ID,
+                                  host_surface="codex-app", thread_id=session, execute=True)
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review allocation",
+             "context": "Reserve two units.", "constraints": [], "inputs": [],
+             "acceptance": ["Check the reserve"], "return_requirement": "Return verified findings"}
+    incoming = sorted(request(root, registry, GOAL_ID, "reviewer", AGENT_ID, f"incoming-{n}", brief)["request_id"]
+                      for n in range(45))
+    original = request(root, registry, GOAL_ID, AGENT_ID, "reviewer", "outgoing", brief)["request_id"]
+    acknowledge(root, GOAL_ID, "reviewer", original, "adopt", "Review the artifact.", registry=registry)
+    expected_returns = {}
+    for n in range(23):
+        text = f"Finding {n} has verified evidence (证据)."
+        result = return_result(root, GOAL_ID, "reviewer", original, text, registry=registry,
+                               update_id=f"finding-{n}" if n else None)
+        expected_returns[result.get("result_key", "conclusion")] = text
+    if provider == "file":
+        owner = _root(root)
+        snapshot = owner.rename(owner.with_name("sqlite-snapshot"))
+        assert convert(snapshot, owner, "file") == (46, 23)
+        assert not (owner / DATABASE).exists()
+    else:
+        assert (_root(root) / DATABASE).is_file()
+
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("CODEX_THREAD_ID", session)
+    context = tmp_path / "native-context"
+    captures = tmp_path / "captures"
+    context.mkdir(mode=0o700)
+    captures.mkdir()
+    codex_context_hook(str(context), {"session_id": session, "cwd": str(project),
+                                     "hook_event_name": "SessionStart", "source": "startup"})
+    turn = "inbox-pagination-turn"
+    assert _run_cli(registry, root, "todo", "claim", "--goal-id", GOAL_ID,
+                    "--todo-id", TODO_ID, "--agent-id", AGENT_ID, "--claimed-by", AGENT_ID, cwd=project)[0] == 0
+    code, guard = _run_cli(registry, root, "quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
+                           "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", turn,
+                           "--context-delivery", "on", "--codex-context-dir", str(context),
+                           "--decision-output-root", str(captures), cwd=project)
+    assert code == 0 and guard["ok"], (guard.get("reason"), guard.get("error"))
+
+    def read(*arguments, ok=True):
+        return cli(root, registry, "read", "--attention-only", "--codex-context-dir", str(context),
+                   *arguments, agent=AGENT_ID, goal=GOAL_ID, ok=ok)
+
+    first = read()
+    peer = first["peer_returns"]
+    assert len(peer["items"]) == 20 and peer["has_more"]
+    assert peer["next_cursor"] and first["next_cursor"] != peer["next_cursor"]
+    second = read("--cursor", first["next_cursor"])
+    third = read("--cursor", second["next_cursor"])
+    assert [ids(page) for page in (first, second, third)] == [incoming[:20], incoming[20:40], incoming[40:]]
+    assert read_ids(root) == set(incoming)
+    for page in (second, third):
+        assert "peer_returns" not in page.keys(), "the incoming continuation repeats the independent return page"
+
+    assert "cursor" in read("--cursor", first["next_cursor"] + "x", ok=False)["error"]
+    assert "Turn identity" in read("--cursor", peer["next_cursor"], "--turn-instance-id", "different-turn", ok=False)["error"]
+    tail = read("--cursor", peer["next_cursor"])
+    assert not tail["items"] and "unfinished_delegations" not in tail
+    assert len(tail["peer_returns"]["items"]) == 3 and not tail["peer_returns"]["has_more"]
+    tail_items = tail["peer_returns"]["items"]
+    delivered = peer["items"] + tail_items
+    assert {row.get("result_key", "conclusion"): row["text"] for row in delivered} == expected_returns
+    assert all(row["request_id"] == original and "--turn-instance-id" in row["acknowledge_command"]
+               for row in delivered)
+    assert all(row.get("read_token") for row in tail_items)
+    latest = tail_items[-1]
+    result = cli(root, registry, "acknowledge-return", "--request-id", original,
+                 "--result-key", latest["result_key"], "--read-token", latest["read_token"],
+                 "--turn-instance-id", turn, "--disposition", "accepted", agent=AGENT_ID, goal=GOAL_ID)
+    assert result["status"] == "consumed"
+    assert {row["result_key"] for row in read("--cursor", peer["next_cursor"])["peer_returns"]["items"]} == {
+        row["result_key"] for row in tail_items[:-1]
+    }
+
+    unbound = read("--turn-instance-id", "different-turn")
+    assert unbound["peer_returns"]["items"] and "next_cursor" not in unbound["peer_returns"]
+    unbound_next = read("--turn-instance-id", "different-turn", "--cursor", unbound["next_cursor"])
+    assert ids(unbound_next) == incoming[20:40] and "peer_returns" not in unbound_next
 
 
 def test_cli_recovers_later_context_without_concluding_deferred_requests(inbox):
@@ -122,10 +286,9 @@ def test_cli_recovers_later_context_without_concluding_deferred_requests(inbox):
     assert chosen not in ids(cli(root, registry, "read", "--cursor", first["next_cursor"]))
 
     # Neither a removed anchor nor completed earlier rows shifts the continuation.
-    anchor = next((root / ".local/manager-context/entries").glob(f"*/{expected[19]}.json"))
-    anchor.unlink()
-    cli(root, registry, "report", "--request-id", expected[0], "--reply-text", "Still blocked.")
-    resumed = cli(root, registry, "read", "--cursor", first["next_cursor"])
+    with without_pending_entry(root, expected[19]):
+        cli(root, registry, "report", "--request-id", expected[0], "--reply-text", "Still blocked.")
+        resumed = cli(root, registry, "read", "--cursor", first["next_cursor"])
     assert ids(resumed) == expected[21:41]
 
 
@@ -180,25 +343,53 @@ def test_cli_rejects_wrong_scope_and_malformed_cursors_before_receipts(inbox):
     assert read_ids(root) == set(expected[:20])
 
 
-def test_new_arrivals_before_cursor_are_found_by_fresh_scan(inbox):
-    root, registry, seed, _ = inbox
+def test_new_arrivals_before_cursor_are_found_by_fresh_scan(pagination_inbox):
+    root, registry, seed, _ = pagination_inbox
     expected = seed(45)
-    entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[0]}.json"))
-    original = entry.read_bytes()
-    entry.unlink()
-    first = cli(root, registry)
-    assert ids(first) == expected[1:21]
-    entry.write_bytes(original)
+    with without_pending_entry(root, expected[0]):
+        first = cli(root, registry)
+        assert ids(first) == expected[1:21]
     second = cli(root, registry, "read", "--cursor", first["next_cursor"])
     assert ids(second) == expected[21:41]
     assert expected[0] in ids(cli(root, registry))
 
 
-def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page(inbox):
-    root, registry, seed, _ = inbox
+def test_attention_incoming_cursor_reads_live_request_without_repeating_the_agenda(pagination_inbox):
+    root, registry, seed, brief = pagination_inbox
+    expected = seed(21)
+    first = cli(root, registry, "read", "--attention-only")
+    assert ids(first) == expected[:20]
+    assert first["unfinished_delegations"]["incoming_count"] == 21
+    assert first["next_cursor"]
+    assert read_ids(root) == set(expected[:20])
+
+    later_id = expected[-1]
+    acknowledge(root, "delivery", "receiver", later_id, "defer", "Wait for current evidence.")
+    later = cli(root, registry, "read", "--attention-only", "--cursor", first["next_cursor"])
+    assert ids(later) == [later_id]
+    item, = later["items"]
+    assert item["brief"] == brief
+    assert item["recorded_decision"] == "defer"
+    assert item["receiver_followthrough"]
+    assert "unfinished_delegations" not in later
+    assert "Restart without a cursor for a fresh agenda" in later["instruction"]
+    assert read_ids(root) == set(expected)
+
+    # Each fresh opening still reads current agenda coverage.
+    with without_pending_entry(root, later_id):
+        reopened = cli(root, registry, "read", "--attention-only")
+        assert reopened["unfinished_delegations"]["incoming_count"] == 20
+    reopened = cli(root, registry, "read", "--attention-only")
+    assert reopened["unfinished_delegations"]["incoming_count"] == 21
+    normal = cli(root, registry)
+    normal_next = cli(root, registry, "read", "--cursor", normal["next_cursor"])
+    assert normal_next["unfinished_delegations"]["incoming_count"] == 21
+
+
+def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page(pagination_inbox):
+    root, registry, seed, _ = pagination_inbox
     expected = seed(45)
-    entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[25]}.json"))
-    entry.write_text("{damaged")
+    corrupt_pending_entry(root, entry_path(root, expected[25]), "{damaged")
     first = cli(root, registry)
     assert ids(first) == expected[:20] and first["has_more"]
     assert not cli(root, registry, "read", "--cursor", first["next_cursor"], ok=False)["ok"]
@@ -206,10 +397,10 @@ def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page
 
 
 @pytest.mark.parametrize("damage", ["directory", "identity", "schema"])
-def test_unreadable_or_conflicting_entries_fail_without_read_receipts(inbox, damage):
-    root, registry, seed, _ = inbox
+def test_unreadable_or_conflicting_entries_fail_without_read_receipts(pagination_inbox, damage):
+    root, registry, seed, _ = pagination_inbox
     expected = seed(1)
-    entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[0]}.json"))
+    entry = entry_path(root, expected[0])
     if damage == "directory":
         folder = entry.parent
         entry.unlink()
@@ -218,7 +409,7 @@ def test_unreadable_or_conflicting_entries_fail_without_read_receipts(inbox, dam
     else:
         row = json.loads(entry.read_text())
         row["request_id" if damage == "identity" else "schema_version"] = "invalid"
-        entry.write_text(json.dumps(row))
+        corrupt_pending_entry(root, entry, json.dumps(row))
     assert not cli(root, registry, ok=False)["ok"]
     assert read_ids(root) == set()
 

@@ -78,7 +78,7 @@ test('the list has its pages as rows, and search behind a button', async () => {
   await page.locator('.menu-btn').click();
   await settle();
   const list = page.locator('.sidebar');
-  for (const name of ['LoopX 管家', '新对话', '搜索对话', '配置']) {
+  for (const name of ['LoopX 管家', '新建', '搜索对话', '配置']) {
     assert.equal(await list.getByRole('button', { name, exact: true }).isVisible(), true, name);
   }
   // What is not an everyday thing sits behind the settings button: the archive and signing out.

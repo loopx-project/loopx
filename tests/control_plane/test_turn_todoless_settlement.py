@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from hashlib import sha256
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -16,18 +17,20 @@ from loopx.control_plane.todos.active_state_todo_parser import parse_active_stat
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope, turn_envelope_action_signature_document
 from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_result
-from tests.control_plane.host_process_fixture import assert_host_task_context, write_python_host_fixture
+from tests.control_plane.host_process_fixture import (
+    assert_host_capture_readback, assert_host_task_context, write_python_host_fixture,
+)
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, _classification_count, _configure_autonomous_replan_fixture,
     _initialize_git_checkout, _run_cli, _write_fixture,
 )
 
 
-def _fixture(tmp_path, monkeypatch, provider, *, replan=True):
+def _fixture(tmp_path, monkeypatch, provider, *, replan=True, capture_dir=None):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     if replan:
-        _configure_autonomous_replan_fixture(project, runtime, registry, stride_strategy="off")
+        _configure_autonomous_replan_fixture(project, runtime, registry)
     else:
         state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
         state.write_text('---\nstatus: active\nowner_mode: goal\nobjective: "Answer the fixture request."\n---\n\n'
@@ -47,35 +50,72 @@ def _fixture(tmp_path, monkeypatch, provider, *, replan=True):
     assert code == 0, listed
     original = listed["todos"]
     turn = "empty-frontier-planning-turn"
+    capture_args = ("--decision-output-dir", str(capture_dir)) if capture_dir is not None else ()
     code, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn,
-        cwd=project)
+        *capture_args, cwd=project)
     assert code == 0 and guard["decision"] == ("autonomous_replan_required" if replan else "run"), guard
     assert guard.get("selected_todo") is None
     return project, runtime, registry, turn, guard, original
 
 
-def _host(tmp_path, *, observation=True, changed=True, fail_once=False):
+def _host(tmp_path, *, observation=True, changed=True, fail_once=False, stride_decision=None):
     # An explicit local process seam, no model or network. It consumes the
     # actual native prompt and produces an independently validated artifact.
-    source = '''
-import json, pathlib, re, sys
+    stride_json = json.dumps(stride_decision)
+    source = f'''
+import json, os, pathlib, re, sys
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+thread_id = "bound-planning-session"
+prompt = ""
+turn_started = False
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        thread_id = params.get("threadId") or thread_id
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        turn_started = True
+        break
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+if not turn_started:
+    raise SystemExit(0)
 root = pathlib.Path.cwd()
 counter = root / "host-count.txt"
 counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
 (root / "received.txt").write_text(prompt)
-(root / "plan.json").write_text(json.dumps({"inputs": [17, 25]}))
-vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
-    "vision_patch": {"acceptance_summary": "Use the validated plan; retain the future monitor.",
-                     "advancement_policy": "as_needed"},
-    "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan",
+(root / "plan.json").write_text(json.dumps({{"inputs": [17, 25]}}))
+vision = {{"schema_version": "goal_vision_replan_contract_v0", "state": "active",
+    "vision_patch": {{"acceptance_summary": "Use the validated plan; retain the future monitor.",
+                     "advancement_policy": "as_needed"}},
+    "path_delta": {{"schema_version": "goal_path_delta_v0", "outcome": "replan",
         "prior_assumption": "Another unchanged probe might improve the plan.",
         "observed_reality": "The verified plan makes another probe unnecessary.",
         "changed": ["Use the verified plan instead of repeating the probe."],
-        "evidence_refs": ["fixture:validated-plan"]}}
-candidate = {"schema_version": "loopx_turn_result_v0",
+        "evidence_refs": ["fixture:validated-plan"]}}}}
+stride = {stride_json}
+if stride is not None:
+    vision["stride_decision"] = stride
+candidate = {{"schema_version": "loopx_turn_result_v0",
     "turn_key": re.search(r'"turn_key":"([^"]+)"', prompt).group(1),
     "completed_phases": ["host_execute", "typed_result"],
     "result_kind": "replan_required", "classification": "fixture_bound_planning",
@@ -84,16 +124,18 @@ candidate = {"schema_version": "loopx_turn_result_v0",
     "next_action": "Use the verified plan.", "delivery_batch_scale": "single_surface",
     "delivery_outcome": "outcome_progress", "path_delta_mode": "material_replan",
     "agent_vision_json": json.dumps(vision), "vision_unchanged_reason": "",
-    "progress_observation_json": json.dumps({"schema_version": "typed_progress_observation_v0",
+    "progress_observation_json": json.dumps({{"schema_version": "typed_progress_observation_v0",
         "result_class": "advanced", "surface_id": "surface-validated-plan",
         "hypothesis_id": "hypothesis-existing", "probe_kind": "probe-existing",
-        "evidence_ids": ["fixture:validated-plan"]}),
-    "work_evidence": ["artifact:plan.json"], "validation_evidence": ["check:plan-inputs"]}
-pathlib.Path(args[args.index("--output-last-message") + 1]).write_text(json.dumps(candidate))
-print(json.dumps({"type": "thread.started", "thread_id": "bound-planning-session"}), flush=True)
+        "evidence_ids": ["fixture:validated-plan"]}}),
+    "work_evidence": ["artifact:plan.json"], "validation_evidence": ["check:plan-inputs"]}}
+_send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(candidate)}}}}}})
+_send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+for _ in sys.stdin:
+    pass
 '''
     if not observation:
-        source = source.replace('pathlib.Path(args[args.index', 'candidate.pop("progress_observation_json")\npathlib.Path(args[args.index')
+        source = source.replace('_send({"method": "item/completed"', 'candidate.pop("progress_observation_json")\n_send({"method": "item/completed"')
     elif not changed:
         source = source.replace("surface-validated-plan", "surface-existing")
     if fail_once:
@@ -101,9 +143,10 @@ print(json.dumps({"type": "thread.started", "thread_id": "bound-planning-session
 failed = root / "failed-once"
 if not failed.exists():
     failed.touch()
-    print(json.dumps({"type": "thread.started", "thread_id": "bound-planning-session"}), flush=True)
-    print(json.dumps({"type": "error", "error": {"code": "rate_limit_exceeded"}}), flush=True)
-    raise SystemExit(9)
+    _send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "rate_limit_exceeded", "codexErrorInfo": "rateLimitExceeded"}}}})
+    for _ in sys.stdin:
+        pass
+    raise SystemExit(0)
 (root / "plan.json").write_text''')
     return write_python_host_fixture(tmp_path / "fixture-codex", f"#!{sys.executable}\n" + source.lstrip())
 
@@ -128,7 +171,7 @@ def test_bound_todoless_planning_executes_and_settles_once(tmp_path, monkeypatch
     project, runtime, registry, turn, guard, original = _fixture(tmp_path, monkeypatch, provider)
     identity = guard["heartbeat_receipt"]["settlement_identity"]
     assert identity["binding_kind"] == "autonomous_replan"
-    host = _host(tmp_path)
+    host = _host(tmp_path, stride_decision=guard["replan_action_packet"]["stride_control"]["minimal_example"])
     code, result = _run_turn(project, runtime, registry, host, turn=turn)
     assert code == 0 and result["status"] == "committed", json.dumps(result, indent=2)
     [journal_path] = (runtime / "goals" / GOAL_ID / "turns").glob("*.json")
@@ -146,10 +189,26 @@ def test_bound_todoless_planning_executes_and_settles_once(tmp_path, monkeypatch
     # Inspect the actual model input, not only the saved complete fixture.
     request = json.loads(prompt.split("Turn request:\n", 1)[1])
     detail = request["detail_ref"]
-    assert journal["plan"]["detail_ref"] == detail
-    # Recover the original signed source from the reader the Host received,
+    reader = assert_host_capture_readback(detail, journal["plan"]["detail_ref"])
+    if reader is not None:
+        hash_pointer = "/contract_binding/content_hash"
+        identity_pointer = "/interaction_contract/cli_channel/settlement_plan/identity"
+        result_page = subprocess.run([*reader, "--select", hash_pointer, "--select", identity_pointer],
+                                     capture_output=True, check=True, timeout=15)
+        assert len(result_page.stdout) <= 12_000
+        page = json.loads(result_page.stdout)
+        assert page["eof"] and page["sha256"] == detail["captured_decision"]["sha256"]
+        assert json.loads(page["content"])["selections"] == [
+            {"pointer": hash_pointer, "value": request["source_decision_hash"]},
+            {"pointer": identity_pointer, "value": identity},
+        ]
+    # Recover the original signed source from the compatible full reader,
     # without re-entering quota or requiring the model to carry a second copy.
-    captured = subprocess.run(shlex.split(detail["full_decision"]), capture_output=True, check=True)
+    full_reader = (
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", detail["full_decision"]]
+        if os.name == "nt" else shlex.split(detail["full_decision"])
+    )
+    captured = subprocess.run(full_reader, capture_output=True, check=True, timeout=15)
     source = json.loads(captured.stdout)
     assert source == journal["plan"]["work_contract"]
     context = assert_host_task_context(request, source)
@@ -183,9 +242,21 @@ def test_bound_todoless_planning_executes_and_settles_once(tmp_path, monkeypatch
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("captured", [False, True])
 def test_no_todo_requires_the_original_signed_scoped_binding(tmp_path, monkeypatch, provider, captured):
-    _project, runtime, _registry, turn, guard, _original = _fixture(tmp_path, monkeypatch, provider)
-    if captured:
-        guard["replan_read_path"] = str(tmp_path / "original-decision.json")
+    capture_dir = tmp_path / "decision-capture" if captured else None
+    _project, runtime, _registry, turn, guard, _original = _fixture(
+        tmp_path, monkeypatch, provider, capture_dir=capture_dir,
+    )
+    if capture_dir is not None:
+        capture_path = capture_dir / "decision.json"
+        assert guard["replan_read_path"] == str(capture_path)
+        assert json.loads(capture_path.read_bytes()) == guard
+
+    plan = build_loopx_turn_plan(guard, host="codex-cli", execution_mode="isolated-headless")
+    assert plan["route"]["would_invoke_host"] is True
+    assert plan["work_contract"] == guard
+    assert plan["transaction"]["settlement_plan"]["identity"] == guard["heartbeat_receipt"]["settlement_identity"]
+
+    # The historical adapter must preserve the same binding and reject mismatches.
     envelope = build_turn_envelope(guard)
     binding = (lambda value: value["writeback"]["settlement_identity"]) if captured else (
         lambda value: value["writeback"]["settlement_plan"]["identity"])
@@ -265,8 +336,8 @@ def test_unbound_request_does_not_gain_a_planning_binding(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_explicit_retry_keeps_the_bound_planning_session(tmp_path, monkeypatch, provider):
-    project, runtime, registry, turn, _guard, _original = _fixture(tmp_path, monkeypatch, provider)
-    host = _host(tmp_path, fail_once=True)
+    project, runtime, registry, turn, guard, _original = _fixture(tmp_path, monkeypatch, provider)
+    host = _host(tmp_path, fail_once=True, stride_decision=guard["replan_action_packet"]["stride_control"]["minimal_example"])
     code, failed = _run_turn(project, runtime, registry, host, turn=turn)
     assert code == 1 and failed["result_kind"] == "host_failure", failed
     assert (project / "host-count.txt").read_text() == "1"

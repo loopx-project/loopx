@@ -14,8 +14,7 @@ is retained as a superseded discovery and evidence entrypoint.
 An owner promises a draft, receives a deadline correction, and asks for supporting
 material. The manager retains one commitment, prepares authorized material, and
 returns a sourced brief in the original private desktop conversation. The owner
-can inspect, correct, dismiss and pause it. A prepared draft or sent message alone
-does not prove that the personal commitment has been fulfilled.
+can inspect, correct, dismiss and pause it.
 
 The first profile covers one owner, a private local workspace, selected authorized
 bot-visible Lark conversations and an existing or explicitly created private Goal.
@@ -83,6 +82,12 @@ sources invalidate affected pending proposals and remain visible as unavailable
 provenance for existing facts. These are Lark fixtures for A5/A7/A15, not a second
 recovery protocol. For each rollout, distinguish captured, proposed, applied,
 prepared, returned and verified evidence through their actual owners.
+
+When a subscribed Worker's original Turn has started but its completion is
+unconfirmed, the new conversation screen and the Steward show a count of deliveries
+that need review. Open the count and expand a matter in the Steward overview to
+see its source IDs, original links when available, and delivery states. Each page
+shows up to 50 sources, with unconfirmed deliveries for that matter first.
 
 ## Activation, privacy and implementation placement
 

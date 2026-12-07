@@ -21,13 +21,14 @@ MONITOR_ID = "todo_causal_monitor"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("kind,defer,cycle", [
-    ("monitor_changed", False, False), ("todo_done", False, False),
-    ("todo_done", True, False), ("todo_done", False, True),
+@pytest.mark.parametrize("kind,defer,cycle,target_status", [
+    ("monitor_changed", False, False, "open"), ("todo_done", False, False, "open"),
+    ("todo_done", True, False, "open"), ("todo_done", False, True, "open"),
+    ("todo_done", False, False, "blocked"),
 ])
 def test_pending_causal_wait_settles_once_and_releases_independent_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    provider: str, kind: str, defer: bool, cycle: bool,
+    provider: str, kind: str, defer: bool, cycle: bool, target_status: str,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -66,7 +67,7 @@ def test_pending_causal_wait_settles_once_and_releases_independent_work(
     )
     state.write_text(state.read_text() + (
         "\n- [ ] [P2] Observe a dependency change.\n"
-        f"  <!-- loopx:todo todo_id={MONITOR_ID} status=open "
+        f"  <!-- loopx:todo todo_id={MONITOR_ID} status={target_status} "
         f"claimed_by={dependency_owner} {dependency_metadata} -->\n"
     ))
     if cycle:
@@ -152,6 +153,7 @@ def test_pending_causal_wait_settles_once_and_releases_independent_work(
     rc, refresh = cli(*refresh_args, cwd=project)
     assert rc == 0, json.dumps(refresh, indent=2)
     assert refresh["blocked_retry"]["schema_version"] == "quota_blocked_causal_wait_v0"
+    assert refresh["blocked_retry"]["target_todo"]["status"] == target_status
     assert refresh["settlement_progress"]["state"] == "settled"
     assert refresh["settlement_progress"]["closeout_kind"] == "typed_blocked_writeback_no_spend"
     assert [r["step_kind"] for r in refresh["settlement_result"]["receipts"]] == ["validation", "durable_writeback"]

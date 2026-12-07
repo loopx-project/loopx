@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import {spawnSync} from "node:child_process";
+import {createHash} from "node:crypto";
 import test from "node:test";
-import {mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
+import {existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
+import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
+import {peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -41,6 +45,11 @@ function sourceBytes(folder: string): [string, string][] {
   return readdirSync(folder).sort().map(name => [name, readFileSync(join(folder, name)).toString("hex")]);
 }
 
+function deliveredMessage(requestId: string, key: string): JsonObject {
+  return {status: "delivered",
+    message_id: "handoff." + createHash("sha256").update(`["${requestId}", "${key}"]`).digest("hex")};
+}
+
 for (const profile of ["legacy", "exact"] as const) {
   test(`${profile}: Turn observation retains full counts without writing or exposing long source`, async t => {
     const f = fixture(t, profile);
@@ -74,6 +83,100 @@ for (const profile of ["legacy", "exact"] as const) {
     assert.equal((repeated.context as JsonObject).read_complete, false);
   });
 }
+
+test("recording an Inbox read cannot recreate a missing SQLite mailbox", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+
+  await assert.rejects(f.call("receiver_read"),
+    {code: "io_failure", kind: "io_permanent", message: /Peer mailbox database cannot be opened/});
+  assert.deepEqual(readdirSync(mailbox), []);
+  assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1"]);
+});
+
+test("a provisioned Inbox fails when its whole SQLite directory is missing", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  writeFileSync(join(f.base, "peer-mailbox-v1.initialized"), "SQLite peer mailbox initialized\n");
+
+  for (const operation of ["turn_start", "receiver_read"] as const) {
+    await assert.rejects(f.call(operation), {
+      code: "io_failure", kind: "io_permanent", message: /Restore the existing database/,
+    });
+  }
+  assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1.initialized"]);
+});
+
+test("a read-only Inbox restores the committed view after a writer exits with a hot journal", async t => {
+  const f = fixture(t), original = f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const filename = join(mailbox, "messages.sqlite3");
+  const seed = new DatabaseSync(filename);
+  try {
+    seed.exec(`CREATE TABLE requests (request_id TEXT, receiver_scope TEXT, body TEXT,
+                                   receiver_override TEXT, delivered_at TEXT);
+      CREATE TABLE crash_pages (body BLOB);
+      WITH RECURSIVE pages(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM pages WHERE i < 120)
+        INSERT INTO crash_pages SELECT zeroblob(12000) FROM pages;`);
+    seed.prepare("INSERT INTO requests VALUES (?, ?, ?, NULL, NULL)").run(
+      original.request_id, targets.exact, JSON.stringify(original));
+  } finally { seed.close(); }
+
+  const writer = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import {DatabaseSync} from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA cache_size=6; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;");
+    db.exec("UPDATE requests SET body='{}'; UPDATE crash_pages SET body=randomblob(12000);");
+    process.exit(17);
+  `, filename], {encoding: "utf8", timeout: 15_000});
+  assert.equal(writer.status, 17, writer.stderr);
+  const ordinaryReader = new DatabaseSync(filename, {readOnly: true});
+  try {
+    assert.throws(() => ordinaryReader.prepare("PRAGMA user_version").get(), {errcode: 776});
+  } finally { ordinaryReader.close(); }
+
+  const entry = join(f.folder, original.request_id + ".json");
+  const restored = await withPeerMailbox(f.base, false, async () => {
+    assert.throws(() => updatePeerReceiver(entry, {}), /readonly/);
+    return peerMessage(entry);
+  });
+  assert.deepEqual(restored, original);
+  assert.equal(existsSync(filename + "-journal"), false);
+});
+
+test("an inaccessible SQLite journal reports storage recovery for the existing mailbox", async t => {
+  const f = fixture(t), original = f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const filename = join(mailbox, "messages.sqlite3");
+  const seed = new DatabaseSync(filename);
+  try {
+    seed.exec("CREATE TABLE requests (request_id TEXT, receiver_scope TEXT, receiver_override TEXT)");
+    seed.prepare("INSERT INTO requests VALUES (?, ?, NULL)").run(original.request_id, targets.exact);
+  } finally { seed.close(); }
+
+  const journal = filename + "-journal";
+  mkdirSync(journal);
+  const entry = join(f.folder, original.request_id + ".json");
+  const updated = {...original, message: "Inspect the revised artifact."};
+  const record = () => withPeerMailbox(f.base, true, async () => updatePeerReceiver(entry, updated));
+  await assert.rejects(record(), {
+    code: "io_failure", kind: "io_permanent", message: /Check disk space and storage access/,
+  });
+  rmSync(journal, {recursive: true});
+
+  const readback = new DatabaseSync(filename, {readOnly: true});
+  try {
+    const stored = () => readback.prepare("SELECT receiver_override FROM requests WHERE request_id=?")
+      .get(original.request_id)?.receiver_override;
+    assert.equal(stored(), null);
+    await record();
+    assert.equal(stored(), JSON.stringify(updated));
+  } finally { readback.close(); }
+});
 
 test("a later damaged entry cannot block the complete current page", async t => {
   const f = fixture(t);
@@ -237,7 +340,8 @@ test("peer-return transport reads remain pending until a concrete model Turn rec
   const replies = join(f.base, "replies", row.request_id);
   mkdirSync(replies, {recursive: true});
   writeFileSync(join(replies, "conclusion.json"), JSON.stringify({...identity, phase: "conclusion",
-    decision: "adopt", text: "Checked result", created_at: "2026-10-19T00:00:00Z"}));
+    decision: "adopt", text: "Checked result", created_at: "2026-10-19T00:00:00Z",
+    remaining_work: {summary: "Read the final package", resume_when: "The package becomes available"}}));
   const delivery = join(replies, "conclusion.delivery.json");
 
   await assert.rejects(f.call("receiver_read", {turn_instance_id: "bad/turn"}), /work Turn identity is invalid/);
@@ -246,6 +350,9 @@ test("peer-return transport reads remain pending until a concrete model Turn rec
   const transport = JSON.parse(readFileSync(delivery, "utf8"));
   assert.equal(transport.kind, "requester_cli_read");
   assert.equal(transport.model_turn, undefined);
+  const receiverView = (await f.call("pending", {attention_only: true, agent_id: "reviewer"})).result as JsonObject;
+  assert.deepEqual(receiverView.items, []);
+  assert.equal((receiverView.open_request_summaries as JsonObject[])[0].request_id, row.request_id);
   await f.call("receiver_read", {turn_instance_id: "turn-a"});
   const supplied = readFileSync(delivery);
   assert.deepEqual(JSON.parse(supplied.toString()).model_turn,
@@ -278,15 +385,25 @@ for (const profile of ["legacy", "exact"] as const) {
     writeFileSync(join(f.base, "roundtrips", row.request_id + ".json"), JSON.stringify(identity));
     const remaining_work = {summary: "Validate the packaged repair", resume_when: "The isolated package is available"};
     const key = (n: number) => n ? "conclusion-" + String(n).padStart(8, "0") : "conclusion";
+    function confirmDelivery(n: number) {
+      const hash = createHash("sha256").update(`["${row.request_id}", "${key(n)}"]`).digest("hex");
+      writeFileSync(join(replies, key(n) + ".delivery.json"),
+        JSON.stringify({status: "delivered", message_id: "handoff." + hash}));
+    }
     for (let n = 0; n < 4; n++) {
       writeFileSync(join(replies, key(n) + ".json"), JSON.stringify({...identity, phase: "conclusion", decision: "adopt",
         text: "Recorded evidence " + n + "😀".repeat(2000), remaining_work,
         ...(n ? {result_key: key(n), previous_result_key: key(n - 1), update_id: "evidence-" + n} : {})}));
-      writeFileSync(join(replies, key(n) + ".delivery.json"), JSON.stringify({status: "delivered"}));
+      confirmDelivery(n);
     }
     const original = sourceBytes(replies);
     const pending = (await f.call("pending")).result as JsonObject;
     assert.deepEqual((pending.items as JsonObject[])[0].remaining_work, remaining_work);
+    const attention = (await f.call("receiver_read", {attention_only: true})).result as JsonObject;
+    assert.deepEqual(attention.items, []);
+    assert.equal(attention.has_more, false);
+    assert.equal((attention.open_request_summaries as JsonObject[])[0].request_id, row.request_id);
+    assert.equal(readdirSync(f.base).includes("reads"), false);
     const agenda = (await f.call("turn_context")).unfinished_delegations as JsonObject;
     assert.equal(agenda.incoming_count, 1);
     assert.equal((agenda.items as JsonObject[])[0].step, "review_request_work");
@@ -296,7 +413,7 @@ for (const profile of ["legacy", "exact"] as const) {
     const corrupt = JSON.parse(bytes);
     corrupt.previous_result_key = "conclusion";
     writeFileSync(damaged, JSON.stringify(corrupt));
-    const failed = (await f.call("pending")).result as JsonObject;
+    const failed = (await f.call("pending", {attention_only: true})).result as JsonObject;
     assert.equal((failed.items as JsonObject[])[0].inbox_state, "receipt_unavailable");
     const unavailable = (await f.call("turn_context")).unfinished_delegations as JsonObject;
     assert.equal((unavailable.items as JsonObject[])[0].step, "recover_evidence");
@@ -307,7 +424,182 @@ for (const profile of ["legacy", "exact"] as const) {
       text: "The requested package passed validation.", result_key: key(4), previous_result_key: key(3), update_id: "validated"}));
     const queued = (await f.call("turn_context")).unfinished_delegations as JsonObject;
     assert.equal((queued.items as JsonObject[])[0].step, "await_return_delivery");
-    writeFileSync(join(replies, key(4) + ".delivery.json"), JSON.stringify({status: "delivered"}));
+    confirmDelivery(4);
     assert.deepEqual(((await f.call("turn_context")).unfinished_delegations as JsonObject).items, []);
+    for (let n = 2; n <= 22; n++) f.publish(n);
+    const first = (await f.call("pending", {attention_only: true})).result as JsonObject;
+    assert.equal(first.has_more, true);
+    await assert.rejects(f.call("pending", {cursor: first.next_cursor}), /pending request cursor scope mismatch/);
+    const last = (await f.call("pending", {attention_only: true, cursor: first.next_cursor})).result as JsonObject;
+    assert.equal(last.has_more, false);
+    assert.equal((last.items as JsonObject[])[0].request_id, f.row(22).request_id);
   });
 }
+
+test("attention pagination retains a delivered remainder outside the compact agenda", async t => {
+  const f = fixture(t);
+  for (let n = 1; n <= 20; n++) f.publish(n);
+  const row = f.publish(21);
+  const identity = {goal_id: row.goal_id, goal_ref: ref, agent_id: row.agent_id,
+    request_id: row.request_id, source_id: row.source_id};
+  const replies = join(f.base, "replies", row.request_id);
+  for (const folder of [replies, join(f.base, "decisions"), join(f.base, "roundtrips")]) mkdirSync(folder, {recursive: true});
+  writeFileSync(join(f.base, "decisions", row.request_id + ".json"), JSON.stringify({...identity, decision: "adopt"}));
+  writeFileSync(join(f.base, "roundtrips", row.request_id + ".json"), JSON.stringify(identity));
+  const remaining_work = {summary: "Validate the package", resume_when: "The build is ready"};
+  writeFileSync(join(replies, "conclusion.json"), JSON.stringify({...identity, phase: "conclusion",
+    decision: "adopt", text: "Source verification passed.", remaining_work}));
+  writeFileSync(join(replies, "conclusion.delivery.json"), JSON.stringify(deliveredMessage(row.request_id, "conclusion")));
+
+  const first = await f.call("receiver_read", {attention_only: true});
+  const firstPage = first.result as JsonObject, context = first.context as JsonObject;
+  assert.equal((firstPage.items as JsonObject[]).length, 20);
+  assert.equal(((context.unfinished_delegations as JsonObject).items as JsonObject[])
+    .some(item => item.request_id === row.request_id), false);
+  assert.deepEqual(firstPage.open_request_summaries, []);
+  assert.equal(firstPage.has_more, true);
+
+  const last = (await f.call("receiver_read", {attention_only: true, cursor: firstPage.next_cursor})).result as JsonObject;
+  assert.deepEqual(last.items, []);
+  assert.equal(last.has_more, false);
+  assert.equal(last.next_cursor, null);
+  const [summary] = last.open_request_summaries as JsonObject[];
+  assert.equal(summary.request_id, row.request_id);
+  assert.equal(summary.request_revision, 1);
+  assert.equal(summary.step, "review_request_work");
+  assert.deepEqual(summary.remaining_work, remaining_work);
+  assert.equal(JSON.stringify(summary).includes("PRIVATE_LONG_SOURCE"), false);
+  assert.equal(readdirSync(join(f.base, "reads")).includes(row.request_id + ".json"), false);
+  const exact = (await f.call("receiver_read", {request_id: row.request_id})).result as JsonObject;
+  assert.equal((exact.items as JsonObject[])[0].message, row.message);
+});
+
+test("the attention cursor reaches all open sent requests without redelivering a peer result", async t => {
+  const f = fixture(t), operations = join(f.base, "peer-operations", targets.exact);
+  const receiver = join(f.base, "entries", "5ab0deb53efce4b1d0cf830afb67ce662e0e9aff3127e2424a4ce768212b5586");
+  for (const folder of [operations, receiver, join(f.base, "decisions"), join(f.base, "roundtrips")]) {
+    mkdirSync(folder, {recursive: true});
+  }
+  for (let n = 1; n <= 20; n++) f.publish(n);
+  const sent = Array.from({length: 22}, (_, n) => f.row(101 + n, {
+    agent_id: "reviewer", source_kind: "peer", source_agent_id: "worker",
+    brief: {schema_version: "collaboration_brief_v0", purpose: "Independent review",
+      context: "PRIVATE_LONG_SOURCE", constraints: [], inputs: [], acceptance: ["Return findings"], return_requirement: "Reply"},
+  }));
+  for (const row of sent) {
+    writeFileSync(join(receiver, row.request_id + ".json"), JSON.stringify(row));
+    writeFileSync(join(operations, row.request_id + ".json"), JSON.stringify(row));
+  }
+  const {request_id, goal_id, agent_id, source_id} = sent[0];
+  const identity = {request_id, goal_id, agent_id, source_id, goal_ref: ref};
+  writeFileSync(join(f.base, "roundtrips", request_id + ".json"), JSON.stringify(identity));
+  writeFileSync(join(f.base, "decisions", request_id + ".json"), JSON.stringify({...identity, decision: "adopt"}));
+  const replies = join(f.base, "replies", request_id);
+  mkdirSync(replies, {recursive: true});
+  writeFileSync(join(replies, "conclusion.json"), JSON.stringify({...identity, phase: "conclusion",
+    decision: "adopt", text: "Checked result", created_at: "2026-10-19T00:00:00Z"}));
+
+  const open = (await f.call("receiver_read", {attention_only: true, turn_instance_id: "turn-original"})).result as JsonObject;
+  assert.equal((open.items as JsonObject[]).length, 20);
+  assert.deepEqual(open.open_request_summaries, []);
+  assert.ok(open.peer_returns);
+  const originalReceipt = sourceBytes(replies);
+  await assert.rejects(f.call("pending", {cursor: open.next_cursor}), /pending request cursor scope mismatch/);
+  await assert.rejects(f.call("pending", {attention_only: true, cursor: open.next_cursor, agent_id: "other"}),
+    /pending request cursor scope mismatch/);
+
+  const next = await f.call("receiver_read", {attention_only: true, cursor: open.next_cursor, turn_instance_id: "turn-other"});
+  assert.equal(next.outgoing_continuation, true);
+  const second = next.result as JsonObject;
+  assert.equal(second.unavailable_count, 0);
+  assert.equal((second.open_request_summaries as JsonObject[]).length, 20);
+  assert.equal((second.open_request_summaries as JsonObject[])[0].step, "consume_peer_result");
+  assert.deepEqual(second.items, []);
+  assert.equal(second.peer_returns, undefined);
+  writeFileSync(join(operations, "f".repeat(64) + ".json"), "{malformed");
+  const last = (await f.call("receiver_read", {attention_only: true, cursor: second.next_cursor})).result as JsonObject;
+  assert.equal(last.has_more, false);
+  assert.equal(last.next_cursor, null);
+  assert.equal(last.unavailable_count, 1);
+  assert.equal(last.peer_returns, undefined);
+  const summaries = [...second.open_request_summaries as JsonObject[], ...last.open_request_summaries as JsonObject[]];
+  assert.deepEqual(summaries.map(row => row.request_id), sent.map(row => row.request_id));
+  assert.ok(summaries.every(row => row.direction === "outgoing" && row.request_revision === 1));
+  assert.doesNotMatch(JSON.stringify(summaries), /PRIVATE_LONG_SOURCE|Checked result/);
+  assert.deepEqual(sourceBytes(replies), originalReceipt);
+});
+test("terminal attention page reports unreadable sent requests even without a continuation", async t => {
+  const f = fixture(t);
+  const operations = join(f.base, "peer-operations", targets.exact);
+  mkdirSync(operations, {recursive: true});
+  const request = f.row(101, {agent_id: "reviewer", source_kind: "peer", source_agent_id: "worker"});
+  writeFileSync(join(operations, request.request_id + ".json"), JSON.stringify(request));
+  const before = sourceBytes(operations);
+
+  const ordinary = (await f.call("pending")).result as JsonObject;
+  assert.equal(ordinary.unavailable_count, undefined);
+  const attention = (await f.call("pending", {attention_only: true})).result as JsonObject;
+  assert.deepEqual(attention.items, []);
+  assert.deepEqual(attention.open_request_summaries, []);
+  assert.equal(attention.next_cursor, null);
+  assert.equal(attention.unavailable_count, 1);
+  assert.deepEqual(sourceBytes(operations), before);
+});
+
+test("reconciliation ages use the first open instant and preserve a backward or missing clock", async t => {
+  const f = fixture(t);
+  const row = f.publish(1);
+  const folder = join(f.base, "replies", row.request_id);
+  mkdirSync(folder, {recursive: true});
+  writeFileSync(join(folder, "conclusion.json"), JSON.stringify({...row, phase: "conclusion"}));
+  const path = join(folder, "conclusion.delivery.json");
+  const start = "2026-10-19T00:00:00.000001Z";
+  writeFileSync(path, JSON.stringify({status: "explicit_unverified", unverified_since: start}));
+  for (const [clock, age, due] of [
+    ["00:00:00.000000", null, null], ["00:01:00.000000", 59, false], ["00:01:00.000001", 60, true],
+  ] as const) {
+    const report = await f.call("reconciliation", {offset: 0, limit: 1, escalate_after_seconds: 60,
+      observed_at: "2026-10-19T" + clock + "Z"});
+    const [item] = report.rows as JsonObject[];
+    assert.equal(item.age_seconds, age);
+    assert.equal(item.escalation_due, due);
+    assert.equal(item.unverified_since, start);
+  }
+  for (const corrupt of [{}, {status: {nested: "unsafe"}}, {status: "delivered", goal_ref: {goal_id: "other"}},
+    {status: "verification_required", attempt: {message_ref: "untrusted"}}]) {
+    writeFileSync(path, JSON.stringify(corrupt));
+    const report = await f.call("reconciliation", {offset: 0, limit: 1});
+    const [item] = report.rows as JsonObject[];
+    assert.equal(item.mode, "manual");
+    assert.equal(item.reason, "delivery_state_unreadable");
+    assert.equal(item.age_seconds, null);
+    assert.equal(item.attempt_evidence, null);
+  }
+});
+
+test("reconciliation includes historical admissions with unknown dispatch and age", async t => {
+  const f = fixture(t);
+  const paths: string[] = [];
+  for (const [index, fields] of [[1, {}], [2, {dispatch_started: false}]] as const) {
+    const row = f.publish(index);
+    const folder = join(f.base, "replies", row.request_id);
+    mkdirSync(folder, {recursive: true});
+    writeFileSync(join(folder, "conclusion.json"), JSON.stringify({...row, phase: "conclusion"}));
+    const path = join(folder, "conclusion.delivery.json");
+    writeFileSync(path, JSON.stringify({status: "admitted", goal_ref: ref, admission: {token: "retained", ...fields}}));
+    paths.push(path);
+  }
+  const before = paths.map(path => readFileSync(path));
+  const report = await f.call("reconciliation", {offset: 0, limit: 2, escalate_after_seconds: 60});
+  assert.equal(report.scan_complete, true);
+  assert.equal(report.open_count, 1);
+  assert.equal(report.unknown_age_count, 1);
+  const [item] = report.rows as JsonObject[];
+  assert.equal((report.rows as JsonObject[]).length, 1);
+  assert.equal(item.request_id, f.row(1).request_id);
+  assert.equal(item.mode, "automatic_check");
+  assert.equal(item.unverified_since, null);
+  assert.equal(item.age_seconds, null);
+  assert.equal(item.escalation_due, null);
+  assert.deepEqual(paths.map(path => readFileSync(path)), before);
+});

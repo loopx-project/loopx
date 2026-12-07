@@ -375,6 +375,13 @@ whose capabilities are known when the automation is installed.
 - use `user_gate` only for an exact authority boundary such as approval to merge
   an aggregate branch into `main`, release, launch a benchmark, or perform a
   protected action;
+- when evidence shows an action requires the owner, reuse or file its scoped
+  gate in the same turn via `todo_write_hint`. Ask for the concrete action and
+  state how success is checked. If the current Todo also contains runnable
+  work, give the blocked action its own Todo and link the gate to that ID.
+  Before yielding, reuse a runnable independent Todo or check the Goal's
+  acceptance for a useful independent successor to record. Settle any bound
+  Turn and recheck admission to continue;
 - when work is blocked without a valid successor, keep the todo with the current
   peer and write a concrete blocker rather than inventing a hierarchy route.
 
@@ -426,6 +433,20 @@ rather than hand-editing the automation body.
 and `within_budget`; generator diagnostics and duplicate commands stay out of
 the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
+The recurring Codex App JSON loader can reuse standing instructions in the same
+native session and workspace. A successful shell hook supplies a private
+transcript cursor. At the next wake the loader checks the bounded native tool
+output following that cursor for the complete packet and matching body digest.
+After a workspace move, a fresh wake can establish presentation when the native
+root Turn records confirm its current workspace. A missing or conflicting
+Turn record keeps the full body. General context replay retains its own
+workspace checks.
+A wrapper that returns only the exit code leaves the next wake in full.
+A verified repeat carries the current scope, caller rules and admission commands.
+A changed body, unavailable evidence, session start, interruption or compaction
+restores the full instructions. Markdown always shows the full body. The
+receipt covers presentation and grants no execution or settlement authority.
+
 `upgrade-plan --format json` also carries that richer budget summary inside
 each generated prompt, so local default-promotion checks can flag prompt bloat
 without parsing prose or relying on a chat thread.
@@ -452,16 +473,19 @@ loopx-canary heartbeat-prompt \
 
 ### Opt-in native context delivery
 
-`--context-delivery {off,on}` defaults to `on` for supported native Codex App/SSH and benchmark heartbeat entries; save the machine setting as off or pass `--context-delivery off` to disable. An explicitly saved off is preserved. Other hosts and ordinary CLI keep full delivery. It reuses
-existing scheduler-owned host declarations and the benchmark worker's explicit
-execution settings; it does not guess a host from process names or ambient native
-session variables. These declared run modes can activate it:
+`--context-delivery {off,on}` defaults to `on` for supported native Codex
+App/SSH and benchmark heartbeat entries. Save the machine setting as off or
+pass `--context-delivery off` to disable. Other hosts and ordinary CLI keep
+full delivery unless explicitly enabled for a supported host. Activation uses
+the scheduler-owned host declarations and the benchmark worker's explicit
+execution settings. These declared run modes can activate it:
 
 | Supported entry | Existing host declaration |
 | --- | --- |
 | Codex App heartbeat, same-session resume and recovery | `--codex-app`, equivalently `--runtime-profile codex_app_heartbeat` (or its complete explicit host tuple) |
 | Interactive Codex App SSH Goal | `--runtime-profile codex_app_ssh_goal`; retains native `--begin-turn` and visible-Goal settlement |
 | Codex benchmark heartbeat worker | Existing `generic_cli` profile plus the worker-owned `LOOPX_EXECUTION_MODE=heartbeat` and `LOOPX_CONTEXT_DELIVERY=on` declarations; its execution owner rejects other modes |
+| Antigravity App heartbeat | `--antigravity_app --context-delivery on` with the current explicit Turn identity. The session uses captured files without lifecycle hooks. |
 
 `--codex-app` is a shortcut for a complete runtime profile. `--host-surface` alone
 is only one field. With `on`, missing, incomplete, contradictory or unsupported
@@ -477,6 +501,23 @@ use the explicit original capture reference. If preparation fails before that
 can be established, or invalidation also fails, the CLI reports
 `quota_decision_transport_failed` with the saved decision and receipt. Do not
 rerun admission to recover a presentation failure.
+
+For an Antigravity App Goal, generate the ordinary thin heartbeat with
+`--antigravity_app --turn-instance-id <TURN_ID> --context-delivery on` and run its
+`quota should-run` command. An explicitly selected nested project with its own
+`.loopx/registry.json` uses that project's route, even inside another Git checkout.
+Use the same private capture root across Turns.
+LoopX defaults to the runtime's `context-delivery` directory. Use the returned
+navigation's `quota context-read` commands for the current capture and any exact
+baseline. The file Delta includes the corresponding paths and SHA-256 digests.
+The opt-in Antigravity route defaults to 10,000 bytes per serialized reader
+page so the host can deliver the JSON and cursor together. Follow `next_command`
+through EOF. When a tool cuts a page short, read that range again from the same
+capture with a smaller reader limit.
+A different or missing `ANTIGRAVITY_CONVERSATION_ID` or an unavailable baseline
+returns the current full view. A file baseline does not establish retained
+model input or authorize work. Pass `--context-delivery off` to return to full
+delivery.
 
 If the compact recovery reference cannot be written, a bounded failure reply can
 carry only the saved capture path and SHA-256. Use `quota context-read` with that
@@ -548,8 +589,8 @@ native blocked/resume rules; it does not become a hosted heartbeat.
 
 Generate the normal bootstrap with `heartbeat-prompt --thin --codex-app
 --bootstrap`, its existing Goal/Agent/registry arguments, and
-`--context-delivery on`; optionally add `--turn-envelope` or explicit private paths. The loader preserves
-these options without freezing a Turn ID. Each wake loads current instructions
+`--context-delivery on` and explicit private paths when needed. The loader
+preserves these options and binds a fresh Turn ID on each wake. Each wake loads current instructions
 and binds the existing `LOOPX_TURN` before its generated guard. Selection keeps
 the same transport. An unset wake identity fails in the shell before admission.
 
@@ -689,8 +730,10 @@ retain its identity, and read back its prompt/status. Otherwise call it only whe
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args`; current payloads use
 `quota scheduler-ack-current` so LoopX re-reads the latest hint and owns the
-progression/reset state. The ACK settles that RRULE; an immediate final guard
-may verify the same target but must not be treated as another elapsed poll.
+progression/reset state. The ACK settles that RRULE. Its
+`post_ack_contract.owner=host` scopes the wait to the next scheduling decision.
+Follow the original Turn contract for work and settlement still due. An immediate
+final guard may verify the same target without advancing the poll clock.
 Attempt the host update at most once per hint and
 turn. If it fails or times out, do not retry or ACK; run
 `scheduler_hint.app_automation.failure_hint.cli_args` once to persist the failed
@@ -707,7 +750,7 @@ If `automation_update` is unavailable in the session and
 `fallback_hint.cli_args` (`loopx-apply-rrule`) once instead. The fallback
 requires the projected registered `--agent-id`; there is no implicit Agent
 default. It backs up
-`codex-dev.db`, syncs the automation TOML and SQLite row, and runs the bound
+the selected database (`codex.db`, or `codex-dev.db` on legacy installs), syncs the automation TOML and SQLite row, and runs the bound
 ACK; direct SQLite edits bypass the app API, so this is a bounded fallback and
 never the routine path. The bridge reuses the provided parent Turn for its
 internal `quota should-run` query. That same-Turn replay preserves the committed

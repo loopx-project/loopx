@@ -1,19 +1,32 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 from ...control_plane.digest_envelope import sha256_envelope
+from ...control_plane.runtime.decision_freshness import (
+    DECISION_EVENT_KINDS as _ALLOWED_DECISION_KINDS,
+    DECISION_FRESHNESS_STATES as _ALLOWED_FRESHNESS_STATES,
+    DECISION_FRESHNESS_WARNING_ITEM_LIMIT,
+)
 from ...control_plane.runtime.public_safety import public_safe_compact_text
 from ..context_providers.base import ContextProvider
+from .catalog_entry import (
+    AGENT_TURN_RECALL_SCHEMA_VERSION as AGENT_TURN_RECALL_SCHEMA_VERSION,
+    AGENT_TURN_RECALL_SURFACE_ID as AGENT_TURN_RECALL_SURFACE_ID,
+)
 
 
 AGENT_TURN_SITUATION_SCHEMA_VERSION = "agent_turn_situation_v0"
 AGENT_TURN_RECALL_CONTEXT_SCHEMA_VERSION = "agent_turn_recall_context_v0"
-AGENT_TURN_RECALL_SCHEMA_VERSION = "agent_turn_recall_v0"
-AGENT_TURN_RECALL_SURFACE_ID = "agent_workflow.turn_admission"
 MAX_RECENT_OUTCOMES = 3
+MAX_FRESHNESS_ITEMS = DECISION_FRESHNESS_WARNING_ITEM_LIMIT
+_FRESHNESS_TEXT_LIMIT = 320
+_FRESHNESS_TAG_LIMIT = 80
+_FRESHNESS_NUMBER_LIMIT = 1_000_000
 
 
 def _compact(value: object, *, limit: int) -> str | None:
@@ -84,6 +97,112 @@ def _selected_todo(quota_decision: Mapping[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _freshness_number(value: object) -> int | float | None:
+    """Accept only a small, real number; reject bools, strings and outliers.
+
+    `age_days` and the counts are projected into a prompt under a byte budget,
+    so an arbitrary caller value (10**5000, 1e308) must not be forwarded.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or abs(value) > _FRESHNESS_NUMBER_LIMIT:
+            return None
+        return value
+    if abs(value) > _FRESHNESS_NUMBER_LIMIT:
+        return None
+    return value
+
+
+def _freshness_count(value: object) -> int | None:
+    number = _freshness_number(value)
+    if number is None or isinstance(number, float) and not number.is_integer():
+        return None
+    return int(number)
+
+
+def _freshness_timestamp(value: object) -> str | None:
+    text = _compact(value, limit=_FRESHNESS_TAG_LIMIT)
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def _freshness_tag(value: object, allowed: tuple[str, ...]) -> str | None:
+    text = _compact(value, limit=_FRESHNESS_TAG_LIMIT)
+    return text if text in allowed else None
+
+
+def _freshness_detail(quota_decision: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Carry the stale-decision detail into the agent's turn situation.
+
+    `conflict_state` collapses the whole freshness warning into one boolean, so
+    an agent that is blocked from recall cannot tell which decision went stale,
+    how old it is, or what to rebase. A human reading `loopx status` sees those
+    items; the agent driving the turn needs the same facts to act on the block.
+
+    The warning is caller-supplied JSON (`--quota-decision-json` accepts a file
+    or stdin), and this projection is injected into the model prompt, so every
+    field is validated and bounded here rather than copied through.
+    """
+    warning = _mapping(quota_decision.get("decision_freshness_warning"))
+    if not warning:
+        return None
+    items: list[dict[str, Any]] = []
+    raw_items = warning.get("items")
+    if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+        for raw_item in raw_items:
+            compact = _freshness_item(raw_item)
+            if compact:
+                items.append(compact)
+            if len(items) >= MAX_FRESHNESS_ITEMS:
+                break
+    detail: dict[str, Any] = {}
+    rebase_required_count = _freshness_count(warning.get("rebase_required_count"))
+    if rebase_required_count is not None:
+        detail["rebase_required_count"] = rebase_required_count
+    window_days = _freshness_count(warning.get("window_days"))
+    if window_days is not None:
+        detail["window_days"] = window_days
+    message = _compact(warning.get("message"), limit=_FRESHNESS_TEXT_LIMIT)
+    if message:
+        detail["message"] = message
+    if items:
+        detail["items"] = items
+    return detail or None
+
+
+def _freshness_item(raw_item: object) -> dict[str, Any]:
+    item = _mapping(raw_item)
+    if not item:
+        return {}
+    compact: dict[str, Any] = {}
+    decision_kind = _freshness_tag(item.get("decision_kind"), _ALLOWED_DECISION_KINDS)
+    if decision_kind:
+        compact["decision_kind"] = decision_kind
+    freshness_state = _freshness_tag(
+        item.get("freshness_state"), _ALLOWED_FRESHNESS_STATES
+    )
+    if freshness_state:
+        compact["freshness_state"] = freshness_state
+    decision_at = _freshness_timestamp(item.get("decision_at"))
+    if decision_at:
+        compact["decision_at"] = decision_at
+    age_days = _freshness_number(item.get("age_days"))
+    if age_days is not None:
+        compact["age_days"] = age_days
+    newer_event_count = _freshness_count(item.get("newer_event_count_7d"))
+    if newer_event_count is not None:
+        compact["newer_event_count_7d"] = newer_event_count
+    reason = _compact(item.get("reason"), limit=_FRESHNESS_TEXT_LIMIT)
+    if reason:
+        compact["reason"] = reason
+    return compact
+
+
 def build_agent_turn_situation(
     quota_decision: Mapping[str, Any],
     *,
@@ -127,14 +246,21 @@ def build_agent_turn_situation(
         "status_health_ok": status_health_ok,
         "user_prompt_included": False,
     }
+    freshness_detail = _freshness_detail(quota_decision)
+    if freshness_detail is not None:
+        situation["freshness_detail"] = freshness_detail
     if user_ref:
         situation["user_ref"] = str(user_ref).strip()
     if session_ref:
         situation["session_ref"] = str(session_ref).strip()
+    # `freshness_detail` carries wall-clock fields (`age_days`, `decision_at`),
+    # so it must not enter the fingerprint: a blocked turn would otherwise get a
+    # new recall id every few minutes and never deduplicate. The block itself is
+    # already part of the fingerprint through `conflict_state`.
     fingerprint_input = {
         key: value
         for key, value in situation.items()
-        if key not in {"turn_instance_id"}
+        if key not in {"turn_instance_id", "freshness_detail"}
     }
     situation["situation_fingerprint"] = _canonical_hash(fingerprint_input)
     situation["turn_recall_id"] = _canonical_hash(

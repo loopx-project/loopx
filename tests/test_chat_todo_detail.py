@@ -252,6 +252,73 @@ def test_exact_task_cli_http_preserve_full_current_and_retained_request(tmp_path
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_explicit_task_read_with_conflicting_defaults(tmp_path, monkeypatch, capsys, provider):
+    from loopx import paths
+    from loopx.cli import main
+    from tests.control_plane.canonical_authority_fixture import (
+        isolate_sqlite_runtime,
+        promoted_create_fixture,
+    )
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    defaults = (tmp_path / "current", tmp_path / "legacy")
+    for root in defaults:
+        root.mkdir()
+        (root / "machine.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", defaults[0])
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", defaults[1])
+
+    registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider)
+    registration = json.loads(registry.read_text(encoding="utf-8"))
+    del registration["common_runtime_root"]
+    registry.write_text(json.dumps(registration), encoding="utf-8")
+    initial_state = state.read_bytes()
+
+    def cli(*args, explicit=True):
+        override = ["--runtime-root", str(runtime)] if explicit else []
+        code = main(["--registry", str(registry), *override, "--format", "json",
+                     "todo", *args, "--goal-id", "goal-a"])
+        return code, json.loads(capsys.readouterr().out)
+
+    body = "[P1] Read the committed task when both machine roots contain state."
+    code, created = cli("add", "--role", "agent", "--text", body)
+    assert code == 0 and created["ok"], created
+    todo_id = created["todo_id"]
+    assert created["projection_delivery"] == "pending"
+    assert created["projection_outbox"]["retry_business_mutation"] is False
+    canonical = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
+
+    code, refused = cli("list", "--todo-id", todo_id, explicit=False)
+    assert code == 1 and not refused["ok"]
+    assert "Both default LoopX runtime roots contain state" in refused["error"]
+
+    code, listed = cli("list", "--todo-id", todo_id)
+    assert code == 0 and listed["todo"]["text"] == body, listed
+    assert listed["authority_read"]["provider_revision"] == canonical["provider_revision"]
+
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.registry_path, server.runtime_root_override, server.verbose = registry, str(runtime), False
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        url = (f"http://127.0.0.1:{server.server_port}/api/chat/todo/detail"
+               f"?goal_id=goal-a&todo_id={todo_id}")
+        try:
+            with urlopen(url, timeout=30) as response:
+                detail = json.load(response)
+            assert detail["todo_id"] == todo_id and detail["text"] == body
+            assert detail["review_basis"]["provider_revision"] == canonical["provider_revision"]
+        finally:
+            server.shutdown()
+            worker.join()
+
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == canonical
+    assert state.read_bytes() == initial_state
+    for root in defaults:
+        assert list(root.iterdir()) == [root / "machine.json"]
+        assert (root / "machine.json").read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_source_bound_requirements_use_real_canonical_writer(tmp_path, monkeypatch, provider):
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
     from canonical_authority_fixture import promoted_create_fixture, isolate_sqlite_runtime
@@ -315,6 +382,66 @@ def test_source_bound_requirements_use_real_canonical_writer(tmp_path, monkeypat
 
         with urlopen(f"{base}?goal_id=reading-goal&todo_id={todo_id}") as response:
             assert json.load(response)["text"] == updated_text
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
+
+
+def test_task_detail_exposes_continuous_monitor_schedule_fields(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
+    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project = tmp_path / "project"
+    registry = project / ".loopx" / "registry.json"
+    registry.parent.mkdir(parents=True)
+    runtime = project / ".loopx" / "runtime"
+    runtime.mkdir(parents=True)
+    goal = {"id": "mon-goal", "repo": str(project), "state_file": "state.md",
+            "coordination": {"registered_agents": ["steward"]}}
+    registry.write_text(json.dumps({"common_runtime_root": ".loopx/runtime", "goals": [goal]}))
+    state = runtime / "state.md"
+    state.write_text("# Monitor Goal\n\n## Agent Todo\n\n## Completed Work Archive\n")
+    records = [{
+        "schema_version": "todo_item_v0",
+        "todo_id": "todo_mon_1",
+        "index": 1,
+        "role": "agent",
+        "status": "open",
+        "done": False,
+        "archive_state": "active",
+        "text": "Watch PR queue",
+        "source_section": "Agent Todo",
+        "claimed_by": "steward",
+        "task_class": "continuous_monitor",
+        "target_key": "steward-gpt-mergeable-pr-monitor",
+        "cadence": "6h",
+        "next_due_at": "2026-12-05T06:00:00Z",
+        "last_checked_at": "2026-12-05T00:00:00Z",
+        "watch_only": True,
+    }]
+    initialize_canonical_authority(
+        runtime, "mon-goal",
+        build_todo_runtime_shadow_projection(goal_id="mon-goal", todos=records, handoff_mode="soft_claim"),
+        state_path=state, provider="sqlite",
+    )
+    state.unlink()
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path, server.runtime_root_override, server.verbose = registry, str(runtime), False
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/chat/todo/detail?goal_id=mon-goal&todo_id=todo_mon_1"
+        with urlopen(url, timeout=30) as response:
+            detail = json.load(response)
+        assert detail["task_class"] == "continuous_monitor"
+        assert detail["target_key"] == "steward-gpt-mergeable-pr-monitor"
+        assert detail["cadence"] == "6h"
+        assert detail["next_due_at"] == "2026-12-05T06:00:00Z"
+        assert detail["last_checked_at"] == "2026-12-05T00:00:00Z"
+        assert detail["watch_only"] is True
     finally:
         server.shutdown()
         server.server_close()

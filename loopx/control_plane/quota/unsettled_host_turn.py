@@ -20,6 +20,7 @@ from ...rollout_event_log import RolloutAppendPreconditionChanged
 from ..effect_runtime import (
     EffectRuntimeRejected,
     EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..scheduler.arbitration import SchedulerArbitration
@@ -119,8 +120,7 @@ def restore_receipt_bound_todo_source(
     """Complete a display snapshot from the original binding's provider reader.
 
     Display lane caps cannot decide whether a committed Todo still exists.
-    This only transports provider facts to the existing decision owner; it
-    neither changes lifecycle nor substitutes a new settlement binding.
+    This only transports provider facts to the existing decision owner.
     """
     from ..todos.quota_summary import select_planning_inventory_source_items
 
@@ -130,10 +130,10 @@ def restore_receipt_bound_todo_source(
         # owner still validates the original source identity and timestamps.
         from ..todos.list_readback import list_goal_todos
 
-        source = list_goal_todos(
+        goal_todos = list_goal_todos(
             registry_path=registry_path, runtime_root_arg=str(runtime_root), goal_id=goal_id,
         )
-        todo_fields = {key: source[key] for key in ("user_todos", "agent_todos")}
+        todo_fields = {key: goal_todos[key] for key in ("user_todos", "agent_todos")}
         queue = payload.get("attention_queue") or {}
         return {**payload, "attention_queue": {**queue, "items": [
             {**row, **todo_fields,
@@ -177,6 +177,7 @@ def _prior_closeout_preflight(
     registry_path: Path | None = None,
     goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None,
+    inspect_current_execution_loss: bool = False,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any], dict[str, Any]] | None:
     """Ask the typed owner which prior Turn must still be closed out.
 
@@ -200,8 +201,36 @@ def _prior_closeout_preflight(
             current_turn_instance_id=current_turn_instance_id,
             goal_ref=goal_ref,
             owner_action_id=owner_action_id,
+            inspect_current_execution_loss=inspect_current_execution_loss,
             source_admission=source_admission,
         )
+
+
+def owed_host_turn_recovery(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    goal_ref: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return the recovery the agent's newest unsettled Turn still owes, or None.
+
+    This asks the same read-only, two-stage owner that `quota should-run`
+    consults (closeout preflight, then the typed reducer over the bound Todo
+    facts) without excluding a current Turn. A Turn still in progress is
+    named, while a monitor-poll or lifecycle closeout the reducer accepts is not.
+    """
+    with effect_runtime_request_scope():
+        verdict = _unsettled_host_turn_recovery(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            current_turn_instance_id=None,
+            goal_ref=goal_ref,
+        )
+    return None if verdict is None else dict(verdict["recovery"])
 
 
 def _read_prior_closeout_preflight(
@@ -214,6 +243,7 @@ def _read_prior_closeout_preflight(
     owner_action_id: str | None,
     source_admission: Mapping[str, Any] | None,
     borrow_source_admission: bool = False,
+    inspect_current_execution_loss: bool = False,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any], dict[str, Any]] | None:
     try:
         request_runtime_root = (
@@ -229,6 +259,7 @@ def _read_prior_closeout_preflight(
                 "goal_id": goal_id,
                 "agent_id": agent_id,
                 "exclude_turn_instance_id": current_turn_instance_id,
+                **({"inspect_current_execution_loss": True} if inspect_current_execution_loss else {}),
                 "owner_action_id": owner_action_id,
                 **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
                 **({"source_admission": dict(source_admission)} if source_admission is not None else {}),
@@ -299,33 +330,36 @@ def recovery_admission_append_precondition(
 
     # The append owns the rollout lock. Acquire any source-lifetime locks
     # first, as quota settlement does, and reuse those locks for the read.
-    with quota_accounting_admission(
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-        goal_id=goal_id,
-        goal_ref=goal_ref,
-        operation="recovery_admission_append",
-        lock_legacy_index=False,
-    ) as source_admission:
-        def check() -> None:
-            goal = load_goal_from_registry(registry_path, goal_id)
-            if goal is None or goal_is_stopped(goal):
-                raise RolloutAppendPreconditionChanged("The Goal is unavailable or stopped before recovery admission.")
-            current = _read_prior_closeout_preflight(
-                runtime_root=runtime_root,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                current_turn_instance_id=turn_instance_id,
-                goal_ref=goal_ref,
-                owner_action_id=goal_owner_resume_id(goal),
-                source_admission=source_admission,
-                borrow_source_admission=source_admission is not None,
-            )
-            if (current is None or current[3]["checkpoint"] != recovery["admission_checkpoint"]
-                    or current[3]["count"] != recovery["admissions_without_progress"]):
-                raise RolloutAppendPreconditionChanged("The recovery admission basis changed before append.")
+    with effect_runtime_request_scope():
+        with quota_accounting_admission(
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            goal_id=goal_id,
+            goal_ref=goal_ref,
+            operation="recovery_admission_append",
+            lock_legacy_index=False,
+        ) as source_admission:
+            def check() -> None:
+                goal = load_goal_from_registry(registry_path, goal_id)
+                if goal is None or goal_is_stopped(goal):
+                    raise RolloutAppendPreconditionChanged("The Goal is unavailable or stopped before recovery admission.")
+                current = _read_prior_closeout_preflight(
+                    runtime_root=runtime_root,
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                    current_turn_instance_id=turn_instance_id,
+                    goal_ref=goal_ref,
+                    owner_action_id=goal_owner_resume_id(goal),
+                    source_admission=source_admission,
+                    borrow_source_admission=source_admission is not None,
+                    inspect_current_execution_loss=(recovery.get("repair") == "execution_loss_closeout"
+                        and recovery.get("prior_turn_instance_id") == turn_instance_id),
+                )
+                if (current is None or current[3]["checkpoint"] != recovery["admission_checkpoint"]
+                        or current[3]["count"] != recovery["admissions_without_progress"]):
+                    raise RolloutAppendPreconditionChanged("The recovery admission basis changed before append.")
 
-        yield check
+            yield check
 
 
 def _unsettled_host_turn_recovery(
@@ -337,8 +371,9 @@ def _unsettled_host_turn_recovery(
     current_turn_instance_id: str | None,
     goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None,
+    inspect_current_execution_loss: bool = False,
 ) -> dict[str, Any] | None:
-    if not agent_id or not current_turn_instance_id:
+    if not agent_id:
         return None
     preflight = _prior_closeout_preflight(
         runtime_root=runtime_root,
@@ -348,6 +383,7 @@ def _unsettled_host_turn_recovery(
         registry_path=registry_path,
         goal_ref=goal_ref,
         owner_action_id=owner_action_id,
+        inspect_current_execution_loss=inspect_current_execution_loss,
     )
     if preflight is None:
         return None
@@ -417,33 +453,38 @@ def apply_unsettled_host_turn_recovery_if_required(
     ),
     goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None,
+    inspect_current_execution_loss: bool = False,
 ) -> bool:
     """Preempt ordinary selection when the preceding host Turn lacks closeout."""
 
     if quota_item_is_paused(payload):
         return False
 
-    verdict = _unsettled_host_turn_recovery(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        current_turn_instance_id=current_turn_instance_id,
-        goal_ref=goal_ref,
-        owner_action_id=owner_action_id,
-    )
-    if verdict is None:
-        return False
-    arbitration = _apply_recovery_projection(
-        payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
-        current_turn_instance_id=current_turn_instance_id, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context,
-    )
-    if verdict["recovery"].get("state") == "attention_required":
+    with effect_runtime_request_scope():
+        verdict = _unsettled_host_turn_recovery(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            current_turn_instance_id=current_turn_instance_id,
+            goal_ref=goal_ref,
+            owner_action_id=owner_action_id,
+            inspect_current_execution_loss=inspect_current_execution_loss,
+        )
+        if verdict is None:
+            return False
+        arbitration = _apply_recovery_projection(
+            payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
+            current_turn_instance_id=current_turn_instance_id, available_capabilities=available_capabilities,
+            scheduler_execution_context=scheduler_execution_context,
+        )
+        # Refresh scheduler_hint for both recovery_required and attention_required so
+        # an earlier wait or terminal stop hint never overrides recovery arbitration.
         payload["scheduler_hint"] = project_scheduler_hint(payload, arbitration=arbitration)
-    return True
+        return True
 
 
+@effect_runtime_request_scope()
 def apply_receipt_bound_wait_recovery(
     payload: dict[str, Any], *, registry_path: Path, runtime_root: Path,
     goal_id: str, agent_id: str, todo_id: str, turn_instance_id: str,
@@ -453,6 +494,7 @@ def apply_receipt_bound_wait_recovery(
     settlement_progress: dict[str, Any] | None = None,
     replay_phase: ReceiptBoundReplayPhase | None = None,
     heartbeat_receipt: Mapping[str, Any] | None = None,
+    prepared_lease: Mapping[str, Any] | None = None,
 ) -> bool:
     """Read full provider facts only when a replay lost its executable binding."""
     from ..todos.list_readback import list_goal_todos
@@ -493,15 +535,35 @@ def apply_receipt_bound_wait_recovery(
     from .settlement_precedence import clear_quota_action_projections
 
     clear_quota_action_projections(payload)
+    recovery_lease_proof = None
+    if prepared_lease and verdict["recovery"].get("repair") == "blocked_writeback":
+        from .execution_preparation import (
+            prepared_task_lease_proof,
+            project_selected_todo_execution_preparation,
+        )
+
+        preparation = project_selected_todo_execution_preparation(
+            runtime_root=runtime_root, goal_id=goal_id, selected_todo={"todo_id": todo_id},
+            agent_id=agent_id, registry_path=registry_path,
+        )
+        recovery_lease_proof = prepared_task_lease_proof(preparation, prepared_lease)
     _apply_recovery_projection(payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
         current_turn_instance_id=turn_instance_id, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context)
+        scheduler_execution_context=scheduler_execution_context, recovery_lease_proof=recovery_lease_proof)
     if verdict["recovery"].get("repair") == "durable_writeback":
         # Resume the original effect through the same composed command as
         # ordinary C1 delivery. Recovery never grants new task execution.
         from ..work_items.action_selection_contract import render_cli_command_prefix
 
         assert settlement_progress is not None
+        if settlement_progress.get("state") == "settled" and settlement_progress.get("checkpoint_recovery_required") is True:
+            # attach_settlement_progress has rendered the exact bound read command.
+            cli = payload["interaction_contract"]["cli_channel"]
+            cli.pop("settlement_plan", None)
+            cli.update(next_cli_actions=[payload["settlement_progress"]["checkpoint_context_command"]],
+                       spend_after_validation=False, spend_allowed_now=False,
+                       spend_policy="The original debit is committed. Only its checkpoint supplement is owed.")
+            return True
         plan = build_turn_scoped_cli_settlement_plan(
             goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
             turn_instance_id=turn_instance_id,
@@ -530,6 +592,7 @@ def _apply_recovery_projection(
     payload: dict[str, Any], *, verdict: Mapping[str, Any], registry_path: Path, runtime_root: Path,
     current_turn_instance_id: str | None, available_capabilities: list[str] | None,
     scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution | None,
+    recovery_lease_proof: dict[str, Any] | None = None,
 ) -> SchedulerArbitration:
     recovery = verdict["recovery"]
     obligation = verdict["obligation"]
@@ -537,10 +600,25 @@ def _apply_recovery_projection(
     if attention:
         from .settlement_precedence import clear_quota_action_projections
 
+        reads = payload.get("required_reads")
         clear_quota_action_projections(payload)
+        # The recovery hold suppresses the stale work selection. The
+        # authorized Inbox read is scoped to the Goal and Agent independently.
+        if isinstance(reads, list):
+            inbox_reads = [
+                read for read in reads
+                if isinstance(read, Mapping)
+                and read.get("source") == "turn_start_capability_hook"
+                and read.get("kind") == "operator_inbox"
+            ]
+            if inbox_reads:
+                payload["required_reads"] = inbox_reads
     payload.pop("selected_todo", None)
     payload.pop("todo_id", None)
     payload.pop("action_portfolio", None)
+    # Ordinary preparation belongs to fresh work; neither prior nor settled
+    # Turn recovery may reuse its claim. Only the original bounded recovery is authorized.
+    payload.pop("execution_preparation", None)
     payload.update(
         {
             "decision": "blocked_wait" if attention else "unsettled_host_turn_recovery",
@@ -599,6 +677,37 @@ def _apply_recovery_projection(
     )
     if attention:
         payload["effective_action"] = EffectiveAction.BLOCKED_WAIT.value
+    if not attention and recovery.get("repair") == "monitor_poll":
+        from .execution_preparation import project_selected_todo_execution_preparation
+
+        agent_identity = payload.get("agent_identity")
+        agent_id = (
+            agent_identity.get("agent_id")
+            if isinstance(agent_identity, Mapping)
+            else payload.get("agent_id")
+        )
+        prior_todo_id = recovery.get("binding_id")
+        if (
+            isinstance(prior_todo_id, str)
+            and prior_todo_id.strip()
+            and isinstance(payload.get("goal_id"), str)
+            and payload["goal_id"].strip()
+            and isinstance(agent_id, str)
+            and agent_id.strip()
+        ):
+            preparation = project_selected_todo_execution_preparation(
+                runtime_root=runtime_root,
+                goal_id=payload["goal_id"],
+                selected_todo={"todo_id": prior_todo_id},
+                agent_id=agent_id,
+            )
+            if (
+                isinstance(preparation, Mapping)
+                and preparation.get("handoff_mode") == "hard_lease"
+                and preparation.get("state") == "ready"
+                and isinstance(preparation.get("lease_proof"), Mapping)
+            ):
+                recovery_lease_proof = dict(preparation["lease_proof"])
     interaction_contract, arbitration = _build_interaction_contract_projection(
         payload,
         agent_scope_frontier_actions=[action.value for action in AgentScopeFrontierAction],
@@ -607,6 +716,7 @@ def _apply_recovery_projection(
         turn_instance_id=current_turn_instance_id,
         runtime_root=str(runtime_root),
         registry_path=str(registry_path),
+        recovery_lease_proof=recovery_lease_proof,
     )
     agent_channel = interaction_contract.get("agent_channel")
     if isinstance(agent_channel, dict):

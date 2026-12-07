@@ -14,6 +14,9 @@ from ..agents.identity import build_quota_agent_identity
 from ..goals.goal_frontier import (
     build_goal_frontier_projection_context_from_status,
 )
+from ..goals.goal_frontier.semantic_history import (
+    latest_autonomous_replan_ack_from_status_payload,
+)
 from ..status.autonomous_replan_projection import (
     AUTONOMOUS_RUN_HISTORY_NEUTRAL_CLASSIFICATIONS,
     autonomous_replan_obligation_from_runs,
@@ -35,6 +38,11 @@ from .autonomous_replan_obligation import (
 )
 from .progress_observation import guarded_replan_transition_delta, semantic_delta_from_writeback
 from .lifecycle_recovery import attach_receipt_replan_context
+from .replan_context_codec import (
+    qualify_todo_stride_meta_goal_writeback,
+    recorded_stride_meta_goal,
+    require_todo_stride_meta_goal_admission,
+)
 from .replan_semantics_codec import project_replan_semantics
 from ..effect_runtime import effect_runtime_request_scope
 from .repair_delta import (
@@ -212,6 +220,97 @@ def _obligation_was_created_by_current_completion(
     )
 
 
+def _build_writeback_projection_context(
+    *,
+    goal_id: str,
+    safe_agent_id: str,
+    owned_history: list[dict[str, Any]],
+    registry_goal: dict[str, Any] | None,
+    replan_source_route: Mapping[str, Any] | None,
+    guard_scoped: bool,
+    settlement_todo_id: str | None,
+    guard_semantic_replan_obligation_id: str | None,
+    receipt_bound_guard_recorded_at: str | None,
+    receipt_bound_guard_turn_instance_id: str | None,
+    receipt_bound_replan_review: Mapping[str, Any] | None,
+    goal_ref: Mapping[str, Any] | None,
+    admission_event_id: str | None,
+    capability_evidence: CapabilityReplanEvidence | None,
+    replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None,
+    run_obligation: Mapping[str, Any] | None,
+    agent_identity: Mapping[str, object] | None,
+    user_todos: dict[str, object] | None,
+    agent_todos: dict[str, object] | None,
+    agent_todo_source_items: list[dict[str, object]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build status payload and goal-frontier context for replan writeback."""
+
+    status_payload: dict[str, Any] = {
+        **dict(replan_source_route or {}),
+        "run_history": {
+            "goals": [
+                {
+                    **(registry_goal or {}),
+                    "id": goal_id,
+                    "latest_runs": owned_history,
+                }
+            ]
+        },
+    }
+    projected_ack = (
+        latest_autonomous_replan_ack_from_status_payload(
+            status_payload,
+            goal_id=goal_id,
+            agent_id=safe_agent_id,
+            neutral_classifications=AUTONOMOUS_RUN_HISTORY_NEUTRAL_CLASSIFICATIONS,
+        )
+        if guard_scoped and guard_semantic_replan_obligation_id
+        else None
+    )
+    status_payload["receipt_bound_replan_ack_candidates"] = historical_ack_candidates_with_writeback_order(
+        owned_history, goal_id=goal_id, agent_id=safe_agent_id,
+        obligation_id=guard_semantic_replan_obligation_id, guard_scoped=guard_scoped,
+        source_route=replan_source_route,
+        guard_recorded_at=receipt_bound_guard_recorded_at,
+        guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        goal_ref=goal_ref, admission_event_id=admission_event_id,
+    )
+    if capability_evidence is not None:
+        status_payload["bounded_research_frontier"] = capability_evidence.frontier
+    context = build_goal_frontier_projection_context_from_status(
+        replan_explore_reader=replan_explore_reader,
+        goal_id=goal_id,
+        agent_id=safe_agent_id,
+        status_payload=status_payload,
+        item={
+            **({"autonomous_replan_obligation": run_obligation} if run_obligation else {}),
+            **({"autonomous_replan_ack": projected_ack} if projected_ack is not None else {}),
+        },
+        project_asset={"execution_profile": (registry_goal or {}).get("execution_profile")},
+        user_todo_summary=user_todos,
+        agent_todo_summary=agent_todos,
+        agent_todo_source_items=agent_todo_source_items,
+        fallback_todo_source_items=agent_todo_source_items,
+        work_lane_contract=build_work_lane_context_contract(
+            {"progress_scope": "primary_goal"},
+            agent_todo_summary=agent_todos,
+        ),
+        neutral_replan_ack_classifications=AUTONOMOUS_RUN_HISTORY_NEUTRAL_CLASSIFICATIONS,
+        registered_agent_ids=list(cast(dict[str, Any], agent_identity)["registered_agents"]),
+        goal_status=str((registry_goal or {}).get("status") or "active"),
+        receipt_bound_replan_obligation_id=(guard_semantic_replan_obligation_id if guard_scoped else None),
+        receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        receipt_bound_replan_review=receipt_bound_replan_review if guard_scoped else None,
+        preferred_todo_id=settlement_todo_id,
+        agent_profile=(
+            cast(dict[str, Any], cast(dict[str, Any], agent_identity).get("agent_profile"))
+            if isinstance(cast(dict[str, Any], agent_identity).get("agent_profile"), dict)
+            else None
+        ),
+    )
+    return status_payload, context
+
+
 @effect_runtime_request_scope()
 def qualify_replan_writeback(
     *,
@@ -220,6 +319,7 @@ def qualify_replan_writeback(
     agent_id: str,
     goal_id: str,
     progress_observation: dict[str, Any] | None = None,
+    recovering_writeback_path: str | None = None,
     registry_goal: dict[str, Any] | None = None,
     agent_vision: dict[str, Any] | None = None,
     completion_todo_id: str | None = None,
@@ -228,6 +328,7 @@ def qualify_replan_writeback(
     external_progress_review: Mapping[str, Any] | None = None,
     effective_turn_cadence: dict[str, Any] | None = None,
     guard_scoped: bool = False,
+    settlement_todo_id: str | None = None,
     guard_semantic_replan_obligation_id: str | None = None,
     capability_evidence: CapabilityReplanEvidence | None = None,
     guard_capability: Mapping[str, Any] | None = None,
@@ -249,6 +350,8 @@ def qualify_replan_writeback(
     """
 
     safe_agent_id = str(agent_id or "").strip()
+    require_todo_stride_meta_goal_admission(agent_vision, agent_id=safe_agent_id,
+        guard_scoped=guard_scoped, obligation_id=guard_semantic_replan_obligation_id)
     if not safe_agent_id:
         return None, None
     todo_projection = todo_fields if todo_fields is not None else parse_active_state_todos(
@@ -288,61 +391,27 @@ def qualify_replan_writeback(
         external_progress_review=external_progress_review,
         effective_turn_cadence=effective_turn_cadence,
     )
-    status_payload = {
-        **dict(replan_source_route or {}),
-        "run_history": {
-            "goals": [
-                {
-                    **(registry_goal or {}),
-                    "id": goal_id,
-                    "latest_runs": owned_history,
-                }
-            ]
-        }
-    }
-    status_payload["receipt_bound_replan_ack_candidates"] = historical_ack_candidates_with_writeback_order(
-        owned_history, goal_id=goal_id, agent_id=safe_agent_id,
-        obligation_id=guard_semantic_replan_obligation_id, guard_scoped=guard_scoped,
-        source_route=replan_source_route,
-        guard_recorded_at=receipt_bound_guard_recorded_at,
-        guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
-        goal_ref=goal_ref, admission_event_id=admission_event_id,
-    )
-    if capability_evidence is not None:
-        status_payload["bounded_research_frontier"] = capability_evidence.frontier
-    context = build_goal_frontier_projection_context_from_status(
-        replan_explore_reader=replan_explore_reader,
+    status_payload, context = _build_writeback_projection_context(
         goal_id=goal_id,
-        agent_id=safe_agent_id,
-        status_payload=status_payload,
-        item={
-            **(
-                {"autonomous_replan_obligation": run_obligation}
-                if run_obligation
-                else {}
-            )
-        },
-        project_asset={"execution_profile": (registry_goal or {}).get("execution_profile")},
-        user_todo_summary=user_todos,
-        agent_todo_summary=agent_todos,
-        agent_todo_source_items=agent_todo_source_items,
-        fallback_todo_source_items=agent_todo_source_items,
-        work_lane_contract=build_work_lane_context_contract(
-            {"progress_scope": "primary_goal"},
-            agent_todo_summary=agent_todos,
-        ),
-        neutral_replan_ack_classifications=(
-            AUTONOMOUS_RUN_HISTORY_NEUTRAL_CLASSIFICATIONS
-        ),
-        registered_agent_ids=list(cast(dict[str, Any], agent_identity)["registered_agents"]),
-        goal_status=str((registry_goal or {}).get("status") or "active"),
-        receipt_bound_replan_obligation_id=(guard_semantic_replan_obligation_id if guard_scoped else None),
+        safe_agent_id=safe_agent_id,
+        owned_history=owned_history,
+        registry_goal=registry_goal,
+        replan_source_route=replan_source_route,
+        guard_scoped=guard_scoped,
+        settlement_todo_id=settlement_todo_id,
+        guard_semantic_replan_obligation_id=guard_semantic_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
-        agent_profile=(
-            cast(dict[str, Any], cast(dict[str, Any], agent_identity).get("agent_profile"))
-            if isinstance(cast(dict[str, Any], agent_identity).get("agent_profile"), dict)
-            else None
-        ),
+        receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        receipt_bound_replan_review=receipt_bound_replan_review,
+        goal_ref=goal_ref,
+        admission_event_id=admission_event_id,
+        capability_evidence=capability_evidence,
+        replan_explore_reader=replan_explore_reader,
+        run_obligation=run_obligation,
+        agent_identity=agent_identity,
+        user_todos=user_todos,
+        agent_todos=agent_todos,
+        agent_todo_source_items=agent_todo_source_items,
     )
     obligation = context.get("replan_obligation")
     selected_capability = guard_capability if guard_scoped else (obligation or {}).get("capability_guard")
@@ -357,9 +426,6 @@ def qualify_replan_writeback(
             guard_scoped=guard_scoped,
             selected_obligation_id=guard_semantic_replan_obligation_id,
             transition_candidates=context.get("replan_transition_candidates", []),
-            stride_strategy=((registry_goal or {}).get("execution_profile") or {}).get(
-                "stride_strategy", "off"
-            ),
             goal_id=goal_id,
             agent_id=safe_agent_id,
             guard_recorded_at=receipt_bound_guard_recorded_at,
@@ -393,7 +459,6 @@ def qualify_replan_writeback(
             "current_obligation": obligation,
             "receipt_review": receipt_bound_replan_review,
             "transition_candidates": context.get("replan_transition_candidates", []),
-            "stride_strategy": context["stride_strategy"],
             "goal_id": goal_id,
             "guard_recorded_at": receipt_bound_guard_recorded_at,
             "guard_turn_instance_id": receipt_bound_guard_turn_instance_id,
@@ -401,12 +466,13 @@ def qualify_replan_writeback(
         if obligation and not obligation.get("replan_context") and not obligation.get("settlement_action_packet"):
             obligation = attach_receipt_replan_context(
                 obligation, None, goal_id=goal_id, agent_id=safe_agent_id,
-                source_status=status_payload, stride_strategy=context["stride_strategy"],
+                source_status=status_payload,
                 explore_reader=replan_explore_reader,
                 goal_acceptance_contract=(
                     contract if isinstance(contract := (agent_todos or {}).get("goal_acceptance_contract"), Mapping) else None
                 ),
                 todo_items=agent_todo_source_items,
+                preferred_todo_id=settlement_todo_id,
             )
     if not obligation:
         # A validated Todo transition can discharge the read-model obligation
@@ -429,10 +495,17 @@ def qualify_replan_writeback(
         progress_observation=progress_observation,
         agent_vision=agent_vision,
         history_runs=newest_first_runs,
+        recovering_writeback_path=recovering_writeback_path,
     )
+    qualify_todo_stride_meta_goal_writeback(
+        agent_vision=agent_vision, semantic_delta=semantic_delta, status_payload=status_payload,
+        agent_todos=agent_todo_completion_items, goal_id=goal_id, agent_id=safe_agent_id,
+        goal_ref=goal_ref, settlement_todo_id=settlement_todo_id,
+    )
+    raw_outcomes = semantic_delta.get("outcomes")
     if (
-        "coverage_backed_no_followup"
-        in set(semantic_delta.get("outcomes") or [])
+        isinstance(raw_outcomes, (list, tuple, set))
+        and "coverage_backed_no_followup" in raw_outcomes
         and todo_succession_gap_items(agent_todos, agent_id=safe_agent_id)
     ):
         semantic_delta = {
@@ -456,11 +529,13 @@ def enforce_open_replan_writeback(
     agent_id: str,
     goal_id: str,
     progress_observation: dict[str, Any] | None = None,
+    recovering_writeback_path: str | None = None,
     registry_goal: dict[str, Any] | None = None,
     agent_vision: dict[str, Any] | None = None,
     completion_todo_id: str | None = None,
     completion_turn_key: str | None = None,
     guard_scoped: bool = False,
+    settlement_todo_id: str | None = None,
     guard_semantic_replan_obligation_id: str | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
@@ -490,6 +565,7 @@ def enforce_open_replan_writeback(
         agent_id=agent_id,
         goal_id=goal_id,
         progress_observation=progress_observation,
+        recovering_writeback_path=recovering_writeback_path,
         registry_goal=registry_goal,
         external_progress_review=external_progress_review,
         effective_turn_cadence=effective_turn_cadence,
@@ -498,6 +574,7 @@ def enforce_open_replan_writeback(
         completion_turn_key=completion_turn_key,
         todo_fields=todo_fields,
         guard_scoped=guard_scoped,
+        settlement_todo_id=settlement_todo_id,
         guard_semantic_replan_obligation_id=guard_semantic_replan_obligation_id,
         capability_evidence=capability_evidence,
         guard_capability=guard_capability,
@@ -560,6 +637,7 @@ def qualify_refresh_replan_writeback(
     state_text: str,
     goal_id: str,
     progress_observation: dict[str, Any] | None,
+    recovering_writeback_path: str | None = None,
     registry_goal: dict[str, Any] | None,
     external_progress_review: Mapping[str, Any] | None = None,
     effective_turn_cadence: dict[str, Any] | None = None,
@@ -630,6 +708,7 @@ def qualify_refresh_replan_writeback(
         agent_id=agent_id,
         goal_id=goal_id,
         progress_observation=progress_observation,
+        recovering_writeback_path=recovering_writeback_path,
         registry_goal=registry_goal,
         external_progress_review=external_progress_review,
         effective_turn_cadence=effective_turn_cadence,
@@ -637,6 +716,7 @@ def qualify_refresh_replan_writeback(
         completion_todo_id=completion_todo_id,
         completion_turn_key=completion_turn_key,
         guard_scoped=settlement_guard_scoped,
+        settlement_todo_id=settlement_todo_id,
         todo_fields=todo_fields,
         guard_semantic_replan_obligation_id=(
             settlement_guard_semantic_replan_obligation_id
@@ -648,6 +728,10 @@ def qualify_refresh_replan_writeback(
         replan_source_route=replan_source_route, replan_explore_reader=replan_explore_reader,
         goal_ref=goal_ref,
     )
+    if recorded_stride_meta_goal({"agent_vision": agent_vision}) is not None and (
+        not semantic_delta or "fresh_vision_path_outcome" not in semantic_delta.get("satisfying_outcomes", [])
+    ):
+        raise ValueError("A Todo meta-goal requires a fresh, accepted Stride path decision")
     if semantic_delta:
         if semantic_delta.get("retirement") and delivery_outcome != "outcome_gap":
             raise ValueError("capability duty retirement requires outcome_gap; it is not delivery progress")

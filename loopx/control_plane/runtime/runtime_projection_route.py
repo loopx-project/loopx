@@ -13,6 +13,10 @@ from ..goals.activation import (
     goal_activation_state,
     normalize_goal_activation_state,
 )
+from ..hook_runtime.request_scope import (
+    current_hook_request_scope,
+    load_scoped_registry,
+)
 from ..projects.registry_codec import load_registry
 from ... import paths
 from ...paths import global_registry_path, resolve_runtime_root
@@ -104,19 +108,33 @@ def resolve_goal_source_runtime_route(
     ``source_registry``, goal-scoped capabilities must use that registry's
     runtime rather than treating the shared projection as the source of truth.
     An explicit runtime override remains authoritative for diagnostics and
-    recovery commands.
+    recovery commands. It also supplies the invoked runtime for an unbound
+    registry.
     """
 
     invoked_registry = registry_path.expanduser().resolve()
-    registry_payload = registry if registry is not None else load_registry(
-        invoked_registry, source_snapshots=source_snapshots,
+    scope = current_hook_request_scope() if source_snapshots is None else None
+    active_snapshots = (
+        source_snapshots
+        if source_snapshots is not None
+        else (scope.registry_snapshots if scope is not None else None)
     )
-    invoked_runtime = _registry_runtime_root(
-        registry_payload,
-        registry_path=invoked_registry,
+    registry_payload = (
+        registry
+        if registry is not None
+        else (
+            load_scoped_registry(invoked_registry, loader=load_registry)
+            if scope is not None
+            else load_registry(invoked_registry, source_snapshots=active_snapshots)
+        )
     )
     if runtime_root_override:
         runtime_root = Path(runtime_root_override).expanduser().resolve()
+        invoked_runtime = (
+            _registry_runtime_root(registry_payload, registry_path=invoked_registry)
+            if registry_payload.get("common_runtime_root")
+            else runtime_root
+        )
         return _goal_source_route_packet(
             status="explicit_override",
             declaration_source="cli.runtime_root_override",
@@ -127,6 +145,10 @@ def resolve_goal_source_runtime_route(
             source_runtime=runtime_root,
         )
 
+    invoked_runtime = _registry_runtime_root(
+        registry_payload,
+        registry_path=invoked_registry,
+    )
     registry_is_global = bool(registry_payload.get("registry_role") == "global-local") or _same_path(
         invoked_registry,
         global_registry_path(invoked_runtime),
@@ -170,7 +192,11 @@ def resolve_goal_source_runtime_route(
             f"goal {goal_id!r} source_registry is missing; refusing to use the shared runtime as source"
         )
     try:
-        source_payload = load_registry(source_registry, source_snapshots=source_snapshots)
+        source_payload = (
+            load_scoped_registry(source_registry, loader=load_registry)
+            if scope is not None
+            else load_registry(source_registry, source_snapshots=active_snapshots)
+        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError(
             f"goal {goal_id!r} source_registry is unreadable; refusing to use the shared runtime as source"
@@ -192,6 +218,33 @@ def resolve_goal_source_runtime_route(
         invoked_runtime=invoked_runtime,
         source_runtime=source_runtime,
     )
+
+
+def resolve_goal_command_source(
+    registry_path: Path, runtime_root_override: str | None, goal_id: str | None,
+    *, registry: dict[str, Any] | None = None,
+) -> tuple[Path, str | None]:
+    """Bind ordinary Goal commands to a declared source before reading or writing."""
+    if not goal_id or runtime_root_override:
+        return registry_path, runtime_root_override
+    from ...agent_registry import load_goal_from_registry
+
+    try:
+        goal = (
+            load_goal_from_registry(registry_path, goal_id)
+            if registry is None
+            else next((row for row in registry_goals(registry) if str(row.get("id")) == goal_id), None)
+        )
+        if not goal or not goal.get("source_registry"):
+            return registry_path, runtime_root_override
+        route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id, registry=registry)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            "Goal source_registry is unavailable. Repair the registry route before retrying."
+        ) from exc
+    if route["routed_to_source_registry"]:
+        return Path(str(route["source_registry"])), str(route["source_runtime_root"])
+    return registry_path, runtime_root_override
 
 
 def compact_goal_source_runtime_route(route: dict[str, Any]) -> dict[str, Any]:
@@ -451,9 +504,14 @@ def _latest_route_source_row(
     goal_id: str,
     route_id: str,
 ) -> dict[str, Any] | None:
-    from ...history import load_index
+    from ...history import load_index_snapshot
 
-    rows, _ = load_index(runtime_root / "goals" / goal_id / "runs" / "index.jsonl")
+    # Route selection matches index metadata only. Artifact existence is a
+    # separate observation used by history, doctor, and projection currency.
+    rows = load_index_snapshot(
+        runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
+        include_artifact_status=False,
+    ).records
     for row in reversed(rows):
         marker = row.get("runtime_projection_route")
         if (
@@ -478,15 +536,17 @@ def _route_projection_is_current(
     rows, _ = load_index(
         target_runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
     )
-    return any(
-        isinstance(row.get(marker_field), dict)
-        and row[marker_field].get("runtime_projection_route_id")
-        == route_id
-        and row[marker_field].get("source_generated_at") == source_generated_at
-        and row.get("json_exists") is True
-        and row.get("markdown_exists") is True
-        for row in rows
-    )
+    for row in rows:
+        marker = row.get(marker_field)
+        if (
+            isinstance(marker, dict)
+            and marker.get("runtime_projection_route_id") == route_id
+            and marker.get("source_generated_at") == source_generated_at
+            and row.get("json_exists") is True
+            and row.get("markdown_exists") is True
+        ):
+            return True
+    return False
 
 
 def _source_routes_for_registry(

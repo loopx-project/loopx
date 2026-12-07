@@ -14,6 +14,7 @@ from loopx.chat_action_store import ActionConflictError, ChatActionStore
 from loopx.chat_actions import ChatActionService, ProtectedActionGate
 from loopx.control_plane.collaboration.operation_handoff import agent_operation_action
 from loopx.control_plane.collaboration.inbox import pending
+from loopx.control_plane.goals.activation import build_goal_activation
 from loopx.capabilities.manager_context import turn_start_hook
 from examples.operation_action_fixtures import (
     GOAL_ID,
@@ -58,6 +59,14 @@ def _agent_request(service: ChatActionService) -> dict[str, object]:
     return request
 
 
+def _confirm_delivery(store, proposal, delivered):
+    return store.decide_operation(
+        proposal["proposal_id"],
+        decision="confirm",
+        confirmation=_confirmation(delivered),
+    )
+
+
 def _claim_agent_operation(
     service: ChatActionService,
     store: ChatActionStore,
@@ -71,11 +80,7 @@ def _claim_agent_operation(
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    return store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    return _confirm_delivery(store, proposal, delivered)
 
 
 def test_browser_operation_fixture_needs_no_test_framework(tmp_path: Path) -> None:
@@ -123,8 +128,11 @@ def test_browser_operation_fixture_needs_no_test_framework(tmp_path: Path) -> No
 
 
 def test_owned_managed_tool_uses_canonical_approval_once_without_desktop_binding(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
+
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "journal-a"))
     service, store = _service(tmp_path)
     handler = _managed_handler(service, store)
     native = {"thread_id": "owned-managed-thread", "host_turn_id": "native-turn-1"}
@@ -135,6 +143,11 @@ def test_owned_managed_tool_uses_canonical_approval_once_without_desktop_binding
         "loopx_operation", {"action": "prepare", "request": request}, native
     )
     assert prepared["ok"] is True and prepared["execution_allowed"] is False
+    with monkeypatch.context() as changed_route:
+        changed_route.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "journal-b"))
+        blocked = handler("loopx_operation", {"action": "prepare", "request": request}, native)
+        assert blocked["error"] == "delivery_outcome_unknown" and blocked["execution_allowed"] is False
+        assert len(store.list()) == 1
     proposal = prepared["proposal"]
     executor = proposal["normalized_parameters"]["executor"]
     assert executor["kind"] == "managed_turn"
@@ -148,11 +161,7 @@ def test_owned_managed_tool_uses_canonical_approval_once_without_desktop_binding
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    claimed = store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    claimed = _confirm_delivery(store, proposal, delivered)
     consumed = handler("loopx_operation", args, native)
     assert consumed["ok"] is True and consumed["execution_allowed"] is True
     assert handler("loopx_operation", args, native)["execution_allowed"] is False
@@ -264,11 +273,7 @@ def test_managed_pending_reuses_registered_agent_and_goal_instance_scope(
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    _confirm_delivery(store, proposal, delivered)
     consumed = handler(
         "loopx_operation",
         {
@@ -286,7 +291,11 @@ def test_managed_pending_reuses_registered_agent_and_goal_instance_scope(
     )
 
     registry = json.loads(service.registry_path.read_text())
-    registry["goals"][0]["activation_state"] = "stopped"
+    registry["goals"][0]["activation"] = build_goal_activation(
+        state="stopped",
+        updated_at="2026-01-01T00:00:00Z",
+        reason="fixture stop",
+    )
     service.registry_path.write_text(json.dumps(registry))
     # Stopping execution does not erase the original evidence-reconciliation locator.
     historical = handler("loopx_operation", args, native)
@@ -337,11 +346,7 @@ def test_managed_replacement_has_evidence_only_access_and_never_inherits_executi
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    confirmed = store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    confirmed = _confirm_delivery(store, proposal, delivered)
     args = {
         "action": "consume",
         "proposal_id": proposal["proposal_id"],
@@ -501,11 +506,7 @@ def test_managed_tool_rejects_actor_injection_native_mismatch_and_revoked_profil
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    _confirm_delivery(store, proposal, delivered)
     from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
 
     _store_codex_cli_session(
@@ -556,6 +557,16 @@ def test_agent_executor_invalid_binding_is_a_bounded_validation_error(
     assert (store.path.read_bytes() if store.path.exists() else None) == before
 
 
+def _consume_operation(runtime, service, args):
+    return agent_operation_action(
+        runtime,
+        service.registry_path,
+        action="consume",
+        consumption_id="attempt-1",
+        **args,
+    )
+
+
 def test_agent_handoff_requires_confirmation_and_original_session(
     tmp_path: Path,
 ) -> None:
@@ -578,21 +589,11 @@ def test_agent_handoff_requires_confirmation_and_original_session(
             **{**args, "actor": {**EXECUTION_ACTOR, "thread_id": "thread-other"}},
         )
     with pytest.raises(ActionConflictError, match="authenticated confirmation"):
-        agent_operation_action(
-            runtime,
-            service.registry_path,
-            action="consume",
-            consumption_id="attempt-1",
-            **args,
-        )
+        _consume_operation(runtime, service, args)
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    claimed = store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    claimed = _confirm_delivery(store, proposal, delivered)
     with pytest.raises(ActionConflictError, match="original bound session"):
         agent_operation_action(
             runtime,
@@ -682,7 +683,11 @@ def test_agent_handoff_fails_closed_on_expiry_binding_activation_or_terms_drift(
         elif change == "archived":
             registry["goals"][0]["status"] = "archived"
         else:
-            registry["goals"][0]["activation_state"] = "stopped"
+            registry["goals"][0]["activation"] = build_goal_activation(
+                state="stopped",
+                updated_at="2026-01-01T00:00:00Z",
+                reason="fixture stop",
+            )
         service.registry_path.write_text(json.dumps(registry))
     else:
         data = json.loads(store.path.read_text())
@@ -818,13 +823,7 @@ def test_agent_result_is_bound_to_one_consumed_operation(
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    consumed = agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    consumed = _consume_operation(runtime, service, args)
     outcome = {**_agent_result(proposal, consumed["consumption_id"]), field: value}
     before = store.path.read_bytes()
     with pytest.raises(ActionConflictError):
@@ -841,15 +840,13 @@ def test_unknown_result_never_grants_resubmission_and_late_evidence_does_not_req
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    _consume_operation(runtime, service, args)
     registry = json.loads(service.registry_path.read_text())
-    registry["goals"][0]["activation_state"] = "stopped"
+    registry["goals"][0]["activation"] = build_goal_activation(
+        state="stopped",
+        updated_at="2026-01-01T00:00:00Z",
+        reason="fixture stop",
+    )
     registry["goals"][0]["coordination"]["thread_agent_bindings"][0]["thread_id"] = (
         "thread-replacement"
     )
@@ -886,25 +883,13 @@ def test_unknown_result_stays_in_original_inbox_past_expiry_until_bound_reconcil
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    _consume_operation(runtime, service, args)
     unknown = _agent_result(proposal, "attempt-1", result="submission_unknown")
     report = agent_operation_action(
         runtime, service.registry_path, action="report", outcome=unknown, **args
     )
     assert report["status"] == "submission_unknown" and report["needs_reconciliation"]
-    assert agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )["needs_reconciliation"]
+    assert _consume_operation(runtime, service, args)["needs_reconciliation"]
     for _ in range(2):
         assert (
             pending(runtime, GOAL_ID, EXECUTION_ACTOR["agent_id"])[
@@ -985,13 +970,7 @@ def test_replacement_session_reconciles_under_its_current_binding_without_recons
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    _consume_operation(runtime, service, args)
     unknown = _agent_result(proposal, "attempt-1", result="submission_unknown")
     agent_operation_action(
         runtime, service.registry_path, action="report", outcome=unknown, **args
@@ -1022,7 +1001,11 @@ def test_replacement_session_reconciles_under_its_current_binding_without_recons
     )
     if historical:
         registry = json.loads(service.registry_path.read_text())
-        registry["goals"][0]["activation_state"] = "stopped"
+        registry["goals"][0]["activation"] = build_goal_activation(
+            state="stopped",
+            updated_at="2026-01-01T00:00:00Z",
+            reason="fixture stop",
+        )
         service.registry_path.write_text(json.dumps(registry))
         after_expiry = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
         monkeypatch.setattr("loopx.chat_action_store._utc_now", lambda: after_expiry)
@@ -1106,13 +1089,7 @@ def test_recovery_binding_revocation_cannot_split_report_validation_from_commit(
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    _consume_operation(runtime, service, args)
     unknown = _agent_result(proposal, "attempt-1", result="submission_unknown")
     if stage == "reconciled":
         agent_operation_action(
@@ -1194,8 +1171,9 @@ def test_recovery_binding_revocation_cannot_split_report_validation_from_commit(
 def test_inbox_uses_shared_recovery_priority_and_explicit_overflow(
     tmp_path: Path,
 ) -> None:
-    import subprocess
-    import sys
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration.peers import request as request_peer
 
     service, store = _service(tmp_path)
     operation_ids = set()
@@ -1227,32 +1205,17 @@ def test_inbox_uses_shared_recovery_priority_and_explicit_overflow(
     cursor = inbox["operation_handoff_next_cursor"]
     assert cursor == inbox["operation_handoff_overflow"]["next_cursor"]
     before = store.path.read_bytes()
-    process = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--format",
-            "json",
-            "--registry",
-            str(service.registry_path),
-            "--runtime-root",
-            str(store.root.parent.parent),
-            "manager-inbox",
-            "read",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            EXECUTION_ACTOR["agent_id"],
-            "--operation-cursor",
-            cursor,
-        ],
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
-    rest = json.loads(process.stdout)
+    def read_inbox(*options):
+        process = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json",
+             "--registry", str(service.registry_path), "--runtime-root", str(store.root.parent.parent),
+             "manager-inbox", "read", "--goal-id", GOAL_ID, "--agent-id", EXECUTION_ACTOR["agent_id"],
+             *options],
+            text=True, capture_output=True, check=True, timeout=30,
+        )
+        return json.loads(process.stdout)
+
+    rest = read_inbox("--operation-cursor", cursor)
     assert len(rest["operation_handoffs"]) == 2
     assert rest["operation_handoff_next_cursor"] is None
     assert rest["operation_handoff_pending_count"] == 22
@@ -1278,6 +1241,39 @@ def test_inbox_uses_shared_recovery_priority_and_explicit_overflow(
             store.root.parent.parent, GOAL_ID, "other-agent", operation_cursor=cursor
         )
 
+    root = store.root.parent.parent
+    registry = json.loads(service.registry_path.read_text())
+    registry["goals"][0]["coordination"]["registered_agents"].append("fixture-reviewer")
+    service.registry_path.write_text(json.dumps(registry))
+    peer = request_peer(root, service.registry_path, GOAL_ID, EXECUTION_ACTOR["agent_id"],
+        "fixture-reviewer", "review-fixture", {"schema_version": "collaboration_brief_v0",
+            "purpose": "Confirm the test boundary", "context": "Isolated review fixture",
+            "constraints": [], "inputs": [], "acceptance": ["Report the observations"],
+            "return_requirement": "Reply to the requester"})
+    peer_id = peer["request_id"]
+    acknowledge(root, GOAL_ID, "fixture-reviewer", peer_id, "adopt", "Fixture inspection")
+    report(root, GOAL_ID, "fixture-reviewer", peer_id, "conclusion", "The isolated check passed.")
+    first = read_inbox("--attention-only")
+    assert [row["request_id"] for row in first["peer_returns"]["items"]] == [peer_id]
+    request_cursor = first["next_cursor"]
+    operation_cursor = first["operation_handoff_next_cursor"]
+    assert request_cursor and operation_cursor
+    # The overflow instruction resumes operation paging without --attention-only.
+    assert operation_cursor == cursor
+    resumed = read_inbox("--operation-cursor", operation_cursor)
+    outgoing = read_inbox("--attention-only", "--cursor", request_cursor)
+    operation = read_inbox("--attention-only", "--operation-cursor", operation_cursor)
+    combined = read_inbox("--attention-only", "--cursor", request_cursor, "--operation-cursor", operation_cursor)
+    assert combined["open_request_summaries"] == outgoing["open_request_summaries"]
+    assert [row["request_id"] for row in combined["open_request_summaries"]] == [peer_id]
+    assert "operation_handoffs" not in outgoing
+    assert len(operation["operation_handoffs"]) == 2
+    assert resumed["operation_handoffs"] == operation["operation_handoffs"]
+    assert combined["operation_handoffs"] == operation["operation_handoffs"]
+    assert combined["operation_handoff_next_cursor"] is None and combined["operation_handoff_pending_count"] == 22
+    assert combined["items"] == [] and "peer_returns" not in combined
+    assert store.path.read_bytes() == before
+
 
 def test_operation_preview_arms_one_canonical_gate_and_local_apply_cannot_claim(
     tmp_path: Path,
@@ -1293,6 +1289,15 @@ def test_operation_preview_arms_one_canonical_gate_and_local_apply_cannot_claim(
     with pytest.raises(ProtectedActionGate, match="local apply"):
         service.apply(str(proposal["proposal_id"]))
     assert store.load(str(proposal["proposal_id"]))["status"] == "gated"
+
+
+def test_operation_preview_rejects_cross_goal_context(tmp_path: Path) -> None:
+    service, _store = _service(tmp_path)
+    request = _request()
+    request["context"]["goal_id"] = "other-goal"
+
+    with pytest.raises(ValueError, match="context must match its Goal"):
+        service.preview(request)
 
 
 def test_operation_digest_change_cannot_reuse_idempotency_key(tmp_path: Path) -> None:

@@ -9,6 +9,7 @@ interface Props {
   triggerClassName?: string;
   triggerTitle?: string;
   triggerLabel?: string;
+  triggerTestId?: string;
   triggerBusy?: boolean;
   panelClassName?: string;
   trigger?: ReactNode;
@@ -25,6 +26,8 @@ interface Props {
   onOpen?: () => void;
   /** Read a cold panel before showing it; progress stays in the existing trigger. */
   prepare?: () => Promise<void>;
+  /** An owning action is waiting on another modal; let that modal own dismissal and keys. */
+  suspendDismissal?: boolean;
   children: (close: () => void) => ReactNode;
 }
 
@@ -37,6 +40,7 @@ export function Popover({
   triggerClassName,
   triggerTitle,
   triggerLabel,
+  triggerTestId,
   triggerBusy,
   panelClassName,
   trigger,
@@ -48,6 +52,7 @@ export function Popover({
   openSignal,
   onOpen,
   prepare,
+  suspendDismissal = false,
   children,
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -94,6 +99,12 @@ export function Popover({
       const panel = { width: panelRef.current.offsetWidth, height: panelRef.current.offsetHeight };
       const viewport = window.visualViewport;
       const edge = 12;
+      const pane = at.closest<HTMLElement>('.main, .chat-main, .agent-panel, .files-panel, .thread-peek, .git-panel, .trace-side');
+      const paneRect = pane?.getBoundingClientRect();
+      const minX = (paneRect ? Math.max(0, paneRect.left) : 0) + edge;
+      const maxX = (paneRect ? Math.min(innerWidth, paneRect.right) : innerWidth) - edge;
+      const maxWidth = Math.max(200, Math.min(380, maxX - minX));
+      const clampedW = Math.min(panel.width, maxWidth);
       const minY = (viewport?.offsetTop ?? 0) + edge;
       const maxY = minY + (viewport?.height ?? innerHeight) - edge * 2;
       const below = maxY - anchor.bottom - 8;
@@ -102,21 +113,33 @@ export function Popover({
       const useBelow = belowFirst ? below >= Math.min(panel.height, 240) || below >= above : above < Math.min(panel.height, 240) && below > above;
       const height = Math.max(0, Math.min(520, maxY - minY, Math.max(80, useBelow ? below : above)));
       const top = Math.max(minY, Math.min(useBelow ? anchor.bottom + 8 : anchor.top - Math.min(panel.height, height) - 8, maxY - Math.min(panel.height, height)));
-      const left = Math.max(edge, Math.min(align === 'end' ? anchor.right - panel.width : anchor.left, innerWidth - panel.width - edge));
-      const next = { '--pop-top': `${top}px`, '--pop-left': `${left}px`, '--pop-height': `${height}px` } as CSSProperties;
+      const left = Math.max(minX, Math.min(align === 'end' ? anchor.right - clampedW : anchor.left, maxX - clampedW));
+      const next = { '--pop-top': `${top}px`, '--pop-left': `${left}px`, '--pop-height': `${height}px`, '--pop-max-width': `${maxWidth}px` } as CSSProperties;
       setPosition(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
     };
     place();
-    const observer = new ResizeObserver(place);
-    if (panelRef.current) observer.observe(panelRef.current);
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(place) : null;
+    if (observer && panelRef.current) observer.observe(panelRef.current);
     const at = anchorRef?.current ?? rootRef.current;
-    if (at) observer.observe(at);
-    window.addEventListener('resize', place);
-    window.addEventListener('scroll', place, true);
-    window.visualViewport?.addEventListener('resize', place);
-    const focusable = matchMedia('(hover: none)').matches ? '[role^="menuitem"]:not(:disabled), button:not(:disabled)' : 'input:not(:disabled), [role^="menuitem"]:not(:disabled), button:not(:disabled)';
+    if (observer && at) observer.observe(at);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', place);
+      window.addEventListener('scroll', place, true);
+      window.visualViewport?.addEventListener('resize', place);
+    }
+    const focusable =
+      typeof matchMedia !== 'undefined' && matchMedia('(hover: none)').matches
+        ? '[role^="menuitem"]:not(:disabled), button:not(:disabled)'
+        : 'input:not(:disabled), [role^="menuitem"]:not(:disabled), button:not(:disabled)';
     panelRef.current?.querySelector<HTMLElement>(focusable)?.focus({ preventScroll: true });
-    return () => { observer.disconnect(); window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true); window.visualViewport?.removeEventListener('resize', place); };
+    return () => {
+      observer?.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', place);
+        window.removeEventListener('scroll', place, true);
+        window.visualViewport?.removeEventListener('resize', place);
+      }
+    };
   }, [open, placement, align, anchorRef]);
 
   useEffect(() => {
@@ -129,9 +152,10 @@ export function Popover({
   }, [open, onOpen]);
 
   useEffect(() => {
-    if (!open && !preparing) return;
+    if ((!open && !preparing) || typeof document === 'undefined') return;
     // composedPath is captured at dispatch, so it still works if the clicked node is removed by the handler.
     const onDown = (e: MouseEvent | TouchEvent) => {
+      if (suspendDismissal) return;
       // Portaled child menus are still inside their owning menus.
       if (e.composedPath().some(node => node instanceof HTMLElement && node.dataset.popoverParents?.split(' ').includes(panelId))) return;
       const at = anchorRef?.current ?? rootRef.current;
@@ -139,6 +163,7 @@ export function Popover({
       if (at && !e.composedPath().includes(at) && (!panelRef.current || !e.composedPath().includes(panelRef.current))) close();
     };
     const onKey = (e: KeyboardEvent) => {
+      if (suspendDismissal) return;
       // An open inline disclosure consumes Escape before its containing menu.
       if (e.key === 'Escape' && e.target instanceof Element && e.target.closest('[data-menu-disclosure="open"]')) return;
       if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key) && e.target instanceof HTMLElement && !e.target.matches('input, textarea')) {
@@ -155,20 +180,27 @@ export function Popover({
       document.removeEventListener('touchstart', onDown);
       document.removeEventListener('keydown', onKey, true);
     };
-  }, [open, preparing, anchorRef]);
+  }, [open, preparing, anchorRef, suspendDismissal]);
   const panel = <>
     <div id={panelId} ref={panelRef} data-popover-parents={parentPanels.join(' ')} style={position} className={`pop-panel anchored-pop align-${align} placement-${placement}${panelClassName ? ` ${panelClassName}` : ''}`} role="menu" aria-label={label}>
       <ParentPanels.Provider value={[...parentPanels, panelId]}>{open && children(close)}</ParentPanels.Provider>
     </div>
   </>;
 
-  if (anchorRef) return open ? createPortal(panel, document.body) : null;
+  const canPortal =
+    typeof document !== 'undefined' &&
+    typeof HTMLElement !== 'undefined' &&
+    document.body instanceof HTMLElement;
+  const renderPanel = () => (canPortal ? createPortal(panel, document.body) : panel);
+
+  if (anchorRef) return open ? renderPanel() : null;
   return (
     <div className="pop" ref={rootRef}>
       <button
         ref={triggerRef}
         type="button"
         className={triggerClassName}
+        data-testid={triggerTestId}
         title={triggerTitle}
         aria-label={triggerLabel}
         aria-haspopup="menu"
@@ -180,7 +212,7 @@ export function Popover({
       >
         {trigger}
       </button>
-      {open && createPortal(panel, document.body)}
+      {open && renderPanel()}
     </div>
   );
 }

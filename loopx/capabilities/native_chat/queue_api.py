@@ -1,9 +1,12 @@
 """HTTP transport for original Session Tasks and the existing persisted queue."""
 
+from functools import partial
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ...chat_store import CHAT_STORE_SCHEMA_VERSION
+from ...chat_store import CHAT_STORE_SCHEMA_VERSION, public_chat_turn
+from ...status_server import is_loopback_host
+from .queued_admission import unbound_input_source_denial
 
 
 class ChatQueueRequestMixin:
@@ -23,7 +26,8 @@ class ChatQueueRequestMixin:
                 if set(body) - {"agent_id", "operation_id", "todo_id"}:
                     raise ValueError("unsupported managed Turn arguments")
                 turn, created = service.submit(session_id, **body)
-                return self._send_json({"ok": True, "session_id": session_id, "turn": turn, "created": created}, status=202)
+                return self._send_json({"ok": True, "session_id": session_id,
+                    "turn": public_chat_turn(turn), "created": created}, status=202)
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             sources = query.get("calendar_task_sources", ["false"])
             if sources not in (["true"], ["false"]):
@@ -68,6 +72,7 @@ class ChatQueueRequestMixin:
                 self.server.runtime_controller.project_contexts.session_context(session)
             else:
                 self._session_context(session)
+            mutable_source = unbound_input_source_denial(session) is None
             rows: list[dict[str, Any]] = []
             for turn in store.queued_turns(session_id, strict=True, include_reserved=True):
                 # Reuse history's exact admission/source checks before truncating;
@@ -85,6 +90,7 @@ class ChatQueueRequestMixin:
                     "attachment_count": len(turn.get("attachments") or []),
                     "steering": turn.get("_queue_steering"),
                     "input_revision": turn.get("input_revision", 0),
+                    "input_mutation_allowed": mutable_source and turn.get("origin") == "web",
                     "mutation": turn.get("_queue_mutation"),
                 })
             self._send_json({"ok": True, "schema_version": CHAT_STORE_SCHEMA_VERSION,
@@ -93,6 +99,8 @@ class ChatQueueRequestMixin:
             self._send_error("chat session was not found", status=404)
         except ValueError as exc:
             self._send_error(str(exc), status=400)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except (OSError, RuntimeError):
             self._send_error("Queued messages are temporarily unavailable", status=503)
 
@@ -121,7 +129,12 @@ class ChatQueueRequestMixin:
             for key in body:
                 if not isinstance(body[key], str) or not body[key] or len(body[key]) > 160:
                     raise ValueError("invalid queue steering identity")
-            result = self.server.runtime_controller.steer_queued_turn(session_id=session_id,
+            controller = self.server.runtime_controller
+            steer = controller.steer_queued_turn
+            if is_loopback_host(str(self.server.server_address[0])):
+                from .queued_admission import steer_queued_web_turn
+                steer = partial(steer_queued_web_turn, controller)
+            result = steer(session_id=session_id,
                 queued_turn_id=queued_turn_id, expected_turn_id=body["target_turn_id"],
                 client_ingress_id=body["client_ingress_id"])
             self._send_json({"ok": True, **result})

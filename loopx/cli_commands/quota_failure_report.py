@@ -41,8 +41,10 @@ from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
     QuotaIdentityPreconditionError,
+    QuotaRunIndexConflict,
     quota_error_code,
 )
+from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..file_lock import lock_timeout_error_fields
 
 QUOTA_EVENT_KINDS = {
@@ -86,16 +88,21 @@ def quota_failure_payload(
     registry_path: Path,
     runtime_root_arg: str | None,
     error: Exception,
+    resolved_runtime_root: Path | None = None,
+    goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     command = args.quota_command
     lock_timeout_fields = lock_timeout_error_fields(error)
     verbose_debug = verbose_debug_fields(
         error, verbose=bool(getattr(args, "verbose", False))
     )
+    node_diagnostic = node_probe_diagnostic_fields(error)
     recommended_action = (
         error.recommended_action
         if isinstance(error, EffectRuntimeHostPermissionError)
-        else "fix quota/status collection before spending automatic compute"
+        else node_diagnostic.get(
+            "recommended_action", "fix quota/status collection before spending automatic compute"
+        )
     )
     # Observation and execution callers consume the same authority rejection.
     # Preserve its typed recovery instead of losing it at the early read return.
@@ -132,6 +139,7 @@ def quota_failure_payload(
             **verbose_debug,
             **lock_timeout_fields,
             **authority_failure,
+            **node_diagnostic,
         }
 
     # A managed-runtime failure already carries a bounded, public-safe message
@@ -162,22 +170,51 @@ def quota_failure_payload(
         "recommended_action": recommended_action,
         **verbose_debug,
         **lock_timeout_fields,
+        **node_diagnostic,
     }
     if payload["error_code"] == "quota_unexpected_collection_error":
         payload["error_class"] = type(error).__name__
         diagnostic_code = getattr(error, "diagnostic_code", None)
         if isinstance(error, EffectRuntimeRemoteError) and isinstance(diagnostic_code, str):
             payload["diagnostic_code"] = diagnostic_code
+    if isinstance(error, QuotaRunIndexConflict):
+        payload.update(
+            status=error.reason_code,
+            reason="the quota run index changed before the spend could commit",
+            appended=False,
+            recommended_action=(
+                "for a bound spend, rerun quota should-run with the same Turn "
+                "identity and follow its returned settlement command. For an "
+                "unbound spend, obtain a fresh preview before retrying."
+            ),
+        )
+        if error.settlement_identity is not None and resolved_runtime_root is not None:
+            from .refresh_recovery import original_turn_guard_command
+
+            identity = error.settlement_identity
+            guard_command = original_turn_guard_command(
+                identity, registry_path=registry_path, runtime_root=resolved_runtime_root,
+                goal_ref=goal_ref, available_capabilities=args.available_capabilities or (),
+            )
+            payload["settlement_recovery"] = {
+                "required": True,
+                "settlement_identity": identity.as_dict(),
+                "next_cli_actions": [guard_command],
+                "instruction": (
+                    "Read the original Turn. Execute only its settlement_owed command if present. "
+                    "If none is returned, stop this spend retry."
+                ),
+            }
     if isinstance(error, HeartbeatReceiptIdentityConflictError):
         payload.update({
             "status": "heartbeat_receipt_identity_conflict",
             "effective_action": EffectiveAction.QUOTA_SKIP.value,
             "recommended_action": (
-                "Rerun quota should-run with the same --turn-instance-id and without "
-                "--todo-id or --replan-obligation-id to read the bound Turn's recovery "
-                "contract. Settle verified work or record its verified blocked closeout; "
-                "do not replace the committed binding, repair receipt storage, or invent "
-                "a new Turn id. Independent work belongs to the next real host Turn."
+                "If the conflict reports a replaced task lease generation, wait for the next real host Turn "
+                "to project execution-loss closeout without quota spend. A replacement lease cannot resume "
+                "the original Turn. For other binding conflicts, rerun quota should-run with the same "
+                "--turn-instance-id and without --todo-id or --replan-obligation-id to read the bound Turn's "
+                "recovery contract. Keep the committed binding and receipt storage intact."
             ),
         })
     if isinstance(error, CloseoutQueryUnavailableError):
@@ -499,19 +536,12 @@ def _bounded_quota_transport_failure(
     return result if _failure_output_size(result) <= limit else _compact_quota_failure()
 
 
-def quota_decision_transport_failure_payload(
+def quota_decision_transport_diagnostic(
     args: argparse.Namespace,
     committed: Mapping[str, object],
     error: Exception,
-    *,
-    capture_directory: Path | None,
-    capture_sha256: str | None = None,
 ) -> dict[str, object]:
-    """Report a post-guard failure with the original receipt and capture.
-
-    The saved digest, when available, comes from publication rather than
-    reopening the path to establish a new identity.
-    """
+    """Keep receipt evidence from a failed delivery without projecting work."""
     typed_transport = isinstance(error, QuotaDecisionTransportError)
     reason = (
         " ".join(str(error).split())[:500] if typed_transport
@@ -539,6 +569,19 @@ def quota_decision_transport_failure_payload(
     if not typed_transport:
         failure["error_class"] = type(error).__name__
         failure.update(verbose_debug_fields(error, verbose=bool(getattr(args, "verbose", False))))
+    return failure
+
+
+def quota_decision_transport_failure_payload(
+    args: argparse.Namespace,
+    committed: Mapping[str, object],
+    error: Exception,
+    *,
+    capture_directory: Path | None,
+    capture_sha256: str | None = None,
+) -> dict[str, object]:
+    """Report the failure with the digest returned by the capture writer."""
+    failure = quota_decision_transport_diagnostic(args, committed, error)
     limit = getattr(args, "max_page_output_bytes", None) if args.format == "json" else None
     reader = getattr(args, "_quota_failure_reader", None)
     if limit is not None:
@@ -565,6 +608,7 @@ def quota_validation_failure_payload(
     *,
     registry_path: Path,
     runtime_root_arg: str | None,
+    max_output_bytes: int | None = None,
 ) -> dict[str, object]:
     command = args.quota_command
     if command not in QUOTA_EVENT_KINDS:
@@ -584,7 +628,7 @@ def quota_validation_failure_payload(
             "groups": {},
             "health_items": [],
         }
-    return {
+    failure: dict[str, object] = {
         "ok": False,
         "mode": command,
         "goal_id": args.goal_id,
@@ -598,6 +642,9 @@ def quota_validation_failure_payload(
         "source": "quota",
         "recommended_action": "fix the command arguments before retrying",
     }
+    if max_output_bytes is not None and _failure_output_size(failure) > max_output_bytes:
+        return _quota_budget_failure_payload(str(exc), max_output_bytes)
+    return failure
 
 
 

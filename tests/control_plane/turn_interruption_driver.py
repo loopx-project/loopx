@@ -1,0 +1,73 @@
+"""Run the real Turn CLI in a disposable process, stopping at a named IO boundary."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+
+from loopx.cli import main
+from loopx.cli_commands import turn_run_once
+from loopx.control_plane.turn_driver import executor
+
+
+def run():
+    root = Path(os.environ["FAULT_ROOT"])
+    boundary = os.environ.get("FAULT_BOUNDARY")
+
+    def pause():
+        (root / "paused").write_text(boundary)
+        os.kill(os.getpid(), signal.SIGSTOP)
+
+    def observe_provider(provider, step):
+        def observed(*args, **kwargs):
+            if kwargs.get("dry_run") or kwargs.get("execute") is False:
+                return provider(*args, **kwargs)
+            if boundary == step + "_before_effect":
+                pause()
+            runtime = kwargs["runtime_root_override"] if step == "writeback" else args[0]["runtime_root"]
+            index = Path(runtime) / "goals" / kwargs["goal_id"] / "runs" / "index.jsonl"
+            before = index.read_bytes() if index.exists() else b""
+            result = provider(*args, **kwargs)
+            after = index.read_bytes() if index.exists() else b""
+            assert after.startswith(before)
+            appended = [json.loads(line) for line in after[len(before):].splitlines()]
+            with (root / "provider-io.jsonl").open("a") as stream:
+                stream.write(json.dumps({"step": step, "rows": appended}) + "\n")
+            return result
+        return observed
+
+    write_journal = executor._write_journal
+    append_event = turn_run_once.append_cli_rollout_event
+
+    def checkpoint(path, journal, **kwargs):
+        phases = journal.get("completed_phases", [])
+        before = (
+            boundary == "writeback" and phases == ["host_execute", "typed_result", "validation", "durable_writeback"]
+            or boundary == "spend" and phases == ["host_execute", "typed_result", "validation", "durable_writeback", "quota_spend"]
+        )
+        if before:
+            pause()
+        write_journal(path, journal, **kwargs)
+        if (
+            boundary == "intent" and journal.get("host_attempt_count") == 1 and not phases
+            or boundary == "result" and phases == ["host_execute", "typed_result"]
+            or boundary == "receipt" and journal.get("status") == "committed"
+        ):
+            pause()
+
+    def rollout(payload, **kwargs):
+        step = {"refresh_state": "writeback", "quota_spend": "spend"}.get(kwargs.get("event_kind"))
+        if step and boundary == step + "_run_only":
+            pause()
+        return append_event(payload, **kwargs)
+
+    executor._write_journal = checkpoint
+    turn_run_once.refresh_state_run = observe_provider(turn_run_once.refresh_state_run, "writeback")
+    turn_run_once.spend_quota_slot = observe_provider(turn_run_once.spend_quota_slot, "spend")
+    turn_run_once.append_cli_rollout_event = rollout
+    return main(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())

@@ -313,6 +313,43 @@ def test_cross_runtime_lock_respects_a_live_typescript_holder(tmp_path: Path) ->
         )
 
 
+def test_cross_runtime_lock_spaces_stale_checks_and_still_probes_at_deadline(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    target = tmp_path / ".goal-lifetime"
+    effect_lock = Path(f"{target}.ts-effect.lock")
+    owner = json.dumps({"pid": os.getpid(), "token": "live-holder"})
+    effect_lock.write_text(owner, encoding="utf-8")
+    now = 0.0
+    checks = []
+    waits = []
+    reclaim = file_lock._reclaim_stale_effect_mutation_lock
+
+    def sleep(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    def observe(path):
+        checks.append(now)
+        return reclaim(path)
+
+    monkeypatch.setattr(file_lock, "time", SimpleNamespace(
+        monotonic=lambda: now, sleep=sleep, time=file_lock.time.time,
+    ))
+    monkeypatch.setattr(file_lock, "_reclaim_stale_effect_mutation_lock", observe)
+    with pytest.raises(LockAcquireTimeoutError) as failure:
+        with exclusive_cross_runtime_file_lock(
+            target, timeout_seconds=0.03, poll_interval_seconds=0.005,
+            stale_probe_interval_seconds=0.05,
+        ):
+            pytest.fail("a live owner must keep the mutation marker")
+    assert waits == pytest.approx([0.005] * 6)
+    assert checks == pytest.approx([0.0, 0.03])
+    assert failure.value.incident["waiter"]["waited_seconds"] == 0.03
+    assert effect_lock.read_text(encoding="utf-8") == owner
+
+
 def test_cross_runtime_windows_pid_probe_is_non_signaling(monkeypatch) -> None:
     calls: list[int] = []
 
@@ -327,7 +364,8 @@ def test_cross_runtime_windows_pid_probe_is_non_signaling(monkeypatch) -> None:
     assert calls == [1234]
 
 
-def test_cross_runtime_lock_reclaims_a_dead_typescript_holder(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stale_probe_interval", [0.0, 0.05])
+def test_cross_runtime_lock_reclaims_a_dead_typescript_holder(tmp_path: Path, stale_probe_interval: float) -> None:
     target = tmp_path / ".task-leases"
     effect_lock = Path(f"{target}.ts-effect.lock")
     effect_lock.write_text(
@@ -338,6 +376,7 @@ def test_cross_runtime_lock_reclaims_a_dead_typescript_holder(tmp_path: Path) ->
     with exclusive_cross_runtime_file_lock(
         target,
         timeout_seconds=0.2,
+        stale_probe_interval_seconds=stale_probe_interval,
         operation="task-lease-transfer",
     ):
         owner = json.loads(effect_lock.read_text(encoding="utf-8"))
@@ -518,7 +557,7 @@ def test_cross_runtime_cleanup_failure_cannot_replace_success(
     with exclusive_cross_runtime_file_lock(target, timeout_seconds=0.2):
         pass
 
-    assert calls == [True]
+    assert calls == [True, True]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 extended path regression")
@@ -751,3 +790,75 @@ def test_invalid_utf8_holder_preserves_timeout_incident_and_lock_recovery(
     with exclusive_file_lock(target, timeout_seconds=0):
         assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_LIVE
     assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_RELEASED
+
+
+def test_lock_holder_machine_id_survives_dhcp_hostname_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    file_lock.lock_holder_machine_id.cache_clear()
+    monkeypatch.setattr(file_lock.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        file_lock.subprocess,
+        "run",
+        lambda *a, **kw: file_lock.subprocess.CompletedProcess(
+            a[0],
+            0,
+            stdout='    "IOPlatformUUID" = "11111111-2222-3333-4444-555555555555"\n',
+            stderr="",
+        ),
+    )
+    mid = file_lock.lock_holder_machine_id()
+    assert mid is not None
+    assert len(mid) == 24
+    assert "11111111" not in mid
+
+    target = tmp_path / "turn.lock"
+    holder = lock_holder_path(target)
+    dead_pid = 2_147_483_647
+
+    # Matching opaque machine_id recovers dead local PID even when DHCP hostname drifted.
+    holder.write_text(
+        json.dumps(
+            _holder_fields(
+                host="dhcp-host-before.example",
+                machine_id=mid,
+                pid=dead_pid,
+                acquired_at="2026-12-05T22:16:36Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(file_lock, "lock_holder_host_label", lambda: "dhcp-host-after.example")
+    monkeypatch.setattr(file_lock, "process_is_alive", lambda _pid: False)
+    state, record = file_lock.lock_holder_liveness(target)
+    assert state == file_lock.LOCK_HOLDER_DEAD
+    assert record["machine_id"] == mid
+
+    # Mismatched machine_id stays foreign_host fail-closed even when hostnames collide.
+    holder.write_text(
+        json.dumps(
+            _holder_fields(
+                host="dhcp-host-after.example",
+                machine_id="0" * 24,
+                pid=dead_pid,
+                acquired_at="2026-12-05T22:16:36Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_FOREIGN_HOST
+
+    # Legacy records without machine_id preserve fail-closed hostname comparison.
+    holder.write_text(
+        json.dumps(
+            _holder_fields(
+                host="dhcp-host-before.example",
+                pid=dead_pid,
+                acquired_at="2026-12-05T22:16:36Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_FOREIGN_HOST
+    file_lock.lock_holder_machine_id.cache_clear()

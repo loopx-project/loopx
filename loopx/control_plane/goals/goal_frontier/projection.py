@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import Literal, overload
 
+from ...todos.resume_planning import read_todo_deferred_work_counts
 from ..goal_vision_read_model import _compact_projection_text
 
 Payload = dict[str, object]
@@ -14,6 +16,38 @@ VISION_CONTINUATION_AUDIT_SCHEMA_VERSION = "vision_continuation_audit_v0"
 VISION_GAP_JUDGE_SCHEMA_VERSION = "vision_gap_judge_v0"
 AUTONOMOUS_REPLAN_DECISION_SCHEMA_VERSION = "autonomous_replan_decision_v0"
 AUTONOMOUS_REPLAN_REQUIRED_MODE = "autonomous_replan_required"
+
+
+class GoalFrontierProjectionContext(dict[str, object]):
+    """Typed goal-frontier context keeping ``dict`` compatibility for callers."""
+
+    @overload
+    def __getitem__(self, key: Literal["schema_version"]) -> str: ...
+    @overload
+    def __getitem__(self, key: str) -> object: ...
+    def __getitem__(self, key: str) -> object:
+        return super().__getitem__(key)
+
+    @overload
+    def get(
+        self,
+        key: Literal[
+            "replan_obligation", "vision_wait_state", "latest_replan_ack",
+            "projected_replan_ack", "replan_transition_ack", "run_replan_transition_ack",
+        ],
+        default: object = None,
+        /,
+    ) -> Payload | None: ...
+    @overload
+    def get(self, key: Literal["replan_scope", "goal_frontier_projection"], default: object = None, /) -> Payload: ...
+    @overload
+    def get(
+        self, key: Literal["acceptance_gaps", "replan_transition_candidates"], default: object = None, /,
+    ) -> list[Payload]: ...
+    @overload
+    def get(self, key: str, default: object = None, /) -> object: ...
+    def get(self, key: str, default: object = None, /) -> object:
+        return super().get(key, default)
 
 
 def safe_non_negative_int(value: object) -> int:
@@ -29,13 +63,51 @@ def autonomous_replan_is_required(replan_obligation: PayloadView | None) -> bool
     return bool(replan_obligation and replan_obligation.get("required"))
 
 
+def _compact_todo_id(item: object) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    text = str(item.get("todo_id") or "").strip()
+    return text or None
+
+
+def _deferred_successors(summary: Payload | None, *, agent_id: str | None) -> Payload:
+    source = summary if isinstance(summary, dict) else {}
+    counts = read_todo_deferred_work_counts(source)
+    raw_candidates = source.get("deferred_resume_candidates")
+    candidates = [
+        item for item in (raw_candidates if isinstance(raw_candidates, Sequence) and not isinstance(raw_candidates, (str, bytes, bytearray)) else ())
+        if isinstance(item, dict)
+    ]
+    ready_todo_ids = [
+        tid for item in candidates[:5] if (tid := _compact_todo_id(item))
+    ]
+    raw_ready_by_agent = counts.get("ready_by_agent")
+    ready_by_agent = raw_ready_by_agent if isinstance(raw_ready_by_agent, dict) else {}
+    projection: Payload = {
+        "ready_count": counts["ready"],
+        "blocked_count": counts["blocked"],
+        "unknown_count": counts["unknown"],
+        "counts_complete": counts["complete"],
+        "current_agent_ready_count": ready_by_agent.get(agent_id, 0) if agent_id else 0,
+        "ready_todo_ids": ready_todo_ids,
+    }
+    if ready_todo_ids:
+        projection["top_ready_todo_id"] = ready_todo_ids[0]
+    return projection
+
+
 def build_vision_gap_judge(
     *,
     goal_id: str | None = None,
     agent_id: str | None,
     acceptance_gaps: Sequence[PayloadView] | None,
 ) -> Payload:
-    """Return the strict done/continue judge for active per-agent vision gaps."""
+    """Return the strict done/continue judge for active per-agent vision gaps.
+
+    The read model keeps the prompt essence compact: unless current evidence
+    satisfies, blocks, or supersedes the active vision, the agent should judge
+    the vision as still CONTINUE.
+    """
 
     first_gap = next((g for g in (acceptance_gaps or ()) if isinstance(g, dict)), {})
     reason = _compact_projection_text(
@@ -78,8 +150,10 @@ def build_vision_gap_judge(
             "evidence or a compact vision replan trigger before judging."
         ),
         "research_writeback_required_when_used": [
-            "source_url_or_public_reference", "confirmed_or_refuted_finding",
-            "supports_or_refutes_acceptance_gap", "successor_todo_or_vision_replan_trigger",
+            "source_url_or_public_reference",
+            "confirmed_or_refuted_finding",
+            "supports_or_refutes_acceptance_gap",
+            "successor_todo_or_vision_replan_trigger",
         ],
         "done_only_when": [
             "authoritative_evidence_satisfies_acceptance",
@@ -102,7 +176,12 @@ def build_vision_continuation_audit(
     agent_id: str | None,
     acceptance_gaps: Sequence[PayloadView] | None,
 ) -> Payload | None:
-    """Return the closeout audit contract for an open per-agent vision gap."""
+    """Return the closeout audit contract for an open per-agent vision gap.
+
+    This is a read-path contract: quota/status can tell an agent that the
+    selected todo is only a step toward the active vision. Writeback still goes
+    through normal todo, evidence, and refresh-state commands.
+    """
 
     compact_gaps = [gap for gap in (acceptance_gaps or ()) if isinstance(gap, dict)]
     if not compact_gaps:
@@ -126,15 +205,25 @@ def build_vision_continuation_audit(
         "trigger_kinds": list(dict.fromkeys(trigger_kinds))[:5],
         "acceptance_gaps": compact_gaps[:5],
         "vision_gap_judge": build_vision_gap_judge(
-            goal_id=goal_id, agent_id=agent_id, acceptance_gaps=compact_gaps,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            acceptance_gaps=compact_gaps,
         ),
         "authoritative_evidence_kinds": [
-            "changed_files", "public_safe_evidence_records", "public_web_research_findings",
-            "evaluation_outputs", "successor_state", "blocker_state", "superseding_agent_vision",
+            "changed_files",
+            "public_safe_evidence_records",
+            "public_web_research_findings",
+            "evaluation_outputs",
+            "successor_state",
+            "blocker_state",
+            "superseding_agent_vision",
         ],
         "not_satisfied_by": [
-            "todo_completion_alone", "autonomous_replan_ack_alone", "vision_checkpoint_alone",
-            "registry_registration_alone", "no_followup_without_acceptance_evidence",
+            "todo_completion_alone",
+            "autonomous_replan_ack_alone",
+            "vision_checkpoint_alone",
+            "registry_registration_alone",
+            "no_followup_without_acceptance_evidence",
         ],
         "required_before_closeout": [
             "derive_requirements_from_active_vision_and_current_todo",
@@ -189,7 +278,9 @@ def compact_replan_obligation(replan_obligation: PayloadView) -> Payload:
 
 
 def build_autonomous_replan_recommendation(
-    replan_obligation: PayloadView, *, reason: str | None = None,
+    replan_obligation: PayloadView,
+    *,
+    reason: str | None = None,
 ) -> Payload:
     return {
         "recommended_mode": AUTONOMOUS_REPLAN_REQUIRED_MODE,
@@ -219,7 +310,9 @@ def build_autonomous_replan_decision(replan_obligation: PayloadView) -> Payload:
         "decision_plane": "goal_frontier_before_lane_quiet_or_agent_scope_wait",
         "not_disturbed_by": ["monitor_quiet_skip", "agent_scope_wait", "agent_scope_exhausted"],
         "trigger_count": safe_non_negative_int(replan_obligation.get("trigger_count")),
-        "triggers": [t.get("kind") for t in triggers if isinstance(t, dict) and t.get("kind")],
+        "triggers": [
+            kind for trigger in triggers if isinstance(trigger, dict) and (kind := trigger.get("kind"))
+        ],
     }
 
 
@@ -260,7 +353,9 @@ def build_goal_frontier_projection(
 
     compact_acceptance_gaps = [item for item in (acceptance_gaps or ()) if isinstance(item, dict)]
     vision_continuation_audit = build_vision_continuation_audit(
-        goal_id=goal_id, agent_id=agent_id, acceptance_gaps=compact_acceptance_gaps,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        acceptance_gaps=compact_acceptance_gaps,
     )
     projection: Payload = {
         "schema_version": GOAL_FRONTIER_PROJECTION_SCHEMA_VERSION,
@@ -284,9 +379,11 @@ def build_goal_frontier_projection(
             "present": monitor_only_lane,
             "quiet_until_material_transition": monitor_only_lane,
         },
-        "deferred_successors": deferred_successors
-        if isinstance(deferred_successors, dict)
-        else {"ready_count": 0, "blocked_count": 0, "current_agent_ready_count": 0, "ready_todo_ids": []},
+        "deferred_successors": (
+            deferred_successors
+            if isinstance(deferred_successors, dict)
+            else {"ready_count": 0, "blocked_count": 0, "current_agent_ready_count": 0, "ready_todo_ids": []}
+        ),
         "acceptance_gaps": compact_acceptance_gaps[:5],
         "autonomy_blockers": blockers,
         "replan_required": replan_required,

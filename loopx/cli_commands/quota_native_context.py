@@ -6,8 +6,11 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,11 @@ from ..control_plane.effect_runtime import (
 from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
+)
+from ..control_plane.turn_driver.codex_execution_preparation import (
+    NativeRecoveryLeaseUnavailable,
+    guard_native_recovery_publication,
+    require_native_recovery_lease,
 )
 from ..control_plane.turn_driver.decision_capture import (
     CONTEXT_CAPTURE_NAVIGATION_GUIDANCE,
@@ -46,13 +54,17 @@ from .quota_context_reader import (
 def _saved_context_transport_failure(
     error: Exception, *, args: argparse.Namespace, receipt: dict[str, Any],
     recovery: dict[str, Any], reader_argv: list[str], source_unverified: bool = False,
+    authority_unverified: bool = False,
 ) -> dict[str, Any]:
     page_bytes, output_bytes = native_context_page_budget()
     limit = getattr(args, "max_page_output_bytes", None)
     if isinstance(limit, int) and limit > 0:
         output_bytes = min(output_bytes, limit)
         page_bytes = min(page_bytes, output_bytes)
-    if source_unverified:
+    if authority_unverified:
+        instruction = ("Read the original receipt with recovery.command. The saved capture remains readable, "
+                       "but publishing ready work requires the original current lease.")
+    elif source_unverified:
         instruction = (
             "The saved source could not be verified. Use recovery.command for diagnostic receipt readback. "
             "Restore an intact, supported capture and retry context-project with its original Goal, Agent, Turn "
@@ -71,13 +83,21 @@ def _saved_context_transport_failure(
         "heartbeat_receipt": receipt, "capture_sha256": args.capture_sha256,
         "recovery": {**recovery, "command": context_capture_read_command(
             Path(recovery["path"]), recovery["sha256"], page_bytes=page_bytes,
-            max_page_output_bytes=output_bytes, list_fields=not source_unverified,
-            select=["/heartbeat_receipt"] if source_unverified else None, reader_argv=reader_argv)},
+            max_page_output_bytes=output_bytes, list_fields=not (source_unverified or authority_unverified),
+            select=["/heartbeat_receipt"] if source_unverified or authority_unverified else None,
+            reader_argv=reader_argv)},
         "instruction": instruction}
 
 
-def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str | None = None) -> dict[str, Any]:
-    """Present an immutable already-decided quota capture, without authority IO.
+def project_saved_context_capture(
+    args: argparse.Namespace, *, hook_session: str | None = None,
+    registry_path: Path | None = None, runtime_root_arg: str | None = None,
+    delivery_proof: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Present an immutable already-decided quota capture.
+
+    Resumed Host preparation rechecks the original claim before publication.
+    Historical capture projection remains independent of live authority.
 
     Publication is delayed until this native tool runs, so the lifecycle owner
     can select its current continuity basis. Optional codec failure returns the
@@ -93,6 +113,7 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
     )
 
     reader_argv = current_loopx_cli_argv()
+    prepared_claim = getattr(args, "prepared_claim_operation_id", None)
     try:
         activation = quota_capture.native_context_activation(args)
         saved_page = bool(getattr(args, "initial_read", False) or getattr(args, "select", None))
@@ -110,7 +131,9 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
         if saved_page and args.page_bytes is not None:
             _validate_context_page_window(args.offset, args.page_bytes, output_limit)
         path, _, payload = _read_capture(args.capture_file, args.capture_sha256,
-                                         private=hook_session is not None)
+                                         private=hook_session is not None or prepared_claim is not None)
+        if payload.get("ok") is False:
+            raise ValueError("The saved capture is diagnostic. Read it with quota context-read.")
         identity = payload.get("agent_identity")
         receipt = payload.get("heartbeat_receipt")
         if (payload.get("ok") is not True or not isinstance(identity, dict) or not isinstance(receipt, dict)
@@ -118,7 +141,7 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
                 or payload.get("goal_id") != args.goal_id or identity.get("agent_id") != args.agent_id
                 or receipt.get("turn_instance_id") != args.turn_instance_id):
             raise ValueError("context-project requires the captured quota decision's exact Goal, Agent and Turn")
-        if args.turn_envelope or args.decision_output_dir or args.decision_handoff_socket:
+        if args.decision_output_dir or args.decision_handoff_socket:
             raise ValueError("context-project presents the saved quota view; it does not change view or handoff")
     except QuotaCommandValidationError as exc:
         return {"ok": False, "reason": str(exc)}
@@ -131,6 +154,12 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
     full_reference = dict(reference)
     version = payload.get("schema_version")
     complete = version == COMPLETE_TURN_DECISION_VERSION
+    publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext
+
+    def authority_refusal(error: Exception) -> dict[str, Any]:
+        return _saved_context_transport_failure(error, args=args, receipt=receipt,
+            recovery=full_reference, reader_argv=reader_argv, authority_unverified=True)
+
     try:
         if not complete and not is_legacy_saved_quota_decision(payload):
             if activation["enabled"]:
@@ -140,11 +169,28 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
                     goal_id=args.goal_id, agent_id=args.agent_id, capture_sha256=args.capture_sha256,
                     hook_session=hook_session)
             raise QuotaDecisionTransportError("Unsupported saved quota decision version or mixed Turn binding.")
-        if complete and not activation["enabled"] and not activation["progressive_enabled"]:
+        if complete and prepared_claim is None and not activation["enabled"] and not activation["progressive_enabled"]:
             assert_complete_turn_decision(payload)
     except (QuotaDecisionTransportError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         return _saved_context_transport_failure(exc, args=args, receipt=receipt,
             recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
+
+    if prepared_claim is not None:
+        from ..history import load_registry
+        from ..paths import resolve_runtime_root
+
+        try:
+            if not complete or registry_path is None:
+                raise ValueError("Native readiness recovery requires a bound complete Turn.")
+            assert_complete_turn_decision(payload)
+            registry_path = registry_path.resolve()
+            runtime_root = resolve_runtime_root(load_registry(registry_path), runtime_root_arg).resolve()
+            require_native_recovery_lease(payload, claim_operation_id=prepared_claim,
+                                          registry_path=registry_path, runtime_root=runtime_root)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            return authority_refusal(exc)
+        publication_guard = partial(guard_native_recovery_publication, payload,
+            claim_operation_id=prepared_claim, registry_path=registry_path, runtime_root=runtime_root)
 
     captured_decision = {"path": str(path)}
     if complete and activation["progressive_enabled"]:
@@ -158,6 +204,12 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
         else:
             captured_decision["sha256"] = args.capture_sha256
 
+    from .quota_request import quota_detail_sections_from_args
+
+    detail_sections = quota_detail_sections_from_args(args)
+    include_vision_detail = "vision" in detail_sections or quota_capture.has_captured_vision_detail(payload)
+    include_goal_acceptance_detail = "goal_acceptance" in detail_sections
+    include_agent_todos_detail = "agent-todos" in detail_sections
     mode = "full"
     target = None
     native_prepared = False
@@ -168,20 +220,33 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
         # Recovery is presentation of this exact saved decision, including its
         # original Turn. It does not need a supported host or a native session.
         try:
-            navigation = quota_capture.progressive_context_capture_view(payload, args,
-                runtime_root=Path(getattr(args, "_context_delivery_machine_runtime", path.parent)),
-                directory=None, reader_argv=reader_argv, captured_decision=captured_decision, page_attached=saved_page)
-            if saved_page:
-                return _saved_context_read_page(args, navigation, initial_reference=None,
-                    initial_read_plan=None, output_limit=output_limit, reader_argv=reader_argv)
-            return navigation
+            navigation, stateless_initial_reference, stateless_vision_detail = (
+                quota_capture._progressive_context_capture_view_with_initial_reference(
+                    payload, args,
+                    runtime_root=Path(getattr(args, "_context_delivery_machine_runtime", path.parent)),
+                    directory=None, reader_argv=reader_argv, captured_decision=captured_decision,
+                    page_attached=saved_page)
+            )
+            with publication_guard():
+                if saved_page:
+                    return _saved_context_read_page(args, navigation, initial_reference=stateless_initial_reference,
+                        initial_read_plan=None, output_limit=output_limit, reader_argv=reader_argv,
+                        include_vision_detail=stateless_vision_detail, fallback_capture=full_reference,
+                        delivery_proof=delivery_proof)
+                if delivery_proof is not None and isinstance(navigation, dict):
+                    delivery_proof["captured_payload"] = payload
+                return navigation
+        except NativeRecoveryLeaseUnavailable as exc:
+            return authority_refusal(exc)
         except (QuotaDecisionTransportError, OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
             if complete:
                 return _saved_context_transport_failure(exc, args=args, receipt=receipt,
                     recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
             # Historical readers keep their original fallback below.
     try:
-        from ..control_plane.turn_driver.codex_context import codex_context_directory, prepare_codex_context
+        from ..control_plane.turn_driver.codex_context import (
+            NativePreparedSource, codex_context_directory, prepare_codex_context,
+        )
 
         if not activation["enabled"]:
             raise ValueError("context delivery is off")
@@ -217,14 +282,12 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
         transport = _capture_selection_transport_template(payload, args, capture_root=root)
         presentation = payload
         if args.initial_read and activation["progressive_enabled"] and not complete:
-            from .quota_presentation import _project_quota_cli_payload
-            from ..control_plane.quota.turn_envelope import project_captured_replan_cli_view
+            from .quota_presentation import project_saved_quota_initial_view
 
             # Keep the saved bytes intact. Stage unstaged readers against the
             # exact path just verified here, including a digest-bound copy.
-            presentation = _project_quota_cli_payload(
-                project_captured_replan_cli_view(payload, captured_decision_path=str(path)),
-                argparse.Namespace(quota_command="should-run"), frozenset(), None,
+            presentation = project_saved_quota_initial_view(
+                payload, detail_sections, captured_decision_path=str(path),
             )
             if "host_poll_receipt" in payload:
                 presentation["host_poll_receipt"] = payload["host_poll_receipt"]
@@ -232,10 +295,23 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
             goal_id=args.goal_id, agent_id=args.agent_id, surface="complete_turn" if complete else "quota_packet",
             capture_id=args.capture_sha256,
             continuity_generation=getattr(args, "_context_delivery_generation", None),
-            progressive_enabled=activation["progressive_enabled"], selection_command_args_template=transport,
+            progressive_enabled=activation["progressive_enabled"], max_page_output_bytes=caller_output_limit,
+            selection_command_args_template=transport,
             captured_decision=captured_decision if activation["progressive_enabled"]
+                and not args.select and not getattr(args, "list_fields", False)
+                and not include_vision_detail
                 and (args.initial_read or "sha256" in captured_decision) else None,
-            hook_session=hook_session, saved_capture=True)
+            hook_session=hook_session, saved_capture=True, publication_guard=publication_guard,
+            prepared_source=NativePreparedSource(prepared_claim, path) if prepared_claim is not None else None,
+            include_vision_detail=include_vision_detail,
+            include_goal_acceptance_detail=include_goal_acceptance_detail,
+            include_agent_todos_detail=include_agent_todos_detail)
+        if prepared_claim is not None and not prepared.published_natively:
+            return _saved_context_transport_failure(
+                QuotaDecisionTransportError("Ready context was not published to the original native session. "
+                    "Use the native context directory from ready_context_command_template."),
+                args=args, receipt=receipt, recovery=full_reference, reader_argv=reader_argv,
+            )
         projected = prepared.delivery
         initial_read_plan = prepared.initial_read_plan
         native_prepared = True
@@ -255,11 +331,14 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
                 "context_delivery": activation},
             max_page_output_bytes=caller_output_limit,
             first_read_page_bytes=args.page_bytes if args.initial_read else None, page_attached=saved_page,
+            include_vision_detail=activation["progressive_enabled"] and include_vision_detail,
             reader_argv=reader_argv)
         reference = {key: native_view[key] for key in ("path", "sha256", "command")}
         mode, target = native_view["mode"], native_view.get("target")
         initial_reference = native_view.get("first_read_reference")
         native_view = model_context_reference(native_view, reader_argv=reader_argv)
+    except NativeRecoveryLeaseUnavailable as exc:
+        return authority_refusal(exc)
     except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         if not complete:
             raise
@@ -285,10 +364,17 @@ def project_saved_context_capture(args: argparse.Namespace, *, hook_session: str
         "instruction": "Presentation of the original decision only; authority and freshness are unchanged. "
             + (CONTEXT_CAPTURE_NAVIGATION_GUIDANCE if activation["enabled"] else CONTEXT_CAPTURE_READ_GUIDANCE)}
     navigation = native_view or result
-    if saved_page:
-        return _saved_context_read_page(args, navigation, initial_reference=initial_reference,
-            initial_read_plan=initial_read_plan, output_limit=output_limit, reader_argv=reader_argv)
-    return navigation
+    try:
+        with nullcontext() if native_prepared else publication_guard():
+            if saved_page:
+                return _saved_context_read_page(args, navigation, initial_reference=initial_reference,
+                    initial_read_plan=initial_read_plan, output_limit=output_limit, reader_argv=reader_argv,
+                    include_vision_detail=include_vision_detail, fallback_capture=full_reference, delivery_proof=delivery_proof)
+            if delivery_proof is not None and isinstance(navigation, dict):
+                delivery_proof["captured_payload"] = payload
+            return navigation
+    except NativeRecoveryLeaseUnavailable as exc:
+        return authority_refusal(exc)
 
 
 def _handle_context_config(
@@ -348,13 +434,16 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
     from ..control_plane.turn_driver.codex_context import (
         CONTEXT_LIFECYCLE_HOOKS, codex_context_directory, codex_context_hook,
         native_context_event_eligible, native_execution_preparation_request,
-        record_native_execution_preparation,
+        record_native_execution_preparation, record_native_preparation_settlement,
     )
     from ..control_plane.turn_driver.codex_execution_preparation import (
         LegacyNativePreparationCapture,
+        NativeClaimRejected,
+        NativePreparationTurnUnavailable,
         codex_execution_preparation_context,
         codex_execution_preparation_readback_context,
         execute_codex_execution_preparation,
+        native_preparation_turn_is_settled,
     )
 
     # Context transport remains read-only.  An exact typed Host preparation
@@ -370,6 +459,10 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                 and event.get("hook_event_name") in CONTEXT_LIFECYCLE_HOOKS):
             directory = codex_context_directory(directory=args.codex_context_dir,
                 root=getattr(args, "codex_context_root", None), session=event.get("session_id"), create=True)
+            if directory is None:
+                raise ValueError("context directory unavailable")
+            scenario = activation["scenario"]
+            progressive_enabled = activation["progressive_enabled"]
             payload = codex_context_hook(directory, event)
             request = None
             preparation_context = ""
@@ -381,15 +474,22 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                     if "claim_source_sha256" not in request or not request.get("turn_instance_id"):
                         raise LegacyNativePreparationCapture()
                     if request.get("readback_only") is True:
-                        preparation_context = codex_execution_preparation_readback_context(request) or ""
+                        if native_preparation_turn_is_settled(request):
+                            record_native_preparation_settlement(directory, event, request)
+                        else:
+                            preparation_context = codex_execution_preparation_readback_context(
+                                request, scenario=scenario, context_directory=directory,
+                                progressive_enabled=progressive_enabled,
+                            ) or ""
                     else:
                         capture = Path(tempfile.mkdtemp(prefix="prepared-", dir=directory)) / "ready"
                         receipt = execute_codex_execution_preparation(
                             request,
                             cwd=workspace.resolve(),
-                            scenario=activation["scenario"],
+                            scenario=scenario,
                             capture_directory=capture,
                             context_directory=Path(directory),
+                            progressive_enabled=progressive_enabled,
                         )
                         record_native_execution_preparation(
                             directory,
@@ -401,18 +501,21 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                         # a model must not need a second guard to obtain its
                         # Goal, task, requirements and settlement contract.
                         source = capture / "decision.json"
-                        # The saved-capture reader never rereads authority or admits work.
                         digest = receipt.pop("capture_sha256")
                         receipt.pop("capture_path")
+                        route = request["authority_route"]
                         receipt["context"] = project_saved_context_capture(argparse.Namespace(**{
                             **vars(args), "quota_command": "context-project",
                             "capture_file": str(source),
                             "capture_sha256": digest,
                             "goal_id": request["goal_id"], "agent_id": request["agent_id"],
                             "turn_instance_id": request["turn_instance_id"],
-                        }), hook_session=event["session_id"])
+                            "prepared_claim_operation_id": receipt["claim_operation_id"],
+                        }), hook_session=event["session_id"],
+                            registry_path=Path(route["registry_path"]), runtime_root_arg=route["runtime_root"])
                         context = receipt["context"]
                         if context.get("ok") is False:
+                            receipt["normal_delivery_allowed"] = False
                             recovery = context.get("recovery")
                             if isinstance(recovery, dict) and isinstance(recovery.get("command"), str):
                                 context["recovery_command"] = recovery["command"]
@@ -424,6 +527,13 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                         preparation_context = codex_execution_preparation_context(receipt)
             except LegacyNativePreparationCapture as error:
                 preparation_context = str(error)
+            except (NativeClaimRejected, NativePreparationTurnUnavailable) as error:
+                preparation_context = str(error)
+                if request is not None:
+                    record_native_execution_preparation(
+                        directory, event, source_sha256=request["source_sha256"], receipt=None,
+                        claim_rejected=isinstance(error, NativeClaimRejected),
+                    )
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError, RecursionError):
                 # Reconcile only the attempted source. A concurrent guard
                 # can replace recovery, so it must never be reserved here.
@@ -432,7 +542,10 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                         directory, event, readback_for=request["source_sha256"],
                     )
                     if readback is not None:
-                        preparation_context = codex_execution_preparation_readback_context(readback) or ""
+                        preparation_context = codex_execution_preparation_readback_context(
+                            readback, scenario=scenario, context_directory=directory,
+                            progressive_enabled=progressive_enabled,
+                        ) or ""
             if preparation_context:
                 existing = payload.get("hookSpecificOutput")
                 existing_context = str(existing.get("additionalContext") or "") if isinstance(existing, dict) else ""
@@ -453,8 +566,9 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
     """Dispatch captured reads and native lifecycle IO before quota authority access."""
     from . import quota_capture
 
-    if getattr(args, "complete_turn", False) and (args.quota_command != "should-run" or args.format != "json"):
-        print_payload({"ok": False, "reason": "--complete-turn requires JSON quota should-run"}, args.format, str)
+    if getattr(args, "prepared_claim_operation_id", None) is not None and args.quota_command != "context-project":
+        print_payload({"ok": False, "reason": "--prepared-claim-operation-id requires quota context-project"},
+                      args.format, str)
         return 1
     if getattr(args, "scheduler_observation", False):
         from .quota_request import validate_scheduler_observation_request
@@ -538,16 +652,58 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
             )
         return _handle_context_hook(args, activation=activation)
     if args.quota_command == "context-project":
-        payload = project_saved_context_capture(args)
+        from ..control_plane.goals.peer_coordination_digest_source import (
+            maybe_commit_captured_peer_coordination_cursor,
+        )
+
+        delivery_proof: dict[str, Any] = {}
+        payload = project_saved_context_capture(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            delivery_proof=delivery_proof,
+        )
         print_payload(payload, args.format, lambda value: str(value.get("command", value.get("reason", ""))))
+        sys.stdout.flush()
+        if payload.get("ok") is True:
+            try:
+                maybe_commit_captured_peer_coordination_cursor(
+                    args,
+                    emitted_payload=payload,
+                    delivery_proof=delivery_proof,
+                    registry_path=registry_path,
+                    runtime_root_arg=runtime_root_arg,
+                )
+            except Exception:  # noqa: BLE001 - best-effort cursor commit never blocks delivered projection.
+                pass
         return 0 if payload["ok"] else 1
     if args.quota_command == "context-read":
         from ..command_invocation import current_loopx_cli_argv
+        from ..control_plane.goals.peer_coordination_digest_source import (
+            maybe_commit_captured_peer_coordination_cursor,
+        )
 
         # Presentation recovery reads the original capture, never current Goal
         # state. In particular it must not evaluate a guard or append a receipt.
-        payload = quota_capture.read_context_capture(args, reader_argv=current_loopx_cli_argv())
+        delivery_proof = {}
+        payload = quota_capture.read_context_capture(
+            args,
+            reader_argv=current_loopx_cli_argv(),
+            delivery_proof=delivery_proof,
+        )
         print_payload(payload, args.format, lambda value: str(value.get("content", value.get("reason", ""))))
+        sys.stdout.flush()
+        if payload.get("ok") is True:
+            try:
+                maybe_commit_captured_peer_coordination_cursor(
+                    args,
+                    emitted_payload=payload,
+                    delivery_proof=delivery_proof,
+                    registry_path=registry_path,
+                    runtime_root_arg=runtime_root_arg,
+                )
+            except Exception:  # noqa: BLE001 - best-effort cursor commit never blocks delivered readback.
+                pass
         return 0 if payload["ok"] else 1
     if args.quota_command == "replan-view":
         return handle_replan_view(args, print_payload)

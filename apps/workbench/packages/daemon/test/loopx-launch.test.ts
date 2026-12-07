@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { imagePathNote } from '../src/attachments.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
+import { HttpError } from '../src/errors.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 
 // A core shaped like the real one: projects carry an opaque reference and a title, never a path,
@@ -77,7 +79,7 @@ function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manag
   const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), 'loopx-data-'));
   const service = new LoopxService({
     dataDir, core,
-    adapters: new Map([['codex', { id: 'codex' }], ['claude', { id: 'claude' }]]) as never,
+    adapters: new Map([['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }], ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
     dirs: { all: () => [root] } as never,
     cli: { command: [process.execPath, fake], registry },
   });
@@ -92,12 +94,23 @@ const interrupted = (turnId: string) => ({ type: 'turn.error', turnId, data: { c
 const rejects = (p: Promise<unknown>, status: number, code?: string) =>
   assert.rejects(p, (err: any) => err.status === status && (code === undefined || err.details?.code === code));
 
-test('a directory the core granted is found by its reference alone, and the core gets its own permission words', async () => {
+test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-granted --scan-path, while outside or missing dirs are rejected', async () => {
   const { service } = harness();
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
   assert.equal(preview.workspace, granted);
   assert.equal(proposals.get(preview.proposalId).normalized_parameters.permission, 'workspace_write_on_confirmation');
-  await rejects(service.preview({ ...launch, cwd: other, permission: 'read_only' }), 409, 'workspace_not_granted');
+  assert.equal(proposals.get(preview.proposalId).normalized_parameters.workspace_path, undefined);
+
+  // An allowed workdir not pre-granted via --scan-path passes its verified workspace_path through.
+  const ungrantedPreview = await service.preview({ ...launch, cwd: other, permission: 'read_only' });
+  assert.equal(ungrantedPreview.workspace, other);
+  assert.equal(proposals.get(ungrantedPreview.proposalId).normalized_parameters.workspace_path, other);
+  assert.equal(proposals.get(ungrantedPreview.proposalId).normalized_parameters.workspace_ref, workspaceRef(other));
+
+  // Outside LOOPX_WORKBENCH_WORKDIRS or missing directories are still strictly rejected with 400.
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-outside-')));
+  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400);
+  await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);
 });
 
 test('a confirmation cannot raise the permission it was previewed with', async () => {
@@ -124,6 +137,36 @@ test('a launch whose first message failed sends it on retry instead of reporting
   const again = await service.apply({ proposalId: preview.proposalId });
   assert.equal(again.reused, true);
   assert.equal(turns.length, 1, 'not sent twice');
+});
+
+test('pictures a launch carries go with its first message for an agent that reads them; for one that cannot they are stored with the conversation and named in the text, and the Goal is created all the same', async () => {
+  const pictures = [{ data: 'AAAA', mimeType: 'image/png' }];
+  const launchWithPictures = (reads: boolean) => {
+    const manager = fakeManager();
+    const stored = { images: [{ data: 'AAAA', mimeType: 'image/png', path: `/data/attachments/img-${reads ? 1 : 2}.png` }] };
+    const sent: Array<{ text: string; images: unknown }> = [];
+    Object.assign(manager.api, {
+      getThread: () => ({ agent: 'codex', model: 'm' }),
+      checkImages: async () => { if (!reads) throw new HttpError(400, 'this agent does not read images'); },
+      attachments: { save: (_id: string, images: unknown) => { assert.deepEqual(images, pictures); return stored; } },
+      startTurn: async (_id: string, input: { text: string; images: unknown }) => { sent.push(input); return { turnId: 'turn-1' }; },
+    });
+    return { ...harness('none', { manager }), sent, stored };
+  };
+  const seeing = launchWithPictures(true);
+  let preview = await seeing.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
+  const done = await seeing.service.apply({ proposalId: preview.proposalId, agent: 'codex', images: pictures });
+  assert.equal(done.threadId, 't1');
+  assert.equal(seeing.sent.length, 1);
+  assert.equal(seeing.sent[0]!.images, pictures, 'sent as pictures');
+  assert.equal(seeing.sent[0]!.text, `开始推进 Goal「${preview.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`);
+  // An agent that cannot read pictures still gets its Goal: the pictures are stored with the conversation and named in the text.
+  const blind = launchWithPictures(false);
+  preview = await blind.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
+  await blind.service.apply({ proposalId: preview.proposalId, agent: 'codex', images: pictures });
+  assert.equal(blind.sent.length, 1, 'the first message goes out');
+  assert.equal(blind.sent[0]!.images.length, 0);
+  assert.ok(blind.sent[0]!.text.endsWith(imagePathNote(blind.stored.images)), 'with where the pictures are kept');
 });
 
 test('joining a Goal works in its registered root, read-only unless the Goal was created writable here', async () => {
@@ -219,11 +262,21 @@ test('a restart between prompt_sent and any answer leaves the first message unce
   assert.notEqual(again.service.binding(done.threadId)!.firstMessage, undefined, 'the text is kept');
 });
 
-test('the granted directories carry where they are here, so a Goal can be pointed at one', async () => {
+test('the granted directories and allowed workdirs carry where they are here, so a Goal can be pointed at one', async () => {
   const { service } = harness();
   let status = 0, payload: any = null;
   const res = { writeHead: (s: number) => { status = s; return res; }, setHeader: () => {}, end: (b: string) => { payload = JSON.parse(b); } };
   assert.equal(await service.handle({ method: 'GET', headers: {} } as never, res as never, '/api/loopx/workspaces', new URL('http://x/api/loopx/workspaces')), true);
   assert.equal(status, 200);
-  assert.deepEqual(payload.workspaces, [{ ref: workspaceRef(granted), title: 'a', path: granted }]);
+  assert.equal(payload.workspaces[0].ref, workspaceRef(granted));
+  assert.equal(payload.workspaces[0].path, granted);
+  assert.ok(payload.workspaces.some((w: { path: string }) => w.path === root), 'allowed workdir roots are also selectable');
+});
+
+test('capabilities say whose writing a sandbox holds to the workspace, and writing is every agent’s default', async () => {
+  const { service } = harness();
+  const rows = service.capabilities();
+  const write = (agent: string) => rows.find((r) => r.agent === agent)!.permissions.find((p) => p.id === 'workspace_auto')!;
+  assert.deepEqual([write('codex').sandboxed, write('codex').isDefault], [true, true]);
+  assert.deepEqual([write('claude').sandboxed, write('claude').isDefault], [false, true], 'claude writes on instruction alone, and says so');
 });

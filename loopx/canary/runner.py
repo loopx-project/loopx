@@ -8,13 +8,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
-from ..extensions.process_runtime import remove_owned_tree, terminate_process_tree
+from ..extensions.process_runtime import force_terminate_process, remove_owned_tree
 from .planner import (
     REPO_ROOT,
     build_catalog_canary_plan,
@@ -27,6 +30,7 @@ from .smoke_profiles import list_smoke_suite_profiles, resolve_smoke_suite_profi
 CANARY_RUN_SCHEMA_VERSION = "catalog_canary_run_v0"
 CANARY_SMOKE_SUITE_RUN_SCHEMA_VERSION = "canary_smoke_suite_run_v0"
 CANARY_SMOKE_SUITE_PROFILE_SCHEMA_VERSION = "canary_smoke_suite_profiles_v0"
+CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION = "canary_smoke_suite_guard_failure_v0"
 NO_WRITE_ARGS_BY_SCRIPT = {
     "canary-promotion-readiness-smoke.py": [
         "--no-write-evidence",
@@ -55,6 +59,10 @@ SERIAL_SMOKE_SCRIPTS = {
     "issue-fix-workflow-e2e-smoke.py": (
         "creates a temporary git repository and can race host git cleanup when "
         "run beside other git-heavy smokes"
+    ),
+    "control-plane-integrated-canary-smoke.py": (
+        "enforces a strict <= 60s wall-clock latency budget across real File+SQLite "
+        "loops and false-fails under parallel CPU contention"
     ),
 }
 PYTHON_BINARIES = {"python", "python3"}
@@ -429,6 +437,49 @@ def _record_maintainability_report(
             result["maintainability_failure_paths"] = paths
 
 
+_ACTIVE_NODE_COMPILE_CACHE: ContextVar[Path | None] = ContextVar(
+    "loopx_canary_node_compile_cache",
+    default=None,
+)
+
+
+def _should_propagate_node_compile_cache() -> bool:
+    return (
+        os.environ.get("NODE_DISABLE_COMPILE_CACHE") != "1"
+        and not os.environ.get("NODE_V8_COVERAGE")
+        and "NODE_COMPILE_CACHE" not in os.environ
+    )
+
+
+@contextmanager
+def _run_scoped_node_compile_cache(
+    cleanup_failures: list[dict[str, object]], *, enabled: bool,
+) -> Iterator[None]:
+    if (
+        not enabled
+        or not _should_propagate_node_compile_cache()
+        or _ACTIVE_NODE_COMPILE_CACHE.get() is not None
+    ):
+        yield
+        return
+    cache_dir = Path(tempfile.mkdtemp(prefix="loopx-smoke-compile-cache-"))
+    os.chmod(cache_dir, 0o700)
+    token = _ACTIVE_NODE_COMPILE_CACHE.set(cache_dir)
+    try:
+        yield
+    finally:
+        _ACTIVE_NODE_COMPILE_CACHE.reset(token)
+        try:
+            remove_owned_tree(cache_dir)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            cleanup_failures.append({
+                "ok": False, "status": "failed",
+                "reason": f"Node compile cache cleanup failed for {cache_dir}: {exc}",
+            })
+
+
 def _run_check(
     check: dict[str, Any],
     *,
@@ -453,7 +504,9 @@ def _run_check(
         return result
 
     started = time.monotonic()
+    launch_error: OSError | None = None
     cleanup_error: str | None = None
+    retain_fixture = False
     root = Path(tempfile.mkdtemp(prefix="loopx-smoke-"))
     try:
         try:
@@ -473,36 +526,57 @@ def _run_check(
                 env.pop(name, None)
             for name in ("TMPDIR", "TEMP", "TMP"):
                 env[name] = str(root)
+            compile_cache_dir = _ACTIVE_NODE_COMPILE_CACHE.get()
+            if compile_cache_dir is not None and _should_propagate_node_compile_cache():
+                env["NODE_COMPILE_CACHE"] = str(compile_cache_dir)
             for name, directory in (
                 ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
                 ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache"),
                 ("OPENCODE_CONFIG_DIR", ".config/opencode"),
             ):
                 env[name] = str(home / directory)
-            with subprocess.Popen(
-                normalized["argv"], cwd=repo_root, env=env,
-                text=True, encoding="utf-8", errors="replace",
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                start_new_session=os.name == "posix",
-            ) as process:
+            try:
+                process = subprocess.Popen(
+                    normalized["argv"], cwd=repo_root, env=env,
+                    text=True, encoding="utf-8", errors="replace",
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=os.name == "posix",
+                )
+            except OSError as exc:
+                launch_error = exc
+            else:
                 try:
                     stdout, stderr = process.communicate(timeout=timeout_seconds)
-                except BaseException:
-                    # Deadline/cancellation must stop the owned children
-                    # before deleting their fixture, even after leader exit.
-                    # Reuse OS transport; keep the caller's existing budget.
-                    terminate_process_tree(process, grace_seconds=0)
+                except BaseException as interrupted:
+                    # A failed or interrupted shutdown leaves the fixture
+                    # available to any children whose exit is still uncertain.
+                    retain_fixture = True
+                    try:
+                        force_terminate_process(process, process_tree_owned=True)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                        cleanup_error = f"command cleanup failed; retained {root}: {error}"
+                        interrupted.add_note(cleanup_error)
+                    else:
+                        retain_fixture = False
                     raise
-                completed = subprocess.CompletedProcess(
-                    normalized["argv"], process.returncode, stdout, stderr,
-                )
+                else:
+                    completed = subprocess.CompletedProcess(
+                        normalized["argv"], process.returncode, stdout, stderr,
+                    )
+                finally:
+                    # The Popen context manager also waits for the process.
+                    # After uncertain shutdown, a pipe reader can still own
+                    # its stream. Leave that stream to its process.
+                    if not retain_fixture:
+                        for pipe in (process.stdout, process.stderr):
+                            if pipe is not None:
+                                pipe.close()
         finally:
-            try:
-                _remove_fixture_root(root)
-            except (OSError, RuntimeError, ValueError) as error:
-                # Retain the owned namespace if shutdown cannot be proved.
-                # Do not mask the check with unconditional second deletion.
-                cleanup_error = f"fixture cleanup failed; retained {root}: {error}"
+            if not retain_fixture:
+                try:
+                    _remove_fixture_root(root)
+                except (OSError, RuntimeError, ValueError) as error:
+                    cleanup_error = f"fixture cleanup failed; retained {root}: {error}"
 
     except subprocess.TimeoutExpired as exc:
         result.update(
@@ -517,6 +591,16 @@ def _run_check(
         )
         if cleanup_error:
             result["reason"] = cleanup_error
+        return result
+
+    if launch_error is not None:
+        reason = f"could not start smoke check: {launch_error}"
+        result.update(
+            status="failed", ok=False, returncode=None,
+            duration_seconds=round(time.monotonic() - started, 3),
+            stdout_tail="", stderr_tail="",
+            reason=f"{reason}; {cleanup_error}" if cleanup_error else reason,
+        )
         return result
 
     result.update(
@@ -715,6 +799,59 @@ def _progress_check_started(
     )
 
 
+TERMINAL_REUSABLE_STATUSES = frozenset({
+    "passed",
+    "failed",
+    "advisory_inherited_failure",
+    "timed_out",
+})
+
+
+def premerge_check_reuse_key(
+    normalized: Mapping[str, Any] | None,
+    *,
+    cli_output_base_ref: str | None = None,
+) -> tuple[tuple[str, ...], str]:
+    """Build the command/environment identity key used for premerge cross-section reuse."""
+    argv = normalized.get("argv") if isinstance(normalized, Mapping) else None
+    return (tuple(str(part) for part in (argv or ())), cli_output_base_ref or "")
+
+
+def _reused_check_result(
+    check: Mapping[str, Any],
+    prior: Mapping[str, Any],
+    *,
+    check_index: int,
+    check_count: int,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {**check}
+    for field in ("profile_id", "family", "module"):
+        if field in check:
+            result[field] = check[field]
+    result["check_index"] = check_index
+    result["check_count"] = check_count
+    for field in (
+        "ok",
+        "status",
+        "returncode",
+        "stdout_tail",
+        "stderr_tail",
+        "normalized",
+        "maintainability_failure_paths",
+        "tracked_side_effects",
+        "inherited_baseline_failure",
+        "advisory_reason",
+    ):
+        if field in prior:
+            result[field] = deepcopy(prior[field])
+    if not prior.get("ok") and "reason" in prior:
+        result["reason"] = deepcopy(prior["reason"])
+    result["duration_seconds"] = 0.0
+    result["reused"] = True
+    result["reused_from_section"] = prior.get("section") or "catalog_canaries"
+    return result
+
+
 def _progress_check_finished(
     progress_callback: ProgressCallback | None,
     *,
@@ -733,6 +870,7 @@ def _progress_check_finished(
             "status": result.get("status"),
             "ok": bool(result.get("ok")),
             "duration_seconds": result.get("duration_seconds"),
+            **({"reused": True} if result.get("reused") else {}),
         }
     )
 
@@ -761,6 +899,7 @@ def build_canary_smoke_suite_run(
     progress_callback: ProgressCallback | None = None,
     repo_root: Path | None = None,
     cli_output_base_ref: str | None = None,
+    reusable_results_by_command: Mapping[tuple[tuple[str, ...], str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build and optionally execute a continue-on-failure smoke suite.
 
@@ -847,6 +986,7 @@ def build_canary_smoke_suite_run(
 
     results: list[dict[str, Any]] = []
     suite_guard_failures: list[dict[str, Any]] = []
+    cleanup_failures: list[dict[str, object]] = []
     requested_parallel_jobs = _coerce_parallel_jobs(parallel_jobs)
     effective_parallel_jobs = 1
     serial_check_count = 0
@@ -860,44 +1000,32 @@ def build_canary_smoke_suite_run(
         "tracked_side_effects": [],
         "auto_restored": False,
     }
+    reused_check_count = 0
     if execute:
-        run_check = partial(
-            _run_check,
-            timeout_seconds=max(1.0, timeout_seconds),
-            check_count=len(selected),
-            repo_root=repo_root,
-        )
-        if cli_output_base_ref is not None:
-            run_check = partial(run_check, cli_output_base_ref=cli_output_base_ref)
-        git_ok, tracked_before, git_stderr = _tracked_change_paths(repo_root=repo_root)
-        clean_start = git_ok and not tracked_before
-        if allow_tracked_side_effects:
-            enforcement_reason = "tracked_side_effects_explicitly_allowed"
-        elif not git_ok:
-            enforcement_reason = "git_worktree_unavailable"
-        else:
-            enforcement_reason = "tracked_side_effect_guard_active"
-        side_effect_guard.update(
-            {
-                "git_status_ok": git_ok,
-                "clean_start": clean_start,
-                "tracked_before": _display_git_paths(tracked_before),
-                "enforced": bool(git_ok and not allow_tracked_side_effects),
-                "enforcement_reason": enforcement_reason,
-            }
-        )
-        if git_stderr:
-            side_effect_guard["git_status_unavailable_reason"] = git_stderr[-800:]
-        serial_indexes = {
-            index
-            for index, check in enumerate(selected, start=1)
-            if _serial_smoke_reason(check, repo_root=repo_root)
-        }
-        serial_check_count = len(serial_indexes)
-        parallel_check_count = len(selected) - serial_check_count
-        if selected and not fail_fast and parallel_check_count:
-            effective_parallel_jobs = min(requested_parallel_jobs, parallel_check_count)
-        if effective_parallel_jobs <= 1:
+        reusable_matches: dict[int, dict[str, Any]] = {}
+        if reusable_results_by_command:
+            for index, (check, item) in enumerate(zip(selected, normalized, strict=True), start=1):
+                norm = item.get("normalized")
+                if not isinstance(norm, dict) or not norm.get("ok") or not norm.get("argv"):
+                    continue
+                key = premerge_check_reuse_key(norm, cli_output_base_ref=cli_output_base_ref)
+                prior = reusable_results_by_command.get(key)
+                if (
+                    isinstance(prior, Mapping)
+                    and not prior.get("tracked_side_effects")
+                    and prior.get("status") in TERMINAL_REUSABLE_STATUSES
+                ):
+                    reusable_matches[index] = _reused_check_result(
+                        check,
+                        prior,
+                        check_index=index,
+                        check_count=len(selected),
+                    )
+        uncached_indexes = [
+            index for index in range(1, len(selected) + 1) if index not in reusable_matches
+        ]
+        if selected and not uncached_indexes:
+            side_effect_guard["enforcement_reason"] = "all_checks_reused"
             for index, check in enumerate(selected, start=1):
                 _progress_check_started(
                     progress_callback,
@@ -906,31 +1034,7 @@ def build_canary_smoke_suite_run(
                     check=check,
                     repo_root=repo_root,
                 )
-                result = run_check(check, check_index=index)
-                if side_effect_guard["enforced"]:
-                    after_ok, tracked_after, after_stderr = _tracked_change_paths(repo_root=repo_root)
-                    side_effects = sorted(set(tracked_after) - set(tracked_before))
-                    if side_effects:
-                        result.update(
-                            {
-                                "ok": False,
-                                "status": "failed_tracked_side_effect",
-                                "tracked_side_effects": _display_git_paths(side_effects),
-                            }
-                        )
-                        if clean_start:
-                            restore = _restore_tracked_paths(
-                                side_effects,
-                                repo_root=repo_root,
-                                expected_paths=tracked_before,
-                            )
-                            result["tracked_side_effect_restore"] = restore
-                            side_effect_guard["auto_restored"] = (
-                                bool(side_effect_guard.get("auto_restored"))
-                                or bool(restore.get("ok"))
-                            )
-                    if not after_ok and after_stderr:
-                        result["tracked_side_effect_stderr_tail"] = after_stderr[-800:]
+                result = reusable_matches[index]
                 _progress_check_finished(
                     progress_callback,
                     index=index,
@@ -941,101 +1045,205 @@ def build_canary_smoke_suite_run(
                 if fail_fast and not result.get("ok"):
                     break
         else:
-            indexed_results: dict[int, dict[str, Any]] = {}
-            with ThreadPoolExecutor(max_workers=effective_parallel_jobs) as executor:
-                futures = {}
-                for index, check in enumerate(selected, start=1):
-                    if index in serial_indexes:
-                        continue
-                    _progress_check_started(
-                        progress_callback,
-                        index=index,
-                        total=len(selected),
-                        check=check,
-                        repo_root=repo_root,
-                    )
-                    future = executor.submit(run_check, check, check_index=index)
-                    futures[future] = (index, check)
-                for future in as_completed(futures):
-                    index, check = futures[future]
-                    try:
-                        result = future.result()
-                    except Exception as exc:
-                        result = {
-                            **check,
-                            "status": "failed",
-                            "ok": False,
-                            "reason": f"smoke runner exception: {exc}",
-                            "returncode": None,
-                            "duration_seconds": None,
-                            "check_index": index,
-                            "check_count": len(selected),
-                        }
-                    indexed_results[index] = result
-                    _progress_check_finished(
-                        progress_callback,
-                        index=index,
-                        total=len(selected),
-                        result=result,
-                    )
-            for index, check in enumerate(selected, start=1):
-                if index not in serial_indexes:
-                    continue
-                _progress_check_started(
-                    progress_callback,
-                    index=index,
-                    total=len(selected),
-                    check=check,
-                    repo_root=repo_root,
-                )
-                result = run_check(check, check_index=index)
-                result["serial_execution_required"] = True
-                result["serial_execution_reason"] = _serial_smoke_reason(check, repo_root=repo_root)
-                indexed_results[index] = result
-                _progress_check_finished(
-                    progress_callback,
-                    index=index,
-                    total=len(selected),
-                    result=result,
-                )
-            results = [indexed_results[index] for index in sorted(indexed_results)]
-        if side_effect_guard["enforced"]:
-            final_ok, tracked_after, final_stderr = _tracked_change_paths(repo_root=repo_root)
-            side_effects = sorted(set(tracked_after) - set(tracked_before))
+            run_check = partial(
+                _run_check,
+                timeout_seconds=max(1.0, timeout_seconds),
+                check_count=len(selected),
+                repo_root=repo_root,
+            )
+            if cli_output_base_ref is not None:
+                run_check = partial(run_check, cli_output_base_ref=cli_output_base_ref)
+            git_ok, tracked_before, git_stderr = _tracked_change_paths(repo_root=repo_root)
+            clean_start = git_ok and not tracked_before
+            if allow_tracked_side_effects:
+                enforcement_reason = "tracked_side_effects_explicitly_allowed"
+            elif not git_ok:
+                enforcement_reason = "git_worktree_unavailable"
+            else:
+                enforcement_reason = "tracked_side_effect_guard_active"
             side_effect_guard.update(
                 {
-                    "git_status_final_ok": final_ok,
-                    "tracked_after": _display_git_paths(tracked_after),
-                    "tracked_side_effects": _display_git_paths(side_effects),
+                    "git_status_ok": git_ok,
+                    "clean_start": clean_start,
+                    "tracked_before": _display_git_paths(tracked_before),
+                    "enforced": bool(git_ok and not allow_tracked_side_effects),
+                    "enforcement_reason": enforcement_reason,
                 }
             )
-            if final_stderr:
-                side_effect_guard["git_status_final_stderr_tail"] = final_stderr[-800:]
-            if effective_parallel_jobs > 1 and side_effects:
-                guard_failure = {
-                    "schema_version": "canary_smoke_suite_guard_failure_v0",
-                    "status": "failed_tracked_side_effect",
-                    "ok": False,
-                    "reason": (
-                        "parallel smoke-suite run produced tracked side effects; "
-                        "rerun with --jobs 1 to attribute the script precisely"
-                    ),
-                    "tracked_side_effects": _display_git_paths(side_effects),
-                }
-                if clean_start:
-                    restore = _restore_tracked_paths(
-                        side_effects,
-                        repo_root=repo_root,
-                        expected_paths=tracked_before,
-                    )
-                    guard_failure["tracked_side_effect_restore"] = restore
-                    side_effect_guard["auto_restored"] = (
-                        bool(side_effect_guard.get("auto_restored")) or bool(restore.get("ok"))
-                    )
-                suite_guard_failures.append(guard_failure)
+            if git_stderr:
+                side_effect_guard["git_status_unavailable_reason"] = git_stderr[-800:]
+            serial_indexes = {
+                index
+                for index in uncached_indexes
+                if _serial_smoke_reason(selected[index - 1], repo_root=repo_root)
+            }
+            serial_check_count = len(serial_indexes)
+            parallel_check_count = len(uncached_indexes) - serial_check_count
+            if uncached_indexes and not fail_fast and parallel_check_count:
+                effective_parallel_jobs = min(requested_parallel_jobs, parallel_check_count)
+            with _run_scoped_node_compile_cache(cleanup_failures, enabled=bool(uncached_indexes)):
+                if effective_parallel_jobs <= 1:
+                    for index, check in enumerate(selected, start=1):
+                        _progress_check_started(
+                            progress_callback,
+                            index=index,
+                            total=len(selected),
+                            check=check,
+                            repo_root=repo_root,
+                        )
+                        if index in reusable_matches:
+                            result = reusable_matches[index]
+                        else:
+                            result = run_check(check, check_index=index)
+                            if side_effect_guard["enforced"]:
+                                after_ok, tracked_after, after_stderr = _tracked_change_paths(repo_root=repo_root)
+                                side_effects = sorted(set(tracked_after) - set(tracked_before))
+                                if side_effects:
+                                    result.update(
+                                        {
+                                            "ok": False,
+                                            "status": "failed_tracked_side_effect",
+                                            "tracked_side_effects": _display_git_paths(side_effects),
+                                        }
+                                    )
+                                    if clean_start:
+                                        restore = _restore_tracked_paths(
+                                            side_effects,
+                                            repo_root=repo_root,
+                                            expected_paths=tracked_before,
+                                        )
+                                        result["tracked_side_effect_restore"] = restore
+                                        side_effect_guard["auto_restored"] = (
+                                            bool(side_effect_guard.get("auto_restored"))
+                                            or bool(restore.get("ok"))
+                                        )
+                                if not after_ok and after_stderr:
+                                    result["tracked_side_effect_stderr_tail"] = after_stderr[-800:]
+                        _progress_check_finished(
+                            progress_callback,
+                            index=index,
+                            total=len(selected),
+                            result=result,
+                        )
+                        results.append(result)
+                        if fail_fast and not result.get("ok"):
+                            break
+                else:
+                    indexed_results: dict[int, dict[str, Any]] = {}
+                    for index in sorted(reusable_matches):
+                        check = selected[index - 1]
+                        reused = reusable_matches[index]
+                        _progress_check_started(
+                            progress_callback,
+                            index=index,
+                            total=len(selected),
+                            check=check,
+                            repo_root=repo_root,
+                        )
+                        indexed_results[index] = reused
+                        _progress_check_finished(
+                            progress_callback,
+                            index=index,
+                            total=len(selected),
+                            result=reused,
+                        )
+                    with ThreadPoolExecutor(max_workers=effective_parallel_jobs) as executor:
+                        futures = {}
+                        for index in uncached_indexes:
+                            if index in serial_indexes:
+                                continue
+                            check = selected[index - 1]
+                            _progress_check_started(
+                                progress_callback,
+                                index=index,
+                                total=len(selected),
+                                check=check,
+                                repo_root=repo_root,
+                            )
+                            future = executor.submit(copy_context().run, run_check, check, check_index=index)
+                            futures[future] = (index, check)
+                        for future in as_completed(futures):
+                            index, check = futures[future]
+                            try:
+                                result = future.result()
+                            except Exception as exc:
+                                result = {
+                                    **check,
+                                    "status": "failed",
+                                    "ok": False,
+                                    "reason": f"smoke runner exception: {exc}",
+                                    "returncode": None,
+                                    "duration_seconds": None,
+                                    "check_index": index,
+                                    "check_count": len(selected),
+                                }
+                            indexed_results[index] = result
+                            _progress_check_finished(
+                                progress_callback,
+                                index=index,
+                                total=len(selected),
+                                result=result,
+                            )
+                    for index in uncached_indexes:
+                        if index not in serial_indexes:
+                            continue
+                        check = selected[index - 1]
+                        _progress_check_started(
+                            progress_callback,
+                            index=index,
+                            total=len(selected),
+                            check=check,
+                            repo_root=repo_root,
+                        )
+                        result = run_check(check, check_index=index)
+                        result["serial_execution_required"] = True
+                        result["serial_execution_reason"] = _serial_smoke_reason(check, repo_root=repo_root)
+                        indexed_results[index] = result
+                        _progress_check_finished(
+                            progress_callback,
+                            index=index,
+                            total=len(selected),
+                            result=result,
+                        )
+                    results = [indexed_results[index] for index in sorted(indexed_results)]
+            if side_effect_guard["enforced"]:
+                final_ok, tracked_after, final_stderr = _tracked_change_paths(repo_root=repo_root)
+                side_effects = sorted(set(tracked_after) - set(tracked_before))
+                side_effect_guard.update(
+                    {
+                        "git_status_final_ok": final_ok,
+                        "tracked_after": _display_git_paths(tracked_after),
+                        "tracked_side_effects": _display_git_paths(side_effects),
+                    }
+                )
+                if final_stderr:
+                    side_effect_guard["git_status_final_stderr_tail"] = final_stderr[-800:]
+                if effective_parallel_jobs > 1 and side_effects:
+                    guard_failure = {
+                        "schema_version": CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION,
+                        "status": "failed_tracked_side_effect",
+                        "ok": False,
+                        "reason": (
+                            "parallel smoke-suite run produced tracked side effects; "
+                            "rerun with --jobs 1 to attribute the script precisely"
+                        ),
+                        "tracked_side_effects": _display_git_paths(side_effects),
+                    }
+                    if clean_start:
+                        restore = _restore_tracked_paths(
+                            side_effects,
+                            repo_root=repo_root,
+                            expected_paths=tracked_before,
+                        )
+                        guard_failure["tracked_side_effect_restore"] = restore
+                        side_effect_guard["auto_restored"] = (
+                            bool(side_effect_guard.get("auto_restored")) or bool(restore.get("ok"))
+                        )
+                    suite_guard_failures.append(guard_failure)
+        reused_check_count = sum(1 for item in results if item.get("reused"))
 
     display_items = results if execute else normalized
-    failures = [item for item in results if not item.get("ok")] + suite_guard_failures
+    failures = [item for item in results if not item.get("ok")] + suite_guard_failures + cleanup_failures
     git_required_skips = [
         item for item in results if item.get("status") == "skipped_git_required"
     ]
@@ -1046,7 +1254,7 @@ def build_canary_smoke_suite_run(
     unsafe = [
         item
         for item in normalized
-        if not isinstance(item.get("normalized"), dict) or not item["normalized"].get("ok")
+        if not isinstance((norm := item.get("normalized")), dict) or not norm.get("ok")
     ]
     ok = not failures and (execute or not unsafe) and not warnings
     return {
@@ -1068,8 +1276,10 @@ def build_canary_smoke_suite_run(
         "limit": max(0, limit),
         "matched_check_count": matched_check_count,
         "selected_check_count": len(selected),
-        "executed_check_count": len(results),
+        "executed_check_count": len(results) - reused_check_count,
+        "reused_check_count": reused_check_count,
         "failure_count": len(failures),
+        **({"cleanup_failures": cleanup_failures} if cleanup_failures else {}),
         "git_required_skip_count": len(git_required_skips),
         "timeout_count": len(timed_out),
         "tracked_side_effect_failure_count": len(side_effect_failures),
@@ -1150,20 +1360,26 @@ def build_catalog_canary_run(
         for check in selected
     ]
     results = []
+    cleanup_failures: list[dict[str, object]] = []
     if execute:
-        results = [
-            _run_check(check, timeout_seconds=max(1.0, timeout_seconds), repo_root=repo_root)
-            for check in selected
-        ]
+        with _run_scoped_node_compile_cache(cleanup_failures, enabled=bool(selected)):
+            results = [
+                _run_check(
+                    check,
+                    timeout_seconds=max(1.0, timeout_seconds),
+                    repo_root=repo_root,
+                )
+                for check in selected
+            ]
 
-    failures = [item for item in results if not item.get("ok")]
+    failures = [item for item in results if not item.get("ok")] + cleanup_failures
     git_required_skips = [
         item for item in results if item.get("status") == "skipped_git_required"
     ]
     unsafe = [
         item
         for item in normalized
-        if not isinstance(item.get("normalized"), dict) or not item["normalized"].get("ok")
+        if not isinstance((norm := item.get("normalized")), dict) or not norm.get("ok")
     ]
     ok = not failures and (execute or not unsafe)
     return {
@@ -1181,6 +1397,7 @@ def build_catalog_canary_run(
         "selected_check_count": len(selected),
         "executed_check_count": len(results),
         "failure_count": len(failures),
+        **({"cleanup_failures": cleanup_failures} if cleanup_failures else {}),
         "git_required_skip_count": len(git_required_skips),
         "unsafe_command_count": len(unsafe),
         "selection_inputs": plan.get("selection_inputs"),
@@ -1214,6 +1431,8 @@ def render_catalog_canary_run_markdown(payload: dict[str, Any]) -> str:
         str(payload.get("note") or ""),
         "",
     ]
+    for failure in payload.get("cleanup_failures", []):
+        lines.append(f"- {failure['reason']}")
     for check in payload.get("selected_checks", []):
         if not isinstance(check, dict):
             continue
@@ -1262,6 +1481,7 @@ def render_canary_smoke_suite_run_markdown(payload: dict[str, Any]) -> str:
         f"- limit: `{payload.get('limit')}`",
         f"- selected_checks: `{payload.get('selected_check_count')}`",
         f"- executed_checks: `{payload.get('executed_check_count')}`",
+        f"- reused_checks: `{payload.get('reused_check_count') or 0}`",
         f"- parallel_jobs: `{payload.get('parallel_jobs')}`",
         f"- effective_parallel_jobs: `{payload.get('effective_parallel_jobs')}`",
         f"- serial_check_count: `{payload.get('serial_check_count')}`",
@@ -1279,6 +1499,8 @@ def render_canary_smoke_suite_run_markdown(payload: dict[str, Any]) -> str:
         str(payload.get("note") or ""),
         "",
     ]
+    for failure in payload.get("cleanup_failures", []):
+        lines.append(f"- {failure['reason']}")
     for warning in payload.get("warnings", []):
         if isinstance(warning, dict):
             lines.append(f"- warning: `{warning.get('kind')}` {warning.get('script')}: {warning.get('message')}")
@@ -1312,6 +1534,8 @@ def render_canary_smoke_suite_run_markdown(payload: dict[str, Any]) -> str:
             )
         if check.get("returncode") is not None:
             lines.append(f"- returncode: `{check.get('returncode')}`")
+        elif status == "failed" and check.get("reason"):
+            lines.append(f"- reason: {check['reason']}")
         if check.get("duration_seconds") is not None:
             lines.append(f"- duration_seconds: `{check.get('duration_seconds')}`")
         if check.get("skip_reason"):

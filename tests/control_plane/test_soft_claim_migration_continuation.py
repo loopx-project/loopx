@@ -1,6 +1,8 @@
 """Reviewed policy migration must leave ordinary owner work usable, with history."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -10,10 +12,18 @@ from urllib.parse import unquote
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from loopx.cli import main as cli_main
 from loopx.chat_action_store import ChatActionStore
 from loopx.chat_actions import ChatActionService
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
 
 
 @pytest.fixture(params=["file", "sqlite"])
@@ -37,12 +47,47 @@ def migrated_owner(tmp_path, monkeypatch, request):
     initialize_canonical_authority(runtime, "copy-goal", projection, state_path=state, provider=request.param)
     state.unlink()  # Canonical reads and writes recover the derived display.
 
-    def cli(*args, ok=True):
-        child = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "--runtime-root", str(runtime), *map(str, args),
-            "--goal-id", "copy-goal"], capture_output=True, text=True, timeout=60)
-        result = json.loads(child.stdout)
-        assert (child.returncode == 0) is ok, (result, child.stderr)
+    def cli(*args, ok=True, via_subprocess: bool = False):
+        cli_args = [
+            "--format",
+            "json",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            *map(str, args),
+            "--goal-id",
+            "copy-goal",
+        ]
+        if via_subprocess:
+            child = subprocess.run(
+                [sys.executable, "-m", "loopx.cli", *cli_args],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            stdout = child.stdout
+            stderr = child.stderr
+            returncode = child.returncode
+        else:
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                try:
+                    code = cli_main(cli_args)
+                    returncode = 0 if code is None else int(code)
+                except SystemExit as exc:
+                    if exc.code is None:
+                        returncode = 0
+                    elif isinstance(exc.code, int):
+                        returncode = exc.code
+                    else:
+                        stderr_buf.write(str(exc.code) + "\n")
+                        returncode = 1
+            stdout = stdout_buf.getvalue()
+            stderr = stderr_buf.getvalue()
+        result = json.loads(stdout)
+        assert (returncode == 0) is ok, (result, stderr)
         return result
 
     def snapshot():
@@ -56,7 +101,7 @@ def migrated_owner(tmp_path, monkeypatch, request):
     preview = cli("handoff-mode", "plan-migration", "--mode", "soft_claim", "--plan", plan)
     migration = ("handoff-mode", "migrate", "--plan", plan, "--plan-sha256", preview["plan_sha256"], "--execute")
     before = snapshot()
-    applied = cli(*migration)
+    applied = cli(*migration, via_subprocess=True)
     assert applied["status"] == "applied" and Path(applied["backup_path"]).is_file()
     assert snapshot()["todos"] == before["todos"] and snapshot()["leases"] == before["leases"]
     return registry, state, cli, snapshot, released["lease"], migration

@@ -168,7 +168,7 @@ def ordinary_source(delegation_service, monkeypatch, request):
         from test_loopx_turn_codex_cli import _fake_codex
         executable, log = _fake_codex(root)
         monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
-        host_source = executable.read_text().replace('output_path = pathlib.Path', f'''
+        host_source = executable.read_text().replace('result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))', f'''
 from loopx.control_plane.collaboration.peers import read_inbox, return_result
 from loopx.control_plane.collaboration.inbox import acknowledge
 from loopx.capabilities.manager_context.roundtrip import report
@@ -181,7 +181,7 @@ for item in read_inbox(root / 'runtime', root / 'registry.json', {runner.goal_id
         return_result(root / 'runtime', {runner.goal_id!r}, 'analyst', item['request_id'], '42')
     else:
         report(root / 'runtime', {runner.goal_id!r}, 'analyst', item['request_id'], 'conclusion', '42')
-output_path = pathlib.Path''')
+result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{{}}")))''')
         executable.write_text(host_source)
         config_data = json.loads(runner.config.read_text())
         config_data["bindings"][0]["host_args"] = ["--host", "codex-cli", "--codex-bin", str(executable)]
@@ -367,3 +367,51 @@ def test_stop_before_request_host_keeps_all_tasks_and_effects_unchanged(ordinary
     assert not (Path(binding["workspace"]) / "host-invocations").exists()
     assert demo.canonical_tasks(root) == before
     assert not list((worker.root / "goals" / worker.goal_id / "turns").glob("*.json"))
+
+
+def test_delegation_validation_capture_and_validate_share_request_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import delegation_validation
+    from loopx.control_plane.runtime import validation_command
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def fake_inspect(**_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {}
+
+    def fake_effect(method, _payload):
+        assert method == "collaboration.delegation.validation_plan"
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "state": "ready",
+            "effects": [{
+                "validation_argv": ["true"],
+                "validation_command": "true",
+                "validation_label": "ok",
+                "validation_timeout_seconds": 5,
+            }],
+        }
+
+    def fake_files_current(**_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return True
+
+    def fake_run_validation(*_args, **_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"passed": True}
+
+    monkeypatch.setattr(delegation_validation, "inspect_goal_acceptance", fake_inspect)
+    monkeypatch.setattr(delegation_validation, "effect_runtime_result", fake_effect)
+    monkeypatch.setattr(delegation_validation, "validation_effect_files_current", fake_files_current)
+    monkeypatch.setattr(validation_command, "run_caller_validation", fake_run_validation)
+
+    service = SimpleNamespace(registry=tmp_path / "reg.json", root=tmp_path, goal_id="g1")
+    binding = {"id": "b1", "agent_id": "a1", "todo_id": None, "workspace": str(tmp_path)}
+    out = delegation_validation.validate(service, binding)
+    assert out["files_current"] is True
+    assert len(revisions) == 7 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

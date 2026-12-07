@@ -1,7 +1,6 @@
 """One cloud model/tool loop inside an already admitted LoopX Turn."""
 from __future__ import annotations
 
-from dataclasses import asdict
 from typing import Any, Mapping
 import asyncio
 import json
@@ -12,9 +11,8 @@ from arkruntime.types.agent import ModelConfig
 from arkruntime.types.session import ManagedAgentsUserMessageEventParams, ManagedAgentsUserCustomToolResultEventParams
 
 from loopx.file_lock import exclusive_file_lock, LockAcquisitionPolicy
-from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt, parse_model_json, build_result
 
-from .config import AdapterError, Config, digest, require_request
+from .config import AdapterError, Config, config_digest, digest, require_request
 from .mcp_tools import Tools, connect
 from .receipt import Receipt, Stage, ToolStage, CleanupStatus
 
@@ -169,6 +167,8 @@ async def _observe(client: AsyncArk, receipt: Receipt, tools: Tools) -> str:
 
 
 async def _execute(client: AsyncArk, config: Config, request: Mapping[str, Any], receipt: Receipt, tools: Tools) -> dict[str, Any]:
+    from loopx.extensions.turn_host import extract_turn_authority, render_prompt
+
     label = "loopx-turn-" + digest(request["turn_key"])[:24]
     receipt.update(stage=Stage.CREATING_AGENT, resource_label=label)
     agent = await client.agents.create(
@@ -210,6 +210,8 @@ async def _execute(client: AsyncArk, config: Config, request: Mapping[str, Any],
 
 async def _finish(client: AsyncArk, request: Mapping[str, Any], receipt: Receipt, tools: Tools) -> dict[str, Any]:
     """Observe the original input, replaying only reads and confirmed tool ACKs."""
+    from loopx.extensions.turn_host import build_result, parse_model_json
+
     text = receipt.data.get("terminal_text") or await _observe(client, receipt, tools)
     candidate = parse_model_json(text)
     if candidate is None:
@@ -219,13 +221,6 @@ async def _finish(client: AsyncArk, request: Mapping[str, Any], receipt: Receipt
     final = data(await client.sessions.retrieve(receipt.data["session_id"], timeout=15))
     receipt.update(candidate=result, provider_usage=final.get("usage"))
     return result
-
-
-def config_digest(config: Config) -> str:
-    binding_config = asdict(config)
-    for field in ("workspace", "state_dir"):
-        binding_config[field] = str(binding_config[field].resolve())
-    return digest(binding_config)
 
 
 async def run(request: Mapping[str, Any], config: Config, client: AsyncArk) -> dict[str, Any]:

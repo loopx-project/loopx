@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DRAFTS_KEY, MAX_DRAFTS, readDrafts, writeDraft } from '../src/drafts.js';
+import { DRAFTS_KEY, hasDraftContent, MAX_DRAFTS, readDrafts, storedDraftKeys, threadDraftKey, writeDraft } from '../src/drafts.js';
 
 const memory = (initial: Record<string, string> = {}) => {
   const data = new Map(Object.entries(initial));
@@ -56,9 +56,44 @@ test('a draft on its way out says so, and stops saying so once it is saved as a 
   assert.equal('sending' in readDrafts(storage).t3, false);
 });
 
+test('a pending send keeps its original operation and scope when the draft is restored', () => {
+  const storage = memory();
+  const delivery = { scope: JSON.stringify(['session', 'turn', 1]), id: 'a'.repeat(32) };
+  const sending = { text: 'Keep revision 3', after: null, delivery };
+  writeDraft(storage, 'controller', { text: sending.text, notes: [], sending }, 1);
+  const restored = memory({ [DRAFTS_KEY]: storage.getItem(DRAFTS_KEY)! });
+  assert.deepEqual(readDrafts(restored).controller.sending, sending);
+  writeDraft(restored, 'controller', { text: 'Keep revision 4', notes: [] }, 2);
+  assert.equal(readDrafts(restored).controller.sending, undefined);
+});
+
 test('a noted passage keeps its file and the conversation it came from', () => {
   const s = memory();
   const note = { quote: 'q', comment: '', file: 'a.md', source: { threadId: 'th', turnId: 'turn' } };
   writeDraft(s, 't1', { text: '', notes: [note] }, 1);
   assert.deepEqual(readDrafts(s).t1.notes, [note]);
+});
+
+test('hasDraftContent and storedDraftKeys track non-empty drafts by host key', () => {
+  assert.equal(hasDraftContent(null), false);
+  assert.equal(hasDraftContent({ text: '   ', notes: [] }), false);
+  assert.equal(hasDraftContent({ text: 'hello', notes: [] }), true);
+  assert.equal(hasDraftContent({ text: '', notes: [{ quote: 'q', comment: '' }] }), true);
+  assert.equal(hasDraftContent({ text: '', notes: [], images: [{}] }), true);
+  assert.equal(hasDraftContent({ text: '', notes: [], videos: [{}] }), true);
+  assert.equal(hasDraftContent({ text: '', notes: [], mentions: [{}] }), true);
+  assert.equal(hasDraftContent({ text: '', notes: [], references: [{}] }), true);
+
+  assert.equal(threadDraftKey('t1'), 't1');
+  assert.equal(threadDraftKey('t1', null), 't1');
+  assert.equal(threadDraftKey('t1', 'remote'), 'host:remote:t1');
+
+  const s = memory({
+    [DRAFTS_KEY]: JSON.stringify({
+      empty: { text: '   ', notes: [], at: 1 },
+      t1: { text: 'unsent', notes: [], at: 2 },
+      'host:remote:t2': { text: '', quote: 'passage', at: 3 },
+    }),
+  });
+  assert.deepEqual([...storedDraftKeys(s)].sort(), ['host:remote:t2', 't1']);
 });

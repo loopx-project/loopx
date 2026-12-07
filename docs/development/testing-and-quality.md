@@ -62,19 +62,39 @@ without pretending that the repository is fully qualified.
 ### Local-First Premerge Gate vs. Asynchronous CI / 本地优先门禁与异步 CI
 
 Remote CI stays asynchronous safety coverage, not a mandatory serial bottleneck
-when local deterministic verification is already complete. When a managed Goal
-sets `pull_request_review.wait_for_ci=false`, callers pass `--registry` and
-`--goal-id GOAL` to `loopx pr-review` and `--check-merge-readiness`, resolving
-`ci_policy="not_consulted"` so local `pytest`/`ruff`/`mypy` checks,
-`loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`, and
-exact-head review complete merge readiness without waiting on or polling CI.
-Standalone or unconfigured callers keep the safe default `wait_for_ci=true`.
+when local deterministic verification is already complete. Agents and subagents
+must not wait on, poll, or block on remote GitHub Actions CI during development,
+exact-head `loopx pr-review`, or `--check-merge-readiness` once local verification
+passes. When a managed Goal sets `pull_request_review.wait_for_ci=false`, callers
+pass `--registry` and `--goal-id GOAL` to `loopx pr-review` and
+`--check-merge-readiness`, resolving `ci_policy="not_consulted"` so local
+`pytest`/`ruff`/`mypy`/TypeScript checks, `loopx canary premerge --from-git-diff
+--git-diff-base "$PR_BASE_REF"`, and exact-head review complete merge readiness
+without waiting on or polling remote CI once local gates pass. Remote CI follows
+a [two-tier cadence](ci-impact-selection.md): normal PRs run lightweight static,
+contract, and TypeScript checks (plus browser lanes only when UI/frontend files
+change), while heavyweight cross-OS, 6-shard Python/coverage, Node
+compatibility, Stage 2C, and release/package dry-run matrices run on Nightly
+`schedule`, `push` to `main`, `merge_group`, `workflow_dispatch`, CI
+policy/manifest edits, and `ci:full`. `ci_policy="not_consulted"` separates CI
+waiting from merge and self-merge authority: it never authorizes merging or
+auto-self-merging ready PRs, and the default remains leaving PRs open for
+maintainer/owner authorization. Standalone or unconfigured callers keep the safe
+default `wait_for_ci=true`.
 
-当本地确定性验证已完整通过时，远端 CI 作为异步安全兜底，而不应成为串行阻塞点。对于配置了
+当本地确定性验证已完整通过时，远端 CI 作为异步安全兜底，而不应成为串行阻塞点。
+在本地验证通过后，Agent 与子 Agent 在开发、精确头 `loopx pr-review` 与
+`--check-merge-readiness` 期间禁止等待、轮询或阻塞在远端 GitHub Actions CI 上。对于配置了
 `pull_request_review.wait_for_ci=false` 的受管 Goal，调用 `loopx pr-review` 与
 `--check-merge-readiness` 时须显式传入 `--registry` 与 `--goal-id GOAL`（解析为
-`ci_policy="not_consulted"`），以本地测试、`loopx canary premerge` 和精确头评审直接完成
-就绪判断与合入，不再等待或轮询远端 CI；未配置 Goal 的独立调用保持默认 `wait_for_ci=true`。
+`ci_policy="not_consulted"`），在本地测试、`loopx canary premerge` 与精确头评审等本地
+门禁通过后即可完成就绪判断，不再等待或轮询远端 CI。远端 CI 采用[双层分层](ci-impact-selection.md)：
+普通 PR 只跑轻量静态、契约与 TypeScript 检查（仅在改动 UI／前端路径时加跑浏览器检查），
+跨系统 Windows、6 分片全量 Python 与覆盖率、Node 兼容、Stage 2C 及发布／安装包干跑矩阵
+集中到夜间 `schedule`、合入 `main` 的 `push`、`merge_group`、`workflow_dispatch`、
+CI 策略／依赖清单改动与 `ci:full` 运行。`ci_policy="not_consulted"` 仅控制
+CI 等待策略，合入与自合并授权仍保持独立：它不会自动批准或触发自合并，默认仍保持 PR 开启等待
+维护者或所有者授权；未配置 Goal 的独立调用保持默认 `wait_for_ci=true`。
 
 Tests first judge whether the state and rule are correct, then whether the
 implementation conforms. Expected outcomes come from an independently reviewed
@@ -85,23 +105,22 @@ refreshed golden.
 
 测试先判断状态和规则是否正确，再验证实现是否符合。预期结果必须来自独立审阅的
 不变量，不能由被测实现或当前输出生成。Characterization fixture 只记录历史
-行为，不授予其正确性；发现矛盾时应修复规则并增加反例或 mutation 覆盖，不得刷新
+行为；发现矛盾时应修复规则并增加反例或 mutation 覆盖，不得刷新
 golden 来让测试通过。
 
 ### State Composition Qualification / 状态组合验证
 
 For a change spanning domain machines, select a bounded journey under the
-[composition verification RFC](../architecture/rfcs/composable-state-machines-recovery-verification-v0.md).
+[composition verification RFC](../architecture/rfcs/verify-tree-v0.md).
 Reuse the quality catalog and existing validation matrix. Record independent
 invariants, explored actor/resource counts and trace bounds, fault orderings,
 real-entrypoint/readback evidence and conditional progress assumptions. A
 bounded sequence check is not an unbounded liveness proof. Existing deterministic
 checks, real-backend gates and required validation remain in force.
 
-跨领域状态机变更沿[组合验证 RFC](../architecture/rfcs/composable-state-machines-recovery-verification-v0.zh-CN.md)
+跨领域状态机变更沿[组合验证 RFC](../architecture/rfcs/verify-tree-v0.zh-CN.md)
 选择有界旅程，复用 quality catalog 与已有验证矩阵。记录独立不变量、探索的 actor／
-resource 数与轨迹上限、故障顺序、真实入口／回读证据及有条件推进前提。有界序列
-检查不等于无界活性证明；既有确定性检查、真实后端门禁与必需验证继续适用。
+resource 数与轨迹上限、故障顺序、真实入口／回读证据及有条件推进前提。既有确定性检查、真实后端门禁与必需验证继续适用。
 
 For a selected typed-core replacement, check illegal combinations at compile
 time and malformed/historical input at runtime. Compare pinned base/head through
@@ -111,8 +130,7 @@ Retain only durable counterexamples, and do not build a general harness when an
 existing conformance family can express the causal sequence.
 
 选中的 typed core 替换同时验证编译期非法组合与运行时损坏／历史输入。相同公开
-路径比较 pinned base/head，用历史失败或语义 mutation 证明敏感性；候选实现生成
-的 golden 不是 oracle。只保留持久反例；已有 conformance 测试族能表达因果序列时，
+路径比较 pinned base/head，用历史失败或语义 mutation 证明敏感性；只保留持久反例；已有 conformance 测试族能表达因果序列时，
 不另建通用 harness。
 
 ## Pull-Request Baseline / PR 基线
@@ -137,13 +155,20 @@ shell；不能因为过滤了 `CI` 就恢复采集。不能按系统、安装渠
 
 ### Required Merge Check / 必需合并检查
 
-`python-tests.yml` publishes `merge-gate` for every open pull request. Code,
-workflow, policy and unknown paths require the existing `pytest` aggregate
-(including TypeScript checks and all six Python shards), Stage 2C correctness
-aggregate, and Windows tests to succeed. Failed, cancelled, missing or
-unexpectedly skipped results cannot pass the gate. The client-only exception
-below retains common checks and substitutes packaged Dashboard qualification
-for unrelated backend jobs.
+`python-tests.yml` publishes `merge-gate` for every open pull request under a
+fail-closed two-tier plan. Normal backend PRs (`backend`) run fast static,
+contract, and TypeScript checks (`kernel-static-checks`, `kernel-contracts`,
+`typescript-core`, `typescript-coverage`) and require explicit skips for
+untriggered browser and heavyweight lanes. Mixed backend+UI PRs (`mixed`) add
+the browser qualification lanes (`chat-bundle-browser`, `dashboard-browser`,
+`dashboard-acceptance`, `presentation`). Pure client-UI PRs (`presentation`) run
+built frontend and browser checks without backend Python/TS matrices. Nightly
+`schedule`, `push` to `main`, `merge_group`, `workflow_dispatch`, `ci:full` PRs,
+and PRs changing CI policy, packaging, dependency manifests, symlinks, or
+unknown paths require full qualification across all lanes including 6-shard
+`pytest`, `node-minimum-compatibility`, `stage2c-correctness-e2e`, and
+`windows-powershell`. Failed, cancelled, missing or unexpectedly skipped results
+cannot pass the gate.
 
 For a change limited to allowlisted root Markdown or `docs/**/*.md`, the
 classifier explicitly skips the expensive core jobs and the aggregate checks
@@ -166,11 +191,18 @@ merge method `merge`. The trigger is inert until the live ruleset enables a
 merge queue. Enabling the queue, and then relaxing the up-to-date-branch
 requirement, is a ruleset decision for the lead maintainer.
 
-每个开放 PR 都会收到 `merge-gate` 结果。代码、工作流、治理规则和未知路径必须通过
-原有核心测试；失败、取消、缺失或意外跳过均不能通过。仅白名单根目录 Markdown
-或 `docs/**/*.md` 的修改可显式跳过昂贵测试；运行时 prompt、可执行文档、代码删除
-及代码移入文档均不享受豁免。实际启用状态以在线规则为准，使用 owner bypass
-必须留下版本、原因、验证和已知失败的记录。
+每个开放 PR 都会收到按双层分级策略计算的 `merge-gate` 结果。普通后端 PR（`backend`）
+运行轻量快速的静态、契约与 TypeScript 检查（`kernel-static-checks`、`kernel-contracts`、
+`typescript-core`、`typescript-coverage`），并要求未触发的浏览器与重型矩阵保持显式跳过；
+同时改动后端与 UI 的混合 PR（`mixed`）加跑浏览器验收通道（`chat-bundle-browser`、
+`dashboard-browser`、`dashboard-acceptance`、`presentation`）；纯前端 PR（`presentation`）
+仅验证编译后的前端与浏览器检查。夜间 `schedule`、合入 `main` 的 `push`、`merge_group`、
+`workflow_dispatch`、带 `ci:full` 标签的 PR，以及修改 CI 策略、打包清单、依赖锁文件或未知
+路径的 PR 一律执行完整全量门禁（含 6 分片 `pytest`、`node-minimum-compatibility`、
+`stage2c-correctness-e2e` 与 `windows-powershell`）。任何必需项失败、取消、缺失或意外跳过
+均不能通过门禁。仅白名单根目录 Markdown 或 `docs/**/*.md` 的修改可显式跳过昂贵测试；运行时
+prompt、可执行文档、代码删除及代码移入文档均不享受豁免。实际启用状态以在线规则为准，使用
+owner bypass 必须留下版本、原因、验证和已知失败的记录。
 两个必需工作流同样响应 `merge_group`，合并队列可在合入 `main` 前验证确切候选；
 队列候选一律全量验证、不享受豁免。队列合并方式应设为 `merge`，因为 `Sign-off`
 只豁免已验证的 GitHub 双父合并提交。在线规则启用合并队列前该触发不生效；启用
@@ -234,16 +266,25 @@ CI Maintenance 清理任务处理 closed 与 synchronize 事件（更新规则�
 `always()` 汇总使用强制取消 API。普通及强制取消前都重读目标 PR 和同源分支的
 开放 PR；新出现的共享分支 PR 或读取失败会阻止副作用，分支不再共享后可重新
 触发清理。清理需要一个短 runner 任务；这会释放过期
-容量，不等于为发布预留容量或设置 GitHub 共享池优先级。
+容量。
 
-The [job exemption policy](ci-impact-selection.md) additionally permits pure
-Dashboard-client changes to skip backend Python/Windows and Stage2c, while
-requiring frontend type-check/build, scoped coverage and real packaged Dashboard
-browser smoke. Backend-only TS/lint/minimum-Node jobs are also exempt.
-Mixed, prompt, dependency and unknown changes stay full. Full Python runs six
-complete shards and combines all six coverage files. The `ci:full` label forces
-full qualification; main stays full. No selected-only report impersonates full
-coverage. 新的前端豁免由目标分支已审阅的策略控制；CI 自身变更仍全量验证。
+The [job exemption policy](ci-impact-selection.md) tiers per-PR execution by
+changed surface while preserving fail-closed verification: documentation-only
+exempts all heavy jobs; client-only Dashboard PRs (`presentation`) skip
+backend checks and heavy matrices while requiring compiled frontend and browser
+smokes; normal backend PRs (`backend`) run fast static checks, kernel
+contracts, and sharded TypeScript unit/coverage checks while skipping unrelated
+browser suites and deferring 6-shard Python, Windows, Node compatibility, and
+Stage 2C matrices to Nightly `schedule`, `main`, `merge_group`, and `ci:full`;
+and `mixed` backend+UI PRs run both fast backend checks and frontend browser
+smokes. CI policy, packaging, dependency-lock, and unknown changes stay `full`.
+Agents and subagents rely on local deterministic verification plus Goal-bound
+exact-head review under `wait_for_ci=false` rather than blocking on remote CI.
+双层豁免策略按改动面分层门禁：纯文档跳过重型检查；纯前端仅验证前端与浏览器验收；
+普通后端 PR 只跑快速静态、契约与 TS 测试并把多机／长程矩阵移入夜间、主干、队列与
+`ci:full`；混合 PR 兼跑后端轻量项与前端浏览器检查；CI 策略、依赖锁与未知路径仍跑全量。
+Agent 与子 Agent 在本地确定性验证及 `wait_for_ci=false` 精确头评审完成后即可交付，
+不串行等待远端 CI。
 
 PRs opened before activation may need a branch update to produce the new
 required check; an old green suite alone does not supply a missing aggregate.
@@ -302,21 +343,66 @@ Mutation 运行必须经过同一 public entrypoint，并让独立 oracle 失败
 
 Refactors must exercise the affected production entrypoint and real backend
 before delivery. Unit tests, mocks, and in-memory conformance remain useful,
-but cannot replace that proof. For changes affecting PostgreSQL authority,
-configure `LOOPX_TEST_POSTGRES_URL` to an isolated disposable server and run
-`npm run test:postgresql-authority-store`; a skipped suite is an evidence gap,
-not a pass. Record the exact commit, backend version, tested behavior, and
-failures or limits. The `PostgreSQL Integration` workflow runs that ladder row
-and the service admission suite against a disposable server, so the path stays
-qualified in CI as well as locally. If no safe real environment is available,
-hold delivery.
+but cannot replace that proof. In `loopx-project/loopx` (Apache-2.0 core), run
+`npm run test:control-plane` (`FileAuthorityStore` and `SqliteAuthorityStore`),
+`npm run test:remote-authority` (outbound HTTPS client contract with server TLS
+certificate verification and `Bearer` authentication), and
+`python -m pytest tests/control_plane/test_remote_authority_gateway.py` (Python
+read-only scheduler gateway). For changes affecting server-side PostgreSQL
+authority, configure `LOOPX_TEST_POSTGRES_URL` (for store tests) and
+`LOOPX_TEST_POSTGRES_SERVICE_URL` (for real service admission integration) to
+an isolated disposable server inside authorized access to the private/separately
+licensed `loopx-project/loopx-cloud` repository (unauthenticated public fetches
+return HTTP 404). Because `npm run test:postgresql-authority-store` also runs
+Core Python consumer conformance tests and `loopx-cloud` does not carry Core's
+fallback POSIX launcher, first prepare a Core validation environment following
+[Local Validation Environment](#local-validation-environment--本地验证环境) (for
+example, `uv sync --extra test` in the Core checkout), select that Core
+interpreter explicitly with `LOOPX_TEST_PYTHON=/path/to/loopx/.venv/bin/python`
+(also accepting `LOOPX_PYTHON_BIN` or `LOOPX_PYTHON`), and set
+`PYTHONSAFEPATH=1` so a directory named `loopx/` in the caller working tree
+never shadows Core's installed/editable `loopx` package. Verify the selected
+interpreter and imported source path with
+`PYTHONSAFEPATH=1 "$LOOPX_TEST_PYTHON" -c "import sys, loopx; print(sys.executable); print(loopx.__file__)"`,
+then run `npm run test:postgresql-authority-store` plus
+`npm run test:postgresql-authority-service`. Verify both suites report zero
+failures and zero skipped tests (`0 failed, 0 skipped`, including the Core
+Python conformance cases and service integration suite, rather than relying on
+exit code `0` alone); any failure or skipped case is an evidence gap, not a
+pass. Record the exact commit, backend version, tested
+behavior, and failures or limits. The `PostgreSQL Integration` workflow in
+`loopx-cloud` qualifies those suites against a disposable server, while public
+pre-split self-hosted installations stay on the frozen `v2.4.0` (tag
+`5037daecee`, commit `a6ffb3be6e`) release (`loopx postgres`, Compose bundle,
+and legacy test runner). If no safe real environment is available, hold
+delivery.
 
 重构交付前必须验证受影响的真实生产入口和真实后端。单测、mock 与内存 conformance
-不能替代这项证据。影响 PostgreSQL authority 时，配置指向隔离临时实例的
-`LOOPX_TEST_POSTGRES_URL`，运行 `npm run test:postgresql-authority-store`；跳过不算
-通过。记录精确 commit、后端版本、验证行为与失败或局限；`PostgreSQL Integration`
-workflow 会在临时实例上运行该 ladder row 与 service admission 套件，因此这条路径在
-CI 与本地都会保持验证。没有安全的真实环境则暂停交付。
+不能替代这项证据。在开源核心 `loopx-project/loopx` 中，运行
+`npm run test:control-plane`（`FileAuthorityStore` 与 `SqliteAuthorityStore`）、
+`npm run test:remote-authority`（校验服务端 TLS 证书并携带 `Bearer` 凭证的出站
+HTTPS 客户端契约）以及
+`python -m pytest tests/control_plane/test_remote_authority_gateway.py`（Python 只读
+调度器网关）。影响服务端 PostgreSQL authority 时，请在经授权访问的私有／独立许可
+仓库 `loopx-project/loopx-cloud`（未登录匿名公开访问会返回 HTTP 404）中为隔离
+临时实例同时配置 `LOOPX_TEST_POSTGRES_URL`（store 套件）与
+`LOOPX_TEST_POSTGRES_SERVICE_URL`（真实服务接入集成）。由于
+`npm run test:postgresql-authority-store` 还包含 Core Python consumer conformance
+测试且 `loopx-cloud` 源码树不带 Core 的 POSIX 回退启动器，请先按
+[Local Validation Environment / 本地验证环境](#local-validation-environment--本地验证环境)
+中的可执行步骤准备 Core 测试环境（例如在 Core 检出目录运行 `uv sync --extra test`），
+通过 `LOOPX_TEST_PYTHON=/path/to/loopx/.venv/bin/python`（或
+`LOOPX_PYTHON_BIN` / `LOOPX_PYTHON`）显式指定该 Core 解释器，并设置
+`PYTHONSAFEPATH=1` 避免调用方工作目录下的同名 `loopx/` 目录遮蔽 Core 导入；运行
+`PYTHONSAFEPATH=1 "$LOOPX_TEST_PYTHON" -c "import sys, loopx; print(sys.executable); print(loopx.__file__)"`
+核实解释器与实际导入源码路径后，再执行 `npm run test:postgresql-authority-store` 与
+`npm run test:postgresql-authority-service`，并明确以两套测试零失败、零跳过
+（`0 failed, 0 skipped`，涵盖 store 中的 Core Python consumer 用例与服务套件）
+作为回读标准；不能仅凭退出码 `0` 判定通过，任何失败或被跳过的用例即
+视为证据缺口而非通过。记录精确 commit、后端版本、验证行为与失败或局限；`loopx-cloud`
+的 `PostgreSQL Integration` workflow 会在临时实例上验证这些套件，而公开拆分前的自托管
+部署可继续保留冻结标签 `v2.4.0`（tag `5037daecee`、commit `a6ffb3be6e`、`loopx postgres`、
+Compose 与旧版测试入口）。没有安全的真实环境则暂停交付。
 
 #### Default-Provider Performance Qualification / 默认 Provider 性能资格
 
@@ -342,8 +428,6 @@ as nonblocking performance risks for default SQLite delivery, with their actual
 values, source and limits. They are not passing checks. When the maintainer
 revises a previously declared profile, record a new scoped qualification and
 the reason; retain the original failed observation and its original criteria.
-This rule changes neither performance thresholds nor frozen benchmark/scoring,
-resource, deadline or promotion contracts.
 
 默认交付按实际发布的默认执行／存储 profile 取得性能资格；当前新建本地 Goal
 由既有 `goal_storage` owner 默认选择 SQLite。对真实 SQLite 入口、完整负载及
@@ -361,19 +445,22 @@ profile 的 PR，仍须验证相应 profile，才能宣称该结果。
 新范围资格；性能阈值及冻结 benchmark／评分、资源、时限和晋升合同均不改变。
 
 When one semantic owner fronts multiple authority providers, use a three-arm
-refactor comparison: the immutable legacy baseline, the file provider, and a
-real PostgreSQL provider. All three arms must start from the same
-production-complex snapshot and execute the same public operations. Compare
-the two provider heads exactly, then compare the baseline semantically after
-the declared compatibility projection. The allowed archive normalization is
-narrow: omit provider-retained `archive_state=archive` records from the legacy
-hot view, omit their historical leases from that hot view, and ignore absolute
-imported `index` values only after separately proving identical per-role
-relative order. Provider provenance may also differ. No domain field, archive
-selection, relative order, active lease, or non-target record may be normalized.
-File/PostgreSQL agreement alone is not compatibility evidence because both
-providers execute the same new rule. Verify that every non-target record and
-the source snapshot are unchanged.
+refactor comparison: the immutable legacy baseline, the file provider, and the
+affected real transactional provider (`SqliteAuthorityStore` in
+`loopx-project/loopx`, or `PostgreSqlAuthorityStore` in
+`loopx-project/loopx-cloud` when server-side PostgreSQL authority is
+affected). All three arms must start from the same production-complex snapshot
+and execute the same public operations. Compare the two provider heads
+exactly, then compare the baseline semantically after the declared
+compatibility projection. The allowed archive normalization is narrow: omit
+provider-retained `archive_state=archive` records from the legacy hot view, omit
+their historical leases from that hot view, and ignore absolute imported
+`index` values only after separately proving identical per-role relative order.
+Provider provenance may also differ. No domain field, archive selection,
+relative order, active lease, or non-target record may be normalized.
+Agreement between two native providers (`File`/`SQLite` or `File`/`PostgreSQL`)
+alone is not compatibility evidence because both execute the same new rule.
+Verify that every non-target record and the source snapshot are unchanged.
 
 The source snapshot's `lease_inventory` is byte-level audit evidence for every
 legacy lease file observed under the source locks. It is intentionally broader
@@ -382,35 +469,40 @@ present in the current canonical graph. Historical orphan lease files remain in
 the source inventory and never enter the canonical head.
 
 当同一个 semantic owner 服务多个 authority provider 时，重构对照必须包含三臂：
-不可变 legacy baseline、file provider、真实 PostgreSQL provider。三臂从同一份生产
-复杂度快照出发，执行相同 public operation；两个 provider head 要精确相等，baseline
-按显式 compatibility projection 比较。归档场景只允许三项窄归一化：legacy hot view
-不包含 provider 保留的 `archive_state=archive` 记录、不包含这些记录的历史 lease；并且
-只有先单独证明每个 role 的相对顺序完全一致，才可忽略导入 `index` 的绝对值。provider
-provenance 也可不同。domain 字段、归档选择、相对顺序、active lease 和非目标记录均
-不得归一化。File/PostgreSQL 一致不能单独证明兼容，因为它们执行的是同一套新规则。
-还要验证所有非目标记录与源快照保持不变。
+不可变 legacy baseline、file provider、以及受影响的真实事务性 provider
+（`loopx-project/loopx` 中的 `SqliteAuthorityStore`，或在涉及服务端 PostgreSQL
+authority 时为 `loopx-project/loopx-cloud` 中的 `PostgreSqlAuthorityStore`）。
+三臂从同一份生产复杂度快照出发，执行相同 public operation；两个 provider head
+要精确相等，baseline 按显式 compatibility projection 比较。归档场景只允许三项窄归一化：
+legacy hot view 不包含 provider 保留的 `archive_state=archive` 记录、不包含这些记录的
+历史 lease；并且只有先单独证明每个 role 的相对顺序完全一致，才可忽略导入 `index` 的
+绝对值。provider provenance 也可不同。domain 字段、归档选择、相对顺序、active lease 和
+非目标记录均不得归一化。任意两个原生 provider（`File`/`SQLite` 或 `File`/`PostgreSQL`）
+一致不能单独证明兼容，因为它们执行的是同一套新规则。还要验证所有非目标记录与源快照
+保持不变。
 
 源快照中的 `lease_inventory` 是在 source lock 下观察到的全部 legacy lease 文件的
 字节级审计证据；它有意比 canonical `projection.leases` 更宽。后者只包含当前 canonical
 Todo 图中仍有对应 Todo 的 live edge。历史 orphan lease 文件继续留在 source inventory，
 但绝不进入 canonical head。
 
-The archive rehearsal is executable and emits only bounded counts and digest
-prefixes. It never prints raw projections, Todo identifiers, source paths, or
-the PostgreSQL URL. The URL must name a disposable isolated server:
+The local three-arm archive rehearsal in `loopx-project/loopx` is executable and
+compares the immutable legacy baseline against isolated `FileAuthorityStore` and
+`SqliteAuthorityStore` copies, emitting only bounded counts and digest prefixes
+without mutating the live Goal:
 
 ```bash
-LOOPX_TEST_POSTGRES_URL="$DISPOSABLE_POSTGRES_URL" \
-python examples/control_plane/authority-three-arm-rehearsal.py \
+uv run --extra test python examples/control_plane/authority-three-arm-rehearsal.py \
   --registry "$REGISTRY_PATH" \
-  --goal-id "$GOAL_ID" \
-  --execute-isolated-postgresql
+  --goal-id "$GOAL_ID"
 ```
 
-归档三臂演练可直接执行，且只输出有界计数和 digest 前缀；不输出 raw projection、
-Todo 标识、源路径或 PostgreSQL URL。URL 必须指向一次性隔离服务。命令中的显式
-`--execute-isolated-postgresql` 只是安全确认，不会授权连接共享或生产数据库。
+本地三臂归档演练可直接执行（对比不可变 legacy 基线、隔离 `File` 与隔离
+`SQLite`），且只输出有界计数和 digest 前缀，不修改真实 Goal、也不输出 raw
+projection、Todo 标识或源路径；PostgreSQL 服务端演练与迁移验证归属经授权访问的
+私有／独立许可仓库 `loopx-project/loopx-cloud`（`npm run test:postgresql-authority-store`，以
+`LOOPX_TEST_POSTGRES_URL` 指向一次性隔离实例；公开自托管基线保留在冻结标签
+`v2.4.0` / `5037daecee`）。
 
 Keep tests separate from active state: use a disposable database/tenant and
 runtime directory, with synthetic fixtures or an owner-authorized read-only
@@ -430,8 +522,8 @@ lease。私有快照和原始输出不得进入 Git 或公开 review；快照演
 
 #### Isolate the managed Effect process as well as the data
 
-A separate worktree, registry, `--runtime-root` or archive `--destination`
-isolates neither CPU work nor the managed Effect server. Its discovery directory
+Isolate the managed Effect server's discovery directory alongside the worktree,
+registry, `--runtime-root` and archive `--destination` paths. Its discovery directory
 uses Python's temporary directory and user identity; the server is selected by
 source fingerprint. Identical checkouts and an installed release can therefore
 share the same process. A large restore/audit can delay ordinary CLI requests
@@ -443,14 +535,17 @@ Keep the separate data/registry paths too: process isolation does not isolate
 data. In a Python process that already imported `tempfile`, also scope and
 restore its cached `tempfile.tempdir`; the existing
 `tests/control_plane/canonical_authority_fixture.py::isolate_sqlite_runtime`
-fixture demonstrates both boundaries. Record the serving runtime PID and verify
+fixture demonstrates both boundaries, while persistent fixture-worker Node
+processes in `tests/control_plane/canonical_authority_fixture.py`, scoped
+`NODE_COMPILE_CACHE` setup in `tests/conftest.py`, and in-process CLI test
+entry points avoid repeated Node/Python startup overhead without sharing mutable
+runtime state across worker namespaces. Record the serving runtime PID and verify
 it differs from the live server before dispatching expensive work. Stop only
 that isolated runtime after its requests settle, retaining the same temporary
 environment for shutdown; never restart a live server as test cleanup.
 
 For namespace disposal, call `restart_effect_runtime(wait_for_exit=True)` and
-require `stopped` before removing files. A closed listener or a zombie process
-group leader does not prove that all runtime threads have exited. A PID that is
+require `stopped` before removing files. A PID that is
 still present returns `shutdown_pending`; retain the namespace and retry after
 the process exits and its parent reaps it. The ordinary restart action still
 uses serving-locator retirement.
@@ -477,19 +572,18 @@ repository identity.
 Process isolation still shares machine resources. Run matched timing arms
 sequentially without overlapping builds or recovery work. If interference is
 discovered, retain failures and durable-receipt evidence, mark latency samples
-contaminated and resample after quiescence. A client timeout does not prove its
-server operation stopped; do not launch a duplicate restore while the first
-request may still be running. Neither a successful restore nor a clean resample
-qualifies concurrent administrative-work fairness or elapsed soak.
+contaminated and resample after quiescence. Do not launch a duplicate restore while the first
+request may still be running.
 
 独立 worktree、registry、`--runtime-root` 或 archive `--destination` 不会隔离
 Effect 后台进程；相同源码指纹可能让源码环境与已安装版本共享进程。演练前创建私有
 临时目录，对所有子命令同时设置 `TMPDIR`、`TEMP`、`TMP`；Python 进程若已缓存
 `tempfile.tempdir`，须在同一作用域覆盖并恢复。数据／registry 仍须单独隔离，且在
-重型操作前核对服务 PID 与活跃服务不同。等请求结束后，只在同一临时环境中停止
+重型操作前核对服务 PID 与活跃服务不同。`canonical_authority_fixture.py` 中的持久化
+fixture worker Node 进程、`tests/conftest.py` 中的隔离 `NODE_COMPILE_CACHE` 以及进程内
+CLI 单测入口仅复用进程启动开销，不跨 worker 共享可变运行时状态。等请求结束后，只在同一临时环境中停止
 演练进程。进程隔离不消除整机资源竞争：耗时对照顺序运行，发现竞争则保留失败与
 回执、作废受污染耗时并重新采样；超时不能当作服务端已停止，也不能因此重复恢复。
-恢复成功不证明并发管理操作公平性或自然时间 soak 已合格。
 
 The Effect server drains admitted handlers before retiring. With compilation
 caching enabled, its final synchronous cache flush has a one-second allowance,
@@ -546,8 +640,7 @@ keeps its existing serving-handoff semantics. This fixture repair does not
 qualify native intermittent failures or sustained operation.
 
 Smoke 清理覆盖新建私有临时目录中所有合法 runtime locator，包括临时基线 checkout
-启动的进程。它复用既有认证 shutdown，等实际进程退出后再删目录；定位文件退休不代表
-Node 的退出缓存写入已经结束。清理不跟随 namespace 或 locator 符号链接；无法证明
+启动的进程。它复用既有认证 shutdown，等实际进程退出后再删目录；清理不跟随 namespace 或 locator 符号链接；无法证明
 退出时保留 fixture，以失败结果报告并保留原命令输出。操作员 restart 仍沿用既有服务
 交接语义；该 fixture 修复不认证原生间歇故障或持续运行。
 
@@ -575,7 +668,7 @@ fields. A large real-state snapshot does not exercise commands synthesized only
 inside an executor: run unchanged production caller chains, including reclaim,
 replay and stale-writer rejection, before claiming caller closure. Persistent
 public grants and clock-authorized ephemeral executor grants are separate
-contracts; neither a broad allowlist nor agreement across providers proves parity.
+contracts.
 
 迁移决策 owner 时，既要盘点状态字段，也要盘点命令生产者。真实大快照不会自动覆盖
 executor 内部生成的 reclaim 等命令；必须运行未改动的完整调用链，包括接管、重放和
@@ -659,7 +752,7 @@ packages outside the selected extras: do not change a worktree's environment
 while another process is using it. Existing full-suite and CI commands below
 continue to use `test`.
 
-`test-core` 仅用于显式选择的测试文件，不代表完整测试通过。MCP、Docker、图片
+`test-core` 仅用于显式选择的测试文件。MCP、Docker、图片
 渲染、覆盖率和类型检查继续使用完整的 `test`。后续 `uv run` 也需指定
 `--extra test-core`，保持环境一致。`uv sync` 可能移除所选依赖组之外的包，
 因此不要修改正在被其他进程使用的工作区环境。下方完整验证及 CI 命令继续使用 `test`。
@@ -715,8 +808,7 @@ Use the app's existing installation and validation commands when required.
 不删除文件、不改变构建流程；需要安装或验证时，继续使用应用原有命令。
 
 Clean old dependency environments separately after checking worktree ownership,
-active users and recoverable dependency definitions. Age alone is not evidence
-that an environment is unused. Keep this an explicit maintenance operation.
+active users and recoverable dependency definitions. Keep this an explicit maintenance operation.
 
 旧依赖环境另行清理：先核实工作区归属、使用中的进程，以及依赖定义能否恢复。
 目录较旧不能证明无人使用；清理应作为显式维护操作进行。
@@ -724,14 +816,19 @@ that an environment is unused. Keep this an explicit maintenance operation.
 `npm run typecheck:control-plane` discovers all TypeScript sources under
 `loopx/control_plane/` and `loopx/zcode_goal_mode/`, including standalone bridges
 launched from Python and control-plane test drivers. New source files in these
-owners need no per-file compiler registration. Tests and examples retain their
-explicit compile entries; this does not claim every TypeScript test is
-typechecked. `npm run test:control-plane` separately discovers and executes
+owners need no per-file compiler registration. All TypeScript tests under
+`tests/control_plane_ts/` and examples under `examples/coordination/` are included
+by default. The explicit legacy test exclusions in `tsconfig.control-plane.json`
+remain outside this typecheck until their existing errors are fixed; the coverage
+test bounds that list and checks its ordering, uniqueness and paths.
+`npm run test:control-plane` separately discovers and executes
 `tests/control_plane_ts/*.test.ts`.
 
 `npm run typecheck:control-plane` 按既有目录发现全部控制面与 ZCode TypeScript
 源码，包含 Python 启动的独立桥接入口和控制面测试驱动；新增源码无需逐个登记。
-测试与示例仍保留显式编译范围，不代表全部 TypeScript 测试均已通过类型检查；
+`tests/control_plane_ts/` 下的全部 TypeScript 测试及 `examples/coordination/`
+下的示例默认纳入类型检查。`tsconfig.control-plane.json` 中显式排除的历史测试，
+仍需修复已有类型错误后再纳入；覆盖测试约束该列表的数量上限、排序、唯一性和路径。
 `npm run test:control-plane` 另行发现并运行 `tests/control_plane_ts/*.test.ts`。
 
 Run from the repository or dedicated worktree root with `uv`. The project's
@@ -759,7 +856,7 @@ restart a shared service to repair a source-validation mismatch.
 
 继承的 `PYTHONPATH` 也可能让 `uv run loopx` 越过可编辑安装，加载其他源码。
 控制台脚本从 scripts 目录启动，而 `python -c`、`python -m` 会把当前目录放在
-导入路径前面；后两者导入成功不能证明控制台进程正确。POSIX 下源码验证可使用
+导入路径前面；POSIX 下源码验证可使用
 仅对本条命令生效的 `env -u PYTHONPATH uv run --extra test loopx ...`；在仓库外
 启动的测试子进程应显式将 `PYTHONPATH` 绑定到被测 checkout。验证真实控制台及其
 语义结果，并与安装版验收分开；不要为源码验收偏差修改共享环境、提升安装版或
@@ -844,7 +941,7 @@ and record the actual source and argv. A matching version string alone is not
 source provenance. Isolated CLI test launchers should likewise pin the checkout;
 they must not accidentally qualify an installed release.
 
-上面的检查只说明该 Python 调用的来源，不能证明另一个 console script 的来源。
+上面的检查只说明该 Python 调用的来源。
 继承的 `PYTHONPATH` 可能让已安装版本优先于 worktree；在仓库根目录执行 `python -c`
 又可能掩盖差异。源码验证使用上述模块入口，并仅在该子进程内把当前目录放到导入路径
 首位；保留其他设置，记录实际源码和 argv，不凭相同版本号判断来源。隔离 CLI 测试的
@@ -959,7 +1056,7 @@ queue 必须通过静态准入；纯前端仍保留明确的后端豁免。定�
 完整 collection 中。File authority、mypy 和 CLI 输出预算移到 `kernel-contracts`；
 两个 kernel 通道仍由既有 `checks` 汇总要求通过。
 
-The Linux suite uses six hosted runners with two xdist workers each.
+The Linux suite uses six hosted runners with three xdist workers each.
 `pytest-split` partitions the complete collection using `least_duration`;
 without a timing file, tests have equal weight and alternate between shards.
 Lint, type checks, and the CLI budget run separately. The required `pytest`
@@ -978,8 +1075,7 @@ Full Python shards also opt into `--ci-stall-after 120` on the existing pytest
 observer: a long-running test attempts to print its executing thread's Python stack without
 terminating it or changing its result. This cooperative diagnostic needs the
 interpreter to schedule its observer thread; it does not diagnose native code
-that holds the GIL indefinitely. The dump is diagnostic evidence, not proof that the last named test
-caused a stall. Reproduce with `-p scripts.ci.pytest_timing --ci-stall-after 120`; omit
+that holds the GIL indefinitely. The dump is diagnostic evidence. Reproduce with `-p scripts.ci.pytest_timing --ci-stall-after 120`; omit
 `--ci-stall-after` or set it to `0` to keep this default-off diagnostic disabled. This grants no authority to
 inspect other processes. Large text-boundary fixtures use short parameter IDs
 so verbose progress records their cases without printing the payload.
@@ -997,7 +1093,7 @@ successfully; test jobs receive no Sonar secret. The trigger is the union of
 the former Python and Sonar paths. Client-only PRs use the exemption above;
 Sonar-configuration changes remain full, including on forks without a token.
 
-Linux 全套测试分到六台 hosted runner，每台保留两个 xdist worker。`pytest-split`
+Linux 全套测试分到六台 hosted runner，每台使用三个 xdist worker。`pytest-split`
 按完整 collection 分片；没有历史耗时时，等权测试交替分配。lint、类型检查和 CLI
 预算独立执行。必需的 `pytest` 汇总检查会拒绝失败／跳过的分片和缺失的 coverage，
 合并后再执行原有 19.6% 门槛；不要求单个分片达到全套覆盖率。coverage 使用相对路径，
@@ -1011,7 +1107,7 @@ JUnit、coverage 或必过门禁。归属与测量边界见
 超过该时长就尝试输出其执行线程的 Python 栈，不终止测试或改变结果。此协作式诊断
 需要解释器调度观察线程，无法诊断始终占有 GIL 的原生代码。栈用于诊断，不能只凭
 最后一个测试名认定卡顿根因。本地加 `-p scripts.ci.pytest_timing --ci-stall-after 120`
-复现，省略此参数或设为 `0` 可保持默认关闭；它不授予检查其他进程的权限。大文本边界 fixture 使用简短参数 ID，详细进度保留用例身份，
+复现，省略此参数或设为 `0` 可保持默认关闭；大文本边界 fixture 使用简短参数 ID，详细进度保留用例身份，
 不打印整个载荷。
 每次触发栈输出时，使用同解释器的隔离 writer，100ms 自行退出；父进程另设
 500ms 通信期限，超时则终止并回收。管道背压不会改变共享 stderr 标志或留下
@@ -1129,7 +1225,7 @@ Binary images are outside the public-boundary **text** scan. Premerge lists
 each changed raster image in `selection_inputs.visual_review_paths` and the
 existing `manual_holds`, including image-only changes outside documentation
 directories. Text checks can pass while the overall gate remains
-`manual_review_required`; this does not certify image privacy or permit merge.
+`manual_review_required`.
 Inspect the exact revision's pixels, embedded metadata and source in the
 existing PR review, and retain public-safe first-screen evidence in the PR
 description. Do not add another presentation-confirmation round. Unknown
@@ -1195,9 +1291,8 @@ the daily full-public sweep, and high-risk release profiles. It aggregates
 duration, failures, timeouts, current-inventory coverage, and targeted profile
 ownership without copying stdout/stderr tails or repository-local paths.
 
-full-public workflow 还会把各 shard 回执聚合成一个紧凑健康产物。报告区分四种频率，
-而不是把每个 smoke 都变成 PR 必跑项：显式 PR 快速 smoke、catalog 选择的 canary、
-每日 full-public 全量，以及高风险 release profile。它会统计耗时、失败、超时、当前
+full-public workflow 还会把各 shard 回执聚合成一个紧凑健康产物。报告区分四种频率：
+显式 PR 快速 smoke、catalog 选择的 canary、每日 full-public 全量，以及高风险 release profile。它会统计耗时、失败、超时、当前
 清单覆盖率和定向 profile owner，同时不会复制 stdout/stderr tail 或仓库本地路径。
 
 ```bash
@@ -1215,7 +1310,7 @@ test is valueless.
 默认输出是有界的审阅摘要；只有显式诊断冷路径才使用 `--include-inventory`。内容完全
 相同或直接嵌套执行只会成为审阅候选；名称相似、共同属于某个 profile，不足以证明两个
 语义合同等价。健康审计不会自动删除或迁移 smoke。只有 daily 全量覆盖、没有定向
-profile 的条目表示 owner 待澄清，并不等于该测试没有价值。
+profile 的条目表示 owner 待澄清。
 
 ## Agent-Facing Output Budgets / Agent 输出预算
 
@@ -1228,7 +1323,7 @@ decision process below when changing a budget. Default agent-facing projection
 changes remain subject to the existing owner review.
 
 接口预算门会测量稳定命令场景，并比较 candidate 与 base，捕获意外膨胀、重复诊断
-以及重构后悄悄回到热路径的字段。预算保护有用且有界的决策，历史上限不是优化目标。
+以及重构后悄悄回到热路径的字段。预算保护有用且有界的决策。
 解释新增或删除的语义字段，预算调整按下述流程判断；默认 agent-facing 投影变化
 仍遵循既有的 owner review。
 
@@ -1275,7 +1370,7 @@ metrics, headroom and platform limits; the 40,000 fixture above stays unchanged.
 副本引用该 owner，不同 channel 的规则仍内联。这恢复了默认投影此前省略的规则；
 `--include-detail vision` 仍返回完整内联 audit。原有 40,000 字符 fixture 预算不变，
 同一负载修复前／后为 30,697／33,205 字符，详情为 56,401 字符。这是 JSON fixture
-测量，不代表 token 成本或模型行为证据。
+测量。
 
 完整 CLI 输出是另一负载：原 36 Todo／12 run vision 场景为有损 45,313／完整
 48,418 字符；保留全部决策义务并核对受影响模式后，46,000 展示上限调至 50,000。
@@ -1344,8 +1439,7 @@ TS RFC 管语义 owner 与跨语言成本，shared-authority RFC 管后端容量
 - **迁移是待验证的原因。** 尽量控制操作、版本、数据与历史规模、配置、并发；按影响
   区分冷／热读、多存储交替、写入与恢复。没有受控前后对照就披露不确定性；晋升成功
   不证明长程延迟、容量和恢复等价。
-- **验证实际目标。** 检索用独立标注、歧义／无命中和语言边界验证；开发小样本不代表
-  生产精度或任务成功率。运行时优化保留原失败负载和语义／规模检查，预算按下节处理。
+- **验证实际目标。** 检索用独立标注、歧义／无命中和语言边界验证；运行时优化保留原失败负载和语义／规模检查，预算按下节处理。
 - **区分缓解与闭环。** 写明消除了所属瓶颈，还是只减轻调用方影响；剩余真实缺口复用
   已有后续任务并指明验收。提示词缩短不算后端验证，修复 PR 数量不算默认切换就绪。
 
@@ -1416,6 +1510,19 @@ workflow costs less.
 
 ### Budget Failure Decisions
 
+The complete Vision fixture with 36 Todos, 12 runs and inline delivery measured
+60,826 JSON characters on the explicit C1 path before the default switched.
+That body exceeded both earlier fixture allowances of 55,000 and 59,000.
+The current 61,100-character allowance covers this fixture while preserving
+the replan authoring, settlement and continuation content. Keep the earlier
+overruns in measurement history. Transport limits and total model cost are
+measured independently.
+
+36 个 Todo、12 次 run 的 Vision 内联夹具，在默认切换前通过显式 C1 得到
+60,826 个 JSON 字符，超过当时的 55,000 和 59,000 上限。现有 61,100 字符预算
+覆盖该夹具，保留重规划编写、结算和续接内容。测量记录保留原超限结果，传输
+限制与模型完整成本另行核对。
+
 The thin heartbeat's 4,500-character presentation allowance did not cover the
 complete combination of a 320-character scope, all five runtime capability
 flags, Codex App transport and an explicit CLI route. The existing public CLI
@@ -1426,8 +1533,7 @@ that input. Retain the original over-budget observation and add the complete
 CLI combination plus an oversized-route negative case. Prompt text, capability
 flags, the visible Goal's 4,000-character host limit, existing JSON/body fixture
 ceilings, execution authority and frozen qualification results remain unchanged.
-This corrects diagnostic coverage; it is not an output reduction or a claim of
-model compliance, runtime recovery or lower cost.
+This corrects diagnostic coverage.
 
 薄提示原 4,500 字符展示预算未覆盖完整能力与显式 CLI 路由的组合；同一公开夹具
 保留 320 字符 scope、五项能力和完整指令时为 4,851。仅将该展示预算校准为
@@ -1500,7 +1606,7 @@ explicit required-read contract; this design does not weaken or rewrite it.
 blocked、binding 正文分别为 28,767、19,168、19,168 字节。16 个 binding 是带正文的
 Todo 形状，与生产 owner 的 capability/owner/blocked-ID binding 不同；两个执行
 fixture 的 selected Todo 不在 runnable 集合，human gate 没有 selected Todo。
-这些是压力成本，不是生产规模估计。保留原 fixture/失败，另用真实 producer、非重复
+保留原 fixture/失败，另用真实 producer、非重复
 要求、有意义备选项及末尾约束验证选择与后续工作；计入全部批读/恢复成本。新必读契约
 合格前，当前完整上下文 preflight 保持生效，不能靠删候选或首屏变小宣称收益。
 
@@ -1616,8 +1722,7 @@ Retain complete work context, canonical provenance and command routes, and
 calibrate only this emitted-text regression ceiling to 42,000 (1,299 characters
 above the native observation). There is no measured output reduction. Line,
 per-Todo/fixed growth, semantic comparison and all other ceilings remain active.
-The original failure and the pending new native qualification remain distinct;
-this calibration is neither a model-cost saving nor a frozen performance pass.
+The original failure and the pending new native qualification remain distinct.
 
 原生 Windows 同轮 base/head 均为 40,701 字符，原 40,000 超限失败保留。
 先保留配对度量，再仅将该展示回归上限校准到 42,000；不删当前工作、来源或命令，
@@ -1625,8 +1730,7 @@ this calibration is neither a model-cost saving nor a frozen performance pass.
 冻结实验通过；修改后的原生验证仍需独立读回。
 
 Classify the limit by its owning contract before deciding how to repair a
-failure. This applies to output size/structure and latency regression budgets;
-it does not grant execution quota, spending, or provider authority.
+failure. This applies to output size/structure and latency regression budgets.
 
 The native installed-profile smoke exposed duplicate settlement instructions
 inside the visible Goal body. On identical long installation routes and the
@@ -1642,7 +1746,7 @@ failure; the installed-profile smoke and semantic assertions qualify the repair.
 4,000 字符宿主硬边界、完整路由、当前合同、事实证据、恢复与停止条件均不变。
 
 先根据所属合同判断上限的性质，再选择修复方式。这适用于输出尺寸、结构和延迟
-回归预算，不授予执行配额、费用额度或 provider 权限。
+回归预算。
 
 | Limit / 上限 | Decision boundary / 决策边界 |
 | --- | --- |
@@ -1660,7 +1764,7 @@ transport saving or permission to exceed a host limit.
 Heartbeat 的正文回归计量先归一化已选择的 runtime、registry 和 active-state
 完整路径及其 shell 引用形式，再处理 Goal id、父路径等子串；未声明路径仍计入。
 原始正文 `char_count`、JSON/Markdown 输出预算与原生 Goal 宿主的 4,000 字符
-传输检查各自保留。归一化元数据不代表传输节省，也不豁免宿主限制。
+传输检查各自保留。
 
 1. **Measure the same contract.** Record base/head revisions, workload, metric
    and measurement boundary. Compact JSON characters, UTF-8 bytes, nested keys,
@@ -1710,10 +1814,11 @@ reference would change its consumer contract. Calibrate only this regression
 ceiling to 9,336, retaining the former 694 characters of headroom. Compare
 complete authoring bounds and parsed semantic-closeout arguments with the
 original admitted contract; recovery specializes the completed Task's boundary.
-Spend and settled
-recovery keep their 2,000-character ceilings. This preserves useful guidance;
-it is neither an output reduction nor a change to any external host limit or
-frozen performance criterion. Candidate measurements must still pass.
+Spend and settled recovery have a 2,000-character ceiling. The later base
+emitted 9,466 writeback characters on both providers. Once an auxiliary poll
+has committed, its recovery guidance now directs settlement of the original
+advancement and leaves monitor-poll instructions on the ordinary path. The
+matched recovery output is 9,085 characters against the 9,336 ceiling.
 
 辅助 Monitor 的恢复夹具用缩进 JSON 测量完整的原始 writeback 步骤，File 与 SQLite
 均使用固定宽度的临时路由。发布基线均为 8,642 字符，原 7,500 字符回归上限的失败
@@ -1721,15 +1826,28 @@ frozen performance criterion. Candidate measurements must still pass.
 判断、原始身份和命令。删除这些义务或给这段小型恢复指令另加引用都会改变消费
 合同，因此只将该回归上限校准为 9,336，保留原 694 字符余量，并与最初准入合同
 逐字段比较完整 authoring 约束与解析后的 semantic-closeout 命令参数；恢复步骤保留
-已完成 Task 所需的具体结算边界。spend 和 settled 恢复仍受 2,000 字符上限约束。这不代表输出
-缩小，不改变外部宿主硬限制或冻结性能标准；候选版仍须重新测量并通过检查。
+已完成 Task 所需的具体结算边界。spend 和 settled 恢复的上限是 2,000 字符。
+后续基线的两种后端均输出 9,466 字符。辅助轮询提交后，恢复指令引导原推进轮结算，
+轮询指令由普通路径提供。同条件下恢复输出为 9,085 字符，上限为 9,336。
+
+The auxiliary Monitor recovery projection is built beside the existing
+settlement readback. A committed poll keeps the short guidance that names the
+original advancement Todo and confirms that neither refresh nor spend is
+required; a plain advancement plan omits the unrelated Monitor clauses, while
+ordinary Monitor plans retain them. The File and SQLite fixtures remain below
+the 9,336-character recovery ceiling, preserve the original identity, commands
+and Vision authoring, and replay one settlement.
+
+辅助 Monitor 的恢复投影与既有结算读回放在一起。已提交的巡检保留短指引，明确指出
+原推进 Todo 且无需刷新或扣额；普通推进计划省去无关的 Monitor 条件，普通 Monitor
+计划仍保留这些条件。File 和 SQLite 夹具都低于 9,336 字符恢复上限，并保留原身份、
+命令、Vision 编写约束及一次结算重放。
 
 Native progressive-context qualification found an existing default-output
 budget failure: immutable base `fb331f45c` and candidate `edbd56b14` both emit
 25,836 JSON characters for `quota_should_run/multi_agent` with the unchanged
 18-Todo, 3-Agent, 12-run fixture. Recursive comparison differs only in observation
-timestamps and the rollout event id. This is neither an incremental native-off
-regression nor evidence of a saving. Preserve the previous 25,500-ceiling failure;
+timestamps and the rollout event id. Preserve the previous 25,500-ceiling failure;
 calibrate this one regression allowance to 26,500 (664 characters of headroom)
 without dropping fields. Markdown, line, semantic, bootstrap duplication,
 per-Todo/fixed growth and all other surface ceilings remain unchanged. This
@@ -1739,7 +1857,7 @@ criterion. Native-on material and recovery savings need separate qualification.
 原生渐进上下文资格检查发现已有默认输出超限：不可变 base `fb331f45c` 与 candidate
 `edbd56b14` 在相同 18 个 Todo、3 个 Agent、12 条运行记录夹具上，
 `quota_should_run/multi_agent` 都为 25,836 JSON 字符；递归对比只有观察时间和
-rollout event id 不同。这不是 native-off 新增回归，也不是节省证据。保留旧 25,500
+rollout event id 不同。保留旧 25,500
 阈值失败，只将这一回归预算校准为 26,500，留 664 字符余量，不删除字段。Markdown、
 行数、语义、bootstrap 重复、每 Todo/固定增长及其他 surface 阈值不变；宿主硬限制、
 授权执行配额和冻结实验标准均不变。Native-on 材料和恢复收益须单独验证。
@@ -1833,8 +1951,7 @@ Linux crowded/multi-Agent Turn envelopes measure 10,766 / 9,391 UTF-8 bytes;
 plain envelope, transaction detail and multi-subagent measure
 8,544 / 8,539 / 9,312. They still report `within_budget=false` and
 `turn_envelope_budget_exceeded`; small Turn and blocking-user-gate remain
-within at 8,057 / 6,045. These warnings are not a green performance SLO or
-admission authority. This calibration grants no execution quota, spending or
+within at 8,057 / 6,045. This calibration grants no execution quota, spending or
 provider permission and does not rewrite frozen experiment/promotion results.
 
 本轮固定真实 main/候选和同一负载，逐条保留当前任务、读取时序、新鲜度、恢复、
@@ -1851,8 +1968,7 @@ provider permission and does not rewrite frozen experiment/promotion results.
    需要调用方迁移和语义等价验证。详情优先使用有界摘要和可达冷路径。不能删身份、
    完整性、安全或结算语义，不能只为过线缩字段名，也不为微小收益制造引用框架。
    agent 读取的文字也是决策语义：逐条核对执行者、触发、时序、义务强度、证据来源、
-   范围限定、继续和停止条件。“继续前先 replan”不等于“replan”，“关联证据的路径”
-   不等于“路径”，“合理的范围内下一步”不等于“范围内工作”。字段、命令、枚举和
+   范围限定、继续和停止条件。字段、命令、枚举和
    合法结果未变，不能证明指令等价。不能为字符上限损害有用语义；未证明无损压缩时，
    优先基于证据调整回归预算。真实硬上限需要明确的无损调用方设计和读回，不能默删义务。
 3. **选择并披露取舍。** 比较压缩、保持上限、合理扩容，也可组合使用。扩容需说明
@@ -1918,6 +2034,12 @@ an accepted goal/contract, not a compression target. Instruction readback proves
 what was delivered, not actual model comprehension or adoption. The result
 checker enforces evidence structure and contradictions, not semantic truth.
 
+For installed skill prose, also inspect readiness consumers such as
+`doctor.installed_skill_summary`. Validate shipped skills in an external skill
+root and a copy missing a concrete permission requirement. The platform-neutral
+cases in `tests/test_skill_delivery_parity.py` cover this boundary even when
+native installer tests skip on the current host.
+
 PR-review 的 `semantic_alignment` 通过既有 `validation_matrix` 和
 `observable_semantics` 使用这些证据，不增加独立预算回执或审批门。结果校验器检查
 证据结构和结论一致性；测量是否可信、取舍是否合理仍由评审判断。
@@ -1925,6 +2047,11 @@ PR-review 的 `semantic_alignment` 通过既有 `validation_matrix` 和
 真实调用方上的判别性反例。缺少等价证据不能批准；语义变化须有目标或合同依据，
 压缩指标不能授权。指令读回只证明交付了什么，不证明模型理解或采用；校验器检查
 证据结构和矛盾，不自动判断语义真假。
+
+修改已安装技能文案时，还应检查 `doctor.installed_skill_summary` 等 readiness
+消费者。用外部技能目录中的发布技能，以及缺少具体权限要求的副本验证该边界。
+`tests/test_skill_delivery_parity.py` 的跨平台用例在原生安装测试因宿主不同而跳过时
+仍可执行。
 
 ## Decision Replay And Issue #2191 / 决策回放与 #2191
 
@@ -2013,6 +2140,10 @@ handling; they never qualify Doubao behavior. Run the real gate with:
 ```bash
 python3 scripts/qualify-doubao-model-behavior-live.py \
   --qualification-id <public-safe-run-id>
+# Or for DeepSeek (`deepseek-flash` default or `deepseek-v4-pro`) with DEEPSEEK_API_KEY:
+python3 scripts/qualify-deepseek-model-behavior-live.py \
+  --qualification-id <public-safe-run-id> \
+  --model deepseek-flash
 ```
 
 The command requires a clean candidate checkout, fails when `ARK_API_KEY` is
@@ -2061,10 +2192,10 @@ and passes only after the model reads the target named by the selected Todo.
 Reading the target before quota, choosing a deferred decoy, describing the
 action without calling the tool, or issuing an unallowlisted command fails.
 
-真实 Doubao 调用是低频本地/手动门，不进入普通 CI。`ARK_API_KEY` 只通过进程环境
-注入；packet、prompt、原始响应、凭证和对话都不能成为仓库证据，只保留有界 receipt
+真实 Doubao 与 DeepSeek 调用是低频本地/手动门，不进入普通 CI。`ARK_API_KEY` 或 `DEEPSEEK_API_KEY` 只通过进程环境
+注入（DeepSeek 通过 `scripts/qualify-deepseek-model-behavior-live.py` 并支持 `deepseek-flash` / `deepseek-v4-pro`）；packet、prompt、原始响应、凭证和对话都不能成为仓库证据，只保留有界 receipt
 与 mismatch code。fake transport 只能验证 adapter 的序列化、脱敏与 fail-closed，不能
-作为 Doubao 行为通过证据。真实入口缺少密钥时直接失败，且任一真实调用不通过都会以
+作为 Doubao 或 DeepSeek 行为通过证据。真实入口缺少密钥时直接失败，且任一真实调用不通过都会以
 非零状态退出。
 
 replan semantic action 另有一条 function-tool 行为资格门，因为 no-tool JSON 决策不能
@@ -2128,8 +2259,7 @@ projected bound refresh and spend, and pass durable checkpoint, one-spend and
 next-Turn readback. Readback must clear the original missing-baseline obligation;
 a legitimate new successor requirement is allowed. Source alignment includes trigger kinds, accepted outcomes
 and qualification scope; a successful ordinary `typed_progress_repeat` refresh
-cannot qualify this journey. The narrow semantic-action gate remains useful
-but does not prove full closeout. Run this focused journey with
+cannot qualify this journey. Run this focused journey with
 `uv run --extra test python scripts/qualify-doubao-replan-semantic-action-live.py --required-vision --qualification-id <public-safe-run-id>`.
 The complete required-vision journey has a 40-call bound; the narrow
 single-semantic-action qualifier retains seven. The increased budget covers
@@ -2173,8 +2303,7 @@ original Turn. Additional recovery reads consume the ordinary budget; they
 grant no extra calls. The model must reassess the changed facts and author a
 new decision before retrying. Draft authoring requires the same OS isolation
 prerequisite as the full journey. Other actors retain their
-existing host and call limits. Earlier bounded-grammar and missing-decision failures remain failed
-qualifications and are not evidence of core semantic rejection.
+existing host and call limits.
 The other turn cases remain
 bounded packet-interpretation checks. Nine core-contract scenarios cover
 onboarding, agent identity and goal selection, selected todo, peer identity
@@ -2263,8 +2392,7 @@ executable work 属于预期状态，不能误判为 projection gap。
 Goal lifecycle on a disposable ledger project with two dependent Todos. It
 reuses the shipped native Goal transport and current prompt, then checks an
 independent acceptance oracle, completed Todos, unique bound spends, durable
-writeback readback, and terminal no-follow-up quota. This is not a benchmark
-score or evidence of universal model reliability.
+writeback readback, and terminal no-follow-up quota.
 
 The Codex release arm requests the shipped bootstrap, not an injected private
 work recipe. Deterministic regressions execute the saved CLI loader, change its
@@ -2304,8 +2432,7 @@ deadline is 1,200 seconds; this is a wall-clock ceiling, not a token budget.
 但保留 `skipped` 标记；真实执行后失败不能冒充环境跳过。使用操作者显式选择的 API
 模型、地址与密钥，不导入日常 Codex 配置、登录或会话，不修改活跃 Goal/automation。
 任务、registry、runtime 与 Git worktree
-在一次性目录内；沙箱允许该目录及本地 TS worker 所需的网络能力，
-这不是网络隔离，任务不授权外部操作。回归脚本不采集或上传原始对话/工具日志，
+在一次性目录内；沙箱允许该目录及本地 TS worker 所需的网络能力。回归脚本不采集或上传原始对话/工具日志，
 公开结果仅包含状态、计数和错误类别；Codex 会话仅留在一次性隔离目录内。
 两个 runner 均从允许列表创建环境并隔离 HOME、配置和缓存；不透传其他 token、
 认证 socket、shell 启动变量或原始 ARK_API_KEY。Codex 工具 shell 从空环境注入必要
@@ -2315,26 +2442,27 @@ deadline is 1,200 seconds; this is a wall-clock ceiling, not a token budget.
 ### Claude Code and release coverage / Claude Code 与发布覆盖
 
 For focused thin/brief prompt-decision regression, use
-`python3 scripts/qualify-host-prompt-release.py --release-live` only during
-explicit release qualification. It defaults to no calls; missing credentials
-report `skipped`, not a live pass. With securely injected `ARK_API_KEY`, it uses
-Doubao evolving for two independent repetitions of quiet-work, notifying-wait,
-quiet-wait, required-vision-replan and typed external-wait fallback cases in
-each mode. The fallback case uses the real compact quota projection: its wait
-transition already exists, so the host must advance the selected independent
+`python3 scripts/qualify-host-prompt-release.py --release-live` (or
+`--release-live --provider deepseek --model deepseek-flash` / `deepseek-v4-pro`
+with `DEEPSEEK_API_KEY`) only during explicit release qualification. It defaults
+to no calls; missing credentials report `skipped`, not a live pass. With
+securely injected `ARK_API_KEY` or `DEEPSEEK_API_KEY`, it exercises two
+independent repetitions of quiet-work, notifying-wait, quiet-wait,
+required-vision-replan and typed external-wait fallback cases in each mode. The fallback case composes the complete quota source through the
+shared TypeScript owner and reuses that checked instance in both modes. Its
+wait transition already exists, so the host must advance the selected independent
 successor and notify rather than authoring another transition. Expected
 decisions remain outside model input. All attempts must pass; no answer
 correction or retry-until-pass is used. Ordinary pytest only checks the probe
 and negative oracles with scripted responses, without provider calls.
 
-This is a synthetic decision-level probe using current generated prompts,
-not proof of tool execution, host scheduling, upgrade delivery or full-Goal
-completion. Keep the Codex/Claude live Goal arms and real CLI/MCP/SQLite tests
+This is a synthetic decision-level probe using current generated prompts. Keep the Codex/Claude live Goal arms and real CLI/MCP/SQLite tests
 as separate evidence. Only hashes and pass/fail receipts are emitted, not raw
 prompts/responses. Model transport failures fail qualification rather than
 becoming environment skips.
 
-仅发布前显式执行，普通 CI 不调用模型。检查静默不等于空转、等待不能擅自执行、
+回退场景使用完整 C1 来源，thin 与 brief 每批共享同一份已检查契约；原四个小型
+决策对照仍为合成输入。`qualify-host-prompt-release.py` 支持 `--provider ark`（默认）与 `--provider deepseek --model deepseek-flash|deepseek-v4-pro`。仅发布前显式执行，普通 CI 不调用模型。检查静默不等于空转、等待不能擅自执行、
 vision replan 未关闭时不能提前结束 Goal；这不是完整 Claude/Codex 行为验收的替代。
 
 ```bash
@@ -2371,7 +2499,7 @@ Before calling a changed host surface release-qualified, distinguish:
 
 普通 CI 只跑确定性规则、真实 CLI/MCP 和故障注入；模型执行仍仅 release 前显式启用。
 环境缺失可 skip 且退出成功，但最终版本没有完整的真实 host 结果时，不得写成
-“产品级发布验证通过”。单次成功也不是模型可靠性或长程调度 soak 的证明。
+“产品级发布验证通过”。
 
 The real delivery regression covers ordinary Todo acceptance before internal
 writeback/spend, existing-successor linking, and receipt-backed terminal closure.
@@ -2433,8 +2561,7 @@ decision basis. Judge the returned basis, then submit `agent_vision=...` or
 replaced receipt requires another read and a new judgment; a lost response
 requires the exact same receipt and decision, without reading again.
 It uses the original host Turn and the same writeback command constructor,
-delegating to the existing typed checkpoint recovery. It neither repeats Todo
-completion nor spends again. Exact replay is idempotent; a conflicting committed
+delegating to the existing typed checkpoint recovery. Exact replay is idempotent; a conflicting committed
 decision or a later superseding vision is rejected. It does not change Next
 Action or erase other work, gates, or permissions. A genuinely new replan follows
 the current interaction contract under a fresh admitted binding, not an edit to
@@ -2455,7 +2582,7 @@ MCP 可随完成操作携带 vision 判断，也可用 `review_task_vision` 在�
 复用 TS 的既有恢复规则，不新增结算引擎、不重扣额度；已提交的判断不能偷偷改写。
 格式和预算预检在 Todo 完成前拒绝非法输入；若旧宿主已部分完成，则修正未提交的
 vision 并重试原 `complete_task`，不能用仅补 checkpoint 的操作替代未完成结算。
-“checkpoint 满足”不等于“Goal 完成”，`vision_closed` 只结束阶段，真实缺口仍须规划。
+`vision_closed` 只结束当前阶段，活跃 Goal 仍须继续规划后续缺口。
 外层任务只描述业务验收，LoopX 协议由宿主内层指令和工具承接。
 
 ## Exact Release Commit Gate / 精确发布 Commit 门

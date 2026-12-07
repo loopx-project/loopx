@@ -24,6 +24,7 @@ from loopx.control_plane.agents.host_thread_activity import (
     HostDeliveryExpectation,
     HostDeliveryScope,
     HostDeliveryWindowState,
+    HostDeliveryWindowUnknownReason,
     HostThreadActivity,
     HostThreadState,
     HostThreadUnknownReason,
@@ -366,6 +367,14 @@ def test_unbound_status_is_unchanged_and_does_not_read_any_host() -> None:
     assert payload == expected
 
 
+def _unknown_delivery_window():
+    return {
+        "schema_version": "loopx_host_delivery_window_v0",
+        "state": "unknown",
+        "reason": "no_expectation",
+    }
+
+
 def test_app_status_route_attaches_codex_thread_activity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = CodexHome(tmp_path / ".codex")
     home.thread("t-open", [_event(T0, "task_started"), _item(T1)])
@@ -400,11 +409,7 @@ def test_app_status_route_attaches_codex_thread_activity(tmp_path: Path, monkeyp
             "last_event_at": T1,
             # This home installs no automation, so the expected cadence is
             # unknown rather than assumed healthy.
-            "delivery_window": {
-                "schema_version": "loopx_host_delivery_window_v0",
-                "state": "unknown",
-                "reason": "no_expectation",
-            },
+            "delivery_window": _unknown_delivery_window(),
         }
     ]
 
@@ -830,11 +835,7 @@ def test_status_route_does_not_measure_a_lane_against_another_threads_automation
         now=datetime(2026, 9, 25, 10, 7, tzinfo=timezone.utc),
     )
 
-    assert window == {
-        "schema_version": "loopx_host_delivery_window_v0",
-        "state": "unknown",
-        "reason": "no_expectation",
-    }
+    assert window == _unknown_delivery_window()
 
 
 @pytest.mark.parametrize("rrule", ["FREQ=MINUTELY;INTERVAL=-3", "FREQ=MINUTELY", "FREQ=MINUTELYISH;INTERVAL=1"])
@@ -942,11 +943,7 @@ def test_an_oversized_interval_cannot_take_down_the_workspace_status(
 
     if oversized_lane == "own":
         # Unreadable is unknown; it is never a guessed cadence.
-        assert window == {
-            "schema_version": "loopx_host_delivery_window_v0",
-            "state": "unknown",
-            "reason": "no_expectation",
-        }
+        assert window == _unknown_delivery_window()
     else:
         # The unrelated manifest is skipped, so the healthy lane keeps its window.
         assert window["state"] == "fresh"
@@ -1020,11 +1017,7 @@ def test_a_lane_bound_to_two_threads_is_offered_without_an_identity() -> None:
 
     assert [scope.thread_id for scope in _offered_scopes(payload)] == [None, None]
     assert all(
-        row["delivery_window"] == {
-            "schema_version": "loopx_host_delivery_window_v0",
-            "state": "unknown",
-            "reason": "no_expectation",
-        }
+        row["delivery_window"] == _unknown_delivery_window()
         for row in payload["run_history"]["goals"][0]["host_thread_activity"]["threads"]
     )
 
@@ -1053,11 +1046,7 @@ def test_delivery_window_never_reports_absence_as_fresh() -> None:
         "reason": "no_observation",
         "source": "test",
     }
-    assert build_host_delivery_window(observed, None, now=now).to_payload() == {
-        "schema_version": "loopx_host_delivery_window_v0",
-        "state": "unknown",
-        "reason": "no_expectation",
-    }
+    assert build_host_delivery_window(observed, None, now=now).to_payload() == _unknown_delivery_window()
     unreadable = HostThreadActivity(state=HostThreadState.IDLE, last_event_at="not-a-time")
     assert (
         build_host_delivery_window(unreadable, expected, now=now).state
@@ -1108,6 +1097,27 @@ def test_delivery_window_separates_fresh_from_stale_by_the_expected_cadence() ->
     )
 
 
+@pytest.mark.parametrize(
+    ("activity_time", "delivery_time", "require_evidence"),
+    [(T1, T3, True), (T3, T1, True), (T3, None, False)],
+)
+def test_delivery_window_does_not_accept_future_timestamps(
+    activity_time: str, delivery_time: str | None, require_evidence: bool
+) -> None:
+    window = build_host_delivery_window(
+        HostThreadActivity(state=HostThreadState.IDLE, last_event_at=activity_time),
+        HostDeliveryExpectation(expected_interval_minutes=5, source="fixture"),
+        now=datetime(2026, 9, 25, 10, 6, tzinfo=timezone.utc),
+        delivered_at=delivery_time,
+        require_evidence=require_evidence,
+    )
+
+    assert window.state is HostDeliveryWindowState.UNKNOWN
+    assert window.reason is HostDeliveryWindowUnknownReason.UNVERIFIED_ACTIVITY
+    assert window.last_observed_at == activity_time
+    assert window.age_seconds == (None if activity_time == T3 else 60)
+
+
 def test_attach_reports_the_window_from_an_installed_automation(tmp_path: Path) -> None:
     home = CodexHome(tmp_path / ".codex")
     home.thread("t-open", [_event(T0, "task_started"), _item(T1)])
@@ -1153,3 +1163,183 @@ def test_attach_reports_the_window_from_an_installed_automation(tmp_path: Path) 
         expectations=lambda scopes: pytest.fail("no observed lane may ask for a cadence"),
     )
     assert unattached == expected
+
+
+@pytest.mark.parametrize("unavailable_identity", [None, "st_dev", "st_ino"])
+@pytest.mark.parametrize("platform", ["nt", "posix"])
+@pytest.mark.parametrize("field", ["st_mtime_ns", "st_ctime_ns"])
+def test_same_size_read_fence_metadata_policy(home, monkeypatch, platform, field, unavailable_identity):
+    rollout = home.thread("t", [_event(T2, "task_complete")])
+    rollout_stat = rollout.stat()
+    assert rollout_stat.st_dev and rollout_stat.st_ino
+    original_fstat = os.fstat
+    original_stat = Path.stat
+    descriptor_observations = 0
+
+    def partial_identity(observed):
+        if unavailable_identity is None or (observed.st_dev, observed.st_ino) != (
+            rollout_stat.st_dev, rollout_stat.st_ino
+        ):
+            return observed
+        # Unavailable volume/file indexes are injected at every rollout stat.
+        fields = {name: getattr(observed, name) for name in dir(observed) if name.startswith("st_")}
+        fields[unavailable_identity] = 0
+        return SimpleNamespace(**fields)
+
+    def path_stat(self, *args, **kwargs):
+        return partial_identity(original_stat(self, *args, **kwargs))
+
+    def descriptor_stat(fd):
+        nonlocal descriptor_observations
+        observed = original_fstat(fd)
+        if (observed.st_dev, observed.st_ino) != (rollout_stat.st_dev, rollout_stat.st_ino):
+            return observed
+        descriptor_observations += 1
+        observed = partial_identity(observed)
+        if descriptor_observations != 2:
+            return observed
+        fields = {name: getattr(observed, name) for name in dir(observed) if name.startswith("st_")}
+        fields[field] += 1
+        return SimpleNamespace(**fields)
+
+    monkeypatch.setattr(Path, "stat", path_stat)
+    monkeypatch.setattr(codex_activity, "os", SimpleNamespace(**{
+        **vars(os), "name": platform, "fstat": descriptor_stat,
+    }))
+    result = observe_codex_threads(["t"], homes=[home.root])["t"]
+    if platform == "nt" and field == "st_ctime_ns" and unavailable_identity is None:
+        assert result.state is HostThreadState.IDLE
+        assert result.last_turn_ended_at == T2
+        assert descriptor_observations == 4
+    else:
+        assert result == HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED)
+        assert descriptor_observations == 2
+
+
+@pytest.mark.parametrize("warm_cursor", [False, True], ids=["cold", "forward"])
+@pytest.mark.parametrize("change", ["none", "marker", "latest", "append"])
+def test_windows_ctime_skew_checks_current_rollout_records(home, monkeypatch, warm_cursor, change):
+    records = [_event(T1, "task_complete"), _item(T2)]
+    if warm_cursor:
+        path = home.thread("t", [_event(T0, "task_started")])
+        assert _observe(home, "t")["t"].state is HostThreadState.TURN_OPEN
+        with path.open("ab") as handle:
+            handle.write("".join(json.dumps(row) + "\n" for row in records).encode())
+    else:
+        path = home.thread("t", records)
+    initial = path.stat()
+    old_bytes = path.read_bytes()
+    old_identity = (initial.st_dev, initial.st_ino)
+    observed_stats = 0
+
+    def fstat(fd):
+        nonlocal observed_stats
+        observed = os.fstat(fd)
+        if (observed.st_dev, observed.st_ino) != old_identity:
+            return observed
+        observed_stats += 1
+        if observed_stats != 2:
+            return observed
+        if change == "append":
+            with path.open("ab") as handle:
+                handle.write((json.dumps(_event(T3, "task_started")) + "\n").encode())
+            return os.fstat(fd)
+        if change in {"marker", "latest"}:
+            new_bytes = (
+                old_bytes.replace(b'"task_complete"', b'"task_started" ')
+                if change == "marker"
+                else old_bytes.replace(T2.encode(), T3.encode())
+            )
+            assert old_bytes != new_bytes and len(old_bytes) == len(new_bytes)
+            path.write_bytes(new_bytes)
+            os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+        fields = {name: getattr(observed, name) for name in dir(observed) if name.startswith("st_")}
+        fields["st_ctime_ns"] = initial.st_ctime_ns + 1
+        return SimpleNamespace(**fields)
+
+    monkeypatch.setattr(codex_activity, "os", SimpleNamespace(**{**vars(os), "name": "nt", "fstat": fstat}))
+    result = _observe(home, "t")["t"]
+    if change == "none":
+        assert result == HostThreadActivity(
+            state=HostThreadState.IDLE, last_turn_ended_at=T1, last_event_at=T2,
+        )
+    elif change == "append":
+        assert result == HostThreadActivity.unknown(HostThreadUnknownReason.NO_TURN_MARKER)
+        assert _observe(home, "t")["t"].turn_started_at == T3
+    else:
+        assert result == HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED)
+        refreshed = _observe(home, "t")["t"]
+        if change == "marker":
+            assert refreshed == HostThreadActivity(
+                state=HostThreadState.TURN_OPEN, turn_started_at=T1, last_event_at=T2,
+            )
+        else:
+            assert refreshed == HostThreadActivity(
+                state=HostThreadState.IDLE, last_turn_ended_at=T1, last_event_at=T3,
+            )
+
+
+def test_windows_ctime_skew_does_not_exceed_remaining_read_budget(home, monkeypatch):
+    path = home.thread("t", [_event(T2, "task_complete")])
+    total_bytes = 0
+    read = codex_activity.Reader.read
+
+    def count(reader, offset, count):
+        nonlocal total_bytes
+        data = read(reader, offset, count)
+        total_bytes += len(data)
+        return data
+
+    monkeypatch.setattr(codex_activity.Reader, "read", count)
+    assert _observe(home, "t")["t"].state is HostThreadState.IDLE
+    budget = total_bytes
+    monkeypatch.setattr(codex_activity, "_OBSERVATION_READ_BYTES", budget)
+    codex_activity._rollout_cache.clear()
+    total_bytes = observations = 0
+    original = path.stat()
+
+    def fstat(fd):
+        nonlocal observations
+        observed = os.fstat(fd)
+        if (observed.st_dev, observed.st_ino) != (original.st_dev, original.st_ino):
+            return observed
+        observations += 1
+        if observations != 2:
+            return observed
+        fields = {name: getattr(observed, name) for name in dir(observed) if name.startswith("st_")}
+        fields["st_ctime_ns"] += 1
+        return SimpleNamespace(**fields)
+
+    monkeypatch.setattr(codex_activity, "os", SimpleNamespace(**{**vars(os), "name": "nt", "fstat": fstat}))
+    result = _observe(home, "t")["t"]
+    assert result == HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED)
+    assert total_bytes == budget
+
+
+@pytest.mark.parametrize(("sample", "field"), [
+    (3, "st_ino"),
+    (4, "st_mtime_ns"),
+    (4, "st_ctime_ns"),
+])
+def test_windows_ctime_skew_requires_a_stable_second_read(home, monkeypatch, sample, field):
+    path = home.thread("t", [_event(T2, "task_complete")])
+    original = path.stat()
+    sampled_descriptors = []
+
+    def fstat(fd):
+        observed = os.fstat(fd)
+        if (observed.st_dev, observed.st_ino) != (original.st_dev, original.st_ino):
+            return observed
+        sampled_descriptors.append(fd)
+        sample_number = len(sampled_descriptors)
+        if sample_number not in {2, sample}:
+            return observed
+        fields = {name: getattr(observed, name) for name in dir(observed) if name.startswith("st_")}
+        fields["st_ctime_ns" if sample_number == 2 else field] += 1
+        return SimpleNamespace(**fields)
+
+    monkeypatch.setattr(codex_activity, "os", SimpleNamespace(**{**vars(os), "name": "nt", "fstat": fstat}))
+    actual = _observe(home, "t")["t"]
+    assert actual == HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED)
+    assert len(sampled_descriptors) == sample
+    assert sampled_descriptors[0] != sampled_descriptors[2]

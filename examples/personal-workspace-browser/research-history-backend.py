@@ -11,8 +11,11 @@ import hashlib
 import json
 from pathlib import Path
 import signal
-import tempfile
 import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from legacy_dashboard_paths import legacy_dashboard_dir
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from loopx.capabilities.explore.result_log import validate_explore_result_event
@@ -24,6 +27,7 @@ from loopx.chat_server import (
     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH, DEFAULT_EXTENSION_PROJECTION_PATH,
 )
 from loopx.chat_store import ChatSessionStore
+from loopx.status_server import DEFAULT_PERIODIC_REPORT_INDEX_PATH, DEFAULT_PERIODIC_REPORT_PROJECTION_PATH
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import DEFAULT_CONFIG, register_pack, inspect_pack, execute_pack
@@ -48,13 +52,14 @@ def materialize_analysis(source_root: Path, analysis: dict) -> Path:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--provider", choices=("file", "sqlite"), default="sqlite")
     parser.add_argument("--assets-dir", type=Path, help="Frozen packaged UI for before/after inspection.")
     parser.add_argument("--fixture", type=Path, action="append",
         help="Captured-event wrapper; repeat for independently selectable Goals.")
     parser.add_argument("--workspace-directory", action="store_true",
         help="Serve the production directory for scoped Goal navigation tests.")
     args = parser.parse_args()
-    fixtures = Path(__file__).resolve().parents[2] / "apps/presentation/dashboard/src/data/fixtures"
+    fixtures = legacy_dashboard_dir(Path(__file__).resolve().parents[2]) / "src/data/fixtures"
     sources = args.fixture or [fixtures / "edgebench-grid-context-on-20261103-history.json"]
     captures = []
     original = {}
@@ -92,7 +97,7 @@ def main():
             log.parent.mkdir(parents=True)
             log.write_bytes("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in capture["events"]).encode("utf-8"))
             initialize_canonical_authority(runtime, captured_goal, build_todo_runtime_shadow_projection(
-                goal_id=captured_goal, todos=capture.get("todos", []), handoff_mode="soft_claim"), state_path=state, provider="sqlite")
+                goal_id=captured_goal, todos=capture.get("todos", []), handoff_mode="soft_claim"), state_path=state, provider=args.provider)
             original.update({path: path.read_bytes() for path in (state, log)})
         registry = root / "registry.json"
         registry.write_text(json.dumps({"schema_version": 1, "common_runtime_root": str(runtime), "goals": goals}))
@@ -182,6 +187,7 @@ def main():
                     "/api/chat/sidebar-goal-order", "/api/chat/usage-statistics", "/api/chat/todo/detail",
                     "/api/chat/delivery-review", "/api/chat/goal-acceptance", "/api/chat/projects",
                     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH, DEFAULT_EXTENSION_PROJECTION_PATH,
+                    DEFAULT_PERIODIC_REPORT_INDEX_PATH, DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
                 } or path.startswith("/chat/"):
                     return super().do_GET()
                 self._send_error("This display fixture does not configure execution services.", status=503)

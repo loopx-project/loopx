@@ -15,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import {
   goalHeartbeatReceiptsFromSnapshot,
+  heartbeatReceiptStatus,
   readGoalRolloutEventSnapshot,
   strictGoalRolloutEvents,
 } from "../../loopx/control_plane/rollout_receipt_log.ts";
@@ -24,6 +25,7 @@ import {
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 import {
   evaluateSchedulerHeartbeatFollowup,
+  renderSchedulerHeartbeatFollowupMarkdown,
   SCHEDULER_HEARTBEAT_FOLLOWUP_REQUEST_SCHEMA,
   SCHEDULER_HEARTBEAT_FOLLOWUP_RESULT_SCHEMA,
 } from "../../loopx/control_plane/scheduler/heartbeat_followup.ts";
@@ -134,6 +136,14 @@ test("receipt-bound ACK returns the legacy public projection from one native tra
   assert.equal(result.used_current_hint, true);
   assert.equal(result.current_hint_source, "quota.should-run.scheduler_hint");
   assert.deepEqual(result.before, before);
+  assert.deepEqual(result.post_ack_contract, {
+    owner: "host",
+    next_action: "wait_for_next_scheduler_tick_or_material_state_transition",
+    do_not_apply_successor_rrule_from_ack_response: true,
+    next_rrule_source: "future_quota_should-run_only",
+    current_turn_instruction: "Follow the original Turn contract for any work or settlement still due.",
+  });
+  assert.match(renderSchedulerHeartbeatFollowupMarkdown(result), /Follow the original Turn contract/);
   const commit = result.scheduler_commit as Record<string, unknown>;
   assert.equal(commit.status, "written");
   const event = result.scheduler_ack_event as Record<string, unknown>;
@@ -607,4 +617,85 @@ test("a quota audit cannot manufacture a missing heartbeat receipt", async (t) =
     surface: scope.surface, stateKey: scope.state_key,
   });
   await assert.rejects(readFile(statePath, "utf8"), { code: "ENOENT" });
+});
+
+test("heartbeatReceiptStatus handles earlier, duplicate, unterminated, and superseding receipts in one scan", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  assert.equal(
+    await heartbeatReceiptStatus({
+      runtimeRoot,
+      goalId: scope.goal_id,
+      agentId: scope.agent_id,
+      turnInstanceId: "turn-target",
+    }),
+    "missing",
+  );
+
+  // An earlier receipt for another Turn does not retire a subsequent Turn.
+  await appendReceipt(runtimeRoot, "turn-earlier");
+  assert.equal(
+    await heartbeatReceiptStatus({
+      runtimeRoot,
+      goalId: scope.goal_id,
+      agentId: scope.agent_id,
+      turnInstanceId: "turn-target",
+    }),
+    "missing",
+  );
+
+  // Target receipt + duplicate same-Turn receipt remain fresh.
+  await appendReceipt(runtimeRoot, "turn-target");
+  await appendReceipt(runtimeRoot, "turn-target");
+  // An unterminated trailing superseding row never committed and cannot retire turn-target.
+  const path = receiptPath(runtimeRoot);
+  await appendFile(
+    path,
+    JSON.stringify({
+      schema_version: "loopx_rollout_event_v0",
+      event_kind: "quota_should_run",
+      goal_id: scope.goal_id,
+      agent_id: scope.agent_id,
+      run_id: "turn-unterminated",
+    }),
+    "utf8",
+  );
+  assert.equal(
+    await heartbeatReceiptStatus({
+      runtimeRoot,
+      goalId: scope.goal_id,
+      agentId: scope.agent_id,
+      turnInstanceId: "turn-target",
+    }),
+    "fresh",
+  );
+
+  // Reset trailing incomplete line before committing a genuine later Turn,
+  // even when followed by another copy of turn-target.
+  await writeFile(
+    path,
+    `${[
+      "turn-earlier",
+      "turn-target",
+      "turn-later",
+      "turn-target",
+    ]
+      .map((runId) => JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        event_kind: "quota_should_run",
+        goal_id: scope.goal_id,
+        agent_id: scope.agent_id,
+        run_id: runId,
+      }))
+      .join("\n")}\n`,
+    "utf8",
+  );
+  assert.equal(
+    await heartbeatReceiptStatus({
+      runtimeRoot,
+      goalId: scope.goal_id,
+      agentId: scope.agent_id,
+      turnInstanceId: "turn-target",
+    }),
+    "stale",
+  );
 });

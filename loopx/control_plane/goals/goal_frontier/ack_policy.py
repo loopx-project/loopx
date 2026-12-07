@@ -11,25 +11,27 @@ from ...todos.contract import (
     normalize_todo_replan_obligation_id,
     replan_successor_semantic_binding,
 )
-from ...todos.todo_semantics import todo_item_is_actionable_open, todo_item_task_class
 from ...todos.succession_warning import TODO_SUCCESSION_WARNING_REASON_CODE
+from ...todos.todo_semantics import todo_item_is_actionable_open, todo_item_task_class
 from ...work_items.autonomous_replan_ack import (
     autonomous_replan_ack_matches_agent,
     normalize_projected_autonomous_replan_ack,
 )
+from ...work_items.autonomous_replan_obligation import ensure_replan_novelty_policy
 from ...work_items.progress_observation import (
     replan_obligation_trigger_checkpoints,
     replan_obligation_trigger_kinds,
     replan_successor_transition_allowed,
     required_semantic_outcomes,
 )
-from ...work_items.autonomous_replan_obligation import ensure_replan_novelty_policy
-from ...work_items.replan_semantics_codec import project_replan_semantics
+from ...work_items.replan_semantics_codec import (
+    project_replan_semantics,
+    receipt_bound_successor_review,
+)
 from .long_todo_chain import (
     LONG_TODO_CHAIN_TRIGGER,
     long_todo_chain_successor_checkpoints,
 )
-
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -52,7 +54,6 @@ def autonomous_replan_ack_satisfies_obligation(
     replan_obligation: PayloadView | None,
     acceptance_gaps: Sequence[PayloadView] | None,
     todo_succession_gap_open: bool = False,
-    stride_strategy: str = "off",
 ) -> bool:
     """Reject ACKs that miss the obligation's typed semantic outcome."""
 
@@ -60,7 +61,7 @@ def autonomous_replan_ack_satisfies_obligation(
         return False
     obligation = replan_obligation or {}
     if ack.get("source") == "todo_replan_successor_transition" and not replan_successor_transition_allowed(
-        obligation, stride_strategy=stride_strategy,
+        obligation,
     ):
         return False
     semantic_delta = ack.get("semantic_delta") if isinstance(ack, dict) else {}
@@ -96,7 +97,6 @@ def replan_successor_transition_ack(
     agent_id: str | None,
     replan_obligation: PayloadView | None,
     agent_todo_items: Iterable[PayloadView] | None = None,
-    stride_strategy: str = "off",
 ) -> Payload | None:
     """Project an exact runnable-successor Todo as the replan receipt.
 
@@ -127,14 +127,19 @@ def replan_successor_transition_ack(
             cast(Payload, item) for item in agent_todo_items if isinstance(item, dict)
         ]
     trigger_kinds = replan_obligation_trigger_kinds(obligation)
-    candidates = [item for item in source_items
+    candidates = [
+        item for item in source_items
         if todo_item_is_actionable_open(item)
         and todo_item_task_class(item) == TODO_TASK_CLASS_ADVANCEMENT
         and normalize_todo_claimed_by(item.get("claimed_by")) == safe_agent_id
         and normalize_todo_replan_obligation_id(item.get("replan_obligation_id"))
         and normalize_todo_id(item.get("todo_id"))
-        and replan_successor_semantic_binding(action_kind=item.get("action_kind"),
-            target_key=item.get("target_key"), explore_result_node_refs=item.get("explore_result_node_refs"))]
+        and replan_successor_semantic_binding(
+            action_kind=item.get("action_kind"),
+            target_key=item.get("target_key"),
+            explore_result_node_refs=item.get("explore_result_node_refs"),
+        )
+    ]
     if not candidates:
         return None
     trigger_checkpoints: list[dict[str, str]] | None = None
@@ -147,8 +152,14 @@ def replan_successor_transition_ack(
             agent_id=safe_agent_id,
             triggers=triggers_arg,
             obligation_id=obligation_id,
-            candidates=[{"todo_id": item["todo_id"], "updated_at": item.get("updated_at"),
-                "origin_obligation_id": item["replan_obligation_id"]} for item in candidates],
+            candidates=[
+                {
+                    "todo_id": item["todo_id"],
+                    "updated_at": item.get("updated_at"),
+                    "origin_obligation_id": item["replan_obligation_id"],
+                }
+                for item in candidates
+            ],
             frontier_revision_index=(agent_todo_summary or {}).get(
                 "advancement_frontier_revision_index"
             ),
@@ -162,10 +173,19 @@ def replan_successor_transition_ack(
             if binding["kind"] == "exact":
                 eligible_ids.add(binding["todo_id"])
             elif binding["kind"] == "predecessor":
-                prior = ensure_replan_novelty_policy({**obligation, "triggers": [
-                    {**trigger, "frontier_revision": binding["frontier_revision"],
-                     "obligation_identity_revision": binding["obligation_identity_revision"]}
-                    for trigger in triggers_arg]})
+                prior = ensure_replan_novelty_policy(
+                    {
+                        **obligation,
+                        "triggers": [
+                            {
+                                **trigger,
+                                "frontier_revision": binding["frontier_revision"],
+                                "obligation_identity_revision": binding["obligation_identity_revision"],
+                            }
+                            for trigger in triggers_arg
+                        ],
+                    }
+                )
                 if prior["obligation_id"] == origins[binding["todo_id"]]:
                     eligible_ids.add(binding["todo_id"])
     successor = next((item for item in candidates if item["todo_id"] in eligible_ids), None)
@@ -179,13 +199,11 @@ def replan_successor_transition_ack(
     )
     if successor_binding is None:
         return None
-    if not replan_successor_transition_allowed(
-        obligation, stride_strategy=stride_strategy,
-    ):
+    if not replan_successor_transition_allowed(obligation):
         return None
     if trigger_checkpoints is None:
         trigger_checkpoints = replan_obligation_trigger_checkpoints(obligation)
-    semantic_delta = {
+    semantic_delta: Payload = {
         "schema_version": "replan_semantic_delta_v0",
         "accepted": True,
         "outcomes": ["new_runnable_successor"],
@@ -210,30 +228,70 @@ def replan_successor_transition_ack(
         "generated_at": successor.get("updated_at"),
         "semantic_delta": semantic_delta,
     }
-    frontier_identity = str(
-        obligation.get("frontier_identity") or ""
-    ).strip()
+    frontier_identity = str(obligation.get("frontier_identity") or "").strip()
     if frontier_identity:
         ack["frontier_identity"] = frontier_identity
     return ack
 
 
+def receipt_bound_delegation_successor_candidate(
+    *,
+    review: PayloadView | None,
+    obligation_id: str | None,
+    agent_id: str | None,
+    agent_todo_summary: PayloadView | None,
+    agent_todo_items: Iterable[PayloadView] | None,
+) -> Payload | None:
+    """Qualify the original delegation review using current canonical work."""
+    if review is None or not review.get("frontier_revision") or not obligation_id:
+        return None
+    candidates = [
+        item for item in agent_todo_items or ()
+        if item.get("replan_obligation_id") == obligation_id
+    ]
+    if not candidates:
+        return None
+    obligation = receipt_bound_successor_review(
+        obligation_id=obligation_id,
+        agent_id=agent_id,
+        review=review,
+    )
+    if obligation is None:
+        return None
+    ack = replan_successor_transition_ack(
+        agent_todo_summary,
+        agent_id=agent_id,
+        replan_obligation=obligation,
+        agent_todo_items=candidates,
+    )
+    return {"obligation": obligation, "ack": ack} if ack else None
+
+
 def attach_rejected_replan_feedback(
-    obligation: PayloadView | None, feedback: PayloadView | None,
+    obligation: PayloadView | None,
+    feedback: PayloadView | None,
 ) -> Payload | None:
     """Preserve the existing rejected-claim readback without changing the duty."""
     if not obligation or not feedback:
-        return dict(obligation) if isinstance(obligation, dict) else None
+        if isinstance(obligation, dict):
+            return cast(Payload, obligation)
+        return dict(obligation) if isinstance(obligation, Mapping) else None
     updated: Payload = dict(obligation)
     updated["replan_ack_feedback"] = feedback
     raw_claims = feedback.get("rejected_claims")
-    first_claim = next((item for item in (raw_claims if isinstance(raw_claims, list) else ())
-                        if isinstance(item, dict)), None)
+    first_claim = next(
+        (
+            item for item in (raw_claims if isinstance(raw_claims, list) else ())
+            if isinstance(item, dict)
+        ),
+        None,
+    )
     if first_claim:
         updated["recommended_action"] = (
             "previous replan ACK was rejected: "
             f"{first_claim.get('kind')}: {first_claim.get('reason')}; "
-            + str(updated.get("recommended_action") or "replan again"))
+            + str(updated.get("recommended_action") or "replan again")
+        )
     return updated
 
 
@@ -263,8 +321,8 @@ def projected_autonomous_replan_ack_for_agent(
 
 
 def _replan_evidence_acknowledged(
-    items: Sequence[Mapping[str, object]],
-    latest_replan_ack: Mapping[str, object] | None,
+    items: Sequence[PayloadView],
+    latest_replan_ack: PayloadView | None,
     *,
     time_key: str,
 ) -> bool:
@@ -293,13 +351,14 @@ def _replan_evidence_acknowledged(
 
 
 def _succession_gap_acknowledged(
-    gap_items: Sequence[Mapping[str, object]],
-    latest_replan_ack: Mapping[str, object] | None,
+    gap_items: Sequence[PayloadView],
+    latest_replan_ack: PayloadView | None,
 ) -> bool:
     """Return true when a valid replan ack postdates the newest succession gap."""
 
-    outcomes = _ack_semantic_delta(latest_replan_ack).get("outcomes")
-    if "new_runnable_successor" not in set(outcomes if isinstance(outcomes, list) else ()):
+    raw_outcomes = _ack_semantic_delta(latest_replan_ack).get("outcomes")
+    outcomes = set(raw_outcomes) if isinstance(raw_outcomes, (list, tuple, set)) else set()
+    if "new_runnable_successor" not in outcomes:
         return False
     return _replan_evidence_acknowledged(
         gap_items,
@@ -316,18 +375,10 @@ def _vision_gap_acknowledged(
 
     if not acceptance_gaps or not isinstance(latest_replan_ack, dict):
         return False
-    return project_replan_semantics({
-        "operation": "vision_ack",
-        "acceptance_gaps": list(acceptance_gaps),
-        "ack": latest_replan_ack,
-    })["acknowledged"] is True
-
-
-def _acknowledged_replan_obligation_id(
-    latest_replan_ack: Mapping[str, object] | None,
-) -> str | None:
-    """Return the exact obligation generation closed by the latest ACK."""
-
-    return normalize_todo_replan_obligation_id(
-        _ack_semantic_delta(latest_replan_ack).get("obligation_id")
-    )
+    return project_replan_semantics(
+        {
+            "operation": "vision_ack",
+            "acceptance_gaps": list(acceptance_gaps),
+            "ack": latest_replan_ack,
+        }
+    )["acknowledged"] is True

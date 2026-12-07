@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from loopx import dsh_goal_mode
+from loopx.hosts import dsh as dsh_goal_mode
 from loopx.cli_commands import turn_dsh_host
 from loopx.control_plane.quota.turn_envelope import (
     turn_envelope_action_signature_document,
@@ -21,7 +21,7 @@ from loopx.control_plane.turn_driver.host_failure import (
     BuiltInHostError,
     build_host_failure_record,
 )
-from loopx.dsh_goal_mode import host_failure_map, turn_host_adapter
+from loopx.hosts.dsh import host_failure_map, session_profile, turn_host_adapter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPAT_LAUNCHER = REPO_ROOT / "scripts" / "dsh_turn_host_adapter.py"
@@ -285,7 +285,7 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
 ) -> None:
     captured: list[turn_host_adapter.DshHostConfig] = []
 
-    def capture(_request: object, *, config: turn_host_adapter.DshHostConfig) -> dict:
+    def capture(_request: object, *, config: turn_host_adapter.DshHostConfig, **_options: object) -> dict:
         captured.append(config)
         return {"ok": True}
 
@@ -305,16 +305,37 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
         args,
         workspace=tmp_path,
         environ=resolved,
+        runtime_root=tmp_path,
     )
 
     assert runner({}) == {"ok": True}
     assert dict(captured[0].env or {}) == expected
 
 
+@pytest.mark.parametrize("option", ["missing_distribution", "different_versions", "missing_resume", "external_binary"])
+def test_dsh_session_profile_requires_matched_bundled_resume_capability(monkeypatch, option):
+    from importlib.metadata import PackageNotFoundError
+
+    def installed(distribution):
+        if option == "missing_distribution" and distribution.endswith("-bin"):
+            raise PackageNotFoundError(distribution)
+        if option == "different_versions" and distribution.endswith("-bin"):
+            return "0.2.2rc2"
+        return "0.2.3a3"
+
+    harness = SimpleNamespace()
+    if option != "missing_resume":
+        harness.resume_session = lambda _id: None
+    monkeypatch.setattr(session_profile, "version", installed)
+    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(DeepSeekHarness=harness))
+    arguments = {"runtime_bin": "/fixture/custom-dsh"} if option == "external_binary" else {}
+    assert session_profile.dsh_session_profile_digest(arguments) is None
+
+
 def test_dsh_goal_mode_is_a_first_class_subpackage() -> None:
     # The subpackage owns the adapter constants and API surface, following the
     # pi/opencode/kunluncode goal-mode packaging pattern.
-    assert dsh_goal_mode.ADAPTER_MODULE == "loopx.dsh_goal_mode"
+    assert dsh_goal_mode.ADAPTER_MODULE == "loopx.hosts.dsh"
     assert dsh_goal_mode.LOOPX_TURN_HOST_REQUEST_SCHEMA == "loopx_turn_host_request_v0"
     assert dsh_goal_mode.LOOPX_TURN_RESULT_SCHEMA == "loopx_turn_result_v0"
     assert callable(dsh_goal_mode.main)
@@ -406,6 +427,43 @@ def test_parse_model_json_tolerates_prose_and_fences() -> None:
     assert turn_host_adapter.parse_model_json(prose) == payload
     assert turn_host_adapter.parse_model_json("") is None
     assert turn_host_adapter.parse_model_json("no json at all") is None
+
+
+def test_parse_model_json_repairs_minor_delimiters_and_preserves_strings() -> None:
+    complex_payload = {
+        "result_kind": "validated_completion",
+        "details": [
+            {"label": "literal", "text": "Keep ,}, and }]}}]}} intact inside string literals."},
+            {"label": "second", "text": "Trailing text"},
+        ],
+    }
+    raw_trailing_comma = (
+        '{"result_kind": "validated_completion", "details": ['
+        '{"label": "literal", "text": "Keep ,}, and }]}}]}} intact inside string literals.",}, '
+        '{"label": "second", "text": "Trailing text",},'
+        '],}'
+    )
+    assert turn_host_adapter.parse_model_json(raw_trailing_comma) == complex_payload
+    # Extra } inside terminal closer run when outer expectation is ] followed by }
+    raw_extra_before_array_close = (
+        '{"result_kind": "validated_completion", "nested": {"sections": ['
+        '{"items": [{"summary": "ok",}]}]}]}}'
+    )
+    assert turn_host_adapter.parse_model_json(raw_extra_before_array_close) == {
+        "result_kind": "validated_completion",
+        "nested": {"sections": [{"items": [{"summary": "ok"}]}]},
+    }
+    raw_extra_outer_brace = '{"result_kind": "wait", "nested": {"a": [1,]}}}'
+    assert turn_host_adapter.parse_model_json(raw_extra_outer_brace) == {
+        "result_kind": "wait",
+        "nested": {"a": [1]},
+    }
+    # Truncated, unclosed string, mid-object mismatch, or >2 stray closers must fail closed.
+    assert turn_host_adapter.parse_model_json('{"result_kind": "wait", "items": [{"a": 1}') is None
+    assert turn_host_adapter.parse_model_json('{"result_kind": "wait", "items": [{"a": 1}}') is None
+    assert turn_host_adapter.parse_model_json('{"result_kind": "wait", "text": "unterminated}') is None
+    assert turn_host_adapter.parse_model_json('{"a": [1}, "b": 2}') is None
+    assert turn_host_adapter.parse_model_json('{"result_kind": "wait"}}}}') is None
 
 
 def test_build_result_fails_closed_without_a_typed_candidate() -> None:
@@ -914,14 +972,14 @@ def test_legacy_null_candidate_text_still_uses_the_existing_absent_field_behavio
 
 
 def test_adapter_runs_hermetically_through_the_module_entry() -> None:
-    # `python -m loopx.dsh_goal_mode` must drive the same stdin/stdout
+    # `python -m loopx.hosts.dsh` must drive the same stdin/stdout
     # contract as the legacy script, using a fake dsh runner.
     runner = Path(__file__).parent / "dsh_goal_mode_fake_runner.py"
     completed = subprocess.run(
         [
             sys.executable,
             "-m",
-            "loopx.dsh_goal_mode",
+            "loopx.hosts.dsh",
             "--dsh-runner",
             str(runner),
         ],
@@ -962,7 +1020,7 @@ def test_module_entry_delivers_complete_signed_boundary_and_refuses_tampering(tm
         encoding="utf-8",
     )
     request = _signed_request(boundary=boundary)
-    argv = [sys.executable, "-m", "loopx.dsh_goal_mode", "--dsh-runner", str(runner)]
+    argv = [sys.executable, "-m", "loopx.hosts.dsh", "--dsh-runner", str(runner)]
     completed = subprocess.run(argv, input=json.dumps(request), text=True,
                                capture_output=True, cwd=REPO_ROOT, check=False)
     assert completed.returncode == 0, completed.stderr
@@ -1161,43 +1219,31 @@ def test_run_dsh_host_maps_raised_capacity_prose_to_a_typed_retryable_kind(
     )
 
 
-def test_build_sdk_config_targets_the_current_sdk_surface(tmp_path: Path) -> None:
+def test_build_oar_dsh_session_params_targets_oar_dsh_runtime(tmp_path: Path) -> None:
     dsh_home = tmp_path / "dsh-home"
-    cordis = tmp_path / "config" / ".." / "cordis.yml"
-    config = turn_host_adapter.build_sdk_config(
+    params = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
         reasoning_effort="high",
         workspace=tmp_path,
         dsh_home=dsh_home,
         max_tokens=1024,
-        cordis=cordis,
+        cordis=None,
         runtime_bin="/opt/dsh/bin/dsh",
-        request_timeout_seconds=90.0,
     )
-    assert set(config) <= {
-        "provider",
-        "model",
-        "reasoning_effort",
-        "cwd",
-        "dsh_home",
-        "max_tokens",
-        "patches",
-        "dsh_bin",
-        "request_timeout_seconds",
-    }
-    assert config["reasoning_effort"] == "high"
-    assert config["dsh_home"] == str(dsh_home)
-    assert config["dsh_bin"] == "/opt/dsh/bin/dsh"
-    assert config["patches"] == (str(cordis.expanduser().resolve()),)
-    for legacy_field in ("session_root", "cordis", "runtime_bin"):
-        assert legacy_field not in config
+    assert params["runtimeId"] == "dsh"
+    assert params["provider"] == "deepseek-official"
+    assert params["model"] == "deepseek-v4-flash"
+    assert params["effort"] == "high"
+    assert params["permissionMode"] == "workspace_write"
+    assert params["sessionLogUpload"] == "off"
+    assert params["executablePath"] == "/opt/dsh/bin/dsh"
+    assert params["env"]["DSH_HOME"] == str(dsh_home)
+    assert params["env"]["DSH_MAX_TOKENS"] == "1024"
 
 
-def test_build_sdk_config_omits_an_unset_reasoning_effort(tmp_path: Path) -> None:
-    # A caller that explicitly passes no effort must not have one invented for
-    # it: the SDK distinguishes "provider default" from a named effort.
-    config = turn_host_adapter.build_sdk_config(
+def test_build_oar_dsh_session_params_omits_an_unset_reasoning_effort(tmp_path: Path) -> None:
+    params = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
         reasoning_effort=None,
@@ -1206,17 +1252,14 @@ def test_build_sdk_config_omits_an_unset_reasoning_effort(tmp_path: Path) -> Non
         max_tokens=None,
         cordis=None,
         runtime_bin=None,
-        request_timeout_seconds=None,
     )
-    assert "reasoning_effort" not in config
+    assert "effort" not in params
 
 
-def test_build_sdk_config_carries_a_caller_pinned_runtime_environment(
+def test_build_oar_dsh_session_params_carries_a_caller_pinned_read_only_boundary(
     tmp_path: Path,
 ) -> None:
-    # A Chat channel pins its own segments read-only through the runtime
-    # environment; the adapter forwards it instead of reinterpreting it.
-    config = turn_host_adapter.build_sdk_config(
+    params = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
         reasoning_effort="high",
@@ -1225,12 +1268,12 @@ def test_build_sdk_config_carries_a_caller_pinned_runtime_environment(
         max_tokens=None,
         cordis=None,
         runtime_bin=None,
-        request_timeout_seconds=None,
         env={"DSH_PERMISSION_MODE": "read-only"},
     )
-    assert config["env"] == {"DSH_PERMISSION_MODE": "read-only"}
+    assert params["permissionMode"] == "read_only"
+    assert params["env"]["DSH_PERMISSION_MODE"] == "read-only"
 
-    unpinned = turn_host_adapter.build_sdk_config(
+    unpinned = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
         reasoning_effort="high",
@@ -1239,9 +1282,9 @@ def test_build_sdk_config_carries_a_caller_pinned_runtime_environment(
         max_tokens=None,
         cordis=None,
         runtime_bin=None,
-        request_timeout_seconds=None,
     )
-    assert "env" not in unpinned
+    assert unpinned["permissionMode"] == "workspace_write"
+    assert "DSH_PERMISSION_MODE" not in unpinned["env"]
 
 
 def test_host_config_resolves_the_shared_managed_profile(
@@ -1541,7 +1584,7 @@ def test_subprocess_terminal_error_keeps_the_legacy_wait_contract() -> None:
         [
             sys.executable,
             "-m",
-            "loopx.dsh_goal_mode",
+            "loopx.hosts.dsh",
             "--dsh-runner",
             str(runner),
         ],

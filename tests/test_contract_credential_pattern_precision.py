@@ -49,6 +49,10 @@ def _scan_line(tmp_path: Path, line: str) -> dict[str, list[str]]:
         f"{AUTH_HEADER} Basic {{encoded}}",
         f'auth = f"Proxy-{AUTH_HEADER} Basic {{encoded}}\\r\\n"',
         f"{AUTH_HEADER} Basic {{config.encoded}}",
+        # A template interpolation is a runtime expression even when the
+        # expression starts with a call rather than a name.
+        f"{TOKEN_ASSIGN}${{(await linkTokens.issue()).token}}",
+        f"{{ user{AUTH_HEADER} userAuthLevel, rationale: 'authorized' }}",
     ],
 )
 def test_non_literal_credential_hits_are_downgraded(tmp_path: Path, line: str) -> None:
@@ -62,6 +66,24 @@ def test_non_literal_credential_hits_are_downgraded(tmp_path: Path, line: str) -
     "line",
     [
         f"{AUTH_HEADER} {BEARER} {REAL_BEARER_VALUE}",
+        # RFC 6750 token68 values use the base64 alphabet, including `+`, `/`
+        # and `=` padding inside the first twenty characters.
+        f"{AUTH_HEADER} {BEARER} ab+cdefghijklmnop1234567890==",
+        f'curl -H "{AUTH_HEADER} {BEARER} a/b+c/d+e/f+g/h+i/j+k/l==" https://example.test',
+        # A bare Bearer value may start with any token68 character.
+        f'header = "{BEARER} +AbCdEfGhIjKlMnOpQrStUvWx=="',
+        f"{BEARER} /bcdefghijklmnop1234567890==",
+        f"{BEARER} ~bcdefghijklmnop1234567890==",
+        # Escapes or delimiters after the value do not end the credential.
+        f'auth = "{AUTH_HEADER} {BEARER} ab+cdefghijklmnop1234567890==\\r\\n"',
+        f'{{"Authorization": "{BEARER} ab+cdefghijklmnop1234567890==\\"}}',
+        f"<header>{AUTH_HEADER} {BEARER} ab+cdefghijklmnop1234567890==</header>",
+        f"{AUTH_HEADER} {BEARER} ab+cdefghijklmnop1234567890==: expired",
+        f"?{AUTH_HEADER} {BEARER} ab+cdefghijklmnop1234567890==&x=1",
+        # Twenty characters including padding is a full-length token68.
+        f"{AUTH_HEADER} {BEARER} YWJjZGVmZ2hpamtsbQ==",
+        f"{AUTH_HEADER} {BEARER} ab+cdefghijklmnopq==",
+        f"{AUTH_HEADER} {BEARER} YWJjZGVmZ2hpamtsbW4=",
         f"{TOKEN_ASSIGN}{REAL_BEARER_VALUE}",
         f"{PASSWORD_ASSIGN}hunter2",
         f'{PASSWORD_ASSIGN}"hunter2",',

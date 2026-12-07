@@ -3,10 +3,10 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { corePermission, fromCorePermission, goalAgentFor, LoopxBindings, permissionAvailable, type LoopxBinding } from '../src/adapters/loopx/binding.js';
+import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
-import { GoalStateCache, GoalStatusUnavailable, projectGoalState, readGoalState } from '../src/adapters/loopx/status.js';
+import { GoalStateCache, GoalStatusUnavailable, projectGoalState, readControllerTurn, readGoalState } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
   goal_filter: 'g1',
@@ -46,13 +46,21 @@ test('state reads are shared, remembered briefly and never cache a failure', asy
   assert.equal(reads, 4);
 });
 
-test('only codex may write inside the workspace; only codex and claude can hold a Goal', () => {
-  assert.deepEqual(permissionAvailable('codex', 'workspace_auto'), { ok: true });
-  assert.equal(permissionAvailable('claude', 'workspace_auto').ok, false);
-  assert.equal(permissionAvailable('claude', 'read_only').ok, true);
-  assert.equal(goalAgentFor('codex'), 'codex');
-  assert.equal(goalAgentFor('claude'), 'claude-code');
-  assert.equal(goalAgentFor('pi'), null);
+test('every Goal agent may write; read only needs an agent that asks first', () => {
+  const agent = (id: string, permissionModes: string[]) => ({ id, capabilities: { permissionModes } }) as unknown as GoalAdapter;
+  const codex = agent('codex', ['ask', 'auto_edit', 'full_access']);
+  const claude = agent('claude', ['ask', 'auto_edit', 'full_access']);
+  const agy = agent('agy', ['auto_edit', 'full_access']);
+  const dsh = agent('dsh', []);
+  for (const a of [codex, claude, agy, dsh]) assert.equal(permissionAvailable(a, 'workspace_auto').ok, true, a.id);
+  assert.equal(permissionAvailable(claude, 'read_only').ok, true);
+  assert.equal(permissionAvailable(agy, 'read_only').ok, false, 'it cannot ask, so read only would not hold');
+  assert.equal(goalThreadMode(codex, 'workspace_auto'), 'ask', 'codex keeps its sandbox policy');
+  assert.equal(goalThreadMode(claude, 'read_only'), 'ask');
+  assert.equal(goalThreadMode(claude, 'workspace_auto'), 'full_access');
+  assert.equal(goalThreadMode(agy, 'workspace_auto'), 'full_access');
+  assert.equal(goalThreadMode(dsh, 'workspace_auto'), undefined);
+  assert.deepEqual(['codex', 'claude', 'agy', 'dsh', 'traex', 'pi'].map(goalAgentFor), ['codex', 'claude-code', 'antigravity', 'dsh', null, null]);
   assert.equal(corePermission('workspace_auto'), 'workspace_write_on_confirmation');
   assert.equal(fromCorePermission('read_only'), 'read_only');
   assert.equal(fromCorePermission('workspace_auto'), null);
@@ -74,7 +82,7 @@ test('bindings survive a restart and are found again by the proposal that made t
 test('the Goal context names the boundary and says so when the state could not be read', () => {
   const binding: LoopxBinding = { goalId: 'g1', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null, workspace: '/w', permission: 'workspace_auto' };
   const withState = goalContextBlock(binding, projectGoalState(payload(), 'g1'));
-  assert.match(withState, /<loochat-loopx>/);
+  assert.match(withState, /<loopx-context kind="loop">/);
   assert.match(withState, /工作区内自动/);
   assert.match(withState, /- first/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
@@ -108,6 +116,43 @@ test('a CLI that is missing is reported as unavailable, never as an empty Goal',
   await assert.rejects(readGoalState('g1', { command: ['/nonexistent/loopx-binary'] }, 5000), /loopx_unavailable/);
 });
 
+test('Controller Turn read requires Core to confirm the original session and limits the payload', async () => {
+  const fixture = {
+    ok: true, schema_version: 'loopx_turn_journal_inspection_v1', journal_consistent: true, journal_status: 'in_progress',
+    codex_role_preview: { attempt: 1, observed_roles: ['controller'], native_calls: {
+      controller: { sequence: 1, returned: false, input_sha256: 'private-input-digest' },
+    } },
+  };
+  const cli = { registry: 'fixture-registry.json', command: [process.execPath, '-e',
+    `if (process.argv.at(-2) !== '--match-codex-controller-session' || process.argv.at(-1) !== 'original') process.exit(1);
+     if (process.env.CODEX_HOME !== 'fixture-native-profile') process.exit(2);
+     console.log(JSON.stringify(${JSON.stringify(fixture)}));`, '--'] };
+  const turnKey = 'sha256:' + 'a'.repeat(64);
+  const subject = { goalId: 'g1', agentId: 'codex', turnKey };
+  assert.deepEqual(await readControllerTurn(cli, 'original', subject, 'fixture-native-profile'), {
+    ...subject, status: 'in_progress', attempt: 1, calls: [{ role: 'controller', sequence: 1, returned: false }],
+  });
+  await assert.rejects(readControllerTurn(cli, 'replacement', subject, 'fixture-native-profile'), /original_turn_unavailable/);
+});
+
+test('ordinary Codex stays writable with a legacy catalog, while a supported reader failure stays unavailable', async () => {
+  const catalog = { ok: true, schema_version: 'loopx_command_reference_v0', groups: [] };
+  const failingReader = (response: unknown) => ({ registry: 'fixture-registry.json', command: [process.execPath, '-e',
+    `if (process.argv.at(-1) !== 'commands') process.exit(2);
+     console.log(JSON.stringify(${JSON.stringify(response)}));`, '--'] });
+  const legacy = failingReader(catalog);
+  assert.equal(await readControllerTurn(legacy, 'ordinary'), null);
+  await assert.rejects(readControllerTurn(legacy, 'original', {
+    goalId: 'g1', agentId: 'codex', turnKey: 'sha256:' + 'a'.repeat(64),
+  }), /original_turn_unavailable/);
+  for (const response of [
+    { ...catalog, features: { codex_controller_session_readback: true } },
+    { ...catalog, features: { codex_controller_session_readback: 'unknown' } },
+    { ...catalog, schema_version: 'unrecognized_catalog' },
+  ]) {
+    await assert.rejects(readControllerTurn(failingReader(response), 'unknown'), /original_turn_unavailable/);
+  }
+});
 
 test('registry membership keeps a stopped or unreadable Goal distinct from a deleted Goal', () => {
   const registered = { id: 'g1', display_name: 'Release review', registry_member: true, status: 'active', activation_state: 'stopped' };

@@ -54,6 +54,16 @@ def controller_quota(goal_id: str, *, agent_id: str | None = None) -> dict[str, 
     return payload
 
 
+def _collect_daily_summary(tmp_path):
+    return summary_all.build_summary_all(
+        registry_path=tmp_path / "registry.json",
+        runtime_root_override=None,
+        agent_id=None,
+        time_range="24h",
+        limit=5,
+    )
+
+
 def test_blocked_visible_todo_is_not_counted_as_runnable(monkeypatch, tmp_path) -> None:
     status_payload = {
         "attention_queue": {
@@ -89,13 +99,7 @@ def test_blocked_visible_todo_is_not_counted_as_runnable(monkeypatch, tmp_path) 
         lambda *_args, **_kwargs: quota_payload,
     )
 
-    payload = summary_all.build_summary_all(
-        registry_path=tmp_path / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )
+    payload = _collect_daily_summary(tmp_path)
 
     assert payload["groups"]["runnable_agent_work"] == []
     assert len(payload["todos"]) == 1
@@ -711,13 +715,7 @@ def test_summary_all_resolves_registered_agent_for_unscoped_peer_v1_goal(
     monkeypatch.setattr(summary_all, "collect_status", lambda **_: status_payload)
     monkeypatch.setattr(summary_all, "build_quota_should_run", build_quota)
 
-    payload = summary_all.build_summary_all(
-        registry_path=tmp_path / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )
+    payload = _collect_daily_summary(tmp_path)
 
     assert len(payload["lanes"]) == 1
     assert payload["lanes"][0]["agent_id"] == "review-b"
@@ -840,13 +838,7 @@ def test_summary_all_and_global_gates_preserve_scoped_user_gate_alongside_runnab
     monkeypatch.setattr(summary_all, "collect_status", lambda **_: status_payload)
     monkeypatch.setattr(summary_all, "build_quota_should_run", build_quota)
 
-    summary_payload = summary_all.build_summary_all(
-        registry_path=tmp_path / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )
+    summary_payload = _collect_daily_summary(tmp_path)
     gates_payload = build_global_gates(tmp_path)
 
     assert len(summary_payload["lanes"]) == 1
@@ -1100,13 +1092,7 @@ def test_global_summary_and_gates_compact_oversized_source_payloads(
     monkeypatch.setattr(summary_all, "collect_status", lambda **_: status_payload)
     monkeypatch.setattr(summary_all, "build_quota_should_run", build_quota)
 
-    summary_payload = summary_all.build_summary_all(
-        registry_path=tmp_path / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )
+    summary_payload = _collect_daily_summary(tmp_path)
     gates_payload = summary_all.build_global_gates(
         registry_path=tmp_path / "registry.json",
         runtime_root_override=None,

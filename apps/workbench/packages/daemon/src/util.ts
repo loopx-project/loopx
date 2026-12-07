@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 
 /** True if argv[0] resolves to an executable: an absolute/relative path that exists, or a name on PATH. */
-export function commandExists(bin: string): boolean {
+export function commandExists(bin: string, path = process.env.PATH ?? ''): boolean {
   if (!bin) return false;
   if (bin.includes('/') || isAbsolute(bin)) {
     try {
@@ -12,7 +12,7 @@ export function commandExists(bin: string): boolean {
       return false;
     }
   }
-  const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const dirs = path.split(delimiter).filter(Boolean);
   return dirs.some((dir) => existsSync(join(dir, bin)));
 }
 
@@ -34,7 +34,8 @@ export function textOf(content: unknown): string {
  * only notes is summed up by its first comment, else by the passage itself.
  */
 export function askedText(text: string): string {
-  text = text.replace(/(?:^|\n\n)<loochat-references>\n[^\n]*\n<\/loochat-references>(?=\n\n|$)/g, '');
+  // Strip hub instructions from titles and previews, while preserving inline code mentions.
+  text = text.replace(/(?:^|\n\n)(?:<loopx-context(?:\s+kind="[a-z-]+")?>[\s\S]*?<\/loopx-context>|<((?:loochat|calli)-[a-z-]+)>[\s\S]*?<\/\1>)(?=\n|$)/g, '');
   const lines = text.split('\n');
   const quoted: string[] = [];
   const comments: string[] = [];
@@ -47,7 +48,7 @@ export function askedText(text: string): string {
     else if (line.startsWith('>')) quoted.push(line.replace(/^>\s?/, '').trim());
     else if (inNote && line.startsWith('评论：')) comments.push(line.slice('评论：'.length).trim());
     // A note on a file names it on its own line; the passage and comment are what was asked.
-    else if (inNote && line.startsWith('文件：')) continue;
+    else if (inNote && (line.startsWith('文件：') || /^来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history \S+ --turn \S+ 读$/.test(line))) continue;
     else break;
   }
   const body = lines.slice(i).join('\n').trim();

@@ -17,7 +17,7 @@ interface Binding {
 const unique = (values: readonly string[]) => [...new Set(values)];
 export const availableCapabilities = (values: readonly string[]): string[] => unique([...DEFAULT_AVAILABLE, ...values]);
 
-/** A repair output is not its own prerequisite; this does not grant that output. */
+/** A repair output is not its own prerequisite; */
 export function missingRequiredCapabilities(required: readonly string[], targets: readonly string[], available: readonly string[]): string[] {
   const present = new Set([...availableCapabilities(available), ...targets]);
   return required.filter(capability => !present.has(capability));
@@ -180,19 +180,23 @@ export function projectRuntimeCapabilityReentry(request: JsonObject): JsonObject
   };
 }
 
-/** Agent negatives override inherited declarations; a fresh explicit observation wins. */
+/** Agent negatives override inherited and auto-probed declarations; a fresh explicit observation wins. */
 export function projectCapabilityAvailability(request: JsonObject): JsonObject {
   const goal = unique(requireStringArray(request.goal, "goal"));
   const runtime = unique(requireStringArray(request.runtime, "runtime"));
+  const probed = unique(requireStringArray(request.probed ?? [], "probed"))
+    .filter(c => OBSERVABLE_RUNTIME_CAPABILITIES.has(c));
   const state = requireJsonObject(request.agent ?? {}, "agent");
   const remembered = requireStringArray(state.available ?? [], "agent.available")
     .filter(c => OBSERVABLE_RUNTIME_CAPABILITIES.has(c));
   const unavailable = requireStringArray(state.unavailable ?? [], "agent.unavailable")
     .filter(c => OBSERVABLE_RUNTIME_CAPABILITIES.has(c) && !runtime.includes(c));
-  const runtimeAvailable = unique([...remembered, ...runtime]).filter(c => !unavailable.includes(c));
-  return {goal, agent: remembered, unavailable, invocation: runtime,
+  const hostUnavailable = requireStringArray(request.host_unavailable ?? [], "host_unavailable");
+  const usable = (c: string) => !unavailable.includes(c) && !hostUnavailable.includes(c);
+  const runtimeAvailable = unique([...probed, ...remembered, ...runtime]).filter(usable);
+  return {goal, probed, agent: remembered, unavailable, invocation: runtime,
     runtime_available: runtimeAvailable,
-    effective: unique([...goal, ...runtimeAvailable]).filter(c => !unavailable.includes(c))};
+    effective: unique([...goal, ...runtimeAvailable]).filter(usable)};
 }
 
 export function evaluateCapabilityGate(value: unknown): JsonObject {

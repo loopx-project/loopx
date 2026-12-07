@@ -41,25 +41,46 @@ is an independent readback and recovery entry point. A provider that still
 fails remains closed until its per-extension doctor result is repaired and the
 command passes. See [Extension lifecycle](../reference/extensions.md#runtime-lifecycle).
 
+For an archive installed with custom directories, keep the same
+`LOOPX_BIN_DIR` and `LOOPX_RELEASES_DIR` overrides when rolling back.
+Unset or empty overrides use the default locations.
+
 Do not collapse package acquisition, host-material delivery, core runtime
 activation, and enabled-extension readiness into one "installed" claim. The
 [installation guide's active-layer checklist](../guides/installing-loopx.md#verify-the-active-layers)
 names the readback and recovery command for each layer.
 
 For a pip or pipx distribution, apply delegates to that owner. For an archive
-snapshot, apply uses the public `stable` ref by default and preserves atomic
-snapshot rollback. Before replacing the launcher, `loopx update --rollback
-previous` checks that the selected release can read the current authoritative
-Todos for registered local File and SQLite Goals. If it cannot verify the read,
-the running version and Goal state stay in place. Both the registry's configured
-runtime and an explicit runtime override participate in this check. Rollback
-holds the installer's existing promotion lock through Todo checks, activation,
-Doctor and recovery. Recovery restores only the launcher installed by that
-operation, preserving a later replacement. Use a release with a matching state
-backup if older code cannot read the current data. Use `loopx update plan
+snapshot, apply uses the public `stable` ref by default. Before replacing the
+launchers, `loopx update --rollback previous` checks that the selected release
+can read the current authoritative Todos for registered local File and SQLite
+Goals. Both the registry's configured runtime and an explicit runtime override
+participate in this check. Rollback switches `loopx` and an archive-managed
+`loopx-apply-rrule` to the selected release under the installer's promotion lock.
+A selected release must provide an executable scheduler helper if the helper
+is managed by that archive installation. The lock covers Todo checks, both
+replacements, Doctor and recovery. Rollback verifies each destination against
+its original inode immediately before replacing it. A changed destination,
+an interrupted or failed switch, or a failed core Doctor triggers recovery
+only for links still owned by the rollback. A failed extension Doctor leaves
+the selected release active so the extension can be repaired.
+Use a release with a matching state backup if older code cannot read the
+current data. Use `loopx update plan
 --ref main` and `loopx update apply --ref main` only for maintainer/dev archive
 qualification. Re-running the curl installer remains a repair path when an
 archive wrapper is too broken to run its own updater.
+
+For pip and pipx, `changes_applied` reports an observed change to the installed
+package version or fingerprint. A successful apply can leave the package
+unchanged and still refresh host material or reconcile a stale service.
+`execution.restarted_services` records the services actually restarted. The
+updater rechecks the package after extension validation and inside the managed
+service handoff. If identity cannot be verified, the update retains the
+package-manager result and directs you to `loopx doctor --installation-only` in
+the owning Python environment before retrying.
+An unbound service can restart through its verified launcher and needs matching
+HTTP readiness before activation succeeds. A mismatched route or response
+leaves activation pending.
 
 For contributors, keep the clone-plus-canary path:
 
@@ -100,6 +121,7 @@ boundary, explicit override, and skill preflight stop).
 | Concurrent same-second install | Two promoted installs race with a shared release-id seed | Partial: each waiter serializes under the guard/lock before its own swap | Each run gets a distinct release directory (`id`, `id-2`, …); one audited default symlink remains after both finish | Treat distinct release ids as expected. Do not hand-edit release directory names mid-install |
 | Incomplete candidate (doctor fail) | Candidate package fails deep doctor or required package-root checks | Yes: candidate directory is removed; previous default target is preserved | No waiter swap occurs. Re-run only after the checkout is complete and doctor-clean | Stop promoting. Fix the checkout; do not set `LOOPX_PROMOTE_DEFAULT=1` to bypass doctor |
 | Skill preflight blocked | Exact-host entry skill cannot be materialized (for example a user-owned colliding skill) | Yes: release candidate is removed; existing default binary stays unchanged | Failure is local to the install attempt; no partial default promotion | Stop. Resolve the skill ownership collision or install without that skill surface before retrying |
+| Ambiguous authority upgrade route | The authority upgrade sees state in both default runtime roots and has no explicit route, or a selected/discovered registry omits `common_runtime_root` | Yes: authority upgrade runs before either launcher is switched | The installer keeps the candidate and any upgrade backups. Inspect the selected registry, `<runtime>/registry.global.json`, and every discovered `source_registry` before retrying the same candidate | Verify every discovered registry declares `common_runtime_root` and resolves to a single unique runtime root before `--all-known` preflight. Stop and inspect if uniqueness cannot be confirmed; leave both roots and backups in place |
 | Untrusted checkout (auto mode) | Checkout is dirty, not on the approved default ref, or otherwise untrusted | Yes for default: installer never builds a promoted release snapshot | Installer exits canary-only (`promotion mode: canary_only_untrusted_checkout`), leaves the existing default executable alone, and may refresh `loopx-canary` | Use `loopx-canary` for validation. Do not set `LOOPX_PROMOTE_DEFAULT=1` unless you are explicitly approving this checkout as a maintainer-owned default |
 | Explicit override | `LOOPX_PROMOTE_DEFAULT=1` on an otherwise untrusted checkout | No: this is the intentional swap path after candidate validation | Promotion is auditable as `explicit_override` in `release.json` and doctor provenance | Contributor boundary ends here. Explicit default promotion, moving public `stable`, tagging, and PyPI publish remain maintainer-only |
 
@@ -113,6 +135,114 @@ Contributor-safe defaults:
 - Do not document, script, or smoke a contributor path that moves `stable`,
   publishes packages, or claims default promotion without
   `LOOPX_PROMOTE_DEFAULT=1` plus an explicit maintainer approval.
+
+For an ambiguous authority upgrade route, check the current default launchers
+first (`loopx --format json doctor --deep --installation-only`): another
+installer may already have promoted a build containing the intended fix.
+
+Because `scripts/install-local.sh` runs
+`"$release_dir/scripts/loopx" --format json authority-archive upgrade --all-known --execute`
+before switching either launcher, preflight must match that full `--all-known`
+discovery path:
+
+- Under `--all-known`, `authority-archive upgrade` resolves the selected route
+  with `LOOPX_RUNTIME_ROOT` / `--runtime-root` and then **re-resolves without
+  override** both the selected `LOOPX_REGISTRY` and every existing absolute
+  `source_registry` referenced in `<runtime>/registry.global.json`.
+- Setting `LOOPX_REGISTRY` and `LOOPX_RUNTIME_ROOT` alone does **not** clear
+  dual-default-root ambiguity if either the selected registry (for example
+  `registry.global.json` or a minimal project registry) or any discovered
+  `source_registry` omits `common_runtime_root`. Either missing declaration
+  re-triggers the ambiguous default-root failure with `authority_changed: false`.
+- Before running preflight, perform a read-only check on the selected project
+  registry and `<runtime>/registry.global.json` (plus every existing
+  `source_registry` in its `goals[]`) to verify that every source declares
+  `common_runtime_root` and resolves to a single unique runtime root.
+- Run the retained candidate's full read-only `--all-known` preview (omit
+  `--execute` so nothing is written; add `--require-current` when stores and
+  registries are expected to need no migration):
+
+```bash
+LOOPX_REGISTRY=<verified-project-registry> \
+LOOPX_RUNTIME_ROOT=<verified-runtime-root> \
+<release-dir>/scripts/loopx --format json authority-archive upgrade --all-known
+```
+
+- **Stop-and-inspect path:** If the selected registry or any discovered
+  `source_registry` omits `common_runtime_root`, if any `source_registry` is
+  not absolute or cannot be confirmed to resolve to one unique runtime root, or
+  if `--all-known` still fails with the ambiguous default-root error, **stop**.
+  Leave both default runtime roots, the retained candidate, and all upgrade
+  backups in place. Inspect which registry lacks `common_runtime_root` (a
+  read-only single-root `authority-archive upgrade` without `--all-known` may
+  diagnose that single route, but it **cannot** substitute for a passing
+  `--all-known` preflight), fix the missing route declaration, and confirm the
+  full `--all-known` preview succeeds before an authorized installer retry with
+  the same route.
+
+After activation, verify the active default executable's manifest revision in
+JSON mode (`--format json` is required because Markdown output for
+`--installation-only` omits `service_runtime_identity.source_revision`):
+
+```bash
+loopx --format json doctor --deep --installation-only
+```
+
+Check `ok: true` and `service_runtime_identity.source_revision` (and
+`service_runtime_identity.release_id`) against the promoted candidate.
+
+When activating a recovery change that touches an existing Turn's journal,
+durable writeback, or quota settlement, capture the original Turn's three
+read-only JSON receipts **before** switching the default executable
+(pre-switch) and repeat the exact same three commands **after** activation
+(post-switch) through the selected registry and runtime root:
+
+```bash
+# Run before switching the default executable (pre-switch), then repeat
+# identically after activation (post-switch) and compare receipt identities.
+
+# 1. Turn journal (validation, durable writeback, and quota-spend phases)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json turn inspect-journal \
+  --goal-id <goal-id> --agent-id <agent-id> --turn-key <turn-key>
+
+# 2. Quota heartbeat & settlement receipt (original Turn guard + completion settlement)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json quota receipt \
+  --goal-id <goal-id> --agent-id <agent-id> --turn-instance-id <turn-id> \
+  --include-settlement
+
+# 3. Canonical Todo operation receipt (for Goals on promoted canonical authority)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json todo receipt \
+  --goal-id <goal-id> --operation-id <operation-id>
+```
+
+Compare the pre-switch and post-switch captures to confirm continuity across
+the upgrade:
+
+- `turn inspect-journal`: matching `journal_status`, `completed_phases`,
+  `recorded_effects` (`host_invoked`, `state_written`, `quota_spent`,
+  `scheduler_acknowledged`), `journal_consistent`, and `turn_key_matches`;
+- `quota receipt --include-settlement`: on a normal active rollout log, verify
+  continuity through the original Turn and verified completion-receipt fields:
+  matching `heartbeat_receipt.event_id`,
+  `heartbeat_receipt.settlement_identity.effect_id`,
+  `settlement_verified: true` (`settlement_conflict_reason: null`),
+  `completion_receipt.todo_id`,
+  `completion_receipt.completion_receipt_id`, and `completion_receipt.sha256`
+  (the canonical digest of the completion event itself). If both pre-switch and
+  post-switch captures lack `completion_receipt` (`null`) or report
+  `settlement_verified: false`, continuity is **not** established — preserve any
+  prior failure records and `settlement_conflict_reason` rather than treating
+  matching failure payloads as continuity. Treat
+  `completion_receipt.source_ref.sha256` equality strictly as a diagnostic
+  check for a frozen/quiescent rollout log: it hashes the entire current
+  rollout log file (`source_ref.path`), so unrelated observations or later
+  Turns appended between the two captures change `source_ref.sha256` even when
+  the original Turn and its verified completion receipt are unchanged;
+- `todo receipt`: matching `status`, `operation_id`, `provider_revision`,
+  `cursor`, `source_authority`, and `receipts`.
 
 ## Merged Is Not Runtime-Active
 
@@ -238,8 +368,7 @@ and editable setup remain untouched. A build destination overlapping the
 source package is rejected. Explicit `bdist_wheel --skip-build` still packages
 the selected existing build; it is not a fresh-source qualification. Before
 qualifying retirement, inspect the built wheel and run its installed entry
-points outside the source checkout; a source
-test or a manually cleaned build directory alone does not prove this rule.
+points outside the source checkout.
 
 Before a recovery dispatch, inspect the existing `pypi` environment's allowed
 branch/tag refs as well as the Trusted Publisher and enabled variable:
@@ -273,50 +402,138 @@ The main runtime publisher verifies its downloaded installation qualification
 against the source revision, channel, archive digest and byte count before any
 remote write. Every installation/recovery check must pass, and immutable metadata
 must match the candidate channel metadata. Missing, failed or mismatched evidence
-leaves the existing releases and channel untouched. This engineering qualification
-does not establish model outcomes, complete-cost benefit or C1 default adoption.
+leaves the existing releases and channel untouched. Record supported-profile
+adoption, matched model outcomes and complete cost separately under RFC §9.
 
 main 运行时发布器在任何远端写入前，将下载的安装资格与源码提交、渠道、归档摘要及
 字节数逐项核对。安装和恢复检查必须全部通过，不可变元数据必须与候选渠道元数据一致。
-证据缺失、失败或不匹配时，保留已有发布及渠道。此工程资格不证明模型结果、完整成本收益
-或 C1 默认采用资格。
+证据缺失、失败或不匹配时，保留已有发布及渠道。按 RFC §9 单独记录受支持 profile 的
+采用、匹配的模型成果和完整成本。
 
-New runtime descriptors carry the observed, supported `default_contract`.
-The builder probes the committed runtime before writing a channel descriptor
-or replacing existing output. Qualification checks the installed candidate's
-ordinary quota writer in an isolated original Goal with context delivery off.
-The publisher requires that observation to match the immutable descriptor.
-Desktop packaging observes its actual archived source
-through the same probe and support validator. Runtime updates reject an unsupported
-declared contract before downloading or activating it, and bind the archive's
-contract identity to its metadata. Historical v1 descriptors remain readable.
-The current supported distribution scope is the existing `quota_packet` writer;
-the complete-contract default cutover stays unqualified until the original RFC §9
-matched single-session outcome/full-cost and supported-profile adoption gate is
-met. Installation checks or a new boolean cannot extend that scope. Explicit
-complete-contract opt-in, context-delivery configuration and historical recovery
-retain their existing owners; this boundary does not switch an installed writer.
+New public runtime descriptors carry the observed C1 contract in
+`qualified_default_contract`. The archive identity and qualification receipt
+retain `default_contract`. Existing v1 updaters can use the same ordinary
+`loopx update` flow to verify the source revision, archive digest and byte
+count. Current readers normalize the attestation and verify that it matches
+the archive identity. The builder probes the committed runtime before
+writing a descriptor. Qualification checks the installed candidate's
+ordinary quota writer in an isolated Goal with context delivery off.
+The publisher requires the compatibility descriptor and exact identity match
+before uploading a candidate. The main publishers offer engineering-qualified
+candidates as immutable prereleases for explicit verification. Test a Runtime
+candidate with `loopx update check --ref <source-sha>` and the corresponding
+`apply` command in a qualification installation. A signed Desktop candidate
+uses the immutable release for its exact build.
+The Runtime and Desktop main and stable channels require the Complete Turn
+contract in `loopx/cli_commands/public_default_contract.json`. The named
+release uploader verifies the stable Runtime archive and qualification against
+the release source before uploading any package assets. Failed qualification
+blocks the upload and its PyPI job. Desktop advances `desktop-stable` after
+uploading the qualified tagged build and its signed feed.
+Archive updaters shipped before this cutover resolve stable through GitHub
+Latest. The maintainer publishes a prepared, already tagged release through
+`create-named-release` after the final release body is approved. It passes
+`--latest=false` to GitHub at creation, keeping old stable installs on the
+previous complete release while the existing published-release workflow builds
+and uploads the new bundle.
 
-新 runtime 描述符记录实际观测到且受支持的 `default_contract`。构建器在写入渠道描述符
-或替换已有制品之前探测已提交的 runtime。安装资格检查在隔离的原始 Goal 中关闭
-上下文传输后再次观察普通 quota writer。发布器要求安装后的观察与不可变描述符一致。
-桌面打包通过相同探测与支持校验器检查实际归档源码。runtime 更新在下载或激活前拒绝
-未支持的声明契约，并核对归档身份与元数据中的契约；历史 v1 描述符保留读取兼容。
-当前分发范围是已有 `quota_packet` writer；完整契约默认切换在满足原 RFC §9 同单会话
-匹配成果、完整成本及支持 profile 的采用门之前保持未资格化。安装检查或新增布尔值不能
-扩大该范围。显式完整契约 opt-in、上下文传输配置及历史恢复继续由原 owner 处理，此边界
-不切换已安装 writer。
+```bash
+python scripts/release_artifacts.py create-named-release --repo loopx-project/loopx \
+  --title "$RELEASE_TITLE" --notes-file "$RELEASE_BODY"
+```
+
+From the tagged source, run
+`python scripts/release_artifacts.py promote-latest --repo loopx-project/loopx --dist-dir dist`
+with its validated bundle. The command reruns stable qualification and
+downloads the published assets to check their bytes against that bundle.
+When the maintainer authorizes the pointer move, rerun with `--execute` to
+update the exact release and verify GitHub Latest. If a write response is lost,
+read the release or Latest before retrying. Keep candidates on their immutable
+main revision while stable qualification is pending.
+Desktop packaging observes its actual archived source through the same probe.
+Runtime updates reject unsupported declared contracts before download or
+activation and bind the archive's
+contract identity to its metadata. macOS validates the same contract inside
+the signed archive before caching or applying a main or stable update. For
+rollback, use the previously installed release or the saved App backup. The
+immutable `v2.4.0` tag remains available with its own quota-packet tooling.
+Record actual Host adoption and the matched single-session outcome and full-cost
+comparison under [RFC §9](../architecture/rfcs/controller-executor-unified-contract-v0.md#9-validation-and-acceptance).
+
+新的公开 runtime 描述符将实测的 C1 契约写入 `qualified_default_contract`，
+归档身份和资格回执使用 `default_contract`。已有 v1 更新器可沿原 `loopx update`
+流程校验源码提交、归档摘要和字节数。当前读取端会归一化该声明，并核对归档身份。
+构建器在写入描述符前探测已提交的 runtime。安装资格检查在隔离 Goal 中关闭上下文传输后
+再次观察普通 quota writer。发布器上传候选前要求使用兼容描述符，并核对精确身份。
+通过工程资格的 main 候选可从不可变预发布版本取得，供显式验证。用
+`loopx update check --ref <source-sha>` 和对应的 `apply` 命令在资格验证安装中测试
+Runtime 候选。签名 Desktop 候选使用其精确构建的不可变发布。
+Runtime 与 Desktop 的 main 和 stable 渠道都要求
+`loopx/cli_commands/public_default_contract.json` 中的 Complete Turn 契约。
+正式版本先核对 stable Runtime 归档、安装资格回执与版本来源，再上传包制品。
+资格校验失败时，停止上传和对应的 PyPI 任务。Desktop 上传通过资格校验的标签制品和
+签名更新清单后，再推进 `desktop-stable`。
+切换前已安装的归档更新器经 GitHub Latest 解析 stable。维护者确认最终发布正文后，
+使用上面的 `create-named-release` 发布已打标签的版本。创建时显式传入
+`--latest=false`，让旧客户端在现有发布工作流构建和上传制品期间继续使用上一完整版本。
+
+在该标签的源码目录，用已验证的制品运行
+`python scripts/release_artifacts.py promote-latest --repo loopx-project/loopx --dist-dir dist`。命令重新核验 stable 资格，
+下载已发布的资产并核对字节。维护者授权切换后，为该命令加上 `--execute`，
+更新精确发布记录并读回 Latest。如果写入响应丢失，先读回发布记录或 Latest，再决定
+是否重试。stable 资格未就绪时，使用不可变的 main 提交验证候选。
+桌面打包通过相同探测检查实际归档源码。Runtime 更新在下载或激活前拒绝
+未支持的声明契约，并核对归档身份与元数据中的契约。macOS 在缓存或应用 main 和 stable
+更新前，检查签名归档中的同一契约。本机可回退到已安装的上一版本或已保存的 App 备份。
+不可变的 `v2.4.0` 标签保留自己的 quota-packet 工具。按
+[RFC §9](../architecture/rfcs/controller-executor-unified-contract-v0.zh-CN.md#9-验证与验收)
+记录受支持 Host 的实际采用，并完成同单会话匹配成果和完整成本对照。
+
+#### macOS preview upgrade across the C1 cutover
+
+The quota-packet-only macOS updater rejects a C1 archive at the contract
+check. Once a compatible signed preview is published, use this one-time manual
+replacement path from the older App:
+
+1. Download `LoopX.app.tar.gz` and `LoopX.app.tar.gz.sig` from the same official
+   `desktop-main-*` [release](https://github.com/loopx-project/loopx/releases)
+   for a C1-capable source revision. In a scratch directory, verify the archive
+   against the already trusted updater key. The key is the base64 value of
+   `plugins.updater.pubkey` in the installed version's trusted Tauri configuration.
+2. Decode the trusted key and the release signature and verify before unpacking.
+   With the trusted configuration saved as `trusted-tauri.conf.json`, run:
+
+   ```bash
+   set -euo pipefail
+   jq -er '.plugins.updater.pubkey' trusted-tauri.conf.json | base64 -D > updater.pub
+   base64 -D -i LoopX.app.tar.gz.sig -o updater.minisig
+   minisign -Vm LoopX.app.tar.gz -p updater.pub -x updater.minisig
+   tar -xzf LoopX.app.tar.gz
+   codesign --verify --deep --strict LoopX.app
+   ```
+
+3. Quit LoopX and save the existing App bundle and a compatible state backup
+   before replacing the App. Launch the verified replacement, then confirm the
+   App version, the same Goal and original receipt, and the installed runtime's
+   v1 default. If the checks fail, quit and restore the previous verified bundle
+   with the compatible backup as needed. The standalone CLI has its own update
+   and rollback path.
+
+仅支持 quota-packet 的 macOS updater 会在契约校验处拒绝 C1 归档。兼容的签名预览版
+发布后，首次跨越此边界时按上面的手动流程操作。从同一官方 `desktop-main-*` 发行版下载归档和签名，
+用已信任的旧版 updater 公钥校验归档，再解包并校验 App 签名。退出 LoopX，备份旧
+App 与兼容状态后再替换。启动后读回版本、同一 Goal、原回执及已安装 runtime 的 v1
+默认值。检查失败时，退出并恢复已验证旧 App，需要时恢复兼容状态备份。独立 CLI
+沿自己的更新与回退路径处理。
 
 For a browser-fixture error discovered after an immutable tag was published,
 maintainers may dispatch the release workflow from reviewed tooling with
 `tag` set to that existing release and `browser_fixture_commit` set to a full,
-merged commit SHA. Only the personal-workspace fixture, typed-actions,
-goal-work-map, goal-workspace-m2, lark-cli-missing, pr-review-agent-order and
-workspace-locale browser-smoke files are
-extracted from that commit;
-its other changes are not applied to the product checkout. All candidate files
-must remain regular source files before any correction is copied; deletion or a
-symlink fails closed without partially applying the fixture correction.
+merged commit SHA. The workflow copies only the personal-workspace fixture,
+chat-recovery, typed-actions, goal-work-map, goal-workspace-m2, lark-cli-missing,
+pr-review-agent-order, and workspace-locale browser-smoke files from that commit.
+The workflow checks that every candidate file remains a regular source file
+before copying any correction. A deleted file or symlink rejects the entire correction.
 A non-default commit must contain at least one correction in these fixture owners. The wheel and sdist are built before
 those test corrections are applied; checksums are verified again after the
 browser and managed-runtime tests, and the fixtures are restored. An empty
@@ -422,6 +639,97 @@ job 结果仍待确认，`publicationAuthorized` 始终为 false。API/下载/�
 恢复既有隔离 publisher；撤回代码不影响已发布资产。写入快路的权限、双 job 终态门、
 实际 Windows 路径及发布恢复须独立评审和维护者授权；本机 smoke 不等于 hosted 采用，
 复用 runner 也不构成组织级容量预留。
+
+## Multi-Surface Release Execution Pipeline
+
+A complete LoopX release coordinates four deliverables: **Core CLI/PyPI +
+`stable` ref**, **Desktop App / Tauri Updater**, **`dsh-loopx-plugin` (GitHub
+Release + npm + `awesome-dsh-plugin`)**, and **Bilingual Release Notes + Personal
+Feishu Guide**. Execute these stages concurrently where safe instead of waiting
+serially:
+
+### Stage 0: Fast Upfront Preflight (`< 5s`)
+
+Run one static & online inventory command before starting long qualification
+runs so version skew, missing signing secrets, or npm bootstrap prerequisites
+surface immediately:
+
+```bash
+uv run --extra test python scripts/release_multi_surface_preflight.py --online
+```
+
+### Stage 1: Four Concurrent Local Qualification Lanes
+
+On one clean, frozen release commit (preserving `origin/stable` ancestry), fan
+out four independent qualification lanes in parallel:
+
+1. **Lane A (Static, Boundary, Canary & Companion Packaging):**
+   `loopx check --scan-root .`, `examples/release/*-smoke.py`, manpage + dev-book
+   smokes, `dsh-loopx-plugin` unit tests & registry smoke.
+2. **Lane B (Low-Frequency Live Model Behavior):**
+   `uv run --extra test python scripts/qualify-doubao-model-behavior-live.py --qualification-id <release-qual-id> --repo-root .`
+   against the exact commit (and optional DeepSeek/Ark smoke).
+3. **Lane C (Wheel Install, Upgrade, Runtime Probe & Packaged UI):**
+   Build `wheel`/`sdist`, install in a clean environment, verify
+   `runtime_activation_qualification`, upgrade from `origin/stable`, and run
+   `npm --prefix apps/presentation/dashboard run smoke:personal-workspace-packaged`.
+4. **Lane D (Single-Wave Sharded Pytest & Release Receipt):**
+   `uv run --extra test python scripts/qualify_release_commit.py --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --resume`
+   (using single-wave shard concurrency via `default_pytest_parallelism`), then
+   settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
+
+### Stage 2: Concurrent Tag Fan-Out & Reactive Waiting
+
+1. Fast-forward/push annotated tags (`vX.Y.Z` for Core + Desktop, and
+   `dsh-loopx-plugin-vA.B.C` when the DSH plugin changed) to trigger
+   `release-artifacts.yml` and `desktop-release-artifacts.yml`; once the
+   non-draft `vX.Y.Z` and `dsh-loopx-plugin-vA.B.C` GitHub Releases are
+   published, `desktop-updater.yml` runs on release publication (or
+   `workflow_dispatch`) and `dsh-plugin-publish.yml` is dispatched via
+   `workflow_dispatch`.
+2. Never busy-poll workflow runs with `sleep` loops. While GitHub Actions builds
+   and notarizes binaries, immediately author the companion
+   [Personal Feishu Release Guide](#personal-feishu-release-guide) (using real
+   post-upgrade screenshots) and open/update the `awesome-dsh-plugin` catalog PR.
+
+### Stage 3: npm Trusted Publisher Bootstrap (First-Time Package Setup)
+
+npm OIDC Trusted Publishing (`dsh-plugin-publish.yml`) cannot create a package
+before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
+
+1. Enable `auth-and-writes` 2FA on the owning npm account.
+2. Perform a one-time web-auth publish using the **exact immutable GitHub Release
+   tarball** (`npm publish dsh-loopx-plugin-VERSION.tgz --access public --tag
+   latest --ignore-scripts`), then immediately run `npm logout` so no long-lived
+   CLI token remains on disk.
+3. On `https://www.npmjs.com/package/<name>/access` under **Trusted Publisher**,
+   select **GitHub Actions** with Organization/User `loopx-project`, Repository
+   `loopx`, Workflow filename `dsh-plugin-publish.yml`, **blank** `Environment
+   name`, and **`Allow npm publish` checked** (the default `npm stage publish`
+   only setting rejects direct `npm publish --provenance`). Re-dispatch
+   `dsh-plugin-publish.yml` to verify OIDC provenance and readback.
+
+### Stage 4: Complete Cross-Surface Readback & `stable` Promotion
+
+1. Run end-to-end online readback:
+   ```bash
+   uv run --extra test python scripts/release_multi_surface_preflight.py --online --require-published
+   node packages/dsh-loopx-plugin/scripts/verify-distribution.mjs --tarball <downloaded-dsh-tarball.tgz>
+   ```
+2. Verify `SHA256SUMS` / `DESKTOP-SHA256SUMS`, GitHub artifact attestations,
+   signed `desktop-stable/desktop-updater.json`, remote GitHub Release body hash
+   (`release-readiness-doc-smoke.py`), and fast-forward `origin/stable` once
+   all surfaces pass.
+
+### 多端协同发布执行流水线（中文精要）
+
+完整发布协同 **Core CLI / PyPI 与 `stable` 分支**、**Desktop 应用与签名热更新**、**`dsh-loopx-plugin`（GitHub Release + npm + `awesome-dsh-plugin`）** 及 **双语 Release Notes 与个人飞书使用指南**，按 5 个阶段并行推进：
+
+1. **阶段 0（5 秒前置巡检）：** 先跑 `uv run --extra test python scripts/release_multi_surface_preflight.py --online`，在耗时资格化前暴露版本漂移、桌面配置缺失或 npm 首包前置门禁。
+2. **阶段 1（本地四路并行资格化）：** 在同一冻结提交上并发执行静态/边界/文档/DSH smoke、低频模型行为门禁（`scripts/qualify-doubao-model-behavior-live.py --qualification-id <release-qual-id>`）、Wheel+Upgrade+Packaged UI（`npm --prefix apps/presentation/dashboard run smoke:personal-workspace-packaged`）全链路，以及单波多片 `qualify_release_commit.py --resume`，汇总至 `loopx canary release-qualification`。
+3. **阶段 2（远端并发触发与响应式等待）：** 并发推注核心 tag（`vX.Y.Z`）与插件 tag（`dsh-loopx-plugin-vA.B.C`）触发 `release-artifacts.yml` 与 `desktop-release-artifacts.yml`；非草稿 Release 发布后，`desktop-updater.yml` 按发布事件（或 `workflow_dispatch`）运行、`dsh-plugin-publish.yml` 经 `workflow_dispatch` 执行。等待构建/公证期间并行编写[个人飞书指南](#personal-feishu-release-guide)与 `awesome-dsh-plugin` 目录 PR（禁止用轮询 `sleep` 干等）。
+4. **阶段 3（npm 首包建档与 Trusted Publisher 一次性引导）：** 若 `registry.npmjs.org` 尚无包档（`404`），先开启 `auth-and-writes` 2FA，取 GitHub Release 同字节 `.tgz` 经网页 2FA 执行一次 `npm publish --access public --tag latest --ignore-scripts` 后立即 `npm logout`；再到包 Access 页添加 `GitHub Actions`（`loopx-project` / `loopx` / `dsh-plugin-publish.yml`、`Environment name` 留空、必须勾选 **`Allow npm publish`**），随后重跑 `dsh-plugin-publish.yml` 验签。
+5. **阶段 4（全端回读与 `stable` 推广）：** 运行 `release_multi_surface_preflight.py --online --require-published` 与 `verify-distribution.mjs`，核对全部校验和/证明/更新清单/飞书链接/Release 正文哈希无误后推广 `origin/stable`。
 
 ## Public Release Timeline
 
@@ -914,7 +1222,6 @@ path, and canary route rather than as a user-facing release baseline.
   published verified CI outputs after cancelling queued publication jobs.
   Windows execution, Apple Developer ID/notarization, live Lark/Bot channels
   and unavailable Harbor/SForge/PostgreSQL/NoKV environments remain unqualified.
-  This release does not claim a paired-version benchmark uplift.
 
 - `v1.3.1` on 2026-10-06 16:10 +08:00: a focused compatibility release at
   commit `7445ae360aaf330e0067959a5e0084ffd9f76de4`, adapting the renderer to
@@ -942,8 +1249,7 @@ path, and canary route rather than as a user-facing release baseline.
   rendering. At the frozen source, 515 public smokes and 360 affected Python
   checks passed; the authorized DS Flash/high alternative passed all 22
   scenarios twice and six contrasts, with zero failures or skips. Earlier
-  Doubao qualification failures remain unqualified; this does not claim a
-  fresh full-tree Python sweep. Windows execution, Apple notarization,
+  Doubao qualification failures remain unqualified. Windows execution, Apple notarization,
   authenticated Host interaction, external backend execution and sustained
   SQLite qualification remain unqualified. No paired-version benchmark uplift
   or isolated Astra causal effect is claimed.
@@ -1039,6 +1345,47 @@ path, and canary route rather than as a user-facing release baseline.
   installation; artifact and native-host claims remain those stated by that
   release note.
 
+- `v2.3.0` release at commit
+  `92271fe114916428be6fd36558bb7a93fbe49da8` (2026-11-09).
+  The Git `stable` ref, CLI archive and bundled macOS runtime matched the tag.
+  GitHub and PyPI carry matching Python wheel and source packages.
+  The signed desktop stable feed for this release serves Apple Silicon macOS.
+  Windows stable upgrades use the MSI or NSIS installer.
+  [Published release](https://github.com/loopx-project/loopx/releases/tag/v2.3.0),
+  [PyPI packages](https://pypi.org/project/loopx/2.3.0/#files).
+  Check the installation owner and read back an existing Goal after updating.
+  [Versioned upgrade guide](https://github.com/loopx-project/loopx/blob/v2.3.0/docs/product/releases/v2.3.0.md#upgrade).
+
+- `v2.4.0` release at commit
+  `a6ffb3be6e7bdb48e02311ec58d618200fe0501c` (2026-11-22).
+  The Git `stable` ref, CLI archive
+  (`loopx-runtime-a6ffb3be6e7bdb48e02311ec58d618200fe0501c.tar.gz`), and bundled
+  macOS runtime match the tag with verified GitHub artifact attestations.
+  GitHub and PyPI carry matching Python wheel and source packages.
+  The signed `desktop-stable` updater serves Apple Silicon macOS
+  (`LoopX_2.4.0_aarch64.dmg`, `LoopX.app.zip`, and `LoopX.app.tar.gz`).
+  Windows stable upgrades use `LoopX_2.4.0_x64-setup.exe` or
+  `LoopX_2.4.0_x64_en-US.msi`.
+  The companion
+  [DSH plugin 0.1.1-beta.7](https://github.com/loopx-project/loopx/releases/tag/dsh-loopx-plugin-v0.1.1-beta.7)
+  is published on both GitHub Releases (targeting LoopX 2.4.0+ and DSH
+  `0.2.2-rc.1..rc.3`),
+  [npm (`dsh-loopx-plugin`)](https://www.npmjs.com/package/dsh-loopx-plugin), and
+  the `awesome-dsh-plugin` marketplace catalog
+  (`awesome-dsh-plugin#17660`); token-free CI OIDC awaits final Trusted
+  Publisher confirmation on npmjs.
+  [Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.0),
+  [PyPI packages](https://pypi.org/project/loopx/2.4.0/#files),
+  [Personal illustrated guide](https://my.feishu.cn/docx/JXvbdWcFDoZJgvxktvScYfJwnRf).
+  Run `loopx authority-archive upgrade --all-known --require-current` first,
+  check the installation owner, and read back an existing Goal after updating.
+  [Versioned upgrade guide](https://github.com/loopx-project/loopx/blob/v2.4.0/docs/product/releases/v2.4.0.md#upgrade).
+
+- `v2.4.1` release at commit
+  `30ac30eff01f4df3fece1d401eb661de4f1f4f7b` (2026-11-25):
+  patch release inheriting the `v2.4.0` series evaluation baseline
+  ([Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.1)).
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
@@ -1068,10 +1415,24 @@ After the individual lanes pass, bind their compact receipts to the exact clean
 release checkout before tagging or moving `stable`:
 
 ```bash
+python3 scripts/qualify_release_commit.py \
+  --repo-root . \
+  --output-dir .local/release-qualification \
+  --preflight-since v2.3.0 \
+  --resume
 loopx canary release-qualification \
   --manifest-json release-qualification.json \
   --repo-root .
 ```
+
+For clean full-suite release runs, `scripts/qualify_release_commit.py` runs an
+optional changed-file preflight first (`--preflight-since`), then executes
+hardware-sized single-wave isolated pytest shards (defaulting to
+two-thirds of host CPUs capped at 12, with optional `--durations-path`,
+`--durations-out`, and fail-closed exact-commit/tree `--resume`) and reduces
+the shards into `receipt-pytest.json` with no local paths. Keep
+`scripts/qualify-doubao-model-behavior-live.py` or `scripts/qualify-deepseek-model-behavior-live.py` (`--max-workers 6` by default)
+concurrent with network/CPU lanes without mutating the clean candidate tree.
 
 The `exact_release_commit_qualification_manifest_v0` contract requires the
 same Git commit, Git tree id, package version, and version tag across pytest,
@@ -1271,8 +1632,7 @@ PR numbers in commit titles are navigation, not a completeness check. Confirm
 that metadata coverage reaches the whole range, resolving unmatched integration
 commits through their associated merged PRs. Check an author's earlier merged
 PR history before calling a contribution first-time. Reconcile both language
-lists and their summary counts against that verified set; a formatting gate
-does not establish source completeness. Refresh this evidence when the final
+lists and their summary counts against that verified set. Refresh this evidence when the final
 release range changes.
 
 Organize the remaining release note into the following stable groups. Omit an
@@ -1303,7 +1663,7 @@ non-empty English group, or weaken contributor attribution.
 Within each non-empty group, every material claim must carry one or more direct
 GitHub pull-request links such as
 `[#2051](https://github.com/huangruiteng/loopx/pull/2051)`. A compare link is
-still useful at the end, but it does not replace per-claim PR attribution.
+still useful at the end.
 Avoid bare PR ranges as the only evidence because ranges can hide omitted or
 unrelated changes.
 
@@ -1386,9 +1746,7 @@ available, with the following durable procedure:
 
 Record the guide URL and verified ownership/readback in the existing private
 release checkpoint. Credentials, account identifiers, private reference URLs,
-drafts, and raw evidence do not belong in public repository changes. This
-procedure authorizes neither chat/group announcements nor posts to other
-social channels; those retain their own authorization boundaries.
+drafts, and raw evidence do not belong in public repository changes.
 
 ### Final Release Body Usage Gate
 
@@ -1461,8 +1819,70 @@ after rebasing or merging any additional runtime change; results from an
 earlier commit do not qualify a later tag. Public git history, merged PR
 metadata, and shipped CLI behavior remain the source of truth.
 
+## Versioned Evaluation Gate (a+b Dual-Scale)
+
+Every minor or major release is measured on LoopX's four-state Global Commander
+Evaluation Ledger under
+[releases/evaluations/INDEX.md](releases/evaluations/INDEX.md)
+(`loopx/control_plane/testing/release_evaluation_gate.py`):
+
+- **`horizon.{json,md}`**: freezes the active `rubric_v1` 8-domain (`D1..D8`,
+  weights `16/16/15/14/10/12/10/7%`, uniform across `v0.1.3` onward) / 41-battleline
+  rubric (`31` `2.x_core` + `10` `3.x/4.x_horizon` after promoting `2.5` semantic
+  compaction into `2.x_core`), `4×25` dimension anti-bloat caps (`B <= 16` when
+  `dual_stack_or_ci_over_budget`, `C <= 15` without `paired_public_evidence`,
+  `C <= 12` when `kv_cache_or_control_tax_regression`, `D <= 12` when
+  `default_off`), archived `rubric_v0` provenance parity, `open_protocol_core`
+  public-repo criteria, and Major `(a)` exit gates.
+- **`history/`**: maintains an unbroken, version-ordered `rubric_v1` record across
+  every released `a.b` series (`v0.1.3` onward) while retaining lossless
+  `archived_assessments.rubric_v0` snapshots verified against
+  `archive/rubrics/rubric_v0.json` (`retained_through_series: "2.4.0"` requires
+  `archived_assessments.rubric_v0` on migrated `<= v2.4.x` records while leaving
+  later native `rubric_v1` releases exempt). Releases prior to `v2.3.0` carry
+  `evaluation_mode: retrospective_git_audit`; releases from `v2.3.0` onward
+  require `evaluation_mode: release_gate_qualified`. Old releases stay in
+  `history/` (tagged `eol` or `superseded`) and are never isolated into
+  `archive/`.
+- **`current.{json,md}`**: tracks the active stable release baseline alongside
+  post-release `origin/main` movement and explicit `v2.x -> v3.0` ceiling
+  blockers.
+- **`archive/`**: holds physically retired components and frozen rubric
+  snapshots ([archive/README.md](releases/evaluations/archive/README.md)).
+
+When running `loopx canary release-qualification` with `--evaluations-dir
+docs/product/releases/evaluations --prior-stable-version <prior>` (plus optional
+`--evaluation-json` and `--verify-git-tags`), the gate first verifies parity
+between `horizon.json` and `archive/rubrics/*.json` (and any embedded
+`archived_assessments` on historical snapshots), resolves the single
+authorized rubric for the evaluated `major.minor` series (`rubric_v1` across
+`v0.1.3` onward — rejecting both stale `rubric_v0` primary declarations and any
+premature future rubric declarations prior to their `effective_from_series`),
+and applies a three-tier SemVer policy:
+
+1. **Major `(a)` promotion (`a' > a`)**: requires a `release_gate_qualified`
+   `full_41_battlelines` artifact matching candidate `git_commit` / `git_tree`
+   and the series-authorized rubric, all arithmetic closures and `B/C/D` caps,
+   plus `major_promotion_gate` marking every `horizon.json` exit gate for the
+   prior major as `met: true` with real `evidence_ref`s and
+   `breaking_migration_contract.verified: true`.
+2. **Minor `(b)` feature release (`a' == a`, `b' > b`)**: requires an exact
+   `release_gate_qualified` evaluation matching candidate source and `v{version}`
+   metadata under the series-authorized rubric, closed `a`-Scale (`41` lines,
+   `delta_from_prior` vs prior stable) and `b`-Scale (`generation_major == a`),
+   enforced `B/C/D` anti-bloat caps (`B <= 16`, `C <= 15` / `12`, `D <= 12` on
+   `rubric_v1`), and non-contradictory `7.2` benchmark uplift claims
+   (`claims_net_benchmark_uplift`).
+3. **Patch `(c)` maintenance release (`a' == a`, `b' == b`, `c' > c`)**:
+   inherits and re-validates the parent `a.b.0` evaluation (`v0.1.3` for `0.1.x`)
+   against that parent series' authorized rubric and verified
+   `archive/rubrics/*.json` snapshot so ordinary hotfixes and patch PRs carry
+   zero evaluation tax without bypassing frozen rubric parity.
+
 ## Related Docs
 
+- [Release evaluations ledger](releases/evaluations/INDEX.md)
+- [Global Commander horizon & 41 battlelines](releases/evaluations/horizon.md)
 - [Codex CLI packaged install path](runtimes/codex-cli/codex-cli-packaged-install.md)
 - [Codex CLI no-clone release verification](runtimes/codex-cli/codex-cli-no-clone-release-verification.md)
 - [Getting started](../guides/getting-started.md)

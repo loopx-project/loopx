@@ -364,3 +364,56 @@ def test_cli_execution_requires_actor_and_preserves_lineage_in_readback(tmp_path
     joint = next(row for row in readback["nodes"] if row["node_id"] == "joint")
     assert joint["research_observation"] == result["observation"]
     assert readback["research_frontier"]["observed_count"] == 1
+
+
+def test_append_research_observation_shares_one_effect_runtime_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    ok_dir = tmp_path / "ok"
+    fail_dir = tmp_path / "fail"
+    ok_dir.mkdir()
+    fail_dir.mkdir()
+    registry, runtime, path, raw = execution_fixture(ok_dir)
+    fail_registry, fail_runtime, fail_path, fail_raw = execution_fixture(fail_dir)
+    assert effect_runtime.effect_runtime_result("runtime.ping", {})["ready"] is True
+
+    real_fp = effect_runtime._runtime_fingerprint
+    real_req_fp = effect_runtime._runtime_fingerprint_for_request
+    counts = {"fp": 0, "rpc": 0}
+    fail_on_rpc: int | None = None
+
+    def spy_fp() -> str:
+        counts["fp"] += 1
+        return real_fp()
+
+    def spy_req_fp() -> str:
+        counts["rpc"] += 1
+        if fail_on_rpc is not None and counts["rpc"] == fail_on_rpc:
+            raise RuntimeError("injected rpc failure")
+        return real_req_fp()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", spy_req_fp)
+
+    result = append_research_observation(
+        path, goal_id=GOAL, observation=raw, agent_id="fixture-agent",
+        registry_path=registry, runtime_root=runtime,
+    )
+    assert result["written"] is True
+    assert counts["rpc"] >= 3
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    fail_on_rpc = 2
+    with pytest.raises(RuntimeError, match="injected rpc failure"):
+        append_research_observation(
+            fail_path, goal_id=GOAL, observation=fail_raw, agent_id="fixture-agent",
+            registry_path=fail_registry, runtime_root=fail_runtime,
+        )
+    assert counts["rpc"] == 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -434,3 +434,32 @@ def test_readback_separates_dimensions_and_keeps_missing_and_io_unknown(tmp_path
     assert summary["read_state"] == "unavailable"
     assert summary["read_error"] == "receipt_store_unavailable"
     assert summary["latest"] is None
+
+
+def test_load_progress_review_receipts_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.capabilities.progress_review.receipt as receipt_module
+    import loopx.control_plane.effect_runtime as effect_runtime
+
+    root = progress_review_receipt_root(tmp_path, GOAL_ID)
+    root.mkdir(parents=True, exist_ok=True)
+    for idx in (1, 2):
+        ev = _digest(f"scope-event-{idx}")
+        row = receipt(event_id=ev, sequence=idx)
+        (root / f"{ev}.json").write_text(json.dumps(row), encoding="utf-8")
+
+    scopes: list[object] = []
+
+    def fake_normalize(payload: dict[str, object]) -> dict[str, object]:
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return payload
+
+    monkeypatch.setattr(receipt_module, "normalize_progress_review_receipt", fake_normalize)
+    loaded, rejected = load_progress_review_receipts(tmp_path, GOAL_ID)
+    assert rejected == 0
+    assert len(loaded) == 2
+    assert len(scopes) == 2
+    assert all(scope is not None for scope in scopes)
+    assert scopes[0] is scopes[1]

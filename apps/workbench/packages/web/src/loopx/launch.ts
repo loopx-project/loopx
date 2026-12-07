@@ -19,7 +19,8 @@ export interface GoalAgentCapability {
   agent: string;
   available: boolean;
   reason?: string;
-  permissions: { id: GoalPermission; available: boolean; reason?: string; isDefault?: boolean }[];
+  /** `sandboxed`: whether writing is held to the workspace by a sandbox, or only by instruction. */
+  permissions: { id: GoalPermission; available: boolean; reason?: string; isDefault?: boolean; sandboxed?: boolean }[];
 }
 
 export interface GoalTodoGroup { total: number; open: number; items: { id: string; text: string; status: string }[]; complete: boolean }
@@ -64,30 +65,83 @@ export interface GoalWorkspace { ref: string; title: string; path: string | null
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
 
-export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; completion?: string; boundary?: string }
+export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
   call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
 
-export interface ApplyInput { proposalId: string; agent: string; permission: GoalPermission; model?: string | null; effort?: string | null; text?: string }
+export interface ApplyInput {
+  proposalId: string;
+  agent: string;
+  permission: GoalPermission;
+  model?: string | null;
+  effort?: string | null;
+  text?: string;
+  /** Pictures the Goal starts with. An agent that reads them gets them as pictures; one that cannot gets their stored paths in the text. */
+  images?: LaunchImage[];
+}
+
+export interface LaunchImage { data: string; mimeType: string }
 export const applyGoal = (token: string | undefined, input: ApplyInput) =>
   call<{ threadId: string; goalId: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
 
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);
 
+interface ControllerInput {
+  operationId: string;
+  workerSequence: number;
+  dispatched: boolean;
+  text?: string;
+  answer?: string;
+}
+
+export interface ControllerTurn {
+  goalId: string;
+  agentId: string;
+  turnKey: string;
+  status: string;
+  inputEnabled?: true;
+  executionLost?: true;
+  goalActivation?: { state: 'active' | 'stopped'; title: string; sourceFingerprint: string };
+  calls: { role: string; sequence: number; returned: boolean }[];
+  input?: ControllerInput;
+  inputs?: ControllerInput[];
+  inputHasCapacity?: boolean;
+}
+
+const controllerTurnPath = (threadId: string) => `/api/loopx/controller-turn/${encodeURIComponent(threadId)}`;
+export const fetchControllerTurn = (token: string | undefined, threadId: string, signal?: AbortSignal) =>
+  call<ControllerTurn | null>(token, controllerTurnPath(threadId), undefined, signal);
+export function submitControllerText(
+  token: string | undefined, threadId: string, { goalId, agentId, turnKey }: ControllerTurn,
+  input: { workerSequence: number; operationId: string; text: string },
+) {
+  const query = new URLSearchParams({ goalId, agentId, turnKey });
+  return call<{ operationId: string; workerSequence: number; queued: true }>(token, `${controllerTurnPath(threadId)}?${query}`, input);
+}
+
 /** Which permission a new Goal conversation starts under for this agent: the agent's own default, else the first available. */
 export function defaultGoalPermission(cap: GoalAgentCapability | undefined): GoalPermission {
   return cap?.permissions.find((p) => p.available && p.isDefault)?.id ?? cap?.permissions.find((p) => p.available)?.id ?? 'read_only';
 }
 
-/** Read when rendered, so a language switch applies at once. */
-export const permissionCopy = (p: GoalPermission): { label: string; hint: string } =>
-  p === 'read_only' ? { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') }
-    : { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') };
+/**
+ * Read when rendered, so a language switch applies at once. Writing without a sandbox is named as
+ * such: the agent is only told to stay in the directory. Unknown counts as unsandboxed.
+ */
+export const permissionCopy = (p: GoalPermission, cap?: GoalAgentCapability): { label: string; hint: string } => {
+  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') };
+  const sandboxed = cap?.permissions.find((row) => row.id === 'workspace_auto')?.sandboxed === true;
+  return sandboxed
+    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') }
+    : { label: t('loopx.goal.perm.workspace_open'), hint: t('loopx.goal.perm.workspace_open.hint') };
+};
 
 /** The core's status words for the bar; a status the hub has no word for shows as the core said it, without the underscores. */
 export function statusWord(status: string): string {
   switch (status) {
+    case 'active': return t('loopx.running');
+    case 'stopped': return t('loopx.stoppedShort');
     case 'connected_without_run': return t('loopx.goal.status.connected_without_run');
     case 'active_state_agent_todo': return t('loopx.goal.status.active_state_agent_todo');
     case 'active_state_user_gate': return t('loopx.goal.status.active_state_user_gate');

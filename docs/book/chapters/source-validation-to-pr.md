@@ -73,7 +73,7 @@ ambiguous scope -> typed repair
 explicit global scope -> global gate
 ```
 
-这层最适合证明具体 invariant，但不证明 CLI、projection 与 scheduler 已正确串联。
+这层最适合证明具体 invariant。
 
 ### 2. Focused deterministic smoke
 
@@ -250,11 +250,16 @@ effect 和独立验证后的 postcondition，才允许形成 delivery receipt。
 
 In-memory fake 可以验证状态规则及调用顺序，但无法单独证明真实后端的 durable write、事务隔离、schema 失败和跨进程竞争。需要在对应后端复现这些边界，才能把规则测试的结论扩展到实际存储路径。
 
-LoopX 对这类改动的门是明确的：重构交付前必须验证受影响的生产入口和真实后端。影响 PostgreSQL
-authority 时，配置指向隔离临时实例的 `LOOPX_TEST_POSTGRES_URL`，运行
-`npm run test:postgresql-authority-store`，并记录精确 commit、后端版本、验证行为与失败或局限。
-`PostgreSQL Integration` workflow 会在临时实例上运行同一条 ladder row 与 service admission
-套件，所以这条路径在 CI 与本地都被验证。
+LoopX 对这类改动的门是明确的：重构交付前必须验证受影响的生产入口和真实后端。
+在 `loopx-project/loopx` 中，本地路径对应 `npm run test:control-plane`（真实 File 与
+SQLite 存储）、`npm run test:remote-authority`（校验服务端 TLS 证书并携带 `Bearer`
+凭证的出站 HTTPS 客户端契约）以及 `python -m pytest tests/control_plane/test_remote_authority_gateway.py`
+（Python 只读调度器网关）。影响服务端 PostgreSQL authority 时，请在经授权访问的私有／
+独立许可仓库 `loopx-project/loopx-cloud`（未登录匿名公开访问返回 HTTP 404）中配置指向
+隔离临时实例的 `LOOPX_TEST_POSTGRES_URL`，运行 `npm run test:postgresql-authority-store`
+与 `npm run test:postgresql-authority-service`，并记录精确 commit、后端版本、验证行为与
+失败或局限；`loopx-cloud` 的 `PostgreSQL Integration` workflow 会在临时实例上验证服务端
+存储与 admission 套件（公开拆分前的旧自托管路径继续保留在冻结 `v2.4.0` 发布：tag `5037daecee`、commit `a6ffb3be6e`）。
 
 ### 隔离是这条门的前提
 
@@ -315,7 +320,7 @@ git diff --check
 loopx check --scan-path <changed-doc-or-directory>
 ```
 
-协议文档若改变 shipped behavior，还应运行对应 contract/smoke；"只改 Markdown"不代表行为风险为零。
+协议文档若改变 shipped behavior，还应运行对应 contract/smoke。
 
 ### Python 规则 PR
 
@@ -574,7 +579,7 @@ ownership 与 receipt。共享同一套新规则的多个 provider 互相一致�
 记录可重放命令或脚本调用、真实受影响后端、不可变 fixture 指纹、退出状态与归一化观测指纹。
 
 需要说明的是，这条要求在实现上被投影成 review packet 里的一项检查，而 packet 测试只证明要求
-被投影，并不证明 reviewer 真的执行了它，更不证明产品无缺陷。这正是它为什么必须和"默认行为
+被投影。这正是它为什么必须和"默认行为
 披露"归为同一类：**这类义务的最后一个执行者是 review，绝非 CI。**
 
 ## 两个真实社区贡献案例

@@ -2,10 +2,11 @@ import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
-import {compactTodoContextSource, prepareContextDelivery, restoreContextDelivery} from "../../loopx/control_plane/quota/context_delivery.ts";
+import {compactTodoContextSource, encodeContextDelivery, fileNavigationPaths, prepareContextDelivery,
+  restoreContextDelivery} from "../../loopx/control_plane/quota/context_delivery.ts";
 import {prepareProgressiveContextDelivery} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
-import {updateNativeContextLifecycle} from "../../loopx/control_plane/quota/native_context_lifecycle.ts";
+import {NATIVE_CONTEXT_BASIS, updateNativeContextLifecycle} from "../../loopx/control_plane/quota/native_context_lifecycle.ts";
 
 test("only the provider-qualified native replay can retain a complete resume baseline", () => {
   const state = {session_id: "native", cwd: "/workspace", context_epoch: "original",
@@ -26,6 +27,23 @@ test("only the provider-qualified native replay can retain a complete resume bas
     assert.equal(result.candidate, undefined);
   }
   assert.equal(state.context_epoch, "original");
+});
+
+test("native lifecycle returns only changed fields when the journal caller requests edits", () => {
+  const state = {session_id: "native", cwd: "/workspace", context_epoch: "initial",
+    recovery: {target: {context_epoch: "initial"}, path: "capture.json"}, pending: {read_sections: {"/budget": "digest"}}};
+  const request = {operation: "native_context_lifecycle", state, new_epoch: "next",
+    event: {hook_event_name: "PreCompact", session_id: "native", cwd: "/workspace"}};
+  const {pending, ...retained} = state;
+  assert.deepEqual(evaluateTurnEnvelope(request), {...retained, context_epoch: "next"});
+  const edits = evaluateTurnEnvelope({...request, source_edits: true});
+  assert.deepEqual(edits, {changes: [
+    {path: ["pending"], remove: true},
+    {path: ["context_epoch"], value: "next"},
+  ]});
+  assert.deepEqual(state.pending, pending);
+  assert.deepEqual(evaluateTurnEnvelope({...request, source_edits: true,
+    event: {...request.event, hook_event_name: "Stop"}}), {changes: []});
 });
 
 test("warm progressive edits copy only numbers present in the captured input", () => {
@@ -684,6 +702,30 @@ test("cold-source title deduplication retains full body, distinct title and orig
   assert.strictEqual(compactTodoContextSource(distinct), distinct);
 });
 
+test("Todo context keeps live User gates and readback proof for both registered record formats", () => {
+  const todos = [{todo_id: "user-stop", text: "Wait for approval before publication.", future_detail: true}];
+  const dictionary = ["todo_id", "text", "approval_state"];
+  const readback = {
+    source_authority: "sqlite_v0", provider_revision: "revision-1",
+    decision_read_from_provider: true, legacy_fallback_used: false,
+  };
+  for (const schema_version of ["loopx_todo_canonical_read_record_v0", "loopx_todo_domain_read_record_v0"]) {
+    const metadata = {schema_version, todo_count: 1, records_sha256: "a".repeat(64), future_proof: true};
+    const source = {source: "sqlite_v0", todos, authority_read: {...readback,
+      todo_read_model: {...metadata, contract_fields: dictionary}}};
+    assert.deepEqual(compactTodoContextSource(source),
+      {source: "sqlite_v0", todos, authority_read: {...readback, todo_read_model: metadata}});
+    assert.deepEqual(source.authority_read.todo_read_model.contract_fields, dictionary);
+  }
+  for (const todo_read_model of [
+    {schema_version: "future_todo_read_model", contract_fields: dictionary},
+    {schema_version: "loopx_todo_domain_read_record_v0", contract_fields: ["todo_id", null]},
+  ]) {
+    const source = {todos, authority_read: {...readback, todo_read_model}};
+    assert.strictEqual(compactTodoContextSource(source), source);
+  }
+});
+
 function evidenceContext(): JsonObject {
   return {complete: true, sources: [{source: "turn_start_capability_hook", kind: "explore_turn_context",
     hook_id: "explore.turn_context", capability_id: "explore", content: {
@@ -1014,6 +1056,44 @@ test("verified file deltas inherit unchanged controls within an epoch without re
   assert.deepEqual(fallback.context, current);
 });
 
+test("file deltas retain their current supporting route and restore historical whole-index encodings", () => {
+  const indexPath = ["context_details", "unread_context_index"];
+  const pointers = Array.from({length: 250}, (_, i) => `/acceptance/outcomes/${i}/requirements/0/agent_review/note`);
+  // Retain enough unchanged work for both contemporary and historical deltas.
+  const context = {objective: "Keep this complete Goal, constraints and stop conditions. ".repeat(200),
+    context_details: {instruction: "Read supporting evidence before dependent work.",
+    unread_context_index: {source: {path: "/first.json", sha256: "a".repeat(64)},
+      coverage_confirmed: false, read_before_dependent_work: true, pointers, source_blocks: []}}};
+  const baseline = full(context);
+  const current = structuredClone(context);
+  const index = current.context_details.unread_context_index;
+  index.source = {path: "/current.json", sha256: "b".repeat(64)};
+  index.pointers[2] = "/acceptance/outcomes/2/sources";
+  const args = {scope, capture_id: "capture-2", context: current};
+  const continuity = {basis: "captured_file", target: baseline.target, capture_bytes_verified: true};
+  const request = {...args, baseline, continuity};
+  const expected = prepareContextDelivery(args);
+  const compact = encodeContextDelivery(request, [], new WeakMap(), fileNavigationPaths(current));
+  assert.equal(compact.mode, "delta");
+  assert.deepEqual(inline(compact, [...indexPath, "source"]), index.source);
+  assert.deepEqual(inline(compact, [...indexPath, "read_before_dependent_work"]), true);
+  assert.equal(inline(compact, [...indexPath, "pointers", 100]), undefined);
+  assert.match(String(compact.instruction), /unread_context_index to recovery\.command/);
+  const reconstructed = restoreContextDelivery({delivery: compact, baseline, current: expected});
+  assert.equal(reconstructed.mode, "delta");
+  assert.deepEqual(reconstructed.context, current);
+  const historical = encodeContextDelivery(request, [], new WeakMap(), [indexPath]);
+  assert.equal(historical.mode, "delta");
+  assert.deepEqual(inline(historical, indexPath), index);
+  const restored = restoreContextDelivery({delivery: historical, baseline, current: expected});
+  assert.equal(restored.mode, "delta");
+  assert.deepEqual(restored.context, current);
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(historical).length / 2);
+  const unknown = {context_details: {...current.context_details,
+    unread_context_index: {...index, future_obligation: true}}};
+  assert.deepEqual(fileNavigationPaths(unknown), [indexPath]);
+});
+
 test("file epochs survive ordinary resume but rotate once for an actual compaction", () => {
   const state = {session_id: "native", cwd: "/workspace", context_epoch: "original",
     recovery: {continuity_basis: "captured_file", target: {context_epoch: "original"}}, pending: {}};
@@ -1043,4 +1123,38 @@ test("file delta recovery preserves inherited numeric leaves across sibling edit
   const restored = restoreContextDelivery({delivery: delta, baseline, current: complete});
   assert.equal(restored.mode, "delta");
   assert.deepEqual(restored.context, current);
+});
+
+test("selected-scope replay survives candidate invalidation and rotates into the new epoch", () => {
+  const scope = {session_id: "native", context_epoch: "epoch-1"};
+  const state = {
+    session_id: "native",
+    cwd: "/workspace",
+    context_epoch: "epoch-1",
+    read_scope: scope,
+    candidate: {basis: NATIVE_CONTEXT_BASIS, capture_bytes_verified: true, native_resume: {reader_start: 100}},
+    consumed_pointers: {"/a": "sha256:aaa", "/b": "sha256:bbb"},
+    confirmed_read_sections: ["/a", "/b"],
+    selected_resume: {scope, epoch: "epoch-1", selections: {}},
+  };
+  const event = {hook_event_name: "SessionStart", source: "resume", session_id: "native", cwd: "/workspace"};
+  const rotated = updateNativeContextLifecycle({
+    state, event, new_epoch: "epoch-2", resume_verified: false,
+    resume_sections: {"/a": "sha256:aaa", "/b": "sha256:stale"},
+  });
+  assert.equal(rotated.context_epoch, "epoch-2");
+  assert.equal(rotated.candidate, undefined);
+  assert.deepEqual(rotated.read_scope, {session_id: "native", context_epoch: "epoch-2"});
+  assert.deepEqual(rotated.consumed_pointers, {"/a": "sha256:aaa"});
+  assert.deepEqual(rotated.confirmed_read_sections, ["/a"]);
+  assert.deepEqual((rotated.selected_resume as JsonObject).epoch, "epoch-2");
+  assert.deepEqual((rotated.selected_resume as JsonObject).scope, rotated.read_scope);
+
+  const cleared = updateNativeContextLifecycle({
+    state: rotated, event, new_epoch: "epoch-3", resume_verified: false, resume_sections: {},
+  });
+  assert.equal(cleared.context_epoch, "epoch-2");
+  assert.equal(cleared.consumed_pointers, undefined);
+  assert.equal(cleared.confirmed_read_sections, undefined);
+  assert.equal(cleared.selected_resume, undefined);
 });

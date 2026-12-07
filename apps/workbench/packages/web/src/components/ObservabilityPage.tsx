@@ -126,7 +126,7 @@ function DiagnosticRow({ api, agent, onResult }: { api: Api; agent: AgentInfo; o
     {error && <p className="obs-error" role="alert">{error}</p>}
     {data && <>
       <p>{data.message}</p>
-      <dl className="obs-details"><div><dt>{t('diag.version')}</dt><dd>{data.version ?? t('diag.versionUnknown')}</dd></div><div><dt>{t('diag.protocol')}</dt><dd>{data.protocol ?? t('diag.protocolUnknown')}</dd></div><div><dt>{t('diag.models')}</dt><dd>{data.capabilities.modelCatalog === false ? t('diag.unsupportedCap') : data.models.length}</dd></div><div><dt>{t('diag.checkedAt')}</dt><dd>{time(data.checkedAt)}</dd></div></dl>
+      <dl className="obs-details"><div><dt>{t('diag.version')}</dt><dd>{data.version ?? t('diag.versionUnknown')}{data.update?.status === 'available' && data.update.latest ? ` · ${t('diag.updateAvailable', data.update.latest)}` : data.update?.status === 'current' ? ` · ${t('diag.updateCurrent')}` : ''}</dd></div><div><dt>{t('diag.protocol')}</dt><dd>{data.protocol ?? t('diag.protocolUnknown')}</dd></div><div><dt>{t('diag.models')}</dt><dd>{data.capabilities.modelCatalog === false ? t('diag.unsupportedCap') : data.models.length}</dd></div><div><dt>{t('diag.checkedAt')}</dt><dd>{time(data.checkedAt)}</dd></div></dl>
       <div className="obs-capabilities">{capabilities.map(([key, label]) => <span key={key} className={(data.capabilities as unknown as Record<string, unknown>)[key] ? 'supported' : ''}>{label} · {(data.capabilities as unknown as Record<string, unknown>)[key] ? t('diag.supported') : t('diag.unsupportedCap')}</span>)}</div>
       {data.models.length > 0 && <details><summary>{t('diag.modelList')}</summary><div className="obs-models">{data.models.map(m => <span key={m.id}>{m.label}</span>)}</div></details>}
     </>}

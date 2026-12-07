@@ -1191,6 +1191,58 @@ paths, credential/endpoint configuration, or provider payloads.
 或原 runner 配置，再重新核验。模块可用不证明凭据、profile、任务验收或远端容量；
 此检查不暴露解释器路径、凭据/endpoint 配置或 provider 原始数据。
 
+Ordinary DSH Turns run single-track on OAR (`LOOPX_EXECUTION_ENGINE=legacy` has
+been removed and fails closed with `oar_legacy_engine_removed`). Custom
+`--dsh-cordis` patches require an explicit native `--dsh-operation-module`; OAR
+rejects custom `--dsh-cordis` patches on ordinary DSH Turns before launch with
+`dsh_cordis_requires_operation_module`. The OAR preview leaves runtime
+availability unverified until OAR opens the session with the selected
+executable, applies and verifies the configured per-request output token limit
+across every Messages request, and fails closed with
+`oar_dsh_output_token_limit_unsupported` before model input if the runtime does
+not apply that limit. If the runtime is unavailable, restore it or correct the
+executable path before starting a fresh Turn.
+
+普通 DSH Turn 单轨运行在 OAR 之上（`LOOPX_EXECUTION_ENGINE=legacy` 已移除，设置后会以
+`oar_legacy_engine_removed` 快速失败）。自定义 `--dsh-cordis` 补丁需要显式使用原生
+`--dsh-operation-module`；普通 OAR DSH Turn 在启动前会以
+`dsh_cordis_requires_operation_module` 拒绝自定义补丁。OAR 预览时运行时可用性为未知，
+打开会话时由 OAR 核对所选的可执行文件，在实际启动时注入并核对每次 Messages 请求的输出上限，
+若运行时未生效则在发送模型请求前以 `oar_dsh_output_token_limit_unsupported` 拒绝。
+如果运行时不可用，请恢复运行时或修正路径，然后发起新的 Turn。
+
+Restricted OAR Codex and Claude sessions reject raw launch arguments that
+replace the selected permission or tool boundary. Codex resume/fork also
+requires native sandbox readback within that boundary; a wider or unconfirmed
+persisted policy requires a new session.
+
+受限 OAR Codex 和 Claude 会话拒绝通过原始启动参数覆盖权限或工具范围。Codex
+恢复或分叉会话时，还会核对原生沙箱读回；持久权限超出请求范围或无法确认时，须新建会话。
+
+An OAR host that issues a canonical write grant must bind the Goal's SQLite
+authority directory and the actor's registration from the Goal registry to that
+turn. `loopx_turn_grant_status.allow_write` reports whether the grant meets
+these requirements. LoopX managed-operation sessions use the approval-bound
+`loopx_operation` callback and report canonical write access as disabled,
+including in a writable workspace.
+
+OAR 宿主签发控制面写入授权时，须为当前 Turn 绑定 Goal 的 SQLite 权威目录，
+并从 Goal 注册表确认执行者已登记。`loopx_turn_grant_status.allow_write`
+反映授权是否满足这些条件。LoopX 托管操作通过受审批约束的 `loopx_operation`
+回调执行，在可写工作区中也保持控制面直接写入关闭。
+
+For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
+runtime probe. Output limits outside 1–32,768 tokens fail with
+`invalid_output_token_limit`. A valid limit still requires a transport that
+can apply it to each Messages request. The pinned OAR DSH bridge lacks this
+control. New and confirmed operations return `oar_dsh_output_token_limit_unsupported`
+before opening the model session. Existing proposals keep their original binding.
+
+DSH 的 OAR 操作入口读回 `owned_oar_mcp`，运行时探测值为 `null`。每次请求的
+输出上限超出 1 至 32,768 时返回 `invalid_output_token_limit`。当前 OAR DSH
+桥接层无法将合法上限传给模型服务，因此首次执行和确认后唤醒均在打开会话前返回
+`oar_dsh_output_token_limit_unsupported`。已有提案保留原绑定。
+
 ### Inspect accepted evidence and return
 
 Enabled MCP exposes `inspect_execution_binding`; newly enrolled Goal Chat tools
@@ -1410,17 +1462,19 @@ Inspect the original execution and canonical lease before recovery. These
 observations do not extend deadlines, grant authority, or change stop settlement.
 Successful and ordinary unleased Host results retain their existing shape.
 After the Host returns, periodic renewal stops but final execution readback
-remains bounded by the latest proved lease expiry. An in-flight renewal that
-finishes with fresh canonical proof advances that deadline; a committed renewal
-whose proof is unavailable does not.
+remains bounded by the latest proved lease expiry. The supervisor carries
+elapsed monotonic time across wall-clock corrections. Re-reading the same
+version can only retain or shorten its deadline. A newer proof can extend
+the deadline when it arrives within the previously proved window.
 
 受管委派错误通过 `lease:<boundary>/<reason>` 保留首个类型化租约失败原因，
 区分启动前证明失败、续期拒绝和已证明期限到达。仅有 Host 的 `cancelled`
 结果不代表用户请求停止，也不证明租约已释放；恢复前需读回原执行与 canonical
 租约。这些诊断不延长期限、不授予权限，也不改变停止结算条件；成功执行与普通
 无租约 Host 的结果结构保持不变。Host 返回后不再安排周期续期，但最终执行读回
-仍受最新已证明的租约期限约束；进行中的续期取得新鲜 canonical 证明后更新该期限，
-仅有续期提交而没有及时取得证明不能延长执行权限。
+仍受最新已证明的租约期限约束。监督进程跟踪单调时钟的已逝时间，系统时钟回拨
+时仍继续计时。再次读回同一版本只能保留或缩短截止时间。更高版本的证明必须在
+原截止时间之前到达，才可以延长执行期限。
 
 | Interruption | Behavior and recovery |
 | --- | --- |
@@ -1552,8 +1606,19 @@ official source `2fbf4359` plus explicit npm runtime
 `@deepseek-ai/dsh@0.2.1-alpha.3`; it is not a published Python runtime release.
 SDK/bundled runtime `0.1.5rc1` cannot resume across processes. Do not substitute
 `--dsh-runner`, a replacement home/session, or a changed provider endpoint.
+The explicit npm runtime uses the same Node executable for its frozen profile
+and SDK launch, honoring `LOOPX_NODE_BIN` or normal Node discovery.
+An absolute module path selects the native SDK for a new bounded operation.
+The `oar` selector identifies the original OAR transport. Existing OAR bindings
+retain their identity while bounded execution is unavailable.
+
+中文：新建受限操作时，使用绝对模块路径选择原生 SDK。已有 OAR 操作保留其会话和传输绑定，
+当前版本无法在该传输上恢复受限执行。
+
 The native module, SDK/runtime closure, effective profile, patch and endpoint
-hash are compared again before model input. Missing/corrupt history refuses.
+hash are compared again before model input. Both the initial DSH process and
+the process started after confirmation load the selected native module and apply
+the supplied Cordis patch. Missing/corrupt history refuses.
 
 `--operation-source-route-json '{"host_surface":"registered-surface","thread_id":"registered-thread"}'`
 selects an already registered return audience when required. The original
@@ -1567,7 +1632,9 @@ Ordinary DSH and legacy Codex paths retain their existing behavior.
 
 中文：DSH 候选通过正常 CLI 显式加载绝对路径原生模块，并把相同参数保留在原
 delegation binding。保持原 runtime/home/patch、provider、模型/深度、token
-预算及 endpoint；不能换 session 绕过恢复失败。缺失/损坏历史在模型输入前拒绝。
+预算及 endpoint。显式 npm runtime 会用同一个 Node 可执行文件计算指纹并启动 SDK，
+优先使用 `LOOPX_NODE_BIN`。不能换 session 绕过恢复失败。缺失/损坏历史在模型输入前拒绝。
+首次启动和确认后唤醒的 DSH 进程都会加载指定的原生模块，并应用传入的 Cordis 配置。
 配置可用不等于运行资格；夹具确认、派发、规范结果、原卡回传和真实交易分别验收。
 移除模块开关只关闭后续 Turn 的该 transport，不取消旧操作或解除未知结果；保留
 旧 pin 供回滚与原操作恢复，不改全局安装。

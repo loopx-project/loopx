@@ -55,6 +55,52 @@ def test_report_rejects_unbound_or_unknown_stride_version(trial, runner, profile
         export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
 
 
+def test_historical_stride_values_do_not_depend_on_the_live_schema(trial, monkeypatch):
+    from benchmark.edgebench import causal_attribution
+    from loopx.control_plane.work_items import stride_policy_codec
+
+    # Even if the live enum later drops "off", archived reports stay readable.
+    monkeypatch.setattr(stride_policy_codec, "stride_strategy_options",
+                        lambda: (stride_policy_codec.LIVE_STRIDE_STRATEGY,))
+    assert causal_attribution.historical_stride_strategy_options() == (
+        None, "off", "evidence_conditioned_v1")
+    runs, selection, output, task = trial
+    task = runs / "run" / "case"
+    for name in ("runtime-receipt", "worker-profile"):
+        path = task / (name + ".json")
+        value = json.loads(path.read_text())
+        value["stride_strategy"] = "off"
+        value["worker" if name == "runtime-receipt" else "profile"] = "heartbeat-resume"
+        write(path, value)
+    export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+    config = json.loads((output / "settings/run.json").read_text())
+    assert config["runner"]["stride_strategy"] == config["worker_profile"]["stride_strategy"] == "off"
+
+
+def test_report_rejects_explicit_null_stride_strategy(trial):
+    runs, selection, output, task = trial
+    task = runs / "run" / "case"
+    for name in ("runtime-receipt", "worker-profile"):
+        path = task / (name + ".json")
+        value = json.loads(path.read_text())
+        value["stride_strategy"] = None
+        write(path, value)
+    with pytest.raises(ValueError, match="stride_strategy"):
+        export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+
+
+def test_causal_attribution_validates_historical_arm_stride_values():
+    from benchmark.edgebench.causal_attribution import ArmPerformance
+
+    common = dict(arm_id="a", profile="heartbeat-resume", feedback_mode="native", evaluator="e",
+                  best_score=1.0, last_score=1.0, runtime_minutes=1.0,
+                  agent_evaluations=1, auto_evaluations=0)
+    for value in (None, "off", "evidence_conditioned_v1"):
+        assert ArmPerformance(**common, stride_strategy=value).stride_strategy == value
+    with pytest.raises(ValueError, match="stride_strategy"):
+        ArmPerformance(**common, stride_strategy="future_policy")
+
+
 @pytest.fixture
 def trial(tmp_path):
     row = dict(
@@ -704,3 +750,192 @@ def test_turn_report_requires_the_same_validator_argv(trial, profile_digest):
     else:
         with pytest.raises(ValueError, match="validator argv"):
             export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+
+
+@pytest.mark.parametrize(
+    "receipt_digest,profile_digest,expected_valid",
+    [
+        (None, None, True),
+        ("d" * 64, "d" * 64, True),
+        ("d" * 64, None, False),
+        (None, "d" * 64, False),
+        ("d" * 64, "e" * 64, False),
+        ("not-a-sha256", "not-a-sha256", False),
+    ],
+)
+def test_report_validates_and_preserves_semantic_unit_fold_digest(
+    trial, receipt_digest, profile_digest, expected_valid
+):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+    for name, role_key, fold_digest in (
+        ("runtime-receipt", "worker", receipt_digest),
+        ("worker-profile", "profile", profile_digest),
+    ):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record[role_key] = "turn-resume"
+        record["validation_argv_sha256"] = "a" * 64
+        if fold_digest is not None:
+            record["semantic_unit_fold_sha256"] = fold_digest
+        write(path, record)
+    if not expected_valid:
+        with pytest.raises(ValueError, match="semantic_unit_fold_sha256|Semantic unit fold digest"):
+            export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+        assert not output.exists()
+        return
+
+    export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    config = json.loads((output / "settings/run.json").read_text())
+    for field in ("runner", "worker_profile"):
+        if receipt_digest is None:
+            assert "semantic_unit_fold_sha256" not in config[field]
+        else:
+            assert config[field]["semantic_unit_fold_sha256"] == receipt_digest
+
+    if receipt_digest is not None:
+        settings_path = output / "settings/run.json"
+        tampered = json.loads(settings_path.read_text())
+        tampered["worker_profile"]["semantic_unit_fold_sha256"] = "f" * 64
+        write(settings_path, tampered)
+        reseal(output, "settings/run.json")
+        with pytest.raises(ValueError, match="Semantic unit fold digest"):
+            verify(output)
+
+
+def test_report_rejects_semantic_unit_fold_digest_on_non_turn_worker(trial):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+
+    # Historical/unconfigured single worker without semantic_unit_fold_sha256 succeeds.
+    export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    assert "semantic_unit_fold_sha256" not in json.loads((output / "settings/run.json").read_text())["runner"]
+
+    # Tampering settings/run.json to inject matching fold digests onto single + resealing fails --verify.
+    settings_path = output / "settings/run.json"
+    tampered = json.loads(settings_path.read_text())
+    tampered["runner"]["semantic_unit_fold_sha256"] = "d" * 64
+    tampered["worker_profile"]["semantic_unit_fold_sha256"] = "d" * 64
+    write(settings_path, tampered)
+    reseal(output, "settings/run.json")
+    with pytest.raises(ValueError, match="non-turn-resume"):
+        verify(output)
+    cli_verify = subprocess.run(
+        [sys.executable, "-m", "benchmark.edgebench.export_report", "--verify", str(output)],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_verify.returncode != 0
+    assert "non-turn-resume" in cli_verify.stderr
+
+    # Exporting a single worker with matching fold digests on receipt & profile also rejects upfront.
+    for name in ("runtime-receipt", "worker-profile"):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record["semantic_unit_fold_sha256"] = "d" * 64
+        write(path, record)
+    bad_output = output.parent / "out-single-with-fold"
+    with pytest.raises(ValueError, match="non-turn-resume"):
+        export(runs, selection, bad_output, observed_at="2026-12-01T00:00:00+00:00")
+    assert not bad_output.exists()
+
+
+@pytest.mark.parametrize(
+    "runner_value,profile_value",
+    [
+        (None, "OMIT"),
+        ("OMIT", None),
+        (None, None),
+    ],
+)
+def test_report_rejects_explicit_null_semantic_unit_fold_digest_in_export_and_verify(
+    trial, runner_value, profile_value
+):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+    for name, role_key in (("runtime-receipt", "worker"), ("worker-profile", "profile")):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record[role_key] = "turn-resume"
+        record["validation_argv_sha256"] = "a" * 64
+        write(path, record)
+
+    # 1. Valid baseline turn-resume export without fold digest succeeds; resealing explicit null fails --verify.
+    export(runs, selection, output, observed_at="2026-12-01T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    settings_path = output / "settings/run.json"
+    tampered = json.loads(settings_path.read_text())
+    if runner_value != "OMIT":
+        tampered["runner"]["semantic_unit_fold_sha256"] = runner_value
+    if profile_value != "OMIT":
+        tampered["worker_profile"]["semantic_unit_fold_sha256"] = profile_value
+    write(settings_path, tampered)
+    reseal(output, "settings/run.json")
+    with pytest.raises(ValueError, match="semantic_unit_fold_sha256|Semantic unit fold digest"):
+        verify(output)
+    cli_verify = subprocess.run(
+        [sys.executable, "-m", "benchmark.edgebench.export_report", "--verify", str(output)],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_verify.returncode != 0
+    assert "semantic_unit_fold_sha256" in cli_verify.stderr or "Semantic unit fold digest" in cli_verify.stderr
+
+    # 2. Exporting turn-resume with explicit null on one or both sides rejects upfront.
+    for name, val in (("runtime-receipt", runner_value), ("worker-profile", profile_value)):
+        if val == "OMIT":
+            continue
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record["semantic_unit_fold_sha256"] = val
+        write(path, record)
+    bad_output = output.parent / "out-explicit-null-fold"
+    with pytest.raises(ValueError, match="semantic_unit_fold_sha256|Semantic unit fold digest"):
+        export(runs, selection, bad_output, observed_at="2026-12-01T00:00:00+00:00")
+    assert not bad_output.exists()
+
+
+def test_report_preserves_and_validates_context_strategy_mode_in_export_and_verify(trial):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+    for name, role_key in (("runtime-receipt", "worker"), ("worker-profile", "profile")):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record[role_key] = "turn-resume"
+        record["validation_argv_sha256"] = "b" * 64
+        record["context_strategy_mode"] = "auto"
+        write(path, record)
+
+    export(runs, selection, output, observed_at="2026-12-03T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    settings = json.loads((output / "settings/run.json").read_text())
+    assert settings["runner"]["context_strategy_mode"] == "auto"
+    assert settings["worker_profile"]["context_strategy_mode"] == "auto"
+
+    # Tampering settings to mismatch, explicit "off", null, or non-turn-resume fails verify().
+    for bad_runner, bad_profile, bad_worker in (
+        ("auto", None, "turn-resume"),
+        ("off", "off", "turn-resume"),
+        ("bogus", "bogus", "turn-resume"),
+        ("auto", "auto", "heartbeat-resume"),
+    ):
+        tampered = copy.deepcopy(settings)
+        tampered["runner"]["worker"] = bad_worker
+        tampered["worker_profile"]["profile"] = bad_worker
+        if bad_worker != "turn-resume":
+            tampered["runner"].pop("validation_argv_sha256", None)
+            tampered["worker_profile"].pop("validation_argv_sha256", None)
+        if bad_runner is None:
+            tampered["runner"].pop("context_strategy_mode", None)
+        else:
+            tampered["runner"]["context_strategy_mode"] = bad_runner
+        if bad_profile is None:
+            tampered["worker_profile"].pop("context_strategy_mode", None)
+        else:
+            tampered["worker_profile"]["context_strategy_mode"] = bad_profile
+        write(output / "settings/run.json", tampered)
+        reseal(output, "settings/run.json")
+        with pytest.raises(ValueError, match="context_strategy_mode|Context strategy mode"):
+            verify(output)

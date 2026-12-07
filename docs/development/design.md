@@ -63,6 +63,22 @@ maximum minimalism. Decorative density, raw protocol fields, duplicated status,
 and a button for every available capability do not earn attention by existing.
 Judge the whole viewport, including information repeated across components.
 
+**Simple, generous, present only when needed / 简单大方，按需出现。**
+Default surfaces stay calm and uncluttered: when a control, management panel,
+list, badge, or secondary capability is not needed in the current context, the
+user should not see it at all. When it is needed — because the current work has
+an active context, something genuinely waits on the owner, or the owner opens
+its standing entry (such as the shared top-right overview panel on both regular
+and steward conversations) — it appears naturally in place and recedes once
+handled. Never keep low-frequency management chrome, empty placeholders, or
+duplicated entry points permanently pinned on the first screen just to prove a
+feature exists.
+
+界面追求简单大方：正常情况下、不需要某个能力或管理面时，用户就应该完全看不到它；
+真正需要时（当前对话具备对应上下文、有待拍板事项、或用户打开统一入口，例如普通
+对话与管家对话共用的右上角结果面板），它才自然出现，处理完后重新退回安静。不为了
+证明功能存在而把低频列表、重复入口或重提示条常驻在首屏和聊天流里。
+
 Before implementation, inventory the visible elements and their value. Keep
 conversation, results, and decisions prominent; consolidate routine activity;
 offer one-step access to relevant controls and details without a chain of pages.
@@ -103,7 +119,7 @@ Owner-facing state follows four rules:
   another's observed activity. Distinguish a recent ended turn from execution.
   Show missing coverage neutrally beside the Goal state, with each affected
   Agent, host and read failure available through the shared contextual help.
-  A cadence miss is an older observation, not proof of a stopped worker.
+  A cadence miss is an older observation.
 - **Group by responsibility.** Collaboration surfaces place work under the
   member, Agent or owner responsible for it, so one glance shows who is doing
   what and who is blocked. Work with no resolvable owner goes into an explicit
@@ -299,10 +315,9 @@ model or rewrite a saved result. Record remaining content failures in the
 existing task and review.
 
 译文验收须对照原文及引用语境，核对数量所指、否定和不确定性。字段齐全、原始标记
-未变，不代表含义已经清楚。有来源支持的数量用界面语言正文说清，不能只留下括号内
+未变。有来源支持的数量用界面语言正文说清，不能只留下括号内
 的连写英文；准确原词仍可查，含义不明的计数、单位和标识不猜测。修订沿版本化分析
 处理，评审不自动重跑模型或覆盖已存结果；剩余正文问题记入原任务和评审。
-
 
 刷新和前进后退保留视图、时间分组与证据焦点；标签之间保留阅读位置。选择状态按
 Goal 和来源隔离。研究中从侧栏切换 Goal 仍停留在研究页，读取新 Goal 自身证据；
@@ -584,9 +599,7 @@ keys do not define tokens. PostCSS and its declared value parser distinguish
 stylesheet declarations and variable functions from quoted examples, comments
 and other declaration values. Parse errors fail the check.
 
-This is a syntactic inventory: it does not prove runtime reachability, resolve
-object spreads or aliases, or model CSS inheritance and selector scope. Tokens
-that are genuinely optional may keep a fallback (`var(--pw-surface, #fff)`).
+Tokens that are genuinely optional may keep a fallback (`var(--pw-surface, #fff)`).
 
 ### Type Scale
 
@@ -923,7 +936,6 @@ For feature development, carry one user task through the
 [task-first delivery workflow](frontend-delivery.md#task-first-delivery--从用户任务开始).
 A visually consistent composition must also eliminate unnecessary re-entry and
 confirmation, identify the affected target, and show truthful state after action.
-
 
 For UI implementation, migration, or reproduction:
 

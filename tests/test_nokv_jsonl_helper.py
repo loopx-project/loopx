@@ -502,6 +502,25 @@ def test_static_route_requires_positive_generation_and_epoch_before_sdk_call(
     assert static_calls == []
 
 
+def _etcd_client_config():
+    return {
+        "root_id": "a" * 32,
+        "routing": {
+            "kind": "etcd",
+            "endpoints": ["http://unused.invalid"],
+            "key_prefix": "/nokv/control",
+            "lease_ttl_seconds": 10,
+        },
+        "object_store": {"kind": "memory"},
+    }
+
+
+def _in_memory_etcd_client():
+    return build_client(
+        _etcd_client_config()
+    )
+
+
 def test_client_constructor_value_error_is_typed_as_admission_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -524,18 +543,7 @@ def test_client_constructor_value_error_is_typed_as_admission_unavailable(
     monkeypatch.setitem(sys.modules, "nokv", module)
 
     with pytest.raises(ClientAdmissionUnavailable) as raised:
-        build_client(
-            {
-                "root_id": "a" * 32,
-                "routing": {
-                    "kind": "etcd",
-                    "endpoints": ["http://unused.invalid"],
-                    "key_prefix": "/nokv/control",
-                    "lease_ttl_seconds": 10,
-                },
-                "object_store": {"kind": "memory"},
-            }
-        )
+        _in_memory_etcd_client()
     assert "endpoint" not in str(raised.value)
 
 
@@ -571,16 +579,7 @@ def test_unknown_config_keys_fail_before_any_sdk_object_is_constructed(
         RoutingConfig=RoutingConfig,
     )
     monkeypatch.setitem(sys.modules, "nokv", module)
-    config = {
-        "root_id": "a" * 32,
-        "routing": {
-            "kind": "etcd",
-            "endpoints": ["http://unused.invalid"],
-            "key_prefix": "/nokv/control",
-            "lease_ttl_seconds": 10,
-        },
-        "object_store": {"kind": "memory"},
-    }
+    config = _etcd_client_config()
     secret_marker = "must-not-appear"
     if unknown_location == "top":
         config["routing_typo"] = secret_marker
@@ -623,18 +622,7 @@ def test_sdk_version_or_api_mismatch_fails_before_provider_construction(
     monkeypatch.setitem(sys.modules, "nokv", module)
 
     with pytest.raises(RequestError) as raised:
-        build_client(
-            {
-                "root_id": "a" * 32,
-                "routing": {
-                    "kind": "etcd",
-                    "endpoints": ["http://unused.invalid"],
-                    "key_prefix": "/nokv/control",
-                    "lease_ttl_seconds": 10,
-                },
-                "object_store": {"kind": "memory"},
-            }
-        )
+        _in_memory_etcd_client()
 
     assert construction_calls == []
     assert "incompatible-version" not in str(raised.value)
@@ -689,18 +677,7 @@ def test_sdk_without_a_typed_publication_fence_is_refused_at_admission(
     monkeypatch.setitem(sys.modules, "nokv", module)
 
     with pytest.raises(SdkCapabilityMismatch) as raised:
-        build_client(
-            {
-                "root_id": "a" * 32,
-                "routing": {
-                    "kind": "etcd",
-                    "endpoints": ["http://unused.invalid"],
-                    "key_prefix": "/nokv/control",
-                    "lease_ttl_seconds": 10,
-                },
-                "object_store": {"kind": "memory"},
-            }
-        )
+        _in_memory_etcd_client()
 
     assert "expected_workspace_incarnation_id" in str(raised.value)
     assert "unused.invalid" not in str(raised.value)
@@ -740,16 +717,7 @@ def test_open_handshake_reports_the_qualified_sdk_contract(
             {
                 "request_id": "open-a",
                 "operation": "open",
-                "config": {
-                    "root_id": "a" * 32,
-                    "routing": {
-                        "kind": "etcd",
-                        "endpoints": ["http://unused.invalid"],
-                        "key_prefix": "/nokv/control",
-                        "lease_ttl_seconds": 10,
-                    },
-                    "object_store": {"kind": "memory"},
-                },
+                "config": _etcd_client_config(),
             }
         )
         + "\n"

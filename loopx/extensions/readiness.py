@@ -104,6 +104,9 @@ def extension_runtime(manifest: Mapping[str, Any]) -> Mapping[str, Any]:
     runtime = manifest.get("runtime")
     if not isinstance(runtime, Mapping):
         raise ValueError("extension manifest does not declare an executable runtime")
+    # Older manifests accepted true as one second; preserve stored snapshots and revisions.
+    if runtime.get("timeout_seconds") is True:
+        return {**runtime, "timeout_seconds": 1}
     return runtime
 
 
@@ -427,7 +430,7 @@ def extension_doctor(
             else None
         ),
         # Observation, never admission evidence: failed probes revoke only this
-        # exact artifact, not another independently verified local runtime.
+        # exact artifact.
         "probed_entrypoint_identity": (
             identity_before.identity if identity_before is not None else None
         ),

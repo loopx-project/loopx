@@ -1,0 +1,442 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { AgyAdapter, cloneAgySession } from '../src/adapters/agy.js';
+import { HttpError } from '../src/errors.js';
+import { sessionStoreKey, type TurnHooks } from '../src/adapters/types.js';
+import type { EmittedEvent } from '../src/events.js';
+const fixture = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
+
+test('agy model lookup distinguishes a missing CLI and recovers when the binary appears', { skip: process.platform === 'win32' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-missing-cli-'));
+  try {
+    const bin = join(root, 'agy');
+    const adapter = new AgyAdapter([bin, fixture]);
+    assert.equal(await adapter.available(), false);
+    assert.deepEqual(adapter.capabilities.cliInstall, { name: 'agy', configuredExecutable: bin });
+    await assert.rejects(adapter.models(),
+      error => error instanceof HttpError && error.status === 409 && error.details?.code === 'agent_cli_missing');
+    symlinkSync(process.execPath, bin, 'file');
+    assert.equal(await adapter.available(), true);
+    assert.ok((await adapter.models(true)).some(model => model.id === 'fast'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('agy ACP: settings and compact stay in one process, queries do not enter the conversation, old IDs resume', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-acp-'));
+  const log = join(cwd, 'rpc.jsonl');
+  const adapter = new AgyAdapter([process.execPath, fixture], { FAKE_AGY_RPC_LOG: log });
+  const events: EmittedEvent[] = [];
+  let approvals = 0;
+  const hooks: TurnHooks = { emit: e => events.push(e), requestApproval: async () => { approvals++; return { optionId: 'allow' }; } };
+  const s = await adapter.start({ cwd, resumeId: 'old-conversation', model: 'fast', effort: 'low' });
+  const prompt = (text: string) => s.prompt({ text, images: [] }, hooks);
+  try {
+    assert.equal(adapter.capabilities.compact, true);
+    await prompt('hello');
+    await s.setModel!('big-thinking');
+    await s.setEffort!('high');
+    await s.setPermissionMode!('ask');
+    await prompt('run a command');
+    assert.equal(approvals, 1);
+    await s.setPermissionMode!('full_access');
+    await prompt('run a command');
+    assert.equal(approvals, 1, 'full access grants the offered allow option without asking again');
+    await s.setWorkMode!('plan');
+    await prompt('plan-draft');
+    assert.ok(events.some(e => e.type === 'plan.completed'));
+    await s.setWorkMode!('execute');
+    await prompt('/usage');
+    events.length = 0;
+    await prompt('/compact');
+    const compact = events.filter(e => e.type !== 'turn.phase');
+    assert.deepEqual(compact.map(e => e.type), ['tool.start', 'usage.updated', 'tool.end']);
+    assert.equal(compact[2].data.status, 'completed');
+    assert.equal(compact[1].data.used, 250);
+    events.length = 0;
+    await prompt('usage-drop');
+    assert.ok(!events.some(e => e.type === 'context.compaction'), 'a decline is not an automatic compaction signal');
+    events.length = 0;
+    assert.equal((await prompt('/compact fail')).stopReason, 'error');
+    assert.equal(events.at(-1)?.data.status, 'failed');
+    events.length = 0;
+    const pending = prompt('/compact slow');
+    await s.waitForSubmission!();
+    await s.cancel();
+    assert.equal((await pending).stopReason, 'cancelled');
+    assert.equal(events.at(-1)?.data.status, 'failed');
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(new Set(calls.map(c => c.pid)).size, 1);
+    assert.ok(calls.some(c => c.method === 'session/resume' && c.params.sessionId === 'old-conversation'));
+    assert.ok(!calls.some(c => c.method === 'session/new'));
+    assert.ok(!calls.some(c => c.method === 'session/prompt' && c.params.prompt.some((p: any) => p.text === '/usage')));
+    assert.deepEqual(calls.filter(c => c.method === 'session/set_config_option').map(c => [c.params.configId, c.params.value]),
+      [['model', 'fast'], ['thought_level', 'low'], ['model', 'big-thinking'], ['thought_level', 'high']]);
+  } finally { await s.close(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('agy ACP: autonomous background turns without cost settle once quiet, but never while a tool is running', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-bg-'));
+  const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS: '60' });
+  const events: EmittedEvent[] = [];
+  const bgEvents: EmittedEvent[] = [];
+  const started: string[] = [];
+  const finished: Array<{ id: string; stopReason: string }> = [];
+  const hooks: TurnHooks = { emit: e => events.push(e), requestApproval: async () => ({ optionId: 'allow' }) };
+  const waitFor = async (check: () => boolean, timeout = 3000) => {
+    const end = Date.now() + timeout;
+    while (!check()) {
+      if (Date.now() > end) throw new Error('timed out waiting for background turn');
+      await new Promise(r => setTimeout(r, 15));
+    }
+  };
+  const s = await adapter.start({ cwd });
+  s.setSessionHooks?.({
+    turnStarted: (id) => {
+      started.push(id);
+      return { emit: e => bgEvents.push(e), requestApproval: async () => ({ optionId: 'allow' }) };
+    },
+    turnFinished: (id, result) => { finished.push({ id, stopReason: result.stopReason }); },
+  });
+  try {
+    const r1 = await s.prompt({ text: 'background-notice', images: [] }, hooks);
+    assert.equal(r1.stopReason, 'end_turn');
+    await waitFor(() => finished.length === 1);
+    assert.equal(started.length, 1);
+    assert.equal(finished[0].stopReason, 'end_turn');
+    assert.ok(bgEvents.some(e => e.type === 'message.delta' && String(e.data.text).includes('quota reached')));
+
+    bgEvents.length = 0;
+    const r2 = await s.prompt({ text: 'background-tool', images: [] }, hooks);
+    assert.equal(r2.stopReason, 'end_turn');
+    await waitFor(() => bgEvents.some(e => e.type === 'tool.start'));
+    await new Promise(r => setTimeout(r, 85));
+    assert.equal(finished.length, 1, 'must not finish while background tool is still in_progress');
+    await waitFor(() => finished.length === 2);
+    assert.equal(finished[1].stopReason, 'end_turn');
+    assert.ok(bgEvents.some(e => e.type === 'tool.end' && e.data.status === 'completed'));
+    assert.ok(bgEvents.some(e => e.type === 'message.delta' && e.data.text === 'background work done'));
+  } finally {
+    await s.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('agy fork: clones SQLite DB (WAL + protobuf BLOB UUIDs), brain and annotations, and rejects per-turn fork', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-fork-'));
+  const agyHome = join(root, 'agy-home');
+  const srcId = '11111111-2222-4333-8444-555555555555';
+  const srcTraj = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  try {
+    mkdirSync(join(agyHome, 'conversations'), { recursive: true });
+    mkdirSync(join(agyHome, 'brain', srcId, 'scratch'), { recursive: true });
+    mkdirSync(join(agyHome, 'annotations'), { recursive: true });
+    writeFileSync(join(agyHome, 'brain', srcId, 'scratch', 'note.txt'), 'kept');
+    writeFileSync(join(agyHome, 'annotations', `${srcId}.pbtxt`), 'title:"Original"\n');
+
+    const srcDbPath = join(agyHome, 'conversations', `${srcId}.db`);
+    const db = new DatabaseSync(srcDbPath);
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER)');
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB, step_payload BLOB)');
+    db.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)').run(srcTraj, srcId);
+    const metaBlob = Buffer.concat([Buffer.from([0x0a, 0x24]), Buffer.from(srcId, 'utf8'), Buffer.from([0x12, 0x24]), Buffer.from(srcTraj, 'utf8')]);
+    const payloadBlob = Buffer.from(`prefix-${srcId}-mid-${srcTraj}-suffix`, 'utf8');
+    db.prepare('INSERT INTO steps VALUES (0, ?, ?)').run(metaBlob, payloadBlob);
+    const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_AGY_HOME: agyHome });
+    assert.equal(adapter.capabilities.fork, true);
+    assert.equal(adapter.capabilities.forkInto, true);
+    assert.equal(adapter.capabilities.forkAt, false);
+
+    const copyId = await adapter.forkSession(srcId, root);
+    db.close();
+    assert.notEqual(copyId, srcId);
+    assert.match(copyId, /^[0-9a-f-]{36}$/i);
+    assert.equal(readFileSync(join(agyHome, 'brain', copyId, 'scratch', 'note.txt'), 'utf8'), 'kept');
+    assert.equal(readFileSync(join(agyHome, 'annotations', `${copyId}.pbtxt`), 'utf8'), 'title:"Original"\n');
+
+    const copyDb = new DatabaseSync(join(agyHome, 'conversations', `${copyId}.db`), { readOnly: true });
+    try {
+      const meta = copyDb.prepare('SELECT trajectory_id, cascade_id FROM trajectory_meta').get() as { trajectory_id: string; cascade_id: string };
+      assert.equal(meta.cascade_id, copyId);
+      assert.notEqual(meta.trajectory_id, srcTraj);
+      assert.match(meta.trajectory_id, /^[0-9a-f-]{36}$/i);
+      const step = copyDb.prepare('SELECT metadata, step_payload FROM steps WHERE idx = 0').get() as { metadata: Uint8Array; step_payload: Uint8Array };
+      const copyMetaBuf = Buffer.from(step.metadata);
+      assert.equal(copyMetaBuf.length, metaBlob.length);
+      assert.ok(copyMetaBuf.includes(Buffer.from(copyId, 'utf8')));
+      assert.ok(copyMetaBuf.includes(Buffer.from(meta.trajectory_id, 'utf8')));
+      assert.ok(!copyMetaBuf.includes(Buffer.from(srcId, 'utf8')));
+      assert.equal(Buffer.from(step.step_payload).toString('utf8'), `prefix-${copyId}-mid-${meta.trajectory_id}-suffix`);
+    } finally { copyDb.close(); }
+
+    await assert.rejects(adapter.forkSession(srcId, root, 'some-turn'), /only copy a whole conversation/);
+    await assert.rejects(cloneAgySession(agyHome, 'missing-session', 'target-session'), /was not found/);
+    assert.equal(existsSync(join(agyHome, 'conversations', 'target-session.db')), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('agy models() deduplicates concurrent calls and serves expired cache immediately (stale-while-revalidate)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-swr-'));
+  const script = join(dir, 'slow-agy.mjs');
+  const countFile = join(dir, 'calls.txt');
+  writeFileSync(script, [
+    "import { appendFileSync } from 'node:fs';",
+    `appendFileSync(${JSON.stringify(countFile)}, 'x\\n');`,
+    "setTimeout(() => { process.stdout.write('gemini-2.5-pro\\tGemini 2.5 Pro\\n'); }, 150);",
+  ].join('\n'));
+  try {
+    const adapter = new AgyAdapter([process.execPath, script]);
+    // Concurrent cold calls share a single subprocess.
+    const [a, b] = await Promise.all([adapter.models(), adapter.models()]);
+    assert.equal(a.length, 1);
+    assert.equal(b.length, 1);
+    assert.equal(readFileSync(countFile, 'utf8').trim().split('\n').length, 1);
+
+    // Expire the cache timestamp and verify the next call returns immediately without waiting 150ms.
+    (adapter as unknown as { modelCache: { at: number; models: unknown[] } }).modelCache.at = 0;
+    const t0 = Date.now();
+    const stale = await adapter.models();
+    const elapsed = Date.now() - t0;
+    assert.equal(stale.length, 1);
+    assert.ok(elapsed < 80, `expired cache should return immediately, took ${elapsed}ms`);
+
+    // Background refresh eventually invokes the CLI a second time.
+    await new Promise(r => setTimeout(r, 260));
+    assert.equal(readFileSync(countFile, 'utf8').trim().split('\n').length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function seedSummaryDb(storeDir: string, rows: Array<{
+  id: string;
+  title?: string;
+  preview?: string;
+  steps?: number;
+  modified: string;
+  cwd: string;
+  parent?: string;
+  depth?: number;
+  killed?: number;
+}>) {
+  mkdirSync(storeDir, { recursive: true });
+  const db = new DatabaseSync(join(storeDir, 'conversation_summaries.db'));
+  try {
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time DATETIME NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        killed NUMERIC NOT NULL DEFAULT 0,
+        app_data_dir TEXT NOT NULL DEFAULT 'antigravity'
+      )
+    `);
+    const ins = db.prepare(`
+      INSERT INTO conversation_summaries
+        (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth, killed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of rows) {
+      const uris = r.cwd ? JSON.stringify([pathToFileURL(r.cwd).href]) : '[]';
+      ins.run(r.id, r.title ?? '', r.preview ?? '', r.steps ?? 3, r.modified, uris, r.parent ?? '', r.depth ?? 0, r.killed ?? 0);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+test('agy history & stores: lists CLI and Desktop App sessions, replays transcripts safely, and stages App sessions on resume/fork', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-hist-'));
+  const home = join(root, 'home');
+  const cliStore = join(home, '.gemini', 'antigravity-cli');
+  const appStore = join(home, '.gemini', 'antigravity');
+  const projA = join(root, 'proj-a');
+  const projB = join(root, 'proj-b');
+  mkdirSync(projA, { recursive: true });
+  mkdirSync(projB, { recursive: true });
+
+  const cliConv = '11111111-1111-4111-8111-111111111111';
+  const appConv = '22222222-2222-4222-8222-222222222222';
+  const sharedConv = '33333333-3333-4333-8333-333333333333';
+  const archivedConv = '44444444-4444-4444-8444-444444444444';
+  const childConv = '55555555-5555-4555-8555-555555555555';
+
+  try {
+    seedSummaryDb(cliStore, [
+      { id: cliConv, title: 'CLI original', modified: '2026-12-05 10:00:00+00:00', cwd: projA },
+      { id: sharedConv, title: 'Shared from CLI', modified: '2026-12-05 12:00:00+00:00', cwd: projA },
+      { id: archivedConv, title: 'Archived chat', modified: '2026-12-05 11:00:00+00:00', cwd: projA },
+      { id: childConv, title: 'Subagent scratch', modified: '2026-12-05 12:30:00+00:00', cwd: projA, parent: cliConv, depth: 1 },
+      { id: 'empty-conv', title: 'Empty', steps: 0, modified: '2026-12-05 12:40:00+00:00', cwd: projA },
+      { id: 'killed-conv', title: 'Killed', killed: 1, modified: '2026-12-05 12:45:00+00:00', cwd: projA },
+    ]);
+    mkdirSync(join(cliStore, 'annotations'), { recursive: true });
+    writeFileSync(join(cliStore, 'annotations', `${cliConv}.pbtxt`), 'title:"\\344\\270\\255\\346\\226\\207 CLI \\"Renamed\\""\n');
+    writeFileSync(join(cliStore, 'annotations', `${archivedConv}.pbtxt`), 'archived:true\n');
+
+    seedSummaryDb(appStore, [
+      { id: appConv, title: '', preview: 'App conversation preview', modified: '2026-12-05 13:00:00.500000+00:00', cwd: projB },
+      { id: sharedConv, title: 'Shared stale App copy', modified: '2026-12-05 09:00:00+00:00', cwd: projA },
+    ]);
+
+    // Seed App conversation DB + transcript (including safe uploaded image + blocked outside symlink + tools + checkpoint).
+    mkdirSync(join(appStore, 'conversations'), { recursive: true });
+    const appDb = new DatabaseSync(join(appStore, 'conversations', `${appConv}.db`));
+    appDb.exec('PRAGMA journal_mode = WAL');
+    appDb.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER)');
+    appDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB)');
+    const appTraj = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    appDb.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)').run(appTraj, appConv);
+    appDb.prepare('INSERT INTO steps VALUES (0, ?)').run(Buffer.from(`payload-${appConv}-${appTraj}`, 'utf8'));
+
+    const appBrain = join(appStore, 'brain', appConv);
+    mkdirSync(join(appBrain, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(appBrain, '.user_uploaded'), { recursive: true });
+    const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX2kAAAAASUVORK5CYII=', 'base64');
+    const safeImg = join(appBrain, '.user_uploaded', 'shot.png');
+    writeFileSync(safeImg, pngBytes);
+    const outsideSecret = join(root, 'outside-secret.png');
+    writeFileSync(outsideSecret, pngBytes);
+    const symlinkImg = join(appBrain, '.user_uploaded', 'escape.png');
+    symlinkSync(outsideSecret, symlinkImg);
+
+    const transcriptLines = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-05T13:00:00Z',
+        content: `<USER_REQUEST>\n支持一下 agy 的导入\n第二行\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-05T21:00:00+08:00.\n</ADDITIONAL_METADATA>`,
+        media: [
+          { mime_type: 'image/png', uri: safeImg },
+          { mime_type: 'image/png', uri: symlinkImg },
+          { mime_type: 'image/png', uri: outsideSecret },
+        ],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-05T13:00:01Z',
+        thinking: '先读取适配器目录与历史结构。',
+        tool_calls: [
+          { name: 'update_focus', args: { focus: 'Inspecting Agy adapter' } },
+          { name: 'update_steps', args: { steps: [{ title: '读取会话索引', status: 'in_progress' }] } },
+          { name: 'run_command', args: { CommandLine: 'echo ready', toolSummary: 'Verify env' } },
+          { name: 'read_file', args: { Path: '/missing.txt' } },
+        ],
+      },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created At: 2026-12-05T21:00:01+08:00\nOK' },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created At: 2026-12-05T21:00:01+08:00\nOK' },
+      {
+        step_index: 4,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created At: 2026-12-05T21:00:01+08:00\nCompleted At: 2026-12-05T21:00:02+08:00\nready\n',
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        error: { message: 'file does not exist' },
+      },
+      { step_index: 6, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', content: 'checkpoint summary' },
+      {
+        step_index: 7,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-05T13:00:05Z',
+        content: '已完成 Antigravity 会话导入支持。',
+      },
+    ];
+    writeFileSync(
+      join(appBrain, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      transcriptLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+    );
+    writeFileSync(join(appBrain, '.system_generated', 'logs', 'transcript.jsonl'), '{"step_index":0}\n');
+
+    const adapter = new AgyAdapter([process.execPath, fixture], { HOME: home });
+    assert.equal(adapter.capabilities.history, true);
+    assert.notEqual(
+      sessionStoreKey({ adapter: 'agy', env: { HOME: home } }),
+      sessionStoreKey({ adapter: 'agy', env: { LOOPX_WORKBENCH_AGY_HOME: cliStore } }),
+    );
+
+    const listed = await adapter.listSessions();
+    assert.deepEqual(listed.map((s) => [s.id, s.cwd, s.title]), [
+      [appConv, projB, 'App conversation preview'],
+      [sharedConv, projA, 'Shared from CLI'],
+      [cliConv, projA, '中文 CLI "Renamed"'],
+    ]);
+    assert.equal(listed[0]!.updatedAt, '2026-12-05T13:00:00.500Z');
+    assert.equal((await adapter.getSession(appConv))?.cwd, projB);
+    assert.equal(await adapter.getSession(childConv), null);
+
+    // Explicit LOOPX_WORKBENCH_AGY_HOME isolates strictly to that store and ignores ~/.gemini/antigravity.
+    const isolated = new AgyAdapter([process.execPath, fixture], { HOME: home, LOOPX_WORKBENCH_AGY_HOME: cliStore });
+    assert.deepEqual((await isolated.listSessions()).map((s) => s.id), [sharedConv, cliConv]);
+
+    const loc = await adapter.sessionLocation(appConv, projB);
+    assert.ok(loc.sessionPath?.endsWith('transcript.jsonl'));
+    const turns = await adapter.loadHistory(appConv, projB);
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0]!.text, '支持一下 agy 的导入\n第二行');
+    assert.equal(turns[0]!.images.length, 1, 'only regular in-brain media files are loaded');
+    assert.equal(turns[0]!.images[0]!.data, pngBytes.toString('base64'));
+    assert.deepEqual(turns[0]!.events.map((e) => e.type), [
+      'reasoning.delta',
+      'plan.updated',
+      'tool.start',
+      'tool.start',
+      'tool.end',
+      'tool.end',
+      'context.compaction',
+      'message.delta',
+    ]);
+    const toolEnds = turns[0]!.events.filter((e) => e.type === 'tool.end');
+    assert.equal(toolEnds[0]!.data.status, 'completed');
+    assert.equal(toolEnds[0]!.data.output, 'ready\n');
+    assert.equal(toolEnds[1]!.data.status, 'failed');
+    assert.equal(toolEnds[1]!.data.output, 'file does not exist');
+
+    // Forking an App-origin conversation writes the new cloned DB into ~/.gemini/antigravity-cli without touching App store.
+    const forkedId = await adapter.forkSession(appConv, projB);
+    assert.equal(existsSync(join(cliStore, 'conversations', `${forkedId}.db`)), true);
+    assert.equal(existsSync(join(appStore, 'conversations', `${forkedId}.db`)), false);
+
+    // Resuming an App-origin conversation stages its snapshot into ~/.gemini/antigravity-cli before ACP session/resume.
+    const rpcLog = join(root, 'resume-rpc.jsonl');
+    const resumable = new AgyAdapter([process.execPath, fixture], { HOME: home, FAKE_AGY_RPC_LOG: rpcLog });
+    const live = await resumable.start({ cwd: projB, resumeId: appConv });
+    try {
+      assert.equal(existsSync(join(cliStore, 'conversations', `${appConv}.db`)), true);
+      assert.equal(existsSync(join(cliStore, 'brain', appConv, '.user_uploaded', 'shot.png')), true);
+      const calls = readFileSync(rpcLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.ok(calls.some((c) => c.method === 'session/resume' && c.params.sessionId === appConv));
+    } finally {
+      await live.close();
+      appDb.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

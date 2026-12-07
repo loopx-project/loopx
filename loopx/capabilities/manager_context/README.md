@@ -44,6 +44,15 @@ and governed-delegation tool descriptions. Keep reader, language, corrections
 and result destination with the original work; do not maintain a second copy in
 a private manager configuration or an installed skill.
 The heartbeat hook's required Inbox read uses the same CLI entrypoint.
+It requests `read --attention-only`. An unfinished incoming request with a
+verified delivered partial answer for its current revision stays on the compact
+agenda, with its remaining work and the unfiltered read command. Requests
+without that proof, including queued or unreadable returns, still supply the
+full brief before work. Read a request's full current brief with `--request-id`
+before resuming it or returning an answer. The unfinished-delegation agenda is
+on the opening attention page. Incoming page cursors read the next requests
+and their current receipts. Restart without a cursor for a fresh agenda.
+Peer returns, native child results and operation handoffs use their usual readers.
 
 The rule calls for a useful outcome first, explained terms and comparisons with
 units and direction. Full evidence, negative results, unknown costs and remaining
@@ -112,7 +121,7 @@ request is not receiver adoption, and adoption is not a returned conclusion.
 Expand **View delegation details** for that recipient's brief and existing
 request controls. The desktop example keeps both recipients visible; the narrow
 example shows a selected brief with vertical scrolling. These are synthetic
-packaged-browser examples, not evidence of installed or real-model completion.
+packaged-browser examples.
 
 ![One request, two independent recipient cards](../../../docs/assets/personal-workspace/multi-recipient/conversation.png)
 
@@ -159,8 +168,7 @@ an audience-safe conclusion with the existing `manager-inbox report` path, in
 addition to its peer result. Launch submission, receiver conclusion, canonical
 acceptance and provider delivery remain separate evidence. The existing return
 service replies to the original conversation; it does not start another model
-thread. Plain inbox delivery leaves receiver activity unverified; it does not claim
-that execution has not started.
+thread. Plain inbox delivery leaves receiver activity unverified.
 The native postcondition entry retires only its exact operation-owned temporary
 host input before checking a clean delivery worktree; unrelated files and actual
 artifact changes still fail canonical validation. Validation recovery resumes the
@@ -220,6 +228,11 @@ so a separate Chat store cannot split it from the recipient policy and inbox.
 The exact execution catalog and handoff dispatch use that same resolved root;
 private Session/Turn files remain in the existing Chat store.
 Controllers predating that root retain the existing Chat-parent layout.
+Scheduled native Steward text results can complete in the original App
+conversation after the host verifies the saved message identity, Turn and body.
+That receipt records the App transcript delivery. An external provider attempt
+keeps its own verification, including an unavailable transport or a pending
+provider message locator.
 External on-demand context retries one invalidated local inventory snapshot when
 the exact Goal instances and current audience scope remain unchanged. This is
 a fresh read in the same Turn, without another model thread or request replay.
@@ -270,8 +283,7 @@ A correction updates the current brief without acknowledging earlier results.
 An older revision's undelivered return or unconsumed peer result remains in the
 agenda at its original `request_revision`, even after the current result is
 delivered and consumed. Resolved historical returns leave this compact view;
-the full Inbox/result reader retains their history. This does not certify that
-an earlier result satisfies the corrected request or authorize replaying work.
+the full Inbox/result reader retains their history.
 
 Each item names its request, receiving/source Agent where recorded, current
 revision, related Todo ids and the remaining receipt step. Counts are request
@@ -320,7 +332,7 @@ checks or requests. Custom scope resolvers keep their existing validation path.
 
 管家标题栏提供常驻委派入口，按接收方查看待跟进请求，并可展开当前交办内容、关联
 工作和原对话。同一来源的较早会话不会因重开会话而丢失；其它用户、来源、群聊和
-项目会话不混入。结论已回传与成果已验收不是同一事实，历史记录仍可回看。
+项目会话不混入。
 同一次读取中，相同 Goal 实例按至多一页大小复用持有中的生命周期锁；逐请求锁、
 来源与 Turn 读回、授权及 typed 回执检查保留，每批重新观察当前实例。关联 Core 工作
 在释放这些锁后读取，不跨请求或分页缓存授权；分页与搜索仍扫描有界历史。
@@ -376,7 +388,9 @@ output budget, the command returns a private, digest-checked reader for that
 exact Inbox result. Compare each page's digest with the opening and use its
 direct recovery command if the reference is unavailable. Read the captured
 bytes to EOF, then use the Inbox `--cursor` or `--operation-cursor` for the next
-Inbox page. A transport
+Inbox page. An attention read offers peer results on its opening page. Follow
+`peer_returns.next_cursor` in the same bound Turn for later results, and start
+a fresh attention read to discover new arrivals. A transport
 failure is not an empty Inbox. Reading the saved result does not record a
 second Inbox read, consume a return, or qualify context retention. Plain or JSON
 CLI reads retain the per-item fields, including the required read when context
@@ -389,7 +403,8 @@ delivery is explicitly off.
 12,000 字节工具输出预算时，命令给出绑定原 Inbox 结果摘要的私有 reader。逐页与开场
 摘要核对，引用不可用时使用直接恢复命令。先按字节偏移
 读到 EOF，再按 Inbox 的 `--cursor` 或 `--operation-cursor` 读后续请求；这两类分页
-不能混用。交付失败不表示 Inbox 为空。读回保存结果不会再次记 Inbox 读取回执、消费
+不能混用。注意力读在首个请求页提供同伴结果。同一绑定 Turn 中沿 `peer_returns.next_cursor`
+读取后续结果，重新发起注意力读可发现新到达的结果。交付失败不表示 Inbox 为空。读回保存结果不会再次记 Inbox 读取回执、消费
 返回结果或证明模型保留了上下文。普通或 JSON CLI 读保留逐条字段；显式关闭上下文
 交付时，必读命令仍使用 JSON 视图。
 
@@ -407,8 +422,7 @@ lists are `null`, distinct from a verified empty list. It never retries, advance
 a cursor or reports an empty Inbox to hide that ambiguity. Inspect those exact
 durable read/delivery receipts using the existing Inbox/status readers, recheck
 the original source and Goal lifetime, then recover the same page with its
-original arguments. An absent receipt does not prove the timed-out writer has
-stopped. This recovery grants no work replay, result consumption or quota spend.
+original arguments. This recovery grants no work replay, result consumption or quota spend.
 Python releases the initial Goal lifetime guard for provider enrichment.
 Core Todo and workspace inputs retain their actual IO adapters and provider
 fences. The Host reacquires the Goal guard before native finalization.
@@ -426,8 +440,7 @@ loopx --runtime-root <runtime-root> manager-inbox acknowledge --goal-id research
 ```
 
 Decisions are `adopt`, `defer`, `reject` or `no_change`. Read the original input
-and current Core state before deciding. An adoption receipt does not prove task
-completion. Later new evidence can generate a new decision through the ordinary
+and current Core state before deciding. Later new evidence can generate a new decision through the ordinary
 worker planning workflow; do not overwrite the original receipt. This feature
 adds no periodic automation, forced wakeup, Todo priority or protected-operation
 permission. Existing private inbox records are retained when delivery is revoked.
@@ -507,8 +520,7 @@ loopx manager-inbox configure-read-scope --channel-id manager.external.012345678
 Use the exact channel identity from the existing manager session. The first
 command is a read-only configuration preview; `--execute` is a trusted local
 operator action, never a manager-generated proposal. Grant only Goal summaries
-that may be visible to everyone in that audience. This does not authorize raw
-private files, trading, mutation, or context delegation. New registered Goals
+that may be visible to everyone in that audience. New registered Goals
 are not automatically added. Configure with no `--read-goal-id` to revoke the
 read scope. Existing installations without a grant retain their connection
 scope; removing the field restores that default. Private policy is stored under
@@ -526,7 +538,7 @@ question does not silently narrow to today and a wide window cannot grow the
 model context without a bound. Within the window each Goal's newest receipt keeps
 full `recorded_details` while older receipts are compacted to their recorded
 outcome, result class, probe kind and surface; receipts outside the window are
-outside coverage, not evidence of no progress. Accounting rows are excluded
+outside coverage. Accounting rows are excluded
 before the presentation cap. Completed Todo titles
 help explain recorded deliveries; archive coverage and omitted rows are explicit.
 Reported outcomes and evidence-bearing receipts remain distinct, and neither
@@ -559,7 +571,11 @@ model/effort environment overrides remain supported). It receives a compact
 authorized Goal directory, then uses
 `loopx_manager_read` to choose registered Agent, portfolio, current Todo and recent delivery reads.
 The packaged `loopx-manager` skill is installed in its dedicated workspace and
-included in its operating instructions. This reuses Core providers and the
+included in its operating instructions alongside the repository-maintained
+companion specifications (`templates/REPORTING.md` and `templates/FOLLOWTHROUGH.md`,
+plus `templates/SESSION_REPORTING.md` as the default single-Goal session report
+specification; local owner edits without managed markers are preserved across
+refreshes). This reuses Core providers and the
 existing manager-context delegation contract; it does not create another source
 of progress or expose a general shell.
 
@@ -570,14 +586,12 @@ sender-bound delegation targets. Owner-local steward conversations default to
 all local registered Goals; project conversations remain within their Goal;
 external audiences retain their exact Goal read grants. No new grants are made.
 Search is a case-insensitive text match on identity and declared responsibility;
-omit the query to browse when wording differs. Profiles are data, not instructions
-or proof of competence. Changed registry revisions must not be merged as a single
+omit the query to browse when wording differs. Profiles are data. Changed registry revisions must not be merged as a single
 snapshot across pages.
 
 Rows distinguish registration and declared responsibility from `context_delivery`
 (`allowed`, `not_granted`, `not_checked`, `goal_stopped`, `activation_unknown`).
-Execution readiness remains `not_checked`: registration does not prove a bound,
-online or capable executor. A missing delivery grant is a configuration gap,
+A missing delivery grant is a configuration gap,
 not a missing Agent; delivery still rechecks the existing authority. Stopped
 identities are available with `include_stopped=true` for historical questions.
 Unreadable/ambiguous inventory remains unknown, not an empty successful search.
@@ -589,8 +603,7 @@ owner's `outcome`, `candidate_count`, `address_shared` and `scope` for that Goal
 The page does not expose host addresses or read host stores; `view=agent_route`
 remains the exact-identity, current-observation path (which also reports
 `execution_identity` from the selected Codex rollout's latest recorded Turn
-when available, without reading mutable store preferences). A registration or binding
-does not prove presence, execution readiness or delivery authority.
+when available, without reading mutable store preferences).
 
 Repeated role names alone do not require an owner question. Resolve the subject,
 project, purpose and destination before matching a role alias or Agent id.
@@ -722,7 +735,6 @@ the registered sources for it (`inline_in_prompt`) and adds a
 - the declaration and the read use the same SSH configuration, so one packet
   cannot call a host unconfigured and read it in the same Turn.
 
-
 ## A delegation returns automatically
 
 The default interaction is one exchange: initial delivery receipt, receiving
@@ -751,6 +763,16 @@ Each call checks current registration and records reads only for returned reques
 ordered by request id; restart without a cursor to find new requests sorted
 before the last position. Peer results retain their separate consumption flow
 and are not paginated by this cursor. `status --offset/--limit` remains separate.
+
+Large Markdown Inbox responses open with a reference to a private capture.
+The generated native context configuration declares
+`LOOPX_CONTEXT_PAGE_OUTPUT_BYTES=64000` for tools that can retain that size.
+The Inbox uses that profile for both capture reader commands. The Markdown
+response and capture opening stay within 5,000 serialized bytes. Without the
+declaration, both reader commands use the same 5,000-byte limit. Follow the
+capture's byte cursors and verify coverage before
+using the Inbox cursor. If a reader output is truncated, reduce both page
+limits and recover the affected range of the same capture.
 
 After `acknowledge`, the request remains visible until the answer obligation is
 resolved. `pending.items` describes the current reply obligation: an ordinary
@@ -830,8 +852,7 @@ CLI and MCP inbox reads reuse the shared conversation answer guidance: report te
 verbatim to the requester's conversation, so answer the original request at a
 proportionate depth. Routine execution bookkeeping belongs in the existing
 evidence records; requested detail and material gaps remain in the answer.
-This is authoring guidance, not a summary service or a delivery-time rewrite,
-and does not certify the quality of a receiver's result.
+This is authoring guidance.
 
 For a legacy v1 request, `manager-inbox report --request-revision 1` is equivalent
 to omitting the revision. It publishes the receiver's original result without
@@ -935,6 +956,23 @@ sending, and never retargets a closed/replaced conversation. An offline transpor
 retries the persisted answer rather than rerunning the worker. Ambiguous external
 writes remain `verification_required` and are not blindly resent.
 
+When a Lark route specifies main-chat or thread placement, the provider readback
+checks that placement with the saved message ID and content. A main-chat result
+uses a fresh message ID in the original chat with no parent or child position.
+For a thread reply, LoopX also reads the original provider record for the saved
+message ID. The direct parent must match the original source message, and any
+reported root and thread IDs must agree with the recorded route. Incomplete
+placement keeps the locator available for another read. A proven conflict leaves
+the result explicitly unverified.
+
+For a single-message Steward return to a Lark group, the sender verifies the
+App before dispatch. The delivery checkpoint records that App and any verified
+bot open ID alongside the original provider locator. Readback checks that the
+active identity and the message author match the recorded evidence. A withdrawn
+message or a confirmed author conflict stays explicitly unverified. If an older
+incomplete receipt lacks the original publisher, LoopX retains its locator for
+reconciliation.
+
 Core-bound private stewards use their existing independently verified App/owner
 binding and original admitted source, without requiring a legacy Goal-channel
 binding. Sending and saved-attempt verification both revalidate the steward
@@ -988,6 +1026,90 @@ Chat receipt uniquely recovers the route. Historical timestamps stay unknown.
 Replies are immutable and additive, separate from private decision reasons and
 Core progress. Query `manager-inbox status` or `loopx_manager_read view=handoffs`
 for delivery diagnostics. These queries are not required from the user.
+
+### Restore a Steward return after a runtime rollback
+
+For an ordinary Lark Steward return with a captured Lark source and no attached
+files, publishing a new result first opens a private recovery record. Each
+delivery transition commits there before updating the runtime's Inbox receipt.
+The record binds the request and result key to the original publication and
+route. It retains the verified provider receipt and locator when available.
+Replaying the publication reuses the existing record.
+
+The local service uses `$XDG_STATE_HOME/loopx/return-witnesses`. The fallback
+is `%LOCALAPPDATA%/loopx/return-witnesses` on Windows and
+`~/.local/state/loopx/return-witnesses` elsewhere. Set `LOOPX_RETURN_WITNESS_DIR`
+to an absolute private directory on storage retained across restoration of the
+runtime. The publishing and sending processes must resolve the same store.
+Access to the private records includes access to provider locators. Keep the
+store through the lifetime of all restorable runtime backups and pending
+returns. Removing an enrolled record leaves the return pending reconciliation.
+
+After restoring a runtime, the return pump checks the current authority and
+original publication before repairing the Inbox receipt. A verified receipt
+can restore the recorded delivery. A saved locator can be read back. A
+confirmed zero-effect refusal can proceed through normal admission with the
+original key. Ambiguous writes, conflicting revisions and missing evidence
+remain visible through the reconciliation query. An enrolled return whose
+recovery store was unavailable becomes eligible for another check after five
+minutes. Historical queued Lark results without enrollment or a provider locator
+require operator review.
+Historical verified deliveries and recoverable locators retain their existing
+read paths.
+
+The single-text recovery tests exercise a restart on one host with the
+independent store intact. Reverting both stores can erase the evidence of a
+remote write. Keep prior-version senders stopped during a rollback. Verification
+of a full-state backup creates an inert inspection copy.
+
+### Take over a return before its first provider write
+
+An enrolled ordinary Lark return can use a sender that checkpoints before its
+first possible provider effect. Core records that protocol with the exact
+admission in the detached recovery record. The sender checkpoints before a
+single provider call or before the part-delivery flow can send a part or a
+stall notice.
+
+When a worker exits during admission or preview, a qualified worker can take
+over at the 60-second deadline. Core rechecks the original result and grant,
+verifies the untouched admission in the retained record, and issues a new
+token and revision. Delayed callbacks using the original generation are
+rejected. A worker without that protocol leaves the reservation available for
+a qualified worker.
+
+Admissions without a recorded protocol and dispatched attempts without a
+locator stay unverified. A saved locator follows the existing readback path.
+This recovery covers the ordinary external route. Steward-bound providers and
+attachment uploads have separate delivery paths.
+
+### Find returns that still need reconciliation
+
+From the local owner CLI, run the following with the registered receiving Goal
+and Agent. Use the escalation age agreed for that route. Omitting it leaves
+the escalation decision unknown.
+
+```sh
+loopx manager-inbox reconciliation --goal-id research --agent-id worker --escalate-after-seconds 3600
+```
+
+The report counts unresolved return effects across the current receiver's
+Inbox before paging. Each row identifies a request and result key. A row
+marked `automatic_check` is still eligible for the delivery pump to inspect.
+A row marked `manual` needs operator review. For a valid provider attempt
+the report includes the intent and receipt digests and whether a locator
+exists. The provider locator and message body stay in private storage.
+
+`unverified_since` records the first possible dispatch or observed uncertainty
+in the current unresolved episode. Historical cases can have an unknown start.
+`age_seconds` is also unknown if the observation clock predates the start.
+`oldest_known_age_seconds` covers dated cases. Check `unknown_age_count` and
+`unreadable_requests` alongside it. The threshold marks cases due for
+escalation in this report. Reading it has no delivery or notification effects.
+
+Use `--offset` with `next_offset` to continue, or `--request-id` for one
+request. Each invocation observes current local receipts. A changing inbox
+can change page membership. Independent receiver records are needed to
+establish what the provider actually delivered.
 
 ## Semantic delegation and peer review
 
@@ -1164,8 +1286,13 @@ leaves the results pending. Follow `next_cursor` as `cursor` in the same Turn to
 read later results even when earlier ones are deferred. Omit the cursor to
 restart the live scan and discover results added before the previous page
 boundary. The full `read_context` response also carries a CLI acknowledgement
-command for each exact delivery. When the result carries a `read_token`, the
-supplied command includes the corresponding `--read-token`:
+command for each exact delivery. In a managed Codex App work Turn, the standard
+`manager-inbox read` command uses the guard's native context location to verify
+the current admission in the prepared workspace and return the same
+acknowledgement command. If the bound inbox reports `peer_returns.next_cursor`,
+pass that value as `--cursor` on the same inbox read to fetch the next peer
+result page. The top-level `next_cursor` continues the request list. When the result carries
+a `read_token`, that command includes the corresponding `--read-token`:
 
 ```sh
 loopx manager-inbox acknowledge-return --goal-id allocation --agent-id builder \
@@ -1176,7 +1303,7 @@ loopx manager-inbox acknowledge-return --goal-id allocation --agent-id builder \
 Use `--disposition deferred` to keep the same result in next-Turn attention.
 After acceptance or rejection, only the same disposition from the same Turn
 can replay the terminal acknowledgement.
-On hosts that only provide the ordinary CLI read, the result stays pending.
+A CLI read without a verified work Turn leaves the result pending.
 Consumption does not mark a Todo done or certify peer acceptance. The requester
 checks the actual artifact, incorporates or rejects the findings, and reports
 the original owner conclusion through its original request. A second review

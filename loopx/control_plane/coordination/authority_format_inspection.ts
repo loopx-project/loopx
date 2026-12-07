@@ -1,6 +1,6 @@
-/** Content-based administrative recognition. Identification is not migration
- * permission and does not certify a store's complete transaction history. */
-import {open, readFile, stat} from "node:fs/promises";
+/** Content-based administrative recognition.
+ *  */
+import {lstat, open} from "node:fs/promises";
 import {join} from "node:path";
 import {createHash} from "node:crypto";
 import type {JsonObject} from "../effect_program.ts";
@@ -10,6 +10,15 @@ import {FILE_AUTHORITY_JOURNAL_SCHEMA} from "./file_authority_journal.ts";
 import {sqliteAuthorityRuntime} from "./sqlite_runtime.ts";
 import {SQLITE_AUTHORITY_STORE_SCHEMA, sqliteAuthorityPath} from "./sqlite_authority_store.ts";
 import {SQLITE_AUTHORITY_STORE_V1_SCHEMA} from "./sqlite_authority_migration.ts";
+import {
+  SqliteHardeningError,
+  applyReadOnlySqlitePragmas,
+  assertRegularSqliteSidecars,
+  posixNoFollowReadFlags,
+  validateSqliteFilePath,
+  verifyOpenedSqliteTarget,
+  type VerifiedFileId,
+} from "./sqlite_file_hardening.ts";
 import {decodeLocalAuthoritySelection} from "./local_authority_provider.ts";
 import {verifyAuthorityArchive} from "./authority_archive.ts";
 
@@ -33,32 +42,103 @@ function store(provider: "file" | "sqlite", format: string, goal: unknown, ident
     migration_route: old ? "physical_upgrade" : "logical_archive"};
 }
 
+async function readRegularFileBytes(
+  filePath: string,
+  label: string,
+  expectedId?: VerifiedFileId,
+): Promise<Buffer> {
+  const preStat = await lstat(filePath, {bigint: true});
+  if (preStat.isSymbolicLink()) {
+    throw new SqliteHardeningError(`${label} must not be a symbolic link`, "symlink", "ELOOP");
+  }
+  if (!preStat.isFile()) {
+    throw new SqliteHardeningError(`${label} must be a regular file`, "symlink", "ENOTREGULAR");
+  }
+  const flags = process.platform !== "win32" ? posixNoFollowReadFlags() : "r";
+  const handle = await open(filePath, flags);
+  try {
+    const st = await handle.stat({bigint: true});
+    if (!st.isFile()) {
+      throw new SqliteHardeningError(`${label} must be a regular file`, "symlink", "ENOTREGULAR");
+    }
+    const checkId = expectedId ?? {dev: preStat.dev, ino: preStat.ino};
+    if (process.platform !== "win32" && (st.dev !== checkId.dev || st.ino !== checkId.ino)) {
+      throw new SqliteHardeningError(
+        `${label} changed during inspection (ETARGETCHANGED)`,
+        "detached",
+        "ETARGETCHANGED",
+      );
+    }
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function inspectAuthorityFormat(path: string): Promise<AuthorityFormatInspection> {
-  if ((await stat(path)).isDirectory()) {
-    const manifest: unknown = JSON.parse(await readFile(join(path, "manifest.json"), "utf8"));
+  const resolvedPath = validateSqliteFilePath(path, "Authority artifact path");
+  const entryStat = await lstat(resolvedPath, {bigint: true});
+  if (entryStat.isSymbolicLink()) {
+    throw new SqliteHardeningError("Authority artifact path must not be a symbolic link", "symlink", "ELOOP");
+  }
+  if (entryStat.isDirectory()) {
+    const manifest: unknown = JSON.parse(
+      (await readRegularFileBytes(join(resolvedPath, "manifest.json"), "Backup manifest")).toString("utf8"),
+    );
     if (!isAuthorityJsonObject(manifest) || manifest.schema_version !== "loopx_authority_format_upgrade_v0" ||
       (manifest.provider !== "file" && manifest.provider !== "sqlite")) throw new Error("Not a recognized format backup package");
     const goal = requireAuthorityStoreId(manifest.goal_id, "backup goal id");
-    const source = manifest.provider === "file" ? join(path, "source.json") : sqliteAuthorityPath(path, goal);
-    const digest = createHash("sha256").update(await readFile(source)).digest("hex");
+    const source = manifest.provider === "file" ? join(resolvedPath, "source.json") : sqliteAuthorityPath(resolvedPath, goal);
+    const digest = createHash("sha256").update(await readRegularFileBytes(source, "Backup source")).digest("hex");
     if (digest !== manifest.source_sha256) throw new Error("Backup content digest mismatch");
     const detected = await inspectAuthorityFormat(source);
     if (detected.artifact_kind !== "authority_store" || detected.provider !== manifest.provider ||
       detected.goal_id !== goal || detected.store_identity !== manifest.store_identity) throw new Error("Backup lineage mismatch");
-    if (manifest.provider === "file" && await readFile(join(path, "store-identity"), "utf8") !== manifest.store_identity) {
+    if (manifest.provider === "file" &&
+        (await readRegularFileBytes(join(resolvedPath, "store-identity"), "Backup store identity")).toString("utf8") !==
+          manifest.store_identity) {
       throw new Error("Backup store identity mismatch");
     }
     return {artifact_kind: "format_backup", status: "recognized", format: manifest.schema_version,
       source: detected, verification: "backup_bytes_verified", migration_route: "isolated_restore_then_upgrade"};
   }
-  const handle = await open(path, "r");
+  if (!entryStat.isFile()) {
+    throw new SqliteHardeningError(
+      "Authority artifact path must be a regular file or directory",
+      "symlink",
+      "ENOTREGULAR",
+    );
+  }
+  const handle = await open(resolvedPath, process.platform !== "win32" ? posixNoFollowReadFlags() : "r");
   const prefix = Buffer.alloc(65536);
   let length: number;
-  try { length = (await handle.read(prefix, 0, prefix.length, 0)).bytesRead; } finally { await handle.close(); }
+  let fdId: VerifiedFileId;
+  try {
+    const fdStat = await handle.stat({bigint: true});
+    if (!fdStat.isFile()) {
+      throw new SqliteHardeningError("Authority artifact path must be a regular file", "symlink", "ENOTREGULAR");
+    }
+    if (process.platform !== "win32" && (fdStat.dev !== entryStat.dev || fdStat.ino !== entryStat.ino)) {
+      throw new SqliteHardeningError(
+        "Authority artifact changed during inspection (ETARGETCHANGED)",
+        "detached",
+        "ETARGETCHANGED",
+      );
+    }
+    fdId = {dev: fdStat.dev, ino: fdStat.ino};
+    length = (await handle.read(prefix, 0, prefix.length, 0)).bytesRead;
+  } finally { await handle.close(); }
   if (prefix.subarray(0, 16).equals(Buffer.from("SQLite format 3\0"))) {
-    const db = new (sqliteAuthorityRuntime().driver.DatabaseSync)(path, {readOnly: true});
+    assertRegularSqliteSidecars(resolvedPath, "SQLite authority database");
+    const db = new (sqliteAuthorityRuntime().driver.DatabaseSync)(resolvedPath, {
+      readOnly: true,
+      allowExtension: false,
+    });
     try {
-      const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
+      verifyOpenedSqliteTarget(db, resolvedPath, fdId, "SQLite authority database");
+      applyReadOnlySqlitePragmas(db);
+      const rawVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+      const version = Number.isFinite(rawVersion) ? rawVersion : 0;
       const row = db.prepare("SELECT schema_version,goal_id,store_identity FROM metadata WHERE singleton=1").get();
       if (row?.schema_version === SQLITE_AUTHORITY_STORE_V1_SCHEMA && version === 1) {
         return store("sqlite", String(row.schema_version), row.goal_id, row.store_identity, true);
@@ -76,11 +156,12 @@ export async function inspectAuthorityFormat(path: string): Promise<AuthorityFor
   let first: unknown;
   try { first = JSON.parse(firstLine); } catch { first = null; }
   if (isAuthorityJsonObject(first) && first.kind === "header" && first.schema_version === "loopx_authority_archive_v0") {
-    return {artifact_kind: "logical_archive", status: "recognized", ...await verifyAuthorityArchive(path),
+    return {artifact_kind: "logical_archive", status: "recognized", ...await verifyAuthorityArchive(resolvedPath),
       verification: "archive_verified", migration_route: "isolated_provider_restore"};
   }
+  const text = (await readRegularFileBytes(resolvedPath, "Authority artifact", fdId)).toString("utf8");
   let value: unknown;
-  try { value = JSON.parse(await readFile(path, "utf8")); }
+  try { value = JSON.parse(text); }
   catch { return {artifact_kind: "unknown", status: "unsupported", reason: "Not a supported authority JSON, SQLite store or logical archive"}; }
   if (isAuthorityJsonObject(value)) {
     if (value.schema_version === FILE_AUTHORITY_LEGACY_SCHEMA || value.schema_version === FILE_AUTHORITY_JOURNAL_SCHEMA) {

@@ -13,8 +13,7 @@ from loopx.capabilities.manager_context import (
     POLICY_SCHEMA, _root, _write, deliver, register_ingress,
 )
 from loopx.capabilities.manager_context import execution
-from loopx.chat import normalize_agent_response
-from loopx.chat_agent import _turn_prompt
+from loopx.chat import _turn_prompt, normalize_agent_response
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.manager_context.inspection import manager_index
 from test_local_delegation import brief, wait, service as delegation_service  # noqa: F401
@@ -443,7 +442,7 @@ def test_legal_brief_budget_survives_real_chat_dispatch(delegation_service, monk
     started = []
     monkeypatch.setattr(execution.Delegations, "_spawn", lambda _, operation: started.append(operation))
     from loopx.chat_runtime import ChatRuntimeController
-    import loopx.chat_manager_context as manager_context
+    import loopx.chat.manager_context as manager_context
     controller = ChatRuntimeController(store=store, codex_bin="codex", registry_path=service.registry,
                                        manager_scope_resolver=lambda _: [service.goal_id])
     assert controller.coordination_runtime_root == service.root

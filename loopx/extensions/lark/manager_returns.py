@@ -3,28 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 from ...capabilities.manager_context import authority
-from ...capabilities.manager_context.roundtrip import ReturnResolutionBlocked
+from ...capabilities.manager_context.roundtrip import ReturnResolutionBlocked, ReturnTransportUnavailable
+from ...chat_store import _atomic_write_json
 from ...file_lock import exclusive_file_lock
 from .conversation_identity import identity_ref
 from .event_inbox import _load_processed, load_lark_event_inbox_config
 from .goal_channel_contracts import bindings_for_goal
 from .goal_channel_targets import goal_channel_target_for_name
+from .goal_channel_transport import json_payload
 from .goal_topic_runtime import _inbox_config
+from .identity_shapes import LARK_MESSAGE_ID_PATTERN, is_private_message_link
 from .inbox_reply import (
-    CommandRunner, _bot_identity_verified, _default_runner, _verified_reply_result,
+    CommandRunner, _bot_identity_verified, _call,
+    _default_runner, _message, _verified_reply_result,
     reply_lark_event_inbox, verify_lark_inbox_reply,
 )
 from .manager_routing import authorized_manager_goal_ids
 from .outbound import present_lark_conversation_text
+from .post_delivery import attachment_reply
 from .return_files import uploaded_result_files, verify_result_files
-
-if TYPE_CHECKING:
-    from ...capabilities.manager_context.roundtrip import ReturnService
-    from ...chat_store import ChatSessionStore
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -33,6 +35,9 @@ AttemptRecorder = Callable[[AttemptRecord], None]
 SnapshotProvider = Callable[[], PayloadView]
 
 if TYPE_CHECKING:
+    from ...capabilities.manager_context.roundtrip import ReturnService
+    from ...chat_store import ChatSessionStore
+
     class _ControllerProtocol(Protocol):
         store: ChatSessionStore
 
@@ -136,6 +141,65 @@ def _private_return_authority(
     return private_transport
 
 
+def _app_mirror_text(message: PayloadView, phase: PayloadView, chat_id: str) -> str:
+    user_input = message["role"] == "user"
+    speaker = "你" if user_input else "LoopX"
+    text = _str_field(message, "text")
+    link = phase.get("question_link")
+    if link is not None:
+        if user_input or not is_private_message_link(link, chat_id):
+            raise ValueError("App mirror question link changed")
+        text = f"[查看对应提问]({link})\n\n{text}"
+    return f"**{speaker}（App）**\n\n{text}"
+
+
+def prepare_app_mirror_text(
+    transport: _PrivateTransport, path: Path, row: Payload, messages: Sequence[PayloadView], message: PayloadView,
+) -> str:
+    """Attach a provider-supplied link before the first answer attempt."""
+    deliveries = cast(dict[str, Payload], row["deliveries"])
+    key = "web." + _str_field(message, "message_id")
+    phase = deliveries.get(key, {})
+    chat = _str_field(_mapping(row["event"]), "chat_id")
+    if message["role"] != "user" and not {"question_link", "text", "started", "attempt"}.intersection(phase):
+        inputs = [item for item in messages if item["role"] == "user" and item["turn_id"] == message["turn_id"]]
+        if len(inputs) == 1:
+            original = deliveries.get("web." + _str_field(inputs[0], "message_id"), {})
+            link = _app_input_link(transport, row, original, chat)
+            if link is not None:
+                # Retain the chosen link before provider preflight. Recovery
+                # reproduces the same text even if the link later disappears.
+                phase["question_link"] = link
+                deliveries[key] = phase
+                _atomic_write_json(path, row)
+    return _app_mirror_text(message, phase, chat)
+
+
+def _app_input_link(transport: _PrivateTransport, row: Payload, original: PayloadView, chat: str) -> str | None:
+    if original.get("verified") is not True or not isinstance(original.get("attempt"), Mapping):
+        return None
+    try:
+        _, attempt = cast(Callable[..., tuple[str, object]], attachment_reply)(
+            project=transport.runtime_root, config_path=transport._inbox(row),
+            text=_str_field(original, "text"), attempt=original["attempt"])
+        if not isinstance(attempt, Mapping):
+            return None
+        ref = _str_field(attempt, "message_ref")
+    except (LookupError, OSError, TypeError, ValueError):
+        return None
+    if not LARK_MESSAGE_ID_PATTERN.fullmatch(ref):
+        return None
+    result = _call(transport._reply_runner, ["lark-cli", "--profile", _str_field(row, "profile"),
+        "im", "+messages-mget", "--message-ids", ref, "--as", "bot", "--format", "json", "--no-reactions"])
+    payload = json_payload(result)
+    observed = _message(payload, ref) if result.get("returncode") == 0 and payload.get("ok") is True else None
+    if (observed is None or observed.get("chat_id") != chat or observed.get("deleted") is True
+            or _mapping(observed.get("sender")).get("sender_type") != "app"):
+        return None
+    link = observed.get("message_app_link")
+    return link if isinstance(link, str) and is_private_message_link(link, chat) else None
+
+
 def _verify_web_mirror(
     route: PayloadView, session: PayloadView, turn: PayloadView, text: str,
     private_transport: _PrivateTransport, attempt: AttemptRecord | None, record_attempt: AttemptRecorder | None,
@@ -170,7 +234,8 @@ def _verify_web_mirror(
         mirrored = phase.get("attempt")
         if phase.get("verified") is not True or not isinstance(mirrored, dict):
             raise _blocked("initial_delivery_receipt_unavailable", "App mirror remains unverified")
-        expected, phase_text = f"**LoopX（App）**\n\n{_str_field(message, 'text')}", phase.get("text")
+        expected = _app_mirror_text(message, phase, _str_field(_mapping(row["event"]), "chat_id"))
+        phase_text = phase.get("text")
         if (not isinstance(phase_text, str) or phase_text not in (expected, present_lark_conversation_text(expected))
                 or (attempt is not None and dict(attempt) != mirrored)):
             raise ValueError("App mirror intent changed")
@@ -225,16 +290,12 @@ def _return_inbox(
         except (KeyError, ValueError, OSError) as exc:
             raise _blocked("original_route_unavailable", "original private source unavailable") from exc
 
-        def verify_source() -> bool:
-            return bool(transport._source_verified(record))
-
-        source_verifier = verify_source
-        destination = {key: record[key] for key in ("profile", "binding_id", "source", "event")}
+        source_verifier = partial(transport._source_verified, record)
+        destination = {**{key: record[key] for key in ("profile", "binding_id", "source", "event")},
+                       **({"auto_topic_lane": True} if record.get("auto_topic_lane") is True else {})}
         message_id = _str_field(_mapping(record["event"]), "message_id")
     else:
-        snapshot, routing, target_config = _resolve_return(
-            root, registry, snapshot_provider, route, session, turn, cancelled
-        )
+        snapshot, routing, target_config = _resolve_return(root, registry, snapshot_provider, route, session, turn, cancelled)
         config_path, _ = _inbox_config(runtime_root=root, route=routing, target_payload=_mapping(snapshot["target_payload"]))
         destination, message_id = (routing, target_config), _str_field(route, "source_id").removeprefix("lark:")
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
@@ -251,6 +312,9 @@ def _run_inbox_return(
 ) -> Payload:
     verify_only = attempt is not None
     text, steward_context = present_lark_conversation_text(text), session.get("steward_context")
+    if not verify_only and isinstance(steward_context, dict) and turn.get("origin") == "native_loopx":
+        _private_return_authority(root, registry, route, session, turn, cancelled, private_transport)
+        raise ReturnTransportUnavailable("scheduled Steward result has no private reply transport")
     if isinstance(steward_context, dict) and turn.get("origin") == "web":
         result = _web_return(
             root, registry, route, session, turn, text, cancelled, private_transport,
@@ -258,8 +322,7 @@ def _run_inbox_return(
         )
         return result if verify_only else {**result, "verification": result, "external_write_performed": False}
 
-    def resolve() -> tuple[Path, Path, Callable[[], bool] | None, object, str]:
-        return _return_inbox(root, registry, snapshot_provider, route, session, turn, cancelled, private_transport)
+    resolve = partial(_return_inbox, root, registry, snapshot_provider, route, session, turn, cancelled, private_transport)
 
     project, config_path, source_verifier, destination, message_id = resolve()
     if runner is None and isinstance(steward_context, dict) and private_transport is not None:
@@ -272,7 +335,6 @@ def _run_inbox_return(
     raw_attachments = route.get("result_attachments")
     attachments = [item for item in raw_attachments if isinstance(item, Mapping)] if isinstance(raw_attachments, (list, tuple)) else []
     keys: tuple[str, ...] = ()
-    sender_profile = ""
     if attachments:
         conflict: Payload = {"reply_verified": False, "verification_performed": True, "blocker": "provider_delivery_intent_conflict"}
         if not isinstance(steward_context, dict) or private_transport is None:
@@ -309,43 +371,37 @@ def _run_inbox_return(
         if delivery_attempt_recorder is not None:
             delivery_attempt_recorder(value)
 
-    attachment_names = tuple(_str_field(attachment, "name") for attachment in attachments)
+    attachment_names = tuple(_str_field(item, "name") for item in attachments)
+    delivery_id = cast(str | None, route.get("provider_delivery_id"))
+    reply_placement = "source_thread" if isinstance(destination, Mapping) and destination.get("auto_topic_lane") is True else None
+    managed_group = (steward_context is None and not attachments and bool(route.get("return_message_id"))
+                     and str(route.get("source_id", "")).startswith("lark:"))
+    reply_args = dict(project=project, config_path=config_path, message_id=message_id, text=text,
+        runner=runner or _default_runner, source_membership_verifier=source_verifier,
+        attachment_keys=keys, attachment_names=attachment_names,
+        before_send=before_send, finalize_reactions=not attachments,
+        reply_placement=reply_placement, delivery_id=delivery_id)
     if attempt is not None:
-        result = verify_lark_inbox_reply(
-            project=project, config_path=config_path, message_id=message_id, text=text, attempt=attempt,
-            runner=runner or _default_runner, source_membership_verifier=source_verifier,
-            attachment_keys=keys, attachment_names=attachment_names,
-            finalize_reactions=not attachments, resume_parts=True, before_send=before_send,
-        )
+        result = verify_lark_inbox_reply(**reply_args, attempt=attempt, resume_parts=True,
+            original_publisher=_mapping(route.get("original_publisher")) if managed_group else None)
     else:
-        result = reply_lark_event_inbox(
-            project=project, config_path=config_path, message_id=message_id, text=text,
-            content_format="markdown", execute=True, runner=runner or _default_runner, before_send=before_send,
+        publisher_recorder = getattr(delivery_attempt_recorder, "record_lark_attempt", None) if managed_group else None
+        if managed_group and not callable(publisher_recorder):
+            raise ReturnTransportUnavailable("original Lark publisher recorder unavailable")
+        before_dispatch = (partial(dispatch, "lark") if callable(dispatch := getattr(delivery_attempt_recorder, "before_provider_dispatch", None))
+                           else getattr(delivery_attempt_recorder, "before_provider_send", None))
+        result = reply_lark_event_inbox(**reply_args, content_format="markdown", execute=True, short_message_limit=None,
             delivery_attempt_recorder=record_attempt if attachments else delivery_attempt_recorder,
-            source_membership_verifier=source_verifier,
-            # A returned manager answer keeps the provider bound, not the compact
-            # notification length.
-            short_message_limit=None, attachment_keys=keys, attachment_names=attachment_names,
-            finalize_reactions=not attachments,
-        )
+            publisher_attempt_recorder=publisher_recorder, recover_ambiguous_send=True, before_provider_send=before_dispatch)
     if attachments and result.get("reply_verified") is True:
-        # The recorder persists the exact message locator before this read.
-        # Failure retains that attempt; recovery only reads it, never resends.
-        from .post_delivery import attachment_reply
-
-        file_text, file_attempt = cast(Callable[..., tuple[str, dict[str, str | None]]], attachment_reply)(
-            project=project, config_path=config_path,
-            attempt=attempt if attempt is not None else observed_attempt, text=text,
-        )
-        result.update(cast(Callable[..., Payload], verify_result_files)(
-            profile=sender_profile, message_id=file_attempt["message_ref"], text=file_text,
-            attachments=attachments, keys=keys, runner=runner, private_transport=private_transport,
-        ))
+        # Recorder persists exact message locator before this read; recovery only reads it, never resends.
+        result.update(verify_result_files(project=project, config_path=config_path, profile=sender_profile,
+            attempt=attempt if attempt is not None else observed_attempt, text=text, attachments=attachments,
+            keys=keys, runner=runner, private_transport=private_transport))
         if result.get("reply_verified") is True:
             result.update(_verified_reply_result(
                 project=project, config_path=config_path, message_id=message_id,
-                runner=runner or _default_runner, finalize_reactions=True,
-            ))
+                runner=runner or _default_runner, finalize_reactions=True))
     return result
 
 
@@ -377,6 +433,7 @@ class LarkManagerReturnTransport:
     """Send or read back one saved result through the existing Lark adapter."""
 
     supports_result_files = True
+    def return_dispatch_provider(self, route: PayloadView, session: PayloadView) -> str: return "lark"
 
     def __init__(self, server: _ReturnServer, root: Path) -> None:
         self.server, self.root, self.cancelled = server, root, lambda: False
@@ -395,6 +452,15 @@ class LarkManagerReturnTransport:
 
     def __call__(self, route: PayloadView, session: PayloadView, turn: PayloadView, text: str) -> Payload:
         return self._dispatch(send_return, route, session, turn, text)
+
+    def checkpointed_return_sender(
+        self, route: PayloadView, session: PayloadView,
+    ) -> Callable[[PayloadView, PayloadView, PayloadView, str, AttemptRecorder], Payload] | None:
+        if (session.get("steward_context") is not None or route.get("result_attachments")
+                or not str(route.get("source_id", "")).startswith("lark:")
+                or not str(route.get("channel_id", "")).startswith("manager.external.")):
+            return None
+        return self.send_with_attempt
 
     def send_with_attempt(
         self, route: PayloadView, session: PayloadView, turn: PayloadView, text: str, record_attempt: AttemptRecorder

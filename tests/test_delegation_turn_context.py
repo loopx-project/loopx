@@ -1,21 +1,29 @@
 """Real receipt/store journeys: a Turn agenda does not complete or replay work."""
 import json
 import os
-from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import sys
 import sysconfig
+from pathlib import Path
 
 import pytest
-
-from loopx.capabilities.manager_context import acknowledge, deliver, turn_start_hook, _root, _write
-from loopx.capabilities.manager_context.roundtrip import report, drain
-from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
-from loopx.control_plane.collaboration.peers import request, read_inbox, consume_return
-from loopx.control_plane.collaboration.turn_context_observation import read_delegation_turn_context
 import test_manager_context_roundtrip as roundtrip_tests
+
+from loopx.capabilities.manager_context import (
+    _root,
+    _write,
+    acknowledge,
+    deliver,
+    turn_start_hook,
+)
+from loopx.capabilities.manager_context.roundtrip import drain, report
+from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
+from loopx.control_plane.collaboration.peers import consume_return, read_inbox, request
+from loopx.control_plane.collaboration.turn_context_observation import (
+    read_delegation_turn_context,
+)
 
 
 @pytest.fixture
@@ -77,6 +85,231 @@ def test_outgoing_request_and_return_require_explicit_consumption(tmp_path):
     assert agenda(root, registry, "reviewer")["items"] == []
 
 
+@pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(("location", "claim_via_hook"), [
+    ("default", False), ("root", False), ("directory", False), ("root", True),
+])
+def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
+    tmp_path, monkeypatch, provider, location, claim_via_hook,
+):
+    from loopx.control_plane.turn_driver.codex_context import codex_context_directory, codex_context_hook
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+    from tests.control_plane.test_quota_settlement_cli import (
+        AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _initialize_fixture_authority, _run_cli, _write_fixture,
+    )
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    session = "83c54a45-d582-4637-8aa3-e4ff63cb8d27"
+    monkeypatch.setenv("CODEX_THREAD_ID", session)
+    project, runtime, registry = _write_fixture(tmp_path)
+    configured = json.loads(registry.read_text())
+    coordination = configured["goals"][0]["coordination"]
+    reviewer = "fixture-reviewer"
+    coordination["registered_agents"].append(reviewer)
+    coordination["thread_agent_bindings"] = [{
+        "host_surface": "codex-app", "thread_id": session, "agent_id": AGENT_ID,
+    }]
+    registry.write_text(json.dumps(configured))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-qm", "Fixture"], check=True)
+    workspace = tmp_path / "work"
+    subprocess.run(["git", "-C", str(project), "worktree", "add", "--quiet", "--detach",
+        str(workspace), "HEAD"], check=True)
+
+    brief = {
+        "schema_version": "collaboration_brief_v0", "purpose": "Review one candidate",
+        "context": "Confirm exact version and proof.", "constraints": [], "inputs": [],
+        "acceptance": ["Return the actual verdict"], "return_requirement": "Return to requester",
+    }
+
+    def deliver_review(operation_id):
+        item = request(runtime, registry, GOAL_ID, AGENT_ID, reviewer, operation_id, brief)
+        request_id = item["request_id"]
+        acknowledge(runtime, GOAL_ID, reviewer, request_id, "adopt", "Review current candidate", registry=registry)
+        report(runtime, GOAL_ID, reviewer, request_id, "conclusion", "The candidate passed.", registry=registry)
+        return request_id
+
+    rid = deliver_review("fixture-independent-review")
+    capture = runtime / "context-delivery"
+    capture.mkdir(mode=0o700)
+    location_args = ()
+    if location == "directory":
+        directory = tmp_path / "native session"
+        directory.mkdir(mode=0o700)
+        context = str(directory)
+        location_args = ("--codex-context-dir", context)
+    else:
+        root = capture
+        if location == "root":
+            root = tmp_path / "native sessions"
+            root.mkdir(mode=0o700)
+            location_args = ("--codex-context-root", str(root))
+        context = codex_context_directory(root=str(root), create=True)
+    event = {"session_id": session, "cwd": str(project),
+        "hook_event_name": "SessionStart", "source": "startup"}
+    codex_context_hook(context, event)
+    args = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+
+    def lease(action, *extra):
+        code, result = _run_cli(registry, runtime, "task-lease", action,
+            "--goal-id", GOAL_ID, "--todo-id", TODO_ID, *extra, cwd=workspace)
+        assert code == 0 and result["ok"], result
+        return result["lease"]
+
+    def run_generated(command, *, cwd=workspace):
+        result = subprocess.run(shlex.split(command), cwd=cwd, text=True, capture_output=True, timeout=60)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        return result.stdout
+
+    def read_generated(command, *, cwd=workspace):
+        payload = json.loads(run_generated(command, cwd=cwd))
+        assert payload["ok"], payload
+        return payload
+
+    def read_capture(command, *, cwd=workspace):
+        content = []
+        offset = 0
+        while command:
+            page = read_generated(command, cwd=cwd)
+            assert page["offset"] == offset
+            content.append(page["content"])
+            offset = page["next_offset"]
+            command = None if page["eof"] else page["next_command"]
+        return "".join(content)
+
+    code, preview = _run_cli(registry, runtime, "manager-inbox", "read", "--attention-only",
+        *args, "--turn-instance-id", TURN_ID, cwd=workspace)
+    assert code == 0 and preview["ok"], preview
+    assert "acknowledge_command" not in preview["peer_returns"]["items"][0]
+    if not claim_via_hook:
+        code, claim = _run_cli(registry, runtime, "todo", "claim", *args, "--todo-id", TODO_ID,
+            "--claimed-by", AGENT_ID, cwd=workspace)
+        assert code == 0 and claim["ok"], claim
+    code, decision = _run_cli(registry, runtime, "quota", "should-run", *args, "--todo-id", TODO_ID,
+        "--codex-app", "--turn-instance-id", TURN_ID, "--context-delivery", "on",
+        "--decision-output-root", str(capture), *location_args, cwd=workspace)
+    assert code == 0 and decision["ok"], decision
+    assert decision["schema_version"] == "context_capture_navigation_v1"
+    if claim_via_hook:
+        initial = selected_context_values(read_capture(decision["first_read_command"]))
+        assert initial["/interaction_contract/agent_channel/delivery_allowed"] is False
+        completed = subprocess.run([
+            sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+            "--runtime-root", str(runtime), "--format", "json", "quota", "context-hook",
+            "--context-delivery", "on", "--runtime-profile", "codex_app_heartbeat", *location_args,
+        ], cwd=project, input=json.dumps({**event, "hook_event_name": "PostToolUse"}),
+            capture_output=True, text=True, timeout=60)
+        assert completed.returncode == 0, (completed.stdout, completed.stderr)
+        guidance = json.loads(completed.stdout)["hookSpecificOutput"]["additionalContext"]
+        receipt = json.loads(guidance.rsplit("Receipt: ", 1)[1])
+        assert receipt["event"] == "host_execution_prepared"
+        assert receipt["execution_preparation"]["state"] == "ready"
+        decision = receipt["context"]
+        assert decision["ok"], decision
+    opening = selected_context_values(read_capture(decision["first_read_command"]))
+    assert opening["/interaction_contract/agent_channel/delivery_allowed"] is True
+    if "remaining_read_command" in decision:
+        read_capture(decision["remaining_read_command"])
+
+    # Simulate the native transport's platform in the real CLI subprocess.
+    # The File and SQLite backends retain their actual host environment.
+    cli_without_uid = """
+import os
+from loopx.entrypoint import main
+from loopx.control_plane.turn_driver import codex_context, native_context_profile
+
+class PlatformWithoutUid:
+    def __getattr__(self, name):
+        if name == "getuid":
+            raise AttributeError(name)
+        return getattr(os, name)
+
+platform = PlatformWithoutUid()
+codex_context.os = platform
+native_context_profile.os = platform
+raise SystemExit(main())
+"""
+
+    def ordinary_preview(*context_args):
+        command = shlex.join([sys.executable, "-c", cli_without_uid, "--registry", str(registry),
+            "--runtime-root", str(runtime), "--format", "json", "manager-inbox", "read",
+            "--attention-only", *args, "--turn-instance-id", TURN_ID, *context_args])
+        preview = read_generated(command)
+        item = next(row for row in preview["peer_returns"]["items"] if row["request_id"] == rid)
+        assert item["text"] == "The candidate passed."
+        assert "acknowledge_command" not in item
+
+    # A host can advertise a session and have a context directory without
+    # supporting the private native transport. Preview must still work.
+    ordinary_preview(*location_args)
+    ordinary_preview("--codex-context-dir", str(tmp_path / "missing native context"))
+    with monkeypatch.context() as no_session:
+        no_session.delenv("CODEX_THREAD_ID")
+        ordinary_preview(*location_args)
+
+    inbox_read = next(row for row in opening["/interaction_contract/agent_channel/required_reads"]
+        if row["kind"] == "operator_inbox")
+    inbox_argv = shlex.split(inbox_read["command"])
+
+    def inbox_items(*extra, cwd=workspace):
+        markdown = run_generated(shlex.join([*inbox_argv, *extra]), cwd=cwd)
+        delivery = json.loads(markdown.split("```json\n", 1)[1].split("\n```", 1)[0])
+        if delivery.get("read_complete") is False:
+            delivery = json.loads(read_capture(delivery["command"], cwd=cwd))
+        return delivery.get("peer_returns", {}).get("items", [])
+
+    def inbox(*extra, cwd=workspace, request_id=rid):
+        return next(row for row in inbox_items(*extra, cwd=cwd) if row["request_id"] == request_id)
+
+    assert "acknowledge_command" not in inbox(cwd=project)
+    assert "acknowledge_command" not in inbox("--turn-instance-id", "another-turn")
+    different_location = tmp_path / "unregistered native location"
+    different_location.mkdir(mode=0o700)
+    location_flag = next((arg for arg in inbox_argv if arg in {"--codex-context-dir", "--codex-context-root"}),
+        "--codex-context-dir")
+    assert "acknowledge_command" not in inbox(location_flag, str(different_location))
+    with monkeypatch.context() as other:
+        other.setenv("CODEX_THREAD_ID", "5f7143c7-0187-48ae-843c-a4434c545eef")
+        assert "acknowledge_command" not in inbox("--turn-instance-id", TURN_ID)
+    with monkeypatch.context() as disabled:
+        disabled.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+        assert "acknowledge_command" not in inbox()
+    original_registry = registry.read_bytes()
+    coordination["thread_agent_bindings"][0]["agent_id"] = reviewer
+    registry.write_text(json.dumps(configured))
+    assert "acknowledge_command" not in inbox()
+    registry.write_bytes(original_registry)
+    item = inbox()
+    assert item["text"] == "The candidate passed."
+    assert "acknowledge_command" in item
+    current = lease("inspect")
+    owner = ("--owner", AGENT_ID, "--idempotency-key", current["idempotency_key"])
+    renewed = lease("renew", *owner, "--expected-version", str(current["version"]))
+    assert renewed["version"] > current["version"]
+    assert item["acknowledge_command"] == inbox()["acknowledge_command"]
+    ack = shlex.split(item["acknowledge_command"])
+    assert ack[ack.index("--turn-instance-id") + 1] == TURN_ID
+    code, refused = _run_cli(registry, runtime, "manager-inbox", "acknowledge-return", *args,
+        "--request-id", rid, "--turn-instance-id", "another-turn",
+        "--disposition", "accepted", cwd=workspace)
+    assert code != 0 and not refused["ok"]
+
+    ack[ack.index("--disposition") + 1] = "accepted"
+    for replay in (False, True):
+        receipt = read_generated(shlex.join(ack))
+        assert receipt["status"] == "consumed" and receipt.get("replay", False) is replay, receipt
+    assert not any(row["request_id"] == rid for row in inbox_items())
+
+    lease("release", *owner, "--expected-version", str(renewed["version"]))
+    second = deliver_review("fixture-review-after-release")
+    assert "acknowledge_command" not in inbox(request_id=second)
+
+
 def test_peer_return_deferral_survives_until_a_later_turn(flow):
     root, registry, _store, _create = flow
     configured = json.loads(registry.read_text())
@@ -133,6 +366,138 @@ def test_peer_return_deferral_survives_until_a_later_turn(flow):
     assert agenda(root, registry)["return_attention"]["count"] == 0
 
 
+@pytest.mark.skipif(os.name != "posix", reason="exercise the rendered POSIX host command")
+def test_before_work_reader_preserves_delivered_partial_work_without_repeating_the_brief(flow):
+    root, registry, store, create = flow
+    remainder = {"summary": "Run the remaining validation", "resume_when": "The isolated build is ready"}
+    delivered = {}
+    for index in range(4):
+        brief = {
+            "schema_version": "collaboration_brief_v0", "purpose": f"Verify artifact {index}",
+            "context": ("Detailed original acceptance evidence. " * 130).strip(),
+            "constraints": [], "inputs": [], "acceptance": ["Return the checked artifact."],
+            "return_requirement": "Report to the original conversation.",
+        }
+        _, _, receipt = create(brief=brief)
+        rid = receipt["request_id"]
+        acknowledge(root, "research", "worker", rid, "adopt", "Continue validation")
+        report(root, "research", "worker", rid, "conclusion", "The first check passed.",
+               remaining_work=remainder)
+        delivered[rid] = brief
+    drain(root, registry, store, lambda *_: pytest.fail("local return does not use an external sender"))
+    # Preserve the original brief when the delivery is unreadable or points to another request.
+    unreadable, mismatched, matching, *_ = delivered
+    delivery_file = _root(root) / "replies" / unreadable / "conclusion.delivery.json"
+    assert delivery_file.is_file()
+    delivery_file.write_text("{invalid")
+    wrong_delivery = _root(root) / "replies" / mismatched / "conclusion.delivery.json"
+    original_delivery = wrong_delivery.read_bytes()
+    other_delivery = _root(root) / "replies" / matching / "conclusion.delivery.json"
+    wrong_message = json.loads(other_delivery.read_bytes())["message_id"]
+    assert wrong_message != json.loads(original_delivery)["message_id"]
+    wrong_delivery.write_text(json.dumps({**json.loads(original_delivery), "message_id": wrong_message}))
+    _, _, queued = create()
+    queued_id = queued["request_id"]
+    acknowledge(root, "research", "worker", queued_id, "adopt", "Continue validation")
+    report(root, "research", "worker", queued_id, "conclusion", "The first check passed.",
+           remaining_work=remainder)
+    _, _, fresh = create()
+    expected = {fresh["request_id"], queued_id, unreadable, mismatched}
+
+    for _ in range(2):
+        dispatch = dispatch_turn_start_hooks([turn_start_hook(root, registry, "research", "worker")])
+        route, = dispatch["required_reads"]
+        command = shlex.split(route["command"])
+        assert "--attention-only" in command
+        native = subprocess.run(command, cwd=root, capture_output=True, timeout=60)
+        assert native.returncode == 0, native.stderr
+        view = json.loads(native.stdout)
+        assert {row["request_id"] for row in view["items"]} == expected
+        compact = {row["request_id"]: row for row in view["unfinished_delegations"]["items"]}
+        assert set(compact) == set(delivered) | expected
+        assert all(compact[rid]["remaining_work"] == remainder for rid in delivered)
+        # Current main prioritizes the adopted request step; the mismatched
+        # delivery remains visible through its original evidence state.
+        assert compact[mismatched]["step"] == "review_request_work"
+        mismatched_item = next(row for row in view["items"] if row["request_id"] == mismatched)
+        assert mismatched_item["brief"] == delivered[mismatched]
+        assert "--attention-only" not in view["unfinished_delegations"]["read_command"]
+
+    assert json.loads(wrong_delivery.read_bytes())["message_id"] == wrong_message
+    wrong_delivery.write_bytes(original_delivery)
+    restored = subprocess.run(command, cwd=root, capture_output=True, check=True, timeout=60)
+    restored_view = json.loads(restored.stdout)
+    assert {row["request_id"] for row in restored_view["items"]} == expected - {mismatched}
+    assert matching in {row["request_id"] for row in restored_view["open_request_summaries"]}
+    assert mismatched in {row["request_id"] for row in restored_view["open_request_summaries"]}
+
+    entire = subprocess.run([arg for arg in command if arg != "--attention-only"],
+                            cwd=root, capture_output=True, timeout=60)
+    assert entire.returncode == 0, entire.stderr
+    assert {row["request_id"] for row in json.loads(entire.stdout)["items"]} == set(delivered) | expected
+    assert len(native.stdout) < len(entire.stdout)
+    for rid, brief in delivered.items():
+        exact = read_inbox(root, registry, "research", "worker", request_id=rid)
+        assert exact["items"][0]["brief"] == brief
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercise the rendered POSIX host command")
+def test_before_work_reader_requires_exact_peer_delivery(flow):
+    root, registry, _store, _create = flow
+    configured = json.loads(registry.read_text())
+    configured["goals"][0]["coordination"]["registered_agents"].append("reviewer")
+    registry.write_text(json.dumps(configured))
+
+    def partial(name):
+        brief = {"schema_version": "collaboration_brief_v0", "purpose": name,
+                 "context": f"Original brief for {name}", "constraints": [], "inputs": [],
+                 "acceptance": ["Check the final package"], "return_requirement": "Return the result"}
+        rid = request(root, registry, "research", "worker", "reviewer", name, brief)["request_id"]
+        acknowledge(root, "research", "reviewer", rid, "adopt", "Review")
+        report(root, "research", "reviewer", rid, "conclusion", "The first check passed.",
+               remaining_work={"summary": "Check the final package", "resume_when": "The package is ready"})
+        return rid, brief, _root(root) / "replies" / rid / "conclusion.delivery.json"
+
+    first, _, first_delivery = partial("first-review")
+    read_inbox(root, registry, "research", "worker", turn_instance_id="turn-first")
+    first_receipt = json.loads(first_delivery.read_bytes())
+    assert first_receipt["kind"] == "requester_cli_read"
+    second, second_brief, second_delivery = partial("second-review")
+    assert not second_delivery.exists()
+
+    hook = dispatch_turn_start_hooks([turn_start_hook(root, registry, "research", "reviewer")])
+    command = shlex.split(hook["required_reads"][0]["command"])
+    assert "--attention-only" in command
+    legacy = {key: value for key, value in first_receipt.items()
+              if key not in {"request_id", "result_key"}}
+    wrong_result = {**first_receipt, "request_id": second, "result_key": "conclusion-00000001"}
+    for receipt in (legacy, first_receipt, wrong_result):
+        second_delivery.write_text(json.dumps(receipt))
+        before = second_delivery.read_bytes()
+        view = json.loads(subprocess.run(command, cwd=root, capture_output=True, check=True, timeout=60).stdout)
+        assert [row["brief"] for row in view["items"]] == [second_brief]
+        assert [row["request_id"] for row in view["open_request_summaries"]] == [first]
+        compact = {row["request_id"]: row for row in view["unfinished_delegations"]["items"]}
+        assert compact[second]["step"] == "recover_evidence"
+        assert second_delivery.read_bytes() == before
+
+    assert first_receipt["request_id"] == first
+    assert first_receipt["result_key"] == "conclusion"
+    with pytest.raises(ValueError, match="peer return delivery receipt scope mismatch"):
+        read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
+    assert json.loads(second_delivery.read_bytes()) == wrong_result
+
+    second_delivery.write_text(json.dumps(legacy))
+    read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
+    restored = json.loads(second_delivery.read_bytes())
+    assert restored["request_id"] == second
+    assert restored["result_key"] == "conclusion"
+    assert restored["model_turn"]["turn_instance_id"] == "turn-recovery"
+    view = json.loads(subprocess.run(command, cwd=root, capture_output=True, check=True, timeout=60).stdout)
+    assert view["items"] == []
+    assert {row["request_id"] for row in view["open_request_summaries"]} == {first, second}
+
+
 def test_invalid_receipt_and_invalid_entries_are_visible_as_unavailable(flow):
     root, registry, _store, create = flow
     _session, _turn, receipt = create()
@@ -158,17 +523,32 @@ def test_separate_agent_has_no_access_to_another_receivers_agenda(flow):
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("reader_output_bytes", [5_000, 64_000])
+def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
+    tmp_path, monkeypatch, provider, reader_output_bytes,
+):
+    from loopx.control_plane.turn_driver.decision_capture import (
+        read_context_read_reference,
+    )
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_context_first_read import read_selection
     from tests.control_plane.test_quota_settlement_cli import (
-        AGENT_ID, GOAL_ID, TURN_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
-        _run_cli, _spend_run_count, _write_fixture,
+        AGENT_ID,
+        GOAL_ID,
+        TURN_ID,
+        _heartbeat_receipt_count,
+        _initialize_fixture_authority,
+        _run_cli,
+        _spend_run_count,
+        _write_fixture,
     )
-    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    if reader_output_bytes == 64_000:
+        monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", str(reader_output_bytes))
+    else:
+        monkeypatch.delenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     with state.open("a", encoding="utf-8") as stream:
@@ -207,16 +587,20 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(tmp_path,
     assert first[cli + "/selection_required"] is True
     assert first[cli + "/spend_allowed_now"] is False
     assert first["/interaction_contract/agent_channel/delivery_allowed"] is False
-    assert address not in first and address + "/items" not in first
+    agenda_summary = first.get(address, {})
+    assert isinstance(agenda_summary, dict) and "items" not in agenda_summary
+    items_address = address + "/items"
+    assert not any(key == items_address or key.startswith(items_address + "/") for key in first)
     assert first[address + "/incoming_count"] == len(request_ids) == 23
     assert first[address + "/omitted_count"] > 0
     read, = (row for row in first["/interaction_contract/agent_channel/required_reads"] if row.get("kind") == "operator_inbox")
     command = shlex.split(read["command"])
     assert command[0] == str(console)
-    def invoke(argv):
+    assert "--attention-only" in command
+    def invoke(argv, output_limit=12_000):
         result = subprocess.run(argv, cwd=project, capture_output=True, timeout=40)
         assert result.returncode == 0, result.stderr
-        assert 0 < len(result.stdout) <= 12_000
+        assert 0 < len(result.stdout) <= output_limit
         return result.stdout.decode()
 
     def read_receipts():
@@ -224,6 +608,7 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(tmp_path,
         return {file.relative_to(root): file.read_bytes() for file in root.rglob("*.json")}
 
     cursor, seen, captured_pages, logical_pages = None, set(), 0, 0
+    largest_reader_output = 0
     while True:
         stdout = invoke([*command, *(["--cursor", cursor] if cursor else [])])
         page = json.loads(stdout.split("\n```json\n", 1)[1].removesuffix("\n```\n"))
@@ -240,10 +625,25 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(tmp_path,
             direct = shlex.split(page["recovery_command"])
             assert direct[:3] == reader[:3]
             assert direct[direct.index("--capture-sha256") + 1] == pinned
+            for argv in (reader, direct):
+                for option in ("--page-bytes", "--max-page-output-bytes"):
+                    assert int(argv[argv.index(option) + 1]) == reader_output_bytes
             before = read_receipts()
             raw = bytearray()
+            if reader_output_bytes == 5_000:
+                first = page["first_page"]
+                assert len(stdout.encode("utf-8")) <= 5_000
+                assert first["sha256"] == pinned and first["offset"] == 0 and not first["eof"]
+                raw.extend(first["content"].encode("utf-8"))
+                assert first["next_offset"] == len(raw) > 0
+                reader = shlex.split(first["next_command"])
+                assert int(reader[reader.index("--offset") + 1]) == len(raw)
+            else:
+                assert "first_page" not in page
             while reader:
-                part = json.loads(invoke(reader))
+                stdout = invoke(reader, reader_output_bytes)
+                largest_reader_output = max(largest_reader_output, len(stdout.encode("utf-8")))
+                part = json.loads(stdout)
                 assert part["ok"] and part["offset"] == len(raw) and part["sha256"] == pinned
                 raw.extend(part["content"].encode("utf-8"))
                 assert len(raw) > part["offset"]
@@ -252,14 +652,15 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(tmp_path,
                 if reader:
                     assert reader[:3] == direct[:3] and "--capture-sha256" not in reader
                     assert Path(reader[reader.index("--reference-file") + 1]) == reference_path
+                    assert int(reader[reader.index("--max-page-output-bytes") + 1]) == reader_output_bytes
                 captured_pages += 1
             assert raw == saved.read_bytes()
             if logical_pages == 1:
                 reference_path.unlink()
                 failed = subprocess.run(shlex.split(page["command"]), cwd=project, capture_output=True, timeout=40)
-                assert failed.returncode == 1 and len(failed.stdout) <= 12_000
+                assert failed.returncode == 1 and len(failed.stdout) <= 5_000
                 assert "content" not in json.loads(failed.stdout)
-                recovered = json.loads(invoke(direct))
+                recovered = json.loads(invoke(direct, reader_output_bytes))
                 assert recovered["offset"] == 0 and recovered["sha256"] == pinned
                 assert raw.startswith(recovered["content"].encode("utf-8"))
             assert read_receipts() == before
@@ -273,6 +674,10 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(tmp_path,
         if cursor is None:
             break
     assert seen == request_ids and logical_pages == 2 and captured_pages > 1
+    if reader_output_bytes == 64_000:
+        # The 23-request fixture fits in a handful of declared large pages.
+        assert captured_pages <= 8
+    assert (largest_reader_output > 5_000) is (reader_output_bytes > 5_000)
     _, saved = read_selection(view["recovery"]["command"] + " --select " + shlex.quote(address))
     assert saved[address] == channel["work_context"]["sources"][index]["content"]["unfinished_delegations"]
     assert path.read_bytes() == original
@@ -294,7 +699,7 @@ def test_large_inbox_does_not_fall_back_to_unbounded_output(flow):
     invocation = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry), "--runtime-root", str(root),
         "manager-inbox", "read", "--format", "markdown", "--goal-id", "research", "--agent-id", "worker"]
     result = subprocess.run(invocation, cwd=root, capture_output=True, timeout=40)
-    assert result.returncode == 1 and len(result.stdout) <= 12_000
+    assert result.returncode == 1 and len(result.stdout) <= 5_000
     output = result.stdout.decode()
     failure = json.loads(output.split("\n```json\n", 1)[1].removesuffix("\n```\n"))
     assert not failure["ok"] and not failure["read_complete"]
@@ -331,7 +736,7 @@ def test_large_inbox_reader_commands_run_verbatim_in_powershell(flow, directory)
     opening = subprocess.run([*powershell, "-Command", required_read["command"]], cwd=root, env=environment,
         capture_output=True, timeout=60)
     assert opening.returncode == 0, opening.stderr
-    assert 0 < len(opening.stdout) <= 12_000
+    assert 0 < len(opening.stdout) <= 5_000
     markdown = opening.stdout.decode().replace("\r\n", "\n")
     view = json.loads(markdown.split("\n```json\n", 1)[1].removesuffix("\n```\n"))
     before = {p.relative_to(root): p.read_bytes() for p in _root(root).rglob("*.json")}
@@ -342,7 +747,7 @@ def test_large_inbox_reader_commands_run_verbatim_in_powershell(flow, directory)
         output = subprocess.run([*powershell, "-Command", command], cwd=root, env=environment,
             capture_output=True, timeout=60)
         assert output.returncode == 0, output.stderr
-        assert 0 < len(output.stdout) <= 12_000
+        assert 0 < len(output.stdout) <= 5_000
         page = json.loads(output.stdout)
         assert page["ok"] and page["offset"] == len(original) and page["sha256"] == view["sha256"]
         original.extend(page["content"].encode())
@@ -362,11 +767,19 @@ def test_large_inbox_reader_commands_run_verbatim_in_powershell(flow, directory)
 def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
     tmp_path, monkeypatch, provider, delivery, partial, parent_context,
 ):
-    from control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from control_plane.canonical_authority_fixture import (
+        initialize_canonical_authority,
+        isolate_sqlite_runtime,
+    )
+
+    from loopx.control_plane.coordination.runtime_shadow import (
+        build_todo_runtime_shadow_projection,
+    )
     from loopx.control_plane.testing.canary_harness import write_fixture_registry
     from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source
-    from loopx.control_plane.todos.goal_todo_projection import retained_todo_summary_fields
+    from loopx.control_plane.todos.goal_todo_projection import (
+        retained_todo_summary_fields,
+    )
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     # A module launched from the checkout can mask a stale inherited package.
@@ -424,7 +837,8 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
     })
     acknowledge(root, "research", "reviewer", peer["request_id"], "adopt", "Review the artifact", registry=registry)
     report(root, "research", "reviewer", peer["request_id"], "conclusion", "The artifact retains an explicit limit.", registry=registry)
-    code, inbox = run(*prefix, "manager-inbox", "read", "--goal-id", "research", "--agent-id", "worker")
+    code, inbox = run(*prefix, "manager-inbox", "read", "--goal-id", "research", "--agent-id", "worker",
+                      "--attention-only")
     assert code == 0 and inbox["ok"]
     assert inbox["peer_returns"]["items"][0]["request_id"] == peer["request_id"]
     code, tracking = run(*prefix, "manager-inbox", "status", "--goal-id", "research", "--agent-id", "worker",
@@ -432,7 +846,10 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
     assert code == 0 and tracking["rows"][0]["read"]["at"]
     before = {p.relative_to(root): p.read_bytes() for p in _root(root).rglob("*.json")}
     if delivery == "native_files":
-        from loopx.control_plane.turn_driver.codex_context import codex_context_directory, codex_context_hook
+        from loopx.control_plane.turn_driver.codex_context import (
+            codex_context_directory,
+            codex_context_hook,
+        )
         (tmp_path / "captures").mkdir()
         (tmp_path / "context").mkdir(mode=0o700)
         monkeypatch.setenv("CODEX_THREAD_ID", "agenda-session")
@@ -442,7 +859,7 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
     for turn_id in ("agenda-turn-one", "agenda-turn-two"):
         # This branch consumes machine JSON; the model-facing branch below must
         # exercise the real capture transport even under an inline parent.
-        presentation = ["--turn-envelope", "--context-delivery", "off"] if delivery == "host_envelope" else [
+        presentation = ["--context-delivery", "off"] if delivery == "host_envelope" else [
             "--codex-app", "--context-delivery", "on", "--decision-output-root", str(tmp_path / "captures"),
             "--codex-context-root", str(tmp_path / "context")]
         code, packet = run(*prefix, "quota", "should-run", "--goal-id", "research",
@@ -474,7 +891,9 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
                 assert page["next_offset"] == len(content) > page["offset"]
                 command = page["next_command"]
             assert pages > 1, "Exercise complete selected-context pagination."
-            from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+            from tests.control_plane.codex_checkpoint_fixture import (
+                selected_context_values,
+            )
 
             values = selected_context_values(content.decode("utf-8"))
             pointer = next(key for key in values if key.endswith("/content/unfinished_delegations"))
@@ -484,9 +903,10 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
         else:
             assert packet["schema_version"] == "loopx_turn_envelope_v1"
             channel = packet["interaction_contract"]["agent_channel"]
-            source = next(row for row in channel["work_context"]["sources"] if row.get("hook_id") == "manager.context_inbox")
+            work_context = channel["work_context"]
+            source = next(row for row in work_context["sources"] if row.get("hook_id") == "manager.context_inbox")
             content, required_reads = source["content"], channel["required_reads"]
-            assert channel["work_context"]["complete"] is True
+            assert work_context["complete"] is True
         assert content["read_complete"] is False
         rows = {row["request_id"]: row for row in content["unfinished_delegations"]["items"]}
         assert set(rows) == {receipt["request_id"], queued["request_id"], peer["request_id"]}
@@ -500,7 +920,8 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
         manager_argv = shlex.split(manager_read["command"])
         assert "manager-inbox" in manager_argv and "read" in manager_argv
         assert "--turn-instance-id" not in manager_argv
-        assert "markdown" in manager_argv
+        assert "--attention-only" in manager_argv
+        assert manager_argv[manager_argv.index("--format") + 1] == "markdown"
         assert "Continue the linked work" not in json.dumps(content)
         assert os.environ["LOOPX_CONTEXT_DELIVERY"] == parent_context
     if delivery == "native_files":

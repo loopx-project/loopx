@@ -108,8 +108,7 @@ def load_json_object_or_file(
 def split_explore_result_input(vision_packet, result_path, *, scope_context=None):
     """Transport explicit attachments; the capability owns validation/conflicts.
 
-    Keep the generic vision packet separate. No attachment means no capability
-    call, and neither ordinary vision fields nor local files imply a finding.
+    Keep the generic vision packet separate.
     """
     attachments = []
     if isinstance(vision_packet, dict) and "explore_result" in vision_packet:
@@ -274,7 +273,6 @@ def parse_refresh_state_inputs(
             existing_agent_vision=None,
             merge_patch=False,
             require_path_delta_for_durable_change=False,
-            allow_terminal_stride_path=True,
         )
 
     progress_observation = inline_progress_observation(args)

@@ -11,6 +11,7 @@ from ...agent_registry import registered_agent_ids_for_goal
 from ...repository_identity import (
     normalize_repository_identity,
     resolve_project_identity,
+    workspace_git_environment,
 )
 from ..todos.contract import normalize_todo_claimed_by, normalize_todo_task_repository
 from .delivery_workspace import (
@@ -39,6 +40,8 @@ def _is_same_or_child_path(path: Path, root: Path) -> bool:
 
 
 def _git_command_output(path: Path, *args: str) -> str | None:
+    from ...extensions.process_runtime import no_console_creationflags
+
     try:
         result = subprocess.run(
             ["git", "-C", str(path), *args],
@@ -47,6 +50,8 @@ def _git_command_output(path: Path, *args: str) -> str | None:
             stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
             timeout=1.5,
+            creationflags=no_console_creationflags(),
+            env=workspace_git_environment(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -61,9 +66,10 @@ def _git_worktree_root(path: Path) -> Path | None:
     if not output:
         return None
     try:
-        return Path(output).expanduser().resolve()
+        root = Path(output).expanduser().resolve()
     except OSError:
         return None
+    return root if _is_same_or_child_path(path, root) else None
 
 
 def _git_common_dir(root: Path) -> Path | None:
@@ -134,11 +140,15 @@ def _capture_local_goal_workspace(
 
 def _git_origin_is_absent(path: Path) -> bool:
     """Only Git's missing-key result permits local fallback; errors do not."""
+    from ...extensions.process_runtime import no_console_creationflags
+
     try:
         result = subprocess.run(
             ["git", "-C", str(path), "config", "--get", "remote.origin.url"],
             check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=1.5,
+            creationflags=no_console_creationflags(),
+            env=workspace_git_environment(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -233,16 +243,31 @@ def delivery_workspace_repository(value: Any) -> str | None:
 
 
 def observe_goal_delivery_workspace_isolation(
-    goal: dict[str, Any], selected_todo: dict[str, Any],
+    goal: dict[str, Any],
+    selected_todo: dict[str, Any],
+    *,
+    project_asset: Mapping[str, Any] | None = None,
+    captured_local_workspace: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Preview settlement's typed policy, without granting workspace admission.
 
     Observe the registered target so a foreign caller cwd cannot turn a local
     Goal into a Git task. Refresh still verifies the actual producing workspace.
     """
-    from ..quota.settlement_workspace_causality import build_delivery_workspace_causality
+    from ..quota.selected_todo_projection import resolve_selected_todo_write_contract
+    from ..quota.settlement_workspace_causality import (
+        build_delivery_workspace_causality,
+        uses_registered_verification_workspace,
+    )
 
-    causality = build_delivery_workspace_causality(selected_todo)
+    goal_project_asset = goal.get("project_asset") if isinstance(goal, Mapping) else None
+    causality_todo = resolve_selected_todo_write_contract(
+        selected_todo,
+        goal.get("agent_todos") if isinstance(goal, Mapping) else None,
+        project_asset.get("agent_todos") if isinstance(project_asset, Mapping) else None,
+        goal_project_asset.get("agent_todos") if isinstance(goal_project_asset, Mapping) else None,
+    )
+    causality = build_delivery_workspace_causality(causality_todo)
     if (causality or {}).get("requirement") == "not_required":
         return {}
     repo = goal.get("repo") or goal.get("project") or goal.get("root")
@@ -251,20 +276,34 @@ def observe_goal_delivery_workspace_isolation(
     if repo and goal_id and not selected_todo.get("task_repository"):
         root = Path(str(repo)).expanduser()
         if root.is_absolute():
-            workspace = capture_delivery_workspace(
-                root, local_goal_id=str(goal_id), local_project_root=root,
-            )
+            if (
+                isinstance(captured_local_workspace, Mapping)
+                and captured_local_workspace.get("goal_id") == str(goal_id)
+                and captured_local_workspace.get("root") == str(root)
+            ):
+                workspace = captured_local_workspace.get("workspace")
+            else:
+                workspace = capture_delivery_workspace(
+                    root, local_goal_id=str(goal_id), local_project_root=root,
+                )
     policy = goal.get("workspace_guard_policy")
     policy = policy if isinstance(policy, dict) else {}
+    explicit_requirement = policy.get("peer_independent_worktree_required")
+    task_repository = selected_todo.get("task_repository")
+    registered_verification = workspace is not None and uses_registered_verification_workspace(
+        causality, task_repository=task_repository,
+        explicit_peer_worktree_requirement=explicit_requirement,
+    )
     workspace, required = qualify_delivery_workspace_isolation(
         workspace, multi_agent_goal=len(registered_agent_ids_for_goal(goal)) > 1,
-        explicit_peer_worktree_requirement=policy.get("peer_independent_worktree_required"),
-        task_repository=selected_todo.get("task_repository"),
+        explicit_peer_worktree_requirement=False if registered_verification else explicit_requirement,
+        task_repository=task_repository,
     )
     # The preview needs policy and kind, not a second producing-workspace receipt.
     return {
         "identity_kind": (workspace or {}).get("identity_kind"),
         "peer_independent_worktree_required": required,
+        **({"registered_verification_workspace": True} if registered_verification else {}),
     }
 
 
@@ -274,6 +313,11 @@ def delivery_workspace_refresh_hint(isolation: dict[str, Any]) -> str:
         return (
             "independent git worktree that produced the delivery; otherwise "
             "--delivery-workspace-path for that worktree"
+        )
+    if isolation.get("registered_verification_workspace") is True:
+        return (
+            "registered Goal workspace used for verification; otherwise "
+            "--delivery-workspace-path for that workspace"
         )
     if isolation.get("identity_kind") == "local_goal":
         return (
@@ -393,10 +437,12 @@ def _peer_work_requires_isolated_workspace(
     )
     if not isinstance(candidate, dict):
         return False
-    if candidate.get("required_write_scopes"):
-        return True
     if str(candidate.get("task_class") or "").strip().lower() == "continuous_monitor":
         return False
+    if isinstance(candidate.get("task_repository"), str) and candidate["task_repository"].strip():
+        return True
+    if candidate.get("required_write_scopes"):
+        return True
     action_kind = str(candidate.get("action_kind") or "").strip().lower()
     return action_kind in PEER_WRITE_ACTION_KINDS or action_kind.startswith(
         tuple(f"{prefix}_" for prefix in PEER_WRITE_ACTION_KINDS)
@@ -407,6 +453,8 @@ def observe_goal_local_workspace(
     goal: dict[str, Any],
     selected_todo: dict[str, Any] | None,
     allowed_write_scopes: list[str] | None = None,
+    *,
+    captured_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reuse the registered workspace identity and project its existing grants."""
     empty: dict[str, Any] = {}
@@ -422,6 +470,13 @@ def observe_goal_local_workspace(
     snapshot = capture_delivery_workspace(
         root, local_goal_id=str(goal_id), local_project_root=root
     )
+    if captured_out is not None:
+        captured_out.clear()
+        captured_out.update({
+            "root": str(root),
+            "goal_id": str(goal_id),
+            "workspace": snapshot,
+        })
     if not snapshot or snapshot.get("identity_kind") != "local_goal":
         return empty
     boundary = goal.get("coordination") or {}
@@ -456,6 +511,8 @@ def build_agent_workspace_guard(
     selected_todo: dict[str, Any] | None = None,
     current_path: Path | None = None,
     local_workspace: dict[str, Any] | None = None,
+    project_asset: Mapping[str, Any] | None = None,
+    raw_agent_todo_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if not isinstance(agent_identity, dict):
         return None
@@ -472,6 +529,17 @@ def build_agent_workspace_guard(
         if isinstance(selected_todo, dict) and selected_todo
         else next(iter(_peer_candidate_items(agent_todo_summary)), {})
     )
+    if candidate:
+        from ..quota.selected_todo_projection import resolve_selected_todo_write_contract
+
+        goal_project_asset = goal.get("project_asset") if isinstance(goal, Mapping) else None
+        candidate = resolve_selected_todo_write_contract(
+            candidate,
+            goal.get("agent_todos") if isinstance(goal, Mapping) else None,
+            project_asset.get("agent_todos") if isinstance(project_asset, Mapping) else None,
+            goal_project_asset.get("agent_todos") if isinstance(goal_project_asset, Mapping) else None,
+            raw_agent_todo_summary,
+        ) or candidate
     local = (
         local_workspace
         if local_workspace is not None
@@ -483,7 +551,7 @@ def build_agent_workspace_guard(
     if not _peer_work_requires_isolated_workspace(
         workspace_guard_policy,
         agent_todo_summary,
-        selected_todo=selected_todo,
+        selected_todo=(candidate if candidate else selected_todo),
         local_goal_workspace=local_admitted,
     ):
         return None
@@ -515,23 +583,21 @@ def build_agent_workspace_guard(
         repo_path = Path(str(repo_value)).expanduser()
         if not repo_path.is_absolute():
             return None
-        if _is_same_or_child_path(current_path, repo_path):
-            current_workspace = "canonical_checkout"
+        current_root = _git_worktree_root(current_path)
+        if current_root is None:
+            current_workspace = (
+                "canonical_checkout" if _is_same_or_child_path(current_path, repo_path)
+                else "not_git_worktree"
+            )
         else:
             canonical_root = _git_worktree_root(repo_path) or repo_path
-            current_root = _git_worktree_root(current_path)
-            canonical_common = _git_common_dir(canonical_root)
-            current_common = _git_common_dir(current_root) if current_root else None
-            if current_root is None:
-                current_workspace = "not_git_worktree"
-            elif (
-                canonical_common is None
-                or current_common is None
-                or current_common != canonical_common
-            ):
-                current_workspace = "foreign_git_worktree"
-            elif current_root == canonical_root:
+            # An independent linked worktree can live below the Goal checkout.
+            if current_root == canonical_root:
                 current_workspace = "canonical_checkout"
+            else:
+                canonical_common = _git_common_dir(canonical_root)
+                if canonical_common is None or _git_common_dir(current_root) != canonical_common:
+                    current_workspace = "foreign_git_worktree"
     if not current_workspace:
         return None
     required_action = (

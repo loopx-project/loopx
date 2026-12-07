@@ -11,7 +11,7 @@ import pytest
 
 from loopx.chat.coordination import PROJECT_CONTEXT_VERSION
 from loopx.chat_agent import CodexChatAgentSession, CodexChatAgentError
-from loopx.chat_manager_context import collect_manager_turn_context
+from loopx.chat.manager_context import collect_manager_turn_context
 from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.manager_context import pending
@@ -88,7 +88,7 @@ def test_stop_during_native_start_binds_current_turn_without_borrowing_previous_
     adapter = CodexAppServerAdapter(native)
     calls = []
 
-    def send(message, *, on_event):
+    def send(message, *, on_event, **_transport_options):
         starting.set()
         assert bind.wait(3)
         on_event("turn.started", {"upstream_turn_id": "current-native"})
@@ -107,7 +107,7 @@ def test_stop_during_native_start_binds_current_turn_without_borrowing_previous_
         turn, _ = controller.submit_turn(session_id=sid, client_turn_id="starting-stop", message="run",
             work_dir=tmp_path, objective="sample")
         tid = turn["turn_id"]
-        assert starting.wait(2)
+        assert starting.wait(2), store.load_turn(sid, tid)
         result, errors = [], []
         def stop():
             try:
@@ -160,7 +160,7 @@ def project(tmp_path, monkeypatch, request):
 
 def test_project_evidence_scopes_before_reads_and_rejects_remote_and_other_goal(project, monkeypatch):
     root, registry, _ = project
-    import loopx.chat_manager_context as context_module
+    import loopx.chat.manager_context as context_module
     original = context_module.build_goal_portfolio
     scopes = []
 

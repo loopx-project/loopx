@@ -16,7 +16,7 @@ LoopX Turn protocol:
 ```text
 LoopX quota should-run
     -> loopx turn run-once
-    -> loopx.dsh_goal_mode adapter (python -m loopx.dsh_goal_mode)
+    -> loopx.hosts.dsh adapter (python -m loopx.hosts.dsh)
     -> DeepSeek Harness Python SDK / dsh runtime
     -> typed loopx_turn_result_v0
     -> independent validator
@@ -25,8 +25,8 @@ LoopX quota should-run
 
 ## What This Connector Adds
 
-- A thin adapter, now a first-class goal-mode subpackage at
-  `loopx/dsh_goal_mode/` (run with `python -m loopx.dsh_goal_mode`; the
+- A thin adapter, now a host-adapter subpackage at
+  `loopx/hosts/dsh/` (run with `python -m loopx.hosts.dsh`; the
   historical `scripts/dsh_turn_host_adapter.py` launcher still works),
   that translates
   `loopx_turn_host_request_v0` into one bounded dsh session prompt and parses
@@ -97,7 +97,7 @@ loopx turn run-once \
   --execution-mode isolated-headless \
   --project "$PWD" \
   --host-adapter-request-schema loopx_turn_host_request_v1 \
-  --host-adapter-command-json '["python3", "-m", "loopx.dsh_goal_mode", "--dsh-home", "/path/to/dsh-home", "--cordis", "/path/to/cordis.yml", "--model", "deepseek-flash"]' \
+  --host-adapter-command-json '["python3", "-m", "loopx.hosts.dsh", "--dsh-home", "/path/to/dsh-home", "--cordis", "/path/to/cordis.yml", "--model", "deepseek-flash"]' \
   --validation-command-json '["python3", "/path/to/verify-postcondition.py"]' \
   --execute
 ```
@@ -142,9 +142,7 @@ artifact validators must still verify their own task identity and revision.
 `fresh` 按本次 Turn 选择新上下文，同一事务重试保持身份；默认
 `resume` 按 Goal/Agent/Todo 延续。Agent 可以长期存在，但独立
 问题应使用新上下文，不能把另一个 Todo 的旧任务包当成交接。宿主将上述四个
-本次调用身份变量传给运行时工具，覆盖陈旧值；无 Todo 时为空。这是覆盖映射，
-不是环境隔离边界：当前 pin 的 SDK 先继承父进程环境，再应用映射，因此父进程
-中的无关凭据也会被继承。应从权限适当的环境启动 DSH。身份变量不扩大权限；
+本次调用身份变量传给运行时工具，覆盖陈旧值；无 Todo 时为空。应从权限适当的环境启动 DSH。身份变量不扩大权限；
 领域任务包和产物仍须校验身份与版本。
 
 ## Run One Governed Turn In Process (`--host dsh`)
@@ -168,10 +166,47 @@ loopx turn run-once \
 Unlike the subprocess mode, provider failures reach the Turn journal as typed
 `loopx_turn_host_failure_v0` kinds (including the SDK's exception-free
 `RunResult.finish_reason == "error"` terminal report), so bounded same-Turn
-retry stays available. This mode does not promise cross-turn dsh session
-continuity or an outer wake/timer. See the adapter README for the home and
+retry stays available. See the adapter README for the home and
 classification precedence, plus the hermetic verification smoke
 (`examples/loopx-turn-dsh-builtin-host-e2e-smoke.py`).
+
+When the installed SDK and bundled runtime versions match and the SDK exposes
+session restore, an ordinary built-in `resume` Turn records the confirmed native
+session in the existing Host Session store.
+Later processes restore that session when the Goal, Agent, Todo, and launch
+profile match. The profile binds the provider, endpoint, model, effort, output
+limit, physical workspace, Harness home, SDK/runtime versions and explicit
+Cordis patch. The binding stores a digest and the opaque session ID. A changed
+profile or unavailable native history refuses input. `fresh` opens a separate
+Turn-scoped session. Ordinary and operation-tool sessions keep separate
+bindings in the same Goal's Host Session store. Existing bindings are reusable
+with the same SDK and runtime. The optional dependency still selects
+`0.1.5rc1`, which does not expose SDK session restore.
+
+SDK 与打包 runtime 版本一致且 SDK 支持会话恢复时，普通 `resume` Turn 将已确认的原生会话登记
+到现有 Host Session 记录。后续进程按原 Goal、Agent、Todo 和启动配置恢复会话。记录保存会话
+ID 和配置摘要。配置变化或原生历史不可用时拒绝提交输入。`fresh` 使用独立的 Turn 会话。同一
+Goal 的普通会话和 operation-tool 会话在 Host Session 存储中分别绑定。同版 SDK 和 runtime
+仍能恢复现有绑定。当前可选安装的 `0.1.5rc1` 未提供 SDK 会话恢复。
+
+For an ordinary built-in Turn, opt in with `--dsh-context-pages`. The prompt
+includes line-sized native `read` ranges for the original observation. When
+the task needs specific fields, pass each known pointer as a separate
+`--select '<pointer>'` in the same `detail_ref.full_decision` command. Follow
+`next_command` for the needed pages. If a pointer is rejected, use the returned
+`recovery_command` to locate the field in the same capture and correct the
+selection. The reader verifies the original file against the admitted digest.
+It remains the recovery route if the temporary native
+pages are unavailable. Missing or changed originals require restoring the
+same capture before dependent work. Omit `--dsh-context-pages` to use the
+standard delivery.
+
+普通内置 Turn 可通过 `--dsh-context-pages` 启用原生分页。任务只需要特定字段时，在
+`detail_ref.full_decision` 提供的同一条命令上，为每个已知字段追加一个
+`--select '<pointer>'`，再按 `next_command` 读完所需页面。字段定位失败时，按返回的
+`recovery_command` 在同一份捕获中查找字段并修正选择。读取器按准入时绑定的摘要校验原始
+文件，临时分页不可用时也可执行。原始文件丢失或变更时，恢复同一份捕获再继续依赖该信息的
+工作。省略此参数使用常规交付方式。
 
 ## Host Selection And Managed Executor Readback
 
@@ -267,8 +302,7 @@ token 也计入输出 token。LoopX 使用 `16384` 的有界产品默认值，�
 `runtime_probe` distinguishes an import probe (`scope: "probing_interpreter"`,
 `module: "deepseek_harness"`) from an injected runner (`scope: "configured_runner"`,
 `module: null`, no import attempted). Availability applies to the answering
-interpreter or runner, not the whole machine, and does not prove provider
-authentication. The Chat refusal directs the operator to run `loopx doctor`
+interpreter or runner. The Chat refusal directs the operator to run `loopx doctor`
 in the service environment, check `python.executable`, and install the SDK in
 that same environment before restarting. Interpreter paths stay in local doctor
 output, outside the Turn payload.
@@ -290,9 +324,8 @@ fact. `plan` reports the same verdict without refusing.
   completion. An independent validator is required before LoopX writeback.
 - The dsh Python SDK is an optional dependency. Core LoopX remains runtime
   dependency-free.
-- The adapter derives an owner-local session id, but LoopX does not project or
-  validate a DSH Host Session Binding. This surface therefore does not claim a
-  managed supervisor or cross-process resume guarantee.
+- Turn admission and settlement remain independent of the DSH Host Session
+  record. The runtime owns native session retention and recovery.
 
 ## Hermetic Validation
 

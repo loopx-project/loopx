@@ -21,6 +21,12 @@ from pathlib import Path
 
 import pytest
 
+from tests.architecture._repo_ast_cache import (
+    iter_python_sources,
+    parse_python_cached,
+    read_text_cached,
+)
+
 from loopx import chat_server, dashboard_launcher
 
 
@@ -32,11 +38,12 @@ ROUTE = "/api/chat/capabilities"
 # hardcoded fetch fails here instead of going unnoticed.
 DECLARED_WEB_CLIENT_RESTATEMENTS = {
     "apps/presentation/dashboard/src/data/chat.ts": 1,
+    "apps/workbench/packages/web/src/loopx/lark-bridge.ts": 1,
 }
 
 
 def _python_modules(root: Path) -> list[Path]:
-    return sorted(path for path in (root / "loopx").rglob("*.py"))
+    return list(iter_python_sources(root / "loopx"))
 
 
 def _web_sources(root: Path) -> list[Path]:
@@ -50,10 +57,32 @@ def _web_sources(root: Path) -> list[Path]:
     sources = []
     for directory, directories, files in os.walk(web, onerror=fail_on_source_error):
         # Dependency installation can replace these directories during the
-        # census. Prune before traversing; first-party I/O errors still fail.
-        directories[:] = [name for name in directories if name != "node_modules"]
-        sources.extend(Path(directory) / name for name in files if name.endswith(".ts"))
+        # census. Prune dependencies and TypeScript test directories/files before
+        # traversing; first-party I/O errors still fail.
+        directories[:] = [
+            name for name in directories if name not in {"node_modules", "test", "tests"}
+        ]
+        sources.extend(
+            Path(directory) / name
+            for name in files
+            if name.endswith(".ts") and not name.endswith((".test.ts", ".spec.ts"))
+        )
     return sorted(sources)
+
+
+def test_web_census_excludes_typescript_test_files(tmp_path: Path) -> None:
+    runtime = tmp_path / "apps" / "client" / "src" / "route.ts"
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text("export const route = '/api/chat/capabilities';", encoding="utf-8")
+    for ignored in (
+        tmp_path / "apps" / "client" / "route.test.ts",
+        tmp_path / "apps" / "client" / "route.spec.ts",
+        tmp_path / "apps" / "client" / "test" / "route.ts",
+        tmp_path / "apps" / "client" / "tests" / "route.ts",
+    ):
+        ignored.parent.mkdir(parents=True, exist_ok=True)
+        ignored.write_text("export const route = '/api/chat/capabilities';", encoding="utf-8")
+    assert _web_sources(tmp_path) == [runtime]
 
 
 def test_web_census_never_enters_dependencies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,10 +123,10 @@ def _module_bindings(root: Path) -> dict[str, int]:
     """Name every module that binds the constant at module level."""
     offenders: dict[str, int] = {}
     for path in _python_modules(root):
-        source = path.read_text(encoding="utf-8")
+        source = read_text_cached(path)
         if CONSTANT_NAME not in source:
             continue
-        tree = ast.parse(source)
+        tree = parse_python_cached(path)
         lines = [
             node.lineno
             for node in tree.body

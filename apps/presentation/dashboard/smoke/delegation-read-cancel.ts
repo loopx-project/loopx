@@ -189,8 +189,9 @@ for (const storage of ["file", "sqlite"]) {
         const row = [...document.querySelectorAll(".personal-message.is-assistant")].at(-1)!;
         const answer = row.querySelector(".personal-md > p")!.getBoundingClientRect();
         const delivery = row.querySelector(".personal-return-delivery")!.getBoundingClientRect();
-        return answer.top >= viewport.top && answer.bottom <= viewport.bottom
-          && delivery.top >= viewport.top && delivery.bottom <= viewport.bottom;
+        const toolbar = document.querySelector(".personal-conversation-find")!.getBoundingClientRect();
+        return answer.top >= Math.max(viewport.top, toolbar.bottom) && answer.bottom <= viewport.bottom
+          && delivery.top >= Math.max(viewport.top, toolbar.bottom) && delivery.bottom <= viewport.bottom;
       }).catch(async error => {
         console.error(JSON.stringify(await page.evaluate(() => ({
           viewport: document.querySelector(".personal-channel-scroll")?.getBoundingClientRect().toJSON(),
@@ -217,6 +218,33 @@ for (const storage of ["file", "sqlite"]) {
       await returned.getByRole("link", {name: /单独阅读完整答复|Read full answer separately/}).scrollIntoViewIfNeeded();
       assert.ok(await returned.getByText("还需核验安装包中的字段映射和失败恢复。", {exact: true}).isVisible());
     }
+    // Reading older content remains a reader choice when native history grows.
+    // Exercise a real wheel event, then append through the existing store owner.
+    const scroller = page.locator(".personal-channel-scroll");
+    await page.waitForFunction(() => {
+      const node = document.querySelector(".personal-channel-scroll")!;
+      return node.scrollHeight - node.scrollTop - node.clientHeight < 2;
+    });
+    const bottom = await scroller.evaluate(node => node.scrollTop);
+    await scroller.hover();
+    await page.mouse.wheel(0, -400);
+    await page.waitForFunction(previous => document.querySelector(".personal-channel-scroll")!.scrollTop < previous - 100, bottom);
+    const readingTop = await scroller.evaluate(node => node.scrollTop);
+    assert.equal(await scroller.evaluate(node => getComputedStyle(node).overflowAnchor), "auto");
+    await fixture("conversation-arrival");
+    await page.getByText("新的委派阅读测试消息。", {exact: true}).waitFor();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    assert.ok(Math.abs(await scroller.evaluate(node => node.scrollTop) - readingTop) < 2,
+      "New native history must not take over an explicit older-message reading position");
+    await page.getByRole("button", {name: /回到最新消息|Latest message/}).click();
+    await page.waitForFunction(() => {
+      const node = document.querySelector(".personal-channel-scroll")!;
+      return node.scrollHeight - node.scrollTop - node.clientHeight < 2;
+    });
+    assert.equal(await scroller.evaluate(node => getComputedStyle(node).overflowAnchor), "none");
+    await page.getByRole("button", {name: /^(总览|Overview)$/}).click();
+    assert.equal(await scroller.evaluate(node => getComputedStyle(node).overflowAnchor), "auto",
+      "The conversation's anchor ownership does not change overview scrolling");
     // Switching steward views keeps the existing conversation connection.
     // Reading a returned answer neither resumes the Session nor starts a Turn.
     assert.deepEqual(writes, reloadWrites);
@@ -226,7 +254,7 @@ for (const storage of ["file", "sqlite"]) {
     assert.deepEqual(errors, []);
     results.push({storage, requests: 61, originalBodyChars: [...body].length, sourceUnchanged: true,
       initial: true, filterRetry: true, staleSearch: true, more: true, multiWindow: true, sourceRecovery: true,
-      returnedAnswerStart: true, completeReaderBody: true, inventoryWrites: 0, reloadSessionResumes: reloadWrites.length, readerTurnsStarted: 0});
+      returnedAnswerStart: true, completeReaderBody: true, manualReadingPreserved: true, inventoryWrites: 0, reloadSessionResumes: reloadWrites.length, readerTurnsStarted: 0});
   } finally {
     // Release before shutdown: cancelled clients do not stop server work.
     child.stdin.write("release\nstop\n");

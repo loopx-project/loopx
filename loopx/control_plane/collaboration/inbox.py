@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
+from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from ...file_lock import (
@@ -20,8 +24,10 @@ from ...file_lock import (
     try_exclusive_file_lock,
     write_bytes_atomic,
 )
+from . import peer_mailbox
 from ..runtime.file_paths import windows_extended_path
 from ..content_digest import BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN
+from ..effect_runtime import effect_runtime_request_scope
 from ..todos.contract import TODO_ID_PATTERN
 
 if TYPE_CHECKING:
@@ -56,7 +62,9 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None) -> dict:
         ) if key in item} for item in request["items"]]
     # Full source pages may exceed the ordinary wire even when every record is legal.
     snapshot = request["operation"] in {"pending", "turn_start", "receiver_read", "returns"}
-    snapshot = snapshot or len(request.get("rows", [])) > 1 or request.get("include_agenda") is True
+    snapshot = snapshot or len(request.get("rows", [])) > 1 or any(
+        request.get(option) is True for option in ("include_agenda", "return_statuses_only")
+    )
     try:
         result = effect_runtime_result("collaboration.inbox.read", facts, large_local_snapshot=snapshot)
     except EffectRuntimeRejected as exc:
@@ -85,6 +93,13 @@ def _root(runtime_root: Path) -> Path:
 
 
 def _write(path: Path, value: dict) -> None:
+    if (len(path.parents) >= 4 and path.parents[1].name == "entries"
+            and path.parents[2].name == "manager-context" and path.parents[3].name == ".local"):
+        peer_mailbox.update_receiver(path, value)
+    _write_file(path, value)
+
+
+def _write_file(path: Path, value: dict) -> None:
     # A concurrent status reader on Windows can briefly deny replacement.
     # Retry only the atomic publication, inside the caller's existing fence.
     write_bytes_atomic(
@@ -96,12 +111,117 @@ def _write(path: Path, value: dict) -> None:
 
 
 def _read(path: Path) -> dict:
-    if path.stat().st_size > 128_000:
+    stored = peer_mailbox.read_message(path)
+    if stored is not None:
+        return stored
+    return _read_file(path)
+
+
+def _read_file(path: Path) -> dict:
+    size = path.stat().st_size
+    if size > 128_000:
         raise ValueError("manager context record too large")
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("invalid manager context record")
     return value
+
+
+def _registered_chat_route(root: Path, request_id: str) -> dict | None:
+    if not isinstance(request_id, str) or not BARE_SHA256_PATTERN.fullmatch(request_id):
+        raise ValueError("invalid context request id")
+    try:
+        route = _read_file(_root(root) / "roundtrips" / (request_id + ".json"))
+    except FileNotFoundError:
+        return None
+    if route.get("kind") == "peer" or any(
+        not isinstance(route.get(key), str) or not route[key]
+        for key in ("session_id", "client_turn_id", "channel_id")
+    ):
+        return None
+    return route
+
+
+def _matches_registered_chat_route(route: dict, row: dict) -> bool:
+    return (row.get("source_kind") != "peer" or "recipient" in row) and all(
+        row.get(key) == route.get(key) for key in ("request_id", "goal_id", "agent_id", "source_id", "goal_ref")
+    )
+
+
+def _read_peer_return_route(path: Path, *, require_local: bool = False) -> dict:
+    """Resolve the route for a peer action, including older File peers."""
+    try:
+        prior = _read_file(path)
+    except FileNotFoundError:
+        stored = peer_mailbox.return_route(path)
+        if stored is None:
+            raise
+        return stored
+    local_peer = prior.get("kind") == "peer" and "recipient" not in prior
+    if require_local and (not local_peer or prior.get("channel_id") != "peer"):
+        raise ValueError("peer return route identity conflict")
+    if local_peer:
+        stored = peer_mailbox.return_route(path)
+        if stored is not None and stored != prior:
+            raise ValueError("peer return route identity conflict")
+    return prior
+
+
+def _project_peer_entry(path: Path, entry: dict) -> None:
+    """Repair a missing view or a prior state of the same controlled request."""
+    try:
+        prior = _read_file(path)
+    except FileNotFoundError:
+        _write_file(path, entry)
+        return
+    if prior == entry:
+        return
+    old = dict(prior)
+    previous = old.pop("request_control", None)
+    current = dict(entry)
+    control = current.pop("request_control", None)
+    if old != current or not isinstance(control, dict):
+        raise ValueError("conflicting receiver projection")
+    if "request_control" in prior and not _prior_request_control(previous, control):
+        raise ValueError("conflicting request control projection")
+    _write_file(path, entry)
+
+
+def _prior_request_control(previous, current: dict) -> bool:
+    # Operations and revisions append. Read, assessment, cancellation and
+    # reservation settlement may fill an empty slot exactly once.
+    if not isinstance(previous, dict) or previous.keys() != current.keys():
+        return False
+    for key, before in previous.items():
+        after = current[key]
+        if key == "cancellation" and before is None:
+            continue
+        if key not in {"operations", "revisions", "reservations"}:
+            if before != after:
+                return False
+            continue
+        if not isinstance(before, list) or not isinstance(after, list) or len(before) > len(after):
+            return False
+        if key == "revisions" and not before:
+            return False
+        nullable = {"revisions": {"read_at", "assessment"}, "reservations": {"terminal"}}.get(key, set())
+        for earlier, later in zip(before, after):
+            if not isinstance(earlier, dict) or not isinstance(later, dict) or earlier.keys() != later.keys():
+                return False
+            if any(value != later[field] for field, value in earlier.items()
+                   if field not in nullable or value is not None):
+                return False
+    return True
+
+
+def entry_paths(runtime_root: Path, request_id: str | None = None) -> list[Path]:
+    if request_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", request_id):
+        return []
+    owner = _root(runtime_root)
+    paths = set((owner / "entries").glob("*/" + (request_id or "*") + ".json"))
+    for receiver, rid in peer_mailbox.addresses(owner, request_id):
+        paths.add(owner / "entries" / receiver / (rid + ".json"))
+    return sorted(paths)
 
 
 def _target(
@@ -208,6 +328,7 @@ def plan_request_publication(request, *, entry, operation=None):
 
 
 
+@effect_runtime_request_scope()
 def pending(
     runtime_root: Path, goal_id: str, agent_id: str, *, cursor: str | None = None,
     operation_cursor: str | None = None, request_id: str | None = None,
@@ -223,7 +344,10 @@ def pending(
 
 def _pending_result(root, snapshot, scope, operation_cursor):
     result = snapshot["result"]
-    if "request_id" in result or snapshot.get("completed") or snapshot.get("native_child_continuation"):
+    # A completed request page has no read effects left, but an explicitly
+    # requested operation page still has its own independent cursor.
+    if ("request_id" in result or snapshot.get("native_child_continuation")
+            or (snapshot.get("completed") and operation_cursor is None)):
         return result
     from .operation_handoff import pending_operation_handoffs
 
@@ -255,6 +379,7 @@ def controlled_request_readback(root: Path, row: dict[str, Any]) -> dict[str, An
     return _pending_receipt_states(root, [row])[0]
 
 
+@effect_runtime_request_scope()
 def acknowledge(
     runtime_root: Path,
     goal_id: str,
@@ -289,16 +414,19 @@ def acknowledge(
                 request_revision=request_revision,
                 request_revision_digest=request_revision_digest,
             )
-    if not BARE_SHA256_PATTERN.fullmatch(request_id):
-        raise ValueError("invalid context request id")
     target = _record_identity(goal_id, agent_id, scope)
+    route = _registered_chat_route(runtime_root, request_id)
+    include_peer = route is None
     entry = _entry(
         runtime_root,
         goal_id,
         agent_id,
         request_id,
         scope=scope,
+        include_peer=include_peer,
     )
+    if route is not None and not _matches_registered_chat_route(route, entry):
+        raise ValueError("context return route identity mismatch")
     if (
         decision not in {"adopt", "defer", "reject", "no_change"}
         or not reason.strip()
@@ -316,13 +444,18 @@ def acknowledge(
     value = {"request_id": request_id, **target, "decision": decision, "reason": reason}
     path = _root(runtime_root) / "decisions" / (request_id + ".json")
     with _request_lock(runtime_root, request_id, scope, path.with_suffix(".lock")):
-        current = _entry(runtime_root, goal_id, agent_id, request_id, scope=scope)
+        current = _entry(runtime_root, goal_id, agent_id, request_id, scope=scope, include_peer=include_peer)
+        if route is not None and (
+            route != _registered_chat_route(runtime_root, request_id)
+            or not _matches_registered_chat_route(route, current)
+        ):
+            raise ValueError("context return route changed during assessment")
         if "request_control" in current:
             from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
             from .goal_instance_scope import goal_accepts_collaboration
 
-            prior, prior_error = _receipt(runtime_root, "decisions", current)
-            read, read_error = _receipt(runtime_root, "reads", current)
+            prior, prior_error = _receipt(runtime_root, "decisions", current, include_peer=include_peer)
+            read, read_error = _receipt(runtime_root, "reads", current, include_peer=include_peer)
             try:
                 plan = effect_runtime_result("collaboration.request.assess", {
                     "entry": current, "actor_agent_id": agent_id, "observed_at": _now(),
@@ -334,13 +467,15 @@ def acknowledge(
                 raise ValueError(str(exc)) from exc
             if plan["changed"]:
                 entry_path = _root(runtime_root) / "entries" / _hash(_target(goal_id, agent_id, scope)) / (request_id + ".json")
-                _write(entry_path, plan["entry"])
+                write = _write if include_peer else _write_file
+                write(entry_path, plan["entry"])
             return {"ok": True, **value, "request_revision": plan["result"]["revision"],
                 "current_request_revision": plan["view"]["revision"], "request_control": plan["view"]}
         if request_revision is not None or request_revision_digest is not None:
             raise ValueError("explicit revision assessment requires a controlled request")
         if path.exists():
-            if {k: v for k, v in _read(path).items() if k != "decided_at"} != value:
+            read = _read if include_peer else _read_file
+            if {k: v for k, v in read(path).items() if k != "decided_at"} != value:
                 raise ValueError("context decision already recorded")
         else:
             _write(path, value | {"decided_at": _now()})
@@ -352,14 +487,16 @@ def _now() -> str:
 
 
 def _entry(root: Path, goal_id: str | None, agent_id: str | None, request_id: str, *,
-           scope: CollaborationGoalScope | None = None, recipient: dict | None = None) -> dict[str, Any]:
+           scope: CollaborationGoalScope | None = None, recipient: dict | None = None,
+           include_peer: bool = True) -> dict[str, Any]:
     if not isinstance(request_id, str) or not BARE_SHA256_PATTERN.fullmatch(request_id):
         raise ValueError("invalid context request id")
     if recipient is None and (not isinstance(goal_id, str) or not isinstance(agent_id, str)):
         raise ValueError("a Goal receiver needs its original Goal and Agent identity")
     target = {"recipient": recipient} if recipient is not None else _target(goal_id, agent_id, scope)
     identity = {"recipient": recipient} if recipient is not None else _record_identity(goal_id, agent_id, scope)
-    row = _read(_root(root) / "entries" / _hash(target) / (request_id + ".json"))
+    read = _read if include_peer else _read_file
+    row = read(_root(root) / "entries" / _hash(target) / (request_id + ".json"))
     if any(
         row.get(k) != v
         for k, v in {**identity, "request_id": request_id}.items()
@@ -381,12 +518,12 @@ def record_read(root: Path, items: list[dict], *, scope: CollaborationGoalScope 
             row["request_read_receipt"] = receipt
 
 
-def _receipt(root: Path, lane: str, row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+def _receipt(root: Path, lane: str, row: dict[str, Any], *, include_peer: bool = True) -> tuple[dict[str, Any], str | None]:
     path = _root(root) / lane / (row["request_id"] + ".json")
     if not path.exists():
         return {}, None
     try:
-        value = _read(path)
+        value = _read(path) if include_peer else _read_file(path)
         if any(
             value.get(k) != row.get(k)
             for k in ("goal_id", "agent_id", "request_id", "goal_ref")
@@ -425,9 +562,9 @@ def _receipt(root: Path, lane: str, row: dict[str, Any]) -> tuple[dict[str, Any]
         return {}, lane + "_unreadable_or_conflicting"
 
 
-def _observe_receipt(path: Path) -> dict:
+def _observe_receipt(path: Path, *, include_peer: bool = True) -> dict:
     try:
-        value = _read(path)
+        value = _read(path) if include_peer else _read_file(path)
         # Python's JSON reader accepts non-finite numbers; the typed bridge
         # does not. Keep a damaged record local to its request, not its batch.
         json.dumps(value, allow_nan=False)
@@ -438,6 +575,19 @@ def _observe_receipt(path: Path) -> dict:
         return {"state": "unavailable"}
 
 
+def return_witness_directory(root: Path) -> str:
+    configured = os.environ.get("LOOPX_RETURN_WITNESS_DIR")
+    state_home = os.environ.get("XDG_STATE_HOME") or (os.environ.get("LOCALAPPDATA") if os.name == "nt" else None)
+    default_state = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    directory = Path(configured) if configured else default_state / "loopx" / "return-witnesses"
+    if not directory.is_absolute():
+        raise ValueError("return witness directory must be absolute")
+    resolved = directory.resolve()
+    if resolved.is_relative_to(Path(root).resolve()):
+        raise ValueError("return witness directory must be outside the runtime backup")
+    return str(resolved)
+
+@effect_runtime_request_scope()
 def record_result(
     root,
     row,
@@ -462,15 +612,27 @@ def record_result(
             record=row,
             route=route,
         )
-    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ..effect_runtime import (
+        EffectRuntimeIOError,
+        EffectRuntimeRejected,
+        effect_runtime_result,
+    )
 
     folder = _root(root) / "replies" / request_id
+    include_peer = route is None or route.get("kind") == "peer"
+    read = _read if include_peer else _read_file
     with _request_lock(root, request_id, scope, folder / "report.lock", force_exact="recipient" in row):
-        row = _entry(root, row.get("goal_id"), row.get("agent_id"), request_id, scope=scope, recipient=row.get("recipient"))
-        decision, error = _receipt(root, "decisions", row)
+        row = _entry(root, row.get("goal_id"), row.get("agent_id"), request_id,
+                     scope=scope, recipient=row.get("recipient"), include_peer=include_peer)
+        if not include_peer:
+            registered = _read_file(_root(root) / "roundtrips" / (request_id + ".json"))
+            if registered != route or not _matches_registered_chat_route(registered, row):
+                raise ValueError("context return route changed during publication")
+        decision, error = _receipt(root, "decisions", row, include_peer=include_peer)
         if "request_control" not in row and (error or not decision):
             raise ValueError("record the receiver decision before returning a reply")
-        observations = [_result_observation(path.stem, _read(path)) for path in result_paths(folder)]
+        observations = [_result_observation(path.stem, read(path))
+                        for path in result_paths(folder, include_peer=include_peer)]
         try:
             plan = effect_runtime_result("collaboration.result.plan_publication", {
                 "request": row, "phase": phase, "text": text,
@@ -484,7 +646,20 @@ def record_result(
             raise ValueError(str(exc)) from exc
         path = folder / (plan["result_key"] + ".json")
         if not plan["replay"]:
-            _write(path, plan["value"] | {"created_at": _now()})
+            result = plan["value"] | {"created_at": _now()}
+            if (route and not attachments and str(route.get("source_id", "")).startswith("lark:")
+                    and str(route.get("channel_id", "")).startswith("manager.external.")):
+                try:
+                    witness = effect_runtime_result("manager.return_delivery.enroll", {
+                        "runtime_root": str(Path(root).resolve()), "witness_directory": return_witness_directory(root),
+                        "request_id": request_id, "result_key": plan["result_key"], "result": result, "route": route,
+                    }, retry_safe=False)
+                except (EffectRuntimeRejected, EffectRuntimeIOError) as exc:
+                    raise ValueError("return recovery record unavailable or conflicting") from exc
+                result["return_witness_id"] = witness["id"]
+            if (not include_peer or phase != "conclusion" or row.get("source_kind") != "peer"
+                    or not peer_mailbox.publish_result(path, result)):
+                _write(path, result)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
         **({"result_key": plan["result_key"]} if update_id is not None or "request_revision" in plan else {}),
@@ -492,24 +667,28 @@ def record_result(
     }
 
 
-def result_paths(folder: Path):
+def result_paths(folder: Path, *, include_peer: bool = True):
     """Enumerate the result-store layout, excluding delivery and lock sidecars."""
-    paths = [path for path in folder.glob("*.json")
+    paths = {path for path in folder.glob("*.json")
              if path.stem in {"decision", "conclusion"}
-             or re.fullmatch(r"(?:conclusion|decision)-[0-9]{8}", path.stem)]
+             or re.fullmatch(r"(?:conclusion|decision)-[0-9]{8}", path.stem)}
+    if include_peer:
+        paths.update(folder / (key + ".json") for key in peer_mailbox.result_keys(folder))
     return sorted(paths, key=lambda path: (path.stem not in {"decision", "conclusion"},
                                           path.stem != "decision", path.stem))
 
 
-def inspect_result_identity(reply, row, path):
+def inspect_result_identity(reply, row, path, *, include_peer=True):
     from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
     try:
         observations = [_result_observation(path.stem, reply)]
         if reply.get("update_id") is not None or reply.get("phase") == "decision":
-            observations = [_result_observation(candidate.stem, _read(candidate))
-                            for candidate in result_paths(path.parent)]
-        legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json")) if (
+            read = _read if include_peer else _read_file
+            observations = [_result_observation(candidate.stem, read(candidate))
+                            for candidate in result_paths(path.parent, include_peer=include_peer)]
+        legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json"),
+                                  include_peer=include_peer) if (
             "request_control" in row or "request_revision" in reply) else {}
         inspected = effect_runtime_result("collaboration.result.plan_publication", {
             "request": row, "phase": reply.get("phase"), "text": reply.get("text"),
@@ -538,17 +717,32 @@ def _result_observation(key, value):
         "value": {field: value[field] for field in (
             "request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
             "decision", "result_key", "previous_result_key", "update_id", "attachments",
-            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version",
+            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id",
         ) if field in value},
         "text_chars": len(text),
         "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
     }
 
 
-def iter_result_paths(folder: Path):
-    for request_folder in sorted(folder.glob("*")):
-        if request_folder.is_dir():
-            yield from result_paths(request_folder)
+def iter_result_paths(folder: Path, *, after_request_id: str | None = None):
+    # A Chat return needs a registered File route even when its peer database
+    # is unavailable. Route-less peer history cannot be delivered by this pump.
+    routes = {path.stem for path in (folder.parent / "roundtrips").glob("*.json")}
+    folders = sorted(path for path in folder.glob("*") if path.name in routes)
+    request_ids = [path.name for path in folders if BARE_SHA256_PATTERN.fullmatch(path.name)]
+    peer_requests = set()
+    if request_ids:
+        try:
+            peer_requests = peer_mailbox.matching_request_ids(folder.parent, request_ids)
+        except (OSError, ValueError):
+            # The original route checks still apply when ownership cannot be read.
+            logging.getLogger(__name__).warning("Peer mailbox unavailable during return scan")
+    start = bisect_right(folders, folder / after_request_id) if after_request_id is not None else 0
+    for index in chain(range(start, len(folders)), range(start)):
+        request_folder = folders[index]
+        if request_folder.name not in peer_requests and request_folder.is_dir():
+            # SQLite peer results are available to their requester in the mailbox.
+            yield from result_paths(request_folder, include_peer=False)
 
 
 # Retained public re-exports share the native delivery contract.
@@ -557,21 +751,22 @@ DELIVERY_STATUSES = set(_delivery_contract["delivery_statuses"])
 DELIVERY_ERRORS = set(_delivery_contract["delivery_errors"])
 
 
-def reply_status(root, row, *, include_result_key=None, observe_result=None):
+def reply_status(root, row, *, include_result_key=None, observe_result=None, include_peer=True):
     """Read current delivery state, optionally selecting result identities first.
 
     The selector narrows IO only; retained results use the same validation and
     unreadable-state handling. No result content or status is cached.
     """
     result = []
-    for path in result_paths(_root(root) / "replies" / row["request_id"]):
+    read = _read if include_peer else _read_file
+    for path in result_paths(_root(root) / "replies" / row["request_id"], include_peer=include_peer):
         if include_result_key is not None and not include_result_key(path.stem):
             continue
         phase = "decision" if path.stem == "decision" or path.stem.startswith("decision-") else "conclusion"
         state_path = path.with_name(path.stem + ".delivery.json")
         try:
-            reply = _read(path)
-            state = _read(state_path) if state_path.exists() else {}
+            reply = read(path)
+            state = read(state_path) if state_path.exists() else {}
         except (OSError, ValueError):
             result.append({
                 "phase": phase, "status": "explicit_unverified",

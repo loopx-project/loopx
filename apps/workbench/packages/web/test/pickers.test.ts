@@ -1,25 +1,139 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { agentGroups, effortsForModel, imagesBlocked, modelLoadLabel, modelLoadPercent, modelName, modelRows, modelQueueLabel, modelStatusLabel } from '../src/components/Pickers.js';
-import { setLocale } from '../src/i18n/index.js';
-import { isFastSpeed, type AgentInfo } from '../src/api.js';
+import { AgentPicker, AgentPickerMenu, agentGroups, effortsForModel, imagesBlocked, modelLoadLabel, modelLoadPercent, modelName, modelRows, modelQueueLabel, modelStatusLabel, offeredAgent, offeredAgents } from '../src/components/Pickers.js';
+import { setLocale, t } from '../src/i18n/index.js';
+import { isFastSpeed, type AgentInfo, type Api } from '../src/api.js';
+
+/** An agent as the hub lists it: available unless said otherwise, as a daemon reports the CLI on this host. */
+const agent = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo => ({
+  id, label: id, available: true,
+  capabilities: { resume: true, approvals: true, permissionModes: [], effortLevels: [], images: true, deleteSession: true, history: true, quota: false, fork: false },
+  ...extra,
+});
 
 test('the new-thread picker omits hidden single instances and accounts before grouping', () => {
   const agents = [
-    { id: 'solo', hidden: true },
-    { id: 'first', adapter: 'multi', hidden: true },
-    { id: 'second', adapter: 'multi' },
-    { id: 'third', adapter: 'multi', hidden: false },
-    { id: 'gone-1', adapter: 'gone', hidden: true },
-    { id: 'gone-2', adapter: 'gone', hidden: true },
-    { id: 'legacy' },
-  ] as AgentInfo[];
+    agent('solo', { hidden: true }),
+    agent('first', { adapter: 'multi', hidden: true }),
+    agent('second', { adapter: 'multi' }),
+    agent('third', { adapter: 'multi', hidden: false }),
+    agent('gone-1', { adapter: 'gone', hidden: true }),
+    agent('gone-2', { adapter: 'gone', hidden: true }),
+    agent('legacy'),
+  ];
   assert.deepEqual(agentGroups(agents).map(group => group.map(agent => agent.id)), [['second', 'third'], ['legacy']]);
   assert.equal(agents.length, 7, 'settings and existing threads retain the complete catalog');
   assert.deepEqual(agentGroups(agents.map(agent => ({ ...agent, hidden: true }))), []);
   assert.deepEqual(agentGroups(agents.map(agent => ({ ...agent, hidden: false }))).map(group => group.map(agent => agent.id)), [
     ['solo'], ['first', 'second', 'third'], ['gone-1', 'gone-2'], ['legacy'],
   ]);
+});
+
+test('the new-thread picker offers only agents this host can start; an unavailable one is left out, not greyed', () => {
+  // What the live hub lists: some CLIs installed, some not, one whose daemon predates the field.
+  const live = [
+    agent('claude', { adapter: 'claude', label: 'Claude Code' }),
+    agent('pi', { adapter: 'pi', available: false, unavailableReason: 'not installed' }),
+    agent('agy-2', { adapter: 'agy', label: 'Antigravity 2' }),
+    agent('agy-3', { adapter: 'agy', label: 'Antigravity 3', available: false }),
+    agent('zcode', { adapter: 'zcode', available: false, login: 'terminal' }),
+    { ...agent('legacy'), available: undefined } as unknown as AgentInfo,
+  ];
+  assert.deepEqual(offeredAgents(live).map(a => a.id), ['claude', 'agy-2'], 'installed agents only, in catalog order');
+  assert.deepEqual(agentGroups(live).map(group => group.map(a => a.id)), [['claude'], ['agy-2']], 'a group keeps only its startable accounts');
+  // A group every one of which is unavailable is not shown at all, and a hidden instance counts for nothing either.
+  assert.deepEqual(agentGroups([agent('pi-1', { adapter: 'pi', available: false }), agent('pi-2', { adapter: 'pi', available: false }), agent('claude', { hidden: true })]), []);
+  assert.deepEqual(offeredAgents([agent('a', { available: true, hidden: true }), agent('b')]).map(a => a.id), ['b']);
+  assert.deepEqual(offeredAgents([]), []);
+});
+
+test('a loop narrows the offer to agents that can carry a goal, and one only the goal answer vouches for is still not offered', () => {
+  const goal = new Set(['claude', 'codex', 'dsh']);
+  const supports = (a: AgentInfo) => goal.has(a.id);
+  const live = [agent('claude'), agent('traex'), agent('codex'), agent('dsh', { available: false }), agent('agy-1', { adapter: 'agy' }), agent('agy-2', { adapter: 'agy' })];
+  assert.deepEqual(offeredAgents(live, supports).map(a => a.id), ['claude', 'codex'], 'installed and goal-capable: both, not either');
+  assert.deepEqual(agentGroups(live, supports).map(group => group.map(a => a.id)), [['claude'], ['codex']], 'the group of agents a loop cannot use is gone');
+  assert.deepEqual(offeredAgents(live).map(a => a.id), ['claude', 'traex', 'codex', 'agy-1', 'agy-2'], 'an ordinary conversation still offers every installed agent');
+});
+
+test('a kept agent that is no longer offered gives way to the first one that is, and nothing is named when nothing is', () => {
+  const live = [agent('pi', { available: false }), agent('claude'), agent('agy', { hidden: true }), agent('codex')];
+  assert.equal(offeredAgent(live, 'claude'), 'claude', 'a kept choice that is still offered stays');
+  assert.equal(offeredAgent(live, 'codex'), 'codex');
+  assert.equal(offeredAgent(live, 'pi'), 'claude', 'an uninstalled CLI falls back to the first offered agent');
+  assert.equal(offeredAgent(live, 'agy'), 'claude', 'so does one hidden from the picker');
+  assert.equal(offeredAgent(live, 'removed-last-week'), 'claude', 'and one the hub no longer lists');
+  assert.equal(offeredAgent(live, ''), 'claude');
+  assert.equal(offeredAgent([agent('pi', { available: false })], 'pi'), '', 'nothing offered: no agent id at all');
+  assert.equal(offeredAgent([], 'claude'), '');
+  // For a loop the kept agent must also carry a goal; the fallback is the first installed one that does.
+  const loop = [agent('claude'), agent('traex'), agent('codex')];
+  const goal = (a: AgentInfo) => a.id !== 'traex';
+  assert.equal(offeredAgent(loop, 'codex', goal), 'codex');
+  assert.equal(offeredAgent(loop, 'traex', goal), 'claude', 'installed but unable to carry a goal: not kept');
+  assert.equal(offeredAgent([agent('dsh', { available: false }), agent('traex')], 'dsh', (a) => a.id !== 'traex'), '', 'vouched for by the goal answer but not installed: nothing is sent');
+});
+
+/** The row labels of a rendered agent menu, in order: what a person opening the picker can pick. */
+function menuLabels(html: string): string[] {
+  return [...html.matchAll(/<span class="pop-item-label">([^<]*)<\/span>/g)].map((m) => m[1]);
+}
+
+test('the open agent menu lists only the agents this host can start, drops a group left empty, and never greys a row', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const live = [
+    agent('claude', { adapter: 'claude', label: 'Claude Code' }),
+    agent('pi', { adapter: 'pi', label: 'pi', available: false, unavailableReason: 'not installed' }),
+    agent('agy-1', { adapter: 'agy', label: 'Antigravity' }),
+    agent('agy-2', { adapter: 'agy', label: 'Antigravity 2' }),
+    agent('agy-3', { adapter: 'agy', label: 'Antigravity 3', available: false }),
+    agent('zcode', { adapter: 'zcode', label: 'ZCode', hidden: true }),
+  ];
+  const menu = (agents: AgentInfo[], value: string, supports?: (a: AgentInfo) => boolean) => renderToStaticMarkup(createElement(AgentPickerMenu, {
+    api: {} as Api, agents, supports, value, onChange() {}, close() {}, openGroup: null, onOpenGroup() {}, adding: null, onAdding() {},
+  }));
+  const html = menu(live, 'claude');
+  assert.deepEqual(menuLabels(html), ['Claude Code', 'Antigravity'], 'installed agents are listed; the uninstalled and hidden ones have no row');
+  assert.doesNotMatch(html, /Antigravity 3|>pi<|ZCode/, 'an unavailable or hidden agent is nowhere in the menu, not even as a hint');
+  assert.equal(html.includes('disabled'), false, 'no greyed placeholder row');
+  assert.equal((html.match(/aria-checked="true"/g) ?? []).length, 1, 'the chosen agent is the one checked');
+  assert.match(menu(live, 'agy-2'), /pop-item-hint">Antigravity 2</, 'the group row names the account in use among the startable ones');
+  // A loop: the same list, narrowed to the agents that can carry a goal.
+  assert.deepEqual(menuLabels(menu(live, 'claude', (a) => a.adapter !== 'agy')), ['Claude Code'], 'a group no loop can use is not shown');
+  // Drilled into the group: only its startable accounts.
+  const drilled = renderToStaticMarkup(createElement(AgentPickerMenu, {
+    api: {} as Api, agents: live, value: 'agy-2', onChange() {}, close() {}, openGroup: 'agy-1', onOpenGroup() {}, adding: null, onAdding() {},
+  }));
+  assert.deepEqual(menuLabels(drilled), ['Antigravity', 'Antigravity 2']);
+});
+
+test('with nothing to offer, the agent menu says so in the locale on screen, and the trigger asks which agent to use', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const none = [agent('pi', { adapter: 'pi', available: false }), agent('zcode', { adapter: 'zcode', available: false }), agent('claude', { hidden: true })];
+  const locales = ['zh', 'en', 'ja'] as const;
+  const seenCopy = new Set<string>();
+  try {
+    for (const locale of locales) {
+      setLocale(locale);
+      const expectedText = t('pickers.noAgents');
+      assert.ok(expectedText.length > 0, `${locale}: pickers.noAgents must be non-empty`);
+      seenCopy.add(expectedText);
+      const html = renderToStaticMarkup(createElement(AgentPickerMenu, {
+        api: {} as Api, agents: none, value: 'pi', onChange() {}, close() {}, openGroup: null, onOpenGroup() {}, adding: null, onAdding() {},
+      }));
+      assert.deepEqual(menuLabels(html), []);
+      assert.ok(html.includes(expectedText), `${locale}: the empty menu explains itself`);
+      const trigger = renderToStaticMarkup(createElement(AgentPicker, { api: {} as Api, agents: none, value: 'pi', onChange() {} }));
+      assert.doesNotMatch(trigger, />pi</, 'the trigger never names an agent that cannot start');
+    }
+    assert.equal(seenCopy.size, locales.length, 'each locale provides its own empty-agent explanation');
+    setLocale('zh');
+    // While an agent is offered, the trigger names the chosen one.
+    const trigger = renderToStaticMarkup(createElement(AgentPicker, { api: {} as Api, agents: [agent('claude', { label: 'Claude Code' })], value: 'claude', onChange() {} }));
+    assert.match(trigger, /Claude Code/);
+  } finally { setLocale('zh'); }
 });
 
 const claude = [
@@ -285,4 +399,93 @@ test('a CLI without a native catalog exposes no model or effort picker, includin
   const props = { catalog: false, models: [], model: null, efforts: [], effort: null, onModel: () => undefined, onEffort: () => undefined };
   assert.equal(renderToStaticMarkup(createElement(ModelPicker, props)), '');
   assert.equal(renderToStaticMarkup(createElement(ModelPicker, { ...props, quietFor: 'CLI instance' })), '');
+});
+
+test('a legacy combined model-effort id resolves to its model family and effort', () => {
+  const models = [
+    { id: 'gemini-4-argon', label: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'], isDefault: true },
+    { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)', efforts: [] },
+  ];
+  assert.equal(modelName(models, 'gemini-4-argon-high'), 'Gemini 4 Argon');
+  assert.deepEqual(effortsForModel(models, 'gemini-4-argon-high', []), ['low', 'medium', 'high']);
+});
+
+test('UsageMeter expands to show window percentage, 3-column request breakdown, compact action, and details toggle', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevResizeObserver = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  const prevMatchMedia = Object.getOwnPropertyDescriptor(globalThis, 'matchMedia');
+  const { createElement } = await import('react');
+  const { default: TestRenderer, act } = await import('react-test-renderer');
+  const { UsageMeter } = await import('../src/components/Pickers.js');
+  const listeners = new Map<string, Set<(e: unknown) => void>>();
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      innerWidth: 390,
+      innerHeight: 844,
+      addEventListener(type: string, fn: (e: unknown) => void) {
+        listeners.set(type, new Set([...(listeners.get(type) ?? []), fn]));
+      },
+      removeEventListener(type: string, fn: (e: unknown) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      body: { nodeType: 1, children: [], createNodeMock: () => null },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    configurable: true,
+    value: class { observe() {} disconnect() {} },
+  });
+  Object.defineProperty(globalThis, 'matchMedia', {
+    configurable: true,
+    value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  });
+  try {
+    setLocale('zh');
+    let compacted = 0;
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(UsageMeter, {
+        usage: { used: 124500, size: 272000, cost: { amount: 39.98, currency: 'USD' } },
+        sample: { scope: 'request', model: 'gpt-5.4', input: 124500, cacheRead: 85900, cacheWrite: 0, output: 177 },
+        api: null,
+        threadId: 'thread-usage',
+        onCompact: async () => { compacted += 1; },
+      }));
+    });
+    const trigger = renderer.root.findByProps({ className: 'usage' });
+    assert.match(trigger.props['aria-label'], /46%/);
+    await act(async () => { trigger.props.onClick(); });
+    const percentEl = renderer.root.findByProps({ className: 'context-percent' });
+    assert.equal(percentEl.children.join(''), '46%');
+    const usedEl = renderer.root.findByProps({ className: 'usage-used' });
+    assert.match(usedEl.children.join(''), /124\.5K \/ 272K · \$39\.98|125K \/ 272K · \$39\.98/);
+    const reqLabel = renderer.root.findByProps({ className: 'usage-request-label' });
+    assert.match(reqLabel.children.join(''), /gpt-5\.4/);
+    const cells = renderer.root.findAllByProps({ className: 'usage-cell' });
+    assert.equal(cells.length, 3, 'cacheRead, uncached input, and output render as 3 tiles');
+    const detailsBtn = renderer.root.findAllByProps({ className: 'usage-act' }).find((n) => n.props['aria-expanded'] === false);
+    assert.ok(detailsBtn, 'details toggle mounts in the footer');
+    await act(async () => { detailsBtn.props.onClick(); });
+    assert.ok(renderer.root.findAllByProps({ className: 'usage-more' }).length === 1, 'clicking details expands session totals container');
+    const compactBtn = renderer.root.findByProps({ className: 'usage-act context-compact' });
+    await act(async () => { await compactBtn.props.onClick(); });
+    assert.equal(compacted, 1, 'clicking compact triggers onCompact');
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    setLocale('zh');
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (prevResizeObserver) Object.defineProperty(globalThis, 'ResizeObserver', prevResizeObserver); else Reflect.deleteProperty(globalThis, 'ResizeObserver');
+    if (prevMatchMedia) Object.defineProperty(globalThis, 'matchMedia', prevMatchMedia); else Reflect.deleteProperty(globalThis, 'matchMedia');
+  }
 });

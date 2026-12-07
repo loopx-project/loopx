@@ -91,6 +91,14 @@ boundary and remain rejected as successor proof. Their ordinary scheduling
 semantics are unchanged. Dry-run and canonical operation replay keep their
 existing behavior; live host and packaged App/Lark adoption are separate checks.
 
+A resolved monitor wait can be re-armed with one `todo update`. Pass
+`--clear-resume-when` with the same `--resume-when monitor_changed:<todo_id>`
+(including any scope) and an independent runnable `--successor-todo-id`.
+The update binds the current generation without making the parent runnable in
+an intermediate state. A pending condition or changed monitor/scope rejects the
+replacement. With an update operation id, replay returns the original receipt;
+a later material change can still resume the parent.
+
 ### Suspending leased work
 
 For an open, leased Agent Todo, the current claim/lease owner can use the
@@ -235,6 +243,12 @@ CLI、native planning 及同源 Chat/Lark Todo update owner，不新增开关或
 PR、capacity 和 clock 条件在此 authoring 边界缺少证据，仍不能靠展示字段承接；
 它们的普通调度语义不变。Dry-run 与 canonical 操作重放沿用原契约，本机 Host
 及打包 App/Lark 采用须分别验收。
+
+监控等待已满足时，`todo update` 可一次重挂等待。同时传入 `--clear-resume-when`、
+相同的 `--resume-when monitor_changed:<todo_id>`（含原有范围）和可独立运行的
+`--successor-todo-id`。写入绑定当前代次，父待办不会在两次写入之间进入可执行队列。
+条件尚未满足、监控对象或范围有变更时拒绝替换。使用更新 operation id 重放会返回原回执，
+下一次真实变化仍可恢复父待办。
 
 ### 有租约任务的延期
 

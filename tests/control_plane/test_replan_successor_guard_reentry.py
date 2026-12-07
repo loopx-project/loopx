@@ -7,10 +7,10 @@ import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-import loopx
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
@@ -24,7 +24,17 @@ from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
 
 
 TURN = "turn-periodic-successor-review"
-ROOT = Path(loopx.__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _cli_subprocess_env() -> dict[str, str]:
+    """Pin subprocess imports to this checkout ahead of any caller PYTHONPATH."""
+    env = dict(os.environ)
+    existing = [entry for entry in env.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    root_str = str(ROOT)
+    ordered = [root_str, *(entry for entry in existing if entry != root_str)]
+    env["PYTHONPATH"] = os.pathsep.join(ordered)
+    return env
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, later_vision: bool = False, future_monitor: bool = True, initial_todos: list[dict] | None = None, handoff_mode: str = "soft_claim"):
@@ -77,12 +87,12 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, 
         # This fixture inspects the authority decision; checkpoint tests cover
         # presentation and follow its captured reader to the delivered policy.
         if args[:2] == ("quota", "should-run") and not any(
-            arg == "--context-delivery" or arg.startswith("--context-delivery=") for arg in args
+            arg in {"--context-delivery", "--scheduler-observation"} or arg.startswith("--context-delivery=") for arg in args
         ):
             args = (*args, "--context-delivery", "off")
         result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
             "--runtime-root", str(runtime), "--format", "json", *args], cwd=ROOT,
-            capture_output=True, text=True, timeout=60)
+            env=_cli_subprocess_env(), capture_output=True, text=True, timeout=60)
         payload = json.loads(result.stdout)
         assert result.returncode == expected_code, {k: payload.get(k) for k in ["error", "reason", "autonomous_replan_obligation", "heartbeat_receipt", "goal_frontier_projection"]}
         return payload
@@ -107,6 +117,88 @@ def _add(call, obligation_id: str):
         "--text", "Independently verify the source artifact", "--task-class", "advancement_task",
         "--action-kind", "validate", "--target-key", "independent-source-artifact",
         "--operation-id", "periodic-source-successor", "--replan-obligation-id", obligation_id)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_linked_replan_successor_uses_the_original_turn(tmp_path, monkeypatch, provider):
+    from loopx.global_registry import sync_project_registry_to_global
+
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
+    guard = _guard(call)
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    projection = sync_project_registry_to_global(
+        registry_path=tmp_path / "registry.json", runtime_root_override=str(tmp_path / "shared-runtime"),
+        goal_id=GOAL,
+    )
+    assert projection["ok"], projection
+    command = [str(Path(sys.executable).parent / "loopx"), "--registry", projection["global_registry"],
+               "--format", "json", "todo", "add", "--goal-id", GOAL, "--role", "agent",
+               "--claimed-by", AGENT, "--text", "Independently verify the source artifact",
+               "--task-class", "advancement_task", "--action-kind", "validate", "--target-key",
+               "independent-source-artifact", "--operation-id", "linked-source-successor",
+               "--replan-obligation-id", identity["replan_obligation_id"], "--turn-instance-id", TURN]
+    first = subprocess.run(command, cwd=tmp_path / "project", capture_output=True, text=True, timeout=60)
+    assert first.returncode == 0, first.stdout + first.stderr
+    accepted = json.loads(first.stdout)
+    assert accepted["settlement_identity"] == identity
+    assert accepted["replan_transition"]["turn_boundary"] == "settle_original_turn_before_end"
+    second = subprocess.run(command, cwd=tmp_path / "project", capture_output=True, text=True, timeout=60)
+    assert second.returncode == 1 and "no open replan obligation" in json.loads(second.stdout)["error"]
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
+    assert saved["todo"]["replan_obligation_id"] == identity["replan_obligation_id"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_original_vision_review_accepts_bound_successor_after_frontier_changes(
+    tmp_path, monkeypatch, provider,
+):
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, later_vision=True, future_monitor=False)
+    original = _guard(call)
+    assert original["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+    identity = original["heartbeat_receipt"]["settlement_identity"]
+    obligation = identity["replan_obligation_id"]
+    command = (
+        "todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+        "--text", "Independently verify the artifact", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--target-key", "verification-artifact",
+        "--operation-id", "vision-source-successor",
+    )
+    call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+         "--text", "Advance another available source", "--task-class", "advancement_task",
+         "--action-kind", "validate", "--target-key", "another-source")
+    binding = ("--replan-obligation-id", obligation)
+    denied = call(*command, *binding, expected_code=1)
+    assert "no open replan obligation" in denied["error"]
+    for attempted in (
+        (*binding, "--turn-instance-id", "different-turn"),
+        ("--replan-obligation-id", "replan-2222222222222222", "--turn-instance-id", TURN),
+        (*binding, "--turn-instance-id", TURN, "--claimed-by", "different-agent"),
+    ):
+        denied = call(*command, *attempted, expected_code=1)
+        assert "no open replan obligation" in denied["error"]
+
+    deferred = (
+        *command, *binding, "--turn-instance-id", TURN, "--status", "deferred",
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+    )
+    pending = (
+        *command, *binding, "--turn-instance-id", TURN,
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+    )
+    for args in (deferred, (*deferred, "--dry-run"), pending):
+        rejected = call(*args, expected_code=1)
+        assert "must be runnable before creation" in rejected["error"]
+        assert rejected.get("replan_transition") is None
+    # Use the same operation id after denial to prove no non-runnable Todo
+    # was committed and no transition was recorded for either attempt.
+    accepted = call(*command, *binding, "--turn-instance-id", TURN,
+                    "--resume-when", "resume_at:2000-01-01T00:00:00Z")
+    assert accepted["settlement_identity"] == identity
+    assert accepted["replan_transition"]["outcome"] == "new_runnable_successor"
+    denied = call(*command, *binding, "--turn-instance-id", TURN, expected_code=1)
+    assert "no open replan obligation" in denied["error"]
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
+    assert saved["todo"]["replan_obligation_id"] == obligation
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -168,7 +260,6 @@ def test_projected_terminal_replan_fields_execute_without_guessed_flags(tmp_path
     from loopx.install_contract import render_host_cli_command
 
     call, _, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
-    call("configure-goal", "--goal-id", GOAL, "--execution-stride-strategy", "off", "--execute")
     # The complete delivery has no remaining Todo; retain its accepted mainline.
     rows = [json.loads(row) for row in index.read_text().splitlines()]
     vision = deepcopy(next(row["agent_vision"] for row in rows if "agent_vision" in row))
@@ -194,6 +285,9 @@ def test_projected_terminal_replan_fields_execute_without_guessed_flags(tmp_path
         "observed_reality": "Independent validation covers the complete source scope.",
         "stopped": ["Repeated source checks"], "evidence_refs": ["validation:complete-source"],
     }
+    vision["stride_decision"] = deepcopy(
+        original["replan_action_packet"]["stride_control"]["minimal_example"]
+    )
     path = tmp_path / "author's terminal.json"
     path.write_text(json.dumps(vision), encoding="utf-8")
     command = next(action for action in original["interaction_contract"]["cli_channel"]["next_cli_actions"]
@@ -396,9 +490,11 @@ def test_real_guard_uses_strict_microsecond_vision_ack(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("later_vision", [False, True])
+@pytest.mark.parametrize("later_vision,interleaved_ack", [
+    (False, False), (True, False), (True, "precise"), (True, "same_second"),
+])
 def test_successor_guard_returns_original_settlement_not_repeated_planning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, later_vision: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, later_vision: bool, interleaved_ack: bool | str,
 ) -> None:
     call, runtime, index = _fixture(tmp_path, monkeypatch, provider, later_vision=later_vision)
     original = _guard(call)
@@ -407,6 +503,7 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
         assert original["decision"] == "autonomous_replan_required"
         assert original["execution_obligation"]["must_attempt_work"] is True
         assert original["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+        assert original["autonomous_replan_obligation"]["rearmed_after_obligation_id"] == "replan-1111111111111111"
     core_goal = original["autonomous_replan_obligation"]["replan_context"]["core_goal"]
     assert core_goal["objective"] == "Deliver the independently accepted source outcome."
     assert core_goal["objective_source"] == "active_state"
@@ -416,6 +513,23 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
     added = _add(call, obligation_id)
     assert added["replan_transition"]["recorded"] is True
     assert added["replan_transition"]["outcome"] == "new_runnable_successor"
+
+    if interleaved_ack:
+        # A distinct newer review is source history, not settlement proof for
+        # this Turn. It must not replace the original predecessor/digest.
+        prior = next(
+            row for row in reversed([json.loads(line) for line in index.read_text().splitlines()])
+            if row.get("autonomous_replan_ack")
+        )
+        newer = json.loads(json.dumps(prior))
+        admitted = datetime.fromisoformat(original["heartbeat_receipt"]["recorded_at"].replace("Z", "+00:00"))
+        newer["generated_at"] = (
+            admitted.replace(microsecond=0) if interleaved_ack == "same_second"
+            else admitted + timedelta(microseconds=1)
+        ).isoformat()
+        newer["autonomous_replan_ack"]["semantic_delta"]["obligation_id"] = "replan-2222222222222222"
+        with index.open("a") as stream:
+            stream.write(json.dumps(newer) + "\n")
 
     # This same-Turn read is a closeout query, not permission for the new work.
     reread = _guard(call)
@@ -436,10 +550,12 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
     assert all("--replan-obligation-id " + obligation_id in command for command in actions)
     assert all("--turn-instance-id " + TURN in command for command in actions)
     envelope = call("quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                    "--agent-id", AGENT, "--turn-instance-id", TURN, "--turn-envelope")
+                    "--agent-id", AGENT, "--turn-instance-id", TURN)
     assert envelope["replan_action_packet"]["settlement_only"] is True
-    assert envelope["writeback"]["next_cli_actions"] == actions
-    assert envelope["action_signature"]["matches"] is True
+    assert envelope["interaction_contract"]["cli_channel"]["next_cli_actions"] == actions
+    assert envelope["contract_binding"]["source_decision_hash"]
+    assert envelope["contract_binding"]["content_hash"]
+    assert envelope["heartbeat_receipt"]["settlement_identity"] == identity
     premature_spend = call(*shlex.split(actions[1])[1:], expected_code=1)
     assert premature_spend.get("appended") is not True
     assert not any(json.loads(line).get("classification") == "quota_slot_spent"
@@ -463,10 +579,12 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
     assert pending_plan["identity"] == identity
     assert pending_plan["ordered_steps"] == [cli["settlement_plan"]["ordered_steps"][-1]]
     pending_envelope = call("quota", "should-run", "--codex-app", "--goal-id", GOAL,
-        "--agent-id", AGENT, "--turn-instance-id", TURN, "--turn-envelope")
-    assert pending_envelope["writeback"]["next_cli_actions"] == spend_actions
-    assert pending_envelope["writeback"]["settlement_plan"] == pending_plan
-    assert pending_envelope["action_signature"]["matches"] is True
+        "--agent-id", AGENT, "--turn-instance-id", TURN)
+    assert pending_envelope["interaction_contract"]["cli_channel"]["next_cli_actions"] == spend_actions
+    assert pending_envelope["interaction_contract"]["cli_channel"]["settlement_plan"] == pending_plan
+    assert pending_envelope["contract_binding"]["source_decision_hash"]
+    assert pending_envelope["contract_binding"]["content_hash"]
+    assert pending_envelope["heartbeat_receipt"]["settlement_identity"] == identity
     spent = call(*shlex.split(spend_actions[0])[1:])
     assert spent["settlement_progress"]["state"] == "settled"
     assert spent["appended"] is True

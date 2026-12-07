@@ -24,6 +24,27 @@ from ..operator_credential import env_text
 
 MANAGED_EXECUTION_PROFILE_SCHEMA_VERSION = "managed_execution_profile_v0"
 
+# Lightweight runtime ID list shared by CLI registration and OAR Turn host so
+# importing ``loopx.cli_commands.turn`` never eagerly loads OAR host modules.
+OAR_TURN_RUNTIME_CHOICES: tuple[str, ...] = (
+    "codex",
+    "claude",
+    "dsh",
+    "pi",
+    "pi-durable",
+    "opencode",
+    "antigravity",
+    "kimi",
+    "qwen",
+    "devin",
+    "factory",
+    "grok",
+    "codebuddy",
+    "qoder",
+    "bottega",
+    "cursor",
+)
+
 # Shipped product defaults for the managed executor. These are a product
 # decision recorded once; the environment can override a field, but nothing is
 # discovered and no credential participates in the choice.

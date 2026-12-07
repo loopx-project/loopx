@@ -8,11 +8,23 @@
   "scope": "/",
   "display": "standalone",
   "display_override": ["window-controls-overlay"],
-  "background_color": "#f8f6f1",
-  "theme_color": "#f8f6f1",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
   "icons": [
     {
-      "src": "/loochat-icon.png?v=crab-1",
+      "src": "/pwa/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/loopx-icon.png?v=loopx-3",
       "sizes": "1024x1024",
       "type": "image/png",
       "purpose": "any"

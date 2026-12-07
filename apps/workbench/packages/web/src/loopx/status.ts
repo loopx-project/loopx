@@ -1,10 +1,39 @@
 /**
- * The LoopX core status, read through the loochat proxy (`/api/loopx/*` → the Python service).
+ * The LoopX core status, read through the workbench proxy (`/api/loopx/*` → the Python service).
  * Batch A keeps a deliberately narrow model: the goal tree, the attention queue and todo counts.
  * The full dashboard projection is much larger; grow this only when a shipped page needs more.
  */
 
+import { t } from '../i18n';
 import { parseObservation, type Observation } from './acceptance';
+
+export interface HostTurnThread {
+  agent: string;
+  host: string;
+  state: 'turn_open' | 'idle' | 'archived' | 'unknown';
+  lastEventAt: string | null;
+}
+
+export interface HostTurnObservation {
+  observedAt: string;
+  complete: boolean;
+  threads: HostTurnThread[];
+}
+
+export function countHostTurnStates(hostTurns: HostTurnObservation | null | undefined): { live: number; idle: number } {
+  if (!hostTurns) return { live: 0, idle: 0 };
+  return {
+    live: hostTurns.threads.filter(row => row.state === 'turn_open').length,
+    idle: hostTurns.threads.filter(row => row.state === 'idle').length,
+  };
+}
+
+export interface MonitorQueueSummary {
+  count: number;
+  dueCount: number;
+  nextDueAt: string | null;
+  cadence: string | null;
+}
 
 /** One goal as the sidebar and the work page's overview show it. */
 export interface LoopxGoal {
@@ -18,8 +47,12 @@ export interface LoopxGoal {
   updatedAt: string | null;
   /** The agents the core says may work this Goal, when it says any. */
   agents: string[];
+  /** Registration in Core, independent of host eligibility. */
+  registeredAgents?: string[];
   /** The core's read-only acceptance observation: gaps, guards, next action. Null when it sent none. */
   acceptance?: Observation | null;
+  /** Observed host turns attached by Core (`host_thread_activity`). */
+  hostTurns?: HostTurnObservation | null;
 }
 
 /** One attention-queue row: what the core says is waiting, and on whom. */
@@ -38,6 +71,8 @@ export interface LoopxAttention {
   /** The projection carries per-role todo summaries (counts), not the todo rows themselves. */
   userTodos: LoopxTodoCounts;
   agentTodos: LoopxTodoCounts;
+  /** Open continuous_monitor summary when Core carried monitor rows. */
+  monitorSummary?: MonitorQueueSummary | null;
 }
 
 export interface LoopxTodoCounts {
@@ -97,6 +132,19 @@ export function sortGoalTree(goals: LoopxGoal[]): LoopxGoal[] {
   return out;
 }
 
+/** Resolve the active Steward monitoring Goal, preferring the bound steward's declared Goal ID. */
+export function resolveStewardMonitorGoal(
+  goals: LoopxGoal[],
+  preferredGoalId?: string | null,
+): LoopxGoal | null {
+  const active = goals.filter(goal => goal.activationState !== 'stopped');
+  if (preferredGoalId) {
+    const exact = active.find(goal => goal.goalId === preferredGoalId);
+    if (exact) return exact;
+  }
+  return active.find(goal => goal.goalId.startsWith('steward-agent-')) ?? null;
+}
+
 /** The goals whose attention rows wait on the person, not on an agent or the outside. */
 export function needsYouGoalIds(attention: LoopxAttention[]): Set<string> {
   const ids = new Set<string>();
@@ -118,9 +166,13 @@ interface RawTodoItem {
   text?: string;
   title?: string;
   done?: boolean;
+  status?: string;
   priority?: string;
   claimed_by?: string;
   updated_at?: string;
+  task_class?: string;
+  cadence?: string;
+  next_due_at?: string;
 }
 
 interface RawAttention {
@@ -155,8 +207,72 @@ interface RawGoal {
   activation_state?: string;
   lifecycle_phase?: string;
   updated_at?: string;
+  coordination?: { registered_agents?: unknown } | null;
   zcode_goal_eligible_agent_ids?: unknown;
   acceptance_observation?: unknown;
+  host_thread_activity?: unknown;
+}
+
+export function parseHostTurns(activityRaw: unknown): HostTurnObservation | null {
+  if (!activityRaw || typeof activityRaw !== 'object') return null;
+  const activity = activityRaw as {
+    schema_version?: unknown;
+    threads?: unknown;
+    observed_at?: unknown;
+    completeness?: unknown;
+  };
+  if (
+    activity.schema_version !== 'loopx_host_thread_activity_v0' ||
+    !Array.isArray(activity.threads) ||
+    activity.threads.length === 0 ||
+    typeof activity.observed_at !== 'string' ||
+    !Number.isFinite(Date.parse(activity.observed_at))
+  ) {
+    return null;
+  }
+  const threads: HostTurnThread[] = [];
+  for (const row of activity.threads as Array<Record<string, unknown>>) {
+    if (typeof row?.agent_id !== 'string' || !row.agent_id || typeof row.host_surface !== 'string' || !row.host_surface) continue;
+    const state = row.state === 'turn_open' || row.state === 'idle' || row.state === 'archived' ? row.state : 'unknown';
+    threads.push({
+      agent: row.agent_id,
+      host: row.host_surface,
+      state,
+      lastEventAt: typeof row.last_event_at === 'string' && Number.isFinite(Date.parse(row.last_event_at)) ? row.last_event_at : null,
+    });
+  }
+  return {
+    observedAt: activity.observed_at,
+    threads,
+    complete: activity.completeness === 'complete' && threads.length === activity.threads.length && threads.every(row => row.state !== 'unknown'),
+  };
+}
+
+function summarizeMonitors(raw: RawTodoSummary | undefined, nowMs = Date.now()): MonitorQueueSummary | null {
+  const items = (raw?.items ?? []).filter(
+    item => item.task_class === 'continuous_monitor' && item.done !== true && item.status !== 'done',
+  );
+  if (items.length === 0) return null;
+  const dated = items
+    .map(item => ({
+      item,
+      dueMs: typeof item.next_due_at === 'string' ? Date.parse(item.next_due_at) : NaN,
+    }))
+    .sort((a, b) => {
+      const aValid = Number.isFinite(a.dueMs);
+      const bValid = Number.isFinite(b.dueMs);
+      if (aValid && bValid) return a.dueMs - b.dueMs;
+      if (aValid) return -1;
+      if (bValid) return 1;
+      return 0;
+    });
+  const soonest = dated[0]!;
+  return {
+    count: items.length,
+    dueCount: dated.filter(entry => Number.isFinite(entry.dueMs) && entry.dueMs <= nowMs).length,
+    nextDueAt: Number.isFinite(soonest.dueMs) ? soonest.item.next_due_at! : null,
+    cadence: typeof soonest.item.cadence === 'string' && soonest.item.cadence.trim() ? soonest.item.cadence.trim() : null,
+  };
 }
 
 function todoCounts(raw: RawTodoSummary | undefined): LoopxTodoCounts {
@@ -211,10 +327,13 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
     activationState: String(goal.activation_state ?? 'unknown'),
     lifecyclePhase: text(goal.lifecycle_phase),
     updatedAt: text(goal.updated_at),
+    ...(Array.isArray(goal.coordination?.registered_agents) && goal.coordination.registered_agents.every((id): id is string => typeof id === 'string' && !!id)
+      ? { registeredAgents: goal.coordination.registered_agents } : {}),
     agents: Array.isArray(goal.zcode_goal_eligible_agent_ids)
       ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
       : [],
     acceptance: parseObservation(goal.acceptance_observation),
+    hostTurns: parseHostTurns(goal.host_thread_activity),
   })).filter(goal => goal.goalId && goal.status !== 'legacy-runtime');
   const attentionQueue = (record.attention_queue ?? {}) as Record<string, unknown>;
   const rawAttention = Array.isArray(attentionQueue.items) ? (attentionQueue.items as RawAttention[]) : [];
@@ -229,6 +348,7 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
     lastActivityAt: lastActivityOf(item.user_todos, item.agent_todos),
     userTodos: todoCounts(item.user_todos),
     agentTodos: todoCounts(item.agent_todos),
+    monitorSummary: summarizeMonitors(item.agent_todos),
   })).filter(item => item.goalId);
   const projection = (record.goal_channel_notification_projection ?? {}) as { goals?: RawNotification[] };
   const notifications: LoopxNotification[] = (Array.isArray(projection.goals) ? projection.goals : []).map(row => ({
@@ -273,4 +393,13 @@ export class LoopxStatusError extends Error {
 export function loopxFailureOf(error: unknown): LoopxStatusFailure {
   if (error instanceof LoopxStatusError) return { kind: error.kind, detail: error.message };
   return { kind: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
+}
+
+/** Shared status-reader error copy; a failed read never establishes Goal absence. */
+export function failureLabel(failure: LoopxStatusFailure | null): string {
+  if (!failure) return '';
+  if (failure.kind === 'not-connected') return t('loopx.notConnected');
+  if (failure.kind === 'bad-data') return t('loopx.badData', failure.detail);
+  if (failure.detail === 'loopx_core_unavailable') return t('loopx.coreDown');
+  return t('loopx.unavailable', failure.detail);
 }

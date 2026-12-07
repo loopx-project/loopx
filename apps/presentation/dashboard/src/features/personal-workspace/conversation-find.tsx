@@ -2,6 +2,7 @@ import {ArrowDown, ArrowUp, Search, X} from "lucide-react";
 import {useLayoutEffect, useRef, useState} from "react";
 import type {WorkspaceMessage} from "./personal-workspace-model";
 import "./conversation-find.css";
+import {ConversationDownload} from "./conversation-download";
 
 export function conversationMessageKey(message: WorkspaceMessage): string {
   return JSON.stringify([message.sourceSessionId ?? null, message.sourceMessageId ?? message.id]);
@@ -38,6 +39,7 @@ export function ConversationFind({items, incomplete, zh, onSelect, onNavigate}: 
     <button ref={trigger} type="button" aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>
       <Search size={16} aria-hidden/>{zh ? "查找对话" : "Find in conversation"}
     </button>
+    <ConversationDownload items={items} incomplete={incomplete} zh={zh}/>
     {open ? <form role="search" onSubmit={event => {event.preventDefault(); move(1);}}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing) return;

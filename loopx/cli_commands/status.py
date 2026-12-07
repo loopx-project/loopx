@@ -11,7 +11,8 @@ from ..contract import (
     render_contract_markdown,
 )
 from ..paths import display_path_text
-from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+from ..control_plane.effect_runtime import effect_runtime_request_scope
+from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..control_plane.runtime.status_projection_cache import (
     load_status_projection_cache,
     resolve_status_projection_cache_runtime_root,
@@ -24,6 +25,7 @@ from ..control_plane.status.agent_lane_projection import (
     compact_agent_lane_status_payload_for_display,
 )
 from ..control_plane.todos.contract import normalize_todo_claimed_by
+from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.quota.goal_boundary import registry_goal_by_id
 from ..control_plane.todos.quota_summary import (
     compact_agent_lane_todos_for_status_display,
@@ -31,17 +33,17 @@ from ..control_plane.todos.quota_summary import (
 from ..control_plane.todos.todo_index import (
     compact_agent_lane_todo_index_for_status_display,
 )
-from ..diagnose import collect_diagnosis, render_diagnosis_markdown
-from ..control_plane.handoff.project_agent_context import build_project_agent_handoff
-from ..control_plane.handoff.handoff_fragments import render_handoff_transport
-from ..handoff_budget import build_handoff_interface_budget
 from ..presentation.renderers.status_markdown import render_status_markdown
 from ..quota import build_quota_should_run
-from ..review_packet import (
-    build_review_packet,
-    render_review_packet_markdown,
-)
 from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
+from .status_diagnostics import (
+    _STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS as _STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS,
+    _annotate_status_collection_error as _annotate_status_collection_error,
+    _attach_agent_lane_for_attempt as _attach_agent_lane_for_attempt,
+    handle_diagnose_command as handle_diagnose_command,
+    handle_review_packet_command as handle_review_packet_command,
+    review_packet_handoff_only_payload as review_packet_handoff_only_payload,
+)
 from .status_registration import register_status_commands as register_status_commands
 
 PrintPayload = Callable[
@@ -104,57 +106,6 @@ def _trim_run_history_for_status_display(
         }
 
 
-def review_packet_handoff_only_payload(payload: dict[str, object]) -> dict[str, object]:
-    result: dict[str, object] = {
-        "ok": bool(payload.get("ok")),
-        "goal_id": payload.get("goal_id"),
-        "handoff_only": True,
-    }
-    if not payload.get("ok"):
-        result["error"] = payload.get("error")
-        return result
-    handoff_text = str(payload.get("project_agent_handoff") or "")
-    raw_contract = payload.get("handoff_delivery_contract")
-    agent_contract = raw_contract
-    if isinstance(raw_contract, dict):
-        agent_contract = {
-            "mode": raw_contract.get("mode"),
-            "instruction": raw_contract.get("instruction"),
-            "minimum_scale": raw_contract.get("minimum_scale"),
-            "must_include": raw_contract.get("must_include"),
-            "if_blocked": raw_contract.get("if_blocked"),
-        }
-    handoff_budget = payload.get("handoff_interface_budget")
-    if not isinstance(handoff_budget, dict):
-        handoff_budget = build_handoff_interface_budget(handoff_text)
-    result.update(
-        {
-            "kind": payload.get("kind"),
-            "status": payload.get("status"),
-            "waiting_on": payload.get("waiting_on"),
-            "project_agent_command": payload.get("project_agent_command"),
-            "project_agent_handoff": handoff_text,
-            "handoff_text": handoff_text,
-            "operator_gate_approved_handoff": payload.get(
-                "operator_gate_approved_handoff"
-            ),
-            "connected_delivery_handoff": payload.get("connected_delivery_handoff"),
-            "handoff_delivery_contract": agent_contract,
-            "handoff_interface_budget": handoff_budget,
-            "line_count": handoff_budget.get("line_count"),
-            "char_count": handoff_budget.get("char_count"),
-            "within_budget": handoff_budget.get("within_budget"),
-        }
-    )
-    fragment_texts = payload.get("project_agent_handoff_fragments")
-    if isinstance(fragment_texts, list) and fragment_texts:
-        result["project_agent_handoff_fragments"] = fragment_texts
-        result["handoff_fragment_manifest"] = payload.get(
-            "handoff_fragment_manifest"
-        )
-    return result
-
-
 def handle_check_command(
     args: argparse.Namespace,
     *,
@@ -200,7 +151,13 @@ def handle_status_command(
     runtime_root_arg: str | None,
     output_format: FormatSelector,
     print_payload: PrintPayload,
+    standalone_core: bool = False,
+    registry_was_configured: bool = True,
 ) -> int:
+    empty_status_allowed = standalone_core and not (
+        args.goal_id or args.agent_id or args.include_task_graph
+        or args.use_projection_cache or args.write_projection_cache
+    )
     try:
         display_limit = max(0, args.limit)
         collection_limit = _status_collection_limit_for_agent_lane(
@@ -213,55 +170,67 @@ def handle_status_command(
         )
         payload = None
         cache_metadata = None
-        if args.use_projection_cache:
-            payload, cache_metadata = load_status_projection_cache(
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                limit=collection_limit,
-                include_task_graph=args.include_task_graph,
-                goal_id=args.goal_id,
-                max_age_seconds=args.projection_cache_ttl_seconds,
-                available_capabilities=args.available_capabilities,
-                agent_lane_id=args.agent_id,
-            )
-        if payload is None:
-            payload = collect_status(
-                registry_path=registry_path,
-                runtime_root_override=runtime_root_arg,
-                limit=collection_limit,
-                include_task_graph=args.include_task_graph,
-                goal_id=args.goal_id,
-                available_capabilities=args.available_capabilities,
-                agent_lane_id=args.agent_id,
-            )
-            if args.write_projection_cache:
-                cache_metadata = write_status_projection_cache(
-                    registry_path=registry_path,
-                    runtime_root=runtime_root,
-                    limit=collection_limit,
-                    include_task_graph=args.include_task_graph,
-                    goal_id=args.goal_id,
-                    payload=payload,
-                    max_age_seconds=args.projection_cache_ttl_seconds,
-                    available_capabilities=args.available_capabilities,
-                    agent_lane_id=args.agent_id,
-                )
-                payload["projection_cache"] = cache_metadata
-            elif cache_metadata:
-                payload["projection_cache"] = cache_metadata
-        if args.agent_id:
-            attach_agent_lane_next_actions(payload, agent_id=args.agent_id)
-            _trim_run_history_for_status_display(
-                payload,
-                display_limit=display_limit,
-                collection_limit=collection_limit,
-            )
-            compact_agent_lane_todos_for_status_display(payload)
-            compact_agent_lane_status_payload_for_display(
-                payload,
-                agent_id=args.agent_id,
-            )
-            compact_agent_lane_todo_index_for_status_display(payload)
+        with effect_runtime_request_scope():
+            for attempt in range(_STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS):
+                payload = None
+                cache_metadata = None
+                if attempt == 0 and args.use_projection_cache:
+                    payload, cache_metadata = load_status_projection_cache(
+                        registry_path=registry_path,
+                        runtime_root=runtime_root,
+                        limit=collection_limit,
+                        include_task_graph=args.include_task_graph,
+                        goal_id=args.goal_id,
+                        max_age_seconds=args.projection_cache_ttl_seconds,
+                        available_capabilities=args.available_capabilities,
+                        agent_lane_id=args.agent_id,
+                    )
+                if payload is None:
+                    payload = collect_status(
+                        registry_path=registry_path,
+                        runtime_root_override=runtime_root_arg,
+                        limit=collection_limit,
+                        include_task_graph=args.include_task_graph,
+                        goal_id=args.goal_id,
+                        available_capabilities=args.available_capabilities,
+                        agent_lane_id=args.agent_id,
+                        allow_missing_registry=empty_status_allowed and not registry_was_configured,
+                        allow_unsealed_empty_status=empty_status_allowed,
+                    )
+                    if args.write_projection_cache:
+                        cache_metadata = write_status_projection_cache(
+                            registry_path=registry_path,
+                            runtime_root=runtime_root,
+                            limit=collection_limit,
+                            include_task_graph=args.include_task_graph,
+                            goal_id=args.goal_id,
+                            payload=payload,
+                            max_age_seconds=args.projection_cache_ttl_seconds,
+                            available_capabilities=args.available_capabilities,
+                            agent_lane_id=args.agent_id,
+                        )
+                        payload["projection_cache"] = cache_metadata
+                    elif cache_metadata:
+                        payload["projection_cache"] = cache_metadata
+                if args.agent_id:
+                    if not _attach_agent_lane_for_attempt(
+                        payload,
+                        agent_id=args.agent_id,
+                        attempt=attempt,
+                    ):
+                        continue
+                    _trim_run_history_for_status_display(
+                        payload,
+                        display_limit=display_limit,
+                        collection_limit=collection_limit,
+                    )
+                    compact_agent_lane_todos_for_status_display(payload)
+                    compact_agent_lane_status_payload_for_display(
+                        payload,
+                        agent_id=args.agent_id,
+                    )
+                    compact_agent_lane_todo_index_for_status_display(payload)
+                break
         pending_composition_retries = collect_pending_composition_retry_projection(
             runtime_root, args.goal_id, agent_id=args.agent_id
         )
@@ -274,11 +243,13 @@ def handle_status_command(
             # The selected route (or explicit peer detail) already carries it.
             item.pop("next_action_basis", None)
     except Exception as exc:
+        node_diagnostic = node_probe_diagnostic_fields(exc)
         payload = {
             "ok": False,
             "registry": str(registry_path),
             "runtime_root": runtime_root_arg,
             "error": str(exc),
+            **node_diagnostic,
             "attention_queue": {
                 "available": False,
                 "item_count": 1,
@@ -291,15 +262,13 @@ def handle_status_command(
                         "status": "status_collection_failed",
                         "waiting_on": "codex",
                         "severity": "high",
-                        "recommended_action": str(exc),
+                        "recommended_action": node_diagnostic.get("recommended_action", str(exc)),
                         "source": "status",
                     }
                 ],
             },
         }
-        if isinstance(exc, LocalCoordinationAuthorityUnavailable):
-            payload["error_code"] = exc.code
-            payload["authority_read"] = exc.payload
+        _annotate_status_collection_error(payload, exc)
     print_payload(
         display_report_value(payload),
         output_format(args),
@@ -667,7 +636,10 @@ def _agent_reward_memory_projection(
 
 
 def attach_agent_lane_next_actions(
-    payload: dict[str, object], *, agent_id: str
+    payload: dict[str, object],
+    *,
+    agent_id: str,
+    propagate_stale_canonical_source: bool = True,
 ) -> dict[str, object]:
     safe_agent_id = str(agent_id or "").strip()
     if not safe_agent_id:
@@ -714,11 +686,16 @@ def attach_agent_lane_next_actions(
                 decision_payload,
                 goal_id=goal_id,
                 agent_id=safe_agent_id,
+                reuse_fresh_canonical_snapshot=True,
             )
             selected = guard.get("replan_action_packet") or {}
             obligation = (frontier or {}).get("obligation") or {}
             if selected.get("capability_guard") and selected.get("obligation_id") == obligation.get("obligation_id"):
                 guard["autonomous_replan_obligation"] = obligation
+        except StaleCanonicalQuotaSourceError:
+            if propagate_stale_canonical_source:
+                raise
+            continue
         except Exception:
             continue
         next_action = guard.get("agent_lane_next_action")
@@ -859,99 +836,3 @@ def attach_agent_lane_next_actions(
             "source": "quota.goal_boundary.capabilities.reward_memory",
         }
     return payload
-
-
-def handle_diagnose_command(
-    args: argparse.Namespace,
-    *,
-    registry_path: Path,
-    runtime_root_arg: str | None,
-    output_format: FormatSelector,
-    print_payload: PrintPayload,
-) -> int:
-    try:
-        payload = collect_diagnosis(
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_arg,
-            limit=max(1, args.limit),
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            available_capabilities=args.available_capabilities,
-        )
-    except Exception as exc:
-        payload = {
-            "ok": False,
-            "schema_version": "loopx_agent_diagnosis_packet_v0",
-            "packet_kind": "agent_reasoning_evidence_packet",
-            "agent_must_reason": True,
-            "registry": str(registry_path),
-            "runtime_root": runtime_root_arg,
-            "error": str(exc),
-            "selected": {
-                "machine_signal": "diagnosis_collection_failed",
-                "machine_signals_are_not_final_verdict": True,
-                "recommended_action": (
-                    "The agent should repair LoopX installation, registry path, or status collection "
-                    "before making a delivery decision."
-                ),
-                "agent_reasoning_checklist": [
-                    "Run or repair `loopx doctor`.",
-                    "Verify the project registry path or connect the project.",
-                    "Do not claim autonomous readiness until status and quota can be read.",
-                ],
-            },
-        }
-    print_payload(payload, output_format(args), render_diagnosis_markdown)
-    return 0 if payload.get("ok") else 1
-
-
-def handle_review_packet_command(
-    args: argparse.Namespace,
-    *,
-    registry_path: Path,
-    runtime_root_arg: str | None,
-    output_format: FormatSelector,
-    print_payload: PrintPayload,
-) -> int:
-    selected_format = output_format(args, "review_packet_format")
-    try:
-        status_payload = collect_status(
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_arg,
-            limit=max(0, args.limit),
-            include_task_graph=not args.handoff_only,
-            goal_id=args.goal_id,
-            available_capabilities=args.available_capabilities,
-            agent_lane_id=args.agent_id,
-        )
-        if args.agent_id:
-            attach_agent_lane_next_actions(status_payload, agent_id=args.agent_id)
-        if args.handoff_only:
-            payload = build_project_agent_handoff(
-                status_payload, goal_id=args.goal_id, action_kind=args.action_kind,
-            )
-        else:
-            payload = build_review_packet(
-                status_payload, goal_id=args.goal_id, action_kind=args.action_kind,
-                review_url=args.review_url,
-            )
-    except Exception as exc:
-        payload = {
-            "ok": False,
-            "goal_id": args.goal_id,
-            "error": str(exc),
-        }
-    if args.handoff_only:
-        payload = review_packet_handoff_only_payload(payload)
-    if args.handoff_only and selected_format != "json" and payload.get("ok"):
-        fragment_texts = payload.get("project_agent_handoff_fragments")
-        if not isinstance(fragment_texts, list):
-            fragment_texts = []
-        print(
-            render_handoff_transport(
-                str(payload.get("handoff_text") or ""), fragment_texts
-            )
-        )
-    else:
-        print_payload(payload, selected_format, render_review_packet_markdown)
-    return 0 if payload.get("ok") else 1

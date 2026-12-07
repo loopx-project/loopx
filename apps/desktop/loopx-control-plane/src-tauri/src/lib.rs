@@ -145,8 +145,12 @@ pub fn run() {
     // endpoints are an explicit developer/QA choice, never a second default
     // Chat store created merely by opening a release window.
     let private_endpoints = std::env::var_os("LOOPX_DESKTOP_PRIVATE_ENDPOINTS");
-    let endpoints = service_endpoints::ServiceEndpoints::for_window(private_endpoints.as_deref())
-        .expect("could not allocate LoopX loopback endpoints");
+    let surface_override = std::env::var_os("LOOPX_DESKTOP_SURFACE");
+    let endpoints = service_endpoints::ServiceEndpoints::for_window_with_surface(
+        private_endpoints.as_deref(),
+        surface_override.as_deref(),
+    )
+    .expect("could not allocate LoopX loopback endpoints");
     #[cfg(dev)]
     let web_origin = "http://127.0.0.1:5173".to_string();
     #[cfg(not(dev))]
@@ -280,6 +284,7 @@ pub fn run() {
                         }
                         Ok(Some(started)) => {
                             let healed = started.healed;
+                            let launch_url = started.workspace_launch_url().cloned();
                             if let Err(mut returned) = lifecycle.adopt(started) {
                                 // The window closed or a new handoff claimed
                                 // the runtime while this start was in flight:
@@ -298,7 +303,7 @@ pub fn run() {
                             handoff
                                 .lock()
                                 .expect("workspace handoff lock")
-                                .services_ready();
+                                .services_ready_at(launch_url);
                             WorkspaceHandoff::reconcile(&handoff, &handle);
                             maintenance::start_background_update(&handle);
                             if healed {

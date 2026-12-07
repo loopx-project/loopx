@@ -8,7 +8,6 @@ from operator import itemgetter
 from pathlib import Path
 
 from ..command_invocation import cli_option_args, loopx_cli_argv
-from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.capability_hooks import PostWritebackHookRegistration
 from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
@@ -29,11 +28,18 @@ from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     capture_first_party_host_goal_ref,
 )
+from ..control_plane.goals.planning_batch import (
+    DirectPlanningBatchBackend,
+    apply_planning_batch,
+    product_planning_batch_schema,
+    render_planning_batch_markdown,
+)
 from ..control_plane.goals.source_session_registry_state import exact_goal_ref
 from ..control_plane.goals.task_planning import (
     build_task_planning_packet,
     render_task_planning_packet,
 )
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.todos.completion_result import read_completion_result
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.markdown import render_todo_markdown
@@ -58,6 +64,7 @@ from .todo_argument_validation import (
     validate_todo_claim_options,
     validate_todo_complete_options,
     validate_todo_execution_recovery_options,
+    validate_todo_plan_batch_options,
     validate_todo_plan_options,
     validate_todo_project_markdown_options,
     validate_todo_receipt_options,
@@ -78,9 +85,12 @@ from .todo_settlement import (
     _completion_settlement_error as _completion_settlement_error,
     _read_todo_turn_settlement as _read_todo_turn_settlement,
     _todo_settlement_plan as _todo_settlement_plan,
+    _turn_completion_delivery_workspace as _turn_completion_delivery_workspace,
+    _unsettled_turn_holding_todo as _unsettled_turn_holding_todo,
     _validated_replan_successor_obligation as _validated_replan_successor_obligation,
     dispatch_todo_complete_post_writeback,
     reconcile_todo_complete_settlement,
+    require_runnable_recovered_successor,
 )
 
 PrintPayload = Callable[
@@ -174,13 +184,14 @@ def handle_todo_command(
             format_name=format_name,
             list_reader=list_goal_todos,
         )
+    output_format = format_name or str(getattr(args, "format", None) or "markdown")
     renderer = render_todo_markdown
     if args.todo_command == "plan":
         renderer = render_task_planning_packet
+    elif args.todo_command == "plan-batch":
+        renderer = render_planning_batch_markdown
     elif args.todo_command == "receipt":
         renderer = _render_todo_receipt
-    elif args.todo_command == "result-read":
-        renderer = itemgetter("text")
     goal_ref: dict[str, str] | None = None
     settlement_identity: SettlementIdentity | None = None
     try:
@@ -192,6 +203,8 @@ def handle_todo_command(
             )
         if args.todo_command == "claim":
             validate_todo_claim_options(args)
+        elif args.todo_command == "plan-batch":
+            validate_todo_plan_batch_options(args)
         validate_shared_todo_options(args)
         validate_todo_execution_recovery_options(args)
         validate_capability_gap_options(args)
@@ -217,8 +230,41 @@ def handle_todo_command(
                 text=args.text,
                 project=Path(args.project).expanduser() if args.project else None,
             )
+        elif args.todo_command == "plan-batch":
+            import json
+
+            if getattr(args, "schema", False):
+                payload = {
+                    "ok": True,
+                    "dry_run": True,
+                    **product_planning_batch_schema(
+                        registry_path=registry_path,
+                        goal_id=getattr(args, "goal_id", None),
+                        agent_id=getattr(args, "agent_id", None),
+                        text=getattr(args, "text", None),
+                    ),
+                }
+            else:
+                proposal = json.loads(Path(args.document).expanduser().read_text(encoding="utf-8"))
+                payload = apply_planning_batch(
+                    proposal=proposal,
+                    backend=DirectPlanningBatchBackend(
+                        registry_path=registry_path,
+                        runtime_root_arg=runtime_root_arg,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        project=Path(args.project).expanduser() if args.project else None,
+                        text=args.text,
+                    ),
+                    execute=bool(args.execute) and not bool(args.dry_run),
+                    require_input_digest=bool(args.text),
+                    operation_id=args.operation_id,
+                )
         elif args.todo_command == "receipt":
             validate_todo_receipt_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             runtime_root = resolve_runtime_root(
                 load_registry(registry_path), runtime_root_arg
             )
@@ -247,6 +293,9 @@ def handle_todo_command(
             }
         elif args.todo_command == "result-read":
             validate_todo_result_read_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             registry = load_registry(registry_path)
             payload = read_completion_result(
                 registry_path=registry_path,
@@ -254,6 +303,7 @@ def handle_todo_command(
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
             )
+            renderer = itemgetter("text")
         elif args.todo_command == "project-markdown":
             validate_todo_project_markdown_options(args)
             registry = load_registry(registry_path)
@@ -274,13 +324,15 @@ def handle_todo_command(
             }
         elif args.todo_command == "add":
             validate_todo_add_options(args)
-            replan_obligation_id = _validated_replan_successor_obligation(
+            replan_obligation_id, successor_revision = _validated_replan_successor_obligation(
                 args,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
+                goal_ref=goal_ref,
             )
             add_todo = partial(
                 add_goal_todo,
+                expected_provider_revision=successor_revision,
                 operation_id=args.operation_id,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -346,6 +398,10 @@ def handle_todo_command(
                 runtime_root = resolve_runtime_root(
                     load_registry(registry_path), runtime_root_arg
                 )
+                if successor_revision is not None:
+                    require_runnable_recovered_successor(
+                        preview, runtime_root=runtime_root, goal_id=args.goal_id,
+                    )
                 successor_settlement = read_heartbeat_settlement(
                     runtime_root,
                     goal_id=args.goal_id,
@@ -403,6 +459,11 @@ def handle_todo_command(
                         "replan successor does not match the original Turn obligation"
                     )
             payload = add_todo(dry_run=bool(args.dry_run))
+            if args.dry_run and successor_revision is not None and payload.get("ok"):
+                runtime_root = resolve_runtime_root(load_registry(registry_path), runtime_root_arg)
+                require_runnable_recovered_successor(
+                    payload, runtime_root=runtime_root, goal_id=args.goal_id,
+                )
             if replan_obligation_id and payload.get("ok"):
                 payload["replan_transition"] = {
                     "schema_version": "replan_successor_transition_v0",
@@ -454,6 +515,7 @@ def handle_todo_command(
                 claim_operation_id=args.claim_operation_id,
                 task_lease_idempotency_key=args.task_lease_idempotency_key,
                 task_lease_expected_version=args.task_lease_expected_version,
+                ttl_seconds=args.ttl_seconds,
                 **_todo_path_args(args),
                 dry_run=bool(args.dry_run),
             )
@@ -493,10 +555,22 @@ def handle_todo_command(
                 ]
                 payload["instruction"] = (
                     "Continue the task. Use this original claim reference for progress "
-                    "or completion; retain normal Turn settlement when applicable."
+                    "or completion; pass --ttl-seconds on claim (1..86400) for long "
+                    "(>3h) execution wakes or renew via `loopx task-lease renew` "
+                    "before lease_expires_at, and retain normal Turn settlement "
+                    "(omitting --next-action on completed-Todo semantic_closeout "
+                    "refresh-state)."
                 )
-                # Normal callers need the accepted task reference, not lease
-                # counters or a second inline copy of the native receipt.
+                # Extract compact lease deadline/TTL scalars before removing
+                # internal lease CAS counters or a second copy of the receipt.
+                lease = payload.get("lease")
+                if isinstance(lease, dict):
+                    expires_at = lease.get("expires_at")
+                    if isinstance(expires_at, str) and expires_at:
+                        payload["lease_expires_at"] = expires_at
+                    acquire_ttl = lease.get("acquire_ttl_seconds")
+                    if isinstance(acquire_ttl, int) and not isinstance(acquire_ttl, bool):
+                        payload["lease_ttl_seconds"] = acquire_ttl
                 for internal in (
                     "lease",
                     "lease_changed",
@@ -680,14 +754,46 @@ def handle_todo_command(
                     # yet. Bind a freshly verified current-worktree snapshot
                     # to this already-read settlement identity rather than
                     # introducing an arbitrary cwd option or a circular gate.
-                    completion_delivery_workspace = capture_delivery_workspace(
-                        Path.cwd(),
-                        peer_independent_worktree_required=True,
-                        repository_source="todo.complete.turn_settlement",
-                    )
+                    completion_delivery_workspace = _turn_completion_delivery_workspace()
             elif getattr(args, "completion_identity_key", None):
                 completion_turn_key = str(args.completion_identity_key)
                 completion_identity_source = "lifecycle_reentry"
+            elif args.agent_id and not args.dry_run and (
+                turn_runtime_root := resolve_runtime_root(
+                    load_registry(registry_path), runtime_root_arg
+                )
+            ).is_absolute():
+                # Check only where the `--turn-instance-id` retry it names can
+                # resolve the same runtime; a relative root fails that path.
+                holding = _unsettled_turn_holding_todo(
+                    args,
+                    registry_path=registry_path,
+                    runtime_root=turn_runtime_root,
+                )
+                if holding is not None:
+                    holding_turn, holding_agent, missing_receipts, workspace_blocker = holding
+                    raise ValueError(
+                        f"Todo {args.todo_id} is held by the prepared lease of Turn "
+                        f"{holding_turn}, which has not closed out (missing "
+                        f"{', '.join(missing_receipts) or 'closeout receipts'}). "
+                        "Completing it without that Turn would release the lease "
+                        "without the completion receipt the Turn's closeout needs. "
+                        + (
+                            "Its completion validation cannot run from the "
+                            f"current directory ({workspace_blocker[0]}): inside that "
+                            "Turn it runs in a clean independent git worktree of "
+                            f"{workspace_blocker[1]}. From such a worktree, rerun with "
+                            if workspace_blocker is not None
+                            else "Complete it inside that Turn: rerun with "
+                        )
+                        + f"--agent-id {holding_agent} --turn-instance-id {holding_turn}"
+                        + (
+                            ", without --no-follow-up; once the Turn has settled, rerun "
+                            "that same command with --no-follow-up for its terminal closeout"
+                            if args.no_follow_up
+                            else ""
+                        )
+                    )
             if completion_error is None:
                 complete_operation = partial(
                     complete_goal_todo,
@@ -872,7 +978,6 @@ def handle_todo_command(
             post_writeback_projection_builder=post_writeback_projection_builder,
             admission_factory=FirstPartyHostGoalAdmission,
         )
-    output_format = format_name or str(getattr(args, "format", None) or "markdown")
     print_payload(
         payload,
         output_format,

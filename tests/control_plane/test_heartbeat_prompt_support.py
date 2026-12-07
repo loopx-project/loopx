@@ -90,8 +90,11 @@ def test_native_profile_long_routes_retain_one_complete_settlement_contract() ->
         "selection_command", "settlement_plan.ordered_steps", "next_cli_actions",
         "identities/effect ids and actual outcomes", "Preserve command flags",
         "truthful evidence", "ambiguous effects need readback/recovery",
-        "retain original and cumulative outcome requirements",
-        "root continuation, budget or stop criteria",
+        "Add this Goal's lasting duties to its objective and Todo",
+        "Explicit new Goals use creation",
+        "Flag scope conflicts",
+        "keeping cumulative requirements",
+        "root continuation, budget and stops",
     ):
         assert obligation in body, obligation
 
@@ -434,11 +437,30 @@ def test_sizing_guidance_survives_prompt_compaction(mode: str) -> None:
     assert "--fine-grained" not in payload["quota_guard_command"]
 
 
-@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin", "envelope"])
+@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
+def test_heartbeat_scopes_project_skill_to_material_changes(mode: str) -> None:
+    body = build_heartbeat_prompt(
+        goal_id="goal-work-guidance", agent_id="agent-a",
+        runtime_profile="codex_app_heartbeat", **{mode: True},
+    )["task_body"]
+    assert "Direct user requests use loopx-project" not in body
+    for obligation in (
+        "Material Goal or acceptance changes use loopx-project",
+        "Add this Goal's lasting duties to its objective and Todo",
+        "Explicit new Goals use creation",
+        "Refine acceptance via inline goal_acceptance (inspect if absent), keeping cumulative requirements",
+        "Routine steps need no outcome",
+        "selection_command",
+        "settlement_plan.ordered_steps",
+    ):
+        assert obligation in body, obligation
+
+
+@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin", "captured_thin"])
 @pytest.mark.parametrize("profile", ["generic_cli", "codex_app_heartbeat"])
 def test_timed_wait_guidance_survives_prompt_compaction(mode: str, profile: str, tmp_path: Path) -> None:
-    options = ({"thin": True, "turn_envelope": True, "decision_output_root": tmp_path,
-                "turn_instance_id": "timed-wait-turn"} if mode == "envelope" else {mode: True})
+    options = ({"thin": True, "decision_output_root": tmp_path, "turn_instance_id": "timed-wait-turn"}
+               if mode == "captured_thin" else {mode: True})
     payload = build_heartbeat_prompt(goal_id="timed-wait-fixture", agent_id="agent-wait",
                                      runtime_profile=profile, **options)
     body = payload["task_body"]
@@ -554,20 +576,28 @@ def test_exact_heartbeat_rejects_invalid_turn_identity(turn_id: str) -> None:
         )
 
 
-def test_exact_heartbeat_requires_agent_and_receipt_producing_profile() -> None:
+def test_exact_heartbeat_requires_agent() -> None:
     with pytest.raises(ValueError, match="exact --agent-id"):
         build_heartbeat_prompt(
             goal_id="loopx-meta",
             runtime_profile="generic_cli",
             turn_instance_id="turn-exact",
         )
-    with pytest.raises(ValueError, match="requires runtime-profile generic_cli"):
-        build_heartbeat_prompt(
-            goal_id="loopx-meta",
-            agent_id="codex-main-control",
-            runtime_profile="codex_cli",
-            turn_instance_id="turn-exact",
-        )
+
+
+@pytest.mark.parametrize("profile", ["codex_cli", "claude_code"])
+def test_visible_goal_can_recover_its_standard_prompt(profile: str) -> None:
+    options = {"goal_id": "loopx-meta", "agent_id": "agent-a", "runtime_profile": profile, "thin": True}
+    with pytest.raises(ValueError) as error:
+        build_heartbeat_prompt(**options, turn_instance_id="turn-exact")
+    message = str(error.value)
+    for supported in ("generic_cli", "codex_app_heartbeat", "trae_app", "antigravity_app"):
+        assert supported in message
+    assert "omit --turn-instance-id and --decision-output-root" in message
+    assert "quota should-run" in message
+    prompt = build_heartbeat_prompt(**options)
+    assert prompt["ok"]
+    assert f"--runtime-profile {profile}" in prompt["quota_guard_command"]
 
 
 def test_antigravity_app_heartbeat_prompt_guides_inplace_schedule_patrol_within_budget() -> None:

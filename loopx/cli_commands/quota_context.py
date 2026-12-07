@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -65,13 +65,17 @@ class QuotaCommandContext:
     heartbeat_turn_id: str | None
 
 
-def _scheduler_execution_context_from_args(
+def scheduler_execution_context_from_args(
     args: argparse.Namespace,
 ) -> Mapping[str, object] | SchedulerExecutionContextResolution | None:
+    host_surface = getattr(args, "host_surface", None)
+    scheduler_owner = getattr(args, "scheduler_owner", None)
+    execution_mode = getattr(args, "execution_mode", None)
+    runtime_profile = getattr(args, "runtime_profile", None)
     explicit_scheduler_fields = (
-        args.host_surface,
-        args.scheduler_owner,
-        args.execution_mode,
+        host_surface,
+        scheduler_owner,
+        execution_mode,
     )
     codex_app = bool(getattr(args, "codex_app", False))
     trae_app = bool(getattr(args, "trae_app", False))
@@ -81,35 +85,48 @@ def _scheduler_execution_context_from_args(
         raise QuotaCommandValidationError(
             "--codex-app, --trae_app, and --antigravity_app are mutually exclusive"
         )
-    if app_alias_count and (args.runtime_profile or any(explicit_scheduler_fields)):
+    if app_alias_count and (runtime_profile or any(explicit_scheduler_fields)):
         raise QuotaCommandValidationError(
             "app runtime aliases cannot be combined with --runtime-profile, "
             "--host-surface, --scheduler-owner, or --execution-mode"
         )
-    if args.runtime_profile and any(explicit_scheduler_fields):
+    if runtime_profile and any(explicit_scheduler_fields):
         raise QuotaCommandValidationError(
             "--runtime-profile cannot be combined with --host-surface, "
             "--scheduler-owner, or --execution-mode"
         )
-    runtime_profile = (
+    effective_runtime_profile = (
         SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value
         if codex_app
         else SchedulerRuntimeProfile.TRAE_APP.value
         if trae_app
         else SchedulerRuntimeProfile.ANTIGRAVITY_APP.value
         if antigravity_app
-        else args.runtime_profile
+        else runtime_profile
     )
-    if runtime_profile:
-        return scheduler_execution_context_for_runtime_profile(runtime_profile)
+    if effective_runtime_profile:
+        return scheduler_execution_context_for_runtime_profile(
+            effective_runtime_profile
+        )
     if any(explicit_scheduler_fields):
         return {
-            "host_surface": args.host_surface,
-            "scheduler_owner": args.scheduler_owner,
-            "execution_mode": args.execution_mode,
+            "host_surface": host_surface,
+            "scheduler_owner": scheduler_owner,
+            "execution_mode": execution_mode,
             "source": "quota_cli_invocation",
         }
     return None
+
+
+def _format_runtime_profile_choices(
+    profiles: Iterable[SchedulerRuntimeProfile],
+) -> str:
+    names = sorted(profile.value for profile in profiles)
+    if len(names) <= 1:
+        return "".join(names)
+    if len(names) == 2:
+        return f"{names[0]} or {names[1]}"
+    return f"{', '.join(names[:-1])}, or {names[-1]}"
 
 
 def validate_quota_command_context_request(
@@ -122,10 +139,6 @@ def validate_quota_command_context_request(
     """Validate the request before any provider read or local projection write."""
 
     command = args.quota_command
-    if bool(getattr(args, "turn_envelope", False)) and command != "should-run":
-        raise QuotaCommandValidationError(
-            "--turn-envelope is only valid with `quota should-run`"
-        )
     requested_details = set(getattr(args, "include_details", None) or ())
     if requested_details and command not in QUOTA_COMMAND_DETAIL_SECTIONS:
         raise QuotaCommandValidationError(
@@ -180,12 +193,12 @@ def validate_quota_command_context_request(
         raise QuotaCommandValidationError(
             "--replan-obligation-id cannot be combined with --todo-id"
         )
-    if heartbeat_turn_id and not args.agent_id:
+    if heartbeat_turn_id and not getattr(args, "agent_id", None):
         raise QuotaCommandValidationError(
             "turn-scoped quota settlement requires --agent-id"
         )
     scheduler_context = (
-        _scheduler_execution_context_from_args(args)
+        scheduler_execution_context_from_args(args)
         if command in QUOTA_SCHEDULER_COMMANDS
         else None
     )
@@ -258,15 +271,18 @@ def validate_quota_command_context_request(
     if begin_turn:
         profile = scheduler_runtime_profile_for_execution_context(scheduler_context)
         if profile not in GUIDED_START_TURN_RUNTIME_PROFILES:
+            allowed_profiles = _format_runtime_profile_choices(
+                GUIDED_START_TURN_RUNTIME_PROFILES
+            )
             raise QuotaCommandValidationError(
-                "--begin-turn requires runtime-profile codex_app_heartbeat, "
-                "trae_app, or codex_app_ssh_goal; every other host starts its turn by "
-                "passing its own --turn-instance-id"
+                f"--begin-turn requires runtime-profile {allowed_profiles}; "
+                "every other host starts its turn by passing its own "
+                "--turn-instance-id"
             )
     if (
         (heartbeat_turn_id or begin_turn)
         and command == "should-run"
-        and bool(args.dry_run)
+        and bool(getattr(args, "dry_run", False))
     ):
         raise QuotaCommandValidationError(
             "turn-scoped `quota should-run` cannot use --dry-run"
