@@ -166,6 +166,7 @@ CONSUMER_MODULES = (
     "loopx.capabilities.benchmark_toolkit.factorial_contrast",
     "loopx.capabilities.benchmark_toolkit.integrity",
     "loopx.capabilities.benchmark_toolkit.runtime_continuity",
+    "loopx.capabilities.benchmark_toolkit.source_revision_fence",
     "loopx.capabilities.benchmark_toolkit.study_projection",
     "loopx.capabilities.benchmark_toolkit.trajectory_assessment_store",
     "loopx.capabilities.content_ops.item_lifecycle",
