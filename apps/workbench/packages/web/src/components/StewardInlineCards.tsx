@@ -33,6 +33,12 @@ import {
   formatScopeFolderTail,
   redactRawPathsInText,
 } from '../loopx/supervision';
+import {
+  formatFreeTextQuestionTitle,
+  formatSupervisionActionsLocalized,
+  type StewardBoardLaneId,
+  type StewardQuietPill,
+} from '../loopx/steward-board';
 import { IconChevronRight, IconClose } from './icons';
 
 export interface StewardWaitingGoalItem {
@@ -557,6 +563,7 @@ export function StewardInlineCards({
   api,
   token,
   compact = false,
+  paged = false,
   onChanged,
   onOpenGoal,
   onOpenThread,
@@ -565,6 +572,7 @@ export function StewardInlineCards({
   api?: Api;
   token?: string;
   compact?: boolean;
+  paged?: boolean;
   onChanged: () => void;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
@@ -574,9 +582,18 @@ export function StewardInlineCards({
   const [freeTextMap, setFreeTextMap] = useState<Record<string, string>>({});
   const [openReplyMap, setOpenReplyMap] = useState<Record<string, boolean>>({});
   const [openOriginalMap, setOpenOriginalMap] = useState<Record<string, boolean>>({});
+  const [pageIndex, setPageIndex] = useState(0);
+
+  useEffect(() => {
+    setPageIndex((cur) => (cards.length === 0 ? 0 : Math.min(cur, cards.length - 1)));
+  }, [cards.length]);
 
   if (!cards.length) return null;
   if (!api && !cards.some((c) => c.kind === 'core_action_proposal')) return null;
+
+  const showPager = paged && cards.length > 1;
+  const activePageIndex = showPager ? Math.min(pageIndex, cards.length - 1) : 0;
+  const visibleCards = showPager ? [cards[activePageIndex]!] : cards;
 
   const runAction = async (cardId: string, fn: () => Promise<unknown>) => {
     setBusyId(cardId);
@@ -599,8 +616,51 @@ export function StewardInlineCards({
   };
 
   return (
-    <div className={`steward-inline-cards${compact ? ' is-compact' : ''}`} aria-label={t('loopx.needsYou')}>
-      {cards.map((card) => {
+    <div
+      className={`steward-inline-cards${compact ? ' is-compact' : ''}${showPager ? ' is-paged' : ''}`}
+      aria-label={t('loopx.needsYou')}
+    >
+      {showPager && (
+        <div
+          className="steward-decision-pager"
+          data-testid="steward-decision-pager"
+          role="group"
+          aria-label={t('loopx.stewardBoard.pagerLabel', activePageIndex + 1, cards.length)}
+        >
+          <span
+            className="steward-decision-pager-label"
+            data-pager-position={`${activePageIndex + 1}/${cards.length}`}
+          >
+            {t('loopx.stewardBoard.pagerLabel', activePageIndex + 1, cards.length)}
+          </span>
+          <div className="steward-decision-pager-nav">
+            <button
+              type="button"
+              className="steward-decision-pager-btn"
+              data-pager-action="prev"
+              aria-label={t('loopx.stewardBoard.pagerPrev')}
+              disabled={activePageIndex <= 0}
+              onClick={() => setPageIndex((cur) => Math.max(0, Math.min(cur, cards.length - 1) - 1))}
+            >
+              ‹
+            </button>
+            <span className="steward-decision-pager-fraction" aria-hidden="true">
+              {activePageIndex + 1}/{cards.length}
+            </span>
+            <button
+              type="button"
+              className="steward-decision-pager-btn"
+              data-pager-action="next"
+              aria-label={t('loopx.stewardBoard.pagerNext')}
+              disabled={activePageIndex >= cards.length - 1}
+              onClick={() => setPageIndex((cur) => Math.min(cards.length - 1, Math.max(0, cur) + 1))}
+            >
+              ›
+            </button>
+          </div>
+        </div>
+      )}
+      {visibleCards.map((card) => {
         if (card.kind === 'core_action_proposal') {
           return (
             <CoreActionProposalCard
@@ -662,9 +722,9 @@ export function StewardInlineCards({
             <section key={card.id} className="steward-card is-approval" data-card-kind="thread_approval">
               <div className="steward-card-head">
                 <span className="steward-card-badge is-warn">{t('loopx.stewardCard.approvalGate')}</span>
-                <span className="steward-card-source">{card.threadTitle}</span>
+                <span className="steward-card-source">{redactRawPathsInText(card.threadTitle)}</span>
               </div>
-              <div className="steward-card-title">{card.title}</div>
+              <div className="steward-card-title">{redactRawPathsInText(cleanCardDisplayText(card.title))}</div>
               {err && <p className="steward-card-err" role="alert">{err}</p>}
               <div className="steward-card-actions">
                 {card.options.map((opt) => (
@@ -845,7 +905,7 @@ export function StewardInlineCards({
           const draftKey = `ftq:${card.threadId}`;
           const replyOpen = Boolean(openReplyMap[draftKey]);
           const originalOpen = Boolean(openOriginalMap[card.id]);
-          const previewText = formatQuestionPreview(card.question) || cleanCardDisplayText(card.question);
+          const previewText = formatFreeTextQuestionTitle(card);
           return (
             <section key={card.id} className="steward-card is-question" data-card-kind="free_text_question">
               <div className="steward-card-head">
@@ -966,10 +1026,10 @@ export function StewardInlineCards({
                     ? t('loopx.stewardCard.noProgress')
                     : t('loopx.stewardCard.supervisionAlert')}
                 </span>
-                <span className="steward-card-source">{card.threadTitle}</span>
+                <span className="steward-card-source">{redactRawPathsInText(card.threadTitle)}</span>
               </div>
-              <div className="steward-card-title">{cleanCardDisplayText(card.summary)}</div>
-              {card.detail && <p className="steward-card-meta">{cleanCardDisplayText(card.detail)}</p>}
+              <div className="steward-card-title">{redactRawPathsInText(cleanCardDisplayText(card.summary))}</div>
+              {card.detail && <p className="steward-card-meta">{redactRawPathsInText(cleanCardDisplayText(card.detail))}</p>}
               {err && <p className="steward-card-err" role="alert">{err}</p>}
               <div className="steward-card-actions">
                 {card.alertKind === 'no_progress' && (
@@ -1013,8 +1073,8 @@ export function StewardInlineCards({
                 {card.reworkCount}/{card.maxReworkRounds}
               </span>
             </div>
-            <div className="steward-card-title">{cleanCardDisplayText(card.title)}</div>
-            <p className="steward-card-body">{cleanCardDisplayText(card.summary)}</p>
+            <div className="steward-card-title">{redactRawPathsInText(cleanCardDisplayText(card.title))}</div>
+            <p className="steward-card-body">{redactRawPathsInText(cleanCardDisplayText(card.summary))}</p>
             {card.findings.length > 0 && (
               <ul className="steward-card-list">
                 {card.findings.map((f, idx) => (
@@ -1082,23 +1142,59 @@ function tierBadgeLabel(tier: StewardGovernanceTier): string {
   }
 }
 
-function supervisionActionLabel(action: StewardSupervisionAction): string {
-  switch (action) {
-    case 'retry':
-      return t('loopx.stewardSupervision.action.retry');
-    case 'continue':
-      return t('loopx.stewardSupervision.action.continue');
-    case 'review':
-      return t('loopx.stewardSupervision.action.review');
-    case 'rework':
-      return t('loopx.stewardSupervision.action.rework');
-    case 'answer_choice':
-      return t('loopx.stewardSupervision.action.answer_choice');
-  }
+function formatSupervisionActions(actions: readonly StewardSupervisionAction[]): string {
+  return formatSupervisionActionsLocalized(actions);
 }
 
-function formatSupervisionActions(actions: readonly StewardSupervisionAction[]): string {
-  return actions.map((action) => supervisionActionLabel(action)).join(t('loopx.stewardSupervision.actionSep'));
+/**
+ * Quiet status entry strip shown above the Steward composer.
+ * Displays at most 2 quiet pills (Needs you / In progress or Recent pending review)
+ * and renders nothing (0px) when all counts are zero. Clicking jumps into StewardBoard.
+ */
+export function StewardQuietStatusBar({
+  pills,
+  boardOpen = false,
+  onOpenBoard,
+}: {
+  pills: readonly StewardQuietPill[];
+  boardOpen?: boolean;
+  onOpenBoard?: (lane: StewardBoardLaneId) => void;
+}) {
+  const visible = pills.filter((pill) => pill.count > 0).slice(0, 2);
+  if (visible.length === 0) return null;
+  return (
+    <div
+      className="steward-quiet-bar"
+      data-testid="steward-quiet-bar"
+      role="region"
+      aria-label={t('mainConv.dock.label')}
+    >
+      {visible.map((pill) => (
+        <button
+          key={pill.lane}
+          type="button"
+          className={`steward-quiet-pill is-${pill.tone}${boardOpen ? ' is-board-open' : ''}`}
+          data-steward-quiet-pill={pill.lane}
+          data-steward-quiet-count={pill.count}
+          aria-expanded={boardOpen}
+          onClick={() => onOpenBoard?.(pill.lane)}
+        >
+          {pill.lane === 'in_progress' ? (
+            <svg className="main-dock-cap-arc" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.2 6.6A4 4 0 0 0 6.8 9.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+            </svg>
+          ) : (
+            <span
+              className={`steward-quiet-dot is-${pill.tone}`}
+              aria-hidden="true"
+            />
+          )}
+          <span className="steward-quiet-pill-label">{t(pill.labelKey)}</span>
+          <span className="steward-quiet-pill-count">{pill.count}</span>
+        </button>
+      ))}
+    </div>
+  );
 }
 
 export function StewardStatusDock({
