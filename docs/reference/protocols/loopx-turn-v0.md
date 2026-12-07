@@ -1462,11 +1462,22 @@ the unique journal for the original Goal, Agent and instance before entering
 that same path. Missing, unreadable or ambiguous history stops recovery before
 Host invocation. Use a fresh instance ID for a new admission.
 
+Resending an executing CLI command that includes the original Turn instance ID
+can return its recorded terminal result through the same recovery path. The
+dispatch receipt, original start arguments and journal settlement identity
+must agree. Contradictory terminal receipts stop recovery before a capability
+callback. Use explicit resume for older journals without start evidence or
+for an unfinished dispatched Turn.
+
 中文：显式 resume 先读原计划，不为恢复另建一次选任务、TurnEnvelope 或 Turn-start
 上下文、inbox 同步和 recall。原身份／Goal 生命周期、journal／Session 恢复、provider
 当前校验与写回后恢复流程保持；失败重试仍受既有有界策略约束。若包含 key 的回包丢失，可用
 `--resume-turn-instance-id ID` 按原 Goal、Agent 和轮次定位唯一 journal，再进入相同
 恢复流程。历史缺失、不可读或不唯一时停在 Host 调用前。新准入使用新轮次 ID。
+
+带原轮次 ID 的执行命令按原参数重发时，可沿同一恢复路径取回已终结结果。派发回执、
+原启动参数和 journal 结算身份必须一致。终态回执矛盾时在能力回调前停止。旧 journal
+缺少启动参数证据，或已派发轮次尚未终结时，使用显式 resume。
 
 When opted in with `--context-strategy-mode auto` (default `off`; an explicit `off`
 from the CLI or benchmark worker overrides any Goal-level policy), the
