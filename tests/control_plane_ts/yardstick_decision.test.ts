@@ -7,7 +7,7 @@ import {normalizeExploreResultAttachment} from "../../loopx/control_plane/capabi
 import {projectExploreTurnContext} from "../../loopx/control_plane/capabilities/explore_turn_context.ts";
 import * as yardstick from "../../loopx/control_plane/work_items/yardstick_decision.ts";
 import {executedCandidateMeasurements, projectExploreMeasurementFeedback} from "../../loopx/control_plane/capabilities/explore_measurements.ts";
-import {matchesQuestionYardstick, passesMetaGoalVerification, settledMetaGoalVerification}
+import {matchesQuestionYardstick, passesMetaGoalVerification, settledMetaGoalVerification, settledMetaGoalVerificationEvidence}
   from "../../loopx/control_plane/work_items/meta_goal_measurements.ts";
 
 const authoritative = {metric: "quality", unit: "points", higher_is_better: true,
@@ -56,6 +56,22 @@ test("a measured pass uses the declared direction and a result bound to the exec
     {measurements: [{...measured, evidence_ref: "result:other"}]}]) {
     assert.equal(settledMetaGoalVerification({explore_result: {...attachment, ...changed}}, "first", questionBasis, executedCandidateMeasurements), undefined);
   }
+
+  const replayKey = (record: object, point = measured) => {
+    const verified = settledMetaGoalVerificationEvidence({explore_result: {...attachment,
+      execution_observation: record, measurements: [point], evidence_refs: ["first", point.evidence_ref]}},
+    "first", questionBasis, executedCandidateMeasurements);
+    assert.ok(verified);
+    return verified.replayKey;
+  };
+  assert.equal(replayKey({...execution, evidence_refs: ["result:check", "check:supplement"]}), replayKey(execution));
+  const source = {ref: "check:report", sha256: "1".repeat(64)};
+  const report = {...execution, evidence_refs: ["result:check", source.ref], verification_evidence: {source}};
+  const alias = {...report, result_ref: "result:alias", evidence_refs: ["result:alias", source.ref, "check:supplement"]};
+  assert.equal(replayKey(alias, {...measured, evidence_ref: "result:alias"}), replayKey(report));
+  assert.notEqual(replayKey({...report, verification_evidence: {source: {...source, sha256: "2".repeat(64)}}}), replayKey(report));
+  assert.notEqual(replayKey(report, {...measured, value: 89}), replayKey(report));
+  assert.notEqual(replayKey({...report, exit_code: 2}), replayKey(report));
 });
 
 const decision = {schema_version: "work_yardstick_decision_v0", target: {
@@ -76,6 +92,20 @@ test("ordinary decision is bounded, source-linked and distinct from replan v2", 
   assert.throws(() => normalizeWorkYardstickDecision({...decision, proxy: authoritative}), /distinct/);
   assert.throws(() => normalizeWorkYardstickDecision({...decision, target: {...decision.target, acceptance_ref: "file:/private/source"}}), /opaque/);
   assert.throws(() => normalizeWorkYardstickCapture({capture: finding.work_yardstick, goal_id: "foreign"}), /cross Goal/);
+});
+
+test("selectable labels bind distinct exact candidate references", () => {
+  const labels = [{candidate_ref: "sha256:" + "b".repeat(64), label: "build-b"},
+    {candidate_ref: "sha256:" + "a".repeat(64), label: "build-a"}];
+  const labeled = {...decision, candidate_labels: labels};
+  assert.deepEqual(normalizeWorkYardstickDecision(labeled).candidate_labels, [...labels].reverse());
+  assert.deepEqual(projectWorkYardstickPresentation({capture: {decision: labeled, binding}}).decision, decision);
+  for (const invalid of [[labels[0], {...labels[1], label: labels[0].label}],
+    [labels[0], {...labels[1], candidate_ref: labels[0].candidate_ref}],
+    [{...labels[0], candidate_ref: "candidate:alias"}],
+    [{...labels[0], label: "try this build"}]]) {
+    assert.throws(() => normalizeWorkYardstickDecision({...labeled, candidate_labels: invalid}), /candidate labels/);
+  }
 });
 
 test("changed decisions require their actual same-Todo predecessor, not the most recent other task", () => {
