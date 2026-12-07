@@ -335,6 +335,7 @@ def execute_turn_run_once(
                 completion_turn_key=completion_turn_key,
                 staged_replan_successor_todo_id=staged_replan_successor_todo_id,
                 dry_run=dry_run,
+                retain_pending_completion=isinstance(payload.get("delegation_operation_locator"), Mapping),
             )
         if (
             args.host == "generic-cli"
