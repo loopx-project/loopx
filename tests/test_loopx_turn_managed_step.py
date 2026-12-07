@@ -567,9 +567,21 @@ def test_native_cli_retry_after_invalid_final_result(tmp_path, monkeypatch, prov
     if invalid_result == "missing_evidence":
         monkeypatch.setenv("FAKE_CODEX_RESULT_FIELDS", json.dumps({"work_evidence": None}))
     else:
-        depth = sys.getrecursionlimit() + 10
-        raw_final = {"non_object": "[]", "malformed_json": "{", "decoder_rejected": "[" * depth + "]" * depth}
-        monkeypatch.setenv("FAKE_CODEX_RAW_FINAL", raw_final[invalid_result])
+        raw_final = {
+            "non_object": "[]",
+            "malformed_json": "{",
+            "decoder_rejected": '{"decoder_fixture": true}',
+        }[invalid_result]
+        monkeypatch.setenv("FAKE_CODEX_RAW_FINAL", raw_final)
+        if invalid_result == "decoder_rejected":
+            original_loads = json.loads
+
+            def reject_final_text(value, *args, **kwargs):
+                if value == raw_final:
+                    raise RecursionError("synthetic decoder limit")
+                return original_loads(value, *args, **kwargs)
+
+            monkeypatch.setattr(json, "loads", reject_final_text)
     prompt = tmp_path / "fixture-prompt"
     monkeypatch.setenv("FAKE_CODEX_PROMPT_CAPTURE", str(prompt))
     command = [
