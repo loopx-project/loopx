@@ -1118,6 +1118,8 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         assert "acknowledge_command" not in ret_item
         return
     assert "acknowledge_command" in ret_item
+    journal_path, = (runtime / "context-delivery").glob("*/agy-inbox-turn.json")
+    assert "inbox_workspace" not in json.loads(journal_path.read_text())
 
     # Negative cases: wrong cwd, wrong --turn-instance-id, or foreign ANTIGRAVITY_CONVERSATION_ID refuse binding!
     wrong_cwd = run_cli(
@@ -1131,6 +1133,13 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         cwd=project,
     )
     assert "acknowledge_command" not in wrong_cwd["peer_returns"]["items"][0]
+    child = workspace / "subdirectory"
+    child.mkdir()
+    child_read = run_cli(
+        "manager-inbox", "read", "--attention-only",
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, cwd=child,
+    )
+    assert "acknowledge_command" not in child_read["peer_returns"]["items"][0]
 
     wrong_turn = run_cli(
         "manager-inbox",

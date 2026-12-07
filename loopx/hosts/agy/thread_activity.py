@@ -924,7 +924,7 @@ def record_antigravity_turn_capture(
     from ...control_plane.turn_driver.native_context_profile import (
         private_capture_supported,
     )
-    from ...control_plane.turn_driver.codex_execution_preparation import (
+    from ...control_plane.quota.execution_preparation import (
         native_preparation_workspace,
     )
     from ...control_plane.turn_driver.decision_capture import write_decision_capture
@@ -986,7 +986,9 @@ def record_antigravity_turn_capture(
                 "session_id": session,
                 "goal_id": goal_id,
                 "agent_id": agent_id,
-                "inbox_workspace": native_preparation_workspace(Path.cwd()),
+                **({} if receipt.get("native_inbox_directory_bound") is True else {
+                    "inbox_workspace": native_preparation_workspace(Path.cwd()),
+                }),
                 "recovery": {
                     "path": str(Path(capture_path).resolve()),
                     "sha256": capture_sha256,
@@ -1013,6 +1015,8 @@ def antigravity_inbox_read_turn(
     """Resolve the live Antigravity work Turn for an ordinary ``manager-inbox read``."""
     from ...control_plane.quota.execution_preparation import (
         active_task_lease_matches_prepared_receipt,
+        native_preparation_workspace,
+        native_workspace_digest,
     )
     from ...control_plane.quota.settlement import read_heartbeat_settlement
     from ...control_plane.turn_driver.codex_context import (
@@ -1021,9 +1025,6 @@ def antigravity_inbox_read_turn(
     )
     from ...control_plane.turn_driver.native_context_profile import (
         private_capture_supported,
-    )
-    from ...control_plane.turn_driver.codex_execution_preparation import (
-        native_preparation_workspace,
     )
     from ...control_plane.turn_driver.decision_capture import read_context_capture_file
     from ...thread_agent_binding import resolve_registry_thread_agent_binding
@@ -1059,7 +1060,6 @@ def antigravity_inbox_read_turn(
             state.get("session_id") != session
             or state.get("goal_id") != goal_id
             or state.get("agent_id") != agent_id
-            or state.get("inbox_workspace") != native_preparation_workspace(Path.cwd())
             or not isinstance(recovery, dict)
             or recovery.get("goal_id") != goal_id
             or recovery.get("agent_id") != agent_id
@@ -1113,6 +1113,8 @@ def antigravity_inbox_read_turn(
             agent_id,
         ):
             return None
+        cwd = Path.cwd()
+        directory_observation = native_preparation_workspace(cwd)
         readback = read_heartbeat_settlement(
             runtime_root,
             registry_path=registry_path,
@@ -1121,11 +1123,14 @@ def antigravity_inbox_read_turn(
             todo_id=todo_id,
             turn_instance_id=turn_id,
             include_record_bodies=False,
+            inbox_observed_directory_sha256=native_workspace_digest(directory_observation),
         )
         if (
             readback is None
             or (readback.progress or {}).get("state") != "writeback_required"
             or (readback.heartbeat_receipt or {}).get("event_id") != receipt.get("event_id")
+            or readback.native_inbox_directory_matches is False
+            or (readback.native_inbox_directory_matches is None and state.get("inbox_workspace") != directory_observation)
         ):
             return None
         if (
@@ -1136,7 +1141,7 @@ def antigravity_inbox_read_turn(
             todo_id=todo_id,
             agent_id=agent_id,
             prepared_lease=readback.prepared_lease,
-            workspace_path=Path.cwd(),
+            workspace_path=cwd,
         ):
             return None
         return turn_id
