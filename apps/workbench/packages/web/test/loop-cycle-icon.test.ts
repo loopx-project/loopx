@@ -1524,9 +1524,9 @@ test('LoopInlineTaskCards renders flat dispatched cards, folds past 3 items, hid
   renderer.unmount();
 });
 
-test('MainConversationDock reports active inline panel changes and App wires LoopInlineTaskCards deduplication', async () => {
+test('MainConversationDock reports active inline panel changes and App wires timeline overlays instead of bottom-sticky cards', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const reportedPanels: Array<'approvals' | 'in_progress' | null> = [];
+  const reportedPanels: Array<'approvals' | 'in_progress' | 'unseen_done' | 'done' | null> = [];
   const agents: AgentInfo[] = [
     { id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z', available: true } as AgentInfo,
   ];
@@ -1629,6 +1629,7 @@ test('MainConversationDock reports active inline panel changes and App wires Loo
   renderer.unmount();
 
   const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(appSrc, /<LoopInlineTaskCards[\s\S]*hidden=\{effectiveDockPanel === 'in_progress'\}/);
-  assert.match(appSrc, /onActivePanelChange=\{handleDockPanelChange\}/);
+  assert.doesNotMatch(appSrc, /<LoopInlineTaskCards\b/);
+  assert.doesNotMatch(appSrc, /<LoopPatrolCard\b/);
+  assert.match(appSrc, /loopOverlays=\{/);
 });

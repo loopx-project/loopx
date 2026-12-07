@@ -1806,6 +1806,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           }
         }
 
+        const rawRequireApproval = params.requireApproval ?? params.require_approval;
         result = await service.dispatch.sessionHandoff({
           mode: params.mode as 'spawn' | 'continue',
           title: typeof params.title === 'string' ? params.title : undefined,
@@ -1821,7 +1822,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           permissionMode: effectivePermissionMode,
           workspace: effectiveWorkspace,
           ownerStep: (params.ownerStep ?? params.owner_step) as StewardOwnerStep | null | undefined,
-          requireApproval: (params.requireApproval ?? params.require_approval) === true,
+          requireApproval: typeof rawRequireApproval === 'boolean' ? rawRequireApproval : undefined,
           targetKind: rawTargetKind === 'workbench_thread' || rawTargetKind === 'local_session' ? rawTargetKind : undefined,
           targetId: typeof rawTargetId === 'string' ? rawTargetId : undefined,
           expectedLastTurnId: rawExpected === undefined ? undefined : rawExpected === null ? null : String(rawExpected),
