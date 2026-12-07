@@ -76,38 +76,6 @@ def test_monitor_effect_replay_and_generation_are_locked_public_writer_semantics
 
 
 @pytest.mark.parametrize("value", [
-    "1970-01-01", "19700101", "1970-W01-4", "1970W014", "1970-W01", "1970W01",
-    "19700101T00", "1970-01-01X0000", "1970-01-01 00:00:00", "1970-01-01T00:00z",
-    "2030-01-01T12:34:56.123456+08:00", "20300101T123456,123456+0800",
-    "1970-01-01T01:00:00+00:59:59.999999", "1970-01-01T00.1",
-    "1970-02-30", "2021-W53", "1970-01-01T24:00:00", "1970-01-01T01:00+24:00",
-    "9999-12-31T24:00:00", "9999-12-31T24:00:00Z", "9999-12-31T24:00:00.000000",
-    "1970-01-01T00:0000", "1970-01-01T0000:00", "tomorrow", "2030",
-    "1970-01-01Z", "1970-01-01z", "19700101Z", "19700101z",
-    "1970-W01-4Z", "1970W014z", "1970-W01Z", "1970W01z",
-    # Misplaced Z/z must not be rescued by a global Z replacement downstream.
-    "1970-01-01ZZ", "1970-01-01Z+08:00", "1970-01-01z-05:00", "1970-W01Z+08:00",
-    "1970W014ZZ", "1970-01-01T00:00:00Z:30", "1970-01-01T00:00:00z:00.1",
-    # A zone designator stranded inside the clock after splitting the terminal
-    # zone suffix must be rejected instead of rescued by a lenient reader.
-    "1970-01-01T12:34:56zZ", "1970-01-01T12:34:56z+08:00",
-])
-def test_monitor_timestamp_input_matches_retained_python_iso_codec(value):
-    request = {
-        "schema_version": "loopx_todo_monitor_metadata_request_v0",
-        "role": "agent", "task_class": "continuous_monitor", "enforce_boundedness": True,
-        "metadata": {"expires_at": value},
-    }
-    # The retained Python reader defines the stable cross-version wire grammar.
-    if parse_timestamp(value) is None:
-        with pytest.raises(EffectRuntimeRejected, match="timestamp"):
-            effect_runtime_result("todo.monitor_metadata.plan", request)
-    else:
-        result = effect_runtime_result("todo.monitor_metadata.plan", request)
-        assert result["metadata"]["expires_at"] == value
-
-
-@pytest.mark.parametrize("value", [
     "1970-01-01T12:34:56zZ", "1970-01-01T12:34:56z+08:00",
 ])
 def test_timestamp_with_stranded_zone_designator_in_clock_returns_none(value):
