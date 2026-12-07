@@ -46,18 +46,18 @@
   --voice-cloud: #ffffff;
   --voice-bg: color-mix(in srgb, #4775df 9%, var(--surface));
   --voice-fg: color-mix(in srgb, #3158aa 72%, var(--text));
-  --bg: #f8f6f1;
-  --sidebar: #f1efe9;
+  --bg: #ffffff;
+  --sidebar: #f5f4f7;
   --surface: #ffffff;
-  --surface-2: #fbfaf7;
-  --text: #1f1e1c;
-  --muted: #827f77;
-  --faint: #a9a69e;
-  --border: #e5e2da;
-  --border-strong: #d6d2c8;
-  --hover: rgba(31, 30, 28, 0.045);
-  --active: rgba(31, 30, 28, 0.08);
-  --accent: #1f1e1c;
+  --surface-2: #f9f9fb;
+  --text: #18181b;
+  --muted: #6e6e78;
+  --faint: #9898a3;
+  --border: #eae9ef;
+  --border-strong: #dcdbe3;
+  --hover: rgba(24, 24, 27, 0.04);
+  --active: #e7e6eb;
+  --accent: #18181b;
   --accent-fg: #ffffff;
   /* The accent taken down a notch, for a large filled control that should not be the darkest thing on the page. Follows the theme. */
   --accent-soft: color-mix(in srgb, var(--accent) 66%, var(--bg));
@@ -74,12 +74,12 @@
   --usage-output: #eb6834;
   --usage-cache-write: #6250d6;
   --usage-cache-read: #1baf7a;
-  --user-bg: #eceae4;
+  --user-bg: #f1f1f4;
   --positive-bg: #e6f3eb;
   --lightbox: rgba(18, 17, 16, 0.9);
   /* What a drawing with no background of its own is shown on. White in every theme: that is what it was drawn for. */
   --picture-bg: #ffffff;
-  --code-bg: #efede7;
+  --code-bg: #f9f9fb;
   /* Syntax colours for the file viewer and code in answers. Mixed with the text colour, so every palette keeps its own tone. */
   --syn-keyword: color-mix(in srgb, #a4387a 82%, var(--text));
   --syn-string: color-mix(in srgb, #a3342b 85%, var(--text));
@@ -121,6 +121,22 @@
     'Microsoft YaHei', sans-serif;
   --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: light;
+}
+
+[data-palette='paper'] {
+  --bg: #f8f6f1;
+  --sidebar: #f1efe9;
+  --surface-2: #fbfaf7;
+  --text: #1f1e1c;
+  --muted: #827f77;
+  --faint: #a9a69e;
+  --border: #e5e2da;
+  --border-strong: #d6d2c8;
+  --hover: rgba(31, 30, 28, 0.045);
+  --active: rgba(31, 30, 28, 0.08);
+  --accent: #1f1e1c;
+  --user-bg: #eceae4;
+  --code-bg: #efede7;
 }
 
 /* English set in a CJK face gets its full-width quotes and punctuation: Latin faces come first, CJK only for what they lack. */
@@ -262,7 +278,7 @@
 }
 
 /*
- * Palettes. "paper" above is the default and spells every token out. Each of the others names six
+ * Palettes. :root defaults to neutral light tokens; "paper" keeps its warm tones above. Each of the others names six
  * colours for light and six for dark (page, sidebar, text, quiet text, accent, what is written on
  * the accent) and the rest is mixed from those further down. Status colours, scrims and shadows
  * stay the theme's own. The names shown for these are in src/appearance.ts.

@@ -23,7 +23,7 @@ from ..quota.turn_envelope import (
 from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
 from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
 from .driver import selected_turn_todo
-from ..capability_hooks import capability_result_fields, host_context_projection, project_turn_context
+from ..capability_hooks import host_context_projection, project_turn_context
 from ..runtime.tcp_pool import encode_rpc_json
 from . import subagent_execution_topology as subagent
 from .journal_store import TURN_KEY_RE
@@ -925,10 +925,12 @@ def build_result(
             # Preserve the structured executor input verbatim. The executor
             # owns type, size, JSON and semantic validation.
             result[field] = candidate[field]
-    for field in capability_result_fields(request):
-        if field in candidate:
-            # Preserve optional values verbatim for the owning validator.
-            result[field] = candidate[field]
+    raw_capability_fields = request.get("capability_result_fields") if isinstance(request, Mapping) else None
+    if isinstance(raw_capability_fields, Mapping):
+        for field_name in sorted(str(field) for field in raw_capability_fields):
+            if field_name in candidate:
+                # Preserve optional values verbatim for the owning validator.
+                result[field_name] = candidate[field_name]
     for field in HOST_RESULT_EVIDENCE_LIMITS:
         if field in candidate:
             # Preserve the bounded evidence value for the executor's typed

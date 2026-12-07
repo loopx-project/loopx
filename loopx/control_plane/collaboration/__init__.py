@@ -25,6 +25,7 @@ def conversation_bot_loop_guard(
     recipient_key: str | None = None,
     event_at: str | None = None,
     historical: bool = False,
+    turn_trigger: str | None = None,
     max_bot_hops: int | None = None,
     hop_window_seconds: int | None = None,
     cooldown_seconds: int | None = None,
@@ -40,6 +41,8 @@ def conversation_bot_loop_guard(
         payload["recipient_key"] = recipient_key
     if event_at is not None:
         payload["event_at"] = event_at
+    if turn_trigger is not None:
+        payload["turn_trigger"] = turn_trigger
     if max_bot_hops is not None:
         payload["max_bot_hops"] = max_bot_hops
     if hop_window_seconds is not None:

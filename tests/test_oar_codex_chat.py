@@ -251,3 +251,70 @@ def test_oar_codex_chat_rejects_retired_or_unknown_engine_in_process_and_runtime
         )
     assert caught.value.code == OAR_LEGACY_ENGINE_REMOVED_CODE
     assert caught.value.failure_kind == "contract_rejected"
+
+
+def test_oar_codex_chat_short_write_attachment_loop_and_interrupt_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import os
+    from types import SimpleNamespace
+
+    from loopx.chat import oar_codex_chat
+
+    # 1. Partial os.write() calls must loop until the entire image attachment is written.
+    raw_img = b"\x89PNG\r\n\x1a\n" + (b"ABCD1234" * 64)
+    data_url = "data:image/png;base64," + base64.b64encode(raw_img).decode("ascii")
+    real_write = os.write
+    writes: list[int] = []
+
+    def _short_write(fd: int, data: bytes | memoryview) -> int:
+        chunk = bytes(data[:17])
+        n = real_write(fd, chunk)
+        writes.append(n)
+        return n
+
+    monkeypatch.setattr(oar_codex_chat.os, "write", _short_write)
+    text_blocks, images = oar_codex_chat._materialize_oar_attachments(
+        [{"name": "shot.png", "mime_type": "image/png", "data_url": data_url}],
+        tmp_path,
+    )
+    assert text_blocks == []
+    assert len(images) == 1
+    assert len(writes) > 5, "simulated short writes should require multiple os.write calls"
+    assert Path(images[0]["path"]).read_bytes() == raw_img
+
+    # 2. interrupt_oar_codex_chat handles None client/session_key, oar_turn_mismatch, and oar_session_not_found cleanly.
+    no_key_session = SimpleNamespace(
+        current_turn_id="turn-1",
+        _oar_client=None,
+        _oar_session_key=None,
+        response_timeout_sec=5.0,
+        _runtime_error=RuntimeError,
+    )
+    oar_codex_chat.interrupt_oar_codex_chat(no_key_session, "turn-1")
+
+    class _EndedClient:
+        def __init__(self, err_code: str, log: list[float | None]) -> None:
+            self._err_code = err_code
+            self._log = log
+
+        def abort(
+            self, _key: str, *, expected_turn_id: str | None = None, timeout: float | None = None,
+        ) -> dict[str, object]:
+            del expected_turn_id
+            self._log.append(timeout)
+            raise OarHostError(self._err_code, f"simulated {self._err_code}")
+
+    for code in ("oar_turn_mismatch", "oar_session_not_found"):
+        seen_timeouts: list[float | None] = []
+        sess = SimpleNamespace(
+            current_turn_id="turn-2",
+            _oar_client=_EndedClient(code, seen_timeouts),
+            _oar_session_key="sess-1",
+            response_timeout_sec=2.0,
+            _runtime_error=RuntimeError,
+        )
+        oar_codex_chat.interrupt_oar_codex_chat(sess, "turn-2")
+        assert len(seen_timeouts) == 1
+        assert seen_timeouts[0] is not None and 0.25 <= seen_timeouts[0] <= 2.0

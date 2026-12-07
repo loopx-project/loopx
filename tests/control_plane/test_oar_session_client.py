@@ -1206,3 +1206,144 @@ def test_run_guarded_turn_retries_no_active_turn_with_turn_id_and_surfaces_abort
     finally:
         real_client.shutdown()
         real_client.close_transport()
+
+
+def test_oar_client_locator_validation_and_token_rotation_and_multiline_burst(tmp_path: Path) -> None:
+    import socket as sock_mod
+    import threading as thr_mod
+
+    # 1. _read_locator property matrix: reject bools, invalid ports/pids, empty tokens, non-loopback hosts.
+    fp = "a" * 64
+    valid_base = {
+        "schema_version": oar_client.OAR_HOST_INFO_SCHEMA,
+        "fingerprint": fp,
+        "host": "127.0.0.1",
+        "port": 12345,
+        "token": "secret-tok",
+        "pid": 4242,
+    }
+    bad_mutations = [
+        {"port": True},
+        {"pid": True},
+        {"port": 0},
+        {"port": 70000},
+        {"pid": 0},
+        {"token": "   "},
+        {"host": "0.0.0.0"},
+        {"host": "169.254.169.254"},
+    ]
+    for idx, mut in enumerate(bad_mutations):
+        info = tmp_path / f"loc-{idx}.json"
+        info.write_text(json.dumps({**valid_base, **mut}), encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(info, 0o600)
+        assert oar_client._read_locator(info, fp) is None, f"mutation {mut} must be rejected"
+
+    good_info = tmp_path / "loc-good.json"
+    good_info.write_text(json.dumps(valid_base), encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(good_info, 0o600)
+    assert oar_client._read_locator(good_info, fp) is not None
+
+    # 2. Same-port token rotation: unauthorized invalidates cached _endpoint and recovers on next call.
+    #    Also verify multi-line valid burst >16 MiB total & mismatched request_id rejection.
+    expected_token = {"value": "tok-v1"}
+    send_mismatched_rid = {"flag": False}
+    srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+    srv.setsockopt(sock_mod.SOL_SOCKET, sock_mod.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    stop = thr_mod.Event()
+
+    def _serve() -> None:
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                buf = bytearray()
+                conn_closed = False
+                while not stop.is_set() and not conn_closed:
+                    try:
+                        chunk = conn.recv(65536)
+                    except (TimeoutError, OSError):
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while b"\n" in buf:
+                        nl = buf.index(b"\n")
+                        line = bytes(buf[:nl])
+                        del buf[: nl + 1]
+                        req = json.loads(line.decode("utf-8"))
+                        rid = "wrong-rid" if send_mismatched_rid["flag"] else req.get("request_id")
+                        if req.get("token") != expected_token["value"]:
+                            resp = {"ok": False, "request_id": rid, "error": {"code": "unauthorized", "message": "rotated"}}
+                            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                            conn_closed = True
+                            break
+                        resp = {"ok": True, "request_id": rid, "result": {"tok": expected_token["value"]}}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+    t = thr_mod.Thread(target=_serve, daemon=True)
+    t.start()
+    runtime_dir = tmp_path / "rot-dir"
+    runtime_dir.mkdir(mode=0o700)
+    client = OarSessionClient(runtime_dir=runtime_dir)
+    try:
+        ep1 = oar_client.OarHostEndpoint("127.0.0.1", port, "tok-v1", os.getpid(), fp, runtime_dir / "loc.json")
+        ep2 = oar_client.OarHostEndpoint("127.0.0.1", port, "tok-v2", os.getpid(), fp, runtime_dir / "loc.json")
+        client._ensure_daemon = lambda **_: ep2  # type: ignore[method-assign]
+        client._endpoint = ep1
+        assert client.call("oar.health")["tok"] == "tok-v1"
+
+        # Rotate token on the SAME port -> unauthorized must clear client._endpoint so next call picks up ep2!
+        expected_token["value"] = "tok-v2"
+        with pytest.raises(OarHostError) as unauth:
+            client.call("oar.health")
+        assert unauth.value.code == "unauthorized"
+        assert client._endpoint is None
+        assert client.call("oar.health")["tok"] == "tok-v2"
+
+        # Mismatched request_id must fail closed with invalid_response.
+        send_mismatched_rid["flag"] = True
+        with pytest.raises(OarHostError) as mismatch:
+            client.call("oar.health")
+        assert mismatch.value.code == "invalid_response"
+    finally:
+        stop.set()
+        client.close_transport()
+        srv.close()
+        t.join(timeout=2.0)
+
+    # 3. _read_line_from handles two valid 9 MiB frames in one 18 MiB burst without tripping _MAX_RESPONSE_BYTES.
+    s_client, s_server = sock_mod.socketpair()
+    try:
+        frame1 = (json.dumps({"ok": True, "pad": "a" * (9 * 1024 * 1024)}) + "\n").encode("utf-8")
+        frame2 = (json.dumps({"ok": True, "pad": "b" * (9 * 1024 * 1024)}) + "\n").encode("utf-8")
+        payload = frame1 + frame2
+
+        def _feed() -> None:
+            s_server.sendall(payload)
+            s_server.close()
+
+        feeder = thr_mod.Thread(target=_feed, daemon=True)
+        feeder.start()
+        buf = bytearray()
+        line1 = OarSessionClient._read_line_from(s_client, buf, 5.0, None)
+        line2 = OarSessionClient._read_line_from(s_client, buf, 5.0, None)
+        feeder.join(timeout=5.0)
+        assert len(line1) == len(frame1) - 1
+        assert len(line2) == len(frame2) - 1
+    finally:
+        s_client.close()
+        try:
+            s_server.close()
+        except OSError:
+            pass

@@ -81,6 +81,13 @@ def test_deep_readiness_preserves_later_node_probe_recovery(tmp_path, monkeypatc
     assert action in result["recommended_action"]
     assert not list(tmp_path.glob("start-*.lock"))
 
+    from loopx.doctor import _oar_runtime_doctor_check, _oar_runtime_from_effect_readiness
+
+    oar_check = _oar_runtime_doctor_check(_oar_runtime_from_effect_readiness(result), result)
+    assert oar_check["ok"] is False
+    assert f"node probe_failed ({code})" in str(oar_check["detail"])
+    assert " < " not in str(oar_check["detail"])
+
 
 def test_deep_readiness_keeps_non_node_runtime_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: node_probe.NodeProbe(
@@ -670,3 +677,28 @@ def test_node_version_boundary_and_malformed_parity_between_python_and_typescrip
         higher = f"{triple[0]}.{triple[1]}.{triple[2] + 1}"
         if res and triple[2] < 999_999_999_999_999:
             assert node_probe.is_supported_node_version(higher) is True
+
+
+@pytest.mark.parametrize(
+    ("effect_payload", "expected_node_status", "expected_ready_if_oar_installed"),
+    [
+        ({"status": "ready", "ready": True, "detected_node_version": "24.21.0"}, "ready", True),
+        ({"status": "probe_failed", "ready": False, "detected_node_version": "24.21.0"}, "probe_failed", False),
+        ({"status": "probe_failed", "ready": False, "detected_node_version": "corrupt-output"}, "probe_failed", False),
+        ({"status": "ready", "ready": True, "detected_node_version": "corrupt-output"}, "probe_failed", False),
+        ({"status": "unsupported", "ready": False, "detected_node_version": "22.22.3"}, "unsupported", False),
+        ({"status": "missing", "ready": False, "detected_node_version": None}, "missing", False),
+        ({"status": "ready", "ready": True}, "ready", True),
+    ],
+)
+def test_doctor_oar_readiness_preserves_probe_failed_and_corrupt_version_invariants(
+    effect_payload: dict[str, object],
+    expected_node_status: str,
+    expected_ready_if_oar_installed: bool,
+) -> None:
+    from loopx.doctor import _oar_runtime_from_effect_readiness
+
+    derived = _oar_runtime_from_effect_readiness(effect_payload)
+    assert derived["node_status"] == expected_node_status
+    if not expected_ready_if_oar_installed:
+        assert derived["ready"] is False

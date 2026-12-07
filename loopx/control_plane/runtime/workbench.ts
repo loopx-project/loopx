@@ -467,9 +467,19 @@ function projectDirectory(path: string): string {
   return dir;
 }
 
-export async function prepareLaunch(state: string, options: Options, initialize = false) {
+function readSavedLaunch(state: string): SavedLaunch {
   const savedPath = join(state, 'launch.json');
-  const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as SavedLaunch : {};
+  if (!existsSync(savedPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(savedPath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as SavedLaunch : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function prepareLaunch(state: string, options: Options, initialize = false) {
+  const saved = readSavedLaunch(state);
   const { app } = appDirectory(options, saved);
   const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
   const entry = await builtEntry(app, options.sourceRoot, oarHostEnv);
@@ -647,8 +657,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
   if (options.action !== 'start') throw new Error('Unknown workbench action.');
   if (options.corePort != null && !options.withCore) throw new Error('--core-port requires --with-core.');
   if (current) {
-    const savedPath = join(state, 'launch.json');
-    const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as SavedLaunch : {};
+    const saved = readSavedLaunch(state);
     const currentCoreUrl = typeof (current.core as { url?: unknown } | undefined)?.url === 'string'
       ? new URL((current.core as { url: string }).url).origin : null;
     if ((options.port != null && options.port !== Number(new URL(current.url!).port || 80)) ||
@@ -664,7 +673,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
           sourceRoot: saved.sourceRoot ?? options.sourceRoot, pythonExecutable: saved.pythonExecutable ?? options.pythonExecutable,
           oarHostEnv: saved.oarHostEnv ?? options.oarHostEnv };
         const launch = await prepareLaunch(state, boundOptions, false);
-        const targetPort = options.corePort ?? (currentCoreUrl ? Number(new URL(currentCoreUrl).port || DEFAULT_CORE_PORT) : DEFAULT_CORE_PORT);
+        const targetPort = options.corePort ?? (currentCoreUrl ? Number(new URL(currentCoreUrl).port || 80) : DEFAULT_CORE_PORT);
         const managedCore = await ensureManagedCore(state, launch, { ...boundOptions, corePort: targetPort });
         managedCore.spawned?.unref();
         const refreshed = await observed();
@@ -677,7 +686,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
   const managed = options.autostart || native.registered();
   if (managed) await native.preflight();
   const savedPath = join(state, 'launch.json');
-  const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as SavedLaunch : {};
+  const saved = readSavedLaunch(state);
   const { app, appDirPinned } = appDirectory(options, saved);
   const entry = await builtEntry(app, options.sourceRoot, oarHostEnvironment(options.oarHostEnv ?? process.env));
   // No implicit installs, builds, or extension enablement; Core is only managed when --with-core is passed.

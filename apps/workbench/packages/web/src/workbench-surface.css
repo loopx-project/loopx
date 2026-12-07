@@ -236,7 +236,8 @@
 }
 
 @media (max-width: 899.98px) {
-  :root[data-palette='codex']:not([data-theme='dark']) {
+  :root[data-palette='codex']:not([data-theme='dark']),
+  :root:not([data-palette]):not([data-theme='dark']) {
     --sidebar: #ffffff;
     --below: #ffffff;
   }
@@ -256,6 +257,10 @@
     --wb-amber: #e5a45c;
     --wb-amber-dot: #e5a45c;
     --wb-border-card: #302f38;
+  }
+  :root:not([data-palette]):not([data-theme]) {
+    --sidebar: #161514;
+    --below: #161514;
   }
 }
 
@@ -459,27 +464,9 @@
   background: var(--active) !important;
 }
 
-/* Clear pressed state for the activity bell across light/dark and desktop/mobile. */
-.sidebar-top-actions .round-btn.activity-btn.on {
-  background: var(--active) !important;
-  color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--border-strong) !important;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .sidebar-top-actions .round-btn.activity-btn.on {
-    background: color-mix(in srgb, var(--text) 14%, var(--surface)) !important;
-    color: var(--text);
-    box-shadow: inset 0 0 0 1px var(--border-strong) !important;
-  }
-}
-
-:root[data-theme='dark'] .sidebar-top-actions .round-btn.activity-btn.on,
-[data-theme='dark'] .sidebar-top-actions .round-btn.activity-btn.on {
-  background: color-mix(in srgb, var(--text) 14%, var(--surface)) !important;
-  color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--border-strong) !important;
-}
+/* Keep the default by-time bell visually aligned with its sibling topbar buttons. */
+.sidebar-top-actions .round-btn.activity-btn.on { background: transparent !important; color: var(--muted); box-shadow: none !important; }
+.sidebar-top-actions .round-btn.activity-btn.on:hover { background: var(--hover) !important; color: var(--text); }
 
 .compact .sidebar-top {
   min-height: 48px;
@@ -529,57 +516,12 @@
 }
 
 .sidebar-surface-controls {
-  padding: 2px 12px 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  padding: 2px 8px 6px;
 }
 
-/* 2- or 3-segment segmented control: Chat | loop [| Steward] */
-.sidebar-segment {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--active) 68%, transparent);
-}
+.compact .sidebar-surface-controls { padding: 2px 6px 8px; }
 
-.sidebar-segment.sidebar-segment-3 {
-  grid-template-columns: repeat(3, 1fr);
-}
-
-.sidebar-seg-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 27px;
-  padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-}
-
-.sidebar-seg-btn:hover:not(.active) {
-  color: var(--text);
-}
-
-.sidebar-seg-btn.active {
-  background: var(--surface);
-  color: var(--text);
-  border-color: var(--border);
-  font-weight: 550;
-}
-
-/* Workspace strip: one quiet row under the chat / loop toggle. Real projects only, never a
-   second line; whatever does not fit waits behind a small "+N" menu. */
+/* Single-row scrollable filter strip: All · ∞ Loop [· Steward] · real project pills + pinned overflow trigger. */
 .sidebar-ws-block {
   display: flex;
   flex-direction: column;
@@ -591,21 +533,39 @@
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
-  height: 26px;
+}
+
+.sidebar-ws-track {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.sidebar-ws-track::-webkit-scrollbar { display: none; }
+.sidebar-ws-strip:has(.sidebar-ws-more) .sidebar-ws-track {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  padding-right: 10px;
 }
 
 .sidebar-ws-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  flex: 0 1 auto;
+  gap: 4px;
+  flex: none;
   min-width: 0;
-  max-width: 92px;
-  padding: 2px 7px;
+  max-width: 112px;
+  height: 26px;
+  padding: 0 7px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   color: var(--muted);
   font: inherit;
@@ -623,10 +583,10 @@
   white-space: nowrap;
 }
 
-/* "All" never shrinks away: it is the way back to everything. */
-.sidebar-ws-chip:first-child {
-  flex: none;
-  max-width: none;
+.sidebar-ws-chip.is-pinned { max-width: none; }
+.compact .sidebar-ws-chip {
+  height: 31px; max-width: 136px; padding: 0 11px; border-radius: 999px; font-size: 13px;
+  background: color-mix(in srgb, var(--active) 55%, transparent);
 }
 
 .sidebar-ws-chip:hover {
@@ -639,6 +599,11 @@
   color: var(--text);
   border-color: var(--border);
   font-weight: 550;
+}
+
+.compact .sidebar-ws-chip.active { background: var(--text); color: var(--bg); border-color: var(--text); }
+.sidebar-ws-chip.is-loop.active, .compact .sidebar-ws-chip.is-loop.active {
+  background: var(--wb-accent-soft); color: var(--wb-accent); border-color: var(--wb-accent-border);
 }
 
 .sidebar-ws-dot {
@@ -660,15 +625,48 @@
 .sidebar-ws-chip.sidebar-ws-more {
   flex: none;
   max-width: none;
-  margin-left: auto;
   gap: 2px;
-  padding: 2px 5px 2px 7px;
+  padding: 0 6px;
   font-variant-numeric: tabular-nums;
 }
+.compact .sidebar-ws-chip.sidebar-ws-more { padding: 0 9px; }
 
 .sidebar-ws-chip.sidebar-ws-more.on {
   color: var(--text);
   background: var(--hover);
+}
+
+/* Mobile bottom sheet for workspace selection. */
+.sidebar-ws-sheet-layer > .dialog-scrim {
+  z-index: 80; display: flex; align-items: flex-end; justify-content: stretch; padding: 0;
+  background: rgba(0, 0, 0, 0.36);
+}
+.dialog.sidebar-ws-sheet {
+  width: 100%; max-width: none; max-height: 72dvh; display: flex; flex-direction: column;
+  background: var(--surface); border: none; border-top: 1px solid var(--border);
+  border-radius: 18px 18px 0 0; padding: 8px 0 calc(14px + var(--safe-bottom));
+  animation: sheet-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.dialog.sidebar-ws-sheet:focus { outline: none; }
+.sidebar-ws-sheet-handle { width: 36px; height: 4px; border-radius: 999px; background: var(--border-strong); margin: 0 auto 6px; flex: none; }
+.sidebar-ws-sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 14px 8px 18px; }
+.sidebar-ws-sheet-title { font-size: 14.5px; font-weight: 600; color: var(--text); }
+.sidebar-ws-sheet-list { overflow-y: auto; padding: 0 10px; display: flex; flex-direction: column; gap: 2px; }
+.sidebar-ws-sheet-row, .sidebar-ws-sheet-toggle {
+  display: flex; align-items: center; gap: 9px; width: 100%; min-height: 44px; padding: 0 12px;
+  border: none; border-radius: 10px; background: transparent; color: var(--text);
+  font: inherit; font-size: 14px; text-align: left; cursor: pointer;
+}
+.sidebar-ws-sheet-row:hover, .sidebar-ws-sheet-toggle:hover,
+.sidebar-ws-sheet-row:focus-visible, .sidebar-ws-sheet-toggle:focus-visible { background: var(--hover); outline-offset: -2px; }
+.sidebar-ws-sheet-row.active { background: var(--active); font-weight: 550; }
+.sidebar-ws-sheet-row.is-secondary { min-height: 40px; padding-left: 20px; font-size: 13px; color: var(--muted); }
+.sidebar-ws-sheet-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-ws-sheet-trail { display: inline-flex; align-items: center; gap: 8px; flex: none; color: var(--text); }
+.sidebar-ws-sheet-count { font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.sidebar-ws-sheet-toggle {
+  margin-top: 6px; padding-top: 10px; min-height: 40px; border-top: 1px solid var(--border);
+  border-radius: 0; justify-content: space-between; font-size: 12.5px; color: var(--muted);
 }
 
 .thread-group {
@@ -746,7 +744,7 @@
   min-width: 0;
 }
 
-/* Unified restrained 6px status dot for every sidebar row */
+/* Unified restrained 6px status dot; only active (running/waiting) Loop rows show a 10px ∞ mark. */
 .thread-row-dot {
   width: 6px;
   height: 6px;
@@ -769,6 +767,18 @@
   background: var(--danger);
 }
 
+.thread-row-loop {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.92;
+}
+.thread-row-loop.is-waiting { color: var(--wb-amber-dot); }
+.thread-row-loop.is-running { color: var(--wb-accent); animation: wb-dot-breathe 2.2s ease-in-out infinite; }
+
 @keyframes wb-dot-breathe {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.86); }
@@ -776,6 +786,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .thread-row-dot.is-running,
+  .thread-row-loop.is-running,
   .loop-inline-dot.is-running,
   .loop-discovery-dot.is-running {
     animation: none;
@@ -1449,10 +1460,6 @@
   border-radius: 50%;
   background: var(--warn);
   box-shadow: 0 0 0 1.5px var(--sidebar);
-}
-
-.activity-btn.on .bell-dot {
-  box-shadow: 0 0 0 1.5px var(--active);
 }
 
 .compact .activity-btn .bell-dot {

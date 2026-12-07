@@ -428,3 +428,215 @@ test("bot loop guard decays stale streaks, handles backward skew monotonically, 
     assert.throws(() => guard(bad));
   }
 });
+
+test("bot loop guard blocks missing-event_at human cooldown bypass, stale pre-human bot bursts, and future event_at poisoning", () => {
+  // 1. Missing event_at on a human message must NOT clear active cooldown once bot hops carry event_at.
+  const b1 = guard({
+    state: null,
+    sender_kind: "bot",
+    message_id: "om_b1",
+    now: "2026-12-05T10:00:00Z",
+    event_at: "2026-12-05T10:00:00Z",
+    max_bot_hops: 1,
+  });
+  const b2 = guard({
+    state: b1.state,
+    sender_kind: "bot",
+    message_id: "om_b2",
+    now: "2026-12-05T10:00:05Z",
+    event_at: "2026-12-05T10:00:05Z",
+    max_bot_hops: 1,
+  });
+  assert.equal(b2.reason, "bot_loop_hop_limit");
+  const humanNoEventAt = guard({
+    state: b2.state,
+    sender_kind: "human",
+    message_id: "om_h_no_ts",
+    now: "2026-12-05T10:00:10Z",
+  });
+  assert.equal(humanNoEventAt.reason, "stale_human_event");
+  assert.equal(humanNoEventAt.mutated, false);
+  assert.notEqual((humanNoEventAt.state as {cooldown_until: string | null}).cooldown_until, null);
+
+  // 2. Genuine newer human reset clears cooldown, and delayed pre-human bot burst cannot execute or re-trip cooldown.
+  const humanFresh = guard({
+    state: b2.state,
+    sender_kind: "human",
+    message_id: "om_h_fresh",
+    now: "2026-12-05T10:00:20Z",
+    event_at: "2026-12-05T10:00:20Z",
+    max_bot_hops: 1,
+  });
+  assert.equal(humanFresh.reason, "human_reset");
+  const delayedPreHumanBot = guard({
+    state: humanFresh.state,
+    sender_kind: "bot",
+    message_id: "om_b_delayed",
+    now: "2026-12-05T10:00:22Z",
+    event_at: "2026-12-05T10:00:12Z",
+    max_bot_hops: 1,
+  });
+  assert.equal(delayedPreHumanBot.allowed, false);
+  assert.equal(delayedPreHumanBot.reason, "stale_bot_event");
+  assert.equal(delayedPreHumanBot.mutated, false);
+  assert.equal(delayedPreHumanBot.consecutive_bot_hops, 0);
+
+  // 3. Poisoned far-future event_at is clamped and cannot permanently brick future human resets.
+  const poisoned = guard({
+    state: null,
+    sender_kind: "bot",
+    message_id: "om_poison",
+    now: "2026-12-05T10:00:00Z",
+    event_at: "5138-11-16T09:46:40Z",
+    max_bot_hops: 1,
+  });
+  assert.equal(poisoned.allowed, true);
+  const tripped = guard({
+    state: poisoned.state,
+    sender_kind: "bot",
+    message_id: "om_poison_2",
+    now: "2026-12-05T10:00:05Z",
+    event_at: "2026-12-05T10:00:05Z",
+    max_bot_hops: 1,
+  });
+  assert.equal(tripped.allowed, false);
+  const recoverHuman = guard({
+    state: tripped.state,
+    sender_kind: "human",
+    message_id: "om_h_recover",
+    now: "2026-12-05T10:06:00Z",
+    event_at: "2026-12-05T10:06:00Z",
+    max_bot_hops: 1,
+  });
+  assert.equal(recoverHuman.reason, "human_reset");
+  assert.equal(recoverHuman.consecutive_bot_hops, 0);
+
+  // 4. Folded turn_trigger=human_messages rejects bots without mutating hop/cooldown counters.
+  const humanOnlyBot = guard({
+    state: null,
+    sender_kind: "bot",
+    message_id: "om_bot_in_human_mode",
+    now: "2026-12-05T10:00:00Z",
+    turn_trigger: "human_messages",
+  });
+  assert.equal(humanOnlyBot.allowed, false);
+  assert.equal(humanOnlyBot.reason, "bot_message");
+  assert.equal(humanOnlyBot.mutated, false);
+  assert.equal(humanOnlyBot.consecutive_bot_hops, 0);
+});
+
+test("property: randomized bot/human/retry/skew traces uphold hop bound, cooldown seal, and idempotency", () => {
+  let seed = 0x51a7e123;
+  const nextRand = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const randInt = (lo: number, hi: number): number => lo + Math.floor(nextRand() * (hi - lo + 1));
+
+  for (let trace = 0; trace < 150; trace += 1) {
+    const maxHops = randInt(1, 5);
+    const hopWindow = randInt(10, 120);
+    const cooldownSec = randInt(10, 120);
+    let state: unknown = null;
+    let nowMs = Date.parse("2026-12-05T10:00:00Z");
+    let admittedSinceBoundary = 0;
+    let lastObservedBoundaryMs = nowMs;
+    const knownDecisions = new Map<string, {allowed: boolean; reason: string}>();
+    const historyKeys: string[] = [];
+
+    for (let step = 0; step < 30; step += 1) {
+      // Advance wall clock with occasional backward jitter.
+      const deltaSec = nextRand() < 0.15 ? -randInt(1, 10) : randInt(0, 40);
+      nowMs += deltaSec * 1000;
+      const effectiveNowMs = Math.max(nowMs, lastObservedBoundaryMs);
+      lastObservedBoundaryMs = effectiveNowMs;
+
+      const prevStateObj = state as {
+        cooldown_until?: string | null;
+        last_bot_hop_at?: string | null;
+        last_human_event_at?: string | null;
+        decisions?: Array<{key: string}>;
+      } | null;
+      const prevCooldownMs = prevStateObj?.cooldown_until ? Date.parse(prevStateObj.cooldown_until) : null;
+      const prevLastHopMs = prevStateObj?.last_bot_hop_at ? Date.parse(prevStateObj.last_bot_hop_at) : null;
+      if (
+        (prevCooldownMs !== null && effectiveNowMs >= prevCooldownMs)
+        || (prevLastHopMs !== null && effectiveNowMs - prevLastHopMs > hopWindow * 1000)
+      ) {
+        admittedSinceBoundary = 0;
+      }
+
+      const roll = nextRand();
+      const senderKind = roll < 0.65 ? "bot" : roll < 0.9 ? "human" : "other";
+      const historical = nextRand() < 0.08;
+      const recipientKey = nextRand() < 0.7 ? `r_${randInt(1, 3)}` : undefined;
+      const isReplay = senderKind === "bot" && !historical && historyKeys.length > 0 && nextRand() < 0.25;
+      const pickedKey = isReplay ? historyKeys[randInt(0, historyKeys.length - 1)] : null;
+      const [replayRecipient, replayMsgId] = pickedKey
+        ? (pickedKey.includes(":") ? pickedKey.split(":", 2) : [undefined, pickedKey])
+        : [recipientKey, `om_t${trace}_s${step}`];
+      const useNullEventAt = nextRand() < 0.15;
+      const eventOffsetSec = nextRand() < 0.2 ? -randInt(1, 600) : randInt(-5, 10);
+      const eventAt = useNullEventAt
+        ? undefined
+        : new Date(effectiveNowMs + eventOffsetSec * 1000).toISOString();
+
+      const res = guard({
+        state,
+        sender_kind: senderKind,
+        message_id: replayMsgId,
+        recipient_key: replayRecipient,
+        now: new Date(nowMs).toISOString(),
+        ...(eventAt !== undefined ? {event_at: eventAt} : {}),
+        historical,
+        max_bot_hops: maxHops,
+        hop_window_seconds: hopWindow,
+        cooldown_seconds: cooldownSec,
+      });
+
+      if (historical) {
+        assert.equal(res.allowed, false);
+        assert.equal(res.reason, "historical_context_only");
+        assert.equal(res.mutated, false);
+        continue;
+      }
+
+      if (senderKind === "human" && res.reason === "human_reset") {
+        admittedSinceBoundary = 0;
+      }
+
+      if (senderKind === "bot") {
+        const key = replayRecipient ? `${replayRecipient}:${replayMsgId}` : replayMsgId;
+        const retained = Boolean(prevStateObj?.decisions?.some(d => d.key === key));
+        if (retained && knownDecisions.has(key)) {
+          const prev = knownDecisions.get(key)!;
+          assert.equal(res.allowed, prev.allowed);
+          assert.equal(res.mutated, false);
+          if (!prev.allowed) assert.equal(res.reason, prev.reason);
+        } else if (res.reason !== "stale_bot_event") {
+          knownDecisions.set(key, {allowed: Boolean(res.allowed), reason: String(res.reason)});
+          if (!historyKeys.includes(key)) historyKeys.push(key);
+          if (res.allowed) {
+            // Must never admit fresh bot hop during active cooldown.
+            assert.equal(prevCooldownMs !== null && effectiveNowMs < prevCooldownMs, false);
+            admittedSinceBoundary += 1;
+            assert.ok(admittedSinceBoundary <= maxHops, `admitted ${admittedSinceBoundary} > ${maxHops}`);
+          }
+        }
+        // Must never admit stale pre-human bot message.
+        if (
+          !retained
+          && prevStateObj?.last_human_event_at
+          && eventAt
+          && Date.parse(eventAt) <= Date.parse(prevStateObj.last_human_event_at)
+        ) {
+          assert.equal(res.allowed, false);
+          assert.equal(res.reason, "stale_bot_event");
+          assert.equal(res.mutated, false);
+        }
+      }
+
+      state = res.state;
+    }
+  }
+});

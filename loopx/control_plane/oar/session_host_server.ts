@@ -298,7 +298,7 @@ async function handleMethod(
         const sessionKey = String(opened.session_key);
         ownership.pendingOpens.delete(owner);
         if (owner.signal.aborted || socket.destroyed || socket.readableEnded) {
-          void hub.closeSession(sessionKey).catch(() => {});
+          await hub.closeSession(sessionKey).catch(() => {});
           cleanupWorkbenchOwnershipIfEmpty(socket);
           throw new EffectRuntimeRequestError("Workbench session owner socket closed during open", "transport_lost");
         }
@@ -450,13 +450,38 @@ function writeSocketFrame(socket: Socket, frame: string): boolean {
   }
 }
 
+const SOCKET_DRAIN_FORCE_CLOSE_MS = 2_000;
+
+function endSocketWithDrainGuard(socket: Socket, frame?: string): void {
+  if (socket.destroyed) return;
+  const forceTimer = setTimeout(() => {
+    if (!socket.destroyed) socket.destroy();
+  }, SOCKET_DRAIN_FORCE_CLOSE_MS);
+  forceTimer.unref();
+  socket.once("close", () => clearTimeout(forceTimer));
+  try {
+    if (frame !== undefined && socket.writable) {
+      socket.end(frame);
+    } else {
+      socket.end();
+    }
+  } catch {
+    clearTimeout(forceTimer);
+    socket.destroy();
+  }
+}
+
 async function processLine(
   rawLine: string,
   socket: Socket,
   budget: { active: number },
-): Promise<{ frame: string; keepAlive: boolean }> {
+  control: { readonly isClosing: () => boolean; readonly markClosing: () => void },
+): Promise<{ frame: string | null; keepAlive: boolean }> {
   let requestId: string | null = null;
   let keepAlive = false;
+  if (shutdownRequested || control.isClosing()) {
+    return { frame: null, keepAlive: false };
+  }
   try {
     const parsed = JSON.parse(rawLine) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -465,6 +490,7 @@ async function processLine(
     const req = parsed as Record<string, unknown>;
     requestId = typeof req.request_id === "string" ? req.request_id : null;
     if (!isValidToken(req.token)) {
+      control.markClosing();
       return {
         frame: `${JSON.stringify({ ok: false, request_id: requestId, error: { code: "unauthorized", message: "invalid runtime token" } })}\n`,
         keepAlive: false,
@@ -474,6 +500,9 @@ async function processLine(
     const method = requireNonEmptyString(req.method, "method");
     if (method === "oar.shutdown") {
       keepAlive = false;
+    }
+    if (!keepAlive) {
+      control.markClosing();
     }
     const params = req.params && typeof req.params === "object" && !Array.isArray(req.params)
       ? (req.params as JsonObject)
@@ -490,6 +519,9 @@ async function processLine(
       workbenchSessionSockets.get(sessionKey) === socket;
     if (budget.active >= limit && !releasingOwnedSession) {
       throw new EffectRuntimeRequestError("Too many concurrent OAR requests on this socket", "oar_host_busy");
+    }
+    if (method === "oar.shutdown") {
+      shutdownRequested = true;
     }
     let streamEnded = false;
     const streamSink: StreamEventSink | undefined =
@@ -515,6 +547,7 @@ async function processLine(
       keepAlive: keepAlive && !shutdownRequested,
     };
   } catch (error) {
+    if (!keepAlive) control.markClosing();
     const payload = effectRuntimeErrorPayload(error);
     return {
       frame: `${JSON.stringify({ ok: false, request_id: requestId, error: payload })}\n`,
@@ -528,6 +561,7 @@ async function dispatch(
   socket: Socket,
   line: string,
   budget: { active: number },
+  control: { readonly isClosing: () => boolean; readonly markClosing: () => void },
   onDone: (keepAlive: boolean, frame: string | null) => void,
 ): Promise<void> {
   pendingRequests += 1;
@@ -538,7 +572,7 @@ async function dispatch(
   let frame: string | null = null;
   try {
     await publicationReady;
-    const outcome = await processLine(line, socket, budget);
+    const outcome = await processLine(line, socket, budget, control);
     persist = outcome.keepAlive && !shutdownRequested && !socket.destroyed && socket.writable;
     frame = outcome.frame;
   } catch {
@@ -574,16 +608,24 @@ const server = createServer((socket) => {
   let closedByPeer = false;
   let closingAfterDrain = false;
   const budget = { active: 0 };
+  const markClosing = (): void => {
+    if (closingAfterDrain) return;
+    closingAfterDrain = true;
+    socket.removeAllListeners("data");
+    raw = "";
+    rawBytes = 0;
+  };
+  const control = {
+    isClosing: () => closingAfterDrain,
+    markClosing,
+  };
 
   const dispatchLine = (line: string): void => {
     inFlightCount += 1;
     socket.setTimeout(0);
-    void dispatch(server, socket, line, budget, (keepAlive, frame) => {
+    void dispatch(server, socket, line, budget, control, (keepAlive, frame) => {
       if (!keepAlive || shutdownRequested) {
-        closingAfterDrain = true;
-        socket.removeAllListeners("data");
-        raw = "";
-        rawBytes = 0;
+        markClosing();
       }
       inFlightCount -= 1;
       if (inFlightCount === 0) {
@@ -592,16 +634,12 @@ const server = createServer((socket) => {
       const shouldCloseNow = (closingAfterDrain || closedByPeer || shutdownRequested) && inFlightCount === 0;
       if (frame !== null && !socket.destroyed && socket.writable) {
         if (shouldCloseNow) {
-          try {
-            socket.end(frame);
-          } catch {
-            socket.destroy();
-          }
+          endSocketWithDrainGuard(socket, frame);
         } else {
           writeSocketFrame(socket, frame);
         }
       } else if (shouldCloseNow && !socket.destroyed) {
-        socket.end();
+        endSocketWithDrainGuard(socket);
       }
       if (closingAfterDrain || closedByPeer || shutdownRequested || socket.destroyed || !socket.writable) {
         return;
@@ -613,17 +651,10 @@ const server = createServer((socket) => {
   };
 
   const failTooLarge = (): void => {
-    closingAfterDrain = true;
-    raw = "";
-    rawBytes = 0;
-    socket.removeAllListeners("data");
+    markClosing();
     const tooLarge = `${JSON.stringify({ ok: false, request_id: null, error: { code: "request_too_large", message: "request exceeded byte limit" } })}\n`;
     if (inFlightCount === 0) {
-      try {
-        socket.end(tooLarge);
-      } catch {
-        socket.destroy();
-      }
+      endSocketWithDrainGuard(socket, tooLarge);
     } else {
       writeSocketFrame(socket, tooLarge);
     }
