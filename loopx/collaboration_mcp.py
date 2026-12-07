@@ -32,7 +32,8 @@ from .file_lock import (
     exclusive_file_lock, lock_holder_host_label, lock_holder_liveness,
 )
 from .control_plane.effect_runtime import (
-    EffectRuntimeRemoteError, effect_runtime_request_scope, effect_runtime_result,
+    EffectRuntimeRemoteError, _runtime_fingerprint_for_request,
+    effect_runtime_request_scope, effect_runtime_result,
 )
 from .control_plane.runtime.validation_command import noninteractive_validation
 from .control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
@@ -369,6 +370,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             operation=operation, parameters=parameters, chat_url=chat_url, caller_goal_ref=caller_goal_ref)
 
     @mailbox_tool(server)
+    @effect_runtime_request_scope()
     def consume_peer_result(
         request_id: str,
         disposition: Literal["accepted", "deferred", "rejected"],
@@ -383,6 +385,9 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         check_scope()
         if turn_instance_id is None:
             raise ValueError("peer result acknowledgement requires a host-bound work Turn")
+        if caller_goal_ref is not None:
+            # Resolve the revision before consume_return takes the Goal guard.
+            _runtime_fingerprint_for_request()
         return consume_return(
             root, goal_id, agent_id, request_id, result_key=result_key,
             turn_instance_id=turn_instance_id, disposition=disposition, read_token=read_token,
