@@ -242,6 +242,40 @@ export interface StewardAgentInterruptResult {
   dequeuedTaskId: string | null;
 }
 
+export const DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD = 2;
+
+export interface PlanStopLossDecision {
+  tripped: boolean;
+  failedCount: number;
+  threshold: number;
+  queuedSiblingIds: string[];
+}
+
+/**
+ * Pure cascading plan-failure stop-loss decision (`SYS-8` / `J10`):
+ * when a single dispatch plan accumulates `>= threshold` terminal failures,
+ * remaining `queued_workspace` sibling tasks in that plan are halted rather than
+ * launched into a broken plan.
+ */
+export function evaluatePlanStopLoss(
+  planTasks: readonly Pick<StewardTaskRecord, 'id' | 'status'>[],
+  threshold = DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD,
+): PlanStopLossDecision {
+  const safeThreshold = Math.max(1, Math.trunc(threshold));
+  let failedCount = 0;
+  const queuedSiblingIds: string[] = [];
+  for (const task of planTasks) {
+    if (task.status === 'failed') failedCount += 1;
+    else if (task.status === 'queued_workspace') queuedSiblingIds.push(task.id);
+  }
+  return {
+    tripped: failedCount >= safeThreshold && queuedSiblingIds.length > 0,
+    failedCount,
+    threshold: safeThreshold,
+    queuedSiblingIds,
+  };
+}
+
 export interface StewardDispatchDeps {
   store: Store;
   manager: ThreadManager;
@@ -2910,10 +2944,17 @@ export class StewardDispatchService {
           });
         }
       } else if (settled.nextStatus === 'failed') {
-        if (!this.supervisionWakePolicy?.willAutoRetryFailedTask(updated, updated.errorMessage)) {
+        const willRetry = this.supervisionWakePolicy?.willAutoRetryFailedTask(updated, updated.errorMessage) ?? false;
+        if (!willRetry) {
+          const haltedSiblings = updated.planId
+            ? this.tripPlanStopLoss(updated.planId, updated.id, updated.errorMessage ?? 'task_failed')
+            : [];
           this.mainWake.schedule(updated, {
             reason: 'failed',
             turnId: ev.turnId ?? updated.lastTurnId,
+            replanNeeded: true,
+            replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error',
+            ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
           });
         }
       }
@@ -2924,6 +2965,54 @@ export class StewardDispatchService {
         void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
       });
     }
+  }
+
+  /** True when a plan has already reached the cascading failure stop-loss threshold. */
+  isPlanStopLossTripped(planId: string, threshold = DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD): boolean {
+    const safeThreshold = Math.max(1, Math.trunc(threshold));
+    const row = this.deps.store.db
+      .prepare(`SELECT COUNT(*) AS failed_count FROM steward_tasks WHERE plan_id = ? AND status = 'failed'`)
+      .get(planId) as { failed_count?: number } | undefined;
+    return Number(row?.failed_count ?? 0) >= safeThreshold;
+  }
+
+  /**
+   * Cancel remaining `queued_workspace` sibling tasks for `planId` once terminal failures
+   * reach `threshold`. Returns halted sibling task IDs in queue order.
+   */
+  tripPlanStopLoss(
+    planId: string,
+    triggerTaskId: string,
+    reason: string,
+    threshold = DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD,
+  ): string[] {
+    const rows = this.deps.store.db
+      .prepare(
+        `SELECT id, status FROM steward_tasks
+         WHERE plan_id = ? AND status IN ('failed', 'queued_workspace')
+         ORDER BY queue_seq ASC, created_at ASC`,
+      )
+      .all(planId) as Array<{ id: string; status: StewardTaskStatus }>;
+    const decision = evaluatePlanStopLoss(rows, threshold);
+    if (!decision.tripped) return [];
+
+    const now = new Date().toISOString();
+    const stopMsg = `stop_loss_tripped: plan ${planId} reached ${decision.failedCount}/${decision.threshold} failures (trigger ${triggerTaskId}: ${reason.slice(0, 140)})`;
+    const halted: string[] = [];
+    for (const siblingId of decision.queuedSiblingIds) {
+      const changed = this.deps.store.db
+        .prepare(
+          `UPDATE steward_tasks
+           SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?, client_request_id = NULL
+           WHERE id = ? AND status = 'queued_workspace'`,
+        )
+        .run(stopMsg, now, now, siblingId);
+      if (changed.changes > 0) {
+        this.mainWake.cancelPendingTask(siblingId);
+        halted.push(siblingId);
+      }
+    }
+    return halted;
   }
 
   /** Deterministically start the next FIFO queued writable task on `lockDir` once free. */
@@ -2952,6 +3041,18 @@ export class StewardDispatchService {
                WHERE id = ? AND status = 'queued_workspace'`,
             )
             .run(errMsg, now, now, nextRow.id);
+          continue;
+        }
+
+        if (nextTask.planId && this.isPlanStopLossTripped(nextTask.planId)) {
+          const now = new Date().toISOString();
+          this.deps.store.db
+            .prepare(
+              `UPDATE steward_tasks
+               SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?, client_request_id = NULL
+               WHERE id = ? AND status = 'queued_workspace'`,
+            )
+            .run(`stop_loss_tripped: plan ${nextTask.planId} exceeded cascading failure threshold`, now, now, nextTask.id);
           continue;
         }
 
