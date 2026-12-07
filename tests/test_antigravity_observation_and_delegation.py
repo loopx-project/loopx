@@ -232,6 +232,80 @@ def test_watchdog_and_bound_inbox_progress_alongside_an_unreadable_sqlite_return
     assert wakes == [conversation, conversation]
 
 
+@pytest.mark.parametrize("damage", ["invalid_json", "wrong_request"])
+def test_bound_inbox_isolates_an_unreadable_peer_delivery_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration.inbox import _root, acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import consume_return, read_inbox, read_turn_peer_returns, request, return_result
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    _isolate_env(tmp_path, monkeypatch)
+    runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    goal, sender, receiver = "review", "requester", "reviewer"
+    with source_session_registry_transaction(registry, operation="setup_receipt_isolation", create=lambda: {
+        "profile_id": "source_session_v1",
+        "goals": [{"id": goal, "repo": str(tmp_path), "status": "active",
+                   "goal_instance_id": "ginst_" + "a" * 32,
+                   "coordination": {"registered_agents": [sender, receiver]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review evidence",
+             "context": "Verify the supplied facts", "constraints": [], "inputs": [],
+             "acceptance": ["Check the artifact"], "return_requirement": "Report the finding"}
+    ids = []
+    for operation in ("first", "second"):
+        rid = request(runtime, registry, goal, sender, receiver, operation, brief)["request_id"]
+        acknowledge(runtime, goal, receiver, rid, "adopt", "Check the evidence", registry=registry)
+        return_result(runtime, goal, receiver, rid, f"Verified {operation}.", registry=registry)
+        ids.append(rid)
+    with closing(sqlite3.connect((_root(runtime) / DATABASE).as_uri() + "?mode=ro", uri=True)) as db:
+        assert {row[0] for row in db.execute("SELECT request_id FROM results")} == set(ids)
+
+    def bound(turn):
+        return read_turn_peer_returns(runtime, registry, goal, sender,
+                                      turn_instance_id=turn, caller_goal_ref=None, cursor=None)
+
+    damaged, healthy = [item["request_id"] for item in bound("receipt-before-damage")["items"]]
+    receipt = _root(runtime) / "replies" / damaged / "conclusion.delivery.json"
+    original = receipt.read_bytes()
+    invalid = b"{unreadable" if damage == "invalid_json" else json.dumps({
+        **json.loads(original), "request_id": healthy,
+    }).encode()
+    receipt.write_bytes(invalid)
+    turn = "receipt-after-damage"
+    inbox = read_inbox(runtime, registry, goal, sender, turn_instance_id=turn)
+    assert inbox["items"] == []
+    assert [item["request_id"] for item in inbox["peer_returns"]["items"]] == [healthy]
+    assert inbox["peer_returns"]["unavailable_count"] == 1
+
+    partial = bound(turn)
+    [result] = partial["items"]
+    assert result["request_id"] == healthy and result["read_token"]
+    assert partial["unavailable_count"] == 1
+    incoming = request(runtime, registry, goal, receiver, sender, "incoming", brief)["request_id"]
+    deferred = read_inbox(runtime, registry, goal, sender, turn_instance_id=turn)
+    assert [item["request_id"] for item in deferred["items"]] == [incoming]
+    [still_healthy] = deferred["peer_returns"]["items"]
+    assert still_healthy["request_id"] == healthy and still_healthy["read_token"] == result["read_token"]
+    assert deferred["peer_returns"]["unavailable_count"] == 1
+    assert bound(turn) == partial
+    assert receipt.read_bytes() == invalid
+    assert consume_return(runtime, goal, sender, healthy, registry=registry, turn_instance_id=turn,
+                          disposition="accepted", read_token=result["read_token"])["status"] == "consumed"
+    receipt.write_bytes(original)
+    recovered = bound(turn)
+    assert [item["request_id"] for item in recovered["items"]] == [damaged]
+    assert recovered["items"][0]["read_token"]
+    assert "unavailable_count" not in recovered
+    assert bound(turn) == recovered
+
+
 def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

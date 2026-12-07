@@ -89,6 +89,7 @@ An adopted request keeps its original receiver and linked Todo after the Todo ch
 | The existing mailbox file is unreadable as SQLite or a database page is corrupt | Inbox and publication give an explicit storage recovery error and preserve the damaged file. Cold conversion fails before publishing a destination, even if the snapshot has no compatibility records. After restoring the original mailbox, the same operation recovers the existing request ID. |
 | A writer exits after spilling uncommitted changes to the database | The next read lets SQLite roll back the interrupted transaction on the existing database. The Inbox reads the previous committed state and retains the original identities. |
 | Contend for a write lock, fill the disk, damage a receipt or revoke the original route | Bound the wait or return an explicit failure. No false success, silently empty inbox or retargeting. Use the same key to recover the local transaction or verify an in-flight attempt after storage recovers. |
+| Damage the prior read receipt of one ordinary peer result on a bound page | Both Inbox and the focused result reader report the unavailable result and return only results whose delivery could be recorded. Preserve the damaged receipt. After restoring its original bytes, reopen the result list and read it under the same request and result keys. |
 
 Inbox opens the existing SQLite database even when recording a read receipt. Peer publication initializes a new mailbox. Restore the original database before retrying an unreadable mailbox.
 
