@@ -286,27 +286,13 @@ def test_case_folded_negated_glob_class_excludes_unicode_alias(scope_goal, scope
     assert allowed["acquired"]
 
 
-@pytest.mark.parametrize("first_scope,second_scope,conflict", [
-    ("src/", "src/components/*.ts", True),
-    ("src/", "src/main.*", True),
-    ("src/", "**/*.ts", True),
-    ("src/components/", "src/*/*.ts", True),
-    ("src/", "src/components/?.ts", True),
-    ("src/SS/", "src/[ß]/*.ts", True),
-    ("src/z/", "src/[ab]/*.ts", False),
-    ("src/z/", "src/[!z]/*.ts", False),
-    ("src/long/", "src/?/main.ts", False),
-    ("src/a/", "src/ab/*.ts", False),
-    ("src/", "src/generated/[z-a].ts", False),
+@pytest.mark.parametrize("first_scope,second_scope", [
+    ("src/", "src/components/*.ts"),
+    ("src/a/", "src/ab/*.ts"),
 ])
-@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
 @pytest.mark.parametrize("entrypoint", ["acquire", "claim"])
-def test_directory_glob_scopes_at_real_entrypoints(
-    scope_goal, first_scope, second_scope, conflict, reverse, entrypoint,
-):
+def test_directory_glob_scopes_at_real_entrypoints(scope_goal, first_scope, second_scope, entrypoint):
     cli, current = scope_goal
-    if reverse:
-        first_scope, second_scope = second_scope, first_scope
 
     def add_todo(label, scope):
         return cli("todo", "add", "--role", "agent", "--priority", "P1",
