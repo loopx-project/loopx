@@ -223,6 +223,129 @@ test("selected Todo append proofs require an exact current-source prefix", () =>
     {pointer: address, prefix_bytes: Buffer.byteLength(note)}), undefined);
 });
 
+test("ready opening reuses only observed acceptance guidance on its bound source", () => {
+  const parent = ["interaction_contract", "agent_channel", "work_context", "sources", 0];
+  const path = [...parent, "reason"], address = "/" + path.join("/");
+  const identity = {schema_version: "quota_settlement_identity_v0", goal_id: "goal", agent_id: "agent",
+    todo_id: "work", turn_instance_id: "turn", effect_id: "effect"};
+  const guidance = "Use the complete current acceptance and preserve every requirement. ".repeat(28);
+  const source = {
+    source: "goal_acceptance", reason: guidance, command: "loopx goal-acceptance inspect --goal-id goal",
+    ordering: "before_work",
+    content: {status: "loaded", source_authority: "sqlite_v0", provider_revision: "provider:1",
+      read_complete: true, decision_read_from_provider: true, legacy_fallback_used: false},
+  };
+  const payload = {
+    ok: true, goal_id: identity.goal_id, agent_id: identity.agent_id, registry: "fixture-registry",
+    runtime_root: "fixture-runtime", should_run: true, effective_action: "normal_run", normal_delivery_allowed: true,
+    selected_todo: {todo_id: identity.todo_id}, heartbeat_receipt: {settlement_identity: identity},
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0",
+      user_channel: {notify: "DONT_NOTIFY", action_required: false},
+      agent_channel: {delivery_allowed: true, required_reads: [] as {source: string; command: string}[],
+        work_context: {sources: [source]}},
+      cli_channel: {
+        execution_preparation: {state: "ready", todo_id: identity.todo_id},
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: []},
+      },
+    },
+  };
+  const capture = contextReadSectionDigests({context: payload}, [parent]);
+  assert.match(String(capture[address]), /^[0-9a-f]{64}$/);
+  const seen = {[address]: capture[address]};
+  const proof = (context: typeof payload) => contextReadSectionDigests({context, consumed_pointers: seen}, [])[address];
+  const current = structuredClone(payload);
+  const row = current.interaction_contract.agent_channel.work_context.sources[0];
+  row.content.provider_revision = "provider:2";
+  assert.equal(proof(current), capture[address], "a current provider revision is not standing guidance");
+  const input = {
+    scope: {goal_id: "goal", agent_id: "agent", session_id: "session", context_epoch: "epoch"},
+    capture_id: "current", surface: "quota_packet", context: current, include_initial_read_plan: true,
+    observe_first_read: true, consumed_pointers: seen,
+    native_projection: {progressive_enabled: false, initial_read_output_bytes: 10000},
+  };
+  const result = prepareProgressiveContextDelivery(input, [], ["ok", "goal_id", "effective_action"]) as {
+    changes: {path: (string | number)[]; value?: unknown}[];
+  };
+  const observed = result.changes.find(edit => edit.path.join("/") === "observed_first_read/reused");
+  assert.deepEqual(observed?.value, seen);
+  assert.ok(initialContextReadPointers(current, []).includes("/" + [...parent, "content", "provider_revision"].join("/")));
+  const off = prepareProgressiveContextDelivery({...input, observe_first_read: false}, [], ["ok"]) as typeof result;
+  assert.ok(!off.changes.some(edit => edit.path[0] === "observed_first_read"));
+
+  for (const patch of [
+    {reason: guidance + "Observe the new stop before work."},
+    {command: "loopx goal-acceptance inspect --goal-id different-goal"},
+    {ordering: "after_work"},
+    {content: {...row.content, source_authority: "file_v0"}},
+    {content: {...row.content, read_complete: false}},
+    {content: {...row.content, status: "failed"}},
+    {content: {...row.content, legacy_fallback_used: true}},
+  ]) {
+    const changed = structuredClone(current);
+    Object.assign(changed.interaction_contract.agent_channel.work_context.sources[0], patch);
+    assert.equal(proof(changed), undefined);
+    assert.ok(initialContextReadPointers(changed, []).includes(address));
+  }
+  const pending = structuredClone(current);
+  pending.interaction_contract.agent_channel.required_reads = [
+    {source: "goal_acceptance", command: "read current full acceptance"},
+  ];
+  assert.equal(proof(pending), undefined);
+  const duplicate = structuredClone(current);
+  duplicate.interaction_contract.agent_channel.work_context.sources.push(source);
+  assert.equal(proof(duplicate), undefined);
+  assert.equal(proof({...current, ok: false}), undefined);
+  assert.equal(proof({...current, should_run: false}), undefined);
+  assert.equal(proof({...current, interaction_contract: {...current.interaction_contract,
+    user_channel: {notify: "NOTIFY", action_required: true}}}), undefined);
+  assert.equal(proof({...current, effective_action: "autonomous_replan_required"}), undefined);
+  assert.equal(proof({...current, runtime_root: "different-runtime"}), undefined);
+});
+
+test("ready native work keeps current Todo requirements in the opening", () => {
+  const text = "Preserve the exact validation and stop requirements. ".repeat(60);
+  const taskId = "todo-1";
+  const identity = {effect_id: "effect-1", goal_id: "goal-1", agent_id: "agent-1", todo_id: taskId};
+  const context = {
+    ok: true, should_run: true, goal_id: identity.goal_id, agent_id: identity.agent_id, registry: "registry", runtime_root: "runtime",
+    goal_ref: {goal_id: identity.goal_id, goal_instance_id: "ginst_" + "a".repeat(32)},
+    effective_action: "normal_run", normal_delivery_allowed: true,
+    selected_todo: {todo_id: taskId}, heartbeat_receipt: {settlement_identity: identity},
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0",
+      user_channel: {action_required: false},
+      agent_channel: {delivery_allowed: true, work_context: {selected_todo_text_verified: true, sources: [{
+        source: "selected_todo", content: {ok: true, matched: true, ambiguous: false,
+          source: "provider", todo: {todo_id: taskId, text},
+          authority_read: {decision_read_from_provider: true, legacy_fallback_used: false,
+            source_authority: "provider", provider_revision: "rev-1"}},
+      }]}},
+      cli_channel: {
+        execution_preparation: {state: "ready", todo_id: taskId, lease_epoch: 1},
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: []},
+      },
+    },
+  };
+  const path = ["interaction_contract", "agent_channel", "work_context", "sources", 0, "content", "todo", "text"];
+  const address = "/" + path.join("/");
+  const {goal_ref, ...legacy} = context;
+  const recreated = {...context, goal_ref: {...goal_ref, goal_instance_id: "ginst_" + "b".repeat(32)}};
+  for (const current of [legacy, context, recreated]) {
+    assert.ok(initialContextReadPointers(current, []).includes(address));
+    const seen = contextReadSectionDigests({context: current}, [path]);
+    const {changes} = prepareProgressiveContextDelivery({
+      scope: {goal_id: "goal-1", agent_id: "agent-1", session_id: "session-1", context_epoch: "epoch-1"},
+      capture_id: "capture-2", surface: "quota_packet", context: current,
+      include_initial_read_plan: true, observe_first_read: true, consumed_pointers: seen,
+      native_projection: {path: "capture.json", sha256: "a".repeat(64)},
+    }, [], ["ok", "effective_action", "selected_todo"]) as {
+      changes: {path: (string | number)[]}[];
+    };
+    assert.ok(!changes.some(edit => edit.path[0] === "observed_first_read"));
+  }
+});
+
 test("exact repeated Todo rows preserve membership without collapsing distinct evidence or revisions", () => {
   const row = {schema_version: "todo_item_v0", todo_id: "same-title", text: "Shared title.",
     note: "Keep this complete final constraint. ".repeat(20), content_revision: "revision:one",
@@ -304,6 +427,30 @@ test("first read keeps decision rules and preserves nonstandard Vision obligatio
     required.vision_authoring = {...schema, new_stop: "Keep this changed policy visible."};
     assert.ok(initialContextReadPointers(context, []).includes(base));
   }
+});
+
+test("staged replan opening includes only a settled Codex scheduler action", () => {
+  const idle = {host_surface: "codex_app", host_action: "none",
+    host_action_contract: "skip_automation_update_when_apply_needed_false",
+    stateful_backoff: {schema_version: "app_automation_stateful_backoff_v0", apply_needed: false, ack_needed: false}};
+  const current = {ok: true, should_run: true, schema_version: "loopx_turn_envelope_v1",
+    effective_action: "autonomous_replan_required",
+    replan_action_packet: {schema_version: "replan_action_packet_v0", decision: "replan_required", review: "read original review"},
+    interaction_contract: {schema_version: "loopx_interaction_contract_v0"}};
+  const address = "/scheduler_hint/app_automation/host_action";
+  const read = (app: object, overrides = {}) => initialContextReadPointers({
+    ...current, ...overrides, scheduler_hint: {app_automation: app},
+  }, []);
+  const projected = read(idle);
+  assert.deepEqual(projected.filter(path => path.startsWith("/scheduler_hint")), [address]);
+  assert.ok(projected.includes("/replan_action_packet/review"));
+  for (const app of [{...idle, host_action: "update_current_heartbeat_rrule"},
+    {...idle, host_action: "ack_observed_rrule_without_update"}, {...idle, host_surface: "other"},
+    {...idle, host_action_contract: "future_contract"}, {...idle, ack_hint: {}}, {...idle, failure_hint: {}},
+    {...idle, fallback_hint: {}}, {...idle, stateful_backoff: {...idle.stateful_backoff, ack_needed: true}}])
+    assert.ok(!read(app).includes(address));
+  assert.ok(!read(idle, {should_run: false}).includes(address));
+  assert.ok(!read(idle, {effective_action: "normal_run"}).includes(address));
 });
 
 test("ready work defers exact settlement authoring to the original capture", () => {

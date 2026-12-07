@@ -293,3 +293,74 @@ def test_reconcile_recovers_lost_results_and_classifies_stale_parent_edge(
     assert repeated["plan"]["selected_event_count"] == 0
     assert repeated["writeback"]["performed"] is False
     assert len(load_explore_result_events_strict(canonical, goal_id=GOAL_ID)) == 5
+
+
+@pytest.mark.parametrize(
+    "later_damaged_line",
+    ["{not-valid-json", '["not-an-object"]'],
+    ids=["malformed-json", "non-object-json"],
+)
+def test_strict_reader_and_cli_report_first_invalid_event_before_later_broken_row(
+    tmp_path: Path,
+    later_damaged_line: str,
+) -> None:
+    from tests.capabilities.test_explore_turn_context import registry
+    from loopx.capabilities.explore.result_log import (
+        _iter_jsonl_rows,
+        explore_result_log_path,
+    )
+
+    path = registry(tmp_path, graph=True, planning=True)
+    root = tmp_path / "runtime"
+    valid_node = build_explore_node_event(
+        goal_id="research",
+        node_id="scope",
+        title="Valid first row",
+        recorded_at="2026-01-01T00:00:00Z",
+    )
+    bad_schema_row = {**valid_node, "schema_version": "unknown_schema_v999"}
+    log = explore_result_log_path(root, "research")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        json.dumps(valid_node) + "\n"
+        + json.dumps(bad_schema_row) + "\n"
+        + later_damaged_line + "\n",
+        encoding="utf-8",
+    )
+    original_bytes = log.read_bytes()
+
+    rows = _iter_jsonl_rows(log, strict=True)
+    first_line, first_payload = next(rows)
+    second_line, second_payload = next(rows)
+    rows.close()
+    assert first_line == 1 and first_payload["result_id"] == "scope"
+    assert second_line == 2 and second_payload["schema_version"] == "unknown_schema_v999"
+
+    with pytest.raises(ValueError, match=r"invalid Explore result event at line 2:") as exc_info:
+        load_explore_result_events_strict(log, goal_id="research")
+    assert "line 3" not in str(exc_info.value)
+
+    cli = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(path),
+            "--runtime-root",
+            str(root),
+            "--format",
+            "json",
+            "explore",
+            "summary",
+            "--goal-id",
+            "research",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    combined = cli.stdout + "\n" + cli.stderr
+    assert cli.returncode == 1
+    assert "invalid Explore result event at line 2:" in combined
+    assert "line 3" not in combined
+    assert log.read_bytes() == original_bytes

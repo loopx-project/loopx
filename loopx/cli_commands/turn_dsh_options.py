@@ -54,6 +54,7 @@ def register_dsh_turn_options(parser: argparse.ArgumentParser) -> None:
         "--dsh-context-pages",
         action="store_true",
         help="Use the built-in DSH read tool for line-sized pages of the original Turn context. "
+        "A verified native resume can also read a saved-file delta. "
         "Available on the ordinary DSH SDK route. Omit to use the existing reader.",
     )
     parser.add_argument(

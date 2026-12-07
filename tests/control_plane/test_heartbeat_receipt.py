@@ -385,8 +385,10 @@ def test_effect_without_todo_identity_fails_closed(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("provider", "preexisting"),
     [
+        pytest.param("file", True, id="already-due-file"),
         pytest.param("sqlite", True, id="already-due-sqlite"),
         pytest.param("file", False, id="introduced-later-file"),
+        pytest.param("sqlite", False, id="introduced-later-sqlite"),
     ],
 )
 def test_cli_reentry_distinguishes_admission_timer_from_later_wait(

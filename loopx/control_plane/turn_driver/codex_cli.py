@@ -1424,6 +1424,7 @@ def run_codex_cli_host(
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
     on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
+    epoch_binding_backup: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     deadline = OarTurnDeadline(timeout_seconds)
     assert_turn_host_request_version(request)
@@ -1461,6 +1462,8 @@ def run_codex_cli_host(
         runtime_root, lineage=lineage, session_scope=session_scope,
         goal_admission=goal_admission, fresh=fresh_iteration,
     )
+    if epoch_binding_backup is not None and selected_document != epoch_binding_backup.get("document"):
+        raise ValueError("native session binding changed before the EpochReset candidate launched")
     profile_digest = (codex_session_profile_digest(
         project=project, codex_bin=str(resolved),
         home=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser(),

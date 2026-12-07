@@ -26,6 +26,7 @@ from .turn_cadence import uses_effect_bound_start_identity
 from .turn_host_request import (
     build_codex_cli_host_runner,
     build_codex_role_host_runner,
+    require_codex_role_preview_context_strategy,
 )
 from .turn_post_writeback import drain_committed_turn_post_writeback_hooks
 from .turn_rendering import (
@@ -99,8 +100,8 @@ def resolve_turn_host_execution_binding(
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":
         if role_preview is not None:
-            if role_preview["digest"] is not None and strategy_config.get("mode") != "off":
-                raise ValueError("Codex role preview cannot adopt an automatic context strategy")
+            if role_preview["digest"] is not None:
+                require_codex_role_preview_context_strategy(strategy_config)
             preview_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref, agent_id=args.agent_id,
             )).with_launch_decision(current_launch_decision)

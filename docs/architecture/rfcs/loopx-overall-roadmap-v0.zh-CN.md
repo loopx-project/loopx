@@ -204,6 +204,8 @@ LoopX 的权威与决策基座（`AuthorityStore`、`CAS`、`claim/lease`、`Tur
 
 离线分叉回放（[#9923](https://github.com/loopx-project/loopx/pull/9923)）、分配边界和组合反例（[#9940](https://github.com/loopx-project/loopx/pull/9940)）提供局部证据。[#9947](https://github.com/loopx-project/loopx/pull/9947) 将折叠收敛到单一 TypeScript 实现。下一步是在实际宿主和后端组合回放领取、回写、结算。
 
+**统一验收树主干、反漂移门禁、长程 RSI 基准耦合与可插拔 TypeScript `DomainVerifyTreePack`。** 如 [Verify Tree v0 §5/§9](verify-tree-v0.zh-CN.md#统一验收树主干与共享不变量-ref-dag) 与[统一 TypeScript 验收树检查点](ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.zh-CN.md)所界定，LoopX 将 4 大产品领域与人工定义的 Top-10 核心旅程（覆盖 Workbench Chat、Workbench Loop、飞书协作与 Global Steward 的 `J01`–`J10`）、通过 Ref-DAG 零重复引用的 8 条共享内核不变量（`SYS-1`–`SYS-8`）、管家 Token 效率子系统分支 `S1`–`S6`（[PR #10290](https://github.com/loopx-project/loopx/pull/10290)）、`B01` Tier-0/1 `M1`–`M3` 微基准（[PR #9508](https://github.com/loopx-project/loopx/pull/9508)、[PR #10292](https://github.com/loopx-project/loopx/pull/10292)，任一必需行为失败即令效率读数降级为 `diagnostic_only`）以及 `B02` Tier-2/3 `FrontierCS-2 / SForge / EdgeBench` 长程 RSI 基准（[Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.zh-CN.md)：`<5%` 控制面税、`grow/switch/verify` 元决策、留出集 Oracle 排序保真校准与 $\tau_B(s; a, a_0, \pi)$ 配对因果增益 $\Delta J > 0$）收敛进可执行 TypeScript 主干与机械反漂移门禁（`loopx/control_plane/verify_tree/`、`examples/control_plane/verify-tree-drift-smoke.py`，`qualified_on_main`；独立 `@loopx/verify-tree` 拆包与 UI／自动文档投影保持为 `planned_gap`），通过领域无关的 `DomainVerifyTreePack` 契约在零污染 `loopx-core` 的前提下统一承载 Pack 0（`loopx-self-host`）与 `LOOPX_BYOC_ZERO_EGRESS=1`（[PR #9570](https://github.com/loopx-project/loopx/pull/9570)）隔离的垂直行业 RSI 客户领域包。
+
 ### 架构收敛与稳定性重构专项（#9852 细化路线）
 
 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) 在 `main@0950cea5`
