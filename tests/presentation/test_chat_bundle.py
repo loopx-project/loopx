@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -48,7 +49,7 @@ def source(tmp_path, monkeypatch):
             raise subprocess.CalledProcessError(1, command)
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(builder.subprocess, "run", run)
+    monkeypatch.setattr(builder, "subprocess", SimpleNamespace(run=run))
     return generation
 
 
