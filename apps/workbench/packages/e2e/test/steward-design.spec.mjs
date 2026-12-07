@@ -37,17 +37,81 @@ function fixtures() {
     goalId: 'goal-demo', contextKind: 'manager', sourceSessionId: 'design-session', parameters: { text: 'Review recovery evidence before continuing', role: 'agent' },
     evidence: ['Synthetic test observation: recovery has not been independently accepted.'], availableTransitions: ['regenerate', 'defer'], permissionClassification: 'owner',
     riskLevel: 'low', requiresConfirmation: true, stale: false, gate: null, error: null, regeneratedFrom: null, createdAt: now, updatedAt: now, ...extra });
-  const card = { id: 'original-question', kind: 'free_text_question', threadId: thread.id, threadTitle: title(0), turnId: 'synthetic-turn',
-    question: '原文提问：恢复证据尚未齐全，你希望先核对失败记录，还是保持等待？ Which evidence should be reviewed first?', options: ['核对失败记录', '保持等待'], verbatimVerified: true, detectedAt: now };
-  const row = (i) => ({ id: `work-${i}`, kind: 'task', taskId: `work-${i}`, threadId: thread.id, title: title(i), agent: 'pi', cwd: 'demo/recovery',
-    status: 'reviewing', summary: 'Agent report ready; owner acceptance is not recorded. 验收尚未记录。', doneWhen: ['Evidence can be read back independently.'], queuedBehindTaskId: null, updatedAt: now });
-  const surface = { generatedAt: now, supervisionEnabled: false, counts: { needsYou: 4, coreActions: 3, inProgress: 1, stewardReviewing: 27, openConcerns: 1, dueFollowups: 1 },
-    sources: { coreActions: { status: 'ok', itemCount: 3 } }, inlineCards: [card, proposal('proposal-stale', 'stale', { stale: true }),
+  const card = {
+    id: 'original-question',
+    kind: 'free_text_question',
+    threadId: thread.id,
+    threadTitle: title(0),
+    turnId: 'synthetic-turn',
+    question:
+      '已执行 `loopx-context tools read --readonly --cwd /data00/workspaces/demo-recovery/apps/workbench` 检查日志。\n原文提问：恢复证据尚未齐全，你希望先核对失败记录，还是保持等待？ Which evidence should be reviewed first?',
+    options: ['核对失败记录', '保持等待'],
+    verbatimVerified: true,
+    detectedAt: now,
+  };
+  const threadInputCard = {
+    id: 'thread-input-demo',
+    kind: 'thread_input',
+    inputId: 'input-demo',
+    threadId: thread.id,
+    threadTitle: '回填脚本 · /data00/workspaces/demo-recovery',
+    inputKind: 'question',
+    title: '目标环境选择',
+    questions: [
+      {
+        id: 'env',
+        question: '请确认执行环境（已检查 /data00/workspaces/demo-recovery --readonly）？',
+        options: [{ value: 'staging', label: 'Staging' }],
+        freeText: true,
+      },
+    ],
+  };
+  const grantFor = (id) => ({
+    taskId: id,
+    threadId: thread.id,
+    scopeCwd: '/data00/workspaces/demo-recovery/apps/workbench',
+    scopeRevision: 'head',
+    actions: ['retry', 'continue', 'review', 'rework'],
+    grantedAt: now,
+    revokedAt: null,
+    revokedReason: null,
+    updatedAt: now,
+  });
+  const row = (i, withGrant = true) => ({
+    id: `work-${i}`,
+    kind: 'task',
+    taskId: `work-${i}`,
+    threadId: thread.id,
+    title: title(i),
+    agent: 'pi',
+    cwd: '/data00/workspaces/demo-recovery/apps/workbench',
+    status: 'reviewing',
+    summary: 'Worker 自述（待核验）：已完成 /data00/workspaces/demo-recovery 校验，验收尚未记录。',
+    doneWhen: ['Evidence can be read back independently.'],
+    queuedBehindTaskId: null,
+    supervisionGrant: withGrant ? grantFor(`work-${i}`) : null,
+    updatedAt: now,
+  });
+  const surface = {
+    generatedAt: now,
+    supervisionEnabled: true,
+    counts: { needsYou: 5, coreActions: 3, inProgress: 2, stewardReviewing: 52, openConcerns: 1, dueFollowups: 1 },
+    sources: { coreActions: { status: 'ok', itemCount: 3 } },
+    inlineCards: [
+      card,
+      threadInputCard,
+      proposal('proposal-stale', 'stale', { stale: true }),
       proposal('proposal-gated', 'gated', { gate: { kind: 'authorization', summary: 'Owner authorization is missing. 尚未获得授权。', nextAction: 'Keep this operation paused.' } }),
-      proposal('proposal-error', 'failed', { error: 'Synthetic evidence read failed; no operation was applied.' })],
-    inProgress: [{ ...row(0), status: 'running' }], stewardReviewing: Array.from({ length: 27 }, (_, i) => row(i + 1)),
+      proposal('proposal-error', 'failed', { error: 'Synthetic evidence read failed; no operation was applied.' }),
+    ],
+    inProgress: [
+      { ...row(0, false), status: 'running', summary: '正在 /data00/workspaces/demo-recovery 运行回归校验。' },
+      { ...row(1, true), status: 'running', summary: '正在执行长程任务核验。' },
+    ],
+    stewardReviewing: Array.from({ length: 52 }, (_, i) => row(i + 2, true)),
     concerns: [{ id: 'concern-demo', title: title(30), conditionSummary: 'Check failed recovery evidence.', targetThreadId: thread.id, originLaneKey: 'demo', status: 'reported', reportText: 'Recovery evidence is incomplete. 恢复证据不完整。', reportEvidence: null, acknowledgedAt: null, createdAt: now, updatedAt: now, closedAt: null }],
-    followups: [{ id: 'followup-demo', prompt: 'Recheck recovery evidence · 重新核对恢复证据', dueAt: now, everyMinutes: null, threadId: thread.id, status: 'due', lastFiredAt: null, createdAt: now, updatedAt: now }] };
+    followups: [{ id: 'followup-demo', prompt: 'Recheck recovery evidence · 重新核对恢复证据', dueAt: now, everyMinutes: null, threadId: thread.id, status: 'due', lastFiredAt: null, createdAt: now, updatedAt: now }],
+  };
   return { surface, ledger: { revision: 'synthetic-design-v1', generatedAt: now, ledgerCapture: true, sourceHealth: health, coverage: { coreGoals: 'complete', workbenchThreads: 'complete', localSessions: 'complete' },
     counts: { running: 9, needs_user: 9, blocked: 9, idle_open: 9, done_recent: 9 }, tierCounts: { goal: 15, supervised: 15, observed: 15 }, items, nextCursor: null } };
 }
@@ -72,7 +136,7 @@ async function arrange(page, { empty = false, unavailable = false, historyRounds
   await page.route('**/api/loopx/api/chat/sessions', (route) => json(route, { session_id: 'design-session' }));
   await page.route('**/api/loopx/api/chat/sessions/design-session', (route) => json(route, { messages: empty ? [] : Array.from({ length: historyRounds }, (_, i) => [
     { message_id: `user-${i}`, role: 'user', text: historyRounds === 1 ? '有哪些事项等我判断？先给我原文和证据。' : `第 ${i + 1} 轮：请核对恢复证据 ${title(i)}`, created_at: now },
-    { message_id: `agent-${i}`, role: 'agent', text: historyRounds === 1 ? '有 4 项等你处理，1 项正在推进，27 项等待验收。恢复证据尚未齐全；请先核对原文提问和未通过的检查，不执行缺少授权的操作。' : `第 ${i + 1} 轮核查：恢复证据尚未齐全；请先核对原文提问和未通过的检查，不执行缺少授权的操作。 ${i === historyRounds - 1 ? '这是最新回答的完整末行。 Latest answer ends here.' : title(i)}`, created_at: now }]).flat() }));
+    { message_id: `agent-${i}`, role: 'agent', text: historyRounds === 1 ? '有 5 项等你处理，2 项正在推进，52 项等待验收。恢复证据尚未齐全；请先核对原文提问和未通过的检查，不执行缺少授权的操作。' : `第 ${i + 1} 轮核查：恢复证据尚未齐全；请先核对原文提问和未通过的检查，不执行缺少授权的操作。 ${i === historyRounds - 1 ? '这是最新回答的完整末行。 Latest answer ends here.' : title(i)}`, created_at: now }]).flat() }));
   await page.route('**/api/steward/sessions/find*', async (route) => {
     const query = new URL(route.request().url()).searchParams.get('q') || '';
     requests.push({ path: '/api/steward/sessions/find', query });
@@ -158,8 +222,24 @@ async function metrics(page) {
 // One serialized matrix is intentional: Workbench E2E must not run concurrently.
 test('populated steward keeps work reachable in one row, readers close in context, and @ peeks without submitting', { timeout: 180_000 }, async () => {
   const evidence = [];
+  const countVisibleAskInputs = async (page) =>
+    page.locator('input[placeholder="问管家…"], textarea[placeholder="问管家…"]').evaluateAll(
+      (nodes) =>
+        nodes.filter((el) => {
+          const r = el.getBoundingClientRect();
+          const s = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+        }).length,
+    );
   for (const width of [390, 1280]) for (const theme of ['light', 'dark']) {
-    const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 800 }, reducedMotion: 'reduce', colorScheme: theme });
+    const isPhone = width === 390;
+    const context = await browser.newContext({
+      viewport: { width, height: isPhone ? 844 : 800 },
+      hasTouch: isPhone,
+      isMobile: isPhone,
+      reducedMotion: 'reduce',
+      colorScheme: theme,
+    });
     try {
       const page = await context.newPage();
       const errors = [];
@@ -189,25 +269,44 @@ test('populated steward keeps work reachable in one row, readers close in contex
       await snap(page, `${prefix}-steward-default`);
       if (!captureOnly) {
         assert.equal(measured.count, 6);
+        assert.equal(await countVisibleAskInputs(page), 1, 'default steward screen renders exactly one "问管家…" input');
         assert.equal(reading.answer?.fullyVisible, true, `the primary answer is fully visible between topbar and dock: ${JSON.stringify(reading)}`);
-        assert.equal(await page.locator('.steward-messages [data-card-kind="core_action_proposal"]').count(), 3, 'stale, gated and failed proposals remain reachable');
-        assert.match(await page.locator('.steward-messages [data-card-kind="free_text_question"]').innerText(), /原文提问：恢复证据/);
+        assert.equal(await page.locator('.steward-messages [data-card-kind="core_action_proposal"]').count(), 3, 'stale, gated and failed session-bound proposals remain reachable');
+        assert.equal(await page.locator('.steward-messages [data-card-kind="free_text_question"]').count(), 0, 'cross-thread free_text_question does not duplicate in chat stream');
+        assert.equal(await page.locator('.steward-messages [data-card-kind="thread_input"]').count(), 0, 'cross-thread thread_input does not duplicate in chat stream');
+        const defaultBodyText = await page.evaluate(() => document.body.innerText);
+        assert.doesNotMatch(defaultBodyText, /\/data00\//, 'default view renders zero raw /data00/ absolute paths');
+        assert.doesNotMatch(defaultBodyText, /retry,\s*continue,\s*review,\s*rework/i, 'default view renders zero raw English supervision action enums');
+        assert.doesNotMatch(defaultBodyText, /loopx-context/, 'default view renders zero raw loopx-context commands');
         assert.ok(Math.max(...measured.tops) - Math.min(...measured.tops) <= 2, 'six capsules stay on one row');
         assert.ok(Math.max(...measured.heights) - Math.min(...measured.heights) <= 1, 'six capsules have equal height');
         assert.ok(Math.min(...measured.heights) >= 34 && Math.max(...measured.heights) <= 44, 'capsules remain single-line tap targets');
         assert.ok(measured.pageOverflow <= 1, 'the page does not overflow');
         assert.ok(measured.surfaces.some((s) => s.covers && s.alpha === 1 && s.opacity === 1), `an opaque foreground ancestor covers the strip: ${JSON.stringify(measured.surfaces)}`);
-        if (width === 390) { assert.ok(measured.overflow > 0, 'narrow capsules scroll rather than wrap'); assert.match(measured.overflowX, /auto|scroll/); }
+        if (width === 390) {
+          assert.ok(measured.overflow > 0, 'narrow capsules scroll rather than wrap');
+          assert.match(measured.overflowX, /auto|scroll/);
+          const initialScroll = await page.locator('.steward-ask-orb-row').evaluate((el) => {
+            const first = el.querySelector('[data-dock-pill="needs_you"]')?.getBoundingClientRect();
+            const row = el.getBoundingClientRect();
+            return { scrollLeft: el.scrollLeft, firstLeft: first?.left ?? -1, firstRight: first?.right ?? -1, rowLeft: row.left, rowRight: row.right };
+          });
+          assert.equal(initialScroll.scrollLeft, 0, `mobile capsule strip must start anchored at left edge: ${JSON.stringify(initialScroll)}`);
+          assert.ok(initialScroll.firstLeft >= initialScroll.rowLeft - 1 && initialScroll.firstRight <= initialScroll.rowRight + 1, `needs_you capsule must be fully visible on initial mobile paint: ${JSON.stringify(initialScroll)}`);
+        }
       }
       for (const key of ['ledger', 'needs_you', 'in_progress', 'reviewing', 'concerns', 'monitors']) {
         const pill = page.locator(`[data-dock-pill="${key}"]`);
-        await pill.click();
+        if (isPhone) await pill.tap();
+        else await pill.click();
         const tray = page.locator('.steward-tray');
         await tray.waitFor();
+        if (!isPhone) await pill.hover();
         await snap(page, `${prefix}-${key}`);
         if (!captureOnly) {
           assert.ok(await tray.getAttribute('aria-label'), 'every reader names its content');
           assert.ok((await tray.locator('.main-dock-tray-head').innerText()).trim(), 'every reader has a visible title');
+          assert.equal(await countVisibleAskInputs(page), 1, `exactly one "问管家…" input when ${key} tray is open`);
           if (key === 'ledger') {
             const filters = tray.locator('[data-dock-tier-filter]');
             assert.equal(await filters.count(), 4);
@@ -222,6 +321,60 @@ test('populated steward keeps work reachable in one row, readers close in contex
             await page.waitForFunction(() => (document.querySelector('.steward-tray-body')?.scrollTop ?? 0) > 0);
           }
           if (key === 'reviewing') {
+            // Verify active capsule visual distinction from needs_you (under desktop hover AND mobile tap) + title parity.
+            const capsuleCheck = await page.evaluate(() => {
+              const probe = (expr) => {
+                const el = document.createElement('span');
+                el.style.color = expr;
+                document.body.appendChild(el);
+                const val = getComputedStyle(el).color;
+                el.remove();
+                return val;
+              };
+              const rev = document.querySelector('[data-dock-pill="reviewing"]');
+              const needs = document.querySelector('[data-dock-pill="needs_you"]');
+              const titleEl = document.querySelector('.steward-tray .main-dock-tray-title');
+              const revCs = getComputedStyle(rev);
+              const needsCs = getComputedStyle(needs);
+              const revLabel = rev.querySelector('span:not(.main-dock-cap-dot):not(.main-dock-count)')?.textContent?.trim() ?? '';
+              return {
+                inkToken: probe('var(--text)'),
+                revBg: revCs.backgroundColor,
+                revFg: revCs.color,
+                needsBg: needsCs.backgroundColor,
+                needsFg: needsCs.color,
+                revActive: rev.classList.contains('active'),
+                needsActive: needs.classList.contains('active'),
+                revLabel,
+                trayTitle: titleEl?.textContent?.trim() ?? '',
+                trayHeight: document.querySelector('.steward-tray')?.getBoundingClientRect().height ?? 0,
+                pageOverflow: document.documentElement.scrollWidth - innerWidth,
+              };
+            });
+            assert.equal(capsuleCheck.revActive, true);
+            assert.equal(capsuleCheck.needsActive, false);
+            assert.equal(capsuleCheck.revBg, capsuleCheck.inkToken, `active reviewing capsule keeps ink fill under hover/touch: ${JSON.stringify(capsuleCheck)}`);
+            assert.notEqual(capsuleCheck.revBg, capsuleCheck.needsBg, `active reviewing capsule must visually differ from needs_you: ${JSON.stringify(capsuleCheck)}`);
+            assert.notEqual(capsuleCheck.revFg, capsuleCheck.needsFg, `active reviewing capsule foreground must differ from needs_you: ${JSON.stringify(capsuleCheck)}`);
+            assert.ok(capsuleCheck.trayTitle.includes(capsuleCheck.revLabel), `tray title "${capsuleCheck.trayTitle}" must match active capsule "${capsuleCheck.revLabel}"`);
+            assert.ok(capsuleCheck.pageOverflow <= 1, 'reviewing tray causes no horizontal overflow');
+            if (isPhone) {
+              assert.ok(capsuleCheck.trayHeight <= 380, `mobile tray height stays bounded to preserve conversation viewport (got ${capsuleCheck.trayHeight}px)`);
+            }
+
+            // Default reviewing tray: <=8 rows, expand button for remaining 44, single section note, zero noise.
+            const revTrayText = await tray.innerText();
+            assert.doesNotMatch(revTrayText, /\/data00\//, 'default reviewing tray hides raw /data00/ paths');
+            assert.doesNotMatch(revTrayText, /retry,\s*continue,\s*review,\s*rework/i, 'default reviewing tray hides raw English action enums');
+            assert.doesNotMatch(revTrayText, /Worker 自述（待核验）：/, 'per-row repeated self-report prefix is stripped');
+            assert.doesNotMatch(revTrayText, /撤回督办授权/, 'revoke button is folded out of default rows');
+            assert.equal(await tray.locator('[data-reviewing-section-note="true"]').count(), 1, 'section disclaimer renders once');
+            const initialRowCount = await tray.locator('.steward-tray-list > li').count();
+            assert.equal(initialRowCount, 8, '52 reviewing items cap to 8 rows by default');
+            const expandBtn = tray.locator('[data-reviewing-expand="true"]');
+            await expandBtn.waitFor();
+            assert.match(await expandBtn.innerText(), /44/);
+
             const revBody = tray.locator('.steward-tray-body');
             const revBox = await revBody.boundingBox();
             await page.mouse.move(revBox.x + revBox.width / 2, revBox.y + revBox.height / 2);
@@ -235,22 +388,61 @@ test('populated steward keeps work reachable in one row, readers close in contex
               return Boolean(hit && hit.closest('[data-review-action="review"]'));
             }, { x: btnBox.x + btnBox.width / 2, y: btnBox.y + btnBox.height / 2 });
             assert.equal(topHitIsButton, true, 'review button center must not be occluded');
-            const countBefore = await tray.locator('.steward-tray-list > li').count();
             await firstReviewBtn.click();
             await tray.locator('[data-review-status="pending_verification"]').first().waitFor();
             await tray.locator('[data-review-action="accept"]').first().click();
-            await page.waitForFunction((expected) => document.querySelectorAll('.steward-tray .steward-tray-list > li').length === expected, countBefore - 1);
+            await page.waitForFunction(() => document.querySelector('[data-dock-pill="reviewing"] .main-dock-count')?.textContent?.trim() === '51');
             assert.ok(requests.some((r) => r.path.endsWith('/review') && r.body.verdict === 'accepted'));
+
+            // Expand supervision disclosure on the first row -> localized Chinese action names + folder tail, zero raw /data00/.
+            await tray.locator('[data-supervision-toggle]').first().click();
+            const supPanel = tray.locator('[data-task-supervision]').first();
+            await supPanel.waitFor();
+            const supText = await supPanel.innerText();
+            assert.match(supText, /重试、续跑、验收、打回/);
+            assert.doesNotMatch(supText, /\/data00\//);
+            assert.doesNotMatch(supText, /retry,\s*continue,\s*review,\s*rework/i);
+            await snap(page, `${prefix}-reviewing-expanded-sup`);
+
+            // Expand remaining 43 reviewing items -> all 51 rows become reachable.
+            await tray.locator('[data-reviewing-expand="true"]').click();
+            await page.waitForFunction(() => document.querySelectorAll('.steward-tray .steward-tray-list > li').length === 51);
           }
           if (key === 'needs_you') {
             const question = tray.locator('[data-card-kind="free_text_question"]');
-            assert.match(await question.innerText(), /原文提问：恢复证据/);
+            assert.equal(await question.locator('input').count(), 0, 'free_text_question hides inline input by default');
+            const qDefaultText = await question.innerText();
+            assert.match(qDefaultText, /原文提问：恢复证据/);
+            assert.doesNotMatch(qDefaultText, /\/data00\//, 'free_text_question preview strips /data00/ path');
+            assert.doesNotMatch(qDefaultText, /loopx-context/, 'free_text_question preview strips loopx-context command');
+            assert.doesNotMatch(qDefaultText, /--readonly/, 'free_text_question preview strips --readonly flag');
+
+            // On-demand <details> reveals full verbatim original and collapses back cleanly.
+            await question.locator('summary').click();
+            const origText = await question.locator('.steward-card-original-text').innerText();
+            assert.match(origText, /loopx-context tools read --readonly/);
+            assert.match(origText, /\/data00\/workspaces\/demo-recovery/);
+            await question.locator('summary').click();
+            assert.equal(await question.locator('.steward-card-original-text').count(), 0);
+
+            // On-demand reply box uses scoped placeholder ("回复该会话…") and never creates a second "问管家…".
+            await question.locator('[data-reply-toggle="true"]').click();
             const reply = question.locator('input');
+            assert.equal(await reply.getAttribute('placeholder'), '回复该会话…');
+            assert.equal(await countVisibleAskInputs(page), 1, 'expanded card reply box never duplicates "问管家…"');
             await reply.fill('请保持等待');
             await question.getByRole('button', { name: '回复', exact: true }).click();
             await question.getByRole('alert').waitFor();
             assert.equal(await reply.inputValue(), '请保持等待', 'a failed reply keeps the words');
             assert.ok(requests.some((r) => r.path.endsWith('/answer') && r.body.answer === '请保持等待'));
+
+            // thread_input also hides inline input by default and opens scoped reply box on demand.
+            const tiCard = tray.locator('[data-card-kind="thread_input"]');
+            assert.equal(await tiCard.locator('input').count(), 0);
+            assert.doesNotMatch(await tiCard.innerText(), /\/data00\//);
+            await tiCard.locator('[data-reply-toggle="true"]').click();
+            assert.equal(await tiCard.locator('input').getAttribute('placeholder'), '回复该会话…');
+            assert.equal(await countVisibleAskInputs(page), 1);
           }
           if (key === 'monitors') {
             await tray.locator('[data-monitor-run-now]').first().click();
@@ -258,6 +450,11 @@ test('populated steward keeps work reachable in one row, readers close in contex
             assert.match(await tray.getByRole('alert').innerText(), /Synthetic monitor failure/);
           }
           if (key === 'in_progress') {
+            const ipText = await tray.innerText();
+            assert.doesNotMatch(ipText, /\/data00\//);
+            assert.doesNotMatch(ipText, /retry,\s*continue,\s*review,\s*rework/i);
+            assert.doesNotMatch(ipText, /撤回督办授权/);
+            await tray.locator('[data-supervision-toggle="work-0"]').click();
             await tray.locator('[data-supervision-action="grant"]').click();
             await tray.getByRole('alert').waitFor();
             assert.match(await tray.getByRole('alert').innerText(), /Synthetic grant failure/);
@@ -348,7 +545,7 @@ test('populated steward keeps work reachable in one row, readers close in contex
       if (!captureOnly) assert.deepEqual(errors, [], 'packaged React has no runtime errors');
     } finally { await context.close(); }
   }
-  if (shots) writeFileSync(join(shots, 'observations.json'), JSON.stringify({ boundary: 'Built React + real disposable daemon + Chromium; synthetic Core/Steward projections; fake Pi. Not installed or real Core/model acceptance.', captureOnly, fixtureCounts: { needsYou: 4, inProgress: 1, reviewing: 27, ledger: 45, tiers: { goal: 15, supervised: 15, observed: 15 }, concerns: 1, followups: 1, monitors: 2 }, viewports: evidence }, null, 2));
+  if (shots) writeFileSync(join(shots, 'observations.json'), JSON.stringify({ boundary: 'Built React + real disposable daemon + Chromium; synthetic Core/Steward projections; fake Pi. Not installed or real Core/model acceptance.', captureOnly, fixtureCounts: { needsYou: 5, inProgress: 2, reviewing: 52, ledger: 45, tiers: { goal: 15, supervised: 15, observed: 15 }, concerns: 1, followups: 1, monitors: 2 }, viewports: evidence }, null, 2));
 });
 
 test('quiet and unavailable steward retain a readable anchor without invented work', { timeout: 60_000 }, async () => {

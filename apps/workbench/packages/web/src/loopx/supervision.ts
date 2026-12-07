@@ -376,6 +376,173 @@ export function cleanReadableSummary(raw: string | null | undefined): string | n
   return cleaned || compact;
 }
 
+const SYSTEM_ROOT_SEGMENTS = new Set([
+  'data',
+  'home',
+  'users',
+  'private',
+  'var',
+  'tmp',
+  'opt',
+  'srv',
+  'etc',
+  'usr',
+  'mnt',
+  'volumes',
+  'root',
+]);
+
+const USER_HOME_PARENT_SEGMENTS = new Set(['home', 'users']);
+
+/**
+ * Formats a workspace/scope path as a compact human-readable folder tail (e.g. `apps/workbench`
+ * or `demo-repo`) without leaking raw absolute prefixes such as `/data00/...` or `/home/<user>/...`.
+ */
+export function formatScopeFolderTail(rawPath: string | null | undefined): string {
+  if (!rawPath) return '';
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  const isAbsolute = trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed);
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  if (!parts.length) return '';
+  if (!isAbsolute) {
+    return parts.slice(-2).join('/');
+  }
+  let idx = 0;
+  if (/^[A-Za-z]:$/.test(parts[0]!)) idx = 1;
+  while (idx < parts.length) {
+    const seg = parts[idx]!.toLowerCase();
+    if (/^data\d*$/.test(seg) || SYSTEM_ROOT_SEGMENTS.has(seg)) {
+      idx += 1;
+      if (USER_HOME_PARENT_SEGMENTS.has(seg) && idx < parts.length) {
+        idx += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  const meaningful = parts.slice(idx);
+  if (meaningful.length > 0) {
+    return meaningful.slice(-2).join('/');
+  }
+  const last = parts.at(-1) ?? '';
+  return /^data\d*$/i.test(last) ? '' : last;
+}
+
+const RAW_ABS_PATH_RE =
+  /(?:^|(?<=[\s`'":：(\[（【,，;；=]))(?:\/(?:data\d*|home|users|var|tmp|srv|opt|etc|usr|private|mnt|volumes|workspaces?)(?:\/[^\s`'"),，;；。！？?!\]）】]+)*|[A-Za-z]:\\[^\s`'"),，;；。！？?!\]）】]+)/gi;
+
+const LOOPX_CONTEXT_CMD_RE =
+  /\bloopx-context\b(?:\s+(?:--?[a-z0-9_-]+(?:=(?:"[^"\n]*"|'[^'\n]*'|[^\s`"'。！？?!，,;；）)\]]+))?|\/[^\s`"'。！？?!，,;；）)\]]+|"[^"\n]*"|'[^'\n]*'|[a-z0-9_.:@/-]+))*/gi;
+
+const STANDALONE_CLI_FLAG_RE =
+  /(?:^|(?<=[\s(\[（【,，;；`'"=]))--[a-z][a-z0-9-]*(?:=(?:"[^"\n]*"|'[^'\n]*'|[^\s`'"),，;；。！？?!\]）】]+))?/gi;
+
+const SHELL_LINE_PREFIX_RE =
+  /^\s*(?:\$\s+|(?:cd|uv\s+run|npm|npx|pnpm|yarn|pytest|python3?|node|bash|sh|git)\s+(?=[^\n]*(?:--[a-z]|\/(?:data\d*|home|users|var|tmp|srv|opt|etc|usr|private|mnt|volumes)\/)))/i;
+
+const COMMAND_NOISE_MARKER_RE =
+  /\bloopx-context\b|(?:^|[\s(\[（【`'"=])--[a-z][a-z0-9-]*\b|^\s*\$\s+/i;
+
+const EMPTY_WRAPPER_RE =
+  /[（(]\s*(?:\u547d\u4ee4\s*[:：]?|\u6267\u884c\s*[:：]?|\u8fd0\u884c\u4e86?\s*[:：]?|cmd\s*[:：]?)?\s*[）)]|\[\s*\]|【\s*】/gi;
+
+const WORKER_SELF_REPORT_PREFIX_RE =
+  /^\s*(?:Worker\s*\u81ea\u8ff0\s*(?:[（(]\s*(?:\u5f85\u6838\u9a8c|agent_reported|\u672a\u72ec\u7acb\u6838\u9a8c)\s*[）)])?|(?:Agent|Worker)\s*self[- ]?report\s*(?:\([^)]*\))?)\s*[:：\-—]?\s*/i;
+
+/**
+ * Replaces raw absolute machine paths (`/data00/...`, `/home/...`, `/Users/...`, `C:\...`)
+ * inside UI display text with safe short folder tails.
+ */
+export function redactRawPathsInText(raw: string): string {
+  if (!raw) return '';
+  return raw.replace(RAW_ABS_PATH_RE, (match) => formatScopeFolderTail(match));
+}
+
+function cleanQuestionLine(rawLine: string): { text: string; hadCommandNoise: boolean } {
+  const hadCommandNoise = COMMAND_NOISE_MARKER_RE.test(rawLine) || SHELL_LINE_PREFIX_RE.test(rawLine);
+  let text = stripInlineMarkdown(rawLine);
+  if (SHELL_LINE_PREFIX_RE.test(text) && !/[？?]/.test(text)) {
+    return { text: '', hadCommandNoise: true };
+  }
+  text = text
+    .replace(LOOPX_CONTEXT_CMD_RE, ' ')
+    .replace(STANDALONE_CLI_FLAG_RE, ' ')
+    .replace(RAW_ABS_PATH_RE, (match) => formatScopeFolderTail(match))
+    .replace(EMPTY_WRAPPER_RE, '')
+    .replace(/^\s*(?:\u547d\u4ee4|\u6267\u884c\u547d\u4ee4|Command)\s*[:：]\s*$/i, '')
+    .replace(/\s+([，,。！？?!；;：:）)\]])/g, '$1')
+    .replace(/([（(\[【])\s+/g, '$1')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/^[\s\-•·:：,，;；]+/, '')
+    .trim();
+  // Drop lines reduced to bare punctuation or empty command wrappers.
+  if (!text || /^[\p{P}\p{S}\s]+$/u.test(text)) {
+    return { text: '', hadCommandNoise };
+  }
+  return { text, hadCommandNoise };
+}
+
+/**
+ * Extracts a concise 1–2 line human-readable preview from a raw `free_text_question` prompt,
+ * stripping/folding CLI commands (`loopx-context ...`, `--readonly`, etc.) and redacting raw
+ * absolute filesystem paths (`/data00/...`, `/home/...`, `/Users/...`) while preserving the
+ * core question. Full verbatim text remains available on demand via `<details>`.
+ */
+export function formatQuestionPreview(raw: string | null | undefined, maxLength = 160): string {
+  if (!raw) return '';
+  const withoutCodeBlocks = raw.replace(/```[\s\S]*?```/g, '\n');
+  const rawLines = withoutCodeBlocks.replace(/\r\n?/g, '\n').split('\n');
+  const parsed = rawLines
+    .map((line) => cleanQuestionLine(line))
+    .filter((entry) => entry.text.length > 0);
+
+  let chosen: string[] = [];
+  if (parsed.length > 0) {
+    const cleanProse = parsed.filter((entry) => !entry.hadCommandNoise);
+    const cleanQuestions = cleanProse.filter((entry) => /[？?]/.test(entry.text));
+    const anyQuestions = parsed.filter((entry) => /[？?]/.test(entry.text));
+
+    if (cleanQuestions.length > 0) {
+      chosen = cleanQuestions.slice(0, 2).map((entry) => entry.text);
+    } else if (cleanProse.length > 0) {
+      chosen = cleanProse.slice(0, 2).map((entry) => entry.text);
+    } else if (anyQuestions.length > 0) {
+      chosen = anyQuestions.slice(0, 2).map((entry) => entry.text);
+    } else {
+      chosen = parsed.slice(0, 2).map((entry) => entry.text);
+    }
+  } else {
+    // Fallback when input was exclusively paths/CLI noise: extract safe non-flag tokens.
+    const fallback = redactRawPathsInText(
+      stripInlineMarkdown(raw)
+        .replace(/\bloopx-context\b/gi, ' ')
+        .replace(STANDALONE_CLI_FLAG_RE, ' '),
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (fallback) chosen = [fallback];
+  }
+
+  const joined = chosen.join(' ').replace(/\s+/g, ' ').trim();
+  if (!joined) return '';
+  return joined.length > maxLength ? `${joined.slice(0, maxLength - 1).trimEnd()}…` : joined;
+}
+
+/**
+ * Strips repeated per-row Worker self-report prefixes (explained once at the
+ * reviewing section header) and redacts raw absolute paths for scannable 1-line row summaries.
+ */
+export function cleanReviewingSummary(raw: string | null | undefined): string | null {
+  const base = cleanReadableSummary(raw);
+  if (!base) return null;
+  const withoutPrefix = base.replace(WORKER_SELF_REPORT_PREFIX_RE, '').trim();
+  const redacted = redactRawPathsInText(withoutPrefix || base)
+    .replace(/\s+/g, ' ')
+    .trim();
+  return redacted || null;
+}
+
 const ACTIONABLE_KINDS = new Set<StewardInlineCard['kind']>([
   'thread_approval',
   'thread_input',

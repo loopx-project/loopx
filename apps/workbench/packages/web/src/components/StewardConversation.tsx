@@ -566,7 +566,7 @@ export function StewardConversation({
     </div>;
   }
 
-  const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
+  const { streamCards, dockCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
   const hasInlineCards = streamCards.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
@@ -654,6 +654,7 @@ export function StewardConversation({
         <StewardStatusDock
           waitingGoals={waitingGoals}
           surface={surface}
+          dockCards={dockCards}
           ledger={ledger}
           api={api}
           token={token}

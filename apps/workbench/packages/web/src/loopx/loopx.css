@@ -528,6 +528,58 @@
   font-weight: 600;
   color: var(--text);
 }
+.steward-card.is-question .steward-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.steward-card-original {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.steward-card-original-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  padding: 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.steward-card-original-toggle::-webkit-details-marker {
+  display: none;
+}
+.steward-card-original-toggle:hover {
+  color: var(--text);
+}
+.steward-card-original-toggle:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.steward-card-original-text {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow-y: auto;
+}
 .steward-card-body,
 .steward-card-meta {
   margin: 0;
@@ -581,31 +633,112 @@
 }
 .steward-card-inline-reply {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  flex: 1 1 200px;
+  flex: 1 1 100%;
+  min-width: 0;
 }
 .steward-card-inline-reply input {
-  flex: 1;
-  min-width: 120px;
-  padding: 4px 8px;
+  flex: 1 1 150px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 10px;
   border: 1px solid var(--border);
-  border-radius: 7px;
-  background: transparent;
+  border-radius: 6px;
+  background: var(--surface);
   color: var(--text);
-  font-size: 12px;
+  font: inherit;
+  font-size: 13px;
+}
+.steward-card-inline-reply input:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 1px;
 }
 .steward-card-btn:hover:not(:disabled) { background: var(--loop-pill-hover); }
 .steward-card-btn.is-primary:hover:not(:disabled) { background: var(--loop-pill-mist-on-bg); }
+.steward-tray-section-note {
+  margin: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
 .steward-tray-with-action {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding-right: 12px;
 }
-.steward-tray-supervision { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 0 10px 14px; }
+.steward-tray-with-action .steward-tray-title {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.38;
+}
+.steward-tray-supervision-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.steward-tray-supervision-toggle:hover,
+.steward-tray-supervision-toggle.is-open {
+  background: var(--hover);
+  color: var(--text);
+}
+.steward-tray-supervision-toggle.is-abnormal {
+  border-color: color-mix(in srgb, var(--warn) 34%, var(--border));
+  color: var(--warn);
+}
+.steward-tray-supervision-toggle:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-tray-supervision-hint {
+  font-size: 11.5px;
+  opacity: 0.92;
+}
+.steward-tray-supervision-chevron {
+  display: inline-flex;
+  align-items: center;
+  transition: transform 0.14s ease;
+}
+.steward-tray-supervision-toggle.is-open .steward-tray-supervision-chevron {
+  transform: rotate(90deg);
+}
+.steward-tray-supervision {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px 14px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
 .steward-tray-supervision .steward-tray-sub { flex: 1 1 180px; white-space: normal; overflow-wrap: anywhere; }
 .steward-tray-supervision .steward-card-err { flex-basis: 100%; }
+.steward-tray-expand-more {
+  border-top: 1px solid var(--border);
+  font-weight: 500;
+  color: var(--text);
+}
 .steward-tray-review-note,
 .steward-tray-row-err {
   flex-basis: 100%;
@@ -663,6 +796,12 @@
 }
 @media (max-width: 640px) {
   .steward-card-btn, .steward-tray-stop { min-height: 36px; }
+  .steward-tray-supervision-toggle { min-height: 32px; }
+  .steward-tray-with-action { padding: 8px 12px; gap: 6px; }
+  .steward-tray-with-action > .steward-tray-row { padding: 2px 0; min-height: 0; }
+  .steward-tray-actions { padding-left: 0; }
+  .steward-tray-supervision { margin: 2px 0 2px; }
+  .steward-tray-review-note, .steward-tray-row-err { padding: 2px 0 0; }
   .steward-mention-head { flex-wrap: wrap; }
   .steward-mention-filter { flex-basis: calc(100% - 48px); order: 2; }
 }
@@ -1565,26 +1704,87 @@
   flex: none;
   transition: background-color 0.12s ease, color 0.12s ease;
 }
-.main-dock-capsule:hover { background: var(--loop-pill-hover); }
+@media (hover: hover) {
+  .main-dock-capsule:hover { background: var(--loop-pill-hover); }
+}
 .main-dock-capsule:focus-visible {
   outline: 2px solid var(--loop-kbd-focus);
   outline-offset: 2px;
 }
-/* Plan A Mist Blue: attention uses light mist blue; selected uses deeper mist blue; both stay borderless */
+/* Plan A Mist Blue (Loop conversation dock): attention uses light mist blue; selected uses deeper mist blue; both stay borderless */
 .main-dock-capsule.has-attention:not(.active) {
   border: 0;
   background: var(--loop-pill-mist-bg);
   color: var(--loop-pill-mist-fg);
   font-weight: 500;
 }
-.main-dock-capsule.has-attention:not(.active):hover {
-  background: var(--loop-pill-mist-on-bg);
+@media (hover: hover) {
+  .main-dock-capsule.has-attention:not(.active):hover {
+    background: var(--loop-pill-mist-on-bg);
+  }
 }
 .main-dock-capsule.active {
   border: 0;
   background: var(--loop-pill-mist-on-bg);
   color: var(--loop-pill-mist-on-fg);
   font-weight: 600;
+}
+/* Steward status dock capsules: decouple passive attention (restrained hairline + warm dot)
+   from expanded active selection (high-contrast monochrome ink per docs/development/design.md). */
+.steward-asks .steward-ask-orb.main-dock-capsule {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.has-attention:not(.active) {
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--border));
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.has-attention:not(.active) .main-dock-cap-dot.is-att {
+  background: var(--warn);
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active,
+.steward-asks .steward-ask-orb.main-dock-capsule.has-attention.active,
+.steward-asks .steward-ask-orb.main-dock-capsule[aria-expanded='true'] {
+  border: 1px solid var(--text);
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active .main-dock-cap-dot.is-idle {
+  background: color-mix(in srgb, var(--bg) 68%, transparent);
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active .main-dock-cap-dot.is-att {
+  background: var(--bg);
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active .main-dock-cap-arc {
+  color: var(--bg);
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active .main-dock-count {
+  color: var(--bg);
+  opacity: 0.92;
+  font-weight: 600;
+}
+@media (hover: hover) {
+  .steward-asks .steward-ask-orb.main-dock-capsule:not(.active):hover {
+    background: var(--loop-pill-hover);
+    border-color: var(--border-strong, var(--border));
+    color: var(--text);
+  }
+  .steward-asks .steward-ask-orb.main-dock-capsule.has-attention:not(.active):hover {
+    background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+    border-color: color-mix(in srgb, var(--warn) 58%, var(--border));
+    color: var(--text);
+  }
+  .steward-asks .steward-ask-orb.main-dock-capsule.active:hover,
+  .steward-asks .steward-ask-orb.main-dock-capsule.has-attention.active:hover {
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--bg);
+  }
 }
 .main-dock-cap-dot {
   width: 6px;
