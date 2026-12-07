@@ -21,6 +21,11 @@ import {
   semanticUnitPrefixDigestOp,
   semanticUnitWireStripOp,
 } from "../turn_driver/semantic_unit_fold_settlement.ts";
+import {
+  evaluateSemanticUnitVerifierGate,
+  normalizeExternalVerifierScopeReceipt,
+  validateReplayedSemanticUnitVerifierGate,
+} from "../turn_driver/verifier_hook_contract.ts";
 import { EffectiveAction, type QuotaEffectiveActionValue } from "./effective_action.generated.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
@@ -79,7 +84,7 @@ import {
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
-  resolveExploreGuidance, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
+  resolveExploreGuidance, projectCapturedWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
 } from "./turn_envelope_references.ts";
 
 export { TURN_ENVELOPE_BUDGET_BYTES } from "./turn_envelope_budget.ts";
@@ -534,6 +539,8 @@ function actionProjection(payload: JsonObject, deferSettlement = true, precision
   }
   const orchestration = object(payload.task_orchestration_contract);
   if (Object.keys(orchestration).length > 0) projection.task_orchestration_contract = orchestration;
+  const peerDigest = object(payload.peer_coordination_digest);
+  if (Object.keys(peerDigest).length > 0) projection.peer_coordination_digest = peerDigest;
   const plan = responsePlan(interaction);
   if (plan) projection.response_plan = plan;
   return projection;
@@ -759,6 +766,7 @@ export function turnEnvelopeActionSignatureDocument(value: unknown): JsonObject 
   }
   if (Object.keys(object(envelope.agent_context)).length > 0) signature.agent_context = object(envelope.agent_context);
   if (Object.keys(object(envelope.work_context)).length > 0) signature.work_context = object(envelope.work_context);
+  if (Object.keys(object(envelope.peer_coordination_digest)).length > 0) signature.peer_coordination_digest = object(envelope.peer_coordination_digest);
   if (Object.keys(object(responsePlanValue)).length > 0) signature.response_plan = { ...object(responsePlanValue) };
   return signature;
 }
@@ -912,7 +920,7 @@ function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
     writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
 }
 
-function hostModelContextChanges(decision: JsonObject): JsonObject {
+function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean): JsonObject {
   const context = {...decision};
   // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
@@ -968,8 +976,11 @@ function hostModelContextChanges(decision: JsonObject): JsonObject {
   }
   // The complete source may share task authoring/evidence with its effect
   // owner. Resolve those existing references before omitting that owner.
-  if (Object.hasOwn(agent, "work_context")) interaction.agent_channel = {...agent,
-    work_context: resolveExploreGuidance(decision, object(agent.work_context))};
+  if (Object.hasOwn(agent, "work_context")) {
+    const work = resolveExploreGuidance(decision, object(agent.work_context));
+    interaction.agent_channel = {...agent,
+      work_context: canReadOriginal ? projectCapturedWorkYardstick(decision, work) : work};
+  }
   const packet = object(decision.replan_action_packet);
   if (Object.hasOwn(object(packet.writeback_contract), "vision_authoring_ref"))
     context.replan_action_packet = {...packet, writeback_contract: replanAuthoringContract(decision)};
@@ -1616,6 +1627,8 @@ function readyWorkOpening(context: JsonObject): JsonObject | undefined {
     work_lane_contract: context.work_lane_contract, goal_boundary: context.goal_boundary,
     goal_acceptance: context.goal_acceptance, task_scope: context.task_scope,
     latest_run_recommended_action: context.latest_run_recommended_action,
+    ...(context.peer_coordination_digest !== undefined
+      ? { peer_coordination_digest: context.peer_coordination_digest } : {}),
   });
 }
 
@@ -1886,7 +1899,7 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
       ...(request.include_model_context === true
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(decision)} : {}),
+          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null)} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
   }
@@ -2009,6 +2022,41 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "semantic_unit_fold_partition_exploratory") return semanticUnitPartitionExploratoryOp(request);
   if (operation === "semantic_unit_fold_wire_strip") return semanticUnitWireStripOp(request);
   if (operation === "semantic_unit_fold_covered_digests") return semanticUnitCoveredDigestsOp(request);
+  if (operation === "verifier_scope_receipt_normalize") return normalizeExternalVerifierScopeReceipt(request);
+  if (operation === "verifier_fold_gate_evaluate") {
+    const evalResult = evaluateSemanticUnitVerifierGate(request.verifier_gate, {
+      todo_id: typeof request.todo_id === "string" ? request.todo_id : "",
+      context_epoch: typeof request.context_epoch === "string" ? request.context_epoch : "",
+      goal_id: typeof request.goal_id === "string" ? request.goal_id : null,
+      has_open_obligations: request.has_open_obligations === true,
+    });
+    return {
+      enabled: evalResult.enabled,
+      passed: evalResult.passed,
+      fallback_reason: evalResult.fallback_reason,
+      outcome: evalResult.outcome,
+    };
+  }
+  if (operation === "verifier_fold_replay_validate") {
+    const mode = request.mode === "next_turn_projection" ? "next_turn_projection" : "same_scope_replay";
+    const validation = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: request.cached_fold,
+      verifier_gate: request.verifier_gate,
+      context: {
+        todo_id: typeof request.todo_id === "string" ? request.todo_id : "",
+        context_epoch: typeof request.context_epoch === "string" ? request.context_epoch : "",
+        goal_id: typeof request.goal_id === "string" ? request.goal_id : null,
+        has_open_obligations: request.has_open_obligations === true,
+      },
+      mode,
+    });
+    return {
+      enabled: validation.enabled,
+      valid: validation.valid,
+      fallback_reason: validation.fallback_reason,
+      outcome: validation.outcome,
+    };
+  }
   if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);
   if (operation === "quiet_turn_state_digest") return computeQuietTurnStateDigest(request);
   if (operation === "context_strategy_parse_proposal") return parseContextStrategyProposal(request);

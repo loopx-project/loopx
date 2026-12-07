@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { AgentInfo, Api, StewardInlineCard, StewardSupervisionGrant, StewardSupervisionStatus, StewardSurfaceSnapshot, StewardTaskRecord, Thread } from '../src/api';
 import { LoopCycleIcon, type LoopCycleState } from '../src/components/LoopCycleIcon';
+import { LooMark } from '../src/components/icons';
 import { LoopInlineTaskCards } from '../src/components/LoopInlineTaskCards';
 import { LoopPatrolCard, MainConversationDock } from '../src/components/MainConversationDock';
 import {
@@ -21,48 +22,56 @@ import {
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-test('LoopCycleIcon renders layered 3D Mobius over-under geometry at rest without running pulses', () => {
-  for (const state of ['idle', 'settled'] as const satisfies readonly LoopCycleState[]) {
+const brandSource = readFileSync(new URL('../../../../../docs/assets/loopx-logo.svg', import.meta.url), 'utf8');
+const brandOrbit = /<path d="([^"]+)"/.exec(brandSource)![1];
+const brandNodes = [...brandSource.matchAll(/<circle cx="([^"]+)" cy="([^"]+)" r="([^"]+)"/g)]
+  .map((m) => m.slice(1));
+const nodesOf = (html: string) => [...html.matchAll(/<circle[^>]*cx="([^"]+)" cy="([^"]+)" r="([^"]+)"/g)]
+  .map((m) => m.slice(1));
+
+test('LoopCycleIcon and monochrome LooMark match the canonical orbital geometry and three nodes', () => {
+  for (const state of ['idle', 'settled', 'running', 'needs_you'] as const satisfies readonly LoopCycleState[]) {
     const html = renderToStaticMarkup(createElement(LoopCycleIcon, { state, size: 16 }));
     assert.match(html, /data-testid="loop-cycle-icon"/);
     assert.match(html, new RegExp(`data-loop-cycle-state="${state}"`));
-    assert.match(html, /data-loop-cycle-style="mobius-3d"/);
-    assert.match(html, /loop-cycle-layer-back/);
-    assert.match(html, /loop-cycle-ao-shadow/);
-    assert.match(html, /loop-cycle-bridge-seam/);
-    assert.match(html, /loop-cycle-layer-front/);
-    assert.ok(html.indexOf('loop-cycle-layer-back') < html.indexOf('loop-cycle-ao-shadow'));
-    assert.ok(html.indexOf('loop-cycle-ao-shadow') < html.indexOf('loop-cycle-layer-front'));
-    assert.doesNotMatch(html, /loop-cycle-back-flow/);
-    assert.doesNotMatch(html, /loop-cycle-front-flow/);
-    assert.doesNotMatch(html, /loop-cycle-pause-dot/);
+    assert.match(html, /data-loop-cycle-style="orbital-infinity"/);
+    assert.match(html, /viewBox="0 0 800 800"/);
+    assert.ok(html.includes(`d="${brandOrbit}"`));
+    assert.match(html, /stroke-width="68"/);
+    assert.deepEqual(nodesOf(html), brandNodes);
+    assert.doesNotMatch(html, /filter=|clip-path=|mobius-3d/);
     assert.match(html, /aria-hidden="true"/);
+    if (state !== 'running') assert.doesNotMatch(html, /loop-cycle-flow/);
+    if (state !== 'needs_you') assert.doesNotMatch(html, /loop-cycle-pause-dot/);
   }
+  const mono = renderToStaticMarkup(createElement(LooMark));
+  assert.ok(mono.includes(`d="${brandOrbit}"`));
+  assert.deepEqual(nodesOf(mono), brandNodes);
+  assert.match(mono, /stroke="currentColor"/);
 });
 
-test('LoopCycleIcon renders synchronized back-underpass and front-overpass parallax flows in running state', () => {
+test('LoopCycleIcon renders a single closed orbital flow only in running state', () => {
   const html = renderToStaticMarkup(createElement(LoopCycleIcon, { state: 'running', size: 36, label: 'Running' }));
   assert.match(html, /data-loop-cycle-state="running"/);
-  assert.match(html, /class="loop-cycle-icon is-running is-hero"/);
+  assert.match(html, /class="loop-cycle-icon is-running"/);
   assert.match(html, /width="36"/);
   assert.match(html, /height="36"/);
-  assert.match(html, /loop-cycle-back-flow/);
-  assert.match(html, /loop-cycle-front-flow/);
-  assert.ok(html.indexOf('loop-cycle-back-flow') < html.indexOf('loop-cycle-layer-front'));
-  assert.ok(html.indexOf('loop-cycle-layer-front') < html.indexOf('loop-cycle-front-flow'));
+  assert.match(html, /loop-cycle-flow/);
+  assert.match(html, /pathLength="100"/);
   assert.doesNotMatch(html, /loop-cycle-pause-dot/);
   assert.match(html, /role="img"/);
   assert.match(html, /aria-label="Running"/);
   assert.doesNotMatch(html, /aria-hidden="true"/);
 });
 
-test('LoopCycleIcon renders sculpted attention center dot for needs_you state', () => {
+test('LoopCycleIcon highlights the existing center node for needs_you without adding a fourth node', () => {
   const html = renderToStaticMarkup(createElement(LoopCycleIcon, { state: 'needs_you', size: 15, className: 'custom-cls' }));
   assert.match(html, /data-loop-cycle-state="needs_you"/);
-  assert.match(html, /class="loop-cycle-icon is-needs_you is-compact custom-cls"/);
+  assert.match(html, /class="loop-cycle-icon is-needs_you custom-cls"/);
   assert.match(html, /loop-cycle-pause-dot/);
-  assert.doesNotMatch(html, /loop-cycle-back-flow/);
-  assert.doesNotMatch(html, /loop-cycle-front-flow/);
+  assert.match(html, /fill="var\(--wb-amber-dot\)"/);
+  assert.doesNotMatch(html, /loop-cycle-flow/);
+  assert.deepEqual(nodesOf(html), brandNodes);
 });
 
 test('LoopCycleIcon scopes SVG defs IDs uniquely per instance via useId to prevent multi-icon collisions', () => {
@@ -75,12 +84,13 @@ test('LoopCycleIcon scopes SVG defs IDs uniquely per instance via useId to preve
       createElement(LoopCycleIcon, { state: 'idle', size: 36 }),
     ),
   );
-  const bgIds = [...html.matchAll(/linearGradient id="([^"]+-bg)"/g)].map((m) => m[1]);
-  assert.equal(bgIds.length, 3);
-  assert.equal(new Set(bgIds).size, 3, 'every LoopCycleIcon instance must have distinct SVG def IDs');
+  const loopIds = [...html.matchAll(/linearGradient id="([^"]+-loop)"/g)].map((m) => m[1]);
+  assert.equal(loopIds.length, 3);
+  assert.equal(new Set(loopIds).size, 3, 'every LoopCycleIcon instance must have distinct SVG def IDs');
+  for (const id of loopIds) assert.ok(html.includes(`stroke="url(#${id})"`));
 });
 
-test('LoopInlineTaskCards uses restrained status dots instead of repeating Mobius icons', () => {
+test('LoopInlineTaskCards uses restrained status dots instead of repeating brand icons', () => {
   const html = renderToStaticMarkup(
     createElement(LoopInlineTaskCards, {
       tasks: [
@@ -1524,9 +1534,9 @@ test('LoopInlineTaskCards renders flat dispatched cards, folds past 3 items, hid
   renderer.unmount();
 });
 
-test('MainConversationDock reports active inline panel changes and App wires LoopInlineTaskCards deduplication', async () => {
+test('MainConversationDock reports active inline panel changes and App wires timeline overlays instead of bottom-sticky cards', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const reportedPanels: Array<'approvals' | 'in_progress' | null> = [];
+  const reportedPanels: Array<'approvals' | 'in_progress' | 'unseen_done' | 'done' | null> = [];
   const agents: AgentInfo[] = [
     { id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z', available: true } as AgentInfo,
   ];
@@ -1629,6 +1639,7 @@ test('MainConversationDock reports active inline panel changes and App wires Loo
   renderer.unmount();
 
   const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(appSrc, /<LoopInlineTaskCards[\s\S]*hidden=\{effectiveDockPanel === 'in_progress'\}/);
-  assert.match(appSrc, /onActivePanelChange=\{handleDockPanelChange\}/);
+  assert.doesNotMatch(appSrc, /<LoopInlineTaskCards\b/);
+  assert.doesNotMatch(appSrc, /<LoopPatrolCard\b/);
+  assert.match(appSrc, /loopOverlays=\{/);
 });

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -8,7 +9,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
+from ..capabilities.machine_configuration.verify_tree_packs import (
+    resolve_verify_tree_pack_statuses,
+)
+from ..capabilities.pr_review_queue.visual_assessment import ui_presentation_paths
 from ..contract import scan_public_boundary
+from ..paths import default_runtime_route
 from .planner import REPO_ROOT, resolve_canary_catalog_path
 from .runner import (
     CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION,
@@ -106,6 +112,73 @@ CHANGE_QUALITY_TOKENS = (
     "tests/capabilities/test_change_quality.py",
     "examples/change-quality-qualification-smoke.py",
 )
+VERIFY_TREE_STATE_MACHINE_TOKENS = (
+    *CONTROL_PLANE_TOKENS,
+    "loopx/capabilities/",
+    "loopx/hosts/",
+    "loopx/cli_commands/turn",
+)
+
+
+def _resolve_premerge_runtime_root(runtime_root: Path | None) -> Path | None:
+    if runtime_root is not None:
+        return runtime_root.expanduser().resolve(strict=False)
+    try:
+        route = default_runtime_route()
+    except (OSError, ValueError):
+        return None
+    if route.get("status") in {"conflict", "invalid"}:
+        return None
+    selected = route.get("selected_runtime_root")
+    return Path(str(selected)).expanduser().resolve(strict=False) if selected else None
+
+
+def _build_verify_tree_pack_advisory(
+    changed_files: list[str],
+    *,
+    repo_root: Path,
+    runtime_root: Path | None,
+) -> dict[str, Any] | None:
+    if not changed_files:
+        return None
+    matched_paths = [
+        path for path in changed_files if _path_matches(path, VERIFY_TREE_STATE_MACHINE_TOKENS)
+    ]
+    if not matched_paths:
+        return None
+    resolved_root = _resolve_premerge_runtime_root(runtime_root)
+    if resolved_root is None:
+        return None
+    try:
+        packs = resolve_verify_tree_pack_statuses(
+            resolved_root,
+            repo_root=repo_root,
+            include_mount_flag=True,
+        )
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    rw_mounted = [
+        {key: value for key, value in pack.items() if key != "mounted"}
+        for pack in packs
+        if pack.get("access_mode") == "read_write_pr"
+        and pack.get("mounted") is True
+        and pack.get("status") in {"mounted_verified", "mounted_unverified"}
+    ]
+    if not rw_mounted:
+        return None
+    return {
+        "schema_version": "verify_tree_pack_advisory_v0",
+        "advisory": True,
+        "blocking": False,
+        "recommended_action": "consider_followup_pr_in_mounted_verify_tree_pack",
+        "matched_paths": matched_paths[:12],
+        "packs": rw_mounted,
+        "note": (
+            "Core control-plane, capability, or host state-machine paths changed; "
+            "consider opening an L2/L3 verification follow-up PR in the mounted "
+            "read_write_pr VerifyTree pack. This advisory never blocks premerge."
+        ),
+    }
 def _synthetic_smoke_suite_run(
     *,
     suite: str,
@@ -389,6 +462,18 @@ def classify_premerge_surfaces(
                 f"{path}: binary media is outside text-scan coverage; inspect content, "
                 "metadata and source for private material in the existing exact-head "
                 "PR review. This hold is not a passing privacy check or merge authority."
+            ),
+        })
+    ui_paths = ui_presentation_paths(files)
+    if ui_paths:
+        mark("ui_presentation")
+        manual_holds.append({
+            "kind": "first_screen_visual_evidence",
+            "path": ui_paths[0],
+            "reason": (
+                f"{len(ui_paths)} rendered UI file(s) changed ({', '.join(ui_paths[:3])}); "
+                "inspect actual desktop and narrow viewports and embed public-safe "
+                "before/after screenshots directly in the PR description before review/merge."
             ),
         })
     if any(_path_matches(path, BENCHMARK_SENSITIVE_TOKENS) for path in files):
@@ -1216,6 +1301,7 @@ def build_premerge_validation_gate(
     progress_callback: ProgressCallback | None = None,
     repo_root: Path | None = None,
     catalog_path: Path | None = None,
+    runtime_root: Path | None = None,
 ) -> dict[str, Any]:
     target_repo_root = (repo_root or REPO_ROOT).resolve()
     base_ref = (base_ref or "origin/main").strip() or "origin/main"
@@ -1439,6 +1525,11 @@ def build_premerge_validation_gate(
     ok = gate["status"] in {"passed", "no_changes"} or (
         not execute and gate["status"] in {"preview_only", "manual_review_required", "no_changes"}
     )
+    advisory = _build_verify_tree_pack_advisory(
+        files,
+        repo_root=target_repo_root,
+        runtime_root=runtime_root,
+    )
     payload = {
         "ok": ok,
         "schema_version": PREMERGE_GATE_SCHEMA_VERSION,
@@ -1460,6 +1551,7 @@ def build_premerge_validation_gate(
         **({"cleanup_failures": cache_cleanup_failures} if cache_cleanup_failures else {}),
         "validation_summary": validation_summary,
         "gate": gate,
+        **({"verify_tree_pack_advisory": advisory} if advisory is not None else {}),
         "recommended_pr_comment_fields": [
             "changed_surfaces",
             "direct_checks",
@@ -1646,4 +1738,22 @@ def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:
         for hold in manual_holds:
             if isinstance(hold, dict):
                 lines.append(f"- `{hold.get('kind')}`: {hold.get('reason')}")
+    pack_advisory = payload.get("verify_tree_pack_advisory")
+    if isinstance(pack_advisory, dict):
+        lines.extend(
+            [
+                "",
+                "## VerifyTree Pack Advisory",
+                f"- blocking: `{str(pack_advisory.get('blocking')).lower()}`",
+                f"- recommended_action: `{pack_advisory.get('recommended_action')}`",
+                f"- matched_paths: `{', '.join(pack_advisory.get('matched_paths') or [])}`",
+                f"- note: {pack_advisory.get('note')}",
+            ]
+        )
+        for pack in pack_advisory.get("packs") or []:
+            if isinstance(pack, dict):
+                lines.append(
+                    f"- `{pack.get('pack_id')}` (`{pack.get('repository')}`): "
+                    f"status=`{pack.get('status')}`, tiers=`{','.join(pack.get('tiers') or [])}`"
+                )
     return "\n".join(lines).rstrip() + "\n"

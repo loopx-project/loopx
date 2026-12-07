@@ -9,6 +9,7 @@ import type { LoopxBinding, LoopxPermission } from './adapters/loopx/binding.js'
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import { GramExclusionIndex, sha256Text } from './gram-exclusion-index.js';
+import { StewardBudgetGuard } from './steward-budget-guard.js';
 import type { ExternalSession, LocalSessions } from './local-sessions.js';
 import type { Store } from './store.js';
 import { isWithinWorkdirs } from './workdirs.js';
@@ -200,6 +201,7 @@ export interface StewardLedgerDeps {
   loopx?: LoopxService;
   coreUrl?: URL | null;
   dataDir: string;
+  wakeDebounceMs?: number;
   supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
 }
 
@@ -211,7 +213,7 @@ export interface StewardLedgerReadOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_CORE_GOALS_TIMEOUT_MS = 2000;
+const DEFAULT_CORE_GOALS_TIMEOUT_MS = 10_000;
 
 interface CoreGoalEntry {
   goalId: string;
@@ -407,6 +409,7 @@ interface SearchableThreadDoc {
 
 export class StewardLedgerService {
   readonly gramIndex: GramExclusionIndex;
+  readonly budget: StewardBudgetGuard;
   readonly dispatch: StewardDispatchService;
   readonly supervision: StewardSupervisionService;
   readonly inbox: StewardInboxService;
@@ -431,11 +434,13 @@ export class StewardLedgerService {
   constructor(private readonly deps: StewardLedgerDeps) {
     this.defaultCoreUrl = deps.coreUrl !== undefined ? deps.coreUrl : (deps.loopx?.coreEndpoint ?? null);
     this.gramIndex = new GramExclusionIndex(deps.dataDir);
+    this.budget = new StewardBudgetGuard(deps.store);
     this.dispatch = new StewardDispatchService({
       store: deps.store,
       manager: deps.manager,
       adapters: deps.adapters,
       loopx: deps.loopx,
+      wakeDebounceMs: deps.wakeDebounceMs,
     });
     this.supervision = new StewardSupervisionService({
       store: deps.store,
@@ -445,6 +450,7 @@ export class StewardLedgerService {
       ...deps.supervision,
     });
     this.dispatch.setProjectMemoryProvider((projectRoot) => this.supervision.memory.formatPromptContext(projectRoot));
+    this.dispatch.setSupervisionWakePolicy(this.supervision);
     this.dispatch.setTaskDispatchedHook((task) => {
       this.supervision.autoGrantLoopTaskIfEligible(task);
     });
@@ -1806,6 +1812,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           }
         }
 
+        const rawRequireApproval = params.requireApproval ?? params.require_approval;
         result = await service.dispatch.sessionHandoff({
           mode: params.mode as 'spawn' | 'continue',
           title: typeof params.title === 'string' ? params.title : undefined,
@@ -1821,7 +1828,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           permissionMode: effectivePermissionMode,
           workspace: effectiveWorkspace,
           ownerStep: (params.ownerStep ?? params.owner_step) as StewardOwnerStep | null | undefined,
-          requireApproval: (params.requireApproval ?? params.require_approval) === true,
+          requireApproval: typeof rawRequireApproval === 'boolean' ? rawRequireApproval : undefined,
           targetKind: rawTargetKind === 'workbench_thread' || rawTargetKind === 'local_session' ? rawTargetKind : undefined,
           targetId: typeof rawTargetId === 'string' ? rawTargetId : undefined,
           expectedLastTurnId: rawExpected === undefined ? undefined : rawExpected === null ? null : String(rawExpected),
@@ -2052,6 +2059,32 @@ export function stewardServer(service: StewardLedgerService): Server {
             limit: typeof params.limit === 'number' ? params.limit : undefined,
           }),
         };
+      } else if (method === 'steward_budget_inspect') {
+        const threadId = typeof (params.threadId ?? params.thread_id) === 'string'
+          ? String(params.threadId ?? params.thread_id).trim()
+          : '';
+        const taskId = typeof (params.taskId ?? params.task_id) === 'string'
+          ? String(params.taskId ?? params.task_id).trim()
+          : '';
+        const planId = typeof (params.planId ?? params.plan_id) === 'string'
+          ? String(params.planId ?? params.plan_id).trim()
+          : '';
+        const provided = [threadId, taskId, planId].filter(Boolean);
+        if (provided.length !== 1) {
+          throw new HttpError(400, 'specify exactly one of threadId, taskId, or planId');
+        }
+        if (planId) {
+          const plan = service.budget.inspectPlan(planId);
+          if (!plan) throw new HttpError(404, `plan not found: ${planId}`);
+          result = plan;
+        } else if (taskId) {
+          const task = service.budget.inspectTask(taskId);
+          if (!task) throw new HttpError(404, `task not found: ${taskId}`);
+          result = task;
+        } else {
+          if (!service.budget.hasThread(threadId)) throw new HttpError(404, `thread not found: ${threadId}`);
+          result = service.budget.inspectThread(threadId);
+        }
       } else {
         throw new HttpError(400, `unsupported_steward_method:${method}`);
       }

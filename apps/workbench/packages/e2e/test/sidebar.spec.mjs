@@ -1,24 +1,54 @@
 // New threads straight from a sidebar group: a project's "+" pre-fills the directory, a
 // section's "+" files the new thread into that section right away.
-import { test, before, after } from 'node:test';
+import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { startDaemon, openUi, api, launchBrowser, startNewThread } from '../harness.mjs';
 
 let daemon;
 let browser;
 let page;
+let context;
 
 before(async () => {
   daemon = await startDaemon();
   browser = await launchBrowser();
-  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
-  page = await ctx.newPage();
+});
+
+beforeEach(async () => {
+  context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  page = await context.newPage();
+});
+
+afterEach(async () => {
+  await context?.close();
 });
 
 after(async () => {
   await browser?.close();
   await daemon?.stop();
 });
+
+async function showProjectView() {
+  const list = page.locator('.sidebar');
+  await list.getByTestId('sidebar-seg-chat').click();
+  const order = list.getByTestId('sidebar-order-btn');
+  if (await order.getAttribute('aria-pressed') === 'true') await order.click();
+  assert.equal(await order.getAttribute('aria-pressed'), 'false', 'the grouped project/section view is selected');
+}
+
+async function makeThread(title, text = title) {
+  const response = await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title }) });
+  assert.equal(response.status, 201);
+  const thread = await response.json();
+  const turn = await api(daemon, `/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text }) });
+  assert.ok(turn.ok, 'fixture turn is accepted');
+  for (let i = 0; i < 100; i++) {
+    const current = await (await api(daemon, `/api/threads/${thread.id}`)).json();
+    if (current.status !== 'running') return current;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.fail(`fixture ${title} did not finish`);
+}
 
 async function pickPi() {
   await page.locator('.composer .context-btn').first().click();
@@ -32,15 +62,16 @@ async function sendMessage(text) {
 }
 
 test("the project group's + starts a thread with that directory pre-filled", async () => {
-  await openUi(page, daemon);
   // A group only exists once a thread runs there; make one over the API.
   await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir }) });
-  await page.reload();
-  await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).waitFor({ timeout: 10_000 });
+  await openUi(page, daemon);
+  await showProjectView();
   await pickPi();
-  const name = (await page.locator('.group-name').first().innerText()).trim();
-  await page.locator('.thread-group .group-add').first().hover();
-  await page.locator('.thread-group .group-add').first().click();
+  const groupName = page.locator(`.group-name[title="${daemon.workdir}"]`);
+  const group = page.locator('.thread-group', { has: groupName });
+  const name = (await groupName.innerText()).trim();
+  await group.locator('.group-add').hover();
+  await group.locator('.group-add').click();
   // The draft composer names the directory the thread will run in.
   await page.getByText('我们应该在', { exact: false }).waitFor();
   const header = await page.locator('.composer .context-btn').nth(1).innerText();
@@ -49,21 +80,25 @@ test("the project group's + starts a thread with that directory pre-filled", asy
   await sendMessage('hello');
   await page.getByText('hi there hello').waitFor({ timeout: 15_000 });
   // The thread is listed under its project.
-  assert.ok(await page.locator('.thread-group', { hasText: 'hello' }).count());
+  await group.locator('.thread-title', { hasText: 'hello' }).waitFor();
+  const threads = await (await api(daemon, '/api/threads')).json();
+  assert.equal(threads.find((thread) => thread.title === 'hello').cwd, daemon.workdir);
 
-  // The row says which agent runs it with the agent's mark; the name is what a screen reader hears.
+  // Quiet ordinary rows omit duplicate Agent chrome; identity stays in the current thread's location reader.
   const row = page.locator('.thread-row', { hasText: 'hello' });
-  assert.equal(await row.getByRole('img', { name: 'pi', exact: true }).locator('svg path').count(), 1);
-  assert.equal(await row.locator('.agent-tag').count(), 0, 'one pi here, so the mark is enough');
+  assert.equal(await row.locator('.agent-tag').count(), 0);
+  await page.locator('.topbar-title-pill .topbar-title-btn').click();
+  assert.equal(await page.locator('.place-panel .place-row', { has: page.locator('.place-value', { hasText: /^pi$/ }) }).count(), 1);
+  await page.keyboard.press('Escape');
 });
 
 test("the section group's + files the new thread into the section", async () => {
   const section = await (await api(daemon, '/api/sections', { method: 'POST', body: JSON.stringify({ name: '支付重构' }) })).json();
-  await page.reload();
-  await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).waitFor({ timeout: 10_000 });
+  await openUi(page, daemon);
+  await showProjectView();
   await pickPi();
 
-  const group = page.locator('.thread-group', { hasText: '支付重构' });
+  const group = page.locator('.thread-group', { has: page.locator('.group-name', { hasText: '支付重构' }) });
   await group.locator('.group-add').click();
   // The draft says where the thread will be filed, and can be undone with a click.
   await page.locator('.context-chip').waitFor();
@@ -80,22 +115,31 @@ test("the section group's + files the new thread into the section", async () => 
 });
 
 test('search sits behind a button, and Escape puts it away', async () => {
+  await makeThread('search section fixture');
+  await makeThread('search control fixture');
+  await openUi(page, daemon);
+  await page.locator('.sidebar').getByTestId('sidebar-seg-chat').click();
   const list = page.locator('.sidebar');
   assert.equal(await list.getByLabel('搜索对话').evaluate((el) => el.tagName), 'BUTTON');
   await list.getByRole('button', { name: '搜索对话' }).click();
   // The field takes the focus, so typing can start at once.
-  await page.keyboard.type('section');
-  await list.locator('.thread-title', { hasText: 'a section thread' }).waitFor();
-  assert.equal(await list.locator('.thread-title', { hasText: 'hello' }).count(), 0, 'only matches are listed');
+  await page.keyboard.type('search section');
+  await list.locator('.thread-title', { hasText: 'search section fixture' }).waitFor();
+  assert.equal(await list.locator('.thread-title', { hasText: 'search control fixture' }).count(), 0, 'only matches are listed');
 
   await page.keyboard.press('Escape');
-  await list.locator('.thread-title', { hasText: 'hello' }).waitFor();
+  await list.locator('.thread-title', { hasText: 'search control fixture' }).waitFor();
+  assert.equal(await list.locator('.sidebar-search').count(), 0, 'Escape closes and clears search');
   assert.equal(await list.locator('.brand').isVisible(), true, 'the name is back where the field was');
 });
 
 test('the settings button holds what is not an everyday thing, and signing out asks first', async () => {
+  await openUi(page, daemon);
   const list = page.locator('.sidebar');
-  for (const name of ['LoopX 管家', '新建', '搜索对话', '配置']) {
+  for (const id of ['sidebar-seg-chat', 'sidebar-seg-loop', 'sidebar-seg-steward']) {
+    assert.equal(await list.getByTestId(id).isVisible(), true, id);
+  }
+  for (const name of ['新建', '搜索对话', '配置']) {
     assert.equal(await list.getByRole('button', { name, exact: true }).isVisible(), true, name);
   }
   assert.equal(await list.getByRole('button', { name: '已归档', exact: true }).count(), 0);
@@ -118,9 +162,12 @@ test('the settings button holds what is not an everyday thing, and signing out a
 });
 
 test('an open thread names its agent and directory in the top bar, not on the composer', async () => {
-  await page.locator('.sidebar .thread-title', { hasText: 'hello' }).click();
-  await page.getByText('hi there hello').waitFor({ timeout: 15_000 });
-  await page.getByRole('button', { name: '对话所在位置', exact: true }).click();
+  await makeThread('topbar fixture');
+  await openUi(page, daemon);
+  await page.locator('.sidebar').getByTestId('sidebar-seg-chat').click();
+  await page.locator('.sidebar .thread-title', { hasText: 'topbar fixture' }).click();
+  await page.getByText('hi there topbar fixture').waitFor({ timeout: 15_000 });
+  await page.locator('.topbar-title-pill .topbar-title-btn').click();
   assert.match(await page.locator('.place-panel').innerText(), /pi/);
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.composer-context').count(), 0, 'the strip is only for choosing, before the thread exists');
@@ -129,33 +176,40 @@ test('an open thread names its agent and directory in the top bar, not on the co
   await page.locator('.composer-context .context-btn').first().waitFor();
 });
 
-test('filed by project a row is its title; activity and search add the latest ask; trouble is said in words', async () => {
-  const make = async (title, text) => {
-    const t = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title }) })).json();
-    await api(daemon, `/api/threads/${t.id}/turns`, { method: 'POST', body: JSON.stringify({ text }) });
-    return t;
-  };
-  await make('一行标题', 'hello rows');
-  const broken = await make('会出错的对话', 'please fail');
-  for (let i = 0; i < 100 && (await (await api(daemon, `/api/threads/${broken.id}`)).json()).status !== 'error'; i++) await new Promise((r) => setTimeout(r, 50));
+test('project and activity rows stay compact; search adds the latest ask; trouble is said in words', async () => {
+  const ordinary = await makeThread('一行标题', 'hello rows');
+  const broken = await makeThread('会出错的对话', 'please fail');
+  assert.equal(broken.status, 'error', 'the error fixture reaches its terminal state');
   await openUi(page, daemon);
+  await showProjectView();
 
-  const rowOf = (title) => page.locator('.thread-row', { has: page.locator('.thread-title', { hasText: title }) });
-  await rowOf('一行标题').waitFor();
-  assert.equal(await rowOf('一行标题').locator('.thread-preview').count(), 0, 'no second line in the project view');
-  assert.equal(await rowOf('会出错的对话').locator('.thread-note').innerText(), '出错了');
-  assert.equal(await rowOf('会出错的对话').locator('.thread-preview').count(), 0);
+  const rowOf = (thread) => page.locator(`.thread-row[data-thread-id="${thread.id}"]`);
+  await rowOf(ordinary).waitFor();
+  assert.equal(await rowOf(ordinary).locator('.thread-preview').count(), 0, 'no second line in the project view');
+  assert.equal(await rowOf(broken).locator('.thread-status-tag.is-error').innerText(), '出错了');
+  assert.equal(await rowOf(broken).locator('.thread-preview').count(), 0);
 
-  // By activity: the latest ask comes back.
-  await page.getByRole('button', { name: '按活动查看' }).click();
-  assert.equal(await rowOf('一行标题').locator('.thread-preview').innerText(), 'hello rows');
-  await page.getByRole('button', { name: '按活动查看' }).click();
-
-  // In a search too.
-  await page.getByRole('button', { name: '搜索对话' }).click();
-  await page.locator('.sidebar-search').fill('一行');
-  assert.equal(await rowOf('一行标题').locator('.thread-preview').innerText(), 'hello rows');
+  // Activity rows are compact too; the latest ask is available on search.
+  const order = page.getByTestId('sidebar-order-btn');
+  await order.click();
+  assert.equal(await order.getAttribute('aria-pressed'), 'true');
+  assert.equal(await rowOf(ordinary).locator('.thread-preview').count(), 0);
+  await page.locator('.sidebar').getByRole('button', { name: '搜索对话' }).click();
+  await page.locator('.sidebar-search').fill('hello rows');
+  const hit = page.locator('.search-hit', { has: page.locator('.thread-title', { hasText: '一行标题' }) }).filter({ has: page.locator('.search-hit-who', { hasText: /^我：$/ }) });
+  await hit.waitFor();
+  const originalWords = await hit.locator('.search-hit-text').evaluate(node => {
+    const copy = node.cloneNode(true);
+    copy.querySelector('.search-hit-who').remove();
+    return copy.textContent.trim();
+  });
+  assert.equal(originalWords, 'hello rows', 'the original user words are available in full-text search');
+  assert.equal(await rowOf(broken).count(), 0, 'search filters out unrelated errors');
   await page.keyboard.press('Escape');
+  await rowOf(broken).waitFor();
+  assert.equal(await page.locator('.sidebar-search').count(), 0);
+  assert.equal(await rowOf(broken).locator('.thread-status-tag.is-error').innerText(), '出错了');
+  assert.equal(await rowOf(ordinary).locator('.thread-preview').count(), 0, 'closing search restores compact activity rows');
 });
 
 test("her conversation is reached through her, not listed again among the threads", { skip: "The legacy assistant page is not shipped in LoopX Workbench." }, async () => {
@@ -175,7 +229,7 @@ test("her conversation is reached through her, not listed again among the thread
   assert.equal(await sidebar.locator('.side-link.active', { hasText: '助手' }).count(), 1, 'her row stands for her conversation too');
 });
 
-test('leaving activity view (bell off) expands collapsed project/branch and scrolls to the currently viewed thread', async () => {
+test('returning to project view expands collapsed project/branch and scrolls to the currently viewed thread', async () => {
   const { mkdirSync } = await import('node:fs');
   const { join } = await import('node:path');
   const topDir = join(daemon.workdir, 'proj-top');
@@ -196,6 +250,7 @@ test('leaving activity view (bell off) expands collapsed project/branch and scro
   // Use a compact height so .sidebar-scroll genuinely overflows.
   await page.setViewportSize({ width: 1280, height: 640 });
   await openUi(page, daemon);
+  await showProjectView();
   const sidebar = page.locator('.sidebar');
   const targetGroup = sidebar.locator('.thread-group', { has: page.locator('.group-name', { hasText: 'proj-target' }) });
   await targetGroup.waitFor({ timeout: 10_000 });
@@ -204,7 +259,7 @@ test('leaving activity view (bell off) expands collapsed project/branch and scro
   await targetGroup.locator('.group-head').click();
   assert.equal(await targetGroup.locator('.group-head').getAttribute('aria-expanded'), 'false');
 
-  const bell = sidebar.getByRole('button', { name: '按活动查看' });
+  const bell = sidebar.getByTestId('sidebar-order-btn');
   await bell.click();
   assert.equal(await bell.getAttribute('aria-pressed'), 'true');
   const childToggle = sidebar.locator('.handover-group', { hasText: '主线目标会话' }).locator('.handover-toggle');

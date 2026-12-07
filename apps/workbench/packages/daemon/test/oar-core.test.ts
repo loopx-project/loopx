@@ -23,7 +23,7 @@ import {
   computeOarHostFingerprint,
   resolveOarHostLocatorPath,
 } from '../src/adapters/oar-host-client.js';
-import type { AgentSession, TurnHooks } from '../src/adapters/types.js';
+import { type AgentSession, type TurnHooks, sessionEnvironment } from '../src/adapters/types.js';
 import type { EmittedEvent } from '../src/events.js';
 
 const root = fileURLToPath(new URL('../../../../../', import.meta.url));
@@ -861,4 +861,86 @@ test('buildOarHostLaunchArgs enforces Windows --python parity and fails closed w
   const darwinArgs = buildOarHostLaunchArgs(base, 'darwin', 'arm64');
   assert.equal(darwinArgs.includes('--python'), false);
   assert.equal(darwinArgs.includes('--liftoff-only'), false);
+});
+
+test('OarHostClient enforces pre-send MAX_REQUEST_BYTES, tears down on fatal request_id:null, and strips secret env case-insensitively', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-host-hardening-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let triggerFatal = false;
+  const mock = await createMockOarHost(dir, (req, reply, socket) => {
+    if (req.method === 'oar.boundary') {
+      reply({ ok: true, request_id: req.request_id, result: { requestBytes: Buffer.byteLength(JSON.stringify(req)) } });
+      return;
+    }
+    if (req.method === 'oar.trigger_fatal') {
+      triggerFatal = true;
+      socket.write(JSON.stringify({ ok: false, request_id: null, error: { code: 'request_too_large', message: 'frame too large' } }) + '\n');
+      return;
+    }
+    if (req.method === 'oar.hold') {
+      // Intentionally hold until fatal error tears down the shared connection.
+      return;
+    }
+    reply({ ok: true, request_id: req.request_id, result: { echoed: req.method } });
+  });
+  const client = mock.client;
+  t.after(async () => {
+    await mock.close();
+  });
+
+  // 1. Pre-send MAX_REQUEST_BYTES check rejects locally without touching or breaking the shared socket.
+  const baseline = await client.request('oar.ping');
+  const sharedToken = baseline.connectionToken;
+  await assert.rejects(
+    client.request('oar.huge', { blob: 'x'.repeat(8 * 1024 * 1024 + 256) }),
+    err => err instanceof OarHostError && err.code === 'request_too_large',
+  );
+  const empty = await client.request('oar.boundary', { blob: '' });
+  const limit = 8 * 1024 * 1024;
+  const fill = limit - Number(empty.result.requestBytes);
+  const exact = await client.request('oar.boundary', { blob: 'x'.repeat(fill) });
+  assert.equal(exact.result.requestBytes, limit);
+  await assert.rejects(
+    client.request('oar.boundary', { blob: 'x'.repeat(fill + 1) }),
+    err => err instanceof OarHostError && err.code === 'request_too_large',
+  );
+  const afterOversized = await client.request('oar.ping_after');
+  assert.equal(afterOversized.result.echoed, 'oar.ping_after');
+  assert.equal(afterOversized.connectionToken, sharedToken, 'local pre-send rejection must keep shared multiplexed socket intact');
+
+  // 2. Fatal request_id:null error frame tears down socket immediately instead of hanging in-flight RPCs.
+  const held = client.request('oar.hold', {}, { timeoutMs: 10_000 });
+  const fatal = client.request('oar.trigger_fatal', {}, { timeoutMs: 10_000 });
+  await assert.rejects(held, err => err instanceof OarHostError && err.code === 'request_too_large');
+  await assert.rejects(fatal, err => err instanceof OarHostError && err.code === 'request_too_large');
+  assert.equal(triggerFatal, true);
+
+  // 3. Subsequent request reconnects cleanly.
+  const recovered = await client.request('oar.recovered');
+  assert.equal(recovered.result.echoed, 'oar.recovered');
+  assert.notEqual(recovered.connectionToken, sharedToken);
+
+  // 4. Case-insensitive secret env stripping (Windows / mixed-case process.env defense).
+  const prevLower = process.env.loopx_workbench_hub_token;
+  const prevMixed = process.env.Loopx_Oar_Quota_Bridge_Secret;
+  process.env.loopx_workbench_hub_token = 'secret-lower';
+  process.env.Loopx_Oar_Quota_Bridge_Secret = 'secret-bridge';
+  try {
+    const env = sessionEnvironment({
+      SAFE_KEY: 'ok',
+      Loochat_Hub_Token: 'secret-extra',
+      loopx_oar_host_token: 'secret-host',
+    });
+    assert.equal(env.SAFE_KEY, 'ok');
+    assert.equal(env.loopx_workbench_hub_token, undefined);
+    assert.equal(env.Loopx_Oar_Quota_Bridge_Secret, undefined);
+    assert.equal(env.Loochat_Hub_Token, undefined);
+    assert.equal(env.loopx_oar_host_token, undefined);
+  } finally {
+    if (prevLower === undefined) delete process.env.loopx_workbench_hub_token;
+    else process.env.loopx_workbench_hub_token = prevLower;
+    if (prevMixed === undefined) delete process.env.Loopx_Oar_Quota_Bridge_Secret;
+    else process.env.Loopx_Oar_Quota_Bridge_Secret = prevMixed;
+  }
 });

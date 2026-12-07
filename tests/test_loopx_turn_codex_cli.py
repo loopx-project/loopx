@@ -1417,7 +1417,7 @@ def test_codex_cli_host_materializes_bound_mcp_tools_for_fresh_and_resume(
         }
         if server_name == "loopx_delegation":
             assert turn_environment == {
-                "LOOPX_TURN_KEY": "sha256:" + turn_character * 64,
+                "LOOPX_TURN_KEY_ID": "sha256:" + turn_character * 64,
                 "LOOPX_TURN_GOAL_ID": "fixture-goal",
                 "LOOPX_TURN_AGENT_ID": "codex-fixture",
                 "LOOPX_TURN_WORKSPACE": str(project.resolve()),

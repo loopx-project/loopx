@@ -1452,6 +1452,14 @@ def resolve_codex_context_epoch_prefetch_hook(
     goal_label = str(state.get("goal_id") or event.get("goal_id") or "default")
     agent_label = str(state.get("agent_id") or event.get("agent_id") or "default")
     context_epoch = str(state.get("context_epoch") or "epoch-0")
+    try:
+        reclaimed_turns = int(event.get("reclaimed_turns") or cfg.get("reclaimed_turns") or 0)
+        dropped_failures = int(event.get("dropped_failures") or cfg.get("dropped_failures") or 0)
+        failure_facts = list(event.get("failure_facts") or cfg.get("failure_facts") or ())
+        open_obligations = list(event.get("open_obligations") or cfg.get("open_obligations") or ())
+    except (TypeError, ValueError, OverflowError):
+        # Let the host deliver the original reader when optional observations are malformed.
+        return None
     with lock_ctx(directory) as root:
         current_state = read_state_fn(root)
         receipt = resolve_or_execute_epoch_prefetch(
@@ -1460,10 +1468,10 @@ def resolve_codex_context_epoch_prefetch_hook(
             context_epoch=context_epoch,
             file_store_dir=root / "epoch_prefetch",
             sqlite_path=root / "epoch_prefetch.sqlite",
-            reclaimed_turns=int(event.get("reclaimed_turns") or cfg.get("reclaimed_turns") or 0),
-            dropped_failures=int(event.get("dropped_failures") or cfg.get("dropped_failures") or 0),
-            failure_facts=list(event.get("failure_facts") or cfg.get("failure_facts") or ()),
-            open_obligations=list(event.get("open_obligations") or cfg.get("open_obligations") or ()),
+            reclaimed_turns=reclaimed_turns,
+            dropped_failures=dropped_failures,
+            failure_facts=failure_facts,
+            open_obligations=open_obligations,
             source_ref=source_ref,
             baseline_bytes=baseline_bytes,
             cwd=event.get("cwd"),
@@ -1475,6 +1483,21 @@ def resolve_codex_context_epoch_prefetch_hook(
             save_state_fn(root, current_state)
     if receipt is None:
         return None
+    return _format_epoch_prefetch_hook_output(
+        hook_name,
+        receipt,
+        continuation_text=continuation_text,
+        raw_guidance_text=raw_guidance_text,
+    )
+
+
+def _format_epoch_prefetch_hook_output(
+    hook_name: str,
+    receipt: Mapping[str, Any],
+    *,
+    continuation_text: str,
+    raw_guidance_text: str,
+) -> dict[str, Any]:
     epoch_meta = {
         "schema_version": receipt["schema_version"],
         "operator": receipt["operator"],
@@ -1497,8 +1520,8 @@ def resolve_codex_context_epoch_prefetch_hook(
             + continuation_text
         )
     else:
-        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False)
-        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False)
+        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False, sort_keys=True)
+        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False, sort_keys=True)
         additional_context = (
             "LoopX model-context baseline invalidated. Saved files remain available. "
             + continuation_text

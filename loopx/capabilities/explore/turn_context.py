@@ -121,7 +121,8 @@ def explore_turn_context(
         from ..deep_research.catalog_entry import research_workflows_installed
 
         research_ready = research_workflows_installed()
-    projection, focus, todos = {}, {}, {}
+    projection: Mapping[str, object] = {}
+    focus, todos = {}, {}
     plan: Mapping[str, object] = {}
     page_tasks = {row["todo_id"] for row in review_pages
                   if isinstance(row, Mapping) and isinstance(row.get("todo_id"), str)} if isinstance(review_pages, list) else set()

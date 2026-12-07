@@ -83,8 +83,8 @@ def _read_pending_inbox_items(
             for row in inbox_raw
             if isinstance(row, dict) and row.get("request_id")
         ]
-    except (OSError, ValueError):
-        return []
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("steward monitor inbox signal temporarily unavailable") from exc
 
 
 def _read_repository_snapshot(

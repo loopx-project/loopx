@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 import importlib.util
 import json
 import os
@@ -224,6 +225,14 @@ def _ensure(previous: Path | None) -> None:
             manifest["source_files"],
             manifest["source_revision"],
         )
+
+
+@contextmanager
+def prepare_archive_bundle() -> Iterator[None]:
+    """Prepare the Chat bundle and keep it stable while an archive is written."""
+    with _build_lock():
+        _ensure(None)
+        yield
 
 
 _T = TypeVar("_T")

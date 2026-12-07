@@ -2,12 +2,12 @@
 
 - **RFC status:** Accepted (upon merge)
 - **替代 / 关闭：** 无
-- **Delivery maturity:** Proposal
+- **Delivery maturity:** 部分显式启用实现（`default-off` 确定性 `KeepRaw` / `FoldToReceipt` / `EpochReset` Stage-then-Swap、Todo 语义单元折叠与 Agent 提议上下文策略已合入 `main`）；LLM 摘要器（`HistorySummaryProvider`）、外部 `HistoryViewPolicy` 插件端口（M3）、多层摘要（M4）及默认推广尚未实现且暂缓。
 - **Authors / owners:** shared context presentation / Turn / continuation / extension 维护者；具体实施切片由维护者认领。
 - **Created:** 2026-11-09
 - **Last normative revision:** 2026-11-21
 - **Implementation baseline:** 已审阅的 [`241c991794c37627d1bf9e2fa9d83472857c4129`](https://github.com/loopx-project/loopx/commit/241c991794c37627d1bf9e2fa9d83472857c4129)；相关现状代码已与 `701795db237a35b23266588abad6f21857704ccd` 比较，未发生变化。
-- **Related contracts:** [设计讨论 #8450](https://github.com/loopx-project/loopx/issues/8450)、[#4391 / T02 / M1-B](https://github.com/loopx-project/loopx/issues/4391)、[Controller/Executor 契约][lx-controller]、[T02 研究计划][lx-frontier]、[extension 契约][lx-extensions]。
+- **Related contracts:** [设计讨论 #8450（已关闭）](https://github.com/loopx-project/loopx/issues/8450)、[#9852 P1-1 架构收敛](https://github.com/loopx-project/loopx/issues/9852)、[#4391 / T02 / M1-B](https://github.com/loopx-project/loopx/issues/4391)、[Controller/Executor 契约][lx-controller]、[T02 研究计划][lx-frontier]、[extension 契约][lx-extensions]。
 - **Language mirror:** [English（语义镜像）](history-working-set-context-policy-v0.md)
 - **Design reference:** [`ranxianglei/billion-context@4be21b08ed3da8b69d1800a10a9c0b9c5a707f71`](https://github.com/ranxianglei/billion-context/tree/4be21b08ed3da8b69d1800a10a9c0b9c5a707f71)。明确借鉴其 pipeline、稳定原文引用、统一范围判定、分层 coverage 与成本计量；不主张已集成该项目或复制其全部实现。
 
@@ -18,7 +18,7 @@
 - 附录为非规范性的研究边界、决定记录与证据索引。未来有日期的执行记录按 [ledger 规范](ledger/README.md) 单独维护，不追加到规范性计划中。
 - 英文版与中文版保持语义同步；接口示意、逻辑字段和状态描述不是已发布 API。
 
-Header 中的 Accepted 在本 RFC PR 合并时生效。合并前仍是待评审提案；合并接受的是可认领的有界设计基础。**设计接受与交付成熟度分别记录：本 RFC 的 Delivery maturity 为 Proposal，未交付运行时功能，也不改变默认值。** 实现、现场资格、产品推广和模型实验分别需要对应证据与授权。本文不关闭 [#8450](https://github.com/loopx-project/loopx/issues/8450)、[#4391](https://github.com/loopx-project/loopx/issues/4391)、C1/C2 验收或任何现有 RFC。[RFC 维护规范][lx-rfc]
+Header 中的 Accepted 在本 RFC PR 合并时生效。合并前仍是待评审提案；合并接受的是可认领的有界设计基础。**设计接受与交付成熟度分别记录：虽然显式启用（`default-off`）的确定性回执门控切片已合入 `main`（见 [RFC 索引](README.md)），默认行为未改变，且 LLM 摘要器、外部插件端口与多层摘要仍未实现并暂缓。** 实现、现场资格、产品推广和模型实验分别需要对应证据与授权。设计讨论 [#8450](https://github.com/loopx-project/loopx/issues/8450) 已关闭；后续收敛与验收统一归口至 [#9852](https://github.com/loopx-project/loopx/issues/9852)（P1-1 Track E）与 [#4391](https://github.com/loopx-project/loopx/issues/4391)。[RFC 维护规范][lx-rfc]
 
 ## 1. 决策摘要
 
@@ -140,7 +140,7 @@ D/E 为拟新增能力，不在每轮同步视图构建时临时执行模型调�
 
 #### 向下 Harness 协同设计：受回执门控的采样栈原语（`KeepRaw` / `FoldToReceipt` / `EpochReset`）
 
-为消除回合中动态改写工作集对前缀 KV-cache 的破坏，同时确保历史视图晋升具备可核验性，共享 TypeScript 投影 owner（`progressive_context.ts` + `context_delivery.ts` + `turn_envelope.ts`）通过**三类受回执门控的采样栈原语**将向下 harness 协同设计形式化（仍属 `Proposal` 成熟度且默认关闭）：
+为消除回合中动态改写工作集对前缀 KV-cache 的破坏，同时确保历史视图晋升具备可核验性，共享 TypeScript 投影 owner（`progressive_context.ts` + `context_delivery.ts` + `turn_envelope.ts`）通过**三类受回执门控的采样栈原语**将向下 harness 协同设计形式化（显式启用的 `default-off` 确定性切片已合入 `main`，完整默认晋升与异步摘要提供方仍暂缓）：
 
 | 原语 | 合法前置条件 | 前缀与 KV-cache 效应 | 工作集与权威边界 |
 | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ D/E 为拟新增能力，不在每轮同步视图构建时临时执行模型调�
 
 #### 原子化折叠与预取：Stage-then-Swap `next_command` 装载
 
-纯回收或纯文字性作用域切换（对照 [Spine][SP1] 与 [SpineCodex][SP2] 的 `Next(μ, d)`）会让模型在唤醒时“空手接棒”——不仅要多消耗一轮模型往返去发出下一条读取或探针指令，若文字摘要压丢了精确谓词、行号或失败细节，还会引发过早压缩后的返工重读。为受回执门控的上下文回收扩展可选的 `next_command`（或类型化的 `context-read --select` 列表），即可把“弹栈折叠”与“稠密状态预取”合成为一次原子的 **Stage-then-Swap** 状态迁移（仍保持 `Proposal` 成熟度且默认关闭）：
+纯回收或纯文字性作用域切换（对照 [Spine][SP1] 与 [SpineCodex][SP2] 的 `Next(μ, d)`）会让模型在唤醒时“空手接棒”——不仅要多消耗一轮模型往返去发出下一条读取或探针指令，若文字摘要压丢了精确谓词、行号或失败细节，还会引发过早压缩后的返工重读。**Stage-then-Swap** 通用提案为受回执门控的上下文回收增加可选的 `next_command`（或类型化的 `context-read --select` 列表）。下述两种载体中，Turn 边界的 `EpochReset` 预取已在 [#9213](https://github.com/loopx-project/loopx/pull/9213) 合入，默认关闭。连续尾部的 `FoldAndPrefetch` 仍是提案。通用契约的状态迁移如下。
 
 $$
 Q \mathbin{\Vert} B_{\text{old}} \;\xrightarrow{\;\text{reclaim}(\mu,\; \text{next\_cmd})\;}\; Q \mathbin{\Vert} \mu \mathbin{\Vert} \text{Obs}(\text{next\_cmd})
@@ -162,8 +162,8 @@ $$
 
 1. **Stage-then-Swap 原子交换（先执行后回收）：** 必须在显式的 `timeout_ms` 与 `max_output_bytes` 上限下先执行 `next_command`。仅当命令在预算内成功退出**且**满足净 token 收益门控 $\text{Tokens}(B_{\text{old}}) - \text{Tokens}(\mu + \text{Obs}(\text{next\_cmd})) \ge \Delta_{\min}$（若涉及前缀重定基，还须跨过冷 prefill 回本阈值）时，才提交历史回收。若命令失败、超时、输出超限或净收益为负，则原子回退为 `KeepRaw`，完整保留 $B_{\text{old}}$ 仅在尾部追加有界错误观测。
 2. **前缀 KV-cache 局部性（两类与宿主对齐的承载形式）：** 严禁跨历史中段随机抽删工具调用，避免从最早被删位置起击穿下游 KV-cache。本规范支持两类承载形态：
-   - *可控采样栈宿主的连续尾部 `FoldAndPrefetch`（如 `DSH` / `Pi` / 自管 Agent Loop）：* 弹出 `[since_anchor..now]` 区间内的连续探索后缀，同时保持父前缀 $Q$ 字节级恒定（**100% 前缀 KV-cache 命中保持**），只对 $\mu + \text{Obs}(\text{next\_cmd})$ 做增量 prefill。
-   - *不透明外部 CLI 宿主的 `EpochReset` 预取（如 `codex-cli` / Claude Code）：* 由 `turn_driver` 在 Turn 收尾或 `EpochReset` 边界按契约先执行有界的 `prefetch_command` / `context-read --select` 列表，通过门控后把已装载的观测直接注入 `epoch + 1` 的初始 prompt，省掉冷启动后的首轮空读。
+   - *可控采样栈宿主拟采用的连续尾部 `FoldAndPrefetch`（如 `DSH` / `Pi` / 自管 Agent Loop）：* 弹出 `[since_anchor..now]` 区间内的连续探索后缀，同时保持父前缀 $Q$ 字节级恒定（**100% 前缀 KV-cache 命中保持**），只对 $\mu + \text{Obs}(\text{next\_cmd})$ 做增量 prefill。
+   - *不透明外部 CLI 宿主已实现、默认关闭的 `EpochReset` 预取（如 `codex-cli` / Claude Code）：* 启用后，`turn_driver` 在 Turn 边界执行有界的只读 `prefetch_command`，将通过校验的观测记录下来供下一个 epoch 使用。重放时直接复用该记录。
 3. **调用主体权限、副作用边界与重放幂等性（§2.4、§5.3、A7）：** `next_command` 只能由 Agent 显式发起或随 Turn 收尾请求提交——严禁被动的 `HistoryViewPolicy` 插件自行注入命令；其执行须接受与普通工具调用同等的沙箱、租约与权限检查，且默认限定为幂等的只读读取或工作区探针操作（禁止状态写入、`git push` 或配额扣费等副作用）。执行得到的 `Obs(next_command)` 须不可变地固化写入 `decision_capture` / Turn journal，崩溃恢复或重放（`A7`）时直接回填已保存输出**而不二次执行命令**，并严格维持 `tool` 观测信任层级（绝不提权为 `system` 指令）。
 4. **推理项与工具配对完整性：** 严守 OpenAI `reasoning` item 及 Anthropic `thinking` + `tool_use`/`tool_result` 的成对合法性约束；回收时须将闭合后缀 `[since_anchor..reclaim_call]` 整体规约为单组结构合法的调用/结果记录，严禁删空半边配对或把新输出嫁接到旧调用 ID 上，同时将原始 $B_{\text{old}}$ 以 `source_ref` + `sha256` 落盘保留以便按需精确回读（`A2`）。
 5. **受回执背书的防“粉饰太平”头：** Runtime 必须由控制面确定性地从 $B_{\text{old}}$ 提取客观硬事实（例如末次验证退出码、未消解失败/门禁计数及精确 `source_ref` 指针）并置入 $\mu$ 的头部，防止模型借由挑选成功的 `next_command` 掩盖既有失败验证或代理指标反转事实。
@@ -402,7 +402,7 @@ M1 不加入 LLM 摘要、外部 plugin loader、通用层级 store；M2 的首�
 | D7 | 非劣界限与收益门槛：质量优先、完整成本计入；预先固定，不根据结果反改 | T02 / benchmark / context owners | 合法任务、对照、样本和完整预算；任何模型试验前 |
 | D8 | 预取命令准入范围：推荐优先开放 `quota context-read --select` 指针读取与沙箱只读工作区探针，后续再评估通用只读 shell 命令 | Turn / 沙箱 / context owners | 沙箱强约束、`decision_capture` 重放一致性与 Stage-then-Swap 净收益门控；在任何 `FoldAndPrefetch` 运行时切片之前 |
 
-这些推荐不因 RFC 合并而自动成为已批准的实施选择；不指派资源、承诺发布时间或启动实验。相关讨论继续关联 [#8450](https://github.com/loopx-project/loopx/issues/8450) 与 [#4391](https://github.com/loopx-project/loopx/issues/4391)；明确决定及其影响的规范章节记录在附录 B 所述的决定记录中。
+这些推荐不因 RFC 合并而自动成为已批准的实施选择；不指派资源、承诺发布时间或启动实验。原始设计讨论 [#8450](https://github.com/loopx-project/loopx/issues/8450) 已关闭，后续收敛讨论统一关联 [#9852](https://github.com/loopx-project/loopx/issues/9852) 与 [#4391](https://github.com/loopx-project/loopx/issues/4391)；明确决定及其影响的规范章节记录在附录 B 所述的决定记录中。
 
 ## 附录 A：研究与验证边界（非规范性）
 
@@ -410,10 +410,10 @@ M1 不加入 LLM 摘要、外部 plugin loader、通用层级 store；M2 的首�
 - **已完成的静态工作：** 固定版本关键源码、RFC 规范及关联 Issue/PR 读取；上游设计到现有 owner 的映射。
 - **基线比较：** 相对前次研究的 `cffb53fe`，已审阅的 `241c991` 仅增加 native chat metadata recovery 相关 3 文件变化，不影响本文列出的核心接入点。相关现状代码在文档基线 `701795db237a35b23266588abad6f21857704ccd` 仍未变化。文档 PR 的后续基线更新不自动扩大这项审阅声明。
 - **已修正的状态判断：** [#7430](https://github.com/loopx-project/loopx/pull/7430) 的 `merged=true` 不能忽略 [#8265](https://github.com/loopx-project/loopx/pull/8265) 的回退；在本次审阅时，[#8266](https://github.com/loopx-project/loopx/pull/8266)/#8378 均未当作 main 已交付。
-- **未执行：** 本 RFC 的代码实现、源码/安装测试、模型实验、付费摘要调用、UI 验证、部署或默认切换。静态来源不能替代 A1–A13 的实现证据。
-- **工作归属：** [#8450](https://github.com/loopx-project/loopx/issues/8450) 是本设计的讨论与实施跟踪入口；本 RFC 仍是 [#4391](https://github.com/loopx-project/loopx/issues/4391) T02 的有界子方案。
+- **未执行（2026-11-09 审阅基线及当前 M2–M4 仍暂缓部分）：** 异步 LLM `HistorySummaryProvider`、M3 插件端口、M4 多层摘要、付费摘要模型实验、UI 验证、部署与默认开启切换。静态来源不能替代 A1–A13 的实现证据。
+- **工作归属：** 原始设计讨论 [#8450](https://github.com/loopx-project/loopx/issues/8450) 在显式启用（`default-off`）的确定性回执门控切片（`#9213`、`#9503`、`#9864`、`#9947`、`#10140`、`#10210`）合入 `main` 后已关闭；后续收敛与验收统一归口至 [#9852](https://github.com/loopx-project/loopx/issues/9852)（P1-1 Track E）与 [#4391](https://github.com/loopx-project/loopx/issues/4391) T02。
 
-尚无本 RFC 的实现或实验执行记录。首次有实际交付证据时，再按 [ledger 规范](ledger/README.md) 创建 `ledger/history-working-set-context-policy-v0/` 下的日期记录及中文镜像；这里仅维护指针。
+当前已落地与暂缓边界见 [RFC 索引](README.md) 的 `Delivery on main` 条目（异步 LLM `HistorySummaryProvider`、M3 插件端口与 M4 多层摘要尚未实现且暂缓）。后续补充完整验收或基准执行记录时，再按 [ledger 规范](ledger/README.md) 创建 `ledger/history-working-set-context-policy-v0/` 下的日期记录及中文镜像；这里仅维护指针。
 
 ## 附录 B：决定记录（非规范性）
 

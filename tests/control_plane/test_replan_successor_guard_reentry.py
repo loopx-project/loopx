@@ -149,6 +149,59 @@ def test_linked_replan_successor_uses_the_original_turn(tmp_path, monkeypatch, p
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_original_vision_review_accepts_bound_successor_after_frontier_changes(
+    tmp_path, monkeypatch, provider,
+):
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, later_vision=True, future_monitor=False)
+    original = _guard(call)
+    assert original["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+    identity = original["heartbeat_receipt"]["settlement_identity"]
+    obligation = identity["replan_obligation_id"]
+    command = (
+        "todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+        "--text", "Independently verify the artifact", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--target-key", "verification-artifact",
+        "--operation-id", "vision-source-successor",
+    )
+    call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+         "--text", "Advance another available source", "--task-class", "advancement_task",
+         "--action-kind", "validate", "--target-key", "another-source")
+    binding = ("--replan-obligation-id", obligation)
+    denied = call(*command, *binding, expected_code=1)
+    assert "no open replan obligation" in denied["error"]
+    for attempted in (
+        (*binding, "--turn-instance-id", "different-turn"),
+        ("--replan-obligation-id", "replan-2222222222222222", "--turn-instance-id", TURN),
+        (*binding, "--turn-instance-id", TURN, "--claimed-by", "different-agent"),
+    ):
+        denied = call(*command, *attempted, expected_code=1)
+        assert "no open replan obligation" in denied["error"]
+
+    deferred = (
+        *command, *binding, "--turn-instance-id", TURN, "--status", "deferred",
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+    )
+    pending = (
+        *command, *binding, "--turn-instance-id", TURN,
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+    )
+    for args in (deferred, (*deferred, "--dry-run"), pending):
+        rejected = call(*args, expected_code=1)
+        assert "must be runnable before creation" in rejected["error"]
+        assert rejected.get("replan_transition") is None
+    # Use the same operation id after denial to prove no non-runnable Todo
+    # was committed and no transition was recorded for either attempt.
+    accepted = call(*command, *binding, "--turn-instance-id", TURN,
+                    "--resume-when", "resume_at:2000-01-01T00:00:00Z")
+    assert accepted["settlement_identity"] == identity
+    assert accepted["replan_transition"]["outcome"] == "new_runnable_successor"
+    denied = call(*command, *binding, "--turn-instance-id", TURN, expected_code=1)
+    assert "no open replan obligation" in denied["error"]
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
+    assert saved["todo"]["replan_obligation_id"] == obligation
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_projected_successor_closeout_guard_executes_original_turn(tmp_path, monkeypatch, provider):
     from loopx.command_invocation import loopx_cli_route
     from loopx.control_plane.scheduler.execution_context import scheduler_execution_context_for_runtime_profile

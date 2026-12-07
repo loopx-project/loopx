@@ -43,7 +43,7 @@ CODEX_APP_SERVER_HOST_CAPABILITIES: HostHarnessCapabilities = (
             integration_tier="orchestrated_app",
             adapter_module="loopx.control_plane.turn_driver.codex_operation_host",
             supported_capabilities=(
-                "session_fork", "managed_thread_resume", "session_identity_binding",
+                "session_fork", "managed_thread_resume", "session_identity_binding", "local_file_pointer_read",
             ),
             hook_events=(),
             requires_utf8_stdio=True,

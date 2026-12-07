@@ -46,18 +46,18 @@
   --voice-cloud: #ffffff;
   --voice-bg: color-mix(in srgb, #4775df 9%, var(--surface));
   --voice-fg: color-mix(in srgb, #3158aa 72%, var(--text));
-  --bg: #f8f6f1;
-  --sidebar: #f1efe9;
+  --bg: #ffffff;
+  --sidebar: #f5f4f7;
   --surface: #ffffff;
-  --surface-2: #fbfaf7;
-  --text: #1f1e1c;
-  --muted: #827f77;
-  --faint: #a9a69e;
-  --border: #e5e2da;
-  --border-strong: #d6d2c8;
-  --hover: rgba(31, 30, 28, 0.045);
-  --active: rgba(31, 30, 28, 0.08);
-  --accent: #1f1e1c;
+  --surface-2: #f9f9fb;
+  --text: #18181b;
+  --muted: #6e6e78;
+  --faint: #9898a3;
+  --border: #eae9ef;
+  --border-strong: #dcdbe3;
+  --hover: rgba(24, 24, 27, 0.04);
+  --active: #e7e6eb;
+  --accent: #18181b;
   --accent-fg: #ffffff;
   /* The accent taken down a notch, for a large filled control that should not be the darkest thing on the page. Follows the theme. */
   --accent-soft: color-mix(in srgb, var(--accent) 66%, var(--bg));
@@ -74,12 +74,12 @@
   --usage-output: #eb6834;
   --usage-cache-write: #6250d6;
   --usage-cache-read: #1baf7a;
-  --user-bg: #eceae4;
+  --user-bg: #f1f1f4;
   --positive-bg: #e6f3eb;
   --lightbox: rgba(18, 17, 16, 0.9);
   /* What a drawing with no background of its own is shown on. White in every theme: that is what it was drawn for. */
   --picture-bg: #ffffff;
-  --code-bg: #efede7;
+  --code-bg: #f9f9fb;
   /* Syntax colours for the file viewer and code in answers. Mixed with the text colour, so every palette keeps its own tone. */
   --syn-keyword: color-mix(in srgb, #a4387a 82%, var(--text));
   --syn-string: color-mix(in srgb, #a3342b 85%, var(--text));
@@ -121,6 +121,22 @@
     'Microsoft YaHei', sans-serif;
   --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: light;
+}
+
+[data-palette='paper'] {
+  --bg: #f8f6f1;
+  --sidebar: #f1efe9;
+  --surface-2: #fbfaf7;
+  --text: #1f1e1c;
+  --muted: #827f77;
+  --faint: #a9a69e;
+  --border: #e5e2da;
+  --border-strong: #d6d2c8;
+  --hover: rgba(31, 30, 28, 0.045);
+  --active: rgba(31, 30, 28, 0.08);
+  --accent: #1f1e1c;
+  --user-bg: #eceae4;
+  --code-bg: #efede7;
 }
 
 /* English set in a CJK face gets its full-width quotes and punctuation: Latin faces come first, CJK only for what they lack. */
@@ -262,7 +278,7 @@
 }
 
 /*
- * Palettes. "paper" above is the default and spells every token out. Each of the others names six
+ * Palettes. :root defaults to neutral light tokens; "paper" keeps its warm tones above. Each of the others names six
  * colours for light and six for dark (page, sidebar, text, quiet text, accent, what is written on
  * the accent) and the rest is mixed from those further down. Status colours, scrims and shadows
  * stay the theme's own. The names shown for these are in src/appearance.ts.
@@ -1719,23 +1735,27 @@ html.list-open body {
 /* A link to a file on the agent's host: a click opens the picture or copies the path, it goes nowhere.
    A link to another thread of this hub is the same kind of non-address: a click opens the thread. */
 .markdown a.file-link,
-.markdown a.thread-link {
+.markdown a.thread-link,
+.markdown a.entity-link {
   position: relative;
   cursor: pointer;
 }
 
+.markdown a.entity-link code,
 .markdown a.file-link code {
   color: inherit;
   background: var(--wb-link-code-bg, rgba(37, 99, 235, 0.07));
   transition: background 0.14s ease;
 }
 
+.markdown a.entity-link:hover code,
 .markdown a.file-link:hover code {
   background: var(--wb-link-code-bg-hover, rgba(37, 99, 235, 0.12));
 }
 
 .markdown a.file-link:focus-visible,
 .markdown a.thread-link:focus-visible,
+.markdown a.entity-link:focus-visible,
 .bubble a.file-link:focus-visible {
   outline: 2px solid var(--wb-link, #2563eb);
   outline-offset: 2px;
@@ -1958,7 +1978,7 @@ html.list-open body {
   top: 70px;
   bottom: 120px;
   pointer-events: none;
-  left: clamp(6px, calc(50% - var(--content-w) / 2 - 44px), 44px);
+  left: clamp(6px, calc(50% - var(--column-shift, 0px) - var(--content-w) / 2 - 44px), 44px);
   width: 34px;
   z-index: 5;
 }
@@ -3916,6 +3936,33 @@ a.pop-item {
   width: 100%;
   border: 0;
   background: #fff;
+}
+
+.preview-source {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg);
+}
+
+.preview-source-code {
+  margin: 0;
+  padding: 14px 16px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre;
+  tab-size: 2;
+}
+
+.preview-mode-seg {
+  margin-right: 4px;
+}
+
+.files-html-preview {
+  height: 100%;
+  min-height: 320px;
 }
 
 .preview-loading {
@@ -6435,6 +6482,7 @@ div.file-card:hover { background: var(--surface); }
 
 /* Where the picture rests: everything above the bar. Zoomed in, it spills over and is cut at the screen's edge. */
 .lightbox-stage {
+  position: relative;
   flex: 1;
   display: grid;
   place-items: center;
@@ -6443,6 +6491,140 @@ div.file-card:hover { background: var(--surface); }
   min-height: 0;
   /* The picture must not push the stage wider or taller than the room it has. */
   contain: size;
+}
+
+.lightbox-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  max-width: min(640px, calc(100vw - 112px));
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f3f2ee;
+  font-size: 12.5px;
+  line-height: 1.3;
+  flex-shrink: 0;
+  cursor: default;
+}
+
+.lightbox-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.lightbox-counter {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 40px;
+  height: 40px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 50%;
+  background: rgba(24, 23, 21, 0.68);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s, opacity 0.14s;
+}
+
+.lightbox-nav:hover:not(:disabled) {
+  background: rgba(24, 23, 21, 0.9);
+}
+
+.lightbox-nav:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.lightbox-nav.is-prev {
+  left: 8px;
+}
+
+.lightbox-nav.is-prev svg {
+  transform: rotate(180deg);
+}
+
+.lightbox-nav.is-next {
+  right: 8px;
+}
+
+.lightbox-filmstrip {
+  display: flex;
+  align-items: center;
+  justify-content: safe center;
+  gap: 6px;
+  max-width: min(720px, 100%);
+  padding: 2px 4px;
+  overflow-x: auto;
+  flex-shrink: 0;
+  scrollbar-width: none;
+  cursor: default;
+}
+
+.lightbox-filmstrip::-webkit-scrollbar {
+  display: none;
+}
+
+.lightbox-film-item {
+  flex: none;
+  width: 56px;
+  height: 38px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  opacity: 0.55;
+  cursor: pointer;
+  transition: opacity 0.14s, border-color 0.14s;
+}
+
+.lightbox-film-item:hover {
+  opacity: 0.88;
+}
+
+.lightbox-film-item.is-active {
+  opacity: 1;
+  border-color: #ffffff;
+}
+
+.lightbox-film-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 4px;
+  display: block;
+}
+
+@media (max-width: 640px) {
+  .lightbox-nav {
+    width: 34px;
+    height: 34px;
+  }
+  .lightbox-nav.is-prev {
+    left: 2px;
+  }
+  .lightbox-nav.is-next {
+    right: 2px;
+  }
 }
 
 /* Its size comes from the script, which knows the picture's shape and the room there is. */
@@ -7171,21 +7353,17 @@ div.file-card:hover { background: var(--surface); }
   }
 
   /* Centred in the window, the column still has to clear the standing panel: half the column,
-     plus the panel's 340px and its 20px inset and a 12px gap, less the paper's 8px band. The
-     result is at most 142px at the narrowest window that offers the dock, so no cap is needed. */
+     plus the panel's 340px and its 20px inset and a 12px gap, less the paper's 8px band,
+     capped at (364 - 24) / 2 = 170px so narrower windows keep a consistent 364px clearance. */
   .app.sidebar-hidden .main.lean.overview-room {
-    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 364px - var(--main-w, 0px) / 2));
+    --column-shift: clamp(0px, calc(var(--content-w, 780px) / 2 + 364px - var(--main-w, 0px) / 2), 170px);
   }
 
   /* The overview stands 12px off the window's right edge and is 340px wide, so the column needs
-     364px of blank to its right. Where the lean does not free that much, the column moves further
-     left — up to the 174px (348px of padding) that leaves 12px between text and panel even when
-     the window is only just wide enough to offer the panel at all. The constant is the window
-     width whose natural centring leaves exactly 364px; above it the panel clears the column
-     without help. On a wide window the lean is the larger of the two, and must not be lost: the
-     panel asks for a shift, it does not replace the lean. */
+     364px of blank to its right. Deriving the shift from --content-w ensures clearance stays
+     exact at any desktop column width while capping at 170px once the column narrows to fit. */
   .main.lean.overview-room {
-    --column-shift: max(var(--lean-shift), clamp(0px, calc((1500px - var(--main-w, 0px)) / 2), 174px));
+    --column-shift: max(var(--lean-shift), clamp(0px, calc(var(--content-w, 780px) / 2 + 364px - var(--main-w, 0px) / 2), 170px));
     /* All the freed room goes to the panel; code and tables must not grow under it. */
     --column-extra: 0px;
   }
@@ -7571,13 +7749,123 @@ div.file-card:hover { background: var(--surface); }
 .plan-panel .plan-list { margin: 0; padding-block: 0; border-left: 0; gap: 8px; }
 .plan-panel .plan-entry { font-size: 14px; }
 
-/* ---------- Images an answer points at ---------- */
+/* ---------- Images an answer or work fold points at ---------- */
 
 .file-images {
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.file-images.is-single {
+  flex-direction: row;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 12px;
+  gap: 10px;
+}
+
+.file-images.is-fold {
+  margin-top: 6px;
+  margin-bottom: 4px;
+}
+
+/* Fold multi-image horizontal strip wrapper: positions floating edge cues outside the masked scroller. */
+.file-images.is-strip.is-fold {
+  position: relative;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.file-images-track {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overflow-anchor: none;
+  overscroll-behavior-x: contain;
+  padding: 2px 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.file-images-track::-webkit-scrollbar {
+  display: none;
+}
+
+/* Restrained frosted-glass edge affordance controls on the fold strip; shown only when that edge overflows. */
+.file-images-edge-btn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  min-width: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--border-strong, var(--border)) 72%, transparent);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
+  transition: background-color 0.14s, border-color 0.14s, opacity 0.14s;
+}
+
+.file-images-edge-btn.is-next {
+  right: 4px;
+  padding: 0 9px;
+}
+
+.file-images-edge-btn.is-next.is-icon-only {
+  width: 26px;
+  padding: 0;
+}
+
+.file-images-edge-btn.is-prev {
+  left: 4px;
+  width: 26px;
+}
+
+.file-images-edge-btn:hover {
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  border-color: var(--border-strong, var(--border));
+}
+
+.file-images-edge-btn:focus-visible {
+  outline: 2px solid var(--wb-link, var(--accent));
+  outline-offset: 1px;
+}
+
+:root[data-theme='dark'] .file-images-edge-btn,
+[data-theme='dark'] .file-images-edge-btn {
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.36);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .file-images-edge-btn {
+    background: color-mix(in srgb, var(--surface) 82%, transparent);
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.36);
+  }
 }
 
 .file-images:empty {
@@ -7593,7 +7881,7 @@ div.file-card:hover { background: var(--surface); }
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-width: min(420px, 100%);
+  max-width: min(360px, 100%);
   margin: 0;
 }
 
@@ -7601,7 +7889,7 @@ div.file-card:hover { background: var(--surface); }
   display: block;
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: 12px;
   background: var(--surface);
   overflow: hidden;
   cursor: zoom-in;
@@ -7610,8 +7898,141 @@ div.file-card:hover { background: var(--surface); }
 .file-image img {
   display: block;
   max-width: 100%;
-  max-height: 320px;
+  max-height: 260px;
   object-fit: contain;
+}
+
+@media (max-width: 640px) {
+  .file-image {
+    max-width: 100%;
+  }
+  .file-image img {
+    max-height: 210px;
+  }
+}
+
+/* Fold horizontal thumbnail tiles: height controlled by component (64px multi, 88px single). */
+.file-image-tile {
+  flex: none;
+  margin: 0;
+}
+
+.file-image-tile-btn {
+  display: block;
+  width: 85px;
+  height: 64px;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2, var(--surface));
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: border-color 0.14s;
+}
+
+.file-image-tile-btn:hover {
+  border-color: var(--wb-link, var(--accent));
+}
+
+.file-image-tile-btn:focus-visible {
+  outline: 2px solid var(--wb-link, var(--accent));
+  outline-offset: 1px;
+}
+
+.file-image-tile-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.18s ease;
+}
+
+.file-image-tile-btn:hover img {
+  transform: scale(1.04);
+}
+
+/* Answer multi-image compact square grid (2-col, 3-col, 2x2 for 4, 3x2 max 6 with +N on cell 6). */
+.file-images-grid {
+  --file-grid-max-w: 440px;
+  --file-grid-gap: 6px;
+  display: grid;
+  gap: var(--file-grid-gap);
+  width: min(100%, var(--file-grid-max-w));
+  max-width: 100%;
+}
+
+.file-images-grid.is-cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.file-images-grid.is-cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* 4 images form a compact 2x2 whose squares match the 3-column tile scale. */
+.file-images-grid.is-four {
+  width: calc((min(100%, var(--file-grid-max-w)) - 2 * var(--file-grid-gap)) * 2 / 3 + var(--file-grid-gap));
+}
+
+.file-image-grid-tile {
+  margin: 0;
+  min-width: 0;
+}
+
+.file-image-grid-btn {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2, var(--surface));
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: border-color 0.14s;
+}
+
+.file-image-grid-btn:hover {
+  border-color: var(--wb-link, var(--accent));
+}
+
+.file-image-grid-btn:focus-visible {
+  outline: 2px solid var(--wb-link, var(--accent));
+  outline-offset: 1px;
+}
+
+.file-image-grid-btn img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform 0.18s ease;
+}
+
+.file-image-grid-btn:hover img {
+  transform: scale(1.04);
+}
+
+.file-image-grid-more {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.48);
+  color: #ffffff;
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  pointer-events: none;
+  transition: background-color 0.14s;
+}
+
+.file-image-grid-btn:hover .file-image-grid-more {
+  background: rgba(0, 0, 0, 0.56);
 }
 
 /* Reserve placeholder height before images resolve; final delta is anchored by reading position. */
@@ -7651,6 +8072,8 @@ div.file-card:hover { background: var(--surface); }
 
 /* An SVG often has no background and dark lines: unreadable on a dark page or the dark of the full-size view. */
 .file-image img[src^='data:image/svg+xml'],
+.file-image-tile-btn img[src^='data:image/svg+xml'],
+.file-image-grid-btn img[src^='data:image/svg+xml'],
 .lightbox img[src^='data:image/svg+xml'] {
   background: var(--picture-bg);
 }
@@ -13540,15 +13963,15 @@ button.trace-step-head:hover { background: var(--hover); }
 .topbar-desk .chat-strip { width: auto; margin: 0; padding: 0; justify-content: flex-end; min-width: 0; overflow: hidden; }
 .topbar-desk .chat-entries { flex: none; }
 .topbar-desk .chat-entry { min-height: 32px; }
-.chat-strip { flex: none; display: flex; align-items: center; justify-content: center; gap: 2px; width: min(760px, 100%); margin: 0 auto; padding: 2px 8px; color: var(--muted); font-size: 12px; }
+.chat-strip { flex: none; display: flex; align-items: center; justify-content: center; gap: 2px; width: min(var(--content-w), 100%); margin: 0 auto; padding: 2px 8px; color: var(--muted); font-size: 12px; }
 .chat-strip button { flex: none; display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; border: 0; border-radius: var(--radius-pill); background: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .chat-strip button:hover { background: var(--hover); color: var(--text); }
 .chat-strip .warn { color: var(--warn); }
 
 /* The conversation: a readable column on its own scroll, the composer under it. */
-.chat-flow { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; width: min(760px, 100%); margin: 0 auto; padding: 10px 16px 8px; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.chat-flow { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; width: min(var(--content-w), 100%); margin: 0 auto; padding: 10px 16px 8px; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 .chat-error { margin: 8px 8px 4px; color: var(--warn); font-size: 12.5px; }
-.chat-composer { flex: none; width: min(760px, 100%); margin: 0 auto; padding: 6px 16px calc(12px + var(--safe-bottom)); }
+.chat-composer { flex: none; width: min(var(--content-w), 100%); margin: 0 auto; padding: 6px 16px calc(12px + var(--safe-bottom)); }
 .chat-composer .composer { width: auto; max-width: none; padding: 0; }
 
 /* Nothing said yet: her hello and three ways to begin. */
@@ -13565,7 +13988,7 @@ button.trace-step-head:hover { background: var(--hover); }
    one row open at a time, so the talk keeps the screen. */
 .chat-earlier { display: block; margin: 10px auto 4px; padding: 4px 12px; border: 0; border-radius: var(--radius-pill); background: none; color: var(--muted); font-size: 12px; }
 .chat-earlier:hover { background: var(--hover); color: var(--text); }
-.chat-asks { flex: none; display: flex; flex-direction: column; gap: 6px; width: min(760px, 100%); margin: 0 auto; padding: 4px 16px 0; }
+.chat-asks { flex: none; display: flex; flex-direction: column; gap: 6px; width: min(var(--content-w), 100%); margin: 0 auto; padding: 4px 16px 0; }
 .chat-asks:empty { display: none; }
 .chat-tray { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-card); overflow: hidden; }
 .chat-tray-head { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 38px; padding: 0 12px; border: 0; background: none; color: var(--text); font-size: 12.5px; text-align: left; }
@@ -15518,8 +15941,16 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   pointer-events: none;
   padding: 0 16px calc(12px + var(--safe-bottom));
 }
+.steward-composer-slot::before {
+  content: '';
+  position: absolute;
+  inset: -40px 0 0;
+  background: linear-gradient(transparent, var(--bg) 40px);
+  pointer-events: none;
+}
 .steward-composer-inner {
   position: relative;
+  z-index: 1;
   width: min(var(--content-w), 100%);
   margin: 0 auto;
   pointer-events: none;
@@ -15536,10 +15967,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 }
 /* Pending Goals float as a quiet frosted thumb chip above the steward composer until tapped. */
 .steward-asks {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 100%;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -15547,30 +15974,35 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   pointer-events: none;
 }
 .steward-asks > * { pointer-events: auto; }
-.steward-ask-orb-row { display: flex; justify-content: flex-end; pointer-events: none; }
-.steward-ask-orb {
+.steward-dock-strip { position: relative; min-width: 0; background: var(--bg); }
+.steward-dock-strip::before, .steward-dock-strip::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 20px;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+}
+.steward-dock-strip::before { left: 0; background: linear-gradient(to right, var(--bg), transparent); }
+.steward-dock-strip::after { right: 0; background: linear-gradient(to left, var(--bg), transparent); }
+.steward-dock-strip.has-left::before, .steward-dock-strip.has-right::after { opacity: 1; }
+.steward-ask-orb-row {
+  justify-content: flex-start;
+  padding: 4px 2px;
   pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 0 12px 0 10px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  color: var(--text);
-  font-size: 12px;
-  font-weight: 540;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
+  overscroll-behavior-x: contain;
+  scroll-behavior: smooth;
+  scroll-padding-inline: 20px;
 }
-.steward-ask-orb svg { flex: none; color: var(--muted); }
-.steward-ask-dot { width: 5px; height: 5px; border-radius: var(--radius-pill); background: var(--warn); flex: none; }
-.steward-tray {
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-}
+.steward-ask-orb { pointer-events: auto; }
+.steward-tray.main-dock-tray { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); overflow: hidden; }
+.steward-tray .main-dock-tray-title { font-size: 14px; }
+.steward-tray .main-dock-tray-title .main-dock-count { margin-left: 6px; color: var(--muted); }
+.steward-tray .main-dock-close { width: 36px; height: 36px; border-radius: var(--radius-sm); }
+.steward-tray-body { max-height: min(52dvh, 420px); overflow-y: auto; overscroll-behavior: contain; }
 .steward-tray-list {
-  max-height: min(46vh, 360px);
   margin: 0;
   padding: 0;
   overflow-y: auto;
@@ -15582,10 +16014,10 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: 4px;
   width: 100%;
-  min-height: 40px;
-  padding: 9px 13px;
+  min-height: 52px;
+  padding: 12px 14px;
   border: 0;
   background: none;
   color: var(--text);
@@ -15595,8 +16027,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .steward-tray-row:hover { background: var(--hover); }
 .steward-tray-title {
   max-width: 100%;
-  font-size: 12.5px;
-  font-weight: 560;
+  font-size: 14px;
+  font-weight: 500;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -15663,7 +16095,9 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   .overview-goal-actions .overview-more,
   .overview-goal-actions .goal-lifecycle { min-height: 32px; }
   .steward-composer-slot { padding: 0 12px calc(8px + var(--safe-bottom)); }
-  .steward-ask-orb { min-height: 36px; }
+  .steward-ask-orb { min-height: 40px; }
+  .steward-tray .main-dock-close { width: 44px; height: 44px; }
+  .steward-mention-btn { min-height: 36px; }
   .steward-tray-row, .steward-tray-more { min-height: 42px; }
 }
 
@@ -15735,7 +16169,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   overscroll-behavior: contain;
   /* The column is centred by padding, not by narrowing the box, so the scrollbar is the pane's own.
      Top & bottom clearances let messages sit cleanly below the floating glass topbar and above the composer. */
-  padding: calc(70px + var(--safe-top, 0px)) max(16px, calc((100% - var(--content-w)) / 2)) calc(136px + var(--safe-bottom, 0px));
+  padding: calc(70px + var(--safe-top, 0px)) max(16px, calc((100% - var(--content-w)) / 2)) var(--steward-composer-clearance, calc(136px + var(--safe-bottom, 0px)));
+  scroll-padding-bottom: var(--steward-composer-clearance, calc(136px + var(--safe-bottom, 0px)));
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;

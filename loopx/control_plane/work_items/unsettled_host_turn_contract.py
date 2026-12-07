@@ -53,12 +53,24 @@ def recovery_cli_actions(
              " --reason '<verified-resolved-blocker-reason>' --clear-resume-when"),
             f"{typed_quota_guard} --turn-instance-id {bound_turn}",
         ]
+    lease_args = ""
+    if (
+        isinstance(lease_proof, Mapping)
+        and isinstance(lease_proof.get("idempotency_key"), str)
+        and lease_proof["idempotency_key"].strip()
+        and isinstance(lease_proof.get("expected_version"), int)
+    ):
+        lease_args = (
+            f" --task-lease-idempotency-key {shlex.quote(lease_proof['idempotency_key'].strip())}"
+            f" --task-lease-expected-version {lease_proof['expected_version']}"
+        )
     if recovery.get("repair") == "blocked_writeback":
         bound_turn = shlex.quote(str(recovery["turn_instance_id"]))
         return [
             "Verify the recorded blocked Todo or dependency wait and inspect existing effects. This projection is not a closeout receipt.",
             (f"{command_prefix} refresh-state --goal-id {goal_id}{lifecycle_actor_args}"
              f" --todo-id {shlex.quote(prior_todo_id)} --turn-instance-id {bound_turn}"
+             f"{lease_args}"
              " --classification blocked_attempt --delivery-batch-scale single_surface"
              " --delivery-outcome outcome_gap --progress-result-class blocked"
              " --progress-blocker-id '<verified-blocker-id>'"
@@ -129,17 +141,6 @@ def recovery_cli_actions(
         )
         cadence = str(recovery.get("binding_cadence") or "").strip()
         cadence_arg = f" --cadence {shlex.quote(cadence)}" if cadence else ""
-        lease_args = ""
-        if (
-            isinstance(lease_proof, Mapping)
-            and isinstance(lease_proof.get("idempotency_key"), str)
-            and lease_proof["idempotency_key"].strip()
-            and isinstance(lease_proof.get("expected_version"), int)
-        ):
-            lease_args = (
-                f" --task-lease-idempotency-key {shlex.quote(lease_proof['idempotency_key'].strip())}"
-                f" --task-lease-expected-version {lease_proof['expected_version']}"
-            )
         return [
             (
                 "If a verified observation was obtained under the original Turn, "

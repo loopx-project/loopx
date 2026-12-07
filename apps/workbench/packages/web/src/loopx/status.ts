@@ -132,6 +132,19 @@ export function sortGoalTree(goals: LoopxGoal[]): LoopxGoal[] {
   return out;
 }
 
+/** Resolve the active Steward monitoring Goal, preferring the bound steward's declared Goal ID. */
+export function resolveStewardMonitorGoal(
+  goals: LoopxGoal[],
+  preferredGoalId?: string | null,
+): LoopxGoal | null {
+  const active = goals.filter(goal => goal.activationState !== 'stopped');
+  if (preferredGoalId) {
+    const exact = active.find(goal => goal.goalId === preferredGoalId);
+    if (exact) return exact;
+  }
+  return active.find(goal => goal.goalId.startsWith('steward-agent-')) ?? null;
+}
+
 /** The goals whose attention rows wait on the person, not on an agent or the outside. */
 export function needsYouGoalIds(attention: LoopxAttention[]): Set<string> {
   const ids = new Set<string>();

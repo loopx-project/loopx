@@ -257,6 +257,96 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     assert read(detail, output_limit=7000)["selections"][0]["value"] == "goal-acceptance"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="private context capture requires POSIX file ownership")
+def test_antigravity_progressive_auto_selection_command_reentry_succeeds(acceptance_goal, tmp_path, monkeypatch):
+    from loopx import paths
+    from tests.source_cli import run_source_cli
+
+    fake_home = tmp_path / "isolated-home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
+
+    project, _, _, _ = acceptance_goal
+    registry = project.parent / "registry.json"
+    runtime = project.parent / "runtime"
+    capture_root = project.parent / "captures"
+    capture_root.mkdir(mode=0o700)
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    monkeypatch.delenv("LOOPX_RUNTIME_ROOT", raising=False)
+    for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+        destination = paths.global_registry_path(root)
+        assert destination.resolve().is_relative_to(tmp_path.resolve())
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text('{"goals": []}', encoding="utf-8")
+    monkeypatch.setenv("LOOPX_PYTHON", sys.executable)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conversation-selection")
+
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    added = run_source_cli(
+        [
+            *prefix, "todo", "add", "--goal-id", "goal-acceptance", "--role", "agent",
+            "--claimed-by", "agent-a",
+            "--action-kind", "verify", "--text", "Verify export artifact",
+        ],
+        cwd=project, check=False, timeout=30,
+    )
+    assert added.returncode == 0, added.stdout or added.stderr
+
+    def read(command, *, output_limit=10000):
+        parts, offset = [], 0
+        while True:
+            response = subprocess.run(
+                shlex.split(command), cwd=project, check=True,
+                capture_output=True, encoding="utf-8", timeout=12,
+            )
+            assert len(response.stdout.encode()) <= output_limit
+            page = json.loads(response.stdout)
+            assert page["ok"] and page["offset"] == offset
+            parts.append(page["content"])
+            if page["eof"]:
+                content = "".join(parts)
+                assert len(content.encode()) == page["total_bytes"]
+                return json.loads(content)
+            offset, command = page["next_offset"], page["next_command"]
+
+    initial_resp = run_source_cli(
+        [
+            *prefix, "quota", "should-run", "--goal-id", "goal-acceptance", "--agent-id", "agent-a",
+            "--antigravity_app", "--turn-instance-id", "progressive-auto-turn",
+            "--decision-output-root", str(capture_root), "--context-delivery", "auto",
+        ],
+        cwd=project, check=False, timeout=45,
+    )
+    assert initial_resp.returncode == 0, initial_resp.stdout or initial_resp.stderr
+    initial = json.loads(initial_resp.stdout)
+    assert initial["ok"] is True, initial
+    assert initial["first_read_command"].endswith("--max-page-output-bytes 10000")
+    assert initial["recovery"]["command"].endswith("--max-page-output-bytes 10000")
+
+    initial_doc = read(initial["recovery"]["command"])
+    selection_cmd = initial_doc["interaction_contract"]["cli_channel"]["selection_command"]
+    assert "--max-page-output-bytes" not in shlex.split(selection_cmd["command_args_template"])
+
+    reentry_argv = shlex.split(
+        f"{selection_cmd['route_prefix']} "
+        f"{selection_cmd['command_args_template'].replace('{todo_id}', 'todo_export')}"
+    )
+    reentry_resp = subprocess.run(
+        reentry_argv, cwd=project, check=False, capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert reentry_resp.returncode == 0, reentry_resp.stdout or reentry_resp.stderr
+    reentry = json.loads(reentry_resp.stdout)
+    assert reentry["ok"] is True, reentry
+    assert reentry["first_read_command"].endswith("--max-page-output-bytes 10000")
+    assert reentry["recovery"]["command"].endswith("--max-page-output-bytes 10000")
+    reentry_doc = read(reentry["recovery"]["command"])
+    assert reentry_doc["heartbeat_receipt"]["settlement_identity"]["todo_id"] == "todo_export"
+    assert reentry_doc["interaction_contract"]["cli_channel"]["settlement_plan"]["identity"]["todo_id"] == "todo_export"
+
+
 @pytest.mark.parametrize("host", [(), ("--runtime-profile", "generic_cli"), ("--trae_app",), ("--antigravity_app",)])
 def test_generic_read_only_cli_defaults_progressive_without_admitting_a_turn(acceptance_goal, host):
     import os

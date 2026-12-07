@@ -8,21 +8,17 @@ import re
 import urllib.error
 import urllib.request
 import uuid
-import shutil
 import subprocess
 from pathlib import Path
 
 from .native import atomic, private_read
-from .native_host import HostError
+from .native_host import HostError, policy_node
 
 SCHEMA = "codex_openai_api_keys_v1"
 
 
 def api_policy(value: dict):
-    node = shutil.which("node")
-    if not node:
-        raise HostError("node_unavailable")
-    result = subprocess.run([node, "--no-warnings", "--experimental-strip-types",
+    result = subprocess.run([policy_node(), "--no-warnings", "--experimental-strip-types",
                              str(Path(__file__).with_name("openai_policy_bridge.ts"))],
                             input=json.dumps(value), capture_output=True, text=True, timeout=10)
     if result.returncode:
