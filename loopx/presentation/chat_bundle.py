@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path, PurePosixPath
 # Absolute by necessity: setup.py and the two build scripts exec this module by file
@@ -62,15 +63,22 @@ def source_inputs(root: Path) -> dict[str, str]:
             if path.is_file() and path.name != ".gitkeep"
             and not path.name.endswith(".local.json")
         )
-    # Shared typed contracts imported by the frontend are build inputs too.
-    paths.extend((root / "loopx/control_plane").rglob("*.ts"))
-    paths.extend((root / "loopx/control_plane").rglob("*.json"))
+    # Shared typed contracts are inputs. The installer also places generated
+    # OAR dependencies under control_plane, alongside that source.
+    control_plane = root / "loopx/control_plane"
+    oar_bundle_manifest = control_plane / "oar/npm-runtime-manifest.json"
+    for directory, subdirectories, filenames in os.walk(control_plane):
+        if "node_modules" in subdirectories:
+            subdirectories.remove("node_modules")
+        paths.extend(
+            Path(directory) / name for name in filenames if name.endswith((".ts", ".json"))
+        )
     paths.append(root / "scripts/chat_bundle.py")
     paths.append(root / "loopx/presentation/chat_bundle.py")
     return {
         path.relative_to(root).as_posix(): source_digest(path)
         for path in sorted(paths)
-        if path.is_file()
+        if path != oar_bundle_manifest and path.is_file()
     }
 
 

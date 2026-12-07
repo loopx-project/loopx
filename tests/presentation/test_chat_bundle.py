@@ -12,6 +12,7 @@ import time
 import zipfile
 
 import pytest
+from loopx.hosts.oar_distribution import BUNDLE_MANIFEST as OAR_BUNDLE_MANIFEST, OAR_DIRECTORY
 from loopx.presentation.chat_bundle import MANIFEST, runtime_source_root, validate_bundle
 
 spec = importlib.util.spec_from_file_location(
@@ -395,6 +396,25 @@ def test_frontend_source_inputs_ignore_placeholder_checkout_line_endings(tmp_pat
 
     asset.write_bytes(b"<svg><path/></svg>\n")
     assert builder.contract.source_inputs(tmp_path) != original
+
+
+def test_packaged_oar_dependencies_do_not_invalidate_chat_sources(tmp_path):
+    oar = tmp_path / OAR_DIRECTORY
+    oar.mkdir(parents=True)
+    contract = oar / "contract.ts"
+    contract.write_text("export type Input = string;", encoding="utf-8")
+    source_before_install = builder.contract.source_inputs(tmp_path)
+    assert set(source_before_install) == {(OAR_DIRECTORY / "contract.ts").as_posix()}
+
+    dependency = oar / "node_modules" / "example-dependency"
+    dependency.mkdir(parents=True)
+    (dependency / "package.json").write_text("{}", encoding="utf-8")
+    (dependency / "index.d.ts").write_text("export type Other = number;", encoding="utf-8")
+    (oar / OAR_BUNDLE_MANIFEST).write_text("{}", encoding="utf-8")
+    assert builder.contract.source_inputs(tmp_path) == source_before_install
+
+    contract.write_text("export type Input = number;", encoding="utf-8")
+    assert builder.contract.source_inputs(tmp_path) != source_before_install
 
 
 @pytest.mark.parametrize("name", ["contract.ts", "contract.json"])
