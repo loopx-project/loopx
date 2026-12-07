@@ -343,6 +343,8 @@ A rebuilt Core 2.4.2 candidate passed these fault checks over the real MCP entry
 
 One repeat of the same two-caller load with the rebuilt candidate and the experimental single place completed all 360 hot and 40 quiet exchanges. Hot p95 was 26.7 seconds, quiet p95 was 283 milliseconds, and the hot backlog drained in 27.4 seconds. Each completion had a matching terminal receipt, and all 100 unrelated pending requests remained intact.
 
+Another paired run held the installed Core and load schedule fixed, comparing ordinary Goal fence acquisition with a prototype kernel queue immediately before the same fence. Both arms called Core directly and completed 360 hot and 40 quiet exchanges. With the queue, hot p95 rose from 16.6 to 19.2 seconds, hot drain from 16.9 to 19.3 seconds, and quiet p95 from 303 to 340 milliseconds. The prototype also passed the caller-exit fence probe. With higher latency in this sequential pair, the added queue remains experimental.
+
 ### Recovery after a local mailbox lock deadline
 
 The CLI and collaboration MCP tools surface the existing `lock_acquire_timeout` code and the lock owner's recovery mode. The local CLI includes the operator incident. The agent-facing MCP error carries the recovery action and retry mode. In a real CLI and stdio MCP run, a held Goal lifetime guard made both publication calls time out before any request was recorded. After release, the original operation key published one SQLite request and replayed the same ID.
