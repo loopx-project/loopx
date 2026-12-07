@@ -43,7 +43,7 @@ from loopx.chat_store import ChatSessionStore
     r"\\?\UNC\server\share\Peer inbox #1%\messages.sqlite3",
     r"\\server\share\Peer inbox #1%\messages.sqlite3",
 ])
-def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
+def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch, tmp_path):
     import sqlite3
     from pathlib import PureWindowsPath
     from types import SimpleNamespace
@@ -52,14 +52,15 @@ def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
     from loopx.control_plane.collaboration import peer_mailbox
 
     path = PureWindowsPath(raw_path)
-    native_database = SimpleNamespace(absolute=lambda: path)
+    database = tmp_path / peer_mailbox.DATABASE
+    native_database = SimpleNamespace(absolute=lambda: path, parents=database.parents, parts=database.parts)
     connect = sqlite3.connect
     addresses = []
 
-    def open_local(address, *, uri):
+    def open_local(address, *, uri, **options):
         assert uri
         addresses.append(address)
-        return connect(":memory:")
+        return connect(":memory:", **options)
 
     monkeypatch.setattr(peer_mailbox.sqlite3, "connect", open_local)
     with peer_mailbox._connection(native_database, write=True):
@@ -69,6 +70,7 @@ def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
     uri = urlsplit(address)
     assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
     assert unquote_to_bytes(uri.path) == os.fsencode(path)
+    assert (tmp_path / peer_mailbox.PROVISIONED).is_file()
 
 
 def test_peer_mailbox_reopen_preserves_mode_and_address(tmp_path):
@@ -1828,14 +1830,15 @@ def test_busy_inbox_retries_same_stage_outside_goal_fence(scenario, monkeypatch,
     calls = Counter()
     delays = []
     with closing(sqlite3.connect(_root(root) / peer_mailbox.DATABASE)) as blocker:
-        def contend(root_path, payload, *, scope):
+        def contend(root_path, payload, *, scope, **guard_options):
             operation = payload["operation"]
             if stage == "record_read" and operation == "receiver_read":
                 payload = {**payload, "defer_recording": True}
+                guard_options.pop("finish_goal_guard", None)
             calls[operation] += 1
             if operation == stage and calls[operation] == 1:
                 blocker.execute("BEGIN EXCLUSIVE")
-            return native_read(root_path, payload, scope=scope)
+            return native_read(root_path, payload, scope=scope, **guard_options)
 
         def release(delay):
             delays.append(delay)
