@@ -99,25 +99,37 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const [localRefresh, setLocalRefresh] = useState(0);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(reportId ?? null);
   const [reportsFocused, setReportsFocused] = useState(section === 'reports' || Boolean(reportId));
+  const [activeSection, setActiveSection] = useState<GoalSection>(reportId ? 'reports' : section ?? 'conversations');
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
   useEffect(() => {
     setSelectedReportId(reportId ?? null);
+    setActiveSection(reportId ? 'reports' : section ?? 'conversations');
     if (section === 'reports' || reportId) setReportsFocused(true);
   }, [goalId, section, reportId]);
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
     onChanged?.();
   };
-  return <div className="goal-details" data-goal-detail={goalId}>
-    <GoalDetailSection label={t('loopx.tabOverview')} initiallyOpen={section === 'overview'}><GoalOverviewRead token={token} goalId={goalId} goal={goal} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabTasks')} initiallyOpen={section === 'tasks'}><GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.original.title')} initiallyOpen={section === 'conversations'}>
+  const sections: { id: GoalSection; label: string; open: boolean; body: ReactNode }[] = [
+    { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
+      <GoalOverviewRead token={token} goalId={goalId} goal={goal} />
+    ) },
+    { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
+      <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); setActiveSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+    ) },
+    { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
       <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} />
-    </GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabFiles')} initiallyOpen={section === 'files'}><GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.accept.title')} initiallyOpen={section === 'acceptance'}>{goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>}</GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabResearch')} initiallyOpen={section === 'research'}><GoalResearch token={token} goalId={goalId} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabReports')} initiallyOpen={reportsFocused} forceOpenSignal={reportOpenNonce}>
+    ) },
+    { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
+      <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
+    ) },
+    { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
+      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+    ) },
+    { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
+      <GoalResearch token={token} goalId={goalId} />
+    ) },
+    { id: 'reports', label: t('loopx.tabReports'), open: reportsFocused, body: (
       <GoalReports
         token={token}
         goalId={goalId}
@@ -130,6 +142,17 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
         }}
         onChanged={handleMutated}
       />
-    </GoalDetailSection>
+    ) }
+  ];
+  return <div className="goal-details" data-goal-detail={goalId}>
+    {directReader ? <>
+      <nav className="managed-goal-sections" aria-label={t('loopx.tabOverview')}>
+        {sections.map(item => <button type="button" key={item.id}
+          aria-current={activeSection === item.id ? 'page' : undefined}
+          onClick={() => setActiveSection(item.id)}>{item.label}</button>)}
+      </nav>
+      {sections.find(item => item.id === activeSection)?.body}
+    </> : sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
+      forceOpenSignal={item.id === 'reports' ? reportOpenNonce : 0}>{item.body}</GoalDetailSection>)}
   </div>;
 }

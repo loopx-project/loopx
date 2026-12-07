@@ -9,6 +9,7 @@ import { mergeManagerWorkStep, type ManagerWorkStep } from './manager-steps';
 
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
+  origin?: 'native_loopx';
   id: string;
   role: 'user' | 'agent';
   text: string;
@@ -215,6 +216,7 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
     });

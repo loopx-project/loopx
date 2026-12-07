@@ -11,6 +11,18 @@ import { OriginalConversationComposer } from './OriginalConversationComposer';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import type { GoalBinding } from '../loopx/launch';
+import { EntityMarkdown } from './EntityMarkdown';
+
+function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
+  const turns = new Map<string, ManagerMessage[]>();
+  for (const message of messages) {
+    const key = message.turnId ?? message.id;
+    const rows = turns.get(key);
+    if (rows) rows.push(message);
+    else turns.set(key, [message]);
+  }
+  return Array.from(turns.values()).reverse().flat();
+}
 
 type View = { kind: 'loading' | 'error' } | { kind: 'list'; rows: OriginalConversation[] } | { kind: 'history'; messages: ManagerMessage[] };
 
@@ -72,8 +84,17 @@ function AgentConversations({ goalId, agentId, token, binding, directReader }: {
         <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
         <small>{row.sessionId}</small>
       </button></li>)}</ul> : <p className="goal-empty">{t('loopx.original.empty')}</p>)}
-    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader ? [...view.messages].reverse() : view.messages).map(message =>
-      <li key={message.id}><strong>{message.role === 'user' ? t('markdown.you') : agentId}</strong><p>{message.text}</p></li>)}</ol>
+    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader ? newestTurnsFirst(view.messages) : view.messages).map(message =>
+      <li key={message.id}>
+        <header className="original-message-meta">
+          <strong>{message.role === 'agent' ? agentId : message.origin === 'native_loopx' ? 'LoopX' : t('markdown.you')}</strong>
+          {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
+            <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>}
+        </header>
+        {message.role === 'agent'
+          ? <EntityMarkdown className="markdown original-answer" text={message.text} />
+          : <p className="original-prompt">{message.text}</p>}
+      </li>)}</ol>
       : <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
     {view.kind === 'history' && selected && binding?.permission === 'workspace_auto'
