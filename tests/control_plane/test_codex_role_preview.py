@@ -79,6 +79,7 @@ elif prompt.startswith("Worker return:"):
     schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
     Path(__CONTROLLER_SCHEMA_DIR__, "assessment.json").write_text(json.dumps(schema))
     assert "Use validated_completion when" in prompt
+    assert "prior_assumption" in prompt and "observed_reality" in prompt
     final = {key: "" for key in schema["properties"]["result"]["anyOf"][0]["properties"]}
     final.update(schema_version="loopx_turn_result_v0", turn_key=Path(__TURN_KEY__).read_text(),
         result_kind="validated_progress", completed_phases=["host_execute", "typed_result"],
