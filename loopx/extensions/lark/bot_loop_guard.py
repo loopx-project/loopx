@@ -9,14 +9,19 @@ beside ``lark-goal-topic-sources/``.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Generator, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 
 from ...control_plane.collaboration import conversation_bot_loop_guard
 from ...control_plane.runtime.effect_client_errors import (
@@ -296,6 +301,140 @@ def _prune_one_stale_file(entry_path: Path, *, cutoff: float) -> bool:
         return False
 
 
+# Only a running listener can retain a portable scandir position. The on-disk
+# next bucket still rotates across processes, restarts and cache evictions.
+_PruneEntries = Generator[os.DirEntry[str], None, None]
+
+
+@dataclass
+class _PruneCursor:
+    slot: int
+    directory: Path
+    dir_identity: tuple[int, int]
+    entries: _PruneEntries
+    last_sweep: float
+    scandir_fn: object
+
+
+_prune_cursors: OrderedDict[Path, _PruneCursor] = OrderedDict()
+_prune_cursor_lock = Lock()
+_prune_cursor_generation = 0
+_MAX_PRUNE_CURSORS = 8
+
+
+def _resolve_prune_path(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except OSError:
+        return path
+
+
+def _prune_cursor_key(state_root: Path) -> Path:
+    return Path(os.path.normcase(str(_resolve_prune_path(state_root))))
+
+
+def _directory_identity(directory: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(directory)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _close_prune_entries(entries: _PruneEntries | None) -> None:
+    if entries is None:
+        return
+    with suppress(OSError, RuntimeError, ValueError):
+        entries.close()
+
+
+def close_bot_loop_prune_cursors(state_root: Path | None = None) -> None:
+    """Close cached directory cursors retained for bounded bot-loop state pruning."""
+    global _prune_cursor_generation
+    to_close: list[_PruneEntries] = []
+    with _prune_cursor_lock:
+        _prune_cursor_generation += 1
+        if state_root is None:
+            while _prune_cursors:
+                _, cursor = _prune_cursors.popitem()
+                to_close.append(cursor.entries)
+        else:
+            existing = _prune_cursors.pop(_prune_cursor_key(state_root), None)
+            if existing is not None:
+                to_close.append(existing.entries)
+    for entries in to_close:
+        _close_prune_entries(entries)
+
+
+def _acquire_prune_cursor_lock_for_fork() -> None:
+    _prune_cursor_lock.acquire()
+
+
+def _release_prune_cursor_lock_after_fork() -> None:
+    _prune_cursor_lock.release()
+
+
+def _discard_inherited_prune_cursors() -> None:
+    global _prune_cursor_lock, _prune_cursor_generation
+    _prune_cursor_lock = Lock()
+    _prune_cursor_generation += 1
+    cursors = list(_prune_cursors.values())
+    _prune_cursors.clear()
+    for cursor in cursors:
+        _close_prune_entries(cursor.entries)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_acquire_prune_cursor_lock_for_fork,
+        after_in_parent=_release_prune_cursor_lock_after_fork,
+        after_in_child=_discard_inherited_prune_cursors,
+    )
+atexit.register(close_bot_loop_prune_cursors)
+
+
+def _bucket_entries(directory: Path) -> _PruneEntries:
+    with os.scandir(directory) as entries:
+        yield from entries
+
+
+def _prune_batch(
+    entries: _PruneEntries,
+    limit: int,
+    current_path: Path,
+    cutoff: float,
+    *,
+    current_resolved: Path | None = None,
+) -> tuple[int, int, bool]:
+    consumed = pruned = 0
+    current_name = current_path.name
+    try:
+        for _ in range(limit):
+            entry = next(entries, None)
+            if entry is None:
+                return max(1, consumed), pruned, True
+            consumed += 1
+            if not entry.name.endswith(".json"):
+                continue
+            path = Path(entry.path)
+            if entry.name == current_name and (
+                path == current_path
+                or (current_resolved is not None and _resolve_prune_path(path) == current_resolved)
+            ):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                pruned += _prune_one_stale_file(path, cutoff=cutoff)
+    except OSError:
+        return max(1, consumed), pruned, True
+    return consumed, pruned, False
+
+
 def _prune_stale_state_files(
     state_root: Path,
     *,
@@ -308,7 +447,8 @@ def _prune_stale_state_files(
 
     Sweeps 256 hex buckets (plus slot 256 for legacy flat files) with a hard
     cap on total directory probes and iterated entries so hot-path latency stays
-    O(1) with zero prefix re-walking regardless of total state-file count.
+    O(1) regardless of total state-file count. A partial scan resumes in this
+    process while the on-disk cursor continues to service other buckets.
     """
 
     if budget <= 0:
@@ -327,50 +467,97 @@ def _prune_stale_state_files(
             if last_sweep is not None and 0.0 <= (now_epoch - last_sweep) < interval_seconds:
                 return 0
             cutoff = now_epoch - _PRUNE_STALE_AGE_SECONDS
-            work = 0
-            pruned = 0
-            slots_visited = 0
-            while work < budget and slots_visited < _PRUNE_SLOT_COUNT:
-                slot_start_work = work
-                target_dir = (
-                    state_root
-                    if slot == _PRUNE_BUCKET_COUNT
-                    else (state_root / f"{slot:02x}")
-                )
-                bucket_exhausted = True
-                try:
-                    with os.scandir(target_dir) as entries:
-                        entry_seen = False
-                        for entry in entries:
-                            entry_seen = True
-                            work += 1
-                            if entry.name.endswith(".json"):
-                                entry_path = Path(entry.path)
-                                if entry_path != current_path:
-                                    try:
-                                        st = entry.stat(follow_symlinks=False)
-                                    except OSError:
-                                        st = None
-                                    if (
-                                        st is not None
-                                        and stat.S_ISREG(st.st_mode)
-                                        and st.st_mtime < cutoff
-                                        and _prune_one_stale_file(entry_path, cutoff=cutoff)
-                                    ):
-                                        pruned += 1
-                            if work >= budget:
-                                bucket_exhausted = False
-                                break
-                        if not entry_seen:
-                            work += 1
-                except OSError:
-                    work += 1
-                    bucket_exhausted = True
-                if bucket_exhausted or slot_start_work == 0:
+            cursor_key = _prune_cursor_key(state_root)
+            current_resolved = _resolve_prune_path(current_path)
+            scandir_fn = os.scandir
+            with _prune_cursor_lock:
+                pending = _prune_cursors.pop(cursor_key, None)
+                cursor_generation = _prune_cursor_generation
+            work = pruned = 0
+            to_close: list[_PruneEntries] = []
+            try:
+                if pending is not None:
+                    current_id = _directory_identity(pending.directory)
+                    if pending.scandir_fn is not scandir_fn or current_id != pending.dir_identity:
+                        _close_prune_entries(pending.entries)
+                        if pending.scandir_fn is scandir_fn and pending.last_sweep == last_sweep:
+                            slot = (
+                                pending.slot
+                                if current_id is not None
+                                else (pending.slot + 1) % _PRUNE_SLOT_COUNT
+                            )
+                        pending = None
+                if pending is not None:
+                    # Keep progressing through the dense bucket while leaving work
+                    # for other buckets (including sharded data during a legacy sweep).
+                    work, pruned, exhausted = _prune_batch(
+                        pending.entries,
+                        max(1, budget // 2),
+                        current_path,
+                        cutoff,
+                        current_resolved=current_resolved,
+                    )
+                    if exhausted:
+                        _close_prune_entries(pending.entries)
+                        if pending.last_sweep == last_sweep:
+                            slot = (pending.slot + 1) % _PRUNE_SLOT_COUNT
+                        pending = None
+                for _ in range(_PRUNE_SLOT_COUNT):
+                    if work >= budget:
+                        break
+                    next_slot = slot
                     slot = (slot + 1) % _PRUNE_SLOT_COUNT
-                    slots_visited += 1
-                else:
-                    break
+                    if pending is not None and pending.slot == next_slot:
+                        continue
+                    directory = state_root if next_slot == _PRUNE_BUCKET_COUNT else state_root / f"{next_slot:02x}"
+                    dir_identity = _directory_identity(directory)
+                    if dir_identity is None:
+                        work += 1
+                        continue
+                    entries = _bucket_entries(directory)
+                    try:
+                        used, removed, exhausted = _prune_batch(
+                            entries,
+                            budget - work,
+                            current_path,
+                            cutoff,
+                            current_resolved=current_resolved,
+                        )
+                    except BaseException:
+                        _close_prune_entries(entries)
+                        raise
+                    work += used
+                    pruned += removed
+                    if not exhausted and pending is None:
+                        pending = _PruneCursor(
+                            next_slot,
+                            _resolve_prune_path(directory),
+                            dir_identity,
+                            entries,
+                            now_epoch,
+                            scandir_fn,
+                        )
+                    else:
+                        _close_prune_entries(entries)
+                if pending is not None:
+                    with _prune_cursor_lock:
+                        if cursor_generation != _prune_cursor_generation or _MAX_PRUNE_CURSORS <= 0:
+                            to_close.append(pending.entries)
+                        else:
+                            replaced = _prune_cursors.pop(cursor_key, None)
+                            if replaced is not None:
+                                to_close.append(replaced.entries)
+                            pending.last_sweep = now_epoch
+                            _prune_cursors[cursor_key] = pending
+                            while len(_prune_cursors) > _MAX_PRUNE_CURSORS:
+                                _, evicted = _prune_cursors.popitem(last=False)
+                                to_close.append(evicted.entries)
+                    pending = None
+            finally:
+                if pending is not None:
+                    to_close.append(pending.entries)
+                for stale_entries in to_close:
+                    _close_prune_entries(stale_entries)
             try:
                 write_private_json_atomic(
                     meta_path,
