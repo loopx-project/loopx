@@ -3026,6 +3026,7 @@ export const ja: Messages = {
   'loopx.governance.retryOriginal': '元の操作を再試行',
   'loopx.governance.readReceipt': '元のレシートを確認',
   'loopx.governance.savedInvalid': '保存された操作情報が不完全なため安全に復元できません。',
+  'loopx.governance.storageUnavailable': 'セッションストレージに元の操作を保持できなかったため送信を中止しました。空き容量を確保して再試行してください。',
   'loopx.governance.unknownOutcome': '結果が不明です。元の操作を保持して再確認または再試行してください。',
   'loopx.governance.receiptUnconfirmed': '元のレシートが確認できませんでした。元の操作を再試行してください。',
   'loopx.governance.objective.title': '目標と改訂',

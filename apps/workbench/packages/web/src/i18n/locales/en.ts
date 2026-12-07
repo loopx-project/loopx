@@ -3030,6 +3030,7 @@ export const en: Messages = {
   'loopx.governance.retryOriginal': 'Retry original operation',
   'loopx.governance.readReceipt': 'Read original receipt',
   'loopx.governance.savedInvalid': 'Saved operation details are incomplete; recovery cannot proceed safely.',
+  'loopx.governance.storageUnavailable': 'Session storage could not retain the original operation; request was not sent. Free storage and retry.',
   'loopx.governance.unknownOutcome': 'Outcome unknown; retain the original operation to read back or retry.',
   'loopx.governance.receiptUnconfirmed': 'Original receipt is not confirmed; retry the original operation.',
   'loopx.governance.objective.title': 'Objective & revisions',

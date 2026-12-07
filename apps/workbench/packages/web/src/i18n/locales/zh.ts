@@ -3028,6 +3028,7 @@ export const zh = {
   'loopx.governance.retryOriginal': '重试原操作',
   'loopx.governance.readReceipt': '查阅原回执',
   'loopx.governance.savedInvalid': '保存的操作记录不完整，无法安全恢复。',
+  'loopx.governance.storageUnavailable': '会话存储无法保留原操作记录，本次请求未发送；请释放存储空间后重试。',
   'loopx.governance.unknownOutcome': '结果未知，已保留原操作以便回读或重试。',
   'loopx.governance.receiptUnconfirmed': '尚未确认原操作回执，请重试原操作。',
   'loopx.governance.objective.title': '目标与修订',

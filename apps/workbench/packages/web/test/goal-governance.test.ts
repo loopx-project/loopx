@@ -475,3 +475,327 @@ test('Direction mutation preview -> apply and receipt recovery preserve exact op
     (globalThis as unknown as { sessionStorage: Storage }).sessionStorage = savedStorage;
   }
 });
+
+test('Amendment freeze aborts without sending request when sessionStorage quota fails, preserving preview and recoverable error', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedStorage = globalThis.sessionStorage;
+  const backing = createMockStorage();
+  let failStorageWrite = false;
+  const storage = {
+    getItem: (k: string) => backing.getItem(k),
+    setItem: (k: string, v: string) => {
+      if (failStorageWrite) {
+        const err = new Error('QuotaExceededError');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      backing.setItem(k, v);
+    },
+    removeItem: (k: string) => backing.removeItem(k),
+    clear: () => backing.clear(),
+  };
+  (globalThis as unknown as { sessionStorage: typeof storage }).sessionStorage = storage;
+
+  const amendmentPosts: Array<{ execute: boolean; operation_id: string }> = [];
+  let frozen = false;
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (url.includes('/api/chat/goal-acceptance')) return Response.json(sampleAcceptancePayload('g1'));
+    if (url.includes('/api/actions')) return Response.json({ proposals: [] });
+    if (url.includes('/api/chat/goal-direction')) return Response.json(sampleDirectionPayload('g1'));
+    if (url.includes('/api/chat/goal-amendment') && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      amendmentPosts.push({ execute: Boolean(body.execute), operation_id: String(body.operation_id ?? '') });
+      if (body.execute === true) frozen = true;
+      return Response.json({
+        schema_version: 'goal_amendment_result_v0',
+        ok: true,
+        status: body.execute ? 'committed' : 'preview_ready',
+        intent_digest: VALID_DIGEST,
+        execution_authority_granted: false,
+      });
+    }
+    if (url.includes('/api/chat/goal-amendment')) return Response.json(sampleAmendmentPayload('g1', frozen));
+    return Response.json({ error: 'not found' }, { status: 404 });
+  };
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalGovernance, { token: 'tok-test', goalId: 'g1', readOnly: false }));
+      await tick();
+      await tick();
+    });
+
+    // Step 1: Preview succeeds and persists attempted: false
+    const reviewBtn = renderer!.root.find(
+      (node) => node.type === 'button' && node.children.includes(t('loopx.governance.amendment.review')),
+    );
+    await act(async () => {
+      reviewBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(amendmentPosts.length, 1);
+    assert.equal(amendmentPosts[0]!.execute, false);
+    assert.ok(backing.getItem('loopx-root-intent:g1')?.includes('"attempted":false'));
+
+    // Step 2: Simulate sessionStorage quota exhaustion before Freeze -> request must NOT be sent
+    failStorageWrite = true;
+    const freezeBtn = renderer!.root.find(
+      (node) => node.type === 'button' && node.children.includes(t('loopx.governance.amendment.freeze')),
+    );
+    await act(async () => {
+      freezeBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(amendmentPosts.length, 1, 'must not send execute=true POST when sessionStorage persistence fails');
+    assert.equal(frozen, false);
+    assert.ok(backing.getItem('loopx-root-intent:g1')?.includes('"attempted":false'));
+
+    // Preview is preserved and clear recoverable error is displayed
+    const alerts = renderer!.root.findAllByProps({ role: 'alert' });
+    assert.equal(alerts.length, 1);
+    assert.match(JSON.stringify(alerts[0]!.children), new RegExp(t('loopx.governance.storageUnavailable')));
+    assert.equal(
+      renderer!.root.findAll(
+        (node) => node.type === 'button' && node.children.includes(t('loopx.governance.amendment.freeze')),
+      ).length,
+      1,
+      'preview and freeze action must remain preserved',
+    );
+    assert.equal(
+      renderer!.root.findAll(
+        (node) => node.type === 'button' && node.children.includes(t('loopx.governance.editDraft')),
+      ).length,
+      1,
+      'edit draft remains available because no submit was sent',
+    );
+
+    // Step 3: Free storage and retry Freeze -> now succeeds cleanly with the same preview operation_id
+    failStorageWrite = false;
+    const retryFreezeBtn = renderer!.root.find(
+      (node) => node.type === 'button' && node.children.includes(t('loopx.governance.amendment.freeze')),
+    );
+    await act(async () => {
+      retryFreezeBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(amendmentPosts.length, 2);
+    assert.equal(amendmentPosts[1]!.execute, true);
+    assert.equal(amendmentPosts[1]!.operation_id, amendmentPosts[0]!.operation_id);
+    assert.equal(backing.getItem('loopx-root-intent:g1'), null);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+    (globalThis as unknown as { sessionStorage: Storage }).sessionStorage = savedStorage;
+  }
+});
+
+test('Amendment freeze persists attempted before send and keeps original receipt recovery entry across reload after ambiguous response', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedStorage = globalThis.sessionStorage;
+  const storage = createMockStorage();
+  (globalThis as unknown as { sessionStorage: typeof storage }).sessionStorage = storage;
+
+  let opId = '';
+  let receiptQueryUrl = '';
+  let frozen = false;
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (url.includes('/api/chat/goal-acceptance')) return Response.json(sampleAcceptancePayload('g1'));
+    if (url.includes('/api/actions')) return Response.json({ proposals: [] });
+    if (url.includes('/api/chat/goal-direction')) return Response.json(sampleDirectionPayload('g1'));
+    if (url.includes('/api/chat/goal-amendment') && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      opId = String(body.operation_id ?? '');
+      if (body.execute === false) {
+        return Response.json({
+          schema_version: 'goal_amendment_result_v0',
+          ok: true,
+          status: 'preview_ready',
+          intent_digest: VALID_DIGEST,
+          execution_authority_granted: false,
+        });
+      }
+      // Simulate server commit followed by lost/ambiguous HTTP response
+      frozen = true;
+      throw new Error('Failed to fetch');
+    }
+    if (url.includes('/api/chat/goal-amendment') && url.includes('operation_id=')) {
+      receiptQueryUrl = url;
+      return Response.json({
+        schema_version: 'goal_amendment_result_v0',
+        ok: true,
+        status: 'found',
+        historical_only: true,
+        execution_authority_granted: false,
+        receipts: [
+          {
+            operation_id: opId,
+            result: {
+              goal_ref: { goal_id: 'g1', goal_instance_id: 'inst-1' },
+              intent_digest: VALID_DIGEST,
+            },
+          },
+        ],
+      });
+    }
+    // Before receipt confirmation, server view readback may still show non-frozen or stale basis on reload
+    if (url.includes('/api/chat/goal-amendment')) {
+      return Response.json(sampleAmendmentPayload('g1', frozen && receiptQueryUrl !== ''));
+    }
+    return Response.json({ error: 'not found' }, { status: 404 });
+  };
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalGovernance, { token: 'tok-test', goalId: 'g1', readOnly: false }));
+      await tick();
+      await tick();
+    });
+
+    // 1. Preview succeeds
+    const reviewBtn = renderer!.root.find(
+      (node) => node.type === 'button' && node.children.includes(t('loopx.governance.amendment.review')),
+    );
+    await act(async () => {
+      reviewBtn.props.onClick();
+      await tick();
+    });
+    assert.ok(opId.startsWith('root:'));
+
+    // 2. Freeze persists attempted: true before sending, then receives lost/ambiguous response
+    const freezeBtn = renderer!.root.find(
+      (node) => node.type === 'button' && node.children.includes(t('loopx.governance.amendment.freeze')),
+    );
+    await act(async () => {
+      freezeBtn.props.onClick();
+      await tick();
+    });
+    const savedBeforeReload = JSON.parse(storage.getItem('loopx-root-intent:g1') ?? '{}') as {
+      attempted?: boolean;
+      request?: { operation_id?: string; goal_instance_id?: string };
+    };
+    assert.equal(savedBeforeReload.attempted, true);
+    assert.equal(savedBeforeReload.request?.operation_id, opId);
+    assert.equal(savedBeforeReload.request?.goal_instance_id, 'inst-1');
+
+    // 3. Reload (unmount + fresh mount with same sessionStorage) -> original receipt recovery entry remains available
+    await act(async () => renderer!.unmount());
+    await act(async () => {
+      renderer = create(React.createElement(GoalGovernance, { token: 'tok-test', goalId: 'g1', readOnly: false }));
+      await tick();
+      await tick();
+    });
+
+    const receiptBtn = renderer!.root.find(
+      (node) => node.type === 'button' && node.children.includes(t('loopx.governance.readReceipt')),
+    );
+    assert.ok(receiptBtn, 'Read original receipt entry must remain visible after reload');
+    assert.equal(
+      renderer!.root.findAll(
+        (node) => node.type === 'button' && node.children.includes(t('loopx.governance.retryOriginal')),
+      ).length,
+      1,
+    );
+
+    // 4. Read original receipt queries with exact original operation_id and goal_instance_id and clears pending entry
+    await act(async () => {
+      receiptBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    const parsedQuery = new URL(receiptQueryUrl, 'http://127.0.0.1').searchParams;
+    assert.equal(parsedQuery.get('goal_id'), 'g1');
+    assert.equal(parsedQuery.get('goal_instance_id'), 'inst-1');
+    assert.equal(parsedQuery.get('operation_id'), opId);
+    assert.equal(storage.getItem('loopx-root-intent:g1'), null);
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+    (globalThis as unknown as { sessionStorage: Storage }).sessionStorage = savedStorage;
+  }
+});
+
+test('Direction apply aborts without sending request or wiping view when sessionStorage quota fails', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedStorage = globalThis.sessionStorage;
+  const backing = createMockStorage();
+  let failStorageWrite = false;
+  const storage = {
+    getItem: (k: string) => backing.getItem(k),
+    setItem: (k: string, v: string) => {
+      if (failStorageWrite) throw new Error('QuotaExceededError');
+      backing.setItem(k, v);
+    },
+    removeItem: (k: string) => backing.removeItem(k),
+    clear: () => backing.clear(),
+  };
+  (globalThis as unknown as { sessionStorage: typeof storage }).sessionStorage = storage;
+
+  const directionPosts: boolean[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (url.includes('/api/chat/goal-acceptance')) return Response.json(sampleAcceptancePayload('g1'));
+    if (url.includes('/api/actions')) return Response.json({ proposals: [] });
+    if (url.includes('/api/chat/goal-amendment')) return Response.json(sampleAmendmentPayload('g1', true));
+    if (url.includes('/api/chat/goal-direction') && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      directionPosts.push(Boolean(body.execute));
+      return Response.json({
+        ok: true,
+        status: 'preview_ready',
+        authority_digest: VALID_DIGEST,
+        reviewed_request_sha256: 'd'.repeat(64),
+        execution_authority_granted: false,
+        acceptance_assessed: false,
+      });
+    }
+    if (url.includes('/api/chat/goal-direction')) return Response.json(sampleDirectionPayload('g1'));
+    return Response.json({ error: 'not found' }, { status: 404 });
+  };
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalGovernance, { token: 'tok-test', goalId: 'g1', readOnly: false }));
+      await tick();
+      await tick();
+    });
+
+    const disableBtn = renderer!.root.find(
+      (node) => node.type === 'button' && node.children.includes(t('loopx.governance.direction.disable')),
+    );
+    await act(async () => {
+      disableBtn.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(directionPosts, [false]);
+
+    failStorageWrite = true;
+    const applyBtn = renderer!.root.find(
+      (node) => node.type === 'button' && node.children.includes(t('loopx.governance.direction.apply')),
+    );
+    await act(async () => {
+      applyBtn.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(directionPosts, [false], 'must not send apply POST when storage write fails');
+    const json = JSON.stringify(renderer!.toJSON());
+    assert.match(json, /roadmap-doc/, 'direction readback view stays intact when no request was sent');
+    assert.match(json, new RegExp(t('loopx.governance.storageUnavailable')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+    (globalThis as unknown as { sessionStorage: Storage }).sessionStorage = savedStorage;
+  }
+});

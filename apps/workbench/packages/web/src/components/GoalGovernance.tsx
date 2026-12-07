@@ -29,10 +29,14 @@ function safeStorageGet(key: string): string | null {
   }
 }
 
-function safeStorageSet(key: string, value: string): void {
+function safeStorageSet(key: string, value: string): boolean {
   try {
-    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(key, value);
-  } catch { /* storage may be unavailable in restricted contexts */ }
+    if (typeof sessionStorage === 'undefined') return false;
+    sessionStorage.setItem(key, value);
+    return sessionStorage.getItem(key) === value;
+  } catch {
+    return false;
+  }
 }
 
 function safeStorageRemove(key: string): void {
@@ -377,9 +381,13 @@ function DirectionGovernancePanel({
             ...(operation === 'configure' ? { materials: draft } : {}),
           },
         };
+    let persistedAttempt = false;
     try {
       if (apply) {
-        safeStorageSet(storageKey, JSON.stringify({ request: next, attempted: true }));
+        if (!safeStorageSet(storageKey, JSON.stringify({ request: next, attempted: true }))) {
+          throw new Error(t('loopx.governance.storageUnavailable'));
+        }
+        persistedAttempt = true;
         setAttempted(true);
       }
       const outcome = await submitGoalDirection(token, next, apply);
@@ -405,7 +413,9 @@ function DirectionGovernancePanel({
           preview_digest: outcome.authorityDigest ?? undefined,
           reviewed_request_sha256: outcome.reviewedRequestSha256,
         };
-        safeStorageSet(storageKey, JSON.stringify({ request: saved, attempted: false }));
+        if (!safeStorageSet(storageKey, JSON.stringify({ request: saved, attempted: false }))) {
+          throw new Error(t('loopx.governance.storageUnavailable'));
+        }
         setRequest(saved);
       } else {
         safeStorageRemove(storageKey);
@@ -417,7 +427,7 @@ function DirectionGovernancePanel({
       }
     } catch (cause) {
       if (gen === generation.current) {
-        if (apply) setView(null);
+        if (apply && persistedAttempt) setView(null);
         setError(cause instanceof Error ? cause.message : t('loopx.governance.unknownOutcome'));
       }
     } finally {
@@ -838,7 +848,9 @@ function AmendmentGovernancePanel({
         };
     try {
       if (apply) {
-        safeStorageSet(storageKey, JSON.stringify({ request: req, attempted: true }));
+        if (!safeStorageSet(storageKey, JSON.stringify({ request: req, attempted: true }))) {
+          throw new Error(t('loopx.governance.storageUnavailable'));
+        }
         setAttempted(true);
       }
       const outcome = await submitGoalAmendment(token, req, apply);
@@ -855,7 +867,9 @@ function AmendmentGovernancePanel({
       }
       if (!apply) {
         const saved = { ...req, preview_digest: outcome.intentDigest };
-        safeStorageSet(storageKey, JSON.stringify({ request: saved, attempted: false }));
+        if (!safeStorageSet(storageKey, JSON.stringify({ request: saved, attempted: false }))) {
+          throw new Error(t('loopx.governance.storageUnavailable'));
+        }
         setPreview(saved);
         setAttempted(false);
       } else {
