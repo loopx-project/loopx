@@ -1085,9 +1085,11 @@ test('Workbench confirms a reviewed role launch only once and reads its original
         if (pick('--expect-role-launch-fingerprint') !== ${JSON.stringify(fingerprint)}) process.exit(1);
         const refusal = ${JSON.stringify(refusal)};
         if (existsSync(refusal)) {
+          const outcome = readFileSync(refusal, 'utf8');
           output({ ok: false, schema_version: 'loopx_turn_execution_v0', mode: 'run_once',
+            error: 'the scoped Codex role requires one owner-declared independent executable without arguments',
             error_code: 'codex_role_review_changed', effects_scope: 'current_invocation',
-            effects: { host_invoked: readFileSync(refusal,'utf8') === 'uncertain' ? null : false,
+            effects: { host_invoked: outcome === 'uncertain' ? null : false,
               state_written: false, quota_spent: false, scheduler_acknowledged: false } });
           process.exit(1);
         }
@@ -1151,7 +1153,7 @@ test('Workbench confirms a reviewed role launch only once and reads its original
     assert.deepEqual(settled, { launchId, turnKey, status: 'committed' });
     assert.deepEqual(await (await call(route, { launchId })).json(), settled);
     assert.equal(readFileSync(activity, 'utf8').trim(), launchId);
-    for (const [kind, status] of [['confirmed', 'review_changed'], ['uncertain', 'unconfirmed']]) {
+    for (const [kind, status] of [['declaration-changed', 'review_changed'], ['uncertain', 'unconfirmed']]) {
       const checked = await call('/controller-profile/' + thread, { workspace: 'work', deadline: 25, todoId: 'owned-todo' });
       assert.equal(checked.status, 200);
       const { launchId: staleId } = await checked.json();
@@ -1164,6 +1166,14 @@ test('Workbench confirms a reviewed role launch only once and reads its original
       assert.deepEqual(rejected, { launchId: staleId, status });
       assert.deepEqual(await (await call(route, { launchId: staleId })).json(), rejected);
       assert.equal(readFileSync(activity, 'utf8').trim(), launchId);
+      if (kind === 'declaration-changed') {
+        const fresh = await call(profile, request);
+        assert.equal(fresh.status, 200);
+        const { launchId: freshId } = await fresh.json();
+        assert.notEqual(freshId, staleId);
+        assert.deepEqual(await (await call(route + '?' + new URLSearchParams({ launchId: freshId }))).json(),
+          { launchId: freshId, status: 'reviewed' });
+      }
     }
   } finally {
     srv.close();

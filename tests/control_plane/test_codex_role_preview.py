@@ -184,7 +184,8 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     argv[index] = argv[index].replace(marker, "work/" + marker)
     preview = ["--codex-controller-worker-preview", "work"]
     if case == "canonical_validator":
-        from loopx.control_plane.todos.mutation_api import add_goal_todo
+        from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
+        from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 
         evidence = tmp_path / "owned-validation.txt"
         checker = write_python_host_fixture(tmp_path / "owned-checker",
@@ -241,6 +242,33 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         assert smoke["_quota_spend_count"](runtime) == 0
         saved_checker.rename(checker)
 
+        def revise_validator(operation_id, **declaration):
+            basis = inspect_goal_acceptance(registry_path=registry, runtime_root=str(runtime),
+                goal_id=goal, agent_id=smoke["AGENT_ID"], todo_id=todo["todo_id"])
+            result = update_goal_todo(registry_path=registry, runtime_root_arg=str(runtime),
+                goal_id=goal, todo_id=todo["todo_id"], role="agent", agent_id=smoke["AGENT_ID"],
+                update_expected_provider_revision=basis["provider_revision"],
+                update_operation_id=operation_id, **declaration)
+            assert result["status"] == "applied", result
+
+        revise_validator("fixture-legacy-validator", validation_command=str(checker))
+        code, rejected = smoke["_run_cli"]([*confirm, fingerprint])
+        assert code == 1 and rejected.get("error_code") == "codex_role_review_changed", rejected
+        assert "independent executable without arguments" in rejected["error"]
+        assert rejected["effects_scope"] == "current_invocation"
+        assert all(value is False for value in rejected["effects"].values())
+        assert not (tmp_path / "native-actions.jsonl").exists() and not evidence.exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        code, invalid = smoke["_run_cli"](selected)
+        assert code == 1 and "independent executable without arguments" in invalid["error"], invalid
+        assert invalid.get("error_code") != "codex_role_review_changed"
+
+        revise_validator("fixture-restore-argv-validator", validation_command_json=json.dumps([str(checker)]),
+            validation_timeout_seconds=15)
+        code, profile = smoke["_run_cli"](selected)
+        assert code == 0 and profile["role_launch_fingerprint"] != fingerprint, profile
+        fingerprint = profile["role_launch_fingerprint"]
         code, completed = smoke["_run_cli"]([*confirm, fingerprint])
         assert code == 0 and completed["status"] == "committed", completed.get("error", completed)
         assert completed["validation"]["status"] == "passed" and evidence.read_text() == "checked"

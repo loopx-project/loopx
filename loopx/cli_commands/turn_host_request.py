@@ -123,6 +123,10 @@ def resolve_codex_role_workspace(
     return workspace, scope
 
 
+class CodexRoleValidationIncompatible(ValueError):
+    """The canonical validation plan is known and cannot run in scoped Codex roles."""
+
+
 def read_role_task_validation(
     args: argparse.Namespace, *, registry_path: Path, runtime_root: Path, todo_id: str,
 ) -> dict[str, Any]:
@@ -130,13 +134,22 @@ def read_role_task_validation(
 
     project = Path(args.project).expanduser().resolve()
     source = read_task_validation_source(registry_path=registry_path, runtime_root=runtime_root,
-        goal_id=args.goal_id, agent_id=args.agent_id, todo_id=todo_id, workspace=project)
+        goal_id=args.goal_id, agent_id=args.agent_id, todo_id=todo_id, workspace=project, allow_observation=True)
     plan: dict[str, Any] = source["plan"]
+    if plan["state"] == "unbound" and plan.get("reason") == "no_declaration":
+        raise CodexRoleValidationIncompatible("the selected task needs its existing independent argv validation declaration")
     effects = plan["effects"]
-    if plan["source"] != "todo_validation" or len(effects) != 1 or len(effects[0]["validation_argv"]) != 1:
-        # An argv argument can itself be a program under the Worker's writable root.
-        raise ValueError("the scoped Codex role requires one owner-declared independent executable without arguments")
-    return plan
+    if plan["source"] == "todo_validation" and len(effects) == 1:
+        argv = effects[0]["validation_argv"]
+        if argv is not None:
+            if not isinstance(argv, list) or not all(isinstance(argument, str) for argument in argv):
+                raise ValueError("the canonical role validation plan returned invalid argv")
+            if len(argv) == 1:
+                return plan
+    # An argv argument can itself be a program under the Worker's writable root.
+    raise CodexRoleValidationIncompatible(
+        "the scoped Codex role requires one owner-declared independent executable without arguments"
+    )
 
 
 def bind_role_task_validation(
@@ -144,7 +157,12 @@ def bind_role_task_validation(
 ) -> None:
     if args.host != "codex-cli" or args.codex_controller_worker_preview is None or not todo_id:
         raise ValueError("--validation-from-task requires an exact Todo and scoped Codex role workspace")
-    plan = read_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root, todo_id=todo_id)
+    try:
+        plan = read_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root, todo_id=todo_id)
+    except CodexRoleValidationIncompatible as exc:
+        if args.expect_role_launch_fingerprint is not None:
+            raise CodexRoleReviewChangedError(str(exc)) from exc
+        raise
     effect = plan["effects"][0]
     args.role_task_validation = plan
     args.validation_command_json = json.dumps(effect["validation_argv"])

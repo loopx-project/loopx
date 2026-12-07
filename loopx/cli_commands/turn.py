@@ -256,16 +256,16 @@ def _handle_turn_command_scoped(
             or any(getattr(args, key, None) for key in ("resume_goal_id", "resume_agent_id", "resume_todo_id"))
         ):
             raise ValueError("--todo-id selects fresh work and cannot retarget a resumed Turn or session")
-        if getattr(args, "validation_from_task", False) and not getattr(args, "resume_turn_key", None):
-            from .turn_host_request import bind_role_task_validation
-
-            bind_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root, todo_id=args.todo_id)
         expected_role_launch = getattr(args, "expect_role_launch_fingerprint", None)
         if expected_role_launch is not None and (
             not getattr(args, "validation_from_task", False) or not args.execute
             or not args.turn_instance_id or getattr(args, "resume_turn_key", None)
         ):
             raise ValueError("role launch confirmation requires a new exact Turn with the original Task validator")
+        if getattr(args, "validation_from_task", False) and not getattr(args, "resume_turn_key", None):
+            from .turn_host_request import bind_role_task_validation
+
+            bind_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root, todo_id=args.todo_id)
         if (
             getattr(args, "codex_controller_worker_preview", None) is not None
             and not getattr(args, "resume_turn_key", None)
