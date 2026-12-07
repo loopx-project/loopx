@@ -825,7 +825,10 @@ The continued Controller or Worker binds its usage to the configured model and
 original input in the indexed native append. The legacy Codex App Server
 route also checks the acknowledged Turn ID, reconciles ordinary requests with
 native `token_count` checkpoints and compaction requests with their paired
-compaction evidence, and verifies the final native total. Verified usage
+compaction evidence, and verifies the final native total. For a newly started
+thread whose rollout is created during its first Turn, the indexed file must
+match the path declared at thread start and contain one confirmed Turn with a
+zero opening counter baseline. Verified usage
 remains readable if independent validation rejects the work. A failed
 observation stays unobserved. Older journals may omit this section. Review and
 replay leave the original usage and Goal quota unchanged.
@@ -837,7 +840,9 @@ OAR 结束回执记录有效用量，包括报告用量的失败回合。恢复�
 
 Controller 或 Worker 续接时，从索引绑定的原生追加记录核对所选模型和原指令。旧 Codex
 App Server 路径还核对已确认的回合 ID，将普通请求与原生 `token_count` 快照配对，将压缩
-请求与对应压缩证据配对，并核验原生最终累计值。独立验收拒绝工作时，已验证用量仍可
+请求与对应压缩证据配对，并核验原生最终累计值。新线程的记录文件若在首轮才创建，索引
+文件须匹配线程创建时声明的路径，且只包含一个已确认回合，开始前的计数基准须为零。
+独立验收拒绝工作时，已验证用量仍可
 回读。无法核验时保留未观测。旧日志可能没有此字段。检查和回放保留原用量和 Goal 配额。
 
 The inspector and journal writer share the original TS prepared-intent contract:

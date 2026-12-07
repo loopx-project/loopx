@@ -535,6 +535,7 @@ class CodexChatAgentSession:
     workspace_instructions_loaded: bool = False
     _primed_turn_prompt_mode: tuple[bool, str, bool] | None = field(default=None, repr=False)
     _native_home: Path | None = field(default=None, repr=False)
+    _first_rollout: Path | None = field(default=None, repr=False)
 
     @property
     def uses_oar_backend(self) -> bool:
@@ -1006,6 +1007,12 @@ class CodexChatAgentSession:
                 raise session._runtime_error(
                     "Codex app-server resumed an unexpected thread."
                 )
+            if thread_method == "thread/start":
+                native_thread = thread_result.get("thread")
+                if isinstance(native_thread, dict) and native_thread.get("id") == session.thread_id:
+                    rollout = native_thread.get("path")
+                    if isinstance(rollout, str) and rollout:
+                        session._first_rollout = Path(rollout)
             if fork_thread_id:
                 native_thread = thread_result.get("thread")
                 sandbox_type = {
@@ -1705,6 +1712,8 @@ class CodexChatAgentSession:
         with self._request_id_lock:
             request_id = self.next_request_id
             self.next_request_id += 1
+            first_rollout = self._first_rollout
+            self._first_rollout = None
         image_dir = None
         if reply_image_turn_id is not None:
             from .capabilities.native_chat.file_discovery import reply_image_directory
@@ -1739,7 +1748,8 @@ class CodexChatAgentSession:
         turn_input.extend(native_attachment_inputs(attachments))
         from .control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage
         usage = CodexAppAttemptUsage.open(self.work_dir, self.thread_id, self._native_home,
-            on_usage_observed, text_only=len(turn_input) == 1, model=self.model)
+            on_usage_observed, text_only=len(turn_input) == 1, model=self.model,
+            first_rollout=first_rollout)
         # A running app-server is not permission for a new native Turn. Hold
         # the caller's fence through its write, then release before waiting for
         # the native acknowledgement or model output.

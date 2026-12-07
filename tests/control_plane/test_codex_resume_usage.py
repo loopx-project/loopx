@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+from queue import Queue
 import sqlite3
 
 import pytest
@@ -150,6 +151,70 @@ def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed
     assert capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN) == {
         "input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model",
     }
+
+
+@pytest.mark.parametrize("condition", ["first", "other_index_path", "history", "other_turn", "resume"])
+def test_app_send_reconciles_lazily_created_first_rollout(
+    tmp_path, indexed_rollout, monkeypatch, condition,
+):
+    from loopx import chat_agent
+    from tests.test_chat_agent import _FakeAppServerProcess, _stub_app_server_process
+
+    indexed_rollout.unlink()
+    with closing(sqlite3.connect(tmp_path / "state_7.sqlite")) as connection:
+        connection.execute("DELETE FROM threads")
+        connection.commit()
+    process = _FakeAppServerProcess(thread_response={
+        "thread": {"id": SESSION, "path": str(indexed_rollout)},
+        "model": "fixture-model",
+    })
+    _stub_app_server_process(monkeypatch, process)
+    session = chat_agent.CodexChatAgentSession.start(
+        codex_bin="codex", work_dir=tmp_path, codex_home=tmp_path, goal_id="fixture",
+        objective="Observe the first native Turn.", model="fixture-model",
+        resume_thread_id=SESSION if condition == "resume" else None,
+    )
+    session.messages = Queue()
+
+    def write(packet):
+        assert packet["method"] == "turn/start" and not indexed_rollout.exists()
+        [user_input] = packet["params"]["input"]
+        assert user_input["type"] == "text" and PROMPT in user_input["text"]
+        path = indexed_rollout.with_suffix(".other.jsonl") if condition == "other_index_path" else indexed_rollout
+        opening = (1200, 300, 80) if condition == "history" else (0, 0, 0)
+        counts = tuple(base + extra for base, extra in zip(opening, (450, 240, 32), strict=True))
+        prefix = _attempt()[:3]
+        prefix[-1]["payload"]["content"][0]["text"] = user_input["text"]
+        rows = [
+            _row("session_meta", {"id": SESSION}),
+            *prefix,
+            _request("first", (450, 240, 32), (450, 240, 32), counts),
+            _checkpoint(counts, (450, 240, 32)),
+            _event("task_complete", turn_id=TURN, root_turn_id=TURN),
+        ]
+        path.write_bytes(_encoded(rows))
+        with closing(sqlite3.connect(tmp_path / "state_7.sqlite")) as connection:
+            connection.execute("INSERT INTO threads VALUES (?, ?, 0)", (SESSION, str(path)))
+            connection.commit()
+        session.messages.put({"id": packet["id"], "result": {"turn": {"id": TURN}}})
+        session.messages.put({"method": "thread/tokenUsage/updated", "params": {
+            "threadId": SESSION, "turnId": "other-turn" if condition == "other_turn" else TURN,
+            "tokenUsage": {"total": dict(zip(("inputTokens", "cachedInputTokens", "outputTokens"), counts, strict=True))},
+        }})
+        session.messages.put({"method": "item/completed", "params": {
+            "threadId": SESSION, "turnId": TURN,
+            "item": {"type": "agentMessage", "phase": "final_answer", "text": '{"answer":"done"}'},
+        }})
+        session.messages.put({"method": "turn/completed", "params": {
+            "threadId": SESSION, "turn": {"id": TURN, "status": "completed"},
+        }})
+
+    observed = []
+    monkeypatch.setattr(session, "_write", write)
+    with closing(session):
+        session.send(PROMPT, on_usage_observed=observed.append)
+    expected = {"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
+    assert observed == ([expected] if condition == "first" else [])
 
 
 @pytest.mark.parametrize("missing_first", [True, False], ids=["missing-first", "missing-last"])
