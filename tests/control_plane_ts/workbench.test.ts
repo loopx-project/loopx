@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
@@ -62,6 +62,63 @@ test('the shared OAR host gets Core storage and system paths without Workbench o
   const env = oarHostEnvironment({ HOME: '/core-home', PATH: '/core-bin', LOOPX_OAR_HOST_DIR: '/core-host',
     OPENAI_API_KEY: 'provider-key', LOOPX_WORKBENCH_HUB_TOKEN: 'relay-key', LOOCHAT_HUB_TOKEN: 'legacy-relay-key', LOOPX_OAR_HOST_TOKEN: 'daemon-key' });
   assert.deepEqual(env, { HOME: '/core-home', PATH: '/core-bin', LOOPX_OAR_HOST_DIR: '/core-host' });
+});
+
+test('a registered Workbench service supplies its Node to agent tools after relaunch', { skip: process.platform === 'win32' }, t => {
+  const state = realpathSync(mkdtempSync(join(tmpdir(), 'wb-node-')));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const app = workbenchBuild(state);
+  const daemonDir = join(app, 'packages/daemon');
+  const projectDir = join(state, 'agent-project');
+  mkdirSync(projectDir);
+  const relativeNode = join(daemonDir, 'bundled node');
+  symlinkSync(process.execPath, relativeNode);
+  const cli = fileURLToPath(new URL('../../apps/workbench/packages/daemon/bin/loopx-context', import.meta.url));
+  const runner = fileURLToPath(new URL('../../loopx/control_plane/runtime/workbench_service.ts', import.meta.url));
+  writeFileSync(join(state, 'launch.json'), JSON.stringify({ appDir: app }));
+  writeFileSync(join(state, '.env'), 'LOOPX_WORKBENCH_TOKEN=fixture\n');
+  writeFileSync(join(app, 'packages/daemon/dist/index.js'), [
+    "import { spawnSync } from 'node:child_process';",
+    `const daemonCli = spawnSync(${JSON.stringify(cli)}, ['--help'], { encoding: 'utf8' });`,
+    `const projectCli = spawnSync(${JSON.stringify(cli)}, ['--help'], { cwd: ${JSON.stringify(projectDir)}, encoding: 'utf8' });`,
+    "console.log(JSON.stringify({",
+    "  node: process.env.LOOPX_NODE_BIN,",
+    "  ran: daemonCli.stdout.includes('loopx-context agents'),",
+    "  projectRan: projectCli.stdout.includes('loopx-context agents'),",
+    "  projectStatus: projectCli.status,",
+    "}));",
+  ].join('\n'));
+  const emptyPath = join(state, 'no-host-tools');
+  mkdirSync(emptyPath);
+  const hostPath = join(state, 'host-with-node');
+  mkdirSync(hostPath);
+  symlinkSync(process.execPath, join(hostPath, 'node'));
+  const plan = servicePlan(state, { runner, home: state, path: emptyPath });
+  const run = (override?: string, path = emptyPath) => {
+    const env = { ...plan.environment, PATH: path, ...(override === undefined ? {} : { LOOPX_NODE_BIN: override }) };
+    const child = spawnSync(plan.args[0], plan.args.slice(1), { env, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(readFileSync(join(state, 'daemon.log'), 'utf8').trim().split('\n').at(-1)!);
+  };
+  assert.deepEqual(run(), { node: realpathSync(process.execPath), ran: true, projectRan: true, projectStatus: 0 });
+  const missing = join(state, 'missing node');
+  assert.deepEqual(run(missing), { node: missing, ran: false, projectRan: false, projectStatus: 127 });
+
+  // Relative LOOPX_NODE_BIN configured in .env or service env must be pinned to an absolute
+  // executable path so agent commands launched from separate project directories succeed.
+  writeFileSync(join(state, '.env'), 'LOOPX_WORKBENCH_TOKEN=fixture\nLOOPX_NODE_BIN="./bundled node"\n');
+  assert.deepEqual(run(undefined, hostPath), { node: relativeNode, ran: true, projectRan: true, projectStatus: 0 });
+  writeFileSync(join(state, '.env'), 'LOOPX_WORKBENCH_TOKEN=fixture\n');
+  assert.deepEqual(run('./bundled node', hostPath), { node: relativeNode, ran: true, projectRan: true, projectStatus: 0 });
+
+  // Invalid relative override must still fail closed with exit 127 even when host PATH has node.
+  writeFileSync(join(state, '.env'), 'LOOPX_WORKBENCH_TOKEN=fixture\nLOOPX_NODE_BIN="./absent node"\n');
+  assert.deepEqual(run(undefined, hostPath), {
+    node: join(daemonDir, 'absent node'),
+    ran: false,
+    projectRan: false,
+    projectStatus: 127,
+  });
 });
 
 test('managed launch keeps its Core locator across service restarts and Workbench account overrides', async () => {

@@ -19,6 +19,7 @@ from typing import Any, Self
 
 from ..control_plane.runtime.node_probe import (
     MINIMUM_NODE_VERSION_TEXT,
+    NODE_BIN_ENV_VAR,
     node_typescript_flags,
     probe_node,
     resolve_node_executable,
@@ -441,9 +442,9 @@ def handle_opencode2_goal_worker_command(
         }
         print_payload(payload, args.format, _render_worker_markdown)
         return 1
-    if engine == "oar":
+    if engine == "oar" or os.environ.get(NODE_BIN_ENV_VAR, "").strip(" \t"):
         probe = probe_node()
-        node_executable = probe.executable or resolve_node_executable()
+        node_executable = probe.executable
         if not probe.ready or not node_executable:
             payload = {
                 "ok": False,
@@ -457,6 +458,9 @@ def handle_opencode2_goal_worker_command(
                 payload["recommended_action"] = probe.recommended_action
             print_payload(payload, args.format, _render_worker_markdown)
             return 1
+    else:
+        node_executable = resolve_node_executable() or "node"
+    if engine == "oar":
         node_args = [
             node_executable,
             "--no-warnings",
@@ -482,7 +486,7 @@ def handle_opencode2_goal_worker_command(
     else:
         worker_path = _materialized_worker_path()
         node_args = [
-            resolve_node_executable() or "node",
+            node_executable,
             str(worker_path),
             "--goal-id",
             args.goal_id,
