@@ -3,6 +3,9 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -289,7 +292,7 @@ def test_managed_identity_rejections_do_not_create_or_resume_a_host(steward, tmp
     assert capture.read_bytes() == before_calls and store.list_sessions() == before_sessions
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("explicit_selection", [True], ids=["ready"])
 def test_local_managed_session_reuses_native_turn_and_declared_validation(
     steward, tmp_path, monkeypatch, provider, explicit_selection,
@@ -363,6 +366,43 @@ def test_local_managed_session_reuses_native_turn_and_declared_validation(
     calls = [json.loads(row) for row in capture.read_bytes()[len(before_calls):].splitlines()]
     assert runtime.adapters[sid].session.sandbox == "read-only"
     assert all(row.get("params", {}).get("sandbox", "read-only") == "read-only" for row in calls)
+    [resume] = [row["params"] for row in calls if row["method"] == "thread/resume"]
+    transport = resume.get("config", {}).get("shell_environment_policy", {}).get("set", {})
+    assert transport.get("LOOPX_EFFECT_RUNTIME_TRANSPORT") == ("stdio" if os.name == "posix" else None)
+
+    if os.name == "posix":
+        [request] = [row["params"] for row in calls if row["method"] == "turn/start"]
+        [native_text] = [entry["text"] for entry in request["input"] if entry["type"] == "text"]
+        prompt = native_text.split("Turn request:\n", 1)[1]
+        model_input, _ = json.JSONDecoder().raw_decode(prompt)
+        details = model_input["detail_ref"]
+        capture_ref = details["captured_decision"]
+        private_capture = Path(capture_ref["path"])
+        original_capture = private_capture.read_bytes()
+        assert capture_ref["sha256"] == hashlib.sha256(original_capture).hexdigest()
+        reader = [*shlex.split(details["context_read"]), "--select", "/selected_todo/todo_id"]
+        assert reader[reader.index("--capture-sha256") + 1] == capture_ref["sha256"]
+
+        def read_original():
+            return subprocess.run(reader, cwd=observation.parent, text=True, capture_output=True,
+                                  env={**os.environ, **transport}, check=False, timeout=30)
+
+        readback = read_original()
+        assert readback.returncode == 0, readback.stdout + readback.stderr
+        page = json.loads(readback.stdout)
+        assert page["sha256"] == capture_ref["sha256"]
+        resumed, _ = json.JSONDecoder().raw_decode(page["content"])
+        assert resumed["selections"] == [{"pointer": "/selected_todo/todo_id", "value": todo_id}]
+        try:
+            private_capture.write_bytes(original_capture + b" ")
+            assert read_original().returncode != 0
+            private_capture.unlink()
+            assert read_original().returncode != 0
+        finally:
+            private_capture.write_bytes(original_capture)
+        recovered = read_original()
+        assert recovered.returncode == 0
+        assert json.loads(recovered.stdout)["content"] == page["content"]
     assert not [row for row in calls if row["method"] in {"thread/start", "thread/goal/set", "thread/inject_items"}]
     after_calls = capture.read_bytes()
     replay, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="local-native-1", todo_id=requested_todo)
