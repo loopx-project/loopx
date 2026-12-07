@@ -241,6 +241,28 @@ test("scalar and digest review sources exclude evidence windows and restricted d
   }
 });
 
+test("a delegation-only review retains its admitted revision instead of borrowing the live one", () => {
+  const selected = "replan-0000000000000001";
+  const kind = "unlinked_incoming_delegation";
+  const oldRevision = "a".repeat(64) + ":1";
+  const newRevision = "a".repeat(64) + ":2";
+  const source = {schema_version: "autonomous_replan_obligation_v0", required: true,
+    obligation_id: selected, agent_id: "reviewer", trigger_count: 1,
+    triggers: [{kind, frontier_revision: oldRevision}], stop_condition: "Stay in scope."};
+  const receipt = projectReplanSemantics({operation: "receipt_review_source", agent_id: "reviewer", obligation: source});
+  assert.deepEqual(receipt.review_source, {kind, frontier_revision: oldRevision, stop_condition: source.stop_condition});
+  const live = {...source, obligation_id: "replan-0000000000000002", triggers: [{kind, frontier_revision: newRevision}]};
+  const request = {operation: "receipt_bound_obligation", guard_scoped: true, selected_obligation_id: selected,
+    agent_id: "reviewer", replay_phase: "open", current_obligation: live, transition_candidates: []};
+  const restored = projectReplanSemantics({...request, receipt_review: receipt.review_source});
+  assert.equal((restored.obligation as JsonObject).obligation_id, selected);
+  assert.deepEqual((restored.obligation as JsonObject).triggers, source.triggers);
+  for (const frontier_revision of [undefined, "a".repeat(64) + ":0", "a".repeat(64) + ":9007199254740992"]) {
+    assert.throws(() => projectReplanSemantics({...request,
+      receipt_review: {kind, stop_condition: source.stop_condition, frontier_revision}}), /identity conflicts/);
+  }
+});
+
 test("a digest-bound review keeps its receipt id across equivalent frontier regeneration", () => {
   const originalId = "replan-1111111111111111";
   const currentId = "replan-2222222222222222";

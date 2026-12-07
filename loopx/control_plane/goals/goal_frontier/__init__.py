@@ -64,6 +64,7 @@ from .acceptance import (
 from .ack_policy import (
     attach_rejected_replan_feedback,
     autonomous_replan_ack_satisfies_obligation,
+    receipt_bound_delegation_successor_candidate,
     replan_successor_transition_ack,
 )
 from .fallback_source import (
@@ -1274,6 +1275,7 @@ def build_goal_frontier_projection_context_from_status(
     agent_profile: PayloadView | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
+    receipt_bound_replan_review: PayloadView | None = None,
     replan_explore_reader: Callable[[str, str | None], PayloadView | None] | None = None,
     preferred_todo_id: str | None = None,
 ) -> GoalFrontierProjectionContext:
@@ -1422,6 +1424,10 @@ def build_goal_frontier_projection_context_from_status(
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         unbound_vision_observed_at=unbound_vision_observed_at,
     )
+    delegation_candidate = receipt_bound_delegation_successor_candidate(
+        review=receipt_bound_replan_review, obligation_id=receipt_bound_replan_obligation_id,
+        agent_id=agent_id, agent_todo_summary=agent_todo_summary, agent_todo_items=agent_todo_source_items,
+    )
     if _obligation_satisfied_by_ack(
         frontier_replan_obligation, frontier_transition_ack or effective_replan_ack,
         acceptance_gaps=source_acceptance_gaps, todo_succession_gap_open=todo_succession_gap_open,
@@ -1473,6 +1479,7 @@ def build_goal_frontier_projection_context_from_status(
             *historical_ack_candidates,
             *capability_transitions,
             *([lifecycle_candidate] if lifecycle_candidate else []),
+            *([delegation_candidate] if delegation_candidate else []),
         ],
     })
 

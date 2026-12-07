@@ -232,6 +232,7 @@ def _build_writeback_projection_context(
     guard_semantic_replan_obligation_id: str | None,
     receipt_bound_guard_recorded_at: str | None,
     receipt_bound_guard_turn_instance_id: str | None,
+    receipt_bound_replan_review: Mapping[str, Any] | None,
     goal_ref: Mapping[str, Any] | None,
     admission_event_id: str | None,
     capability_evidence: CapabilityReplanEvidence | None,
@@ -299,6 +300,7 @@ def _build_writeback_projection_context(
         goal_status=str((registry_goal or {}).get("status") or "active"),
         receipt_bound_replan_obligation_id=(guard_semantic_replan_obligation_id if guard_scoped else None),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        receipt_bound_replan_review=receipt_bound_replan_review if guard_scoped else None,
         preferred_todo_id=settlement_todo_id,
         agent_profile=(
             cast(dict[str, Any], cast(dict[str, Any], agent_identity).get("agent_profile"))
@@ -400,6 +402,7 @@ def qualify_replan_writeback(
         guard_semantic_replan_obligation_id=guard_semantic_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        receipt_bound_replan_review=receipt_bound_replan_review,
         goal_ref=goal_ref,
         admission_event_id=admission_event_id,
         capability_evidence=capability_evidence,
