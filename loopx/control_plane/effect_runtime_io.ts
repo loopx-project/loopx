@@ -154,6 +154,10 @@ function mutationLockClaimPath(targetPath: string, token: string): string {
   return `${lockPath}.claim.${tokenDigest}`;
 }
 
+function mutationLockAbandonmentPath(lockPath: string, token: string): string {
+  return `${lockPath}.abandoned.${createHash("sha256").update(token, "utf8").digest("hex")}`;
+}
+
 export async function mutationLockOwner(
   targetPath: string,
 ): Promise<MutationLockOwner | null> {
@@ -252,7 +256,11 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
   const identity = await readFileIdentity(path);
   if (!identity) return false;
   const owner = await readMutationLockOwner(path);
-  if (owner && processIsAlive(owner.pid)) return false;
+  const abandonment = owner ? mutationLockAbandonmentPath(path, owner.token) : null;
+  const abandoned = abandonment !== null && await stat(abandonment).then(
+    (entry) => entry.isFile(), () => false,
+  );
+  if (owner && !abandoned && processIsAlive(owner.pid)) return false;
   if (!owner) {
     try {
       if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) return false;
@@ -270,7 +278,7 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
   try {
     const current = await readMutationLockOwner(path);
     if (owner && (!current || current.token !== owner.token)) return false;
-    if (current && processIsAlive(current.pid)) return false;
+    if (current && !abandoned && processIsAlive(current.pid)) return false;
     if (!current) {
       try {
         if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) {
@@ -298,6 +306,7 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
     }
   }
   await rm(stalePath, { force: true });
+  if (abandoned && abandonment) await rm(abandonment, { force: true }).catch(() => {});
   return true;
 }
 
@@ -428,6 +437,9 @@ export async function releaseFileMutationLock(
         throw error;
       }
       await rm(retiredPath, { force: true });
+      if (existingClaim) {
+        await rm(mutationLockAbandonmentPath(lockPath, token), { force: true }).catch(() => {});
+      }
       return true;
     } finally {
       await rm(retiredPath, { force: true });
