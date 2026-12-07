@@ -1704,6 +1704,10 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     // Its revision/instructions alone cannot fulfill that pre-work delivery.
     include(...source, "content", "current");
     include(...source, "content", "outcome_context");
+    if (object(_source)?.kind === "external_verify_tree_packs") {
+      include(...source, "content", "schema_version");
+      include(...source, "content", "packs");
+    }
     const sourceRow = object(_source), content = object(sourceRow?.content);
     const requirements = object(object(content?.goal_acceptance_contract)?.outcome_requirements);
     const outcomes = requirements?.outcomes;
