@@ -544,3 +544,76 @@ test("stacked rules in different units cannot hold one bound", () => {
   assert.equal(decision.decision, "deny");
   assert.equal(decision.reason_code, "spend_launch_bound_unavailable");
 });
+
+test("a policy change between observation and reservation is rejected", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "7d", amount: 100,
+    owner_reference: "owner", expected_revision: 1,
+  });
+  await assert.rejects(
+    () => manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "stale-window",
+      // The observation was measured against the 24h policy (revision 1).
+      observations: {"": { unit: "tokens", observed: 10, coverage: "complete" }},
+      rule_bindings: {"": { revision: 1, window: "24h", unit: "tokens", amount: 100, mode: "hard" }},
+      launch_bound: { unit: "tokens", amount: 20, source: "host", readback_id: "r1" },
+    }),
+    /different ceiling policy/,
+  );
+  const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
+  assert.equal((read.outstanding_reserved as unknown[]).length, 0);
+  assert.equal(read.configuration_revision, 2);
+}));
+
+test("matching rule bindings still admit against the current policy", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "bound-ok",
+    observations: {"": { unit: "tokens", observed: 10, coverage: "complete" }},
+    rule_bindings: {"": { revision: 1, window: "24h", unit: "tokens", amount: 100, mode: "hard" }},
+    launch_bound: { unit: "tokens", amount: 20, source: "host", readback_id: "r1" },
+  });
+  assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+}));
+
+test("replay returns the first soft-warning decision unchanged", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "soft", window: "24h", amount: 100,
+    unknown_spend: "admit_with_warning",
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const input = {
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "soft-warn",
+    observations: {"": { unit: "tokens", observed: 5, coverage: "partial" as const }},
+  };
+  const first = await manageSpendCeiling(input);
+  const firstDecision = first.decision as Record<string, unknown>;
+  assert.equal(firstDecision.decision, "admit");
+  assert.equal(firstDecision.warning, "spend_measurement_incomplete");
+  assert.equal(firstDecision.mode, "soft");
+  assert.equal(firstDecision.window, "24h");
+  assert.equal(firstDecision.observed, 5);
+  assert.equal(firstDecision.coverage, "partial");
+  // A second process loads the store from disk before replaying the request.
+  const replay = await manageSpendCeiling(input);
+  assert.equal(replay.replay, true);
+  const replayDecision = replay.decision as Record<string, unknown>;
+  assert.equal(replayDecision.warning, firstDecision.warning);
+  assert.equal(replayDecision.mode, firstDecision.mode);
+  assert.equal(replayDecision.window, firstDecision.window);
+  assert.equal(replayDecision.observed, firstDecision.observed);
+  assert.equal(replayDecision.coverage, firstDecision.coverage);
+  const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
+  assert.equal((read.outstanding_reserved as unknown[]).length, 1);
+}));

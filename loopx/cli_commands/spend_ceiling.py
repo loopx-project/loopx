@@ -147,6 +147,27 @@ def _observed_for_rules(
     return observations
 
 
+def _rule_bindings(rules: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Pin each observation to the policy revision it was measured against.
+
+    The reservation write re-reads the current rules under its lock. Passing
+    this fingerprint lets that transaction reject an observation read before a
+    window change instead of grading the old count against the new window.
+    """
+    bindings: dict[str, dict[str, Any]] = {}
+    for rule in rules:
+        agent_id = rule.get("agent_id")
+        key = str(agent_id) if agent_id is not None else ""
+        bindings.setdefault(key, {
+            "revision": rule.get("revision"),
+            "window": rule.get("window"),
+            "unit": rule.get("unit"),
+            "amount": rule.get("amount"),
+            "mode": rule.get("mode"),
+        })
+    return bindings
+
+
 def _render_spend_ceiling(result: dict[str, Any]) -> str:
     lines = [
         f"Goal: {result['goal_id']}",
@@ -387,6 +408,7 @@ def handle_spend_ceiling_command(
                     payload["observations"] = _observed_for_rules(
                         root, args.goal_id, rules
                     )
+                    payload["rule_bindings"] = _rule_bindings(rules)
             if args.launch_bound_amount is not None:
                 payload["launch_bound"] = {
                     "unit": args.launch_bound_unit or args.observed_unit or rule_unit,

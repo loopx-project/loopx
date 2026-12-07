@@ -59,6 +59,9 @@ type Reservation = {
   created_at: string;
   terminal_evidence: string | null;
   actual: number | null;
+  /** The typed decision that admitted this request. A replay of the same
+   * request returns it unchanged instead of reconstructing a weaker answer. */
+  decision: SpendDecision | null;
 };
 type Store = {
   schema_version: typeof SPEND_CEILING_SCHEMA;
@@ -120,6 +123,99 @@ export function spendCeilingStorePath(runtimeRoot: string, goalId: string): stri
   });
 }
 
+const SPEND_REASONS = [
+  "within_ceiling",
+  "spend_ceiling_exceeded",
+  "spend_measurement_unreadable",
+  "spend_measurement_incomplete",
+  "spend_price_unknown",
+  "spend_launch_bound_unavailable",
+  "unconfigured",
+] as const;
+
+function nullableNumber(value: unknown, name: string): number | null {
+  if (value == null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    fail(`${name} must be a finite number`);
+  }
+  return value;
+}
+
+/** Decode the decision saved with an admitted reservation. Only the identity,
+ * verdict and typed fields are re-validated; the record is written by this
+ * owner and only read back for replay. */
+function storedDecision(value: unknown, goal: string, agentId: string | null): SpendDecision {
+  const p = requireJsonObject(value, "reservation decision");
+  if (p.schema_version !== SPEND_CEILING_DECISION_SCHEMA || p.goal_id !== goal) {
+    fail("reservation decision identity/schema mismatch");
+  }
+  if ((p.agent_id ?? null) !== agentId) {
+    fail("reservation decision scope does not match the reservation");
+  }
+  return {
+    schema_version: SPEND_CEILING_DECISION_SCHEMA,
+    goal_id: goal,
+    agent_id: agentId,
+    decision: requireStringLiteral(p.decision, ["admit", "deny"] as const, "decision"),
+    reason_code: requireStringLiteral(p.reason_code, SPEND_REASONS, "reason_code"),
+    mode: p.mode == null ? null : mode(p.mode),
+    unit: p.unit == null ? null : unit(p.unit),
+    window: p.window == null ? null : windowOf(p.window),
+    ceiling: nullableNumber(p.ceiling, "ceiling"),
+    observed: nullableNumber(p.observed, "observed"),
+    coverage: text(p.coverage, "coverage"),
+    launch_bound: nullableNumber(p.launch_bound, "launch_bound"),
+    headroom_before: nullableNumber(p.headroom_before, "headroom_before"),
+    warning: p.warning == null ? null : text(p.warning, "warning"),
+  };
+}
+
+type RuleBinding = {
+  revision: number;
+  window: SpendWindow;
+  unit: SpendUnit;
+  amount: number;
+  mode: SpendMode;
+};
+
+/** Decode the policy fingerprint an observation was measured against. A caller
+ * that supplies raw amounts (or an older CLI) may omit it; the lock-side
+ * comparison is what closes the read-then-write window. */
+function ruleBindings(value: unknown): Record<string, RuleBinding> | null {
+  if (value == null) return null;
+  const p = requireJsonObject(value, "rule bindings");
+  const out: Record<string, RuleBinding> = {};
+  for (const [key, raw] of Object.entries(p)) {
+    const b = requireJsonObject(raw, "rule binding");
+    const u = unit(b.unit);
+    out[key] = {
+      revision: nonNegative(b.revision, "rule binding revision"),
+      window: windowOf(b.window),
+      unit: u,
+      amount: positiveAmount(b.amount, u),
+      mode: mode(b.mode),
+    };
+  }
+  return out;
+}
+
+function assertRuleBindings(
+  bindings: Record<string, RuleBinding> | null,
+  rules: Rule[],
+): void {
+  if (bindings === null) return;
+  for (const [key, b] of Object.entries(bindings)) {
+    const rule = rules.find(r => (r.agent_id ?? "") === key);
+    if (!rule) {
+      fail("observed spend was measured against a scope with no current ceiling rule");
+    }
+    if (rule.revision !== b.revision || rule.window !== b.window
+      || rule.unit !== b.unit || rule.amount !== b.amount || rule.mode !== b.mode) {
+      fail("observed spend was measured against a different ceiling policy; re-read and retry");
+    }
+  }
+}
+
 function decode(value: unknown, goal: string): Store {
   const p = requireJsonObject(value, "spend ceiling store");
   if (p.schema_version !== SPEND_CEILING_SCHEMA || p.goal_id !== goal) {
@@ -177,6 +273,8 @@ function decode(value: unknown, goal: string): Store {
       created_at: text(r.created_at, "created_at"),
       terminal_evidence: r.terminal_evidence == null ? null : text(r.terminal_evidence, "terminal_evidence"),
       actual: r.actual == null ? null : nonNegativeSpend(r.actual, u, "actual"),
+      // Older reservations predate the record; they keep the legacy replay.
+      decision: r.decision == null ? null : storedDecision(r.decision, goal, agentId),
     };
   });
   return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations};
@@ -426,6 +524,11 @@ function reservationView(r: Reservation): JsonObject {
 }
 
 function replayDecision(r: Reservation): SpendDecision {
+  if (r.decision) {
+    // A repeated request reads back exactly what the first admission returned,
+    // including a soft warning and its rule mode/window/observation.
+    return {...r.decision};
+  }
   const breached = r.state === "breached";
   return {
     schema_version: SPEND_CEILING_DECISION_SCHEMA,
@@ -502,6 +605,9 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     const existing = store.rules.find(r => r.agent_id === s.agent_id) ?? null;
     if (operation === "preview" || operation === "admit") {
       const rules = applicableSpendRules(store.rules, s.agent_id);
+      // The CLI observes usage before this writes the reservation. A policy
+      // change in that gap must not grade old usage against the new window.
+      assertRuleBindings(ruleBindings(p.rule_bindings), rules);
       const observed = observations(p.observations, rules);
       const units = new Set(rules.map(r => r.unit));
       const bound = launchBound(p.launch_bound, units.size === 1 ? [...units][0] : null);
@@ -521,6 +627,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         unit: heldUnit, amount: bound ? bound.amount : 0,
         bounded: bound !== null, state: "reserved",
         created_at: new Date().toISOString(), terminal_evidence: null, actual: null,
+        decision,
       };
       store.reservations = [...store.reservations, reservation];
       await atomicWriteJson(path, store);

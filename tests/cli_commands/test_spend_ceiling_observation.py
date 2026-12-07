@@ -4,12 +4,17 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from loopx.cli import build_parser
 from loopx.cli_commands.spend_ceiling import (
     _observed_for_rules,
     _observed_spend,
+    _rule_bindings,
     handle_spend_ceiling_command,
 )
+from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
 
 GOAL_ID = "spend-goal"
 
@@ -291,3 +296,45 @@ def test_preview_fails_closed_on_partial_history(tmp_path: Path) -> None:
 
     assert rc == 0, payload
     assert payload["decision"]["reason_code"] == "spend_measurement_incomplete", payload["decision"]
+
+
+def test_rule_bindings_pin_the_observed_policy(tmp_path: Path) -> None:
+    rows = [_run("recent", ago=timedelta(hours=2), usage=_usage(input_tokens=10))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    rules = readback["contributing_rules"]
+    bindings = _rule_bindings(rules)
+    rule = rules[0]
+    assert bindings[""] == {
+        "revision": rule["revision"],
+        "window": rule["window"],
+        "unit": rule["unit"],
+        "amount": rule["amount"],
+        "mode": rule["mode"],
+    }
+
+
+def test_stale_rule_bindings_are_rejected_before_the_reservation_write(tmp_path: Path) -> None:
+    rows = [_run("recent", ago=timedelta(hours=2), usage=_usage(input_tokens=10))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    stale = _rule_bindings(readback["contributing_rules"])
+    # The operator changes the window after the observation was read.
+    _configure(tmp_path, root, [{"amount": 100, "window": "7d"}])
+    with pytest.raises(EffectRuntimeRejected) as caught:
+        effect_runtime_result("quota.spend_ceiling.manage", {
+            "runtime_root": str(root),
+            "goal_id": GOAL_ID,
+            "operation": "admit",
+            "request_id": "stale-window",
+            "observations": {"": {"unit": "tokens", "observed": 10, "coverage": "complete"}},
+            "rule_bindings": stale,
+            "launch_bound": {"unit": "tokens", "amount": 20, "source": "host",
+                             "readback_id": "r1"},
+        })
+    assert "different ceiling policy" in str(caught.value)
+    _, after = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert after["outstanding_reserved"] == []
+    assert after["configuration_revision"] == readback["configuration_revision"] + 1
