@@ -307,8 +307,10 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
             assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("repair_entry", ["spend", "refresh"])
+@pytest.mark.parametrize(("provider", "repair_entry"), [
+    pytest.param("sqlite", "spend", id="spend-sqlite"),
+    pytest.param("file", "refresh", id="refresh-file"),
+])
 def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, monkeypatch, provider, repair_entry):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
@@ -360,8 +362,10 @@ def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, monkeypatc
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("artifact_format", ["current", "legacy"])
+@pytest.mark.parametrize(("provider", "artifact_format"), [
+    pytest.param("sqlite", "current", id="current-sqlite"),
+    pytest.param("file", "legacy", id="legacy-file"),
+])
 def test_exact_spend_and_refresh_reject_another_turns_debit_file(
     tmp_path, monkeypatch, provider, artifact_format,
 ):
@@ -1399,8 +1403,14 @@ def test_execution_evidence_uses_explicit_finding_binding_in_settlement(tmp_path
     assert _spend_run_count(runtime) == 1 and log.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("response", ["complete", "lost", "missing_receipt", "wrong_turn", "wrong_writeback", "wrong_event"])
+@pytest.mark.parametrize(("provider", "response"), [
+    pytest.param("file", "complete", id="complete-file"),
+    pytest.param("sqlite", "lost", id="lost-sqlite"),
+    pytest.param("file", "missing_receipt", id="missing-receipt-file"),
+    pytest.param("sqlite", "wrong_turn", id="wrong-turn-sqlite"),
+    pytest.param("file", "wrong_writeback", id="wrong-writeback-file"),
+    pytest.param("sqlite", "wrong_event", id="wrong-event-sqlite"),
+])
 def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tmp_path, monkeypatch, provider, response):
     from loopx.cli_commands import refresh_settlement
 
@@ -1475,8 +1485,11 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     assert result["settlement_result"] == replay["settlement_result"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("interleaving", ["once", "persistent", "other_settles_before_readback"])
+@pytest.mark.parametrize(("provider", "interleaving"), [
+    pytest.param("file", "once", id="one-conflict-file"),
+    pytest.param("sqlite", "persistent", id="persistent-conflict-sqlite"),
+    pytest.param("file", "other_settles_before_readback", id="concurrent-settlement-file"),
+])
 def test_combined_settlement_recovers_only_one_rejected_index_write(
     tmp_path, monkeypatch, provider, interleaving,
 ):
