@@ -290,6 +290,9 @@ def _prepare_quota_replan_context(
             receipt_bound_replan_obligation_id if reconstruct_review else None
         ),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        receipt_bound_replan_review=(
+            receipt_bound_replan_review if reconstruct_review and receipt_bound_replan_guard_scoped else None
+        ),
         preferred_todo_id=preferred_todo_id,
     )
     replan_obligation = (

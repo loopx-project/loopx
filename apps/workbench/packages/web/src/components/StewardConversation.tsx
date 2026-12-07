@@ -12,6 +12,7 @@ import {
   StewardInlineCards,
   StewardStatusDock,
 } from './StewardInlineCards';
+import { StewardWorkSteps } from './StewardWorkSteps';
 import {
   applyManagerEvent, interruptManagerTurn, openManagerSession, readManagerCapabilities, readManagerHistory,
   restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
@@ -354,7 +355,7 @@ export function StewardConversation({
       .catch(() => {
         // The turn ended but the history did not come back; keep what streamed rather than blanking.
         if (!stillCurrent()) return;
-        showTurn(ended.answer ? { ...ended, state: 'idle', steps: [] } : null);
+        showTurn(ended.answer ? { ...ended, state: 'idle', steps: [], workSteps: [] } : null);
       });
   };
 
@@ -624,6 +625,7 @@ export function StewardConversation({
         {turn.steps.length ? <ul className="steward-steps" aria-label={t('loopx.stewardSteps')}>
           {turn.steps.map((step, index) => <li key={index}>{step}</li>)}
         </ul> : null}
+        {turn.workSteps?.length ? <StewardWorkSteps key={turn.turnId} steps={turn.workSteps} live={turn.state === 'streaming' || turn.state === 'stopping'} /> : null}
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>
           <EntityMarkdown
             text={turn.answer}

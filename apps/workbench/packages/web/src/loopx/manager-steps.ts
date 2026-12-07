@@ -1,0 +1,27 @@
+import type { TurnStep } from '../../../../../presentation/dashboard/src/data/turn-step-contract';
+
+/** Read-only subset of the existing Core TurnStep DTO. No raw reasoning or new fields. */
+export type ManagerWorkStep = Pick<TurnStep, 'id' | 'kind' | 'state' | 'title' | 'detail' | 'exit_code' | 'duration_ms'>;
+
+export function mergeManagerWorkStep(current: readonly ManagerWorkStep[] = [], value: unknown): ManagerWorkStep[] {
+  if (!value || typeof value !== 'object') return [...current];
+  const raw = value as Record<string, unknown>;
+  // Reasoning remains on the existing activity-label path, not this detail reader.
+  if (typeof raw.kind !== 'string' || typeof raw.state !== 'string'
+    || !['command', 'tool', 'search', 'file_change'].includes(raw.kind)
+    || !['running', 'completed', 'failed'].includes(raw.state)
+    || typeof raw.id !== 'string' || !raw.id || raw.id.length > 160
+    || typeof raw.title !== 'string' || raw.title.length > 200
+    || (raw.detail !== undefined && (typeof raw.detail !== 'string' || raw.detail.length > 4200))) return [...current];
+  const step: ManagerWorkStep = {
+    id: raw.id, kind: raw.kind as ManagerWorkStep['kind'], state: raw.state as ManagerWorkStep['state'], title: raw.title,
+    ...(typeof raw.detail === 'string' ? { detail: raw.detail } : {}),
+    ...(typeof raw.exit_code === 'number' && Number.isSafeInteger(raw.exit_code) ? { exit_code: raw.exit_code } : {}),
+    ...(typeof raw.duration_ms === 'number' && Number.isSafeInteger(raw.duration_ms) && raw.duration_ms >= 0 ? { duration_ms: raw.duration_ms } : {}),
+  };
+  const index = current.findIndex(item => item.id === step.id);
+  if (index < 0) return [...current, step].slice(-80);
+  const previous = current[index];
+  if (previous.kind !== step.kind || (previous.state !== 'running' && step.state === 'running')) return [...current];
+  return current.map((item, i) => i === index ? { ...previous, ...step, detail: step.detail || previous.detail } : item);
+}

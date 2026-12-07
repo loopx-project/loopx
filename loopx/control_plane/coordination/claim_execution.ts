@@ -8,7 +8,9 @@ import {indexCoordinationProjection} from "./coordination_projection.ts";
 import {canonicalTaskLease, canonicalTaskLeaseAcquireFacts} from "./task_lease_state.ts";
 import {coordinationTodoWriteScopes} from "./todo_write_scopes.ts";
 import {leaseEpoch, leaseVersion, leaseIsActive, normalizeTtl, type LeaseRecord} from "../work_items/task_lease_acquire.ts";
-import {sameLeaseWorkspace, type LeaseWorkspace} from "../work_items/task_lease_workspace.ts";
+import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
+import {matchesObservedLeaseWorkspace, sameLeaseWorkspace,
+  type LeaseWorkspace} from "../work_items/task_lease_workspace.ts";
 import {leaseWriteRepository} from "../work_items/task_lease_repository.ts";
 import {evaluateTaskLeaseAcquireDecision, materializeTaskLeaseAcquire} from "../work_items/task_lease_acquire_decision.ts";
 import {decideTaskLeaseLifecycle, materializeTaskLeaseLifecycle} from "../work_items/task_lease_lifecycle_decision.ts";
@@ -24,7 +26,13 @@ export function claimExecutionReference(id: unknown, key: unknown, version: unkn
 type ExecutionInput = {goal_id: string; todo_id: string; actor_agent_id: string | null;
   registered_agents: readonly string[]; now: Date};
 
-export type ClaimWorkspaceObserver = (writeScopes: readonly string[]) => Promise<LeaseWorkspace>;
+export type ClaimWorkspaceObserver = (writeScopes?: readonly string[]) => Promise<LeaseWorkspace>;
+
+export class ClaimWorkspaceMismatch extends AuthorityStoreProtocolError {
+  constructor() {
+    super(LEASE_WORKSPACE_DIVERGENCE.reason);
+  }
+}
 
 /** A diagnostic distinction, never permission to renew or adopt another grant. */
 export class ClaimExecutionUnavailable extends AuthorityStoreProtocolError {
@@ -38,7 +46,8 @@ export class ClaimExecutionUnavailable extends AuthorityStoreProtocolError {
 /** Resolve only this accepted execution. No acquisition, adoption of a newer
  * generation, or write retry is hidden behind a progress/completion request. */
 export async function claimExecutionProof(store: AuthorityStore, head: JsonObject,
-  input: ExecutionInput, operationId: string, allowReleasedCloseout = false): Promise<{lease_idempotency_key: string; lease_expected_version: number} | null> {
+  input: ExecutionInput, operationId: string, observeWorkspace?: ClaimWorkspaceObserver,
+  allowReleasedCloseout = false): Promise<{lease_idempotency_key: string; lease_expected_version: number} | null> {
   const receipt = await store.readReceipt(operationId);
   if (receipt.status !== "found" || receipt.receipts.length !== 1) {
     throw new ClaimExecutionUnavailable("Original task claim unavailable; recover that claim before writing");
@@ -73,6 +82,9 @@ export async function claimExecutionProof(store: AuthorityStore, head: JsonObjec
     throw new ClaimExecutionUnavailable("Original task execution changed; reconcile task ownership before a new claim",
       current.status === "active");
   }
+  if (active && !await matchesObservedLeaseWorkspace(current.write_workspace, observeWorkspace)) {
+    throw new ClaimWorkspaceMismatch();
+  }
   return {lease_idempotency_key: String(current.idempotency_key), lease_expected_version: leaseVersion(current)};
 }
 
@@ -101,12 +113,15 @@ export function maintainClaimExecution(head: JsonObject, input: ExecutionInput, 
 export async function prepareClaimExecution(head: JsonObject,
   input: ExecutionInput & {operation_id: string; claimed_by: string; ttl_seconds?: number},
   observeWorkspace?: ClaimWorkspaceObserver): Promise<{lease: LeaseRecord; changed: boolean; overlapAdvisories?: JsonObject[]} |
-    {conflict: string; holder?: string}> {
+    {conflict: string; holder?: string; ownConflictingLease?: {todo_id: string; owner: string}}> {
   const index = indexCoordinationProjection(head, input.goal_id);
   const facts = canonicalTaskLeaseAcquireFacts(index, input.goal_id, input.todo_id, input.registered_agents, input.now);
   const current = facts.current;
   if (current && leaseIsActive(current, input.now)) {
     if (current.owner !== input.claimed_by) return {conflict: "todo_lease_conflict", holder: String(current.owner)};
+    if (!await matchesObservedLeaseWorkspace(current.write_workspace, observeWorkspace)) {
+      throw new ClaimWorkspaceMismatch();
+    }
     const renewed = maintainClaimExecution(head, input, current);
     return {lease: renewed ?? current, changed: renewed !== null};
   }
@@ -130,7 +145,11 @@ export async function prepareClaimExecution(head: JsonObject,
     todo: facts.todo === null ? null : {...facts.todo, claimed_by: input.claimed_by}, command});
   if (decision.outcome === "conflict") {
     const blocker = facts.other_leases[decision.conflict_indexes[0]];
-    return {conflict: decision.code, ...(typeof blocker?.owner === "string" ? {holder: blocker.owner} : {})};
+    const holder = blocker?.owner;
+    const ownConflictingLease = decision.code === "workspace_lease_conflict" && decision.conflict_indexes.length === 1 &&
+      holder === input.claimed_by && holder === input.actor_agent_id
+      ? {todo_id: blocker.todo_id, owner: holder} : undefined;
+    return {conflict: decision.code, holder, ownConflictingLease};
   }
   if (decision.outcome !== "apply") throw new AuthorityStoreProtocolError(`Task claim execution rejected: ${decision.code}`);
   const overlapAdvisories = (decision.overlap_advisory_indexes ?? []).map(index => ({
