@@ -8,10 +8,19 @@ from typing import Any
 
 from ..control_plane.effect_runtime import effect_runtime_result
 from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
+from ..control_plane.quota.ledger_readback import (
+    QUOTA_SLOT_SPENT_CLASSIFICATION,
+    QUOTA_SLOT_VOIDED_CLASSIFICATION,
+)
 from ..control_plane.quota.usage_summary import build_usage_summary
 from ..control_plane.runtime.time import now_utc, parse_timestamp
 from ..history import load_index_snapshot, load_registry
 from ..paths import resolve_runtime_root
+
+
+_LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
+    {QUOTA_SLOT_SPENT_CLASSIFICATION, QUOTA_SLOT_VOIDED_CLASSIFICATION}
+)
 
 
 def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bool:
@@ -24,6 +33,12 @@ def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bo
 
     cutoff = now_utc() - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
     for record in records:
+        if str(record.get("classification") or "") in _LEDGER_RECEIPT_CLASSIFICATIONS:
+            # Slot spend and void receipts adjust the ledger; they are not
+            # measurement subjects and never carry usage. An unclassified run
+            # is still a subject: if it carries no usage row the metric is
+            # unmeasured and the window is partial.
+            continue
         generated_at = parse_timestamp(record.get("generated_at"))
         if generated_at is None:
             return False

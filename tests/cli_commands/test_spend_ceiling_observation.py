@@ -158,6 +158,53 @@ def test_mixed_prices_are_partial_even_when_one_run_is_priced(tmp_path: Path) ->
         "unit": "usd", "observed": 0.25, "coverage": "partial"}
 
 
+def _void_receipt(*, ago: timedelta = timedelta(hours=1), slots: int = 1) -> dict:
+    """A readable slot-void ledger receipt, not a run that carried usage."""
+    receipt = _run("voided", ago=ago)
+    receipt["classification"] = "quota_slot_voided"
+    receipt["quota_event"] = {
+        "event_type": "quota_slot_voided",
+        "voided_run_generated_at": (
+            datetime.now(timezone.utc) - ago - timedelta(minutes=10)
+        ).isoformat(),
+        "slots": slots,
+    }
+    return receipt
+
+
+def test_slot_void_bookkeeping_rows_do_not_break_measured_coverage(tmp_path: Path) -> None:
+    voided = _void_receipt()
+    rows = [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=30)),
+        voided,
+    ]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 30, "coverage": "complete"}
+
+
+def test_preview_admits_when_only_bookkeeping_rows_join_measured_history(tmp_path: Path) -> None:
+    voided = _void_receipt()
+    rows = [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=30)),
+        voided,
+    ]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [
+        {"agent_id": None, "unit": "tokens", "mode": "hard", "window": "24h", "amount": 1000},
+    ])
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--preview",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-1",
+    ])
+
+    assert rc == 0, payload
+    assert payload["decision"]["decision"] == "admit", payload["decision"]
+    assert payload["decision"]["observed"] == 30, payload
+
+
 def test_each_rule_reads_its_own_scope_and_window(tmp_path: Path) -> None:
     rows = [
         _run("goal-old", ago=timedelta(days=3), usage=_usage(input_tokens=80)),
