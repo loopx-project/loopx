@@ -5,8 +5,10 @@ Installed clients resolve the packaged node_modules normally.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -75,17 +77,28 @@ def _locked_packages(root: Path) -> dict[str, dict]:
 
 
 def _bundle_files(directory: Path) -> dict[str, str]:
-    files = {}
     modules = directory / "node_modules"
     if modules.is_symlink() or not modules.is_dir():
         raise RuntimeError("OAR dependency bundle has no private node_modules tree")
-    for path in sorted(modules.rglob("*")):
+
+    def read_entry(path: Path) -> tuple[str, str] | None:
         if path.is_symlink():
             raise RuntimeError("OAR dependency bundles cannot contain symbolic links")
-        if path.is_file():
-            if path.suffix.lower() in {".node", ".dll", ".dylib", ".so", ".exe"}:
-                raise RuntimeError("OAR dependency bundle contains a platform-specific binary")
-            files[path.relative_to(directory).as_posix()] = _sha256(path)
+        if not path.is_file():
+            return None
+        if path.suffix.lower() in {".node", ".dll", ".dylib", ".so", ".exe"}:
+            raise RuntimeError("OAR dependency bundle contains a platform-specific binary")
+        return path.relative_to(directory).as_posix(), _sha256(path)
+
+    paths = iter(sorted(modules.rglob("*")))
+    if sys.platform != "darwin":
+        return dict(entry for entry in map(read_entry, paths) if entry is not None)
+
+    files = {}
+    # Overlap file opens while keeping the verified tree order and a bounded batch.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while batch := list(islice(paths, 64)):
+            files.update(entry for entry in pool.map(read_entry, batch) if entry is not None)
     return files
 
 

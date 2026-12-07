@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -132,3 +134,22 @@ def test_source_stage_retries_after_manifest_move_failure(locked_release, monkey
     oar_distribution.stage_installed_oar(source, release, prebuilt=False)
     assert oar_distribution.validate_oar_bundle(release) == target
     assert len(npm_calls) == 2
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_bundle_digest_verifies_entries_beyond_the_first_batch(tmp_path, monkeypatch, platform):
+    modules = tmp_path / "node_modules"
+    modules.mkdir()
+    expected = {}
+    for index in range(70):
+        filename = f"{index:02d}.js"
+        contents = f"file {index}\n".encode()
+        (modules / filename).write_bytes(contents)
+        expected[f"node_modules/{filename}"] = hashlib.sha256(contents).hexdigest()
+
+    monkeypatch.setattr(oar_distribution, "sys", SimpleNamespace(platform=platform))
+    assert oar_distribution._bundle_files(tmp_path) == expected
+
+    (modules / "unexpected.node").write_bytes(b"invalid")
+    with pytest.raises(RuntimeError, match="contains a platform-specific binary"):
+        oar_distribution._bundle_files(tmp_path)
