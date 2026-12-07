@@ -1003,7 +1003,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const lastSent = useMemo(() => {
     for (let i = timeline.items.length - 1; i >= 0; i--) {
       const item = timeline.items[i];
-      if (item.kind === 'user' && !item.coordination && !item.optimistic && !item.key.startsWith('voice:')) return { turnId: item.turnId, text: item.text };
+      if (item.kind === 'user' && !item.coordination && !item.childTaskReport && !item.optimistic && !item.key.startsWith('voice:')) return { turnId: item.turnId, text: item.text };
     }
     return null;
   }, [timeline.items]);
