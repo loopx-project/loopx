@@ -860,7 +860,7 @@ class ManagedSessionTurn:
             agent_delivery_allowed=agent.get("delivery_allowed"))
         return admitted
 
-    def _validation_source(self, request: dict[str, Any], todo_id: str) -> dict[str, Any]:
+    def _validation_source(self, request: dict[str, Any], todo_id: str, *, allow_observation: bool = False) -> dict[str, Any]:
         from ...control_plane.effect_runtime import (
             effect_runtime_request_scope,
             effect_runtime_result,
@@ -888,6 +888,8 @@ class ManagedSessionTurn:
             # Applicable unbound/stale checks and failed reads must never fall back.
             plan = effect_runtime_result("goal.task.validation_plan", {
                 "todo_id": todo_id, "basis": basis, "declaration": declaration})
+            if allow_observation and plan.get("reason") == "no_declaration" and plan["state"] == "unbound":
+                return {**todo, "plan": plan}
             if plan["state"] != "ready":
                 raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
             if not validation_effect_files_current(effects=plan["effects"],
@@ -911,11 +913,16 @@ class ManagedSessionTurn:
             selected = selected_turn_todo(native_request.get("turn_envelope") or {})
         if not selected.get("todo_id"):
             raise ManagedTaskValidationUnavailable("select an existing native task with independent validation")
-        self.validation_basis = self._validation_source(request, selected["todo_id"])
+        self.validation_basis = self._validation_source(request, selected["todo_id"],
+            allow_observation=request.get("work_kind") == "native_turn" and not request.get("creation_request"))
         if re.fullmatch(r"cadence_[a-f0-9]{64}", self.validation_basis.get("target_key") or "") and request.get("work_kind") != "scheduled_task":
             raise ValueError("the original calendar Task must execute through its scheduled Session admission")
         actor = request["actor"]
         workspace = Path(actor["workspace_path"])
+        if self.validation_basis["plan"]["state"] == "unbound":
+            # A read-only observation cannot authorize a material result.
+            self.task_validator = None
+            return
         validators = []
         for effect in self.validation_basis["plan"]["effects"]:
             if "criterion_id" not in effect:
@@ -948,6 +955,15 @@ class ManagedSessionTurn:
             return failed or {**receipts[-1], "summary": f"{len(receipts)} independent task checks passed"}
 
         self.task_validator = validate_checks
+
+    @property
+    def observing_undeclared_task(self) -> bool:
+        return bool(self.validation_basis and self.validation_basis["plan"].get("reason") == "no_declaration")
+
+    def recheck_observation(self, request: dict[str, Any]) -> None:
+        basis = self.validation_basis
+        if basis is None or self._validation_source(request, basis["todo_id"], allow_observation=True) != basis:
+            raise ValueError("the observed original task or its acceptance changed")
 
     def validator(self, request: dict[str, Any], *, turn_id: str):
         """Execute the current owner-resolved Goal and required Todo checks.

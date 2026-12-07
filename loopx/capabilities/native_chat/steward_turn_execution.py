@@ -235,6 +235,7 @@ def execute_steward_turn(
     governance_work = False
     report_launch_rejected = False
     managed_answer = ""
+    stop_answers: dict[tuple[object, object], str] = {}
     managed_lease: dict[str, object] | None = None
     managed_lease_request: dict[str, object] | None = None
     preparation_status: str | None = None
@@ -365,6 +366,8 @@ def execute_steward_turn(
                 raise ValueError("native task preparation no longer matches the selected Todo")
             host._task_lease_proof(selected_request, managed_lease)
 
+        observation_only = bool(managed_turn and not dispatch_governance and
+            managed_turn.observing_undeclared_task)
         prompt = build_steward_turn_prompt(
             host,
             actor=actor,
@@ -374,10 +377,14 @@ def execute_steward_turn(
             context=context,
             report_work=report_work,
             governance_work=dispatch_governance,
-            managed_turn_active=managed_turn is not None,
+            managed_turn_active=managed_turn is not None and not observation_only,
             steward_advancement=steward_advancement,
             report_context=report_context,
         )
+        if observation_only:
+            prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
+                       "with your concrete observations in summary and the actionable next step in next_action. "
+                       "The task stays open pending independent validation.")
         if steward_advancement and not dispatch_governance:
             selected_todo_id = as_mapping(authority.get("_work_identity")).get("todo_id") or request.get("todo_id")
             if selected_todo_id and managed_lease is None:
@@ -403,6 +410,8 @@ def execute_steward_turn(
                         else exclusive_file_lock(host.bindings.path, operation="native_steward_launch")
                     )
                     current(observed)
+                    if observation_only and managed_turn:
+                        managed_turn.recheck_observation(dict(request))
                 except FirstPartyHostRuntimeRejected as exc:
                     if not report_work or exc.code != "stale_goal_authority":
                         raise
@@ -468,6 +477,8 @@ def execute_steward_turn(
         finally:
             guard_owner._launch_guard = previous_guard
         current(None)
+        if observation_only and managed_turn:
+            managed_turn.recheck_observation(dict(request))
         built = _finalize_candidate_and_build_result(
             host,
             native_request=native_request,
@@ -479,15 +490,27 @@ def execute_steward_turn(
             reports=reports,
             governance_work=dispatch_governance,
             report_work=report_work,
-            managed_turn_active=managed_turn is not None,
+            managed_turn_active=managed_turn is not None and not observation_only,
             steward_advancement=steward_advancement,
             steward_actions_state=steward_actions_state,
             current_fn=current,
             normalize_advancement=normalize_advancement,
             normalize_report=normalize_report,
         )
+        if observation_only and built.get("result_kind") not in {"wait", "user_action_required", "iteration_failed"}:
+            return as_dict(build_result(native_request, None,
+                fallback_reason="Read-only observations cannot settle material work without independent validation."))
         if managed_turn or steward_advancement:
             managed_answer = str(built.get("summary") or "")
+        kind = built.get("result_kind")
+        if managed_native and not dispatch_governance and (
+            kind == "user_action_required" or (observation_only and kind == "wait")
+        ):
+            stopped_answer = managed_answer
+            next_action = built.get("next_action")
+            if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
+                stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
+            stop_answers[(built["turn_key"], kind)] = stopped_answer
         return built
 
     argv = [
@@ -684,6 +707,9 @@ def execute_steward_turn(
         result["status"] = preparation_status
         if preparation_status == "stopped":
             result.update(ok=True, result_kind="user_action_required")
+    managed_stop_answer = ""
+    if preparation_status is None and result.get("status") == "stopped":
+        managed_stop_answer = stop_answers.get((result.get("resume_turn_key"), result.get("result_kind")), "")
     _append_native_result_with_readback(host, session_id=session_id, turn_id=turn_id, result=result)
     return finalize_steward_execution_response(
         host,
@@ -700,6 +726,7 @@ def execute_steward_turn(
         steward_advancement=steward_advancement,
         steward_actions_state=steward_actions_state,
         managed_turn_validation_unavailable=bool(managed_turn and managed_turn.validation_unavailable),
+        managed_stop_answer=managed_stop_answer,
         managed_answer=managed_answer,
         managed_lease_request=managed_lease_request,
     )

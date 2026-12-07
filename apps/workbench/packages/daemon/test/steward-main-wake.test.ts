@@ -19,11 +19,16 @@ import { LocalSessions } from '../src/local-sessions.js';
 import { StewardLedgerService } from '../src/steward-ledger.js';
 import {
   buildMainWakeFingerprint,
+  CHILD_TASK_REPORT_SILENT_SENTINEL,
   formatMainWakeReport,
+  isExactChildTaskSilentReply,
+  isPendingChildTaskSilentPrefix,
   MAX_WAKE_SUMMARY_CHARS,
   resolveMainParentThreadId,
+  STARTUP_RECONCILED_FINGERPRINT_PREFIX,
   type ResolvedMainWakeItem,
 } from '../src/steward-main-wake.js';
+import { PushService } from '../src/push.js';
 import type { StewardTaskRecord } from '../src/steward-dispatch.js';
 import { HttpError } from '../src/errors.js';
 import { Store } from '../src/store.js';
@@ -127,6 +132,9 @@ async function sleep(ms: number): Promise<void> {
 interface HarnessOptions {
   dir?: string;
   wakeDebounceMs?: number;
+  wakeNow?: () => number;
+  wakeStartedAtMs?: number;
+  maxWakeStaleAgeMs?: number;
   supervisionEnabled?: boolean;
   autoReviewOnIdle?: boolean;
   independentReviewer?: NonNullable<
@@ -178,6 +186,9 @@ async function createWakeHarness(opts: HarnessOptions = {}) {
     loopx,
     dataDir,
     wakeDebounceMs: opts.wakeDebounceMs ?? 0,
+    ...(opts.wakeNow ? { wakeNow: opts.wakeNow } : {}),
+    ...(opts.wakeStartedAtMs !== undefined ? { wakeStartedAtMs: opts.wakeStartedAtMs } : {}),
+    ...(opts.maxWakeStaleAgeMs !== undefined ? { maxWakeStaleAgeMs: opts.maxWakeStaleAgeMs } : {}),
     supervision: {
       enabled: opts.supervisionEnabled ?? true,
       startTimer: false,
@@ -1561,5 +1572,367 @@ test('revoking grant on deferred idle task, exhausted transient retries, and no_
     await waitFor(() => h.ledger.dispatch.getTask(looping.task.id)?.status === 'cancelled');
   } finally {
     await h.close();
+  }
+});
+
+test('child-task-report wake carries typed metadata, supports silent NO_REPLY digestion without unread/push/preview disruption, and leaves ordinary chats unchanged', async () => {
+  assert.equal(isExactChildTaskSilentReply('NO_REPLY'), true);
+  assert.equal(isExactChildTaskSilentReply('  NO_REPLY\n'), true);
+  assert.equal(isExactChildTaskSilentReply('NO_REPLY with extra'), false);
+  assert.equal(isExactChildTaskSilentReply('no_reply'), false);
+  assert.equal(isPendingChildTaskSilentPrefix(''), true);
+  assert.equal(isPendingChildTaskSilentPrefix('N'), true);
+  assert.equal(isPendingChildTaskSilentPrefix('NO_'), true);
+  assert.equal(isPendingChildTaskSilentPrefix('NO_REPLY\n'), true);
+  assert.equal(isPendingChildTaskSilentPrefix('Note: done'), false);
+  assert.equal(isPendingChildTaskSilentPrefix('已完成'), false);
+
+  const sampleReport = formatMainWakeReport([
+    {
+      task: makeSampleTask({ id: 'task_meta_1', title: 'Audit metrics', threadId: 'child-meta-1' }),
+      signal: { reason: 'completed', turnId: 'turn-meta-1' },
+      fingerprint: 'completed:turn-meta-1',
+      effectiveStatus: 'completed',
+      resultSummary: 'All metrics green.',
+      errorMessage: null,
+    },
+  ]);
+  assert.ok(sampleReport.text.includes(CHILD_TASK_REPORT_SILENT_SENTINEL), 'prompt must teach exact NO_REPLY sentinel');
+  assert.deepEqual(sampleReport.childTaskReport, {
+    count: 1,
+    items: [
+      {
+        taskId: 'task_meta_1',
+        title: 'Audit metrics',
+        status: 'completed',
+        reason: 'completed',
+        threadId: 'child-meta-1',
+      },
+    ],
+  });
+
+  const h = await createWakeHarness({ wakeDebounceMs: 0 });
+  const push = new PushService(h.store, h.manager);
+  push.putSettings({ enabled: true, waiting: true, failure: true, notice: true, scheduled: true });
+  try {
+    const main = await h.bindMainThread('goal_silent_wake', 'Silent Wake Goal');
+    const route = { channel: 'main_conversation', goalId: 'goal_silent_wake', parentThreadId: main.id, originId: main.id };
+
+    // 1. Seed a normal user turn first so preview & unread baseline are established.
+    h.mainAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Baseline reply.' } });
+      return { stopReason: 'end_turn' };
+    });
+    await h.manager.startTurn(main.id, { text: 'Initial human request', fromUser: true });
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
+    await h.manager.updateThread(main.id, { unread: false });
+    const baselinePreview = h.store.getThread(main.id)?.preview;
+    const baselineUpdatedAt = h.store.getThread(main.id)?.updatedAt;
+    assert.equal(baselinePreview, 'Initial human request');
+    assert.equal(h.store.getThread(main.id)?.unread, false);
+
+    // 2. Child task finishes -> Main agent checks a tool and outputs streamed exact "NO" + "_REPLY"
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Routine heartbeat check ok.' } });
+      return { stopReason: 'end_turn' };
+    });
+    h.mainAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'reasoning.delta', data: { text: 'Routine intermediate update, no need to interrupt user.' } });
+      hooks.emit({ type: 'tool.start', data: { id: 'tool-check-1', title: 'Inspect status', kind: 'read' } });
+      hooks.emit({ type: 'tool.end', data: { id: 'tool-check-1', status: 'completed', output: 'ok' } });
+      hooks.emit({ type: 'message.delta', data: { text: 'NO' } });
+      hooks.emit({ type: 'message.delta', data: { text: '_REPLY' } });
+      return { stopReason: 'end_turn' };
+    });
+
+    await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.ws,
+      title: 'Routine Heartbeat',
+      objective: 'Run routine check',
+      readonly: true,
+      returnRoute: route,
+    });
+    await waitFor(() => h.turnStartsFor(main.id).length === 2);
+    const silentTurnId = h.turnStartsFor(main.id)[1]!.turnId!;
+    await waitFor(() =>
+      h.store.listTurnEvents(main.id, silentTurnId).some((ev) => ev.type === 'turn.done'),
+    );
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
+
+    const silentStart = h.turnStartsFor(main.id)[1]!;
+    const silentEvents = h.store.listTurnEvents(main.id, silentTurnId);
+    const silentDone = silentEvents.find((ev) => ev.type === 'turn.done')!;
+    assert.equal(silentStart.data.userOrigin, 'hub');
+    assert.equal((silentStart.data.childTaskReport as { count?: number })?.count, 1);
+    assert.equal(silentDone.data.silent, true, 'exact NO_REPLY on child-task-report turn must be marked silent');
+    assert.equal(silentDone.data.quiet, true, 'silent turn must also carry quiet=true');
+    assert.equal(silentDone.data.silentReason, 'no_reply');
+    assert.equal(
+      silentEvents.some((ev) => ev.type === 'message.delta'),
+      false,
+      'buffered NO_REPLY sentinel must never emit live message.delta frames',
+    );
+    assert.equal(h.store.getThread(main.id)?.unread, false, 'silent NO_REPLY digestion must not mark thread unread');
+    assert.equal(h.store.getThread(main.id)?.preview, baselinePreview, 'child-task-report turn must not overwrite thread preview');
+    assert.equal(h.store.getThread(main.id)?.updatedAt, baselineUpdatedAt, 'silent NO_REPLY digestion must not bump updatedAt');
+    assert.equal((await push.status()).records.length, 0, 'silent digestion must not trigger external push');
+    const historyPage = await h.store.history.page(main.id);
+    assert.equal(historyPage.turnIds?.includes(silentTurnId), false, 'silent turn must be omitted from ruler turnIds');
+
+    // 3. Diverging streamed prefix ("NO" + "TE: action needed") must flush completely and mark unread
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Deliverable ready for acceptance.' } });
+      return { stopReason: 'end_turn' };
+    });
+    h.mainAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'NO' } });
+      hooks.emit({ type: 'message.delta', data: { text: 'TE: Deliverable is ready for review.' } });
+      return { stopReason: 'end_turn' };
+    });
+    await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.ws,
+      title: 'Deliverable Audit',
+      objective: 'Verify release artifacts',
+      readonly: true,
+      returnRoute: route,
+    });
+    await waitFor(() => h.turnStartsFor(main.id).length === 3);
+    const visibleTurnId = h.turnStartsFor(main.id)[2]!.turnId!;
+    await waitFor(() =>
+      h.store.listTurnEvents(main.id, visibleTurnId).some((ev) => ev.type === 'turn.done'),
+    );
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
+
+    const visibleStart = h.turnStartsFor(main.id)[2]!;
+    const visibleEvents = h.store.listTurnEvents(main.id, visibleTurnId);
+    const visibleDone = visibleEvents.find((ev) => ev.type === 'turn.done')!;
+    const visibleText = visibleEvents
+      .filter((ev) => ev.type === 'message.delta')
+      .map((ev) => String(ev.data.text ?? ''))
+      .join('');
+    assert.equal((visibleStart.data.childTaskReport as { items?: Array<{ title: string }> })?.items?.[0]?.title, 'Deliverable Audit');
+    assert.equal(visibleDone.data.silent, undefined);
+    assert.equal(visibleText, 'NOTE: Deliverable is ready for review.');
+    assert.equal(h.store.getThread(main.id)?.unread, true, 'visible assistant report must mark thread unread');
+
+    // 4. Ordinary user turn where assistant literally replies "NO_REPLY" is 100% unaffected
+    await h.manager.updateThread(main.id, { unread: false });
+    h.mainAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'NO_REPLY' } });
+      return { stopReason: 'end_turn' };
+    });
+    const ordinary = await h.manager.startTurn(main.id, { text: 'Please reply literally NO_REPLY', fromUser: true });
+    assert.ok('turnId' in ordinary);
+    await waitFor(() =>
+      h.store.listTurnEvents(main.id, ordinary.turnId).some((ev) => ev.type === 'turn.done'),
+    );
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
+
+    const ordinaryStart = h.store.listTurnEvents(main.id, ordinary.turnId).find((ev) => ev.type === 'turn.started')!;
+    const ordinaryDone = h.store.listTurnEvents(main.id, ordinary.turnId).find((ev) => ev.type === 'turn.done')!;
+    const ordinaryText = h.store
+      .listTurnEvents(main.id, ordinary.turnId)
+      .filter((ev) => ev.type === 'message.delta')
+      .map((ev) => String(ev.data.text ?? ''))
+      .join('');
+    assert.equal(ordinaryStart.data.childTaskReport, undefined);
+    assert.equal(ordinaryStart.data.userOrigin, 'person');
+    assert.equal(ordinaryDone.data.silent, undefined, 'ordinary user turn must never be silently suppressed');
+    assert.equal(ordinaryText, 'NO_REPLY');
+    assert.equal(h.store.getThread(main.id)?.unread, true, 'ordinary user turn replying NO_REPLY still marks unread');
+  } finally {
+    push.dispose();
+    await h.close();
+  }
+});
+
+test('restart and staleness guards suppress historical/reconciled/interrupted tasks while preserving ledger state and allowing fresh post-boot wakes', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'steward-main-wake-guards-'));
+  try {
+    const ws = join(sharedDir, 'workspace');
+    const dataDir = join(sharedDir, 'data');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    const bootNowMs = Date.now();
+    const hoursAgoIso = new Date(bootNowMs - 4 * 60 * 60_000).toISOString();
+
+    // Seed pre-restart SQLite state with:
+    // 1. A running task whose child thread actually finished 4 hours ago (reconcileOnStart catch-up).
+    // 2. A running task interrupted by daemon restart (`recoverInterrupted` -> code='interrupted').
+    // 3. An already-idle historical task from 4 hours ago with NULL main_wake_fingerprint and a free-text question.
+    const mainId = '33333333-3333-4333-8333-333333333333';
+    const childReconciledId = '44444444-4444-4444-8444-444444444444';
+    const childInterruptedId = '55555555-5555-4555-8555-555555555555';
+    const childPreBootIdleId = '66666666-6666-4666-8666-666666666666';
+
+    const h1 = await createWakeHarness({ dir: sharedDir, wakeDebounceMs: 0 });
+    try {
+      h1.store.createThread({
+        id: mainId,
+        agent: 'claude',
+        cwd: ws,
+        title: 'Guard Main',
+        permissionMode: 'auto_edit',
+        model: null,
+        effort: null,
+      });
+      for (const [id, title] of [
+        [childReconciledId, 'Old Running Reconciled'],
+        [childInterruptedId, 'Restart Interrupted Task'],
+        [childPreBootIdleId, 'Old Idle Unwoken Task'],
+      ] as const) {
+        h1.store.createThread({
+          id,
+          agent: 'codex',
+          cwd: ws,
+          title,
+          permissionMode: 'auto_edit',
+          model: null,
+          effort: null,
+        });
+      }
+
+      // Child 1: finished 4 hours ago, but steward_tasks row was still stuck at 'running'
+      h1.store.appendEvent(childReconciledId, 'turn-old-rec', 'turn.started', { text: 'old work' });
+      h1.store.appendEvent(childReconciledId, 'turn-old-rec', 'message.delta', { text: 'Old work done.' });
+      h1.store.appendEvent(childReconciledId, 'turn-old-rec', 'turn.done', { stopReason: 'end_turn' });
+      h1.store.db
+        .prepare(`UPDATE events SET ts = ? WHERE thread_id = ?`)
+        .run(hoursAgoIso, childReconciledId);
+      h1.store.db
+        .prepare(`UPDATE threads SET status = 'idle', updated_at = ? WHERE id = ?`)
+        .run(hoursAgoIso, childReconciledId);
+
+      // Child 2: still running when daemon stopped -> recoverInterrupted() marks it interrupted
+      h1.store.appendEvent(childInterruptedId, 'turn-old-int', 'turn.started', { text: 'in flight work' });
+      h1.store.db
+        .prepare(`UPDATE threads SET status = 'running', updated_at = ? WHERE id = ?`)
+        .run(hoursAgoIso, childInterruptedId);
+
+      // Child 3: settled 4 hours ago, idle with a question, main_wake_fingerprint = NULL
+      h1.store.appendEvent(childPreBootIdleId, 'turn-old-idle', 'turn.started', { text: 'old question work' });
+      h1.store.appendEvent(childPreBootIdleId, 'turn-old-idle', 'message.delta', { text: 'Should we keep option A?' });
+      h1.store.appendEvent(childPreBootIdleId, 'turn-old-idle', 'turn.done', { stopReason: 'end_turn' });
+      h1.store.db
+        .prepare(`UPDATE events SET ts = ? WHERE thread_id = ?`)
+        .run(hoursAgoIso, childPreBootIdleId);
+      h1.store.db
+        .prepare(`UPDATE threads SET status = 'idle', updated_at = ? WHERE id = ?`)
+        .run(hoursAgoIso, childPreBootIdleId);
+
+      const routeJson = JSON.stringify({ channel: 'main_conversation', goalId: 'goal_guards', parentThreadId: mainId });
+      const wsJson = JSON.stringify({ path: ws, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null });
+      const insertTask = h1.store.db.prepare(
+        `INSERT INTO steward_tasks (
+          id, plan_id, title, objective, done_when_json, readonly, owner_step, agent, model, effort,
+          permission_mode, source_cwd, resolved_cwd, lock_dir, workspace_policy, workspace_resolved_json,
+          thread_id, status, last_turn_id, has_expected_last_turn_id, expected_last_turn_id,
+          return_route_json, parent_goal_id, parent_thread_id, client_request_id, result_summary,
+          queue_seq, error_message, created_at, updated_at, started_at, settled_at,
+          promoted_goal_id, promoted_at, supervision_fenced, pending_promotion_json,
+          main_wake_fingerprint, main_woken_at
+        ) VALUES (?, NULL, ?, 'historical objective', ?, 0, NULL, 'codex', NULL, NULL, 'auto_edit', ?, ?, NULL, 'none', ?,
+          ?, ?, ?, 0, NULL, ?, 'goal_guards', ?, NULL, 'historical summary',
+          NULL, NULL, ?, ?, ?, ?, NULL, NULL, 0, NULL, NULL, NULL)`,
+      );
+      insertTask.run('task_old_rec', 'Old Running Reconciled', '["done"]', ws, ws, wsJson, childReconciledId, 'running', 'turn-old-rec', routeJson, mainId, hoursAgoIso, hoursAgoIso, hoursAgoIso, null);
+      insertTask.run('task_old_int', 'Restart Interrupted Task', '["done"]', ws, ws, wsJson, childInterruptedId, 'running', 'turn-old-int', routeJson, mainId, hoursAgoIso, hoursAgoIso, hoursAgoIso, null);
+      insertTask.run('task_old_idle', 'Old Idle Unwoken Task', '["done"]', ws, ws, wsJson, childPreBootIdleId, 'idle', 'turn-old-idle', routeJson, mainId, hoursAgoIso, hoursAgoIso, hoursAgoIso, hoursAgoIso);
+    } finally {
+      await h1.close(false);
+    }
+
+    // Boot fresh daemon on the seeded DB: recoverInterrupted runs first, then StewardDispatchService.reconcileOnStart.
+    let wakeClockMs = Date.now();
+    const h2 = await createWakeHarness({
+      dir: sharedDir,
+      wakeDebounceMs: 0,
+      wakeNow: () => wakeClockMs,
+      wakeStartedAtMs: wakeClockMs,
+      maxWakeStaleAgeMs: 10 * 60_000,
+    });
+    try {
+      h2.loopx.bindings.set(mainId, {
+        goalId: 'goal_guards',
+        goalAgentId: 'claude-code',
+        managedAgentId: null,
+        goalInstanceId: null,
+        workspace: ws,
+        permission: 'workspace_auto',
+        goalTitle: 'Guard Main',
+        basis: 'workbench',
+        source: 'launch',
+      });
+      // Run recoverInterrupted (like daemon-main.ts) on the interrupted child before running supervision tick
+      h2.manager.recoverInterrupted();
+
+      // Verify ledger & status capsule records are preserved and reconciled cleanly
+      const recTask = h2.ledger.dispatch.getTask('task_old_rec')!;
+      assert.equal(recTask.status, 'idle');
+      assert.equal(recTask.settledAt, hoursAgoIso, 'reconcileOnStart must preserve historical terminal timestamp');
+      assert.equal(recTask.mainWakeFingerprint, `${STARTUP_RECONCILED_FINGERPRINT_PREFIX}turn-old-rec`);
+
+      // Grant supervision on old tasks and run tick() + explicit wake attempts + markTaskCompleted -> ZERO wakes!
+      h2.ledger.supervision.grantTaskSupervision('task_old_rec');
+      h2.ledger.supervision.grantTaskSupervision('task_old_idle');
+      await h2.ledger.supervision.tick(h2.now());
+      assert.equal(h2.ledger.dispatch.notifyMainWake('task_old_rec', { reason: 'idle', turnId: 'turn-old-rec' }), false);
+      assert.equal(h2.ledger.dispatch.notifyMainWake('task_old_int', { reason: 'failed', turnId: 'turn-old-int' }), false);
+      assert.equal(h2.ledger.dispatch.notifyMainWake('task_old_idle', { reason: 'idle', turnId: 'turn-old-idle' }), false);
+      h2.ledger.dispatch.markTaskCompleted('task_old_idle', { summary: 'Retroactive acceptance' });
+      await sleep(80);
+      assert.equal(h2.turnStartsFor(mainId).length, 0, 'pre-boot, reconciled, and interrupted historical tasks must never wake Main Conversation');
+      assert.equal(h2.ledger.dispatch.getTask('task_old_idle')?.status, 'completed', 'ledger record remains intact');
+
+      // Stale-age guard on a long-running daemon: a post-boot task whose turn finished past maxWakeStaleAgeMs must not wake
+      h2.workerAdapter.enqueue(async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: 'Deferred stale work.' } });
+        return { stopReason: 'end_turn' };
+      });
+      const deferredStale = await h2.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'codex',
+        cwd: ws,
+        title: 'Deferred Then Stale',
+        objective: 'Check stale cutoff',
+        doneWhen: ['done'],
+        returnRoute: { channel: 'main_conversation', goalId: 'goal_guards', parentThreadId: mainId },
+      });
+      await waitFor(() => h2.ledger.dispatch.getTask(deferredStale.task.id)?.status === 'idle');
+      // Advance wake clock beyond maxWakeStaleAgeMs (10m) before revoking grant -> stale wake must be blocked
+      wakeClockMs += 20 * 60_000;
+      h2.ledger.supervision.revokeTaskSupervision(deferredStale.task.id, 'late_revoke');
+      await sleep(80);
+      assert.equal(h2.turnStartsFor(mainId).length, 0, 'stale settled transition past maxWakeStaleAgeMs must not wake Main Conversation');
+
+      // Fresh post-boot task transition STILL wakes normally (reset clock to current real wall-clock)
+      wakeClockMs = Date.now();
+      h2.workerAdapter.enqueue(async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: 'Fresh post-boot deliverable ready.' } });
+        return { stopReason: 'end_turn' };
+      });
+      await h2.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'codex',
+        cwd: ws,
+        title: 'Fresh Post-Boot Task',
+        objective: 'Verify live wake after restart',
+        readonly: true,
+        returnRoute: { channel: 'main_conversation', goalId: 'goal_guards', parentThreadId: mainId },
+      });
+      await waitFor(() => h2.turnStartsFor(mainId).length === 1);
+      const liveWake = h2.turnStartsFor(mainId)[0]!;
+      assert.equal((liveWake.data.childTaskReport as { items?: Array<{ title: string }> })?.items?.[0]?.title, 'Fresh Post-Boot Task');
+      assert.match(String(liveWake.data.text ?? ''), /Fresh post-boot deliverable ready/);
+    } finally {
+      await h2.close(false);
+    }
+  } finally {
+    rmSync(sharedDir, { recursive: true, force: true });
   }
 });

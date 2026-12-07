@@ -7,9 +7,12 @@ guided review queue. Its command packet remains versioned as
 `loopx pr-review`.
 
 The reviewed repository is the caller's current GitHub project by default, as
-resolved by `gh`, or the explicit `--repo owner/repo` target. LoopX's own
-repository may be used for dogfood and public fixtures, but the command is not
-LoopX-repo-specific.
+resolved by `gh`, or the explicit `--repo owner/repo` target. For Goal-managed
+runs (`--goal-id GOAL`) when the Goal configures `pull_request_review.repositories`,
+omit `--repo` so configured multi-repository priority tiers are scanned and
+ordered automatically (passing `--repo` overrides Goal repositories to that
+single repository). LoopX's own repository may be used for dogfood and public
+fixtures, but the command is not LoopX-repo-specific.
 
 The default command is read-only. An explicit `--observation-state-file`
 writes only its local public-safe checkpoint. Neither mode approves reviews,
@@ -346,21 +349,37 @@ GitHub 文件 API 达到 3000 项上限时，调用方当前 checkout 中已有�
 的 approval closeout 仍要求完整 API 读回，不扩大撤回 review 或合并权限。
 
 For an autonomous maintainer monitor, request the complete open queue while
-persisting its compact cursor in an ignored local checkpoint:
+persisting its compact cursor in an ignored local checkpoint. On Goal-managed
+runs (`--goal-id GOAL`) when the Goal configures `pull_request_review.repositories`,
+omit `--repo` so multi-repository priority tiers are scanned and ordered
+automatically; pass `--repo owner/repo` only for single-repository filtering or
+standalone (non-Goal) runs:
 
 ```bash
-loopx --format json pr-review --repo owner/repo --state open \
+loopx --format json pr-review --goal-id GOAL --state open \
   --autonomous-observation \
   --observation-state-file .local/pr-review-monitor.json
 ```
 
-The same command reuses that checkpoint on later Codex tasks. Its atomic local
-write grants no GitHub, Todo, push, or merge authority.
+The same command reuses that checkpoint on later Codex tasks, including when
+reordering the same configured repository member set. Changing repository
+membership (for example, migrating an existing single-repository monitor to a
+multi-repository Goal queue, or adding/removing a repository) is rejected on
+the old checkpoint by design: switch to a new scope-bound
+`--observation-state-file` path, preserve the prior checkpoint file as
+historical evidence rather than deleting it, and omit both
+`--projected-exact-head` and `--handled-exact-head` on the initial run in the
+new scope (the CLI rejects both flags until the new checkpoint has persisted or
+selected that exact head as its own prior candidate). Submit
+`--projected-exact-head` / `--handled-exact-head` only on subsequent runs after
+the new scope has observed that matching candidate and durable Todo/review
+readback confirms it. Its atomic local write grants no GitHub, Todo, push, or
+merge authority.
 `--previous-observation-json` remains available for stateless callers and is
 mutually exclusive with `--observation-state-file`:
 
 ```bash
-loopx --format json pr-review --repo owner/repo --state open \
+loopx --format json pr-review --goal-id GOAL --state open \
   --autonomous-observation \
   --previous-observation-json previous.json
 ```
@@ -369,7 +388,7 @@ After the selected candidate has been durably materialized as a Todo,
 acknowledge that projection explicitly:
 
 ```bash
-loopx --format json pr-review --repo owner/repo --state open \
+loopx --format json pr-review --goal-id GOAL --state open \
   --autonomous-observation \
   --observation-state-file .local/pr-review-monitor.json \
   --projected-exact-head 2768@0123456789abcdef0123456789abcdef01234567
@@ -387,7 +406,7 @@ merge-readiness result at that exact head, advance the queue with an explicit
 handled cursor:
 
 ```bash
-loopx --format json pr-review --repo owner/repo --state open \
+loopx --format json pr-review --goal-id GOAL --state open \
   --autonomous-observation \
   --observation-state-file .local/pr-review-monitor.json \
   --handled-exact-head 2768@0123456789abcdef0123456789abcdef01234567
@@ -902,6 +921,14 @@ validation and merge-readiness gates remain. An explicit authorized
 coverage. No reviewer-name whitelist, new configuration or automatic write is
 introduced.
 
+When a Goal-managed reviewer has a runtime-reported model family, a complete
+open-head history needs a qualified approval from that family to skip a full
+review. An approval with missing or unrecognized model attribution leaves the
+head in the full-review queue. A review requesting changes retains its blocking
+opinion and cannot establish approval coverage. For a shared author account, a
+runtime-reported family declaration on the exact-head approval fallback can
+deduplicate model work. Drafts and completed PRs keep their lifecycle behavior.
+
 默认队列也跳过已有独立评审覆盖的重复全文审查：完整分页的 GitHub 记录证明，
 当前提交已由非作者、非机器人且身份为 OWNER、MEMBER、COLLABORATOR 或
 CONTRIBUTOR 的账号提交 COMMENTED、APPROVED 或 CHANGES_REQUESTED。这里指正式
@@ -915,6 +942,11 @@ inventory，但不生成可执行计划或证据命令。第三方无需使用�
 原批准正文、closeout、验证
 和 merge-readiness 门保留。明确要求重新取证时，沿原精确头 fresh-audit 入口执行。
 不新增人名白名单、配置或自动外部写入。
+
+Goal 评审端有宿主报告的模型家族时，完整历史必须证明当前开放提交已有同家族的
+合格批准，才会跳过全文评审。缺少或无法识别模型声明的批准不会跳过评审，求改仍
+保留其阻塞意见。共用作者账号的批准评审可凭宿主报告的模型声明去重，GitHub
+独立评审和合并权限仍由原规则判定。
 
 After a published exact-head `APPROVE` is read back, the capability-owned
 `review_execution_contract.approval_closeout` requires effective-review

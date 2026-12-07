@@ -29,7 +29,7 @@ export class RpcError extends Error {
 export class JsonRpcPeer {
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
-  private buffer = '';
+  private readonly lineParts: string[] = [];
   private closed = false;
 
   constructor(
@@ -85,13 +85,20 @@ export class JsonRpcPeer {
   }
 
   private onData(chunk: string): void {
-    this.buffer += chunk;
-    let idx: number;
-    while ((idx = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, idx).replace(/\r$/, '');
-      this.buffer = this.buffer.slice(idx + 1);
-      if (line.trim()) this.onLine(line);
+    let start = 0;
+    let end: number;
+    while ((end = chunk.indexOf('\n', start)) >= 0) {
+      const tail = chunk.slice(start, end);
+      let line = tail;
+      if (this.lineParts.length) {
+        this.lineParts.push(tail);
+        line = this.lineParts.join('');
+        this.lineParts.length = 0;
+      }
+      if (line.trim()) this.onLine(line.replace(/\r$/, ''));
+      start = end + 1;
     }
+    if (start < chunk.length) this.lineParts.push(chunk.slice(start));
   }
 
   private onLine(line: string): void {

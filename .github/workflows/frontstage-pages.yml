@@ -14,6 +14,7 @@ on:
       - "README.zh-CN.md"
       - "README.ja.md"
       - "apps/presentation/dashboard/**"
+      - "deprecated/dashboard/**"
       - "scripts/chat_bundle.py"
       - "scripts/chat_bundle_launcher.mjs"
       - "loopx/presentation/chat_bundle.py"
@@ -59,6 +60,7 @@ on:
       - "README.zh-CN.md"
       - "README.ja.md"
       - "apps/presentation/dashboard/**"
+      - "deprecated/dashboard/**"
       - "scripts/chat_bundle.py"
       - "scripts/chat_bundle_launcher.mjs"
       - "loopx/presentation/chat_bundle.py"
@@ -121,20 +123,30 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.repository.default_branch || '' }}
 
+      - name: Resolve legacy dashboard directory
+        id: legacy-dashboard
+        shell: bash
+        run: |
+          if [ -f deprecated/dashboard/package.json ]; then
+            echo "dir=deprecated/dashboard" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=apps/presentation/dashboard" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Node
         uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: |
-            apps/presentation/dashboard/package-lock.json
+            ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
             apps/presentation/site/package-lock.json
 
       - name: Use stable npm
         run: npm install -g npm@11
 
       - name: Install dashboard dependencies
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: npm ci --include=dev --no-audit --no-fund --registry=https://registry.npmjs.org
 
       - name: Install homepage dependencies
@@ -154,7 +166,7 @@ jobs:
       # This artifact serves the public site and projection demo, not /chat/.
       # Python Tests owns packaged Personal Workspace qualification.
       - name: Install browser for public site checks
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: ./node_modules/.bin/playwright install --with-deps chromium
 
       - name: Install docs dependencies
@@ -184,18 +196,18 @@ jobs:
         run: node examples/blog-bilingual-index-smoke.mjs
 
       - name: Validate public-safe frontstage bundle
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         env:
           GH_TOKEN: ${{ github.token }}
           LOOPX_SITE_RESOLVE_DESKTOP_RELEASE: "1"
         run: npm run smoke:frontstage-share-bundle
 
       - name: Export Pages frontstage artifact
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         env:
           GH_TOKEN: ${{ github.token }}
           LOOPX_SITE_RESOLVE_DESKTOP_RELEASE: "1"
-        run: npm run export:frontstage-share -- --base /loopx/ --out-dir ../../../output/frontstage-pages
+        run: npm run export:frontstage-share -- --base /loopx/ --out-dir "${{ github.workspace }}/output/frontstage-pages"
 
       - name: Require stable runtime before publishing its bootstrap
         if: github.event_name != 'pull_request'
@@ -274,7 +286,7 @@ jobs:
         run: node apps/presentation/site/scripts/seo-smoke.mjs output/frontstage-pages/site --with-docs
 
       - name: Validate homepage navigation and retired links in the published site
-        run: LOOPX_PUBLIC_SITE_DIR="$PWD/output/frontstage-pages/site" npm --prefix apps/presentation/dashboard run smoke:frontstage-browser
+        run: LOOPX_PUBLIC_SITE_DIR="$PWD/output/frontstage-pages/site" npm --prefix "${{ steps.legacy-dashboard.outputs.dir }}" run smoke:frontstage-browser
 
       - name: Validate rendered Developer Book
         run: python3 examples/dev-book-publication-smoke.py --site-dir output/frontstage-pages/site/docs/book
