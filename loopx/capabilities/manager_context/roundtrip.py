@@ -54,8 +54,13 @@ from ...control_plane.collaboration.inbox import (
     reply_status as reply_status,
 )
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
-from ...control_plane.collaboration.source_chat_observation import original_delivery_facts
+from ...control_plane.collaboration.source_chat_observation import (
+    original_delivery_facts,
+    original_return_message_anchor,
+    trusted_source_chat_root,
+)
 from ..native_chat.file_discovery import file_change_fingerprint
+from ..native_chat.session_archive_read import live_legacy_return_anchor, original_return_turn
 
 class ReturnResolutionBlocked(ValueError, RuntimeError):
     """A return cannot be resolved; ``reason`` is the provider-neutral code.
@@ -86,7 +91,7 @@ def _verification_decision(outcome):
     )
 
 
-def _register_unlocked(root, row, session, turn, *, source_store=None):
+def _register_unlocked(root, row, session, turn, *, source_store=None, new_request=False):
     value = {
         key: row[key]
         for key in ("request_id", "goal_id", "agent_id", "source_id", "goal_ref")
@@ -99,29 +104,35 @@ def _register_unlocked(root, row, session, turn, *, source_store=None):
     )
     path = _root(root) / "roundtrips" / (row["request_id"] + ".json")
     source_root = None
+    turn_id = turn.get("turn_id")
     if source_store is not None:
-        from ...control_plane.collaboration.source_chat_observation import trusted_source_chat_root
-
-        source_root = trusted_source_chat_root(source_store, value)
+        source_route = value | ({"turn_id": turn_id} if turn_id else {})
+        source_root = trusted_source_chat_root(source_store, source_route)
         if source_root != str(root.resolve()):
             value["source_chat_runtime_root"] = source_root
     if path.exists():
         old = _read(path)
         if (any(old.get(key) != item for key, item in value.items()
                 if key != "source_chat_runtime_root")
+                or ("turn_id" in old and old["turn_id"] != turn_id)
                 or (source_root is not None and old.get("source_chat_runtime_root")
                     not in (None, source_root))):
             raise ValueError("context return route conflict")
         if "source_chat_runtime_root" in value and "source_chat_runtime_root" not in old:
             _write(path, old | {"source_chat_runtime_root": source_root})
     else:
+        if new_request and turn_id:
+            value["turn_id"] = turn_id
+            anchor = original_return_message_anchor(root, value)
+            if anchor is not None:
+                value["source_message_id"] = anchor
         _write(path, value | {"registered_at": _now()})
     saved = _read(path)
     if any(saved.get(key) != value for key, value in value.items()):
         raise ValueError("context return route readback failed")
 
 
-def register(root, row, session, turn, *, scope=None, source_store=None):
+def register(root, row, session, turn, *, scope=None, source_store=None, new_request=False):
     """Called by trusted Chat delivery, never with model-authored routing."""
     path = _root(root) / "roundtrips" / (row["request_id"] + ".json")
     with _request_lock(
@@ -130,7 +141,7 @@ def register(root, row, session, turn, *, scope=None, source_store=None):
         scope,
         path.with_suffix(".lock"),
     ):
-        _register_unlocked(root, row, session, turn, source_store=source_store)
+        _register_unlocked(root, row, session, turn, source_store=source_store, new_request=new_request)
 
 
 def _route(root, row, *, scope=None):
@@ -274,7 +285,7 @@ def _chat_return_files(root, route, path, reply, message, store, registry):
     if not reply.get("attachments") or store is None:
         return []
     session = store.load_session(route["session_id"])
-    turn = store.load_turn(route["session_id"], message.get("turn_id")) if message.get("turn_id") else None
+    turn = original_return_turn(store, route, turn_id=message["turn_id"]) if message.get("turn_id") else None
     if (not session or not turn or message.get("role") not in {"agent", "assistant"}
             or session.get("channel_id") != route.get("channel_id")
             or turn.get("client_turn_id") != route.get("client_turn_id")
@@ -642,7 +653,7 @@ def _hold_return_source_fence(root, route, effects):
 
 
 @contextmanager
-def _return_source(host, path, frozen_route, original_grant=None):
+def _return_source(host, path, frozen_route, original_grant=None, *, original_turn_id=None):
     """Observe original Chat/provider sources under their existing lifetime fence."""
     root, registry, store, exact = (host[key] for key in ("root", "registry", "store", "exact"))
     with ExitStack() as guards:
@@ -663,7 +674,7 @@ def _return_source(host, path, frozen_route, original_grant=None):
             if route != frozen_route:
                 raise ValueError("context return route changed during admission")
             session = store.load_session(route["session_id"])
-            turn = store.turn_for_client(route["session_id"], route["client_turn_id"])
+            turn = original_return_turn(store, route, turn_id=original_turn_id) if session else None
             grant = original_grant
             if grant is None and session and turn:
                 grant = (target_authority(root, session=session, turn=turn,
@@ -840,13 +851,14 @@ def _deliver_return(host, path, sender, frozen_route):
     checkpoint = {key: plan[key] for key in ("revision", "token")}
 
     def transact(phase, **payload):
-        with _return_source(host, path, frozen_route, source["grant"]) as current:
+        with _return_source(host, path, frozen_route, source["grant"],
+                            original_turn_id=source["turn"]["turn_id"]) as current:
             return _return_transaction(host, path, phase,
                 {"facts": current, **checkpoint, **payload})
 
     if plan["action"] == "reconcile_private":
         try:
-            original = store.read_history_message(source["route"]["session_id"], plan["message_id"])
+            original = store.read_history_message(source["route"]["session_id"], plan["message_id"], include_archived=True)
         except (OSError, ValueError, KeyError):
             return 0
         if cancelled():
@@ -865,8 +877,12 @@ def _deliver_return(host, path, sender, frozen_route):
                 # A transient binding read failure must leave the fresh result
                 # retryable rather than persisting an indistinguishable legacy row.
                 provider = identify(source["route"], source["session"])
+        source_anchor = source["route"].get("source_message_id")
+        if source_anchor is None:
+            source_anchor = live_legacy_return_anchor(store, source["route"], source["turn"])
         original_message = store.append_message(source["route"]["session_id"], role="agent", text=plan["text"],
             turn_id=source["turn"]["turn_id"], origin="manager_followup", message_id=plan["message_id"],
+            return_source_message_id=source_anchor,
             **({"return_dispatch_provider": provider} if provider else {}))
         record_attempt = _ReturnAttemptRecorder(transact, checkpoint, host["exact"],
             original_provider=original_message.get("return_dispatch_provider") if isinstance(original_message, dict) else None)
