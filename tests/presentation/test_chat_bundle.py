@@ -9,9 +9,11 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import zipfile
 
 import pytest
+from loopx.hosts.oar_distribution import BUNDLE_MANIFEST as OAR_BUNDLE_MANIFEST, OAR_DIRECTORY
 from loopx.presentation.chat_bundle import MANIFEST, runtime_source_root, validate_bundle
 
 spec = importlib.util.spec_from_file_location(
@@ -47,7 +49,7 @@ def source(tmp_path, monkeypatch):
             raise subprocess.CalledProcessError(1, command)
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(builder.subprocess, "run", run)
+    monkeypatch.setattr(builder, "subprocess", SimpleNamespace(run=run))
     return generation
 
 
@@ -398,21 +400,22 @@ def test_frontend_source_inputs_ignore_placeholder_checkout_line_endings(tmp_pat
 
 
 def test_packaged_oar_dependencies_are_not_chat_source_inputs(tmp_path):
-    # An installed archive ships the OAR npm runtime; a clean checkout does not.
-    # That payload is verified by validate_oar_bundle, so it must not leak into
-    # the Chat source fingerprint and make an archive install look stale.
-    dependency = tmp_path / "loopx/control_plane/oar/node_modules/@botiverse/oar"
+    oar = tmp_path / OAR_DIRECTORY
+    oar.mkdir(parents=True)
+    contract = oar / "contract.ts"
+    contract.write_text("export type Input = string;", encoding="utf-8")
+    source_before_install = builder.contract.source_inputs(tmp_path)
+    assert set(source_before_install) == {(OAR_DIRECTORY / "contract.ts").as_posix()}
+
+    dependency = oar / "node_modules" / "example-dependency"
     dependency.mkdir(parents=True)
-    (dependency / "package.json").write_text('{"name":"@botiverse/oar"}', encoding="utf-8")
-    (dependency / "runtime.ts").write_text("export {};", encoding="utf-8")
-    (tmp_path / "loopx/control_plane/oar/npm-runtime-manifest.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "loopx/control_plane/oar/session_host_server.ts").write_text("export {};", encoding="utf-8")
+    (dependency / "package.json").write_text("{}", encoding="utf-8")
+    (dependency / "index.d.ts").write_text("export type Other = number;", encoding="utf-8")
+    (oar / OAR_BUNDLE_MANIFEST).write_text("{}", encoding="utf-8")
+    assert builder.contract.source_inputs(tmp_path) == source_before_install
 
-    inputs = builder.contract.source_inputs(tmp_path)
-
-    assert not any("oar/node_modules" in name for name in inputs)
-    assert "loopx/control_plane/oar/npm-runtime-manifest.json" not in inputs
-    assert "loopx/control_plane/oar/session_host_server.ts" in inputs
+    contract.write_text("export type Input = number;", encoding="utf-8")
+    assert builder.contract.source_inputs(tmp_path) != source_before_install
 
 
 @pytest.mark.parametrize("name", ["contract.ts", "contract.json"])
