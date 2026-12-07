@@ -8,6 +8,25 @@ import { ActionError } from './actions';
 import {
   parseExploreHistoryPage as parseCoreExploreHistoryPage,
 } from '../../../../../../loopx/control_plane/presentation/explore_history.ts';
+export {
+  collectResearchStatuses,
+  exportResearchRecords,
+  researchRecordSnapshot,
+  searchResearchRecords,
+  validResearchDate,
+  validResearchDateRange,
+  type ResearchDateRange,
+  type ResearchRecordDisplay,
+  type ResearchRecordExport,
+  type ResearchRecordSnapshot,
+} from '../../../../../../loopx/control_plane/presentation/explore_record_query.ts';
+
+/** Build a filesystem-safe portable JSON snapshot filename for a Goal's research records. */
+export function researchSnapshotFilename(goalId: string, exportedAt: string): string {
+  const safeGoal = goalId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'goal';
+  const day = /^\d{4}-\d{2}-\d{2}/.test(exportedAt) ? exportedAt.slice(0, 10) : 'snapshot';
+  return `loopx-research-${safeGoal}-${day}.json`;
+}
 
 export const EXPLORE_EVENT_SCHEMA_VERSION = 'loopx_explore_result_event_v0' as const;
 

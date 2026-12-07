@@ -921,3 +921,119 @@ test('GoalResearch rejects mismatched work_yardstick binding goal/agent and miss
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch supports search, status filter, UTC date range, invalid-range guard, and portable JSON export', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const exports: Array<{ filename: string; content: string; recordCount: number }> = [];
+
+  const items: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'e-dec05',
+      result_id: 'r-dec05',
+      recorded_at: '2026-12-06T01:00:00+08:00', // 2026-12-05T17:00:00Z
+      title: 'Cache Warmup Strategy',
+      summary: 'Improved throughput by 22%',
+      status: 'confirmed',
+      evidence_refs: ['ev://cache-warmup'],
+    }),
+    makeFinding({
+      event_id: 'e-dec07',
+      result_id: 'r-dec07',
+      recorded_at: '2026-12-07T03:00:00Z',
+      title: 'Sparse Index Fallback',
+      summary: 'Pending hardware runner',
+      status: 'blocked',
+      blocked_reason: 'runner offline',
+      evidence_refs: ['ev://sparse-index'],
+    }),
+  ];
+
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    goal_id: 'g-res',
+    items,
+    total: 3, // partial history to verify coverage.history_complete=false
+    next_cursor: 'cur-2',
+  });
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, {
+        goalId: 'g-res',
+        onExportSnapshot: payload => exports.push(payload),
+      }));
+      await tick();
+    });
+
+    // Search + status + UTC date filter
+    const searchInput = renderer!.root.findByProps({ className: 'goal-research-search' });
+    const statusSelect = renderer!.root.findByProps({ className: 'goal-research-select' });
+    const dateInputs = renderer!.root.findAllByProps({ className: 'goal-research-date' });
+    assert.equal(dateInputs.length, 2);
+
+    await act(async () => {
+      searchInput.props.onChange({ target: { value: 'warmup' } });
+      statusSelect.props.onChange({ target: { value: 'confirmed' } });
+      dateInputs[0]!.props.onChange({ target: { value: '2026-12-05' } });
+      dateInputs[1]!.props.onChange({ target: { value: '2026-12-05' } });
+    });
+
+    const filteredJson = JSON.stringify(renderer!.toJSON());
+    assert.match(filteredJson, /Cache Warmup Strategy/);
+    assert.doesNotMatch(filteredJson, /Sparse Index Fallback/);
+
+    // Portable JSON snapshot export reflects active filters and partial history honestly
+    const exportBtn = renderer!.root.find(
+      node => node.type === 'button' && node.props.children === t('loopx.research.exportJson'),
+    );
+    assert.equal(exportBtn.props.disabled, false);
+    await act(async () => {
+      exportBtn.props.onClick();
+    });
+    assert.equal(exports.length, 1);
+    assert.match(exports[0]!.filename, /^loopx-research-g-res-\d{4}-\d{2}-\d{2}\.json$/);
+    assert.equal(exports[0]!.recordCount, 1);
+    const parsed = JSON.parse(exports[0]!.content);
+    assert.equal(parsed.goal_id, 'g-res');
+    assert.deepEqual(parsed.filters, {
+      query: 'warmup',
+      status: 'confirmed',
+      from: '2026-12-05',
+      to: '2026-12-05',
+    });
+    assert.deepEqual(parsed.coverage, {
+      loaded_records: 2,
+      exported_records: 1,
+      history_complete: false,
+      refresh_failed: false,
+    });
+    assert.deepEqual(parsed.records.map((r: ExploreHistoryEvent) => r.event_id), ['e-dec05']);
+
+    // Invalid UTC range (from > to) surfaces alert and disables export
+    await act(async () => {
+      dateInputs[0]!.props.onChange({ target: { value: '2026-12-09' } });
+      dateInputs[1]!.props.onChange({ target: { value: '2026-12-05' } });
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.research.invalidDateRange')));
+    const disabledExportBtn = renderer!.root.find(
+      node => node.type === 'button' && node.props.children === t('loopx.research.exportJson'),
+    );
+    assert.equal(disabledExportBtn.props.disabled, true);
+
+    // Clear filters restores all loaded records cleanly
+    const clearBtn = renderer!.root.find(
+      node => node.type === 'button' && node.props.children === t('loopx.research.clearFilters'),
+    );
+    await act(async () => {
+      clearBtn.props.onClick();
+    });
+    const restoredJson = JSON.stringify(renderer!.toJSON());
+    assert.match(restoredJson, /Cache Warmup Strategy/);
+    assert.match(restoredJson, /Sparse Index Fallback/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
