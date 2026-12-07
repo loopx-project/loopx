@@ -8,7 +8,6 @@ from copy import deepcopy
 import json
 import math
 import os
-from pathlib import Path
 import shlex
 from typing import Any, cast
 import zlib
@@ -261,16 +260,20 @@ def _original_host_context_reader(request: Mapping[str, Any]) -> str | None:
             and capture.get("turn_key") == request.get("turn_key")):
         return None
     from ...command_invocation import current_loopx_cli_argv
-    from ..turn_driver.decision_capture import context_capture_read_command
+    from ..turn_driver.decision_capture import context_capture_read_command, read_context_capture_file
     from ..turn_driver.native_context_profile import (
         NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, private_capture_supported,
     )
 
     if not private_capture_supported():
         return None
+    try:
+        original_path, _, _ = read_context_capture_file(path, digest, private=True)
+    except (OSError, ValueError, RecursionError):
+        return None
     page_limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
     return context_capture_read_command(
-        Path(path), digest, reader_argv=current_loopx_cli_argv(),
+        original_path, digest, reader_argv=current_loopx_cli_argv(),
         page_bytes=page_limit, max_page_output_bytes=page_limit,
     )
 
@@ -291,8 +294,12 @@ def complete_turn_host_source(
     wire = turn_host_source_check_wire(request, operation=operation)
     reader = (_original_host_context_reader(request)
               if include_model_context and "complete_host_request" in wire else None)
+    if reader is not None:
+        from ...command_invocation import current_loopx_cli_argv
+
+        wire["original_context_readable"] = True
+        wire["model_context_reader_argv"] = current_loopx_cli_argv()
     checked = _turn_envelope_result(operation, **wire,
-                                 **({"original_context_readable": True} if reader is not None else {}),
                                  **({"required_write_scope": required_write_scope} if required_write_scope is not None else {}),
                                  **({"recorded_capability_result": True} if recorded_capability_result else {}),
                                  **({"include_model_context": True} if include_model_context else {}),
@@ -320,7 +327,7 @@ def projected_host_model_input(request: Mapping[str, Any], checked: Mapping[str,
         raise RuntimeError("checked Host model-context projection is missing")
     original = captured_turn_host_input(request)
     detail = _wire_mapping(original.get("detail_ref"))
-    reader = checked.get("original_context_reader") or _original_host_context_reader(original)
+    reader = checked.get("original_context_reader")
     if reader is not None:
         original["detail_ref"] = {**detail, "context_read": reader}
     elif os.name == "nt":

@@ -1,7 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { AGENT_SCOPE_FRONTIER_ACTIONS } from "../agents/agent_scope_frontier.generated.ts";
-import { omitUnboundExploreResultWriteback, referenceExploreResultWriteback } from "../capabilities/explore_context_delivery.ts";
+import {
+  exploreResultWritebackAffordance, omitUnboundExploreResultWriteback, referenceExploreResultWriteback,
+} from "../capabilities/explore_context_delivery.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { assertSupportedQuotaPacket, SETTLEMENT_PLAN_SCHEMA_VERSION } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
@@ -94,25 +96,53 @@ export function referenceReplanAuthoring(payload: JsonObject,
     ...contract, vision_authoring_ref: reference}}};
 }
 
-export function resolveExploreGuidance(payload: JsonObject, context: JsonObject): JsonObject {
+export function resolveExploreGuidance(
+  payload: JsonObject, context: JsonObject, capturedReadCommand: string | null = null,
+): JsonObject {
   if (!Array.isArray(context.sources)) return context;
   const steps = object(object(object(payload.interaction_contract).cli_channel).settlement_plan).ordered_steps;
-  return {...context, sources: context.sources.map(value => {
+  const standardGuidance = capturedReadCommand ? exploreResultWritebackAffordance().guidance : null;
+  return {...context, sources: context.sources.map((value, index) => {
     const source = object(value), content = object(source.content), graph = object(content.graph);
-    if (source.kind !== "explore_turn_context" || !Object.hasOwn(graph, "result_writeback_guidance_ref")) return value;
-    const reference = graph.result_writeback_guidance_ref;
-    const match = typeof reference === "string"
-      ? /^\$\.interaction_contract\.cli_channel\.settlement_plan\.ordered_steps\[(0|[1-9]\d*)\]\.optional_attachments\[(0|[1-9]\d*)\]\.guidance$/.exec(reference) : null;
-    const step = object(match && Array.isArray(steps) ? steps[Number(match[1])] : null);
-    const attachment = object(match && Array.isArray(step.optional_attachments)
-      ? step.optional_attachments[Number(match[2])] : null);
-    if (Object.hasOwn(graph, "result_writeback_guidance") || step.kind !== "durable_writeback" ||
-        attachment.capability_id !== "explore" || Object.hasOwn(attachment, "guidance_ref") ||
-        typeof attachment.guidance !== "string" || !attachment.guidance) {
-      throw new EffectRuntimeRequestError("Explore guidance reference must resolve to one inline durable-writeback Explore attachment");
+    if (source.kind !== "explore_turn_context") return value;
+    const referenced = Object.hasOwn(graph, "result_writeback_guidance_ref");
+    let guidance = graph.result_writeback_guidance;
+    let optional = true;
+    let attachmentPointer: string | undefined;
+    if (referenced) {
+      const reference = graph.result_writeback_guidance_ref;
+      const match = typeof reference === "string"
+        ? /^\$\.interaction_contract\.cli_channel\.settlement_plan\.ordered_steps\[(0|[1-9]\d*)\]\.optional_attachments\[(0|[1-9]\d*)\]\.guidance$/.exec(reference) : null;
+      const step = object(match && Array.isArray(steps) ? steps[Number(match[1])] : null);
+      const attachment = object(match && Array.isArray(step.optional_attachments)
+        ? step.optional_attachments[Number(match[2])] : null);
+      if (!match || Object.hasOwn(graph, "result_writeback_guidance") || step.kind !== "durable_writeback" ||
+          attachment.capability_id !== "explore" || Object.hasOwn(attachment, "guidance_ref") ||
+          typeof attachment.guidance !== "string" || !attachment.guidance) {
+        throw new EffectRuntimeRequestError("Explore guidance reference must resolve to one inline durable-writeback Explore attachment");
+      }
+      guidance = attachment.guidance;
+      optional = attachment.required === false;
+      attachmentPointer = `/interaction_contract/cli_channel/settlement_plan/ordered_steps/${match[1]}/optional_attachments/${match[2]}/guidance`;
     }
+    // An ordinary measured Turn can defer only the exact optional authoring
+    // contract. Read its original field, whether inline or attachment-owned.
+    if (capturedReadCommand && optional && guidance === standardGuidance &&
+        source.source === "turn_start_capability_hook" && source.hook_id === "explore.turn_context" &&
+        source.capability_id === "explore" &&
+        !Object.hasOwn(graph, "result_writeback_guidance_summary_only") &&
+        !Object.hasOwn(graph, "result_writeback_guidance_cold_read_command")) {
+      const pointer = attachmentPointer ??
+        `/interaction_contract/agent_channel/work_context/sources/${index}/content/graph/result_writeback_guidance`;
+      delete graph.result_writeback_guidance;
+      delete graph.result_writeback_guidance_ref;
+      return {...source, content: {...content, graph: {...graph,
+        result_writeback_guidance_summary_only: true,
+        result_writeback_guidance_cold_read_command: `${capturedReadCommand} --select ${shellQuote(pointer)}`}}};
+    }
+    if (!referenced) return value;
     delete graph.result_writeback_guidance_ref;
-    return {...source, content: {...content, graph: {...graph, result_writeback_guidance: attachment.guidance}}};
+    return {...source, content: {...content, graph: {...graph, result_writeback_guidance: guidance}}};
   })};
 }
 
