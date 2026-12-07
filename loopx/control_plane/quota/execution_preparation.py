@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shlex
+import stat
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, nullcontext, contextmanager
 from pathlib import Path
@@ -33,6 +35,18 @@ from ..work_items.recommendation_source_io import load_recommendation_source_goa
 
 if TYPE_CHECKING:
     from .settlement import QuotaSettlementReadback
+
+
+def native_preparation_workspace(path: Path) -> dict[str, str | int]:
+    info = path.stat()
+    if not path.is_absolute() or path.resolve(strict=True) != path or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Native execution preparation requires a physical workspace")
+    return {"path": str(path), "device": info.st_dev, "inode": info.st_ino}
+
+
+def native_workspace_digest(workspace: Mapping[str, str | int]) -> str:
+    """Keep raw local directory names out of the durable admission receipt."""
+    return hashlib.sha256(json.dumps(workspace, sort_keys=True).encode("ascii")).hexdigest()
 
 
 def _unavailable_facts(*, goal_id: str, todo_id: str, agent_id: str) -> dict[str, Any]:

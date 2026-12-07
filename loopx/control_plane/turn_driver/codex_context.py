@@ -31,10 +31,10 @@ from .native_context_profile import (
     native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
+from ..quota.execution_preparation import native_preparation_workspace, native_workspace_digest
 from .codex_execution_preparation import (
     compact_execution_preparation_request,
     native_claim_operation_id,
-    native_preparation_workspace,
 )
 
 # Native adapter activation reuses scheduler-owned host declarations. These
@@ -337,7 +337,6 @@ def native_inbox_read_turn(
             or not isinstance(recovery, dict)
             or recovery.get("goal_id") != goal_id
             or recovery.get("agent_id") != agent_id
-            or recovery.get("inbox_workspace") != native_preparation_workspace(Path.cwd())
         ):
             return None
         _, _, guard = read_context_capture_file(recovery["path"], recovery["sha256"], private=True)
@@ -366,20 +365,25 @@ def native_inbox_read_turn(
             "bound", goal_id, agent_id,
         ):
             return None
+        cwd = Path.cwd()
+        directory_observation = native_preparation_workspace(cwd)
         readback = read_heartbeat_settlement(
             runtime_root, registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
             todo_id=todo_id, turn_instance_id=turn_id, include_record_bodies=False,
+            inbox_observed_directory_sha256=native_workspace_digest(directory_observation),
         )
         if (
             readback is None
             or (readback.progress or {}).get("state") != "writeback_required"
             or (readback.heartbeat_receipt or {}).get("event_id") != receipt.get("event_id")
+            or readback.native_inbox_directory_matches is False
+            or (readback.native_inbox_directory_matches is None and recovery.get("inbox_workspace") != directory_observation)
         ):
             return None
         if (readback.prepared_lease_required or readback.prepared_lease is not None) and not (
             active_task_lease_matches_prepared_receipt(
                 runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
-                agent_id=agent_id, prepared_lease=readback.prepared_lease, workspace_path=Path.cwd(),
+                agent_id=agent_id, prepared_lease=readback.prepared_lease, workspace_path=cwd,
             )
         ):
             return None
@@ -1193,7 +1197,10 @@ def _commit_native_context_recovery(
         "goal_id": scope["goal_id"], "agent_id": scope["agent_id"],
         "total_bytes": Path(reference["path"]).stat().st_size,
         **({"execution_preparation": preparation} if preparation else {})}
-    if payload.get("normal_delivery_allowed") is True:
+    receipt = payload.get("heartbeat_receipt")
+    if payload.get("normal_delivery_allowed") is True and not (
+        isinstance(receipt, Mapping) and receipt.get("native_inbox_directory_bound") is True
+    ):
         try:
             workspace = (
                 _prepared_inbox_workspace(root, state, session=scope["session_id"], capture_id=capture_id)

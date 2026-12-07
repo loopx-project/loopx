@@ -225,6 +225,8 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
     assert opening["/interaction_contract/agent_channel/delivery_allowed"] is True
     if "remaining_read_command" in decision:
         read_capture(decision["remaining_read_command"])
+    journal = json.loads((Path(context) / "session.json").read_text())
+    assert "inbox_workspace" not in journal["recovery"]
 
     # Simulate the native transport's platform in the real CLI subprocess.
     # The File and SQLite backends retain their actual host environment.
@@ -277,6 +279,9 @@ raise SystemExit(main())
         return next(row for row in inbox_items(*extra, cwd=cwd) if row["request_id"] == request_id)
 
     assert "acknowledge_command" not in inbox(cwd=project)
+    child = workspace / "subdirectory"
+    child.mkdir()
+    assert "acknowledge_command" not in inbox(cwd=child)
     assert "acknowledge_command" not in inbox("--turn-instance-id", "another-turn")
     different_location = tmp_path / "unregistered native location"
     different_location.mkdir(mode=0o700)
