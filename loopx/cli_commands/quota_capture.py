@@ -390,7 +390,8 @@ def _saved_decision_reference(
 def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespace, *,
                                  capture_directory: Path, capture_id: str, decision_identity: tuple[str, str],
                                  progressive_enabled: bool, reader_argv: list[str] | None,
-                                 captured_file_host: str | None = None) -> dict[str, Any]:
+                                 captured_file_host: str | None = None,
+                                 max_page_output_bytes: int | None = None) -> dict[str, Any]:
     """Prepare one already-decided native view; callers retain receipt failures."""
     from .quota_request import quota_detail_sections_from_args
     from ..control_plane.turn_driver.codex_context import (
@@ -425,6 +426,11 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         and "vision" not in detail_sections
         else None
     )
+    max_output_bytes = (
+        max_page_output_bytes
+        if max_page_output_bytes is not None
+        else getattr(args, "max_page_output_bytes", None)
+    )
     prepared = prepare_codex_context(payload, directory=directory,
         capture_directory=capture_directory, goal_id=decision_identity[0], agent_id=decision_identity[1],
         surface=quota_context_surface(payload),
@@ -433,7 +439,7 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         include_work_opening=getattr(args, "quota_command", None) == "should-run" and captured_file_host is None,
         progressive_enabled=progressive_enabled,
         captured_decision=decision_ref,
-        max_page_output_bytes=getattr(args, "max_page_output_bytes", None),
+        max_page_output_bytes=max_output_bytes,
         include_vision_detail="vision" in detail_sections,
         include_goal_acceptance_detail="goal_acceptance" in detail_sections,
         include_agent_todos_detail="agent-todos" in detail_sections)
@@ -468,20 +474,22 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         metadata={"capture_sha256": capture_id, **({"recovery": recovery} if recovery is not None else {})},
         include_work_opening=getattr(args, "quota_command", None) == "should-run",
         include_vision_detail=progressive_enabled and "vision" in detail_sections,
-        max_page_output_bytes=getattr(args, "max_page_output_bytes", None), reader_argv=reader_argv)
+        max_page_output_bytes=max_output_bytes, reader_argv=reader_argv)
     return _present_work_opening(view, reader_argv=reader_argv,
-        output_limit=getattr(args, "max_page_output_bytes", None))
+        output_limit=max_output_bytes)
 
 
 def progressive_context_or_current(payload: dict[str, Any], args: argparse.Namespace, *,
                                    runtime_root: Path, directory: Path | None,
-                                   reader_argv: list[str] | None) -> dict[str, Any]:
+                                   reader_argv: list[str] | None,
+                                   max_page_output_bytes: int | None = None) -> dict[str, Any]:
     """Optional stateless IO falls back to this complete decided input/receipt."""
     surface = quota_context_surface(payload)
     try:
         return progressive_context_capture_view(payload, args, runtime_root=runtime_root,
             directory=directory, surface=surface,
-            reader_argv=reader_argv)
+            reader_argv=reader_argv,
+            max_page_output_bytes=max_page_output_bytes)
     except (QuotaDecisionTransportError, OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
         return payload
 
@@ -493,6 +501,7 @@ def _progressive_context_capture_view_with_initial_reference(
     reader_argv: list[str] | None = None,
     captured_decision: dict[str, str] | None = None,
     page_attached: bool = False,
+    max_page_output_bytes: int | None = None,
 ) -> tuple[dict[str, Any], str | None, bool]:
     """Same-capture presentation for every caller, without a native journal.
 
@@ -522,8 +531,18 @@ def _progressive_context_capture_view_with_initial_reference(
         directory = Path(tempfile.mkdtemp(prefix="context-", dir=root))
     if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION:
         surface = "complete_turn"
-    max_output_bytes = getattr(args, "max_page_output_bytes", None)
-    transport = _capture_selection_transport_template(payload, args, capture_root=directory.parent)
+    activation = native_context_activation(args)
+    max_output_bytes = (
+        max_page_output_bytes
+        if max_page_output_bytes is not None
+        else getattr(args, "max_page_output_bytes", None)
+    )
+    transport = _capture_selection_transport_template(
+        payload,
+        args,
+        capture_root=directory.parent,
+        selection_output_limit_allowed=bool(activation["enabled"]),
+    )
     initial_read = bool(getattr(args, "initial_read", False))
     required, reference, navigation_plan = capture_progressive_context(payload, directory=directory, surface=surface,
         selection_command_args_template=transport, captured_decision=captured_decision,
@@ -553,7 +572,7 @@ def _progressive_context_capture_view_with_initial_reference(
             runtime_root=runtime_root,
         )
     view = native_context_capture_view(required, directory, captured_recovery=reference,
-        metadata={"context_delivery": native_context_activation(args),
+        metadata={"context_delivery": activation,
             **({"capture_sha256": args.capture_sha256} if getattr(args, "capture_sha256", None) else {})},
         max_page_output_bytes=max_output_bytes,
         first_read_page_bytes=getattr(args, "page_bytes", None) if getattr(args, "initial_read", False) else None,
@@ -573,10 +592,12 @@ def progressive_context_capture_view(payload: dict[str, Any], args: argparse.Nam
                                      surface: str = "quota_packet",
                                      reader_argv: list[str] | None = None,
                                      captured_decision: dict[str, str] | None = None,
-                                     page_attached: bool = False) -> dict[str, Any]:
+                                     page_attached: bool = False,
+                                     max_page_output_bytes: int | None = None) -> dict[str, Any]:
     return _progressive_context_capture_view_with_initial_reference(
         payload, args, runtime_root=runtime_root, directory=directory, surface=surface,
         reader_argv=reader_argv, captured_decision=captured_decision, page_attached=page_attached,
+        max_page_output_bytes=max_page_output_bytes,
     )[0]
 
 
