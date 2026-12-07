@@ -15,11 +15,13 @@ from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ...chat_store import ChatSessionStore
+    from ..native_chat.conversation_bindings import ChatConversationBindings
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...control_plane.todos.mutation_api import add_goal_todo
+from ...file_lock import exclusive_file_lock
 from ...registry import atomic_write_json
 from .bindings import build_periodic_report_generation_bundle
 
@@ -58,6 +60,53 @@ def _review_facts(todos: list[dict[str, Any]]) -> list[dict[str, Any]]:
              "text": str(todo.get("title") or todo.get("text") or "")[:200]} for todo in todos]
 
 
+def _validate_managed_feedback_session(*, registry_path: Path, goal_id: str, agent_id: str,
+                                       session_id: str, store: ChatSessionStore) -> None:
+    from ..native_chat.steward_managed_mode import registered_managed_session_identity
+
+    if not re.fullmatch(r"[a-f0-9]{32}", session_id):
+        raise ValueError("Select one original managed report Session")
+    session = store.load_session(session_id)
+    if (not session or session.get("status") == "closed" or session.get("goal_id") != goal_id
+            or session.get("managed_agent_id") != agent_id):
+        raise ValueError("Report feedback must return to its original Goal and Agent Session")
+    registered_managed_session_identity(
+        registry_path=registry_path, goal_id=goal_id, agent_id=agent_id, session=session,
+    )
+
+
+def resolve_report_feedback_route(*, registry_path: Path, goal_id: str, agent_id: str,
+                                  source_session_id: str | None,
+                                  session_store: ChatSessionStore | None,
+                                  bindings: ChatConversationBindings | None) -> dict[str, str] | None:
+    """Resolve a current destination for one Goal and reporter without sending anything."""
+    from ...agent_registry import load_goal_from_registry
+    from .goal_configuration import configuration_summary, managed_session_report_destination
+
+    configured = configuration_summary(load_goal_from_registry(registry_path, goal_id) or {}) or {}
+    try:
+        if source_session_id is not None or configured.get("route_ref"):
+            # An explicit but unavailable route never changes the audience.
+            session_id = source_session_id or managed_session_report_destination(configured)
+            if session_id is None or session_store is None:
+                return None
+            _validate_managed_feedback_session(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
+                                               session_id=session_id, store=session_store)
+            return {"kind": "managed", "session_id": session_id}
+        if bindings is None:
+            return None
+        steward = bindings.app_steward_session()
+        if steward is None or goal_id not in (bindings.steward_scope(steward) or ()):
+            return None
+        context = steward.get("steward_context")
+        if not isinstance(context, dict) or not isinstance(context.get("binding_id"), str):
+            return None
+        return {"kind": "bound", "session_id": str(steward["session_id"]), "binding_id": context["binding_id"]}
+    except (ValueError, OSError, RuntimeError):
+        # A missing grant affects feedback only. Keep the verified material readable.
+        return None
+
+
 def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str,
                           agent_id: str, bundle: dict[str, Any], execute: bool = False,
                           session_id: str | None = None, session_store: ChatSessionStore | None = None) -> dict[str, Any]:
@@ -67,14 +116,11 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
     from ...control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     source = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
     if session_id is not None:
-        if not re.fullmatch(r"[a-f0-9]{32}", session_id):
-            raise ValueError("Select one original managed report Session")
         from ...chat_store import ChatSessionStore
-        from ..native_chat.steward_managed_mode import registered_managed_session_identity
-        session = (session_store or ChatSessionStore(runtime_root, startup_maintenance=False)).load_session(session_id)
-        if not session or session.get("goal_id") != goal_id or session.get("managed_agent_id") != agent_id:
-            raise ValueError("Report feedback must return to its original Goal and Agent Session")
-        registered_managed_session_identity(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id, session=session)
+
+        _validate_managed_feedback_session(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
+                                           session_id=session_id,
+                                           store=session_store or ChatSessionStore(runtime_root, startup_maintenance=False))
     bundle = _validate(bundle)
     material = {"bundle": bundle, "source_session_id": session_id}
     if len(_encoded(material)) > MAX_BUNDLE_BYTES:
@@ -116,7 +162,9 @@ def report_review_inventory(*, registry_path: Path, runtime_root: Path, goal_id:
                                  large_local_snapshot=True)["items"]
 
 
-def read_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str, todo_id: str) -> dict[str, Any]:
+def read_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str, todo_id: str,
+                       session_store: ChatSessionStore | None = None,
+                       bindings: ChatConversationBindings | None = None) -> dict[str, Any]:
     source = list_goal_todos(registry_path=registry_path, runtime_root_arg=str(runtime_root), goal_id=goal_id, todo_id=todo_id)
     todo = source.get("todo")
     rows = effect_runtime_result("presentation.report_review.project", {"goal_id": goal_id, "todos": [todo]})["items"]
@@ -137,7 +185,99 @@ def read_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str,
     session_id = material["source_session_id"]
     if session_id is not None and not re.fullmatch(r"[a-f0-9]{32}", session_id):
         raise ValueError("Invalid original report Session")
+    owner = row.get("bound_agent") or row.get("created_by")
+    route = (resolve_report_feedback_route(registry_path=registry_path, goal_id=goal_id, agent_id=owner,
+                                          source_session_id=session_id, session_store=session_store, bindings=bindings)
+             if isinstance(owner, str) and owner and (session_store is not None or bindings is not None) else None)
     return {"ok": True, "goal_id": goal_id, "review": row, "todo": todo,
-        "source_session_id": session_id,
+        "source_session_id": session_id, "feedback_route": route,
         "document": bundle["document"], "artifacts": bundle["artifacts"],
         "generation_id": bundle["generation_receipt"]["generation_id"]}
+
+
+def request_steward_delivery(*, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str,
+                             todo_id: str, bundle_sha256: str, chat_url: str) -> dict[str, Any]:
+    from ...control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+    from ...control_plane.collaboration.peers import request_local_chat_collaboration
+
+    with collaboration_goal_scope(registry_path, goal_id=goal_id, agents=(agent_id,), require_active=True) as scope:
+        requester = {"goal_ref": scope.current_goal_ref or {"goal_id": goal_id}, "agent_id": agent_id}
+    return request_local_chat_collaboration(runtime_root, operation="deliver_report_review", chat_url=chat_url,
+        parameters={"todo_id": todo_id, "bundle_sha256": bundle_sha256}, requester=requester)
+
+
+def deliver_report_review(*, registry_path: Path, runtime_root: Path, requester: dict[str, Any],
+                          todo_id: str, bundle_sha256: str, session_store: ChatSessionStore,
+                          bindings: ChatConversationBindings) -> dict[str, Any]:
+    """Publish a frozen edition once in the authorized native Steward conversation."""
+    from ...control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+
+    goal_ref, agent_id = requester.get("goal_ref"), requester.get("agent_id")
+    if not isinstance(goal_ref, dict) or not isinstance(agent_id, str):
+        raise ValueError("Report delivery requires its registered producer and Goal lifetime")
+    goal_id = str(goal_ref.get("goal_id") or "")
+    with collaboration_goal_scope(registry_path, goal_id=goal_id, agents=(agent_id,),
+                                  caller_goal_ref=goal_ref, require_active=True, lock_registry=True) as scope:
+        # Legacy report authority is the current canonical Todo and immutable
+        # edition, while registries with exact lifetimes must match that lifetime.
+        if goal_ref != (scope.current_goal_ref or {"goal_id": goal_id}):
+            raise ValueError("The original report Goal lifetime changed")
+        result = read_report_review(registry_path=registry_path, runtime_root=runtime_root,
+                                    goal_id=goal_id, todo_id=todo_id, session_store=session_store, bindings=bindings)
+        row = result["review"]
+        if (row["bundle_sha256"] != bundle_sha256 or row["bound_agent"] != agent_id
+                or row["created_by"] != agent_id):
+            raise ValueError("The report edition or its producer changed")
+        route = result["feedback_route"]
+        if route is None:
+            raise ValueError("An authorized report conversation is unavailable")
+        if route["kind"] == "managed":
+            return {"ok": True, "status": "original_managed_session", "delivered": False}
+        markdown = next((item["content"] for item in result["artifacts"] if item["renderer_id"] == "markdown_v0"), None)
+        if not isinstance(markdown, str):
+            raise ValueError("The report has no readable text edition")
+        return _publish_steward_review(runtime_root=runtime_root, goal_ref=goal_ref, row=row, markdown=markdown,
+                                       route=route, store=session_store, bindings=bindings)
+
+
+def _publish_steward_review(*, runtime_root: Path, goal_ref: dict[str, str], row: dict[str, Any],
+                            markdown: str, route: dict[str, str], store: ChatSessionStore,
+                            bindings: ChatConversationBindings) -> dict[str, Any]:
+    # The receipt pins the destination before append. On an ambiguous retry,
+    # the same native message ID recovers the write without changing audience.
+    goal_id = goal_ref["goal_id"]
+    session_id = route["session_id"]
+    identity = {"goal_ref": goal_ref, "todo_id": row["todo_id"], "bundle_sha256": row["bundle_sha256"], "route": route}
+    message_id = "report-review." + hashlib.sha256(_encoded(identity)).hexdigest()
+    receipt = _path(runtime_root, goal_id, row["bundle_sha256"]).with_suffix(".steward.json")
+    session = store.load_session(session_id)
+    if not session or not isinstance(session.get("steward_context"), dict):
+        raise ValueError("The authorized Steward conversation is unavailable")
+    with exclusive_file_lock(receipt, operation="publish_steward_report_review"):
+        prior = json.loads(receipt.read_bytes()) if receipt.exists() else None
+        if prior is not None and prior.get("identity") != identity:
+            raise ValueError("A previous report delivery is bound to another authorization")
+        with bindings.input_context(session["steward_context"], origin="web", session=session, store=store) as resolved:
+            context = resolved["context"]
+            if (bindings.read().get("app_steward_binding_id") != route["binding_id"]
+                    or context.get("audience") != "bound_owner" or goal_id not in context.get("goal_ids", [])):
+                raise ValueError("The original Steward report authorization changed")
+            with store.read_session_fenced(session_id) as current:
+                if current is None or current.get("status") == "closed":
+                    raise ValueError("The authorized Steward conversation is unavailable")
+                if not prior or prior.get("delivered") is not True:
+                    archives = store._session_dir(session_id) / "archives"
+                    archive_version = archives.stat().st_mtime_ns if archives.exists() else None
+                    if prior is not None and prior.get("archive_version") != archive_version:
+                        # A report moved out of the live journal after an unknown
+                        # append cannot safely be recreated in the current history.
+                        raise ValueError("The report delivery needs its original archive readback")
+                    if prior is None:
+                        atomic_write_json(receipt, {"identity": identity, "archive_version": archive_version, "delivered": False})
+                    message = store.append_message(
+                        session_id, role="agent", text=markdown, origin="periodic_report", message_id=message_id,
+                    )
+                    if message.get("message_id") != message_id or message.get("text") != markdown:
+                        raise ValueError("The Steward report message could not be verified")
+                    atomic_write_json(receipt, {"identity": identity, "archive_version": archive_version, "delivered": True})
+    return {"ok": True, "status": "delivered_to_steward", "delivered": True, "message_id": message_id}
