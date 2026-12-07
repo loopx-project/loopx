@@ -236,7 +236,8 @@
 }
 
 @media (max-width: 899.98px) {
-  :root[data-palette='codex']:not([data-theme='dark']) {
+  :root[data-palette='codex']:not([data-theme='dark']),
+  :root:not([data-palette]):not([data-theme='dark']) {
     --sidebar: #ffffff;
     --below: #ffffff;
   }
@@ -256,6 +257,10 @@
     --wb-amber: #e5a45c;
     --wb-amber-dot: #e5a45c;
     --wb-border-card: #302f38;
+  }
+  :root:not([data-palette]):not([data-theme]) {
+    --sidebar: #161514;
+    --below: #161514;
   }
 }
 
