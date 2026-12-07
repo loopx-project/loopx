@@ -1028,8 +1028,8 @@ digest checks, rather than ad-hoc file slicing. Installed adoption and autonomou
 outcomes remain open.
 
 The existing CLI rendezvous also accepts an optional `native_input` cross-check:
-`trace_bundle`, `tool_call_id`, `capture_file` and `capture_sha256`. Its native
-Codex trace-v1 reader verifies the exact full baseline in the input of the
+`trace_bundle`, `tool_call_id`, `capture_file` and `capture_sha256`. The native
+Codex reader verifies the exact full baseline in the input of the
 inference that produced the still-active, model-originated `exec_command` call.
 It requires a matching session, ordered trace, completed response containing
 that call, and either an intact full tool result or every digest-bound context
@@ -1044,7 +1044,11 @@ incompatible observations discard the retention claim and choose full automatica
 The reader only consumes already enabled private traces, with the existing
 transport size bound. It reads a bounded event-log tail rather than the whole
 session; if the active inference is outside that window it selects full. It
-does not enable diagnostics or change native sessions.
+supports trace v1 and complete inline trace v3 records in bounded Zstandard
+shards. Flushed records may be read while the shard is open. A v3 record
+with fragmented or missing content, or a host without standard-library Zstandard
+support, keeps full delivery. The check uses the host's existing diagnostic
+setup and session.
 Python owns this provider-specific IO; the shared TS projector still validates
 baseline identity, freshness and exact reconstruction.
 

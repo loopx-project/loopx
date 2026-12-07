@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 
 import pytest
 
@@ -45,6 +46,76 @@ def fixture(root):
     (bundle / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     observation = {"trace_bundle": str(bundle), "tool_call_id": "guard", "capture_file": str(path), "capture_sha256": digest}
     return observation, baseline, request, rows
+
+
+@pytest.mark.parametrize("case", [
+    "sealed", "flushed", "separate_shard", "missing_page", "missing_response", "truncated_record",
+    "fragmented_ref", "omitted_ref", "duplicate_record", "wrong_kind", "foreign_version",
+    "oversized_output", "decoder_unavailable",
+])
+def test_trace_v3_observation_requires_complete_current_inference(tmp_path, monkeypatch, case):
+    from loopx.control_plane.effect_runtime import MAX_REQUEST_BYTES
+    from loopx.control_plane.turn_driver import codex_input_trace
+
+    zstd = pytest.importorskip("compression.zstd")
+    observation, baseline, request, rows = fixture(tmp_path)
+    bundle = tmp_path / "trace"
+    payloads = bundle / "payloads"
+    response = json.loads((payloads / "output.json").read_bytes())
+    manifest = json.loads((bundle / "manifest.json").read_bytes())
+    manifest.update(schema_version=3, raw_event_log="trace.jsonl", payloads_dir="payloads")
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    request_ref = {"raw_payload_id": "raw_payload:1", "kind": {"type": "inference_request"}, "shard": 1}
+    response_ref = {"raw_payload_id": "raw_payload:2", "kind": {"type": "inference_response"}, "shard": 1}
+    rows[0]["payload"]["request_payload"] = request_ref
+    rows[1]["payload"]["response_payload"] = response_ref
+    for row in rows:
+        row["schema_version"] = 3
+
+    def record(ref, value):
+        name = ref["raw_payload_id"].encode()
+        data = json.dumps(value, ensure_ascii=False).encode()
+        return struct.pack("<HQ", len(name), len(data)) + name + data
+
+    if case == "missing_page":
+        request["input"].pop(1)
+    if case == "fragmented_ref":
+        request_ref["parts"] = [{"raw_payload_id": "raw_payload:3", "shard": 1}]
+    if case == "omitted_ref":
+        request_ref["capture"] = {"status": "omitted", "original_bytes": 1000}
+    if case == "wrong_kind":
+        response_ref["kind"] = {"type": "inference_request"}
+    if case == "foreign_version":
+        rows[2]["schema_version"] = 1
+    if case == "decoder_unavailable":
+        def unavailable(name):
+            assert name == "compression.zstd"
+            raise ModuleNotFoundError(name)
+
+        monkeypatch.setattr(codex_input_trace.importlib, "import_module", unavailable)
+
+    (bundle / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    raw = record(request_ref, request)
+    returned = record(response_ref, response)
+    if case == "separate_shard":
+        response_ref["shard"] = 2
+        (bundle / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        (payloads / "000002.zst").write_bytes(zstd.compress(returned))
+    elif case != "missing_response":
+        raw += returned[:-5] if case == "truncated_record" else returned
+    if case == "duplicate_record":
+        raw += returned
+    if case == "oversized_output":
+        raw += b" " * MAX_REQUEST_BYTES
+    if case == "flushed":
+        compressor = zstd.ZstdCompressor()
+        encoded = compressor.compress(raw) + compressor.flush(compressor.FLUSH_BLOCK)
+    else:
+        encoded = zstd.compress(raw)
+    (payloads / "000001.zst").write_bytes(encoded)
+
+    expected = case in {"sealed", "flushed", "separate_shard"}
+    assert codex_context_in_active_input(observation, baseline=baseline, session_id="session") is expected
 
 
 def test_only_complete_tool_output_in_current_input_is_observed_without_writes(tmp_path):
