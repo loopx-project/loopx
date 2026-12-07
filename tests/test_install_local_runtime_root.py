@@ -1,4 +1,4 @@
-"""Regression tests for LOOPX_RUNTIME_ROOT forwarding in scripts/install-local.sh."""
+"""Regression tests for the source installer entrypoint."""
 
 from __future__ import annotations
 
@@ -41,9 +41,23 @@ def _clean_install_env(home: Path) -> dict[str, str]:
     return env
 
 
-def test_install_local_help_documents_runtime_root() -> None:
+@pytest.mark.parametrize(
+    "shell",
+    [
+        pytest.param(["bash"], id="normal"),
+        pytest.param(
+            ["/bin/bash", "-c", 'ulimit -f 0; exec "$@"', "bash", "/bin/bash"],
+            id="no-file-writes",
+            marks=pytest.mark.skipif(
+                sys.platform != "darwin",
+                reason="macOS system Bash 3.2 writes here-documents to files",
+            ),
+        ),
+    ],
+)
+def test_install_local_help_documents_runtime_root(shell: list[str]) -> None:
     result = subprocess.run(
-        ["bash", str(INSTALL_SCRIPT), "--help"],
+        [*shell, str(INSTALL_SCRIPT), "--help"],
         capture_output=True,
         text=True,
         timeout=15,

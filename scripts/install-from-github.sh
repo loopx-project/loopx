@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Bash 3.2 spools here-documents in /tmp even when TMPDIR points elsewhere.
 repo_explicit="${LOOPX_REPO:+1}"
 repo="${LOOPX_REPO:-loopx-project/loopx}"
 ref_explicit="${LOOPX_REF:+1}"
@@ -67,17 +68,15 @@ if [[ -z "$archive_url" ]]; then
       exit 2
     fi
   else
-    commit_api_url="$("$python_bin" - "$repo" "$ref" <<'PY'
+    commit_api_url="$("$python_bin" -c '
 from urllib.parse import quote
 import sys
 
 repo, ref = sys.argv[1:]
 owner, name = repo.split("/", 1)
-print(
-    "https://api.github.com/repos/"
-    f"{quote(owner, safe='')}/{quote(name, safe='')}/commits/{quote(ref, safe='')}"
-)
-PY
+owner, name, ref = (quote(part, safe="") for part in (owner, name, ref))
+print(f"https://api.github.com/repos/{owner}/{name}/commits/{ref}")
+' "$repo" "$ref"
 )"
     if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-max-time 45 \
     -H 'Accept: application/vnd.github+json' \
@@ -86,7 +85,7 @@ PY
       # Reuse an existing login when available; never request credentials or
       # fall back to a different branch. Keep both transport and capture bounded.
       echo "loopx installer: public commit lookup failed; trying existing GitHub CLI authentication" >&2
-      "$python_bin" - "$commit_api_url" "$tmp_dir/commit.json" <<'PY'
+      "$python_bin" -c '
 from pathlib import Path
 import shutil
 import subprocess
@@ -107,9 +106,9 @@ if gh:
         pass
 raise SystemExit("Commit lookup failed. Retry with LOOPX_REF=<verified full commit SHA>; "
                  "no runtime was installed and no alternate ref was selected.")
-PY
+' "$commit_api_url" "$tmp_dir/commit.json"
     fi
-    resolved_commit="$("$python_bin" - "$tmp_dir/commit.json" <<'PY'
+    resolved_commit="$("$python_bin" -c '
 import json
 import re
 import sys
@@ -120,7 +119,7 @@ sha = payload.get("sha")
 if not isinstance(sha, str) or re.fullmatch(r"[0-9a-fA-F]{40}", sha) is None:
     raise SystemExit("GitHub commit response did not include a full SHA")
 print(sha.lower())
-PY
+' "$tmp_dir/commit.json"
 )"
   fi
   export LOOPX_RESOLVED_SOURCE_GIT_COMMIT="$resolved_commit"
@@ -238,7 +237,7 @@ if [[ "$archive_downloaded" -ne 1 ]]; then
   fi
   exit "$last_curl_code"
 fi
-archive_sha256="$("$python_bin" - "$archive_path" <<'PY'
+archive_sha256="$("$python_bin" -c '
 from pathlib import Path
 import hashlib
 import sys
@@ -248,7 +247,7 @@ with Path(sys.argv[1]).open("rb") as handle:
     for chunk in iter(lambda: handle.read(1024 * 1024), b""):
         digest.update(chunk)
 print(digest.hexdigest())
-PY
+' "$archive_path"
 )"
 export LOOPX_ARCHIVE_SHA256="$archive_sha256"
 # Validate the complete compressed archive before extracting any members.
