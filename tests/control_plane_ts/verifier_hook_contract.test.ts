@@ -625,3 +625,234 @@ test("evaluate and validateReplayed enforce live file readability when summary d
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("malformed file:// URIs fail closed and never bypass disk readability checks", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loopx-vg-bad-file-uri-"));
+  try {
+    const receiptPath = join(dir, "receipt.json");
+    const oraclePath = join(dir, "oracle.json");
+    const sourcePath = join(dir, "raw-source.json");
+    const summaryPath = join(dir, "summary.md");
+    for (const p of [receiptPath, oraclePath, sourcePath, summaryPath]) {
+      writeFileSync(p, "{\"ok\":true}\n", "utf8");
+    }
+    const id = {
+      goal_id: "goal_uri_1",
+      todo_id: "todo_uri_1",
+      parent_epoch_ref: "epoch-uri-1",
+      child_scope_ref: "scope:uri:1",
+      candidate_sha: "sha256:" + "e".repeat(64),
+      acceptance_digest: "b".repeat(64),
+      verifier_version: "verifier:uri:v1",
+    };
+
+    for (const badUri of ["file://remote-host/tmp/summary.md", "file:///%zz/invalid.md", "FILE://remote-host/bad.md"]) {
+      const directBadSummary = evaluateSemanticUnitVerifierGate({
+        enabled: true,
+        identity: id,
+        receipt_ref: receiptPath,
+        overlap: "low",
+        open_obligations: false,
+        receipt: {
+          identity: id,
+          oracle_evidence_ref: oraclePath,
+          source_ref: sourcePath,
+          falsification_refs: [],
+          verdict: "passed",
+          summary_ref: badUri,
+        },
+        evidence_records: [
+          { ref: oraclePath, role: "oracle_evidence", identity: id },
+          { ref: sourcePath, role: "source", identity: id },
+          { ref: badUri, role: "summary", identity: id },
+        ],
+      }, {
+        todo_id: "todo_uri_1",
+        context_epoch: "epoch-uri-1",
+        goal_id: "goal_uri_1",
+        has_open_obligations: false,
+      });
+      assert.equal(directBadSummary.passed, false);
+      assert.equal(directBadSummary.fallback_reason, "missing_verifier_evidence");
+      assert.equal(directBadSummary.outcome?.action, "KeepRaw");
+
+      const directBadReceipt = evaluateSemanticUnitVerifierGate({
+        enabled: true,
+        identity: id,
+        receipt_ref: badUri,
+        overlap: "low",
+        open_obligations: false,
+        receipt: {
+          identity: id,
+          oracle_evidence_ref: oraclePath,
+          source_ref: sourcePath,
+          falsification_refs: [],
+          verdict: "passed",
+          summary_ref: summaryPath,
+        },
+        evidence_records: [
+          { ref: oraclePath, role: "oracle_evidence", identity: id },
+          { ref: sourcePath, role: "source", identity: id },
+          { ref: summaryPath, role: "summary", identity: id },
+        ],
+      }, {
+        todo_id: "todo_uri_1",
+        context_epoch: "epoch-uri-1",
+        goal_id: "goal_uri_1",
+        has_open_obligations: false,
+      });
+      assert.equal(directBadReceipt.passed, false);
+      assert.equal(directBadReceipt.fallback_reason, "missing_verifier_receipt");
+      assert.equal(directBadReceipt.outcome?.action, "KeepRaw");
+
+      const mappedBadSummary = evaluateSemanticUnitVerifierGate({
+        enabled: true,
+        identity: id,
+        receipt_ref: "verifier:logical:receipt:uri",
+        overlap: "low",
+        open_obligations: false,
+        evidence_paths: { "verifier:logical:summary:uri": badUri },
+        receipt: {
+          identity: id,
+          oracle_evidence_ref: oraclePath,
+          source_ref: sourcePath,
+          falsification_refs: [],
+          verdict: "passed",
+          summary_ref: "verifier:logical:summary:uri",
+        },
+        evidence_records: [
+          { ref: oraclePath, role: "oracle_evidence", identity: id },
+          { ref: sourcePath, role: "source", identity: id },
+          { ref: "verifier:logical:summary:uri", role: "summary", identity: id },
+        ],
+      }, {
+        todo_id: "todo_uri_1",
+        context_epoch: "epoch-uri-1",
+        goal_id: "goal_uri_1",
+        has_open_obligations: false,
+      });
+      assert.equal(mappedBadSummary.passed, false);
+      assert.equal(mappedBadSummary.fallback_reason, "missing_verifier_evidence");
+      assert.equal(mappedBadSummary.outcome?.action, "KeepRaw");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("implicit relative refs resolved via evidence_base_dir persist into evidence_paths for Turn 2 and scope downstream evidence_paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loopx-vg-rel-basedir-"));
+  const otherDir = mkdtempSync(join(tmpdir(), "loopx-vg-other-todo-"));
+  try {
+    const receiptPath = join(dir, "receipt.json");
+    const oraclePath = join(dir, "oracle.json");
+    const sourcePath = join(dir, "raw-source.json");
+    const summaryPath = join(dir, "summary.md");
+    for (const p of [receiptPath, oraclePath, sourcePath, summaryPath]) {
+      writeFileSync(p, "{\"ok\":true}\n", "utf8");
+    }
+    const id = {
+      goal_id: "goal_rel_1",
+      todo_id: "todo_rel_1",
+      parent_epoch_ref: "epoch-rel-1",
+      child_scope_ref: "scope:rel:1",
+      candidate_sha: "sha256:" + "c".repeat(64),
+      acceptance_digest: "a".repeat(64),
+      verifier_version: "verifier:rel:v1",
+    };
+
+    const evalRel = evaluateSemanticUnitVerifierGate({
+      enabled: true,
+      evidence_base_dir: dir,
+      identity: id,
+      receipt_ref: "./receipt.json",
+      overlap: "low",
+      open_obligations: false,
+      receipt: {
+        identity: id,
+        oracle_evidence_ref: "./oracle.json",
+        source_ref: "./raw-source.json",
+        falsification_refs: [],
+        verdict: "passed",
+        summary_ref: "./summary.md",
+      },
+      evidence_records: [
+        { ref: "./oracle.json", role: "oracle_evidence", identity: id },
+        { ref: "./raw-source.json", role: "source", identity: id },
+        { ref: "./summary.md", role: "summary", identity: id },
+      ],
+    }, {
+      todo_id: "todo_rel_1",
+      context_epoch: "epoch-rel-1",
+      goal_id: "goal_rel_1",
+      has_open_obligations: false,
+    });
+    assert.equal(evalRel.passed, true);
+    assert.equal(evalRel.outcome?.action, "FoldToReceipt");
+    const persistedPaths = evalRel.outcome?.evidence_paths as Record<string, string> | undefined;
+    assert.equal(persistedPaths?.["./receipt.json"], receiptPath);
+    assert.equal(persistedPaths?.["./oracle.json"], oraclePath);
+    assert.equal(persistedPaths?.["./raw-source.json"], sourcePath);
+    assert.equal(persistedPaths?.["./summary.md"], summaryPath);
+
+    const cachedFold = {
+      operator: "FoldToReceipt",
+      todo_id: "todo_rel_1",
+      context_epoch: "epoch-rel-1",
+      verifier_gate: evalRel.outcome,
+    };
+
+    // Turn 2 with bare { enabled: true } (no evidence_base_dir) succeeds while ./summary.md is intact.
+    const bareTurn2Ok = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: { enabled: true },
+      context: {
+        todo_id: "todo_rel_1",
+        context_epoch: "epoch-rel-1",
+        goal_id: "goal_rel_1",
+        has_open_obligations: false,
+      },
+      mode: "next_turn_projection",
+    });
+    assert.equal(bareTurn2Ok.valid, true);
+
+    // A downstream Todo's verifier_gate colliding on "./summary.md" must NOT shadow todo_rel_1's persisted path.
+    const downstreamShadowGuard = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: {
+        enabled: true,
+        evidence_base_dir: otherDir,
+        identity: { ...id, todo_id: "todo_rel_2" },
+        evidence_paths: { "./summary.md": join(otherDir, "nonexistent-summary.md") },
+      },
+      context: {
+        todo_id: "todo_rel_1",
+        context_epoch: "epoch-rel-1",
+        goal_id: "goal_rel_1",
+        has_open_obligations: false,
+      },
+      mode: "next_turn_projection",
+    });
+    assert.equal(downstreamShadowGuard.valid, true);
+
+    // Deleting summaryPath makes Turn 2 fail closed with missing_verifier_evidence even without evidence_base_dir.
+    rmSync(summaryPath);
+    const bareTurn2Missing = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: { enabled: true },
+      context: {
+        todo_id: "todo_rel_1",
+        context_epoch: "epoch-rel-1",
+        goal_id: "goal_rel_1",
+        has_open_obligations: false,
+      },
+      mode: "next_turn_projection",
+    });
+    assert.equal(bareTurn2Missing.valid, false);
+    assert.equal(bareTurn2Missing.fallback_reason, "missing_verifier_evidence");
+    assert.equal(bareTurn2Missing.outcome?.action, "KeepRaw");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(otherDir, { recursive: true, force: true });
+  }
+});

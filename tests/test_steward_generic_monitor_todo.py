@@ -1258,7 +1258,8 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return _EmittingAntigravityAdapter(
             work_dir=work_dir,
             objective=objective,
@@ -1269,6 +1270,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
             model_placeholder="MODEL_PLACEHOLDER_M427",
             reasoning_effort="high",
             runtime_profile=runtime_profile,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     monkeypatch.setattr(AntigravityAdapter, "start", classmethod(fake_start))
@@ -1580,3 +1582,112 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     assert rearmed_done["status"] == "completed", rearmed_done
     assert rearmed_done["response"]["native_loopx"]["status"] == "committed"
     assert rearmed_done["response"]["steward_owner_report_queued"] is True
+
+
+def test_signal_monitor_followup_rebinds_model_context_after_new_authorized_goal_without_user_message(
+    steward, tmp_path, monkeypatch,
+) -> None:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    store, runtime, provider, transport, binding, capture, _ = steward
+    sid, managed = original(steward)
+    storage(runtime, "sqlite")
+    plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
+    original_scope = store.load_session(sid)["manager_authorization_scope_id"]
+
+    monitor = StewardMonitor(runtime)
+    enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
+    _enable_monitor(monitor, binding, enable_plan)
+    default_watch = monitor.current(actor)
+    _defer_default_watch(runtime, actor, default_watch)
+
+    actions = transport.core.actions
+    preview = actions.preview({
+        "action_kind": "monitor.create",
+        "summary": "Track mergeable approved PRs on acme/widgets and send one aggregated report",
+        "normalized_parameters": _pull_request_watch(actor),
+        "context": {"kind": "goal", "goal_id": actor["goal_id"]},
+        "idempotency_key": "create-gpt-mergeable-pr-monitor-portfolio-rebind",
+    })
+    assert preview["status"] == "preview_ready"
+    created_todo_id = actions.apply(preview["proposal_id"])["proposal"]["receipt"]["resource_ids"]["todo_id"]
+    edit_local_watch(
+        runtime,
+        actor,
+        created_todo_id,
+        "--next-due-at",
+        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+    )
+
+    import loopx.capabilities.native_chat.steward_monitor as monitor_mod
+    monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo, **_kw: {
+        "status": "ok",
+        "repository": repo,
+        "items": [{
+            "number": 9501,
+            "title": "Approved mergeable PR",
+            "url": "https://github.com/acme/widgets/pull/9501",
+            "headRefOid": "head9501",
+            "isDraft": False,
+            "mergeable": "MERGEABLE",
+            "updatedAt": "2026-11-20T09:00:00Z",
+            "author": {"login": "alice"},
+            "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
+            "bypassed_gates": [],
+            "review_summary": _exact_head_approval(),
+        }],
+    })
+    poll_turn, = pump_steward_monitors(runtime)
+    assert finish(runtime, poll_turn)["status"] == "completed"
+
+    # Register a new independent Goal in the all_registered portfolio without any new user message on sid.
+    other = transport.bindings.configure(
+        transport_ref="notes-app",
+        project_ref=binding["project_ref"],
+        executor_endpoint_id="codex",
+        context_kind="steward",
+    )
+    transport.admit(
+        "notes-app",
+        provider.event("notes-app", "independent-steward", "Keep this other steward independent."),
+    )
+    accepted = next(
+        row for row in transport.core.pending() if row["message"] == "Keep this other steward independent."
+    )
+    assert finish(runtime, accepted)["status"] == "completed"
+    other_preview = managed.prepare(other["binding_id"], session_id=accepted["session_id"])["plan"]
+    managed.prepare(
+        other["binding_id"],
+        session_id=accepted["session_id"],
+        execute=True,
+        expected_plan_id=other_preview["plan_id"],
+    )
+
+    _configure_codex_response(runtime, sid, {
+        "result_kind": "validated_completion",
+        "classification": "steward_portfolio_rebind_followup_completed",
+        "summary": "Delivered mergeable PR strategic report after portfolio rebind.",
+        "next_action": "Await next 6h monitor poll.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "work_evidence": ["Evaluated approved PR #9501@head9501"],
+        "validation_evidence": ["Verified context rebind updated authorization_scope_id"],
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Mergeable PR monitor route remains active.",
+        "steward_owner_report": "### 可合并 PR 战略巡检\n- [#9501](https://github.com/acme/widgets/pull/9501)",
+    })
+    before = capture.read_bytes()
+    runtime._steward_monitor_next_check.clear()
+    followup_turns = pump_steward_monitors(runtime)
+    assert len(followup_turns) == 1 and followup_turns[0]["session_id"] == sid
+    done = finish(runtime, followup_turns[0])
+    assert done["status"] == "completed", done
+    assert done["response"]["native_loopx"]["status"] == "committed", done
+    assert done["response"]["steward_owner_report_queued"] is True
+    calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
+    assert sum(row.get("method") == "thread/start" for row in calls) == 1
+    assert sum(row.get("method") == "turn/start" for row in calls) == 1
+    events = store.events_after(sid, followup_turns[0]["turn_id"], None)
+    context = next(row["payload"] for row in events if row["kind"] == "manager.context")
+    assert context["authorization_scope_id"] == store.load_session(sid)["manager_authorization_scope_id"]
+    assert context["authorization_scope_id"] != original_scope

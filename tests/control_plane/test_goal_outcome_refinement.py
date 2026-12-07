@@ -29,6 +29,25 @@ def record(project, cli, document, operation, *, revision=None):
     return cli(*args), args
 
 
+def test_owner_withdraws_only_named_requirement(acceptance_goal):
+    project, _, cli, _ = acceptance_goal
+    entries = [{"id": name, "description": name} for name in ("deliver", "policy")]
+    (code, first), _ = record(project, cli, refinement(entries, "message:first"), "declare-policy")
+    assert code == 0, first
+    path = project / "correction.json"
+    path.write_text(json.dumps({"outcome_id": "tour", "withdraw_requirements": ["policy"],
+        "source": {"ref": "message:correction", "summary": "Routing belongs to the scheduler"}}))
+    args = ("refine", "--document", str(path), "--expected-provider-revision",
+        cli("inspect")[1]["provider_revision"], "--operation-id", "withdraw-policy", "--execute")
+    assert cli(*args, "--agent-id", "agent-a")[0] != 0
+    code, result = cli(*args)
+    assert code == 0, result
+    assert cli(*args)[1]["status"] == "replayed"
+    outcome = cli("inspect")[1]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"][0]
+    assert [row["id"] for row in outcome["requirements"]] == ["deliver"]
+    assert {row["ref"] for row in outcome["sources"]} == {"message:first", "message:correction"}
+
+
 def test_inspect_after_agent_retirement_preserves_original_outcome(acceptance_goal):
     from loopx.cli_commands.goal_acceptance import render_goal_acceptance
 
@@ -237,7 +256,7 @@ def test_typed_outcome_gaps_are_transported_only_to_their_agent():
 
 def test_native_conversation_records_host_bound_outcome_and_reads_it(conversation_check):
     project, cli, controller, sid, _, _, adapter = conversation_check
-    from loopx.chat_loopx_mode import TOOL
+    from loopx.chat.loopx_mode import TOOL
     handler = adapter.session.read_tool_handler
     before = handler(TOOL["name"], {"action": "outcomes"})
     request = {"action": "refine_outcome", "operation_id": "capture-user-delivery", "expected_provider_revision": before["provider_revision"],

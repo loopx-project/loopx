@@ -29,13 +29,16 @@ def exchange(tmp_path):
     report(tmp_path, "delivery", "receiver", rid, "conclusion", "Draft ready; not published.")
     # Reconstruct the pre-SQLite on-disk layout for these legacy file damage cases.
     import sqlite3
+    from loopx.control_plane.collaboration.peer_mailbox import route_for_request
     from contextlib import closing
     from loopx.control_plane.collaboration.inbox import _root, _write
     store = _root(tmp_path)
     database = store / "peer-mailbox-v1/messages.sqlite3"
     with closing(sqlite3.connect(database)) as db:
         for target, operation, body in db.execute("SELECT sender_scope, operation, body FROM requests"):
-            _write(store / "peer-operations" / target / (operation + ".json"), json.loads(body))
+            row = json.loads(body)
+            _write(store / "peer-operations" / target / (operation + ".json"), row)
+            _write(store / "roundtrips" / (row["request_id"] + ".json"), route_for_request(row))
         for request_id, key, body in db.execute("SELECT request_id, result_key, body FROM results"):
             _write(store / "replies" / request_id / (key + ".json"), json.loads(body))
     database.unlink()
@@ -92,7 +95,7 @@ def test_unreadable_decision_is_not_a_new_request_or_a_terminal_ack(exchange):
 
 
 def test_legal_unicode_results_cannot_overflow_the_existing_receipt_bridge(exchange):
-    from loopx.control_plane.collaboration.inbox import _write
+    from loopx.control_plane.collaboration.inbox import _hash, _write
 
     root, _, rid, healthy = exchange
     entry = next((root / ".local/manager-context/entries").glob(f"*/{rid}.json"))
@@ -107,7 +110,9 @@ def test_legal_unicode_results_cannot_overflow_the_existing_receipt_bridge(excha
         _write(root / ".local/manager-context/decisions" / (request_id + ".json"),
             {**decision, "request_id": request_id})
         _write(root / ".local/manager-context/replies" / request_id / "conclusion.json",
-            {**result, "request_id": request_id, "text": "😀" * 20000})
+            {**result, "request_id": request_id,
+             "provider_delivery_id": "handoff." + _hash([request_id, "conclusion"]),
+             "text": "😀" * 20000})
     assert [item["request_id"] for item in pending(root, "delivery", "receiver")["items"]] == [healthy]
 
 

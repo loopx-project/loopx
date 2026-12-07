@@ -12,14 +12,27 @@ import type { AgentRegistry } from './agents.js';
 import type { StoredEvent } from './events.js';
 import type { HistoryEvent } from './history.js';
 import type { LocalSessions } from './local-sessions.js';
+import type { StewardLedgerService } from './steward-ledger.js';
 import type { MachineUsageMeter } from './machine-usage.js';
 import { refuse, type Desktop } from './desktop.js';
 import { HttpError } from './errors.js';
 import type { ExtensionHost } from './extension-host.js';
 import type { HostRegistry } from './hosts.js';
 import { PREVIEW_PICKER } from './preview-picker.js';
-import { checkGrant, cookieValue, LEGACY_PREVIEW_COOKIE, makeGrant, PREVIEW_COOKIE, readPreviewFile } from './preview.js';
+import {
+  PREVIEW_COOKIE,
+  LEGACY_PREVIEW_COOKIES,
+  REPORT_PREVIEW_CSP,
+  checkGrant,
+  cookieValue,
+  extractReportHtmlArtifact,
+  isValidReportSegmentId,
+  makeGrant,
+  readPreviewFile,
+  reportPreviewScope,
+} from './preview.js';
 import type { Scheduler } from './scheduler.js';
+import { needsRouterReview, type SignalRecord } from './store.js';
 import type { TerminalEvent, TerminalManager } from './terminals.js';
 import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
@@ -28,14 +41,21 @@ import { MAX_FILE_BYTES, MAX_VIDEO_BYTES } from './videos.js';
 import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
-import { corePath, proxyToCore } from './adapters/loopx/proxy.js';
+import { CoreError, coreJson } from './adapters/loopx/core.js';
+import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { LinkTokens } from './link-tokens.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
+import type { LoopDiscovery } from './loop-discovery.js';
+import type { LoopGoalDraft } from './loop-goal-draft.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
+  loopDiscovery?: LoopDiscovery;
+  loopGoalDraft?: LoopGoalDraft;
+  /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
+  coreUrl?: URL;
   push?: PushService;
   feishu?: FeishuChat;
   manager: ThreadManager;
@@ -57,6 +77,8 @@ export interface HttpDeps {
   autotitle?: import('./autotitle.js').AutoTitle;
   /** This machine's agent sessions that are not threads here. Optional so tests need none. */
   localSessions?: LocalSessions;
+  /** Read-only Steward open-work ledger & session lookup across Workbench threads and local sessions. */
+  stewardLedger?: StewardLedgerService;
   /** This machine's token usage, metered off the agents' transcripts. */
   machineUsage?: MachineUsageMeter;
   /** Host-owned native voice; absent on deployments that do not provide it. */
@@ -298,6 +320,8 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const withCurrentRoots = <T>(operation: () => Promise<T>) =>
+    manager.dirs ? manager.dirs.withCurrentRoots(operation) : operation();
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -322,6 +346,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     // send headers, so it opens with a short-lived signature verified inside the route. A download
     // signed for a `<video>` tag or a save link loses the header the same way and verifies the same.
     const signedFileRoute = /^\/api\/threads\/[^/]+\/files\//.test(path);
+    const signedReportPreviewRoute = method === 'GET' && /^\/api\/loopx\/report-preview\/[^/]+\/[^/]+$/.test(path);
     const signedDownloadRoute = /^\/api\/threads\/[^/]+\/download$/.test(path) && url.searchParams.has('sig');
     // A link token (`wl_…`, see LinkTokens) opens the same Workbench the hub's own token does. It
     // never grants more: the routes that manage links or reveal the login state check the permanent
@@ -329,7 +354,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     // an expired link from a mistyped token.
     const link = deps.linkTokens?.check(bearer) ?? null;
     const authed = tokenMatches(bearer, token) || (link !== null && link.ok);
-    if (!trusted && !signedFileRoute && !signedDownloadRoute && !authed) {
+    if (!trusted && !signedFileRoute && !signedReportPreviewRoute && !signedDownloadRoute && !authed) {
       const body: Record<string, string> = { error: 'unauthorized' };
       if (link !== null && !link.ok) body.auth_error = `link_${link.reason}`;
       return sendJson(res, 401, body);
@@ -360,11 +385,146 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
 
+    // Local agent discovery uses the daemon registry and needs no Core workspace snapshot.
+    // GET /api/agents
+    if (method === 'GET' && path === '/api/agents') {
+      res.setHeader('Cache-Control', 'no-store');
+      return sendJson(res, 200, await manager.listAgents());
+    }
+
+    // GET /api/agents/supported: all agent types supported by the hub
+    if (method === 'GET' && path === '/api/agents/supported') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, registry.supported());
+    }
+
+    // GET /api/agents/discover: CLIs on PATH that look like another copy of a known agent
+    if (method === 'GET' && path === '/api/agents/discover') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, await registry.discover());
+    }
+
+    // GET /api/agents/accounts/discover: signed-in accounts of multi-account agents, ready to link
+    if (method === 'GET' && path === '/api/agents/accounts/discover') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, await registry.discoverAccounts());
+    }
+
+    const route = () => dispatch(req, res, url, bearer, signedReportPreviewRoute);
+    // Signed previews validate their own scope before touching files or Core.
+    // Downloads acquire current project roots at the point their signature has been checked.
+    const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
+    if (signedFileRoute || signedReportPreviewRoute || download ||
+        ((method === 'GET' || method === 'HEAD') && corePath(path) !== null)) return route();
+    return withCurrentRoots(route);
+  };
+
+  const dispatch = async (req: IncomingMessage, res: ServerResponse, url: URL, bearer: string | undefined,
+    signedReportPreviewRoute: boolean): Promise<void> => {
+    const path = url.pathname;
+    const method = req.method ?? 'GET';
+
+    // Local, read-only discovery works even when LoopX Core is unavailable.
+    if (path === '/api/loopx/discover' || path === '/api/loopx/discover/dismiss') {
+      const discovery = deps.loopDiscovery ?? manager.loopDiscovery;
+      if (!discovery) throw new HttpError(503, 'discovery unavailable');
+      if (path === '/api/loopx/discover/dismiss' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, discovery.dismiss(body?.id));
+      }
+      if (path === '/api/loopx/discover' && method === 'GET') return sendJson(res, 200, discovery.get(url.searchParams.get('cwd')));
+      if (path === '/api/loopx/discover' && method === 'POST') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid discovery body');
+        if (body.force !== undefined && typeof body.force !== 'boolean') throw new HttpError(400, 'force must be boolean');
+        const result = discovery.start(body.cwd, body.force === true);
+        return sendJson(res, result.statusCode, result.status);
+      }
+      throw new HttpError(405, 'method not allowed');
+    }
+
+    // Read-only: a starter or candidate made concrete by the agent configured for loop discovery.
+    // Nothing is stored; the static draft comes back whenever the model cannot help.
+    if (path === '/api/loopx/goal-draft') {
+      if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+      const goalDraft = deps.loopGoalDraft ?? manager.loopGoalDraft;
+      if (!goalDraft) throw new HttpError(503, 'goal draft unavailable');
+      return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
+    }
+
+    // App-port report preview grant: Bearer-authenticated, zero Core mutation, issues a path-scoped
+    // cookie for the isolated preview origin.
+    if (method === 'GET' && path === '/api/loopx/report-preview-link') {
+      const goalId = url.searchParams.get('goal_id');
+      const todoId = url.searchParams.get('todo_id');
+      if (!isValidReportSegmentId(goalId) || !isValidReportSegmentId(todoId)) {
+        throw new HttpError(400, 'invalid goal_id or todo_id');
+      }
+      if (!deps.previewPort) throw new HttpError(503, 'the preview port is not available on this daemon');
+      const host = (req.headers.host ?? '').replace(/:\d+$/, '');
+      if (!host) throw new HttpError(400, 'the request names no host');
+      const encGoal = encodeURIComponent(goalId);
+      const encTodo = encodeURIComponent(todoId);
+      const grant = makeGrant(token, reportPreviewScope(goalId, todoId));
+      res.setHeader(
+        'Set-Cookie',
+        `${PREVIEW_COOKIE}=${grant.value}; Path=/api/loopx/report-preview/${encGoal}/${encTodo}; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
+      );
+      return sendJson(res, 200, { url: `http://${host}:${deps.previewPort}/api/loopx/report-preview/${encGoal}/${encTodo}` });
+    }
+
+    // Isolated-origin report HTML sandbox: validate signed cookie BEFORE touching Core, enforce
+    // strict CSP + size limit, and never inject preview-bridge.js.
+    if (signedReportPreviewRoute) {
+      const segments = path.split('/').filter(Boolean); // ['api', 'loopx', 'report-preview', goalId, todoId]
+      let goalId: string;
+      let todoId: string;
+      try {
+        goalId = decodeURIComponent(segments[3] ?? '');
+        todoId = decodeURIComponent(segments[4] ?? '');
+      } catch {
+        throw new HttpError(400, 'invalid report preview path');
+      }
+      if (!isValidReportSegmentId(goalId) || !isValidReportSegmentId(todoId)) {
+        throw new HttpError(400, 'invalid goal_id or todo_id');
+      }
+      checkGrant(
+        token,
+        reportPreviewScope(goalId, todoId),
+        cookieValue(req.headers.cookie, PREVIEW_COOKIE)
+          ?? LEGACY_PREVIEW_COOKIES.map((name) => cookieValue(req.headers.cookie, name)).find(Boolean),
+      );
+      const targetCore = deps.coreUrl ?? deps.loopx?.coreEndpoint ?? coreUrl();
+      let payload: unknown;
+      try {
+        payload = await coreJson(
+          `/api/chat/report-reviews/${encodeURIComponent(todoId)}?goal_id=${encodeURIComponent(goalId)}`,
+          {},
+          targetCore,
+        );
+      } catch (err) {
+        if (err instanceof CoreError) {
+          throw new HttpError(err.status, err.message, err.code ? { error_code: err.code } : undefined);
+        }
+        throw err;
+      }
+      const body = extractReportHtmlArtifact(payload);
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': REPORT_PREVIEW_CSP,
+        'Content-Length': body.length,
+      });
+      res.end(body);
+      return;
+    }
+
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
     const core = corePath(path);
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
-      return proxyToCore(req, res, core, url.search, undefined, { allowedWorkdirs });
+      return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint, { allowedWorkdirs });
     }
     if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url)) return;
 
@@ -381,12 +541,21 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     if (path === '/api/general-settings') {
       if (method === 'GET') return sendJson(res, 200, manager.generalSettings());
-      if (method === 'PUT') return sendJson(res, 200, manager.saveGeneralSettings(await readJson(req)));
+      if (method === 'PUT') {
+        const saved = manager.saveGeneralSettings(await readJson(req));
+        deps.stewardLedger?.supervision.syncTimer();
+        return sendJson(res, 200, saved);
+      }
     }
     if (path === '/api/draft-model-preferences') {
       if (method === 'GET') return sendJson(res, 200, await manager.draftModelPreferences());
       if (method === 'PUT') return sendJson(res, 200, await manager.saveDraftModelPreferences(await readJson(req)));
       if (method === 'PATCH') return sendJson(res, 200, await manager.patchDraftModelPreference(await readJson(req)));
+    }
+    if (path === '/api/dispatch-presets') {
+      if (method === 'GET') return sendJson(res, 200, manager.dispatchPresets());
+      if (method === 'PUT') return sendJson(res, 200, manager.saveDispatchPresets(await readJson(req)));
+      if (method === 'PATCH') return sendJson(res, 200, manager.patchDispatchPresets(await readJson(req)));
     }
     if (path === '/api/personal/plan' && method === 'GET') return sendJson(res, 200, await manager.personal.plan.get(url.searchParams.get('range') ?? 'day'));
     // POST /api/personal/agent: switch her agent in place; a conversation under way is handed over.
@@ -438,13 +607,22 @@ export function createHttpServer(deps: HttpDeps): Server {
       if ((at !== null || key !== null) && (!review || !at || at.length > 64 || !Number.isFinite(Date.parse(at)) || !key || key.length > 240)) {
         throw new HttpError(400, 'invalid signal review cursor');
       }
-      const rows = manager.personal.store.listSignals({ matterId, unconfirmed: review, after: at && key ? { at, key } : undefined,
-        limit: review ? 51 : 50, materialScope: manager.lark.materialScope() });
-      const last = rows[49];
-      const nextCursor = rows.length > 50 ? { at: last.at, key: last.key } : null;
-      return sendJson(res, 200, { ...(review ? { nextCursor } : {}), signals: rows.slice(0, 50).map(({ payload, disposition, ...rest }) => {
+      const cursor = url.searchParams.get('cursor');
+      if (cursor !== null && (!matterId || review)) throw new HttpError(400, 'a signal cursor requires its matter');
+      const scope = manager.lark.materialScope();
+      let page: { signals: SignalRecord[]; nextCursor?: { at: string; key: string } | string | null };
+      if (review) {
+        const rows = manager.personal.store.listSignals({ matterId, unconfirmed: true,
+          after: at && key ? { at, key } : undefined, limit: 51, materialScope: scope });
+        const last = rows[49];
+        page = { signals: rows.slice(0, 50), nextCursor: rows.length > 50 ? { at: last.at, key: last.key } : null };
+      } else {
+        page = matterId ? manager.personal.store.matterSignalPage(matterId, scope, cursor)
+          : { signals: manager.personal.store.listSignals({ limit: 50, materialScope: scope }) };
+      }
+      return sendJson(res, 200, { ...page, signals: page.signals.map(({ payload, disposition, ...rest }) => {
         const signal = payload as { summary?: unknown; source?: unknown; meeting?: unknown };
-        return { ...rest, ...(disposition.outcome === 'unconfirmed' ? {
+        return { ...rest, ...(needsRouterReview(disposition) ? {
           review: { owner: 'me', route: 'personal-router', since: rest.at, ageMs: Math.max(0, Date.now() - Date.parse(rest.at)) },
         } : {}), summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
       }) });
@@ -453,7 +631,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       let key: string;
       try { key = decodeURIComponent(parts[3]); } catch { throw new HttpError(400, 'invalid signal key'); }
       const record = manager.lark.reconcileSignal(key);
-      return sendJson(res, 200, { key: record.key, disposition: record.disposition });
+      return sendJson(res, 200, { key: record.key, disposition: record.disposition, routerNeedsReview: needsRouterReview(record.disposition) });
     }
     if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'material' && parts.length === 5 && method === 'GET') {
       let key: string;
@@ -561,7 +739,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
       // Separate browser ownership from the shared Hub bearer. Never accept it from a URL or body.
       // Pages loaded before the rename to LoopX still send the old header.
-      const ownerId = req.headers['x-loochat-voice-owner'] ?? req.headers['x-rah-voice-owner'];
+      const ownerId = req.headers['x-loopx-voice-owner'] ?? req.headers['x-loochat-voice-owner'] ?? req.headers['x-rah-voice-owner'];
       if (typeof ownerId !== 'string' || !/^[a-zA-Z0-9_-]{20,128}$/.test(ownerId)) {
         throw new HttpError(400, 'voice_owner_required');
       }
@@ -626,30 +804,6 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'diagnostics' && !parts[4]) {
       return sendJson(res, 200, await manager.agentDiagnostic(parts[2], url.searchParams.get('refresh') === '1'));
-    }
-
-    // GET /api/agents
-    if (method === 'GET' && path === '/api/agents') {
-      res.setHeader('Cache-Control', 'no-store');
-      return sendJson(res, 200, await manager.listAgents());
-    }
-
-    // GET /api/agents/supported: all agent types supported by the hub
-    if (method === 'GET' && path === '/api/agents/supported') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, registry.supported());
-    }
-
-    // GET /api/agents/discover: CLIs on PATH that look like another copy of a known agent
-    if (method === 'GET' && path === '/api/agents/discover') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, await registry.discover());
-    }
-
-    // GET /api/agents/accounts/discover: signed-in accounts of multi-account agents, ready to link
-    if (method === 'GET' && path === '/api/agents/accounts/discover') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, await registry.discoverAccounts());
     }
 
     // POST /api/agents: add an instance (another CLI, another account)
@@ -771,10 +925,18 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, await manager.listModels(parts[2], url.searchParams.get('refresh') === '1'));
     }
 
+    const optionalInventoryCwd = (): string | undefined => {
+      const raw = url.searchParams.get('cwd');
+      if (!raw) return undefined;
+      const dir = resolve(raw);
+      if (!isWithinWorkdirs(dir, manager.dirs.all())) throw new HttpError(400, 'cwd is not in the allowed workdirs');
+      return dir;
+    };
+
     // Skills: what each agent instance has, where it came from, and how a copy moves between
     // agents and machines. The page drives cross-machine sync itself, through these same routes.
     if (parts[1] === 'skills' && !parts[2]) {
-      if (method === 'GET') return sendJson(res, 200, manager.skills.listing());
+      if (method === 'GET') return sendJson(res, 200, await manager.skills.listing(optionalInventoryCwd()));
       if (method === 'DELETE') {
         manager.skills.remove(url.searchParams.get('name') ?? '', url.searchParams.get('path'));
         res.writeHead(204).end();
@@ -783,7 +945,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
     // GET /api/skills/detail?name=&path=: one skill and its SKILL.md, for the page to read
     if (method === 'GET' && parts[1] === 'skills' && parts[2] === 'detail' && !parts[3]) {
-      return sendJson(res, 200, manager.skills.detail(url.searchParams.get('name') ?? '', url.searchParams.get('path')));
+      return sendJson(res, 200, await manager.skills.detail(url.searchParams.get('name') ?? '', url.searchParams.get('path'), optionalInventoryCwd()));
     }
     // GET /api/skills/export?name=&path=: a skill packed to carry to another machine
     if (method === 'GET' && parts[1] === 'skills' && parts[2] === 'export' && !parts[3]) {
@@ -797,7 +959,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     // MCP: what each agent instance's own config says, plus the one-entry writes the page asks
     // for. Cross-machine installs are driven by the page, machine by machine, like skill sync.
     // GET /api/mcp: this machine's scan
-    if (method === 'GET' && parts[1] === 'mcp' && !parts[2]) return sendJson(res, 200, manager.mcp.listing());
+    if (method === 'GET' && parts[1] === 'mcp' && !parts[2]) return sendJson(res, 200, await manager.mcp.listing(optionalInventoryCwd()));
     // DELETE /api/mcp?agent=&name=: take one server out of one instance's config
     if (method === 'DELETE' && parts[1] === 'mcp' && !parts[2]) {
       await manager.mcp.remove(url.searchParams.get('agent') ?? '', url.searchParams.get('name') ?? '');
@@ -940,6 +1102,432 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, localSessions.page(url.searchParams.get('limit'), url.searchParams.get('cursor')));
     }
 
+    if (method === 'GET' && path === '/api/steward/ledger') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward ledger unavailable');
+      const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+      const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      return sendJson(res, 200, await deps.stewardLedger.readLedger({
+        cursor: url.searchParams.get('cursor'),
+        limit,
+        includeDoneSince: url.searchParams.get('includeDoneSince'),
+        ...(core !== undefined ? { coreUrl: core } : {}),
+      }));
+    }
+
+    if (method === 'GET' && path === '/api/steward/sessions/find') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward session lookup unavailable');
+      const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+      return sendJson(res, 200, await deps.stewardLedger.sessionsFind({
+        query: url.searchParams.get('q') ?? '',
+        repo: url.searchParams.get('repo'),
+        agent: url.searchParams.get('agent'),
+        cursor: url.searchParams.get('cursor'),
+        limit,
+      }));
+    }
+
+    if (method === 'GET' && path === '/api/steward/sessions/read') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward session read unavailable');
+      const kind = url.searchParams.get('kind');
+      if (kind !== 'workbench_thread' && kind !== 'local_session') throw new HttpError(400, 'invalid_target_kind');
+      const id = url.searchParams.get('id') ?? '';
+      if (!id) throw new HttpError(400, 'missing_target_id');
+      const maxChars = url.searchParams.has('maxChars') ? Number(url.searchParams.get('maxChars')) : undefined;
+      const rawMode = url.searchParams.get('mode');
+      return sendJson(res, 200, await deps.stewardLedger.sessionRead({
+        kind,
+        id,
+        agent: url.searchParams.get('agent'),
+        mode: rawMode === 'outline' || rawMode === 'recent_turns' || rawMode === 'turn_range' ? rawMode : null,
+        cursor: url.searchParams.get('cursor') ?? url.searchParams.get('turnCursor'),
+        maxChars,
+      }));
+    }
+
+    if (method === 'GET' && path === '/api/steward/tasks') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward tasks unavailable');
+      const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+      const status = url.searchParams.get('status') as NonNullable<Parameters<typeof deps.stewardLedger.dispatch.listTasks>[0]>['status'];
+      return sendJson(res, 200, {
+        tasks: deps.stewardLedger.dispatch.listTasks({
+          status: status || null,
+          planId: url.searchParams.get('planId'),
+          goalId: url.searchParams.get('goalId'),
+          parentThreadId: url.searchParams.get('parentThreadId'),
+          limit,
+        }),
+      });
+    }
+
+    if (method === 'POST' && path === '/api/steward/tasks/plan') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
+      const body = await readJson(req);
+      return sendJson(res, 200, await deps.stewardLedger.dispatch.taskPlan({
+        tasks: Array.isArray(body.tasks) ? body.tasks : [],
+        requireApproval: body.requireApproval === true,
+        returnRoute: body.returnRoute ?? null,
+      }));
+    }
+
+    const stewardPlanMatch = /^\/api\/steward\/plans\/([^/]+)\/(approve|reject)$/.exec(path);
+    if (method === 'POST' && stewardPlanMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
+      const planId = decodeURIComponent(stewardPlanMatch[1]!);
+      if (stewardPlanMatch[2] === 'approve') {
+        const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+        const overrides = Array.isArray(body.overrides) ? body.overrides : undefined;
+        const rememberScope = body.rememberScope !== undefined
+          ? (body.rememberScope as 'none' | 'thread' | 'global')
+          : undefined;
+        const rememberPresetId = typeof body.rememberPresetId === 'string' ? body.rememberPresetId : undefined;
+        const rememberPresetName = typeof body.rememberPresetName === 'string' ? body.rememberPresetName : undefined;
+        return sendJson(
+          res,
+          200,
+          await deps.stewardLedger.dispatch.approvePlan(planId, overrides, {
+            rememberScope,
+            rememberPresetId,
+            rememberPresetName,
+          }),
+        );
+      }
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));
+    }
+
+    if (method === 'POST' && path === '/api/steward/handoff') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward handoff unavailable');
+      const body = await readJson(req);
+      return sendJson(res, 200, await deps.stewardLedger.dispatch.sessionHandoff({
+        mode: body.mode,
+        title: typeof body.title === 'string' ? body.title : undefined,
+        objective: typeof body.objective === 'string' ? body.objective : undefined,
+        message: typeof body.message === 'string' ? body.message : undefined,
+        doneWhen: body.doneWhen,
+        readonly: body.readonly === true,
+        cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+        repo: typeof body.repo === 'string' ? body.repo : undefined,
+        agent: typeof body.agent === 'string' ? body.agent : undefined,
+        model: typeof body.model === 'string' ? body.model : null,
+        effort: typeof body.effort === 'string' ? body.effort : null,
+        permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : undefined,
+        workspace: body.workspace,
+        ownerStep: body.ownerStep ?? null,
+        requireApproval: typeof body.requireApproval === 'boolean' ? body.requireApproval : undefined,
+        targetKind: body.targetKind,
+        targetId: typeof body.targetId === 'string' ? body.targetId : undefined,
+        expectedLastTurnId: body.expectedLastTurnId,
+        queue: body.queue === true,
+        returnRoute: body.returnRoute ?? null,
+        clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId : undefined,
+      }));
+    }
+
+    const stewardAgentMatch = /^\/api\/steward\/agents\/([^/]+)\/(send|interrupt)$/.exec(path);
+    if (method === 'POST' && stewardAgentMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward agent control unavailable');
+      const threadId = decodeURIComponent(stewardAgentMatch[1]!);
+      if (stewardAgentMatch[2] === 'interrupt') {
+        return sendJson(res, 200, await deps.stewardLedger.dispatch.agentInterrupt(threadId));
+      }
+      const body = await readJson(req);
+      return sendJson(res, 200, await deps.stewardLedger.dispatch.agentSend({
+        threadId,
+        message: typeof body.message === 'string' ? body.message : typeof body.text === 'string' ? body.text : '',
+        expectedLastTurnId: body.expectedLastTurnId,
+        queue: body.queue === true,
+      }));
+    }
+
+    if (method === 'GET' && path === '/api/steward/surface') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward surface unavailable');
+      const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      const goalId = url.searchParams.get('goalId');
+      const parentThreadId = url.searchParams.get('parentThreadId');
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.inbox.surface({
+          ...(core !== undefined ? { coreUrl: core } : {}),
+          ...(goalId ? { goalId } : {}),
+          ...(parentThreadId ? { parentThreadId } : {}),
+        }),
+      );
+    }
+
+    if (path === '/api/steward/concerns') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward concerns unavailable');
+      if (method === 'GET') {
+        const status = url.searchParams.get('status') as NonNullable<Parameters<typeof deps.stewardLedger.inbox.listConcerns>[0]>['status'];
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        return sendJson(res, 200, { concerns: deps.stewardLedger.inbox.listConcerns({ status: status || null, limit }) });
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, deps.stewardLedger.inbox.createConcern({
+          title: typeof body.title === 'string' ? body.title : '',
+          conditionSummary: typeof body.conditionSummary === 'string' ? body.conditionSummary : undefined,
+          targetThreadId: typeof body.targetThreadId === 'string' ? body.targetThreadId : null,
+          originLaneKey: typeof body.originLaneKey === 'string' ? body.originLaneKey : undefined,
+        }));
+      }
+    }
+
+    const stewardConcernMatch = /^\/api\/steward\/concerns\/([^/]+)\/(report|ack|cancel)$/.exec(path);
+    if (method === 'POST' && stewardConcernMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward concerns unavailable');
+      const concernId = decodeURIComponent(stewardConcernMatch[1]!);
+      if (stewardConcernMatch[2] === 'ack') {
+        return sendJson(res, 200, deps.stewardLedger.inbox.acknowledgeConcern(concernId));
+      }
+      if (stewardConcernMatch[2] === 'cancel') {
+        return sendJson(res, 200, deps.stewardLedger.inbox.cancelConcern(concernId));
+      }
+      const body = await readJson(req);
+      return sendJson(res, 200, deps.stewardLedger.inbox.reportConcern({
+        id: concernId,
+        summary: typeof body.summary === 'string' ? body.summary : '',
+        evidence: typeof body.evidence === 'string' ? body.evidence : null,
+      }));
+    }
+
+    if (path === '/api/steward/followups') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward followups unavailable');
+      if (method === 'GET') {
+        const status = url.searchParams.get('status') as NonNullable<Parameters<typeof deps.stewardLedger.inbox.listFollowups>[0]>['status'];
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        return sendJson(res, 200, { followups: deps.stewardLedger.inbox.listFollowups({ status: status || null, limit }) });
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, deps.stewardLedger.inbox.scheduleFollowup({
+          prompt: typeof body.prompt === 'string' ? body.prompt : '',
+          afterMinutes: typeof body.afterMinutes === 'number' ? body.afterMinutes : undefined,
+          dueAt: typeof body.dueAt === 'string' ? body.dueAt : undefined,
+          everyMinutes: typeof body.everyMinutes === 'number' ? body.everyMinutes : null,
+          threadId: typeof body.threadId === 'string' ? body.threadId : null,
+        }));
+      }
+    }
+
+    const stewardFollowupMatch = /^\/api\/steward\/followups\/([^/]+)\/(ack|cancel)$/.exec(path);
+    if (method === 'POST' && stewardFollowupMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward followups unavailable');
+      const followupId = decodeURIComponent(stewardFollowupMatch[1]!);
+      if (stewardFollowupMatch[2] === 'ack') {
+        const body = await readJson(req);
+        const expectedDueAt =
+          typeof body.expectedDueAt === 'string'
+            ? body.expectedDueAt
+            : typeof body.dueAt === 'string'
+              ? body.dueAt
+              : null;
+        return sendJson(res, 200, deps.stewardLedger.inbox.ackFollowup(followupId, { expectedDueAt }));
+      }
+      return sendJson(res, 200, deps.stewardLedger.inbox.cancelFollowup(followupId));
+    }
+
+    if (method === 'GET' && path === '/api/steward/supervision') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, deps.stewardLedger.supervision.status());
+    }
+
+    if (method === 'GET' && path === '/api/steward/supervision/grants') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, {
+        grants: deps.stewardLedger.supervision.listTaskGrants({
+          activeOnly: url.searchParams.get('activeOnly') === 'true',
+        }),
+      });
+    }
+
+    const stewardSupervisionGrantMatch = /^\/api\/steward\/tasks\/([^/]+)\/supervision\/(grant|revoke)$/.exec(path);
+    if (method === 'POST' && stewardSupervisionGrantMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const taskId = decodeURIComponent(stewardSupervisionGrantMatch[1]!);
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      if (stewardSupervisionGrantMatch[2] === 'revoke') {
+        return sendJson(
+          res,
+          200,
+          deps.stewardLedger.supervision.revokeTaskSupervision(
+            taskId,
+            typeof body.reason === 'string' ? body.reason : undefined,
+          ),
+        );
+      }
+      return sendJson(
+        res,
+        200,
+        deps.stewardLedger.supervision.grantTaskSupervision(taskId, {
+          actions: Array.isArray(body.actions) ? body.actions : undefined,
+          scopeCwd: typeof body.scopeCwd === 'string' ? body.scopeCwd : undefined,
+        }),
+      );
+    }
+
+    if (method === 'POST' && path === '/api/steward/supervision/loop') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const body = await readJson(req);
+      if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'invalid_loop_supervision_enabled');
+      return sendJson(
+        res,
+        200,
+        deps.stewardLedger.supervision.setLoopAutoSupervision({
+          goalId: typeof body.goalId === 'string' ? body.goalId : null,
+          parentThreadId: typeof body.parentThreadId === 'string' ? body.parentThreadId : null,
+          enabled: body.enabled,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+        }),
+      );
+    }
+
+    if (method === 'POST' && path === '/api/steward/supervision/tick') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, await deps.stewardLedger.supervision.tick());
+    }
+
+    const stewardQuestionMatch = /^\/api\/steward\/supervision\/questions\/([^/]+)\/(answer|dismiss)$/.exec(path);
+    if (method === 'POST' && stewardQuestionMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const threadId = decodeURIComponent(stewardQuestionMatch[1]!);
+      if (stewardQuestionMatch[2] === 'dismiss') {
+        return sendJson(res, 200, deps.stewardLedger.supervision.dismissFreeTextQuestion(threadId));
+      }
+      const body = await readJson(req);
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.supervision.answerFreeTextQuestion(
+          threadId,
+          typeof body.answer === 'string' ? body.answer : '',
+        ),
+      );
+    }
+
+    const stewardAlertMatch = /^\/api\/steward\/supervision\/alerts\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && stewardAlertMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const threadId = decodeURIComponent(stewardAlertMatch[1]!);
+      return sendJson(res, 200, deps.stewardLedger.supervision.dismissAlert(threadId));
+    }
+
+    const stewardCoreActionDismissMatch = /^\/api\/steward\/core-actions\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && stewardCoreActionDismissMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward inbox unavailable');
+      const proposalId = decodeURIComponent(stewardCoreActionDismissMatch[1]!);
+      return sendJson(res, 200, deps.stewardLedger.inbox.dismissCoreAction(proposalId));
+    }
+
+    const stewardTaskPromoteMatch = /^\/api\/steward\/tasks\/([^/]+)\/promote-goal$/.exec(path);
+    if (method === 'POST' && stewardTaskPromoteMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward promote unavailable');
+      const taskId = decodeURIComponent(stewardTaskPromoteMatch[1]!);
+      const body = await readJson(req);
+      const mode = body.mode !== undefined ? body.mode : typeof body.goalId === 'string' && body.goalId.trim() ? 'attach' : 'create';
+      if (
+        body.permission !== undefined &&
+        body.permission !== null &&
+        body.permission !== 'read_only' &&
+        body.permission !== 'workspace_auto'
+      ) {
+        throw new HttpError(400, 'permission must be read_only or workspace_auto');
+      }
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.dispatch.promoteTaskToGoal(taskId, {
+          mode,
+          goalId: typeof body.goalId === 'string' ? body.goalId : undefined,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          objective: typeof body.objective === 'string' ? body.objective : undefined,
+          completion: typeof body.completion === 'string' ? body.completion : undefined,
+          boundary: typeof body.boundary === 'string' ? body.boundary : undefined,
+          permission:
+            body.permission === 'read_only' || body.permission === 'workspace_auto'
+              ? body.permission
+              : undefined,
+          cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+          agent: typeof body.agent === 'string' ? body.agent : undefined,
+          acceptLanguage: typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : undefined,
+        }),
+      );
+    }
+
+    const stewardTaskReviewMatch = /^\/api\/steward\/tasks\/([^/]+)\/(review|reviews)$/.exec(path);
+    if (stewardTaskReviewMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
+      const taskId = decodeURIComponent(stewardTaskReviewMatch[1]!);
+      if (method === 'GET' && stewardTaskReviewMatch[2] === 'reviews') {
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : undefined;
+        return sendJson(res, 200, { reviews: deps.stewardLedger.supervision.listTaskReviews(taskId, limit) });
+      }
+      if (method === 'POST' && stewardTaskReviewMatch[2] === 'review') {
+        const body = await readJson(req);
+        if (body.action === 'accept' || body.action === 'rework') {
+          return sendJson(
+            res,
+            200,
+            await deps.stewardLedger.supervision.resolveEscalatedReview(
+              taskId,
+              body.action,
+              typeof body.feedback === 'string' ? body.feedback : undefined,
+            ),
+          );
+        }
+        return sendJson(
+          res,
+          200,
+          await deps.stewardLedger.supervision.reviewTask(taskId, {
+            verdict: body.verdict === 'accepted' || body.verdict === 'rework' ? body.verdict : undefined,
+            summary: typeof body.summary === 'string' ? body.summary : undefined,
+            findings: Array.isArray(body.findings) ? body.findings : undefined,
+            forceEscalate: body.forceEscalate === true,
+            recordMemory: body.recordMemory !== false,
+          }),
+        );
+      }
+    }
+
+    if (path === '/api/steward/memory') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward memory unavailable');
+      if (method === 'GET') {
+        const projectRoot = url.searchParams.get('projectRoot') ?? url.searchParams.get('cwd');
+        const rawKind = url.searchParams.get('kind');
+        const kind = rawKind === 'outcome' || rawKind === 'decision' || rawKind === 'pitfall' ? rawKind : null;
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : undefined;
+        return sendJson(res, 200, {
+          entries: deps.stewardLedger.supervision.memory.list({ projectRoot, kind, limit }),
+        });
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        const rawKind = typeof body.kind === 'string' ? body.kind : 'outcome';
+        if (rawKind !== 'outcome' && rawKind !== 'decision' && rawKind !== 'pitfall') {
+          throw new HttpError(400, `invalid_memory_kind:${rawKind}`);
+        }
+        const projectRoot = typeof body.projectRoot === 'string' ? body.projectRoot : typeof body.cwd === 'string' ? body.cwd : '';
+        if (!projectRoot.trim()) throw new HttpError(400, 'memory_project_root_required');
+        return sendJson(
+          res,
+          201,
+          deps.stewardLedger.supervision.memory.record({
+            projectRoot,
+            taskId: typeof body.taskId === 'string' ? body.taskId : null,
+            threadId: typeof body.threadId === 'string' ? body.threadId : null,
+            turnId: typeof body.turnId === 'string' ? body.turnId : null,
+            kind: rawKind,
+            summary: typeof body.summary === 'string' ? body.summary : '',
+            detail: typeof body.detail === 'string' ? body.detail : null,
+            artifacts: Array.isArray(body.artifacts) ? body.artifacts : undefined,
+            verification: body.verification === 'agent_reported' ? 'agent_reported' : 'steward_accepted',
+          }),
+        );
+      }
+    }
+
     // GET /api/machine-usage?hours=1|24|168&model=&launcher=: this machine's tokens by minute,
     // model and launcher, read off the agents' own transcripts.
     if (method === 'GET' && path === '/api/machine-usage') {
@@ -1016,7 +1604,9 @@ export function createHttpServer(deps: HttpDeps): Server {
         const counts = manager.personal.proactive.counts();
         const todos = manager.listTodos();
         const stages = todoStages(manager, todos);
-        return sendJson(res, 200, todos.map(todo => ({ ...todo, proactiveRunCount: counts[todo.id] ?? 0, stage: stages.get(todo.id) ?? null })));
+        const unconfirmed = manager.personal.store.unconfirmedWorkerCounts();
+        return sendJson(res, 200, todos.map(todo => ({ ...todo,
+          ...(unconfirmed.has(todo.id) ? { unconfirmedWorkerDeliveries: unconfirmed.get(todo.id) } : {}), proactiveRunCount: counts[todo.id] ?? 0, stage: stages.get(todo.id) ?? null })));
       }
       if (method === 'POST') {
         const body = await readJson(req);
@@ -1216,6 +1806,9 @@ export function createHttpServer(deps: HttpDeps): Server {
           if (body.action === 'stop') { await manager.cancelTurn(threadId); return sendJson(res, 200, collaboration.view(threadId)); }
           return sendJson(res, 200, await collaboration.enable(threadId, body));
         }
+      }
+      if (method === 'GET' && sub === 'oar-status' && parts.length === 4) {
+        return sendJson(res, 200, { ok: true, thread_id: threadId, observation: await manager.threadOarStatus(threadId) });
       }
       if (method === 'GET' && !sub) return sendJson(res, 200, manager.threadView(threadId));
 
@@ -1462,7 +2055,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (!tokenMatches(bearer, token)) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
-        const file = manager.getThreadDownload(threadId, path);
+        const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path));
         serveDownload(req, res, file, url.searchParams.get('dl') === '1');
         return;
       }
@@ -1492,6 +2085,12 @@ export function createHttpServer(deps: HttpDeps): Server {
       // GET /api/threads/:id/roots: the folders the file browser can stand on, for the root switcher
       if (method === 'GET' && sub === 'roots') {
         return sendJson(res, 200, manager.threadRoots(threadId));
+      }
+
+      // POST /api/threads/:id/paths: what the paths a message names are, in one batch, for the page to link
+      // the ones that are there (see ThreadManager.threadPaths).
+      if (method === 'POST' && sub === 'paths') {
+        return sendJson(res, 200, manager.threadPaths(threadId, (await readJson(req)).paths));
       }
 
       // GET /api/threads/:id/tree?path=: one folder of the thread's directory, for the file browser
@@ -1553,7 +2152,12 @@ export function createHttpServer(deps: HttpDeps): Server {
             }
           })
           .join('/');
-        checkGrant(token, threadId, cookieValue(req.headers.cookie, PREVIEW_COOKIE) ?? cookieValue(req.headers.cookie, LEGACY_PREVIEW_COOKIE));
+        checkGrant(
+          token,
+          threadId,
+          cookieValue(req.headers.cookie, PREVIEW_COOKIE)
+            ?? LEGACY_PREVIEW_COOKIES.map((name) => cookieValue(req.headers.cookie, name)).find(Boolean),
+        );
         const { real } = manager.threadFile(threadId, rel);
         const file = readPreviewFile(real);
         let body = file.body;

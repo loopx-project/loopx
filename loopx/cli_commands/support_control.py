@@ -3,16 +3,13 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from ..cli_runtime import (
     _handle_registry_inspection_command,
     _register_registry_inspection_commands,
 )
-from ..chat_server import (
-    DEFAULT_CHAT_HOST,
-    DEFAULT_CHAT_PORT,
-    serve_chat,
-)
+from ..chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
 from ..dashboard_launcher import launch_dashboard
 from ..runtime_activation import replace_managed_loopx_chat as replace_existing_loopx_chat
 from ..heartbeat_prequota import (
@@ -117,7 +114,17 @@ def register_support_control_commands(
     register_workbench_command(subparsers, add_subcommand_format)
 
     _register_registry_inspection_commands(subparsers)
+    register_serve_status_command(subparsers)
+    register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 
+
+def serve_chat(**options: Any) -> None:
+    from ..chat_server import serve_chat as start_chat
+
+    start_chat(**options)
+
+
+def register_serve_status_command(subparsers: argparse._SubParsersAction) -> None:
     serve_status_parser = subparsers.add_parser(
         "serve-status", help="Serve live status JSON for the local dashboard."
     )
@@ -167,7 +174,6 @@ def register_support_control_commands(
     serve_status_parser.add_argument(
         "--verbose", action="store_true", help="Print HTTP request logs."
     )
-    register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 
 
 def _start_failure_markdown(
@@ -224,7 +230,8 @@ def handle_support_control_command(
 
     if args.command == "workbench":
         from .workbench import handle_workbench_command
-        return handle_workbench_command(args, print_payload=print_payload, output_format=output_format)
+        return handle_workbench_command(args, print_payload=print_payload, output_format=output_format,
+                                        explicit_registry=registry_path if registry_was_supplied else None)
 
     if args.command == "dsh-launch":
         return handle_dsh_launch_command(args)

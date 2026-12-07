@@ -475,10 +475,14 @@ function parseEvidenceMap(raw: unknown): Map<string, VerifiedScopeEvidence> {
   return map;
 }
 
+function isFileUriRef(ref: string): boolean {
+  return /^file:/i.test(ref.trim());
+}
+
 function resolveEvidenceFilePath(ref: string, baseDir?: string | null): string | null {
   const trimmed = ref.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith("file://")) {
+  if (isFileUriRef(trimmed)) {
     try {
       return fileURLToPath(trimmed);
     } catch {
@@ -531,7 +535,12 @@ function parseEvidencePaths(
   const registerPath = (ref: unknown, rawPath: unknown): void => {
     if (!hasReference(ref) || !hasReference(rawPath)) return;
     const resolved = resolveEvidenceFilePath(rawPath, baseDir);
-    if (resolved !== null) paths.set(ref.trim(), resolved);
+    if (resolved !== null) {
+      paths.set(ref.trim(), resolved);
+    } else if (isFileUriRef(rawPath)) {
+      // Fail closed when a logical ref is explicitly mapped to a malformed file: URI.
+      paths.set(ref.trim(), "");
+    }
   };
   const explicitPaths = jsonObject(rawGate?.evidence_paths);
   if (explicitPaths !== null) {
@@ -562,8 +571,14 @@ function isRefFileReadable(
 ): boolean {
   if (!hasReference(ref)) return false;
   const trimmed = ref.trim();
-  const resolvedPath = pathMap.get(trimmed) ?? resolveEvidenceFilePath(trimmed, baseDir);
-  if (resolvedPath === null) return true;
+  const mappedPath = pathMap.get(trimmed);
+  if (mappedPath !== undefined) {
+    return mappedPath !== "" && isReadableEvidenceFile(mappedPath);
+  }
+  const resolvedPath = resolveEvidenceFilePath(trimmed, baseDir);
+  if (resolvedPath === null) {
+    return !isFileUriRef(trimmed);
+  }
   return isReadableEvidenceFile(resolvedPath);
 }
 
@@ -576,14 +591,18 @@ function buildVerifierGateOutcome(params: {
   oracleEvidenceRef?: string | null;
   falsificationRefs?: readonly string[];
   evidencePaths?: ReadonlyMap<string, string>;
+  evidenceBaseDir?: string | null;
 }): JsonObject {
   const rec = params.recommendation;
   const preservedPaths: Record<string, string> = {};
-  if (rec.action === "FoldToReceipt" && params.evidencePaths) {
+  if (rec.action === "FoldToReceipt") {
     for (const ref of [rec.receipt_ref, params.oracleEvidenceRef, rec.source_ref, rec.summary_ref]) {
       if (hasReference(ref)) {
-        const mapped = params.evidencePaths.get(ref.trim());
-        if (mapped) preservedPaths[ref.trim()] = mapped;
+        const trimmed = ref.trim();
+        const mapped =
+          params.evidencePaths?.get(trimmed)
+          ?? resolveEvidenceFilePath(trimmed, params.evidenceBaseDir);
+        if (mapped) preservedPaths[trimmed] = mapped;
       }
     }
   }
@@ -764,6 +783,7 @@ export function evaluateSemanticUnitVerifierGate(
         oracleEvidenceRef: receipt?.oracle_evidence_ref,
         falsificationRefs: receipt?.falsification_refs,
         evidencePaths: evidencePathMap,
+        evidenceBaseDir: baseDir,
       }),
     };
   }
@@ -1000,19 +1020,24 @@ export function validateReplayedSemanticUnitVerifierGate(params: {
       outcome: cachedVg,
     };
   }
-  const baseDir = hasReference(rawGateObj.evidence_base_dir)
-    ? rawGateObj.evidence_base_dir.trim()
-    : (hasReference(rawReq.evidence_base_dir) ? rawReq.evidence_base_dir.trim() : null);
+  const isTargetTodoRequest = reqTodoId === null || reqTodoId === params.context.todo_id;
+  const baseDir = isTargetTodoRequest
+    ? (hasReference(rawGateObj.evidence_base_dir)
+      ? rawGateObj.evidence_base_dir.trim()
+      : (hasReference(rawReq.evidence_base_dir) ? rawReq.evidence_base_dir.trim() : null))
+    : null;
   const pathMap = new Map<string, string>();
   for (const [ref, filePath] of parseEvidencePaths(cachedVg, undefined, baseDir).entries()) {
     pathMap.set(ref, filePath);
   }
-  for (const [ref, filePath] of parseEvidencePaths(
-    rawGateObj,
-    rawGateObj.evidence_records ?? rawGateObj.evidence,
-    baseDir,
-  ).entries()) {
-    pathMap.set(ref, filePath);
+  if (isTargetTodoRequest) {
+    for (const [ref, filePath] of parseEvidencePaths(
+      rawGateObj,
+      rawGateObj.evidence_records ?? rawGateObj.evidence,
+      baseDir,
+    ).entries()) {
+      pathMap.set(ref, filePath);
+    }
   }
   const receiptRef = (cachedVg.receipt_ref as string).trim();
   const sourceRef = (cachedVg.source_ref as string).trim();

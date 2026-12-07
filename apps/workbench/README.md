@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="packages/web/public/loochat-icon.png" alt="LooChat：浅蓝背景上举着一大一小双钳的蓝色螃蟹" width="160" />
+  <img src="packages/web/public/loopx-icon.png" alt="LoopX：纯白圆角底上的 3D 莫比乌斯 ∞ 立体蓝环标志" width="160" />
 </p>
 
-<h1 align="center">LooChat</h1>
+<h1 align="center">LoopX Workbench</h1>
 
 <p align="center">随时叫上你的 AI 伙伴。</p>
 
-LooChat 是一个开源的 agent 工作台。用简单的界面管理 TRAE、zcode、Claude Code、Codex、pi、Antigravity 等国内外 agent，通过插件把好用的工具接进来。电脑和手机都能用，也欢迎每个人参与改进。
+LoopX Workbench 是一个开源的 agent 工作台。用简单的界面管理 TRAE、zcode、Claude Code、Codex、pi、Antigravity 等国内外 agent，通过插件把好用的工具接进来。电脑和手机都能用，也欢迎每个人参与改进。
 
 打开网页就能：
 
@@ -17,7 +17,7 @@ LooChat 是一个开源的 agent 工作台。用简单的界面管理 TRAE、zco
 - 用实时语音和 agent 边聊边做：说出任务交给后台，接着聊别的，结果回来再念给你听
 - 按需安装线程看板、Memory 记忆看板，或连接 LoopX 查看目标进度
 
-LooChat 不动 agent 本身的目录、配置和会话，装好即用。LooChat 是自创品牌名，呼应随时叫上 AI 伙伴的感觉；图标采用一只举着大小双钳的蓝色小螃蟹，配浅蓝背景，保持简单、亲切的形象。
+LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。图标统一使用 LoopX 的蓝紫渐变无限循环（`∞`）轨道标志，象征长程任务的持续推进与状态闭环。
 
 ## 使用方式
 
@@ -27,7 +27,7 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。LooChat 
 
 用量与诊断：多 agent 的 token 用量、TPM 走势和费用估算。
 
-写作模式：在加号菜单里一点就开。你口述观点，agent 用你的原话记成初稿、标出【待补】、追问具体场景，再按二稿、三稿、配图、润色一稿一稿往下走。正文是 `writing/` 下的 Markdown，按文章排版，画出 Mermaid 图、显示配图；读和写是同一张纸，可以直接改（键盘或语音输入法都行），agent 同时改过时不会覆盖你的版本。在正文里选中一句，一点「删」「待补」「为什么」「改成…」就成了给 agent 的注释。说「复盘」，agent 把你反复改的地方提炼成写作习惯，记进 `~/.loochat/notes/writing.md` 等你确认，之后每篇都照着写。
+写作模式：在加号菜单里一点就开。你口述观点，agent 用你的原话记成初稿、标出【待补】、追问具体场景，再按二稿、三稿、配图、润色一稿一稿往下走。正文是 `writing/` 下的 Markdown，按文章排版，画出 Mermaid 图、显示配图；读和写是同一张纸，可以直接改（键盘或语音输入法都行），agent 同时改过时不会覆盖你的版本。在正文里选中一句，一点「删」「待补」「为什么」「改成…」就成了给 agent 的注释。说「复盘」，agent 把你反复改的地方提炼成写作习惯，记进 `~/.loopx/workbench/notes/writing.md` 等你确认，之后每篇都照着写。
 
 ## 已支持
 
@@ -35,7 +35,7 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。LooChat 
 |---|---|---|---|---|
 | Claude Code | ACP（`@agentclientprotocol/claude-agent-acp`，随项目安装） | 有 | 有 | 有 |
 | pi | `pi --mode rpc` | 无（pi 本身没有） | 有。纯文本模型需要装 pi 扩展 `pi-aux-vision` | 有 |
-| Antigravity | `agy acp`（ACP 1） | 有 | 有（原生 ACP 图片） | 暂无 |
+| Antigravity | `agy acp`（ACP 1） | 有 | 有（原生 ACP 图片） | 有 |
 | Codex | `codex app-server` | 有 | 有 | 有 |
 | TRAE CLI | app-server 执行，ACP 模型与历史接口 | 有 | 有 | 有 |
 | zcode | `zcode app-server` 精简接入 | 有 | 按原生模型能力 | 暂无 |
@@ -49,7 +49,7 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。LooChat 
 
 个人助手按原消息 ID 接收飞书信号。忙碌时，未启动的信号保留在本地归档中。工作台重启后，下一次飞书扫描会在原账号、个人目录和目标助手仍然匹配时继续处理。同一批里正文相同、消息 ID 不同的请求仍可分别形成待人确认的事项。对于一条消息对应的一条主要待办建议，助手重试相同的创建请求会读回原事项。
 
-工作台在个人目录的 `.loochat/router-receipts/` 保存按消息身份生成的尝试标记，并在 hub 数据库中保存原 Turn 和已创建的 Todo ID。恢复数据库时应保留独立的尝试标记。助手自动交接时，已排队的消息和回执随已核验的接收会话转移，原提案身份继续有效。手动更换接收会话时，原投递留待核对。
+工作台在个人目录的 `.loopx-workbench/router-receipts/` 保存按消息身份生成的尝试标记，并在 hub 数据库中保存原 Turn 和已创建的 Todo ID。恢复数据库时应保留独立的尝试标记。助手自动交接时，已排队的消息和回执随已核验的接收会话转移，原提案身份继续有效。手动更换接收会话时，原投递留待核对。
 
 只有尝试标记、找不到原 Turn、原 Turn 被取消且没有对应提案，或业务证据冲突时，新对话首页和管家会显示「飞书消息待核对」的条数。关停时已经持久保存的原提案仍可查到。点开可以按时间从早到晚翻页，查看原消息摘要和来源，包括尚未关联事项的消息。点「核对回执」只重读原投递证据。证据仍缺失时，消息继续留在列表里。已登录客户端也可通过 `GET /api/personal/signals?outcome=unconfirmed` 每页读取 50 条。用响应 `nextCursor` 中的 `at` 和 `key` 作为下一页的 `afterAt` 和 `afterKey`。
 
@@ -81,7 +81,9 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。LooChat 
 
 模型和强度通过 ACP 在当前会话内切换；调整后继续发送即可。旧的 `模型-high` 等选择在目录可识别时转换为模型与强度，当前会话、归档会话和该账号的已保存偏好保留原强度。明确设置的强度优先，目录读取失败不会重置选择。
 
-Agy 的权限请求使用现有审批入口；已有「完全访问」默认值保留。图片通过原生 ACP 图片块传入，上下文占用使用 ACP 用量事件；`/compact` 在当前会话内执行，并显示成功、失败或取消。旧的原生会话 ID 通过 `session/resume` 恢复。登录和 `/usage` 等账号查询继续走已有原生 CLI 入口。
+Agy 的权限请求使用现有审批入口；已有「完全访问」默认值保留。图片通过原生 ACP 图片块传入，上下文占用使用 ACP 用量事件；`/compact` 在当前会话内执行，并显示成功、失败或取消。本机历史列表同时扫描 `~/.gemini/antigravity-cli`（CLI）与 `~/.gemini/antigravity`（桌面 App）中的顶层会话并导入完整历史；旧的原生会话 ID 通过 `session/resume` 恢复（桌面 App 会话在恢复或整会话分叉时通过只读 SQLite `VACUUM INTO` 快照同步至 CLI 目录，不改动原桌面端数据库）。登录和 `/usage` 等账号查询继续走已有原生 CLI 入口。
+
+审批卡对应当前会话中的一次工具请求。等待期间，如果工具结束、请求被撤回或替换、目标或输入改变，工作台会关闭旧卡，并向 Agent 返回取消。结束当前轮次或切换权限策略也会取消待处理的审批。对话历史记录审批已取消。继续执行需要 Agent 为仍然有效的调用发起新请求。
 
 下图使用隔离测试目录与假 Agent，展示实际构建页面中的模型分组和强度选择：
 
@@ -111,11 +113,15 @@ Agy 的权限请求使用现有审批入口；已有「完全访问」默认值�
 
 支持 Cursor、CodeBuddy Code、Devin、Factory Droid、Grok Build、Kimi Code、OpenCode、Qoder 和 Qwen Code。它们复用现有的「配置 → Agents → 添加 agent」入口；已安装的宿主可以发现并连接，未安装的宿主显示安装指引。Cursor 使用随工作台提供的官方 SDK，并在独立子进程运行。
 
-这些宿主需要 **Node.js 24+**。使用 Node.js 24 启动 workbench 后，在原生客户端完成所需安装或凭据配置，再通过添加页面连接。模型列表来自当前宿主和账号；未登录时可从原位置进入授权，浏览器确认型登录不要求粘贴授权码，设备授权码会直接显示。只读取列表不会开始登录或调用模型。Node.js 22 下既有原生适配器保持可用，OAR 宿主会报告运行环境不满足。
+这些宿主需要 **Node.js 24.21.0 或更高版本**。启动 Workbench 后，在原生客户端完成所需安装或凭据配置，再通过添加页面连接。模型列表来自当前宿主和账号；未登录时可从原位置进入授权，浏览器确认型登录不要求粘贴授权码，设备授权码会直接显示。只读取列表不会开始登录或调用模型。Node.js 22 下既有原生适配器保持可用，OAR 宿主会报告运行环境不满足。
 
 OAR 宿主仅提供「完全访问」模式：原生工具可以直接修改文件和运行命令，不会弹出逐次审批。既有 Agent 的权限模式保持原样。选定模型后可在同一对话连续发送、停止执行；工作台保存原生会话 ID，重启后继续该会话。恢复失败会显示错误，不会自动换成空会话。
 
-本次接入不提供这些宿主的原生历史导入、分叉、账号复制、原生会话删除、订阅额度或实时语音。工作台自己的聊天记录仍可查看。图片按 OAR 和宿主声明的能力开放；各宿主能力及版本条件见 [OAR 运行时矩阵](https://github.com/botiverse/oar/blob/main/docs/spec/runtime-matrix.md)。
+通过 `loopx workbench start` 启动时，这些 Agent 的普通对话在执行机器上使用 LoopX Core 的 OAR 会话宿主。在「配置 → Agents」连接账号，在新对话中选择该账号提供的模型和推理档位，再发第一条消息。只安装 Workbench 的独立节点使用本机 OAR 适配器；远程线程跟随所选执行节点。
+
+在普通 OAR 对话中输入 `/status`，展开「OAR 会话状态」可查看当前线程的运行阶段、上次结果，以及宿主实际报告的模型、推理档位和上下文用量。在 Goal 的「原会话」中，打开具体会话后可查看该 Core 会话的状态。查看或刷新状态只读取已打开的会话。
+
+OpenCode v2 支持在同一工作目录分叉整段对话。Factory Droid、Grok 和 Kimi 可展示宿主返回的订阅用量。各宿主报告的技能与 MCP 服务可在对应管理页只读查看。工作台保留自己的聊天记录；原生历史导入、账号复制、原生会话删除和实时语音尚未接入。图片按 OAR 和宿主声明的能力开放；各宿主能力及版本条件见 [OAR 运行时矩阵](https://github.com/botiverse/oar/blob/main/docs/spec/runtime-matrix.md)。
 
 可在 Agent 行菜单中隐藏或移除已连接实例；移除不会删除原生客户端的会话和凭据。OAR 与 Cursor SDK 固定版本随 lockfile 更新，故障回退时同时恢复工作台源码和 lockfile，再安装依赖、构建。现有原生适配器不经过 OAR。
 
@@ -128,7 +134,7 @@ OAR 宿主仅提供「完全访问」模式：原生工具可以直接修改文�
 - **实时语音**（试验中，真人听说仍在验收）：用这台机器上已登录的 Codex 原生语音，不需要另配 API Key；会消耗现有额度，具体计费归属尚未核实。在任意支持协作的线程里都能开，任务可以交给当前线程的 agent（Claude Code、pi 等）去做。浏览器开麦需要 HTTPS 或 localhost。
 - **LoopX**：需先安装并配置 LoopX，关联目标和线程后，在会话与看板中查看目标、待办和待决定事项。当前不提供自动推进。
 
-skills 和 MCP 属于 agent 资源，通过各自的管理页操作，与 LooChat 插件分开。想接入工具、贡献一个工作视图，或者反馈使用中的问题，可以在 LoopX 仓库提交 issue。独立数据源可放在自己的仓库；当前还没有自动收录的插件市场。
+skills 和 MCP 属于 agent 资源，通过各自的管理页操作，与 LoopX Workbench 插件分开。想接入工具、贡献一个工作视图，或者反馈使用中的问题，可以在 LoopX 仓库提交 issue。独立数据源可放在自己的仓库；当前还没有自动收录的插件市场。
 
 ## 快速开始
 
@@ -138,36 +144,46 @@ skills 和 MCP 属于 agent 资源，通过各自的管理页操作，与 LooCha
 curl -fsSL https://raw.githubusercontent.com/loopx-project/loopx/main/apps/workbench/install.sh | bash
 ```
 
-脚本从 `loopx-project/loopx` 浅克隆，按需下载文件内容，仅检出 `apps/workbench`（及其父目录文件），在 `~/.local/share/loochat/apps/workbench` 安装依赖并构建，生成 `~/.config/loochat/.env`（随机 token；线程数据放在 `~/.local/state/loochat`；agent 默认在家目录工作），在 Linux 上装成 systemd 用户服务，最后打印地址和 token。打开地址，点「连接 hub」粘贴 token 即可；没连接时先显示一套示例数据，可以随便点开看。
+脚本从 `loopx-project/loopx` 浅克隆，按需下载文件内容，检出 `apps/workbench` 和构建所需的共享源码 `loopx/control_plane`（及其父目录文件），在 `~/.local/share/loopx-workbench/apps/workbench` 安装依赖并构建，生成 `~/.config/loopx-workbench/.env`（随机 token；线程数据放在 `~/.local/state/loopx-workbench`；新安装的 Agent 默认在数据目录下的 `projects/` 工作），在 Linux 上装成 systemd 用户服务，最后打印地址和 token。打开地址，点「连接 hub」粘贴 token 即可；没连接时先显示一套示例数据，可以随便点开看。
 
 - 先看会做什么：`… | bash -s -- --dry-run`
 - 更新：再运行一次，获取所选 ref 的最新提交（默认 `main`）。设置、token 和线程数据都保留，等正在跑的线程结束后才重启。固定提交不会自动升级。
 - 卸载：`… | bash -s -- --uninstall`。只删服务和代码，设置和数据保留。
 - 不装服务：`--no-service`，脚本打印手动启动的命令。没有 systemd（如 macOS）时也是这样。
 
-安装结束会打印完整提交 SHA。可用 `LOOCHAT_REF` 指定分支、tag 或完整提交 SHA；`LOOCHAT_REPO` 可指定镜像或本地 Git 仓库，`LOOCHAT_HOME` 指定克隆目录。重跑时使用相同的仓库和目录设置。例如固定版本时，下载的脚本和所装源码使用同一个 ref：
+安装结束会打印完整提交 SHA。可用 `LOOPX_WORKBENCH_REF` 指定分支、tag 或完整提交 SHA；`LOOPX_WORKBENCH_REPO` 可指定镜像或本地 Git 仓库，`LOOPX_WORKBENCH_HOME` 指定克隆目录。重跑时使用相同的仓库和目录设置。例如固定版本时，下载的脚本和所装源码使用同一个 ref：
 
 ```bash
 ref=main  # 固定版本时替换为 tag 或完整提交 SHA
 curl -fsSL "https://raw.githubusercontent.com/loopx-project/loopx/$ref/apps/workbench/install.sh" |
-  LOOCHAT_REF="$ref" bash -s -- --no-service
+  LOOPX_WORKBENCH_REF="$ref" bash -s -- --no-service
 ```
 
-**Core 单独安装。** 上述稀疏检出不包含 Python Core，安装器不会启动或升级 Core。普通 agent 会话可独立使用；Goal 功能需要运行中的 Core，以及对应注册表的 LoopX CLI。安装器会检查 Core 的 `/healthz`，不可达时打印地址和配置提示。在生成的 `.env` 中配置 `LOOCHAT_LOOPX_CORE_URL`（默认 `http://127.0.0.1:8767`）；源码 Core 还需设置 `LOOCHAT_LOOPX_CMD`、`LOOCHAT_LOOPX_CWD`，具体见 [安装与 Core 连接](docs/install-agent.md#连接-loopx-core)。
+**Core 单独安装。** 上述稀疏检出不包含 Python Core，安装器不会启动或升级 Core。普通 agent 会话可独立使用；Goal 功能需要运行中的 Core，以及对应注册表的 LoopX CLI。安装器会检查 Core 的 `/healthz`，不可达时打印地址和配置提示。在生成的 `.env` 中配置 `LOOPX_WORKBENCH_LOOPX_CORE_URL`（默认 `http://127.0.0.1:8767`）；源码 Core 还需设置 `LOOPX_WORKBENCH_LOOPX_CMD`、`LOOPX_WORKBENCH_LOOPX_CWD`，具体见 [安装与 Core 连接](docs/install-agent.md#连接-loopx-core)。
 
 **让 agent 帮你装**：把这句话发给这台机器上的 Claude Code、Codex 等：
 
 ```text
-按 https://raw.githubusercontent.com/loopx-project/loopx/main/apps/workbench/docs/install-agent.md 在这台机器上安装 LooChat
+按 https://raw.githubusercontent.com/loopx-project/loopx/main/apps/workbench/docs/install-agent.md 在这台机器上安装 LoopX Workbench
 ```
 
 它会先预览、再安装、确认服务在运行，最后告诉你地址和 token；装 Node.js、编译工具这类改系统的事会先问你。
 
-各家 agent CLI 要自己装好并登录，LooChat 只调用这台机器上现有的。
+各家 agent CLI 要自己装好并登录，LoopX Workbench 只调用这台机器上现有的。
+
+### 查看 Goal 的宿主轮次
+
+在「LoopX 管家 → 概况」展开一个目标，打开「概览 → 宿主轮次」。列表显示 Core 最近一次观测到的 Agent、宿主、状态和最近事件时间。「未结束」表示宿主记录了轮次开始，尚未观测到结束事件。点击「刷新」可重新读取。
+
+![从管家概况进入目标的宿主轮次](docs/images/goal-host-turns.png)
+
+在手机上，展开后可逐行查看。图中的 editor 有一个未结束轮次，reviewer 空闲，coordinator 状态未知，所以摘要同时显示「1个未结束」和「观测不完整」。所有绑定的状态均已知且都已结束时显示零；缺少观测时显示「暂无宿主轮次观测」。
+
+<img src="docs/images/goal-host-turns-phone.png" alt="手机上的宿主轮次明细，含最近事件时间和未知状态" width="390" />
 
 ### 统一启动命令
 
-安装支持此命令的 LoopX CLI，并安装、构建同版本 Workbench 后：
+从本仓库用 `scripts/install-local.sh` 安装默认 CLI 时，安装器会构建同版本 Workbench。升级时会校验上一版产物，输入和产物都匹配即可复用。安装完成后运行：
 
 ```bash
 loopx workbench start
@@ -179,7 +195,9 @@ loopx workbench stop
 `status` 只读检查实际服务及 Core 连通性，不创建配置、不签发登录链接。
 `stop` 保留配置和会话数据，存在运行中的 Agent 时拒绝停止；明确要中断时使用
 `loopx workbench stop --force`。Core 仍独立管理，以上命令不会启动、替换或停止 Core。
-Core 不可达会明确提示，普通 Agent 会话仍可使用；连通性不代表 Goal 功能已验收。
+已有本机 Core 时，`status` 应显示 `http://127.0.0.1:8767`、可达且 `managed: false`。Core 不可达时，仍可使用普通 Agent 会话。
+
+首次启动会生成登录 token，并使用当前 LoopX 运行时的全局注册表。已登记的 Goal 可以在 Goal 列表里查看。要让普通 Agent 自动使用相应目录，还需要匹配本机 Core 的项目写授权。若要自己指定目录，可在启动时使用 `--workdir ./project`。目录选择、注册表覆盖和停止后切换的用法见[安装指南](docs/install-agent.md#用-loopx-cli-管理-workbench)。
 
 需要登录电脑后自动运行时，显式启用：
 
@@ -205,21 +223,21 @@ Linux 使用 `systemd --user`，需要可用的用户服务管理器；不自动
 服务文件只保存启动路径和必要环境，不复制登录 token；密钥仍由已有 `.env` 管理。
 
 默认数据目录与 `scripts/workbench.sh` 相同：
-`${XDG_STATE_HOME:-~/.local/state}/loochat-workbench`。
+`${XDG_STATE_HOME:-~/.local/state}/loopx-workbench`（仅存在历史目录 `loochat-workbench` 时自动沿用）。
 可以用 `WORKBENCH_STATE_DIR` 或每次传入 `--state-dir` 指定已有目录。
 `start --port 8796`、`--workbench-dir /path/to/apps/workbench`、
 `--env-file /path/to/workbench.env` 可选择端口、已构建应用和已有配置；
 成功启动后保存这些选择，停止后再次启动沿用。应用依次从显式目录、
-`LOOPX_WORKBENCH_DIR`、已保存目录、`LOOCHAT_HOME`、CLI 源码目录和默认安装目录查找。
+`LOOPX_WORKBENCH_DIR`、已保存目录、`LOOPX_WORKBENCH_HOME`（兼容 `LOOCHAT_HOME`）、CLI 源码目录和默认安装目录查找。
 依赖或构建缺失时给出准备命令，不自动下载安装。
 
 原有脚本或 systemd 正在管理的实例不会被接管或停止。迁移时先用原启动方式正常停止，
 再指定同一数据和配置，例如安装器的默认目录：
 
 ```bash
-loopx workbench start --state-dir ~/.local/state/loochat --env-file ~/.config/loochat/.env
-loopx workbench status --state-dir ~/.local/state/loochat
-loopx workbench stop --state-dir ~/.local/state/loochat
+loopx workbench start --state-dir ~/.local/state/loopx-workbench --env-file ~/.config/loopx-workbench/.env
+loopx workbench status --state-dir ~/.local/state/loopx-workbench
+loopx workbench stop --state-dir ~/.local/state/loopx-workbench
 ```
 
 systemd 实例继续使用原服务管理也完全可行，不要让两种启动方式同时管理同一数据。
@@ -233,24 +251,24 @@ CLI 管理使用独立的私有 Unix socket，不开放浏览器或远程 relay 
 ```bash
 cd apps/workbench        # 从 LoopX 仓库根目录进入
 npm install
-npm run setup               # 生成 apps/workbench 下的 .env 和随机 LOOCHAT_TOKEN，并打印出来
+npm run setup               # 生成 apps/workbench 下的 .env 和随机 LOOPX_WORKBENCH_TOKEN，并打印出来
 npm run build
-LOOCHAT_ENV_FILE=../../.env npm start -w @loopx/loochat    # 默认监听 127.0.0.1:8787
+LOOPX_WORKBENCH_ENV_FILE=../../.env npm start -w @loopx/workbench-daemon    # 默认监听 127.0.0.1:8787
 ```
 
-要让 agent 在哪些目录工作，编辑 `.env` 里的 `LOOCHAT_WORKDIRS`。开发时可以分开启动：
+要让 agent 在哪些目录工作，编辑 `.env` 里的 `LOOPX_WORKBENCH_WORKDIRS`。开发时可以分开启动：
 
 ```bash
-LOOCHAT_ENV_FILE=../../.env npm run dev:daemon   # 后端
-npm run dev:web                              # Vite，http://127.0.0.1:5173，/api 代理到后端
+LOOPX_WORKBENCH_ENV_FILE=../../.env npm run dev:daemon   # 后端
+npm run dev:web                                          # Vite，http://127.0.0.1:5173，/api 代理到后端
 ```
 
-daemon 在 `packages/daemon` 目录里运行，所以用 `LOOCHAT_ENV_FILE` 指向 `apps/workbench/.env`。没有设置 `LOOCHAT_ENV_FILE` 时，读取的是当前目录下的 `.env`。
+daemon 在 `packages/daemon` 目录里运行，所以用 `LOOPX_WORKBENCH_ENV_FILE` 指向 `apps/workbench/.env`。没有设置 `LOOPX_WORKBENCH_ENV_FILE` 时，读取的是当前目录下的 `.env`。
 
 ## 远程访问
 
 - 默认只监听 `127.0.0.1`。
-- 远程使用时，通过 VPN 访问。把 `LOOCHAT_HOST` 设为 VPN 网卡的地址，不要设为 `0.0.0.0`。
+- 远程使用时，通过 VPN 访问。把 `LOOPX_WORKBENCH_HOST` 设为 VPN 网卡的地址，不要设为 `0.0.0.0`。
 - 使用 HTTP + token。VPN 已加密传输，项目不额外处理证书。
 - 注意：`http://<IP>` 不是安全上下文，因此 PWA 的离线缓存和"添加到主屏幕"不可用，网页里的"拷贝"按钮需要降级处理。
 
@@ -259,45 +277,45 @@ daemon 在 `packages/daemon` 目录里运行，所以用 `LOOCHAT_ENV_FILE` 指�
 浏览器只连主 hub，其他机器上的 daemon 主动通过 relay 连到 hub。线程、文件和 agent 都留在各自机器上，节点无需开放入站端口。
 
 1. **浏览器**：打开「配置 → 机器 → 添加机器」，填写机器名称，生成接入配置。
-2. **节点**：安装 LooChat，将 `LOOCHAT_HUB_URL` 和 `LOOCHAT_HUB_TOKEN` 写进 `~/.config/loochat/.env`。保持私有 socket 开启，安装服务用 `scripts/install-service.sh`，已有服务重启用 `scripts/restart.sh`。
+2. **节点**：安装 LoopX Workbench，将 `LOOPX_WORKBENCH_HUB_URL` 和 `LOOPX_WORKBENCH_HUB_TOKEN` 写进 `~/.config/loopx-workbench/.env`。保持私有 socket 开启，安装服务用 `scripts/install-service.sh`，已有服务重启用 `scripts/restart.sh`。
 3. **连接**：节点自动接入，浏览器在线程列表顶部切换机器。断线后节点自动重连。
 
 接入令牌只显示一次，hub 只保存其哈希；丢失后移除再添加。旧 SSH 机器登记会被忽略并提示重新添加，加载时不修改原 hosts.json，节点会话和文件不受影响。
 
 | 配置 | 用途 |
 | --- | --- |
-| `LOOCHAT_HUB_URL` | 节点可访问的 hub 地址，建议 HTTPS |
-| `LOOCHAT_HUB_TOKEN` | hub 为此节点生成的接入令牌，与浏览器登录 token 不同 |
-| `LOOCHAT_SOCKET` | 本机私有 socket，默认 `~/.local/state/loochat/daemon.sock`；接入节点不可设为 `off` |
+| `LOOPX_WORKBENCH_HUB_URL` | 节点可访问的 hub 地址，建议 HTTPS |
+| `LOOPX_WORKBENCH_HUB_TOKEN` | hub 为此节点生成的接入令牌，与浏览器登录 token 不同 |
+| `LOOPX_WORKBENCH_SOCKET` | 本机私有 socket，默认 `~/.local/state/loopx-workbench/daemon.sock`；接入节点不可设为 `off` |
 
 私有 socket 由本机用户文件权限保护。hub token 能操作登记的节点；节点令牌只能领取自己的 relay 任务。移除机器会撤销令牌，不删除节点线程和文件。
 
-`scripts/update-hosts.sh [机器ID] [--check]` 可经 relay 更新在线节点。节点需要 systemd 用户服务与仓库克隆（默认优先使用 `install.sh` 的 `~/.local/share/loochat`，否则回退 `~/code/loochat`；hosts.json 的 `repo` 可设为仓库根或 `apps/workbench` 子目录）。更新任务独立于节点服务运行，构建快照、等待空闲后切换、失败回滚；hub 在重连后读取结果。`--check` 会 fetch 并报告候选版本，保留当前检出、构建和服务。真实 systemd 更新与跨网络部署仍待验收。
+`scripts/update-hosts.sh [机器ID] [--check]` 可经 relay 更新在线节点。节点需要 systemd 用户服务与仓库克隆（默认优先使用 `install.sh` 的 `~/.local/share/loopx-workbench`，否则回退旧目录或 `~/code/loopx`；hosts.json 的 `repo` 可设为仓库根或 `apps/workbench` 子目录）。更新任务独立于节点服务运行，构建快照、等待空闲后切换、失败回滚；hub 在重连后读取结果。`--check` 会 fetch 并报告候选版本，保留当前检出、构建和服务。真实 systemd 更新与跨网络部署仍待验收。
 
 ## 开机自启
 
 ```bash
-scripts/install-service.sh              # 装成 systemd 用户服务并启动；默认读 ~/.config/loochat/.env
+scripts/install-service.sh              # 装成 systemd 用户服务并启动；默认读 ~/.config/loopx-workbench/.env
 scripts/install-service.sh --remove     # 停止并移除
-journalctl --user -u loochat -f
+journalctl --user -u loopx-workbench -f
 ```
 
 服务通过登录 shell 启动，所以 agent 能拿到你在 shell 配置里设置的 API key。不登录也要在开机时启动，需要执行一次 `loginctl enable-linger $USER`。
 
-更新代码后用 `scripts/restart.sh` 重启：先构建，构建失败就不动正在跑的服务；再等所有线程跑完这一轮，然后重启并检查健康状态。`--force` 不等，正在跑的那一轮会以错误结束。在 hub 的线程里由 agent 调用时，脚本会在后台等，等包括它自己在内的所有线程都空闲后再重启，日志在 `~/.local/state/loochat/restart.log`。
+更新代码后用 `scripts/restart.sh` 重启：先构建，构建失败就不动正在跑的服务；再等所有线程跑完这一轮，然后重启并检查健康状态。`--force` 不等，正在跑的那一轮会以错误结束。在 hub 的线程里由 agent 调用时，脚本会在后台等，等包括它自己在内的所有线程都空闲后再重启，日志在 `~/.local/state/loopx-workbench/restart.log`。
 
-### 从 Limi 升级
+### 从历史版本升级（LooChat / Calli / Limi）
 
-应用由 Limi（更早叫 remote-agent-hub）更名为 LooChat。旧名字都还认：`limi` 命令是 `loochat` 的别名；`RAH_*`、`LIMI_*` 环境变量按对应的 `LOOCHAT_*` 读取（`LIMI_SOCKET`、`LIMI_KEY` 对应 `LOOCHAT_TEAM_SOCKET`、`LOOCHAT_TEAM_KEY`），同时设置时以新名字为准；只有旧目录 `~/.local/state/remote-agent-hub`、`~/.limi` 时继续用旧目录；浏览器里保存的 token、草稿和偏好在第一次打开新版时复制到新名字下。
+工作台统一使用 LoopX Workbench、`loopx-context` CLI 与 `LOOPX_WORKBENCH_*` 环境变量，并保留向后兼容层：`loochat` 和 `limi` 均为 `loopx-context` 的符号链接别名；`LOOCHAT_*`、`CALLI_*`、`LIMI_*`、`RAH_*` 环境变量会按顺序自动读取为对应的 `LOOPX_WORKBENCH_*`（同时设置时以新名字为准）；仅存在旧目录 `~/.local/state/loochat`、`~/.local/state/remote-agent-hub`、`~/.loopx/loochat`、`~/.calli`、`~/.limi` 时继续就地读取；浏览器保存的旧配置键在首次打开新版时自动迁移。
 
-升级后照常用 `scripts/restart.sh` 重启也行，它会把旧服务指向改名后的 workspace。想把服务和目录也换成新名字，就运行：
+升级后照常用 `scripts/restart.sh` 重启即可，它会自动把旧服务指向更名后的 workspace `@loopx/workbench-daemon`。若要把 systemd 服务、配置目录和 `.env` 键名一并迁移为 `loopx-workbench`，运行：
 
 ```bash
 scripts/migrate-name.sh --dry-run   # 只列出会改什么
 scripts/migrate-name.sh             # 构建，等线程空闲后切换，服务停几秒
 ```
 
-脚本把服务 `remote-agent-hub` 改名为 `loochat`，名为 `remote-agent-hub-*` 的附属服务改成 `loochat-*`；把 `~/.config/remote-agent-hub` 和附属服务的目录移到新名字下，旧路径留一个指向新目录的链接；把 `.env` 里的键改成 `LOOCHAT_*`，值不变，token 也不变。数据目录 `~/.local/state/remote-agent-hub` 和 `~/.limi` 不移动：线程在里面工作，agent 可能按所在目录找回会话。这两个目录保留原名，另建 `~/.local/state/loochat` 链接到数据目录。新服务 30 秒内没有通过健康检查，脚本就把一切恢复原样，用这次的构建启动旧服务；备份在 `~/.local/state/remote-agent-hub/migrate-backup`。
+脚本会把旧服务（`loochat` 或 `remote-agent-hub`）及附属服务改名为 `loopx-workbench` / `loopx-workbench-*`；把配置与附属目录移到新名字下并在旧路径留下软链接；把 `.env` 里的旧键改为 `LOOPX_WORKBENCH_*`，值与 token 不变。数据目录不移动（另建 `~/.local/state/loopx-workbench` 软链接指向原数据目录）。新服务 30 秒内未通过健康检查时自动完整回滚。
 
 ## 发布前检查
 
@@ -305,7 +323,7 @@ scripts/migrate-name.sh             # 构建，等线程空闲后切换，服务
 node scripts/check-publish.mjs
 ```
 
-扫描会被发布的文件，查找你的用户名、主机名、家目录路径、内网 IP、长密钥、邮箱地址。公司名、项目名这类私人词放在仓库外的 `~/.config/loochat/publish-denylist`（每行一个），也会一起检查。
+扫描会被发布的文件，查找你的用户名、主机名、家目录路径、内网 IP、长密钥、邮箱地址。公司名、项目名这类私人词放在仓库外的 `~/.config/loopx-workbench/publish-denylist`（每行一个），也会一起检查。
 
 ## 目录结构
 
@@ -339,9 +357,9 @@ npm test -w @calli/e2e -- --test-concurrency=1 test/smoke.spec.mjs
 
 ## 安全
 
-- HTTP 监听上的 API 需要 `Authorization: Bearer <LOOCHAT_TOKEN>`，`/api/health` 除外；仅本机用户能访问的私有 Unix socket 免 token，由本机用户文件权限保护。
+- HTTP 监听上的 API 需要 `Authorization: Bearer <LOOPX_WORKBENCH_TOKEN>`，`/api/health` 除外；仅本机用户能访问的私有 Unix socket 免 token，由本机用户文件权限保护。
 - daemon 等同于远程 shell。只把它暴露在可信网络（VPN）中。
-- 工作目录必须在 `LOOCHAT_WORKDIRS` 白名单内，或是从页面添加的目录。侧栏列出本机所有目录里的 Agent 会话；导入白名单外的会话时，会把它所在的目录加入工作目录（home 或根目录本身除外）。不想列出的目录写进 `LOOCHAT_HIDDEN_SESSION_DIRS`。
+- 工作目录必须在 `LOOPX_WORKBENCH_WORKDIRS` 白名单内，或是从页面添加的目录。侧栏列出本机所有目录里的 Agent 会话；导入白名单外的会话时，会把它所在的目录加入工作目录（home 或根目录本身除外）。不想列出的目录写进 `LOOPX_WORKBENCH_HIDDEN_SESSION_DIRS`。
 
 ## 许可证
 

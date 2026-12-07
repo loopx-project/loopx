@@ -24,12 +24,15 @@ from ..quota.turn_envelope import (
 )
 from .epoch_prefetch import (
     DEFAULT_TOKENIZER_ENCODING,
-    HostInputRenderer,
-    UNSET_HOST_INPUT_RENDERER,
+    _PROMPT_GATE_STABILIZATION_MAX_ITERATIONS,
     _adjudicate_candidate_prompt_gate,
     _apply_prompt_gate_audit_fields,
-    _resolve_active_host_renderer,
+)
+from .host_input import (
+    HostInputRenderer,
+    UNSET_HOST_INPUT_RENDERER,
     _safe_rendered_prompt,
+    resolve_active_host_renderer,
 )
 from .quiet_turn_store import init_turn_prefetch_sqlite_db
 from .semantic_unit_hook import (
@@ -370,9 +373,10 @@ def _apply_fold_to_next_request(
     folded_prompt = _safe_rendered_prompt(candidate, renderer=renderer)
     adjudicated: dict[str, object] | None = None
     stabilized = False
-    for _ in range(3):
+    for _ in range(_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS):
         adjudicated_raw, _, _ = _adjudicate_candidate_prompt_gate(
             policy_cfg=gate_policy,
+            allow_fold_fallback=True,
             encoding_name=encoding_name,
             token_counter=token_counter,
             raw_prompt=raw_prompt,
@@ -448,10 +452,11 @@ def prepare_turn_semantic_unit_context(
     elif fold_cfg.get("quiescent_boundary") is False or fold_cfg.get("tool_in_flight") or fold_cfg.get("unpaired_tool_calls"):
         conflict_reason = "non_quiescent_boundary"
 
-    options_host = str(options.get("host") or _as_dict(plan.get("host")).get("kind") or "")
-    renderer = _resolve_active_host_renderer(
-        host=options_host,
-        host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+    host = str(options.get("host") or _as_dict(plan.get("host")).get("kind") or "")
+    host_renderer_opt = options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER)
+    renderer = resolve_active_host_renderer(
+        host=host,
+        host_input_renderer=host_renderer_opt,
     )
     updated_request = dict(request)
     for field in ("parent_prefix", "exploratory_context"):
@@ -486,7 +491,7 @@ def prepare_turn_semantic_unit_context(
                 agent_id=agent_id,
                 context_epoch=context_epoch,
                 conflict_reason=conflict_reason,
-                options_host=options_host,
+                options_host=host,
                 renderer=renderer,
             )
             metadata["semantic_unit_fold"] = projected_fold
@@ -611,6 +616,10 @@ def commit_turn_semantic_unit_fold_after_settlement(
         fold_anchors_map = _as_dict(state.get("fold_anchors"))
         anchors_map = _as_dict(state.get("anchors"))
         baselines_map = _as_dict(state.get("anchor_baselines"))
+        raw_vg = fold_cfg.get("verifier_gate")
+        verifier_gate_enabled = raw_vg is True or (
+            isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True
+        )
         cached_fold = folds_map.get(replay_key)
         had_cached_replay = isinstance(cached_fold, Mapping)
         anchor = (
@@ -618,10 +627,10 @@ def commit_turn_semantic_unit_fold_after_settlement(
             if isinstance(anchors_map.get(todo_id), Mapping)
             else (
                 _as_dict(fold_anchors_map.get(replay_key))
-                if had_cached_replay and isinstance(fold_anchors_map.get(replay_key), Mapping)
+                if verifier_gate_enabled and had_cached_replay and isinstance(fold_anchors_map.get(replay_key), Mapping)
                 else (
                     _as_dict(fold_cfg.get("anchor"))
-                    if isinstance(fold_cfg.get("anchor"), Mapping)
+                    if verifier_gate_enabled and isinstance(fold_cfg.get("anchor"), Mapping)
                     else None
                 )
             )
@@ -690,9 +699,21 @@ def commit_turn_semantic_unit_fold_after_settlement(
         if outcome.get("operator") == "FoldToReceipt":
             folds_map[replay_key] = outcome
             state["folds"] = folds_map
-            if anchor is not None:
+            outcome_vg = outcome.get("verifier_gate")
+            if (
+                verifier_gate_enabled
+                and anchor is not None
+                and isinstance(outcome_vg, Mapping)
+                and outcome_vg.get("action") == "FoldToReceipt"
+            ):
                 fold_anchors_map[replay_key] = anchor
                 state["fold_anchors"] = fold_anchors_map
+            elif replay_key in fold_anchors_map:
+                fold_anchors_map.pop(replay_key, None)
+                if fold_anchors_map:
+                    state["fold_anchors"] = fold_anchors_map
+                else:
+                    state.pop("fold_anchors", None)
             anchors_map.pop(todo_id, None)
             baselines_map.pop(todo_id, None)
             state["anchors"] = anchors_map
@@ -713,7 +734,10 @@ def commit_turn_semantic_unit_fold_after_settlement(
             state["folds"] = folds_map
             if replay_key in fold_anchors_map:
                 fold_anchors_map.pop(replay_key, None)
-                state["fold_anchors"] = fold_anchors_map
+                if fold_anchors_map:
+                    state["fold_anchors"] = fold_anchors_map
+                else:
+                    state.pop("fold_anchors", None)
             _sync_codex_context_if_configured(
                 plan=plan,
                 fold_cfg=fold_cfg,

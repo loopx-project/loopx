@@ -813,6 +813,9 @@ C1 的主要对照是**同一单会话产品路径中的原 quota packet 与融�
 [机制 RFC 的共用验收记录](mechanism-convergence-and-learning-loop-v0.zh-CN.md#9-组合验证与验收)
 记录了 File、SQLite 上的实装检查，覆盖卸载和重装同版 Research wheel 前后的新旧
 Turn 补读。
+本轮交付采用机制 RFC 的[工程工作流本地配对验收](mechanism-convergence-and-learning-loop-v0.zh-CN.md#工程工作流的本地配对验收)，
+结论限于实测用例和已观测成本。飞书覆盖本地适配器校验回执，以及响应丢失后从原事件恢复；
+真实飞书投递与服务端恢复尚未验证。默认启用仍需通过下节验收。
 
 File、SQLite 的本地检查覆盖 Worker 采用请求、独立校验和恢复结算后回到原会话。
 候选实现等 Todo 完成持久化后续接原校验通过的 Turn，Host 调用一次。精确来源检查
@@ -871,6 +874,61 @@ app-server 0.172.0 和本地固定模型响应验证。两条 Goal 对话各有�
 daemon 能重接原 ID，并返回一次首轮结果。缺少命名 RPC 的 provider 沿用原启动行为。
 恢复时原生 ID 缺失或不匹配，会在下一条原生请求前停止启动。随后可重试打开原 ID。
 [Codex 适配器](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
+
+File 和 SQLite 演练中，将 C1 Controller 会话导入 Workbench 后可读到真实原生历史。
+Workbench 的普通回复会推进该历史。C1 随后拒绝过期前驱，原日志与一次扣额得以保留。
+Workbench 接入受管角色时，操作者输入须通过 C1 的原工作绑定，再推进角色会话。
+
+C1 在每次角色调用启动前写入原日志，在另一角色继续前记录上一次调用的返回。
+执行期间，CLI 查看和监听可读最近一次提交的检查点，展示各角色的调用序号和结果是否
+已观测，省略原生 ID 和输入。Workbench daemon 重启后，可从导入的 Controller 对话
+指向并读取同一个原 Turn。Core 对照同一日志快照校验 Goal 创建身份、Agent、Turn key
+和原生 Controller 会话。读取沿用原尝试和额度状态。
+
+本地双角色预览可显式开启操作者补充。daemon 提交 Worker 调用序号、原
+Controller 绑定和输入操作 ID。Core 持久化保留后，以既有只读工作区权限恢复原
+Controller。同一对话读回可以取到回应。File 和 SQLite 演练均保持原 Worker
+等待，直到操作者读到实质回应。后续 Controller 决策采用补充要求，独立校验器
+验收了改动后的产物。daemon 重启和提交重试沿用原保留记录。
+
+打开已导入的 Workbench 对话时，Core 从观测到的原生 Controller 会话定位 Turn，
+并校验 Goal 创建身份。Core 从原生账户配置目录读取会话索引，仅对已绑定的
+Controller 沿已登记的 Goal 来源读回原 Turn 和回执。原来源不可用时，该 Controller
+进入待恢复状态并提供重试。Workbench 在自动读回及普通 Turn 排队或启动前检查原生
+账户目录中的 Controller 索引。没有索引的对话在 Core 不可用时仍可打开和发送。
+已绑定的 Controller 若无法读回原 Turn，则等待 Core 恢复。
+使用对话原输入框可向这个 Turn 提交补充。对话展示操作者
+的消息、实际回应及 Worker 检查点，原生历史按需展开。重新打开对话可读回同一状态。
+输入框发送前随草稿保存原 Turn、Worker 序号和输入操作 ID。重新加载后，匹配的 Core
+回执会清理该草稿。若请求尚未送达，且原 Turn 和 Worker 调用仍接受输入，重试沿用原操作 ID。
+首次读回失败时，输入框保留草稿并提供重试。观测到执行进程失联后，结果标为待核对，Core 拒绝新输入。
+凭同一操作 ID 和相同内容仍可读回已接受输入的原回执。
+对话内「停止 Goal」复用既有操作者生命周期操作，
+确认时绑定原 Turn 读到的 Goal 来源。该操作停止整个 Goal 的推进，并请求中断正在运行的工作。
+Core 在入队前使用与停止操作相同的写锁核对原来源。停止先提交时拒绝新输入，已接受的回执仍可补读。
+对话分别显示停止请求已接受、执行进程退出以及待核对的回应。File 和 SQLite 本地演练安装
+同版 Core 与 Workspace wheel，在两侧模型响应都保持等待时从浏览器操作。取消确认时无状态变更，
+确认后两个原生进程退出。daemon 重启并重开对话后仍可读回停止请求和待核对的原回应，
+恢复零重派、零新增扣额。
+
+同优先级的操作者补充在原 Turn 按接收顺序保留。本地预览允许同时有五条未回应的补充，
+每个 Turn 最多保留二十条用于读回和重试。已接收的操作 ID 重试时沿用原回执。
+Worker 返回记录落盘后，该次调用关闭接收。原 Controller 先处理已接收的补充，
+再评估 Worker 的结果。Stop 可以中断任一角色，无需等待回应。对话分别显示已经派送、
+回应仍待核对的补充和仍在队列中的补充。历史单条记录仍可补读。Router 转达、跨来源
+因果顺序与持续输入的公平性仍待单独验收。
+
+同版 wheel 的 File 和 SQLite Workbench 演练均接收五条补充并明确拒收第六条。
+daemon 重启后重试已接收的操作，返回原回执。Worker 返回时还有三条补充待处理。
+原 Controller 依次回应全部五条，评估时采用修订要求。独立校验通过，原 Turn 结算一次。
+两种后端的满队列 Stop 均中断了两个原生进程。重启后，已派送的一条回应待核对，
+其余四条仍保存在队列中。恢复零重派、零新增扣额。
+
+Controller 回应补充期间，原 Worker 继续由自己的进程监督路径读回。Worker 返回落盘后，
+该次调用关闭接收。同一个 Controller 先完成已接收的回应，再评估 Worker 结果。
+File 和 SQLite 的 Core wheel 实装演练中，首条回应仍等待时就读到了原 Worker 返回。
+该次调用拒收新的补充，已接收的输入重试返回原回执，其余四条先完成回应，再由独立校验器验收，
+原 Turn 只结算一次。
 
 ### C1 基线边界与复用盘点
 
@@ -1260,27 +1318,26 @@ C1/C2 组合/capture/最终输入工作与这些精简同属一个候选前沿�
 
 所有 C1–C9 及相关收敛 PR 均执行以下门禁（与[小内核减法门禁](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)联动）：
 
-1. **退役 Turn 前置 pilot CLI 子命令与顶层模块。** 删除已被 `loopx turn`（`turn_driver/codex_cli.py`）、
-   `start-goal` 与 `codex_app` heartbeat 替代的 `codex-cli-*` pilot/证明子命令（共 `15` 个
-   pilot/证明子命令，其中 `14` 个在非 pilot 生产路径中零调用方，另有 `codex-cli-session-probe`
-   仅在 `loopx/project_prompt.py` 中作为提示字符串引用），连同 `4` 个顶层 `loopx/codex_cli_*.py`
-   模块（`3,767` 行）与 `6` 个 `loopx/cli_commands/starter_*.py` 包装（`859` 行）；保留正在使用的
-   `codex-cli-bootstrap-message` 与 `turn_driver/codex_cli.py`。
-2. **归并剩余顶层目录并严格单向下调棘轮。** 将剩余 `20` 个顶层 `loopx/chat_*.py`（`20,562` 行）
-   迁入 `loopx/chat/`，将 `9` 个 `loopx/*_goal_mode/` 目录（`59` 文件 / `17,655` 行；其中
-   `33` 个 `.py` / `7,062` 行）迁入 `loopx/hosts/`，并在删除或迁出顶层模块同一 PR 内同步下调
-   [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json) 中的
-   `max_top_level_modules`（当前 `127`）（见[小内核 RFC 减法门禁](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)）。
-3. **清理无引用 `examples/` 与源码文本绑定式 smoke。** 清理 `examples/` 中无引用脚本（`main@f15ebdd16b`
-   测得 `200` 个无引用 `.py` / `45,504` 行；按 `.py/.sh/.mjs/.js/.ts` 计为 `209` 个 / `47,325` 行），
-   并按 [good-smokes](../../development/good-smokes.md) 退役 `14` 个绑定内部 Python 符号而非已交付
-   CLI 行为的 `examples/cli-*-command-modularization-smoke.py`。
+1. **Turn 前置 Codex pilot 已退役。** [#8884](https://github.com/loopx-project/loopx/pull/8884)
+   已删除 pilot 子命令、顶层 `loopx/codex_cli_*.py` 模块及对应包装。`codex-cli-bootstrap-message`、
+   其命令注册和 `turn_driver/codex_cli.py` 继续服务接入与普通 Turn。
+2. **归并剩余顶层模块。** `main@dc0505ea3a` 还有 8 个 `loopx/chat_*.py` 模块和 5 个
+   `loopx/*_goal_mode/` 目录。Antigravity 与 DSH 的普通执行已迁入 `loopx/hosts/`，顶层包
+   仍提供旧导入和入口兼容。[#9495](https://github.com/loopx-project/loopx/pull/9495) ·
+   [#9510](https://github.com/loopx-project/loopx/pull/9510)。
+   删除或迁出顶层 Python 模块时，在同一 PR 同步下调
+   [`max_top_level_modules`](../../../tests/architecture/top_level_module_budget.json)，核对时上限为 `111`。
+3. **按调用方和断言核对剩余示例。** [#9073](https://github.com/loopx-project/loopx/pull/9073)
+   已移除 version、control-plane 和 worker-bridge smoke 里对源码名称的断言。删除脚本前保留
+   其剩余的 CLI 行为验证或等价覆盖。其他候选按 [good-smokes](../../development/good-smokes.md)
+   核对当前引用和所需的失败反例。
 4. **约束 RFC 与台账体量。** 规范文档与 `ledger/` 条目仅保留紧凑的边界、不变量、退役清单与
    实证表，不再追加数千行时间流水账。
-5. **所有兼容视图必须自带退出门禁（C1/C9 完成硬门槛）。** 任何过渡性 `v0` 投影
-   （`loopx_turn_envelope_v0`、`raw_quota_turn_view`）、`legacy_fallback` 路径或关闭模式开关
-   （`--context-delivery off`）都必须具名活跃消费者、运行时可观测计数与确切删除里程碑。
-   在被替代的重复 producer 与组合开关真正删除前，C1/C9 收敛均未完成。
+5. **每条兼容路径都要有退出条件。** 已保存的 Turn 日志仍通过 `turn_driver/driver.py` 和
+   `turn_driver/settlement.py` 使用历史 envelope 解码。普通 quota 调用方仍可通过
+   `--context-delivery off` 选择完整的内联展示。只要已保存的执行尝试或受支持的回滚依赖
+   这些入口，就继续保留。每次退役须明确调用方、可观测使用量和通过历史重放及回滚验证的
+   删除里程碑。C1/C9 收敛要求退役重复的常规写入方和组合开关。
 
 ## 12. 待决事项
 

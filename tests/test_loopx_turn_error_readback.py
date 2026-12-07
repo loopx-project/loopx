@@ -105,6 +105,23 @@ def test_runtime_conflict_preserves_machine_diagnostic_without_parsing_message(c
         assert result["resume_turn_key"] == "sha256:" + "b" * 64
 
 
+@pytest.mark.parametrize("command", ["plan", "run-once"])
+def test_missing_node_preserves_probe_diagnostic_before_execution(command):
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeNodeProbeError
+
+    refusal = EffectRuntimeNodeProbeError("Runtime prerequisite unavailable", diagnostic_code="node_unavailable")
+    result = build_turn_error_payload({}, refusal, turn_command=command)
+
+    assert result["ok"] is False
+    assert result["error"] == "Runtime prerequisite unavailable"
+    assert result["diagnostic_code"] == "node_unavailable"
+    assert "loopx doctor --deep" in result["recommended_action"]
+    assert result["effects"] == {
+        "host_invoked": False, "state_written": False,
+        "scheduler_acknowledged": False, "quota_spent": False,
+    }
+
+
 def test_generic_error_does_not_invent_a_machine_diagnostic():
     result = build_turn_error_payload({}, ValueError("goal_stopped"), turn_command="run-once")
     assert "error_code" not in result

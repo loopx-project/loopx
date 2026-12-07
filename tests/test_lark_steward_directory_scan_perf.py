@@ -1570,3 +1570,54 @@ def test_deliver_completed_answer_image_retries_backoff_and_skip_impossible_remo
         ) is False
         assert json.loads(path.read_text(encoding="utf-8"))["answer_images"]["retry_count"] == idx
         now_ts[0] += 1.0
+
+
+def test_selection_target_and_for_controller_cache_avoid_full_request_rereads(tmp_path, monkeypatch):
+    import loopx.capabilities.native_chat.external_conversations as external_module
+
+    controller = SimpleNamespace(
+        store=SimpleNamespace(root=tmp_path),
+        project_contexts=SimpleNamespace(conversation_bindings=SimpleNamespace()),
+    )
+    first = ChatExternalConversations.for_controller(controller)
+    second = ChatExternalConversations.for_controller(controller)
+    assert first is second
+    first.root.mkdir()
+
+    refs = [_hex_ref(30), _hex_ref(31), _hex_ref(32)]
+    for idx, ref in enumerate(refs):
+        row = _native_request(ref, status="command_completed")
+        if idx == 1:
+            row["selection_recorded"] = True
+            row["selection_order"] = 2
+            row["selection_target"] = {"target_ref": "a" * 24, "agent_id": "worker"}
+        _atomic_write_json(first.root / f"{ref}.json", row)
+
+    reads: list[Path] = []
+    original_read = external_module._read_json
+
+    def counted_read(path: Path) -> dict[str, object]:
+        reads.append(path)
+        return original_read(path)
+
+    monkeypatch.setattr(external_module, "_read_json", counted_read)
+
+    target = first._latest_selection_target("binding_one", "source_one")
+    assert target == {"target_ref": "a" * 24, "agent_id": "worker"}
+    assert len(reads) == 3
+
+    reads.clear()
+    assert second._latest_selection_target("binding_one", "source_one") == target
+    assert reads == []
+
+    # Mutating a single request only re-reads that changed file.
+    updated_row = _native_request(refs[2], status="command_completed")
+    updated_row["selection_recorded"] = True
+    updated_row["selection_order"] = 3
+    updated_row["selection_target"] = {"target_ref": "b" * 24, "agent_id": "worker-2"}
+    _atomic_write_json(first.root / f"{refs[2]}.json", updated_row)
+
+    assert second._latest_selection_target("binding_one", "source_one") == {
+        "target_ref": "b" * 24, "agent_id": "worker-2",
+    }
+    assert reads == [first.root / f"{refs[2]}.json"]

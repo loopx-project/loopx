@@ -2,6 +2,7 @@ import type { zh } from './zh';
 
 export const ja: typeof zh = {
   goalOnly: '長期目標のみ',
+  goalActive: 'アクティブ',
   goalPaused: '一時停止',
   goalReady: '紐付け済み',
   goalWork: 'タスクあり',

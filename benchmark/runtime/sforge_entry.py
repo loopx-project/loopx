@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 import time
 
-from .planning import task_plan_packet, validate_plan_readback
+from . import planning as _planning
 from .scheduler import phase_work_reserve
 from .worker import loopx_command, run_once
 
@@ -39,14 +39,14 @@ def prepare_entry(env: dict[str, str]) -> bool:
     path = Path(env["LOOPX_PLANNING_RESULT"])
     if path.exists():
         saved = json.loads(path.read_text())
-        current = task_plan_packet(env, loopx_command(env))
+        current = _planning.task_plan_packet(env, loopx_command(env))
         for key in ("input_digest", "goal_id", "agent_id"):
             if saved.get(key) != current[key]:
                 raise ValueError("Saved planning receipt does not match current task")
         if saved.get("state_readback_verified") is not True:
             raise ValueError("Saved planning receipt is unverified")
         if saved.get("status") == "blocked":
-            validate_plan_readback(saved, current, current)
+            _planning.validate_plan_readback(saved, current, current)
             return False
         ids = saved.get("todo_ids")
         existing = {item["todo_id"] for item in current["existing_todos"]}

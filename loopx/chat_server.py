@@ -32,6 +32,7 @@ from .chat.attachments import (
 )
 from .chat_actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
 from .chat_action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
+from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from .chat.goal_subagent_api import (
     GoalSubagentConfigurationRequestMixin,
     add_goal_subagent_capability,
@@ -49,9 +50,11 @@ from .chat_runtime import (
     ChatSessionConfigurationRejectedError,
 )
 from .chat_manager import (
-    MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, is_manager_channel,
+    MANAGER_AGENT_GOAL_ID, is_manager_channel,
+    is_private_global_manager_scope, manager_agent_objective,
     manager_capabilities_projection, manager_workspace,
 )
+from .control_plane.collaboration import conversation_scope
 from .chat.session_open import open_chat_session
 from .chat.ssh_source_api import SshSourceRequestMixin
 from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
@@ -60,7 +63,7 @@ from .extensions.lark.private_conversation_api import PrivateConversationRequest
 from .extensions.lark.conversation_identity import observe_lark_conversation_identity
 from .extensions.lark.private_conversations import (LarkPrivateConversations, PrivateUnsupportedMediaHistory,
     project_private_reply_history)
-from .chat_loopx_mode import DelegationWakeService, handle_loopx_request
+from .chat.loopx_mode import DelegationWakeService, handle_loopx_request
 from .capabilities.manager_context.roundtrip import (
     ReturnService,
     parse_chat_history_selection,
@@ -111,6 +114,10 @@ from .presentation.goal_source_routing import (
     GOAL_SOURCE_STRATEGIES_PATH, GoalSourceRequestMixin,
 )
 from .chat.todo_detail import TodoDetailRequestMixin
+from .chat.server_defaults import (
+    DEFAULT_CHAT_HOST as DEFAULT_CHAT_HOST,
+    DEFAULT_CHAT_PORT as DEFAULT_CHAT_PORT,
+)
 from .hosts.kiro_cli import KIRO_CLI_BIN
 from .paths import resolve_runtime_root
 from .release_manifest import release_runtime_identity
@@ -135,8 +142,6 @@ from .status_server import (
 )
 
 
-DEFAULT_CHAT_HOST = "127.0.0.1"
-DEFAULT_CHAT_PORT = 8767
 DEFAULT_CHAT_PATH = "/chat/"
 DEFAULT_CHAT_STATUS_PATH = "/status.json"
 CHAT_CAPABILITIES_PATH = "/api/chat/capabilities"
@@ -439,8 +444,20 @@ class ChatRequestHandler(
         if session.get("project_context") is not None:
             return self.server.runtime_controller.project_contexts.session_context(session)
         if is_manager_channel(session.get("channel_id")):
-            return {"project": manager_workspace(self.server.chat_store.root, str(session["channel_id"])),
-                    "objective": MANAGER_AGENT_OBJECTIVE, "title": "LoopX global manager"}
+            channel_id = str(session["channel_id"])
+            raw_steward_ctx = session.get("steward_context")
+            steward_ctx = raw_steward_ctx if isinstance(raw_steward_ctx, dict) else None
+            private_global = is_private_global_manager_scope(conversation_scope(session))
+            return {
+                "project": manager_workspace(
+                    self.server.chat_store.root,
+                    channel_id,
+                    steward_context=steward_ctx,
+                    private_global_scope=private_global,
+                ),
+                "objective": manager_agent_objective(private_global_scope=private_global),
+                "title": "LoopX global manager",
+            }
         registry, goal = self._registry_and_goal(str(session["goal_id"]))
         return _goal_public_context(registry, goal)
 
@@ -781,6 +798,39 @@ class ChatRequestHandler(
                 return
             self._send_error("Chat history is temporarily unavailable", status=503)
 
+    def _session_oar_status(self, session_id: str) -> None:
+        from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
+        from .chat.oar_observation import conversation_oar_status
+        from .hosts.oar_client import OarHostError
+
+        try:
+            session = self.server.chat_store.load_session(session_id)
+            if session is None:
+                raise KeyError(session_id)
+            identity = {}
+            if session.get("managed_agent_id") is not None:
+                # The selection can outlive its registered Agent or Goal lifetime.
+                try:
+                    binding = registered_managed_session_identity(
+                        registry_path=self.server.registry_path, goal_id=session["goal_id"],
+                        agent_id=session["managed_agent_id"], session=session,
+                    )
+                except (KeyError, ValueError, RuntimeError, OSError):
+                    self._send_error("The registered Agent's original managed conversation is unavailable.", status=409)
+                    return
+                identity = {"goal_id": session["goal_id"], "managed_agent_id": binding["managed_agent_id"],
+                            "goal_instance_id": binding["goal_instance_id"]}
+            else:
+                self._session_context(session)
+            observation = conversation_oar_status(self.server.runtime_controller, session_id)
+        except KeyError:
+            self._send_error("Chat session was not found.", status=404)
+            return
+        except (OarHostError, OSError, ValueError):
+            self._send_error("Runtime status is unavailable for this conversation.", status=503)
+            return
+        self._send_json({"ok": True, "session_id": session_id, **identity, "observation": observation})
+
     def _list_sessions(self) -> None:
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         if "managed_agent_id" in query:
@@ -876,12 +926,19 @@ class ChatRequestHandler(
         cursor = str(last_event_id or "0")
         heartbeat_at = time.monotonic()
         turn = initial_turn
+        recovered_terminal = initial_turn.get("status") in TERMINAL_EVENT_BY_TURN_STATE
         try:
             while True:
                 terminal_kind = TERMINAL_EVENT_BY_TURN_STATE.get(turn.get("status"))
                 events = self.server.chat_store.events_after(
                     session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
                 )
+                if terminal_kind and not events and not recovered_terminal:
+                    recovered_terminal = True
+                    self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
+                    events = self.server.chat_store.events_after(
+                        session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
+                    )
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)
@@ -1166,6 +1223,9 @@ class ChatRequestHandler(
                 status=409,
             )
             return
+        except OperationDeliveryJournalRouteConflict as exc:
+            self._send_error(str(exc), status=409, error_code=exc.blocker)
+            return
         except ActionConflictError as exc:
             self._send_error(str(exc), status=409, error_code="action_conflict")
             return
@@ -1225,7 +1285,7 @@ class ChatRequestHandler(
     def _action_list(self) -> None:
         query = parse_qs(urlparse(self.path).query)
         try:
-            proposals = self.server.action_store.list(
+            proposals = self.server.action_service.list_proposals(
                 goal_id=_query_text(query, "goal_id", limit=200),
                 context_kind=_query_text(query, "context_kind", limit=200),
                 status=_query_text(query, "status", limit=80),
@@ -1245,11 +1305,11 @@ class ChatRequestHandler(
         if self._read_json():
             raise ValueError(f"action {action_name} request must be empty")
 
-    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> None:
+    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> dict[str, object] | None:
         try:
-            self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
-        except (ActionConflictError, KeyError, ValueError):
-            pass
+            return self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
+        except (ActionConflictError, KeyError, ValueError, OSError):
+            return None
 
     def _run_action_mutation(
         self,
@@ -1336,16 +1396,18 @@ class ChatRequestHandler(
             self._send_error(str(exc), status=400, error_code="invalid_action_apply")
             return
         except Exception:
-            self._mark_action_failed(
-                proposal_id,
-                "canonical_action_failed",
-                "Canonical LoopX service did not complete the transition.",
-            )
-            self._send_error(
-                "Typed action could not be applied through its canonical LoopX service.",
-                status=424,
-                error_code="canonical_action_failed",
-            )
+            proposal = self._mark_action_failed(proposal_id, "canonical_action_failed",
+                "Canonical LoopX service did not complete the transition.")
+            payload: dict[str, object] = {
+                "ok": False,
+                "error": "Typed action could not be applied through its canonical LoopX service.",
+                "error_code": "canonical_action_failed",
+            }
+            if proposal and proposal.get("action_kind") in {"todo.create", "monitor.create"}:
+                # Present the original confirmation's durable facts, including
+                # when the first write succeeded and this acknowledgement failed.
+                payload["proposal"] = proposal
+            self._send_json(payload, status=424)
             return
         proposal = result["proposal"]
         if proposal.get("status") == "stale":
@@ -1518,6 +1580,7 @@ class ChatRequestHandler(
             CHAT_GOAL_CHANNEL_TARGETS_PATH: self._goal_channel_targets,
             **self._configuration_get_routes(),
             DEFAULT_CHAT_STATUS_PATH: self._status,
+            "/api/chat/agent-decision": self._agent_decision,
             "/api/chat/delivery-review": self._delivery_review,
             "/api/chat/goal-acceptance": self._goal_acceptance_inspect,
             SSH_HOST_CATALOG_PATH: self._ssh_hosts,
@@ -1534,6 +1597,8 @@ class ChatRequestHandler(
         with effect_runtime_request_scope():
             if self._dispatch_chat_queue(path, apply=False):
                 return
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "oar-status":
+            return self._session_oar_status(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
             return self._managed_native_turn(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
@@ -1586,6 +1651,7 @@ class ChatRequestHandler(
             CHAT_GOAL_CHANNEL_CONFIGURE_PATH: self._goal_channel_configure,
             CHAT_LARK_APP_SETUPS_PATH: self._lark_setup_start,
             CHAT_LARK_CONNECTIONS_PATH: self._lark_connect,
+            "/api/chat/lark/material-review/read": self._lark_material_read,
             PRIVATE_CONVERSATIONS_PATH: self._private_conversation_connect,
             "/api/chat/app-steward": self._select_app_steward,
             PRIVATE_CONVERSATIONS_PATH + "/agent-targets": self._private_conversation_agent_target,
@@ -1740,7 +1806,7 @@ def serve_chat(
         ),
     )
     server.chat_store = ChatSessionStore(runtime_root, compact_on_init=False)
-    server.action_store = ChatActionStore(runtime_root / "chat" / "actions")
+    server.action_store = ChatActionStore.for_runtime(runtime_root)
     from .presentation.request_control_api import bound_steward_inventory_scope
     from .chat.lark_api import manager_source_scope_resolver
     manager_scope = manager_source_scope_resolver(server,

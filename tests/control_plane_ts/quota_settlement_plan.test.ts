@@ -19,6 +19,21 @@ const input = {
   },
 };
 
+test("known advancement settlement carries only guidance for its own work", () => {
+  const request = {...input, composed_settlement: true,
+    command_templates: {...input.command_templates, semantic_closeout: "semantic writeback"}};
+  const general = turnScopedCliSettlementPlanPayload(request);
+  const advancement = turnScopedCliSettlementPlanPayload({...request, todo_task_class: "advancement_task"});
+  const steps = general.ordered_steps as Record<string, unknown>[];
+  const writeback = steps[1];
+  const monitorGuidance = / For an admitted open continuous Monitor.*?An already committed Monitor poll needs neither refresh nor spend\./u;
+  assert.match(String(writeback.precondition), monitorGuidance);
+  assert.deepEqual(advancement, {...general, ordered_steps: steps.map(step => step === writeback
+    ? {...step, precondition: String(step.precondition).replace(monitorGuidance, "")}
+    : step)});
+  assert.deepEqual(turnScopedCliSettlementPlanPayload({...request, todo_task_class: "continuous_monitor"}), general);
+});
+
 test("current Todo continuation composes the same plan and preserves historical rendering", () => {
   const original = settlementPlanPayload(turnScopedCliSettlementPlan(input));
   assert.deepEqual(turnScopedCliSettlementPlanPayload(input), original);
@@ -129,9 +144,9 @@ test("ordinary completion is conditional on deliverable acceptance, not Turn acc
   assert.match(plan.steps[0].precondition, /Todo done does not settle the Turn/);
   assert.match(plan.steps[0].precondition, /unfinished Todo open with its original declaration/);
   assert.doesNotMatch(plan.steps[0].precondition, /Prior-feedback|semantic_closeout/);
-  assert.match(plan.steps[1].precondition, /new evidence produced or obtained by this admitted work.*artifact\/input/);
-  assert.match(plan.steps[1].precondition, /Prior-feedback readback.*deterministic repetition without new information are context/);
-  assert.match(plan.steps[1].precondition, /not this Turn's progress; use them to advance the task first/);
+  assert.match(plan.steps[1].precondition, /new evidence from this admitted work.*artifact\/input/);
+  assert.match(plan.steps[1].precondition,
+    /prior-feedback readback, bookkeeping and deterministic repetition without new information to advance work before claiming progress/);
   assert.match(plan.steps[1].precondition, /Follow the remaining plan.*yield for freshly guarded continuation/);
   assert.doesNotMatch(plan.steps[0].precondition, /spend before the next decision/);
   assert.match(plan.steps[1].precondition, /--agent-vision-json/);

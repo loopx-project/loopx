@@ -394,7 +394,7 @@ const runTurn = (text, turnId, done) => {
   }
   if (text === 'delayed') { setTimeout(done, 5000); return; }
   if (text.includes('slow')) return; // only turn/interrupt ends this
-  say(`echo:${text}`);
+  say(process.env.FAKE_CODEX_FINAL_REPLY ?? `echo:${text}`);
   if (process.env.FAKE_TELEMETRY) billedTokens += 150;
   const tokenUsage = process.env.FAKE_TELEMETRY ? { total: { totalTokens: billedTokens, inputTokens: billedTokens * .8, outputTokens: billedTokens * .2, cachedInputTokens: billedTokens * .4 }, last: { totalTokens: 150, inputTokens: 120, outputTokens: 30, cachedInputTokens: 60, reasoningOutputTokens: 10 }, modelContextWindow: 100000 } : text.includes('usage')
     ? {
@@ -510,8 +510,8 @@ rl.on('line', (line) => {
           if (activeTurn !== id) return;
           let task = process.env.FAKE_CODEX_VOICE_TASK;
           if (task === 'voice-delegate') {
-            if (!voiceInstructions.includes('<loochat-coordination>')) { say('Missing voice collaboration instructions'); activeTurn = null; finishTurn(id, 'completed'); return; }
-            const target = /loochat send ([a-f0-9-]{36}) --message-file/.exec(voiceInstructions)?.[1];
+            if (!voiceInstructions.includes('<loopx-context kind="coordination">') && !voiceInstructions.includes('<loochat-coordination>')) { say('Missing voice collaboration instructions'); activeTurn = null; finishTurn(id, 'completed'); return; }
+            const target = /(?:loopx-context|loochat) send ([a-f0-9-]{36}) --message-file/.exec(voiceInstructions)?.[1];
             const args = target ? ['send', target] : ['spawn', '--agent', process.env.FAKE_CODEX_VOICE_AGENT ?? 'worker', '--name', 'voice-worker'];
             const command = { args: [...args, '--message-file', '-', '--request-id', 'voice-first'], text: process.env.FAKE_CODEX_VOICE_MESSAGE ?? 'LOOCHAT_ENV' };
             coordinationFixture(`LOOCHAT_COMMAND:${Buffer.from(JSON.stringify(command)).toString('base64')}`);

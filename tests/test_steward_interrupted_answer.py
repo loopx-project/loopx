@@ -334,7 +334,10 @@ def test_native_timeout_reports_its_clock_without_extending_native_retry(
         if kind == "agent.phase" and data.get("method") == "native/timeout")
     assert diagnostic["kind"] == ("hard" if hard_limit is not None else "idle")
     assert diagnostic["limit_seconds"] == (hard_limit or 300.0)
-    assert diagnostic["native_error_count"] == ((3 if hard_limit else 4) if native_error else 0)
+    # Under hard_limit=150.0, GetCascadeTrajectory at t=240.0 enforces the hard
+    # deadline immediately without issuing a post-deadline GetCascadeTrajectorySteps
+    # RPC, so only the two pre-deadline frames (at=1.0, 120.0) are observed.
+    assert diagnostic["native_error_count"] == ((2 if hard_limit else 4) if native_error else 0)
     assert raised.value.native_error_info == {"timeout": diagnostic}
     assert language_server["now"] == (240.0 if hard_limit else 305.0)
     assert language_server["cancelled"].is_set()
@@ -427,7 +430,7 @@ def test_original_lark_timeout_keeps_typed_reason_and_never_replays(
             frame["steps"] += [{"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
                 "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2 + attempt}},
                 "errorMessage": {"error": {"shortError": "EOF NATIVE_PRIVATE_SENTINEL"}}}
-                for attempt in range(index)]
+                for attempt in range(index + 1)]
         _native_clock(monkeypatch, language_server, frames)
     source = provider.event("steward-app", "native-timeout-source", "Complete this original request")
     transport.admit("steward-app", source)
@@ -732,6 +735,8 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
         login_epoch = ["original-login"]
         monkeypatch.setattr(codex_auth, "conversation_account_epoch",
                             lambda *_args, **_kwargs: (login_epoch[0], "subscription"))
+        monkeypatch.setattr(native, "probe_antigravity_endpoint",
+                            lambda *_args, **_kwargs: (False, None, "synthetic unavailable"))
         configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
     original_thread = "working-thread" if checkpoint else "durable-thread"
     code = fake.read_text().replace('result = {"thread": {"id": "durable-thread"}}', '''result = {"thread": {"id": "durable-thread"}, "model": "gpt-6.1-sol"}
@@ -1210,6 +1215,61 @@ def test_cleared_visible_answer_is_only_stable_historical_review_evidence(monkey
     else:
         assert proof is None
     assert not set(calls) - {"GetCascadeTrajectory", "GetCascadeTrajectorySteps"}
+
+
+@pytest.mark.parametrize("fault", [None, "cleared", "unknown-key"])
+def test_interrupted_native_inventory_tolerates_modern_metadata_keys_without_weakening_guards(monkeypatch, fault):
+    prompt = "original synthetic input"
+    meta = {"createdAt": "2026-01-01T00:00:05Z", "executionId": "original"}
+    if fault == "cleared":
+        steps = [
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_CLEARED", "metadata": meta,
+             "userInput": {"items": [{"text": prompt}]}, "customExtensions": {"trace": "ignored"}},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_CLEARED", "metadata": meta,
+             "plannerResponse": {"response": "Existing visible draft"}, "customExtensions": {"safety": "ok"}},
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "userInput": {"items": [{"text": "Later question"}]}},
+        ]
+    else:
+        steps = [
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "userInput": {"items": [{"text": prompt}]}, "customExtensions": {"trace": "ignored"}},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "plannerResponse": {"thinking": "private reasoning", "toolCalls": []},
+             "customExtensions": {"[exa.cortex_pb.safety_signals]": {"verdict": "SAFE"}}},
+            {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "runCommand": {"commandLine": "read existing", "combinedOutput": "ok", "blocking": True, "exitCode": 0},
+             "taskDetails": {"id": "native/task-1"}},
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE", "metadata": meta,
+             "errorMessage": {"error": {"errorCode": 429}}},
+        ]
+        if fault == "unknown-key":
+            steps[2]["newEffect"] = {"unexpected": True}
+
+    def read(_url, _token, method, _body, **_):
+        if method == "GetCascadeTrajectory":
+            return {"trajectory": {"cascadeId": "native"}, "numTotalSteps": len(steps), "status": "CASCADE_RUN_STATUS_IDLE"}
+        return {"steps": deepcopy(steps)}
+
+    monkeypatch.setattr(native, "discover_antigravity_language_server", lambda: {"url": "local", "csrf_token": "test"})
+    monkeypatch.setattr(native, "_rpc_post", read)
+    monkeypatch.setattr(native, "manager_input_matches", lambda text, **_: text == prompt)
+    proof = native.AntigravityAdapter.interrupted_answer_observation(
+        cascade_id="native",
+        request_ref="f" * 24,
+        message="original",
+        started_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-01T00:00:10Z",
+        input_anchor={"thread_id": "native", "start_step_index": 0, "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()},
+    )
+    if fault == "unknown-key":
+        assert proof is None
+    elif fault == "cleared":
+        assert proof is not None and proof["visible_results"] == [{"visible_response": "Existing visible draft"}]
+        assert "customExtensions" not in json.dumps(proof)
+    else:
+        assert proof is not None and proof["visible_results"][0]["combinedOutput"] == "ok"
+        assert "customExtensions" not in json.dumps(proof) and "taskDetails" not in json.dumps(proof)
 
 
 @pytest.mark.parametrize("fault", [None, "stop", "source-changed", "source-edited-at-send", "source-recalled-at-send",

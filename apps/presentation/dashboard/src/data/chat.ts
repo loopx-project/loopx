@@ -492,6 +492,7 @@ export const typedActionProposalSchema = z.object({
   gate: z.record(z.string(), z.unknown()).nullable().optional(),
   error: z.record(z.string(), z.unknown()).nullable().optional(),
   checkpoint: z.record(z.string(), z.unknown()).nullable().optional(),
+  creation_retry_available: z.literal(true).optional(),
   failure: z.record(z.string(), z.unknown()).nullable().optional(),
   canonical_update_basis: actionSourceBasisSchema.optional(),
   // The workspace a Goal creation resolved to, named for the owner's review.
@@ -844,13 +845,16 @@ export type AgentModelDiscovery = {
   schema_version: "loopx_chat_agent_model_options_v1";
   agent_id: string;
   supported: boolean;
-  model: { id: string; label: string; selected: string; options: AgentModelOption[] } | null;
-  reasoning_effort?: { id: string; label: string; selected: string; options: AgentModelOption[] } | null;
+  model: { id: string; label: string; selected: string | null; options: AgentModelOption[] } | null;
+  reasoning_effort?: { id: string; label: string; selected: string | null; options: AgentModelOption[] } | null;
 };
 
-export function discoverAgentModelOptions(agentId: string, signal?: AbortSignal, goalId?: string, modelId?: string) {
+export function discoverAgentModelOptions(
+  agentId: string, signal?: AbortSignal, goalId?: string, modelId?: string, projectRef?: string,
+) {
   return requestJson<AgentModelDiscovery>("/api/chat/agent-model-options", {
-    method: "POST", signal, body: JSON.stringify({agent_id: agentId, ...(goalId ? {goal_id: goalId} : {}), ...(modelId ? {agent_model_id: modelId} : {})}),
+    method: "POST", signal, body: JSON.stringify({agent_id: agentId, ...(projectRef ? {project_ref: projectRef} : goalId ? {goal_id: goalId} : {}),
+      ...(modelId ? {agent_model_id: modelId} : {})}),
   });
 }
 
@@ -3028,8 +3032,11 @@ const larkTopicEventRejectionReasons = [
   "self_message",
   "invalid_routing_state",
   "not_addressed",
+  "worker_co_addressed",
   "historical_context_only",
   "bot_message",
+  "bot_loop_hop_limit",
+  "bot_loop_cooldown",
   "human_identity_unverified",
 ] as const;
 export type LarkTopicEventRejectionReason = typeof larkTopicEventRejectionReasons[number];

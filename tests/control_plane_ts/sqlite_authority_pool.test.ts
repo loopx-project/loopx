@@ -208,6 +208,21 @@ test("pooled handles detect atomic file replacement and deletion via inode check
   assert.deepEqual(await readerA.loadAuthority(), { status: "missing" });
 });
 
+test("a fresh pool handle without a known pre-open inode is never cached", async t => {
+  const dir = await tempDir(t);
+  const file = join(dir, "new.sqlite");
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  configureSqliteAuthorityPool({ enabled: true });
+  const first = acquireSqliteAuthorityHandle(file, "rw", () => new DatabaseSync(file))!;
+  first.db.exec("CREATE TABLE sample (value TEXT)");
+  first.release(true);
+  assert.equal(sqliteAuthorityPoolStats().idleCount, 0);
+
+  const second = acquireSqliteAuthorityHandle(file, "rw", () => new DatabaseSync(file))!;
+  second.release(true);
+  assert.equal(sqliteAuthorityPoolStats().idleCount, 1);
+});
+
 for (const reuse of [false, true]) {
   test(`pool discards a ${reuse ? "reused" : "fresh"} handle when its file is replaced before release`, async t => {
     const dir = await tempDir(t);

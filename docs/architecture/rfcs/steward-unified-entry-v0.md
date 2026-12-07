@@ -341,7 +341,7 @@ Development fixtures, packaged Workbench/App journeys, and live host/Lark qualif
 - **Bounded loop & anchor-reset overhead:** On an empty or unchanged supervised set, the 30-second watch tick checks in-memory/indexed revisions only (`0` subprocesses, `0` model calls). When `steward.background` wakes, first-turn anchor reset + pruned tools bound per-round prompt tokens regardless of total lifetime rounds.
 - **Cache & `.search/` safety.** Core writes invalidate `turn_context_cache.py` through its shipped signature checks. Workbench search follows §5.2 and scans any authorized source without verified, query-compatible coverage of its current content revision.
 - **Crash & restart recovery:** Signal cursors, 15-second gather windows, per-blocker recovery counters, per-directory FIFO write queues, `ConcernRecord`s, `session_handoff` receipts, `session -> Goal` handoff intent receipts, and `steward.background` anchor metadata persist on disk; restart reconciles in-flight turns, fences, and unconfirmed Goal-promotion handoff receipts before new dispatches.
-- **Typed failure visibility:** Unavailable session stores (`LOOCHAT_LOCAL_SCAN=off`), `403 unauthorized_caller_role` socket rejections, exhausted `max_concurrent_steward_lanes`, and revoked grants surface typed reason codes and repair hints in CLI and `StewardOverview`.
+- **Typed failure visibility:** Unavailable session stores (`LOOPX_WORKBENCH_LOCAL_SCAN=off`), `403 unauthorized_caller_role` socket rejections, exhausted `max_concurrent_steward_lanes`, and revoked grants surface typed reason codes and repair hints in CLI and `StewardOverview`.
 
 ## 11. Normative delivery plan
 

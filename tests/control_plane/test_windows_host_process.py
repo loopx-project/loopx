@@ -1,6 +1,7 @@
 """Real Windows descendant cleanup, including loss of the Python owner."""
 from __future__ import annotations
 
+import csv
 import json
 import os
 import subprocess
@@ -175,3 +176,198 @@ def test_windows_job_finish_failure_still_releases_launch_resources(
 
     assert released == {"guard": True, "output": True}
     assert not marker.exists()
+
+
+def _shared_job_members(name: str) -> set[int]:
+    """Observe process identity, not only the Job's accounting counter."""
+    import ctypes
+    from ctypes import wintypes
+
+    from loopx.control_plane.turn_driver.windows_host_job import _checked, _kernel
+
+    class ProcessIds(ctypes.Structure):
+        _fields_ = [
+            ("assigned", wintypes.DWORD),
+            ("returned", wintypes.DWORD),
+            ("pids", ctypes.c_size_t * 64),
+        ]
+
+    handle = _checked(_kernel.OpenJobObjectW(0x0004, False, name))
+    try:
+        info = ProcessIds()
+        # JobObjectBasicProcessIdList = 3; allow room for console hosts.
+        _checked(_kernel.QueryInformationJobObject(handle, 3, ctypes.byref(info), ctypes.sizeof(info), None))
+        assert info.assigned == info.returned <= len(info.pids), "Incomplete Job membership snapshot"
+        return set(info.pids[:info.returned])
+    finally:
+        _checked(_kernel.CloseHandle(handle))
+
+
+def _job_membership_matches(
+    expected: set[int], actual: set[int], count: int | None, unexpected: dict[int, str],
+) -> bool:
+    # Windows can create a console host for each Node fixture process, even
+    # when no visible window is requested. It is still a real Job member.
+    extra = actual - expected
+    if not expected <= actual or count != len(actual) or set(unexpected) != extra:
+        return False
+    if len(extra) > len(expected):
+        return False
+    for pid, listing in unexpected.items():
+        try:
+            rows = list(csv.reader(listing.splitlines(), strict=True))
+            if len(rows) != 1 or len(rows[0]) < 2:
+                return False
+            if rows[0][0].casefold() != "conhost.exe" or int(rows[0][1]) != pid:
+                return False
+        except (csv.Error, ValueError):
+            return False
+    return True
+
+
+@pytest.mark.parametrize(
+    ("actual", "count", "unexpected", "matches"),
+    [
+        ({1}, 1, {}, True),
+        ({1, 2}, 2, {2: '"conhost.exe","2","Console","2","7,116 K"'}, True),
+        ({2}, 1, {2: '"conhost.exe","2"'}, False),
+        ({1, 2}, 2, {2: '"node.exe","2"'}, False),
+        ({1, 2}, 1, {2: '"conhost.exe","2"'}, False),
+        ({1, 2}, 2, {2: '"conhost.exe","3"'}, False),
+        ({1, 2}, 2, {2: "INFO: No tasks are running"}, False),
+        ({1, 2, 3}, 3, {2: '"conhost.exe","2"', 3: '"conhost.exe","3"'}, False),
+        ({1, 2}, 2, {}, False),
+    ],
+)
+def test_shared_oar_job_membership_classifies_console_hosts(
+    actual: set[int], count: int, unexpected: dict[int, str], matches: bool,
+) -> None:
+    assert _job_membership_matches({1}, actual, count, unexpected) is matches
+
+
+def _job_membership_mismatch(name: str, expected: set[int]) -> str | None:
+    from loopx.control_plane.turn_driver.windows_host_job import active_job_processes
+
+    actual = _shared_job_members(name)
+    count = active_job_processes(name)
+    if actual == expected and count == len(expected):
+        return None
+    unexpected = {}
+    for pid in sorted(actual - expected):
+        try:
+            result = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=3,
+            )
+            unexpected[pid] = result.stdout.strip() if result.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            unexpected[pid] = str(exc)
+    detail = (
+        f"expected={sorted(expected)}, actual={sorted(actual)}, "
+        f"accounting_count={count}, unexpected_images={unexpected}"
+    )
+    print(detail, flush=True)
+    return None if _job_membership_matches(expected, actual, count, unexpected) else detail
+
+
+def test_shared_oar_job_lives_with_daemon_after_launcher_exits(tmp_path: Path) -> None:
+    from loopx.control_plane.runtime.node_probe import probe_node
+    from loopx.control_plane.turn_driver.windows_host_job import active_job_processes
+
+    probe = probe_node()
+    assert probe.ready and probe.executable, probe.failure_message
+    ready, stop, marker, child_pid, host_pid, daemon_pid_file = (
+        tmp_path / name for name in ("ready", "stop", "writes", "child.pid", "host.pid", "daemon.pid")
+    )
+    # Use the same executable as the real OAR daemon, not a Python interpreter
+    # launcher that may introduce another process before the first request.
+    # Each fixture role is one direct Node process with its own observed PID.
+    fixture = tmp_path / "job-fixture.cjs"
+    fixture.write_text(
+        """const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const [role, ready, stop, marker, childPid, hostPid, daemonPid] = process.argv.slice(2);
+function start(nextRole) {
+    spawn(process.execPath, [__filename, nextRole, ready, stop, marker, childPid, hostPid, daemonPid],
+          { stdio: 'ignore', windowsHide: true });
+}
+if (role === 'daemon') {
+    fs.writeFileSync(daemonPid + '.tmp', String(process.pid));
+    fs.renameSync(daemonPid + '.tmp', daemonPid);
+    const wait = setInterval(() => {
+        if (fs.existsSync(ready)) {
+            clearInterval(wait);
+            start('host');
+            setInterval(() => { if (fs.existsSync(stop)) process.exit(0); }, 10);
+        }
+    }, 10);
+} else if (role === 'host') {
+    fs.writeFileSync(hostPid, String(process.pid));
+    start('child');
+    setInterval(() => {}, 1000);
+} else if (role === 'child') {
+    fs.writeFileSync(childPid, String(process.pid));
+    fs.appendFileSync(marker, 'x');
+    setInterval(() => fs.appendFileSync(marker, 'x'), 20);
+} else {
+    process.exit(2);
+}
+""",
+        encoding="utf-8",
+    )
+    argv = [probe.executable, str(fixture), "daemon", *map(str, (
+        ready, stop, marker, child_pid, host_pid, daemon_pid_file,
+    ))]
+    launcher_source = (
+        "import json,subprocess;from loopx.hosts.oar_client import _OarDaemonContainment;"
+        "from loopx.control_plane.turn_driver.windows_host_job import WindowsHostJob;"
+        "job=WindowsHostJob();owner=_OarDaemonContainment(windows_job_factory=lambda:job);"
+        f"daemon=subprocess.Popen({argv!r},"
+        "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,"
+        "**owner.popen_kwargs());owner.attach(daemon);print(json.dumps([daemon.pid,job.name]))"
+    )
+    started = subprocess.run([sys.executable, "-c", launcher_source], check=True, capture_output=True,
+                             encoding="utf-8", errors="replace", timeout=15)
+    daemon_pid, name = json.loads(started.stdout)
+    drained = False
+    mismatches: list[str] = []
+    try:
+        deadline = time.monotonic() + 8
+        while not daemon_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert daemon_pid_file.exists(), "Daemon did not survive launcher exit"
+        assert int(daemon_pid_file.read_text()) == daemon_pid, "Launcher did not attach the actual Node process"
+        initial = _job_membership_mismatch(name, {daemon_pid})
+        if initial is not None:
+            mismatches.append("after launcher exit: " + initial)
+        ready.touch()
+        deadline = time.monotonic() + 8
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert marker.exists(), "Second client's work never executed"
+        expected = {daemon_pid, int(host_pid.read_text()), int(child_pid.read_text())}
+        assert len(expected) == 3
+        running = _job_membership_mismatch(name, expected)
+        if running is not None:
+            mismatches.append("after second-client work: " + running)
+        stop.touch()
+        deadline = time.monotonic() + 5
+        while active_job_processes(name) not in (0, None) and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert active_job_processes(name) in (0, None), "Daemon exit left its descendants running"
+        before = marker.read_bytes()
+        time.sleep(.2)
+        assert marker.read_bytes() == before, "A descendant escaped the Job and continued writing"
+        drained = True
+        # Do not let a count mismatch prevent exercising descendant cleanup.
+        # Still fail qualification for missing fixture PIDs or unexpected members.
+        assert not mismatches, "\n".join(mismatches)
+    finally:
+        stop.touch()
+        if not drained:
+            try:
+                os.kill(daemon_pid, 9)
+            except OSError:
+                pass
+            clean_fixture_child(host_pid)
+            clean_fixture_child(child_pid)

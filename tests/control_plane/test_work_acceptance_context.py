@@ -272,7 +272,7 @@ def test_captured_acceptance_does_not_replace_current_work_admission(acceptance_
     assert first["interaction_contract"]["agent_channel"]["delivery_allowed"] is True
     assert basis["tasks"][0]["state"] == "ready"
     assert basis["goal_acceptance_contract"]["outcome_requirements"] == original
-    request = build_loopx_turn_host_request(build_loopx_turn_plan(first_envelope, work_contract=first,
+    request = build_loopx_turn_host_request(build_loopx_turn_plan(first,
         host="codex-cli", execution_mode="isolated-headless", turn_instance_id="original-delivery"))
     result = subprocess.run(_recording_host(project), input=json.dumps(request),
         capture_output=True, text=True, timeout=30)
@@ -335,9 +335,22 @@ def test_captured_acceptance_does_not_replace_current_work_admission(acceptance_
     cold = configure("inspect")
     # Work status and its derived fingerprint may change; every original
     # objective, requirement, source and work link must remain intact.
+    # When all remaining linked advancement work is deferred (timer_wait),
+    # outcome observation intentionally emits a goal_outcome_uncovered gap
+    # so replanning reviews whether unmet requirements can proceed independently.
     requirements_now = cold["goal_acceptance_contract"]["outcome_requirements"]
-    assert {k: v for k, v in requirements_now.items() if k != "outcomes"} == {
-        k: v for k, v in original.items() if k != "outcomes"}
+    assert {k: v for k, v in requirements_now.items() if k not in {"outcomes", "acceptance_gaps"}} == {
+        k: v for k, v in original.items() if k not in {"outcomes", "acceptance_gaps"}}
+    if change == "timer_wait":
+        gap, = requirements_now["acceptance_gaps"]
+        assert gap["kind"] == "goal_outcome_uncovered"
+        assert gap["source"] == "goal_acceptance_contract"
+        assert gap["agent_id"] == agent
+        assert gap["outcome_id"] == "export"
+        assert gap["requirement_ids"] == ["content", "recovery"]
+        assert isinstance(gap["frontier_revision"], str) and gap["frontier_revision"]
+    else:
+        assert requirements_now["acceptance_gaps"] == original["acceptance_gaps"] == []
     old_outcome, = original["outcomes"]
     new_outcome, = requirements_now["outcomes"]
     assert {k: v for k, v in new_outcome.items() if k not in {"work", "basis_digest"}} == {

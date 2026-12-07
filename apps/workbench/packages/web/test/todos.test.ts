@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Todo } from '../src/api.js';
+import { Api } from '../src/api.js';
 import { buildTodoBoard, indentPlace, linkableThreads, moveTodo, openRows, outdentPlace, type TodoNode } from '../src/todos.js';
 
 const todo = (id: string, over: Partial<Todo> = {}): Todo => ({
@@ -84,4 +85,21 @@ test('Tab puts a plan under the open plan above it; Shift+Tab brings it back rig
 test('openRows reads the open list top to bottom, sub-items after their plan', () => {
   const board = buildTodoBoard([todo('a', { position: 1 }), todo('b', { position: 2 }), todo('a1', { parentId: 'a', position: 1 })]);
   assert.deepEqual(openRows(board).map((t) => t.id), ['a', 'a1', 'b']);
+});
+
+test('Api.summarizeTodos sends the caller local YYYY-MM-DD day when provided', async context => {
+  const bodies: Array<Record<string, unknown>> = [];
+  context.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+    return Response.json({ id: 'th-1' });
+  });
+  const api = new Api('test-token');
+  await api.summarizeTodos(1, '总结今天', '12-05 今日 TODO', '2026-12-05');
+  assert.deepEqual(bodies[0], {
+    days: 1,
+    title: '总结今天',
+    heading: '12-05 今日 TODO',
+    dailyParent: true,
+    day: '2026-12-05',
+  });
 });

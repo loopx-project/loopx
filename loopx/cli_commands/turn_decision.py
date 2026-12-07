@@ -33,7 +33,6 @@ from ..capabilities.periodic_report.pending_intent import (
 from ..capabilities.progress_review.context import external_progress_review_context
 from ..control_plane.quota.live_decision import build_live_quota_should_run_decision
 from ..control_plane.capability_hooks import TurnStartContextProjector
-from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.error_codes import TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE
 from ..control_plane.quota.turn_envelope import (
     compose_turn_decision,
@@ -51,6 +50,7 @@ from ..control_plane.scheduler.execution_context import (
 from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
 from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
+from ..control_plane.work_items.replan_settlement import project_replan_settlement_contract
 from ..turn_identity import normalize_turn_instance_id
 from .lark_inbox import build_lark_operator_inbox_urgency_projector
 from .quota_action_selection import read_quota_action_selection, require_matching_receipt_todo
@@ -77,23 +77,28 @@ def _attach_original_replan_settlement(
         return decision
     agent = (decision.get("interaction_contract") or {}).get("agent_channel") or {}
     selected = decision.get("selected_todo")
-    original_task = (isinstance(selected, Mapping) and receipt_bound_todo_id is not None
-                     and selected.get("todo_id") == receipt_bound_todo_id)
-    if (agent.get("must_attempt") is True and agent.get("delivery_allowed") is False
-            and decision.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
-            and not original_task):
-        # A fallback business Todo is context, not the selected owner of a
-        # required semantic replan. An original receipt-bound Task already
-        # owns its replan, so only an unbound fallback yields to the obligation.
-        decision.pop("selected_todo", None)
-    if decision.get("selected_todo"):
+    if selected and (not isinstance(selected, Mapping) or not selected.get("todo_id")):
+        raise ValueError("Projected replan Todo is missing its identity")
+    contract = project_replan_settlement_contract(
+        selected_todo_id=selected.get("todo_id") if isinstance(selected, Mapping) else None,
+        semantic_replan_obligation_id=obligation,
+        turn_observation={
+            "effective_action": decision.get("effective_action"),
+            "must_attempt": agent.get("must_attempt"),
+            "delivery_allowed": agent.get("delivery_allowed"),
+            "receipt_bound_todo_id": receipt_bound_todo_id,
+        },
+    )
+    binding = contract["settlement_binding"]
+    if binding["kind"] == "todo":
         return decision
+    decision.pop("selected_todo", None)
     cli = (decision.get("interaction_contract") or {}).get("cli_channel")
     if not isinstance(cli, dict) or cli.get("settlement_plan"):
         return decision
     cli["settlement_plan"] = build_turn_scoped_cli_settlement_plan(
         goal_id=goal_id, agent_id=agent_id,
-        replan_obligation_id=obligation, turn_instance_id=turn_instance_id,
+        replan_obligation_id=binding["id"], turn_instance_id=turn_instance_id,
         command_prefix=shlex.join(["loopx", "--registry", str(registry_path),
                                   "--runtime-root", str(runtime_root)]),
         scoped_cli_args="", lifecycle_actor_args="", goal_ref=goal_ref,
@@ -426,16 +431,22 @@ def current_turn_host_launch_decision(
             runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
             request_subject=identity.request_subject,
             turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref)
-        _attach_original_replan_settlement(current, registry_path=registry_path,
-            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
-            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref,
-            receipt_bound_todo_id=identity.todo_id or None)
         launch = {"current": current, "planned_effective_action": planned_effective_action}
         # The shared typed launch owner retains refusal precedence (including
         # Stop/witness failures) and compares the original effective action.
         if (current.get("should_run") is not True
                 or current.get("effective_action") != planned_effective_action):
             return launch
+        selected = current.get("selected_todo")
+        if (
+            identity.request_subject is None and identity.todo_id is not None
+            and isinstance(selected, Mapping) and selected.get("todo_id") != identity.todo_id
+        ):
+            raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
+        _attach_original_replan_settlement(current, registry_path=registry_path,
+            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
+            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref,
+            receipt_bound_todo_id=identity.todo_id or None)
         current_contract = compose_turn_decision(
             current, scheduler_execution_context=scheduler_execution_context,
         )

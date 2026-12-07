@@ -47,7 +47,7 @@ async function smoke(daemon) {
   }
 }
 
-const daemon = await startDaemon(host ? { LOOCHAT_HOST: host } : {});
+const daemon = await startDaemon(host ? { LOOPX_WORKBENCH_HOST: host } : {});
 let stopping = false;
 async function stop(code) {
   if (stopping) return;

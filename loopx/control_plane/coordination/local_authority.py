@@ -395,7 +395,7 @@ class CanonicalTodoSnapshot:
             tuple[Path, str], dict[str, Any] | LocalCoordinationAuthorityUnavailable
         ] = {}
 
-    def read(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
+    def _read_cached(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
         if self._runtime_root_for_goal is not None:
             if goal_id not in self._routes:
                 try:
@@ -428,9 +428,23 @@ class CanonicalTodoSnapshot:
             raise LocalCoordinationAuthorityUnavailable(
                 str(result), code=result.code, payload=deepcopy(result.payload),
             )
+        return result
+
+    def read(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
+        result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
         # Summary enrichment mutates nested records. Never share those mutations
         # with contract checks, another role, or the retained snapshot itself.
         return deepcopy(result)
+
+    def read_contract_rows(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
+        result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
+        # Contract diagnostics only inspect diagnostic rows and never consume or
+        # mutate _todo_fields, avoiding a redundant full-field deep copy.
+        return {
+            key: deepcopy(value)
+            for key, value in result.items()
+            if key != "_todo_fields"
+        }
 
 
 def validate_canonical_todo_read(
@@ -541,6 +555,62 @@ def canonical_todo_summary_fields(
         available_capabilities=available_capabilities,
         goal_acceptance_contract=goal_acceptance_contract,
         goal_acceptance_work_guards=goal_acceptance_work_guards)
+
+
+LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA = (
+    "loopx_local_coordination_todo_commit_current_request_v0"
+)
+LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA = (
+    "loopx_local_coordination_todo_commit_current_result_v0"
+)
+
+
+def check_canonical_todo_commit_current(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    provider_revision: str,
+    cursor: str,
+    operation_id: str | None = None,
+) -> str:
+    """Return whether a committed Todo transaction is still latest for that Todo.
+
+    Returns ``"current"`` when no later canonical transaction in the Goal
+    touched ``todo_id`` (unrelated Goal Todos do not supersede it),
+    ``"superseded"`` when a later canonical transaction touched ``todo_id`` or
+    mutated its record, and ``"unavailable"`` when canonical verification fails.
+    """
+    request: dict[str, Any] = {
+        "schema_version": LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA,
+        "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
+        "goal_id": goal_id,
+        "todo_id": todo_id,
+        "provider_revision": provider_revision,
+        "cursor": cursor,
+    }
+    if isinstance(operation_id, str) and operation_id:
+        request["operation_id"] = operation_id
+    try:
+        result = effect_runtime_result(
+            "coordination.local_authority.todo_commit_current",
+            request,
+            timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return "unavailable"
+    if (
+        not isinstance(result, Mapping)
+        or result.get("schema_version") != LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA
+        or result.get("source_authority") not in LOCAL_AUTHORITY_SOURCES
+        or result.get("decision_read_from_provider") is not True
+        or result.get("legacy_fallback_used") is not False
+    ):
+        return "unavailable"
+    status = result.get("status")
+    if status in {"current", "superseded"}:
+        return str(status)
+    return "unavailable"
 
 
 def canonical_todo_items(todos: list[dict[str, Any]]) -> list[dict[str, Any]]:

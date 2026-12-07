@@ -201,9 +201,21 @@ def acquire_steward_task_lease(
     version = retained["version"] if retained else 0
     suffix = (".validation-recovery." + str(version) if recovery else
         ".admission-retry." + turn_id if admission_retry else "")
-    return native_command(controller, ["task-lease", "acquire", *todo_args, "--owner", actor["agent_id"],
-        "--idempotency-key", request["turn_instance_id"] + suffix, "--ttl-seconds", "3600",
-        "--expected-version", str(version)])["lease"]
+    idempotency_key = request["turn_instance_id"] + suffix
+    if (
+        not suffix
+        and observed.get("active") is not True
+        and isinstance(retained, Mapping)
+        and int(version) > 0
+        and retained.get("idempotency_key") == idempotency_key
+    ):
+        idempotency_key = f"{request['turn_instance_id']}.admission-retry.{turn_id}"
+    acquired = native_command(controller, ["task-lease", "acquire", *todo_args, "--owner", actor["agent_id"],
+        "--idempotency-key", idempotency_key, "--ttl-seconds", "3600",
+        "--expected-version", str(version)]).get("lease")
+    if not isinstance(acquired, dict):
+        raise ValueError("native task lease unavailable")
+    return acquired
 
 
 _AUDIENCE_KEYS = ("binding_id", "source_ref", "provider_ref", "operator_ref", "project_ref")
@@ -425,14 +437,12 @@ class ExternalStewardCommissionMixin:
                     else:
                         result = self.actions.apply(argument, steward_context=context, steward_confirmed_at=row["created_at"])
                         applied = result["proposal"]
-                        if applied.get("status") != "applied":
-                            raise ValueError("the creation preview became stale; prepare a new preview")
-                        resources = applied["receipt"]["resource_ids"]
                         if applied["action_kind"] == "todo.create":
-                            row.update(todo_receipt=applied["receipt"], response=(
-                                f"已记录待办：{applied['normalized_parameters']['text']}\n"
-                                f"目标：{resources['goal_id']}；规范写入回执已读回。本次没有启动执行。"))
+                            row.update(todo_confirmation_readback(applied, argument))
                         else:
+                            if applied.get("status") != "applied":
+                                raise ValueError("the creation preview became stale; prepare a new preview")
+                            resources = applied["receipt"]["resource_ids"]
                             # Persist a committed creation before fallible adoption.
                             row.update(commission_resources=resources, commission_adoption_pending=True,
                                        commission_gate=bool(result.get("gate")))
@@ -465,6 +475,20 @@ class ExternalStewardCommissionMixin:
             row["response"] += "首轮执行有待处理 Gate；请在本机查看该 Goal 的操作回执。"
 
 
+def todo_confirmation_readback(proposal: dict[str, Any], proposal_id: str) -> dict[str, Any]:
+    failure = proposal.get("failure") or {}
+    if (proposal.get("status") == "failed" and failure.get("error_code") == "canonical_create_projection_pending"
+            and (failure.get("details") or {}).get("canonical_committed") is True):
+        return {"response": ("待办已创建，展示尚未更新。请在原确认有效期内"
+                             f"重试 /confirm {proposal_id} 以完成更新。")}
+    if proposal.get("status") != "applied":
+        raise ValueError("the creation preview became stale; prepare a new preview")
+    receipt = proposal["receipt"]
+    return {"todo_receipt": receipt, "response": (
+        f"已记录待办：{proposal['normalized_parameters']['text']}\n"
+        f"目标：{receipt['resource_ids']['goal_id']}；规范写入回执已读回。本次没有启动执行。")}
+
+
 __all__ = [
     "ExternalStewardCommissionMixin",
     "NativeStewardCommandError",
@@ -472,4 +496,5 @@ __all__ = [
     "native_command",
     "native_fast_path_triage",
     "parse_steward_fast_path_intent",
+    "todo_confirmation_readback",
 ]

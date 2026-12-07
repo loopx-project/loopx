@@ -1,6 +1,7 @@
 import { waitingLabel } from '../notices';
 import { useEffect, useState, type ReactNode } from 'react';
-import type { Thread } from '../api';
+import type { Api, Thread } from '../api';
+import { OarSessionStatus } from './OarSessionStatus';
 import { copyText } from '../clipboard';
 import { PERMISSION_LABELS } from '../permissions';
 import { usageSummary, type Usage } from '../timeline';
@@ -10,6 +11,7 @@ import { t } from '../i18n';
 interface Props {
   /** The open thread, or null for a thread that has not been started yet. */
   thread: Thread | null;
+  oarApi?: Api;
   agentLabel: string;
   model: string;
   /** Empty when the agent has no permission levels. */
@@ -44,7 +46,7 @@ const STATUS_LABELS: Record<string, string> = { idle: t('status.idle'), running:
  * What `/status` shows in a terminal, for any agent: who is answering, with which settings, in
  * which session, and how full the context is. Agents do not offer this outside their terminal UI.
  */
-export function StatusPanel({ thread, agentLabel, model, permission, directory, usage, usageCommand, onOpenQuota, onRunCommand, onClose }: Props) {
+export function StatusPanel({ thread, oarApi, agentLabel, model, permission, directory, usage, usageCommand, onOpenQuota, onRunCommand, onClose }: Props) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -56,7 +58,7 @@ export function StatusPanel({ thread, agentLabel, model, permission, directory, 
   const summary = usage ? usageSummary(usage) : null;
   const rows: Array<[string, ReactNode, string?]> = [
     ['Agent', agentLabel],
-    [t('statusPanel.model'), model],
+    [t(oarApi ? 'oarStatus.selectedModel' : 'statusPanel.model'), model],
     ...(permission ? ([[t('statusPanel.permission'), PERMISSION_LABELS[permission]?.label ?? permission]] as Array<[string, ReactNode]>) : []),
     [t('statusPanel.directory'), <code key="dir">{directory}</code>, directory],
   ];
@@ -102,6 +104,7 @@ export function StatusPanel({ thread, agentLabel, model, permission, directory, 
             </div>
           ))}
         </dl>
+        {thread && oarApi && <OarSessionStatus key={JSON.stringify([oarApi.host, thread.id])} source="thread" id={thread.id} api={oarApi} />}
         {(onOpenQuota || (thread && usageCommand)) && (
           <div className="status-actions">
             {onOpenQuota ? (

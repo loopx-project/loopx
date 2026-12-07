@@ -31,7 +31,7 @@ def write(path: Path, value: dict) -> None:
 
 def cli(root: Path, *args: str, workspace: Path | None = None, timeout: int = 60) -> dict:
     completed = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", "--registry", str(root / "registry.json"),
+        [sys.executable, "-P", "-m", "loopx.entrypoint", "--registry", str(root / "registry.json"),
          "--runtime-root", str(root / "runtime"), "--format", "json", *args],
         cwd=workspace or root, capture_output=True, text=True, timeout=timeout,
     )

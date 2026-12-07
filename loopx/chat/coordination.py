@@ -48,7 +48,7 @@ PROJECT_CONTEXT_VERSION = 2
 
 def check_preparation_tool() -> dict[str, Any]:
     """Project the existing proposal action for a newly bound managed thread."""
-    from ..chat_loopx_mode import TOOL
+    from .loopx_mode import TOOL
     tool: dict[str, Any] = deepcopy(TOOL)
     tool["description"] = (
         "Prepare a reviewable delivery check for this original registered Goal and Agent. "
@@ -238,7 +238,7 @@ class _GoalSessionCheckPreparation:
         return document
 
     def __call__(self, tool: str, arguments: Any) -> dict[str, Any]:
-        from ..chat_loopx_mode import TOOL
+        from .loopx_mode import TOOL
         if tool != TOOL["name"]:
             return self.read(tool, arguments)
         from ..chat_action_store import ActionConflictError
@@ -266,6 +266,73 @@ class _GoalSessionCheckPreparation:
         except (ActionConflictError, ValueError) as exc:
             return {"ok": False, "error": "collaboration_request_rejected",
                 "next_action": f"Check preparation was refused ({exc}). Read the original Goal and saved proposal; retry an operation only with unchanged intent and sources. A new intent needs a new operation id. Preparation cannot change authority or run the check."}
+
+
+def _recovered_steward_actor_scope_is_current(
+    controller: Any,
+    session: dict[str, Any],
+    expected_scope_id: object,
+) -> bool:
+    """Allow an authorized bound-steward handoff when only steward-agent-* recovered into the registry."""
+    if not isinstance(expected_scope_id, str) or not expected_scope_id:
+        return False
+    registry_path = getattr(controller, "registry_path", None)
+    scope_resolver = getattr(controller, "manager_scope_resolver", None)
+    if registry_path is None or scope_resolver is None:
+        return False
+    steward_ctx = session.get("steward_context") or session.get("steward_background_context")
+    if not isinstance(steward_ctx, dict):
+        return False
+    binding_id = str(steward_ctx.get("binding_id") or "")
+    if not binding_id:
+        return False
+    actor_goal_id = f"steward-agent-{binding_id}"
+    project_contexts = getattr(controller, "project_contexts", None)
+    bindings = getattr(project_contexts, "conversation_bindings", None) if project_contexts is not None else None
+    if bindings is not None:
+        try:
+            row = next(
+                (item for item in bindings.read().get("bindings", []) if isinstance(item, dict) and item.get("binding_id") == binding_id),
+                None,
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        managed_actor = row.get("managed_actor") if isinstance(row, dict) else None
+        if (
+            not isinstance(row, dict)
+            or row.get("enabled") is not True
+            or row.get("goal_scope") != "all_registered"
+            or not isinstance(managed_actor, dict)
+            or managed_actor.get("goal_id") != actor_goal_id
+        ):
+            return False
+    from .manager_context import manager_authorization_scope_id_for_registry
+    try:
+        current = scope_resolver(session)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(current, list) or actor_goal_id not in current:
+        return False
+    without_actor_scope_id = manager_authorization_scope_id_for_registry(
+        registry_path,
+        [goal_id for goal_id in current if goal_id != actor_goal_id],
+        runtime_root=controller.coordination_runtime_root,
+        channel_id=session.get("channel_id"),
+    )
+    if without_actor_scope_id != expected_scope_id:
+        return False
+    current_scope_id = manager_authorization_scope_id_for_registry(
+        registry_path,
+        current,
+        runtime_root=controller.coordination_runtime_root,
+        channel_id=session.get("channel_id"),
+    )
+    if not current_scope_id:
+        return False
+    if bindings is None:
+        current_session = controller.store.load_session(session["session_id"]) or {}
+        return current_session.get("manager_authorization_scope_id") == current_scope_id
+    return True
 
 
 def apply_context_handoff(
@@ -300,6 +367,11 @@ def apply_context_handoff(
                 session,
                 expected_scope_id,
                 runtime_root=controller.coordination_runtime_root,
+            )
+            or _recovered_steward_actor_scope_is_current(
+                controller,
+                session,
+                expected_scope_id,
             )
         ),
         execution_allowed=execution_allowed,
@@ -348,7 +420,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
     if scope.get("bound_steward") is True and isinstance(context.get("bound_steward"), dict):
         from ..capabilities.native_chat.external_conversations import ChatExternalConversations
         from ..capabilities.native_chat.steward_managed_mode import bound_steward_managed_monitors
-        context["bound_steward"]["executions"] = ChatExternalConversations(controller).commission_evidence(session)
+        context["bound_steward"]["executions"] = ChatExternalConversations.for_controller(controller).commission_evidence(session)
         managed_steward = bound_steward_managed_monitors(controller, session)
         if managed_steward is not None:
             context["bound_steward"]["managed_steward"] = managed_steward
@@ -395,6 +467,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
                     runtime_profile=str(
                         manager_runtime["runtime_profile"]
                     ),
+                    steward_context=session.get("steward_context"),
                 ),
                 goal_id=MANAGER_AGENT_GOAL_ID,
                 objective=MANAGER_AGENT_OBJECTIVE,
@@ -486,7 +559,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
         else:
             adapter._steward_report_reader = inspection.read
     from ..capabilities.native_chat.external_conversations import ChatExternalConversations
-    recovery = ChatExternalConversations(controller).recovery_context(
+    recovery = ChatExternalConversations.for_controller(controller).recovery_context(
         session, controller.store.load_turn(session_id, turn_id) or {}) if scope.get("bound_steward") else None
     if recovery is not None:
         context["request_recovery"] = recovery

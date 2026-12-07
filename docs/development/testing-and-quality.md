@@ -1814,9 +1814,11 @@ reference would change its consumer contract. Calibrate only this regression
 ceiling to 9,336, retaining the former 694 characters of headroom. Compare
 complete authoring bounds and parsed semantic-closeout arguments with the
 original admitted contract; recovery specializes the completed Task's boundary.
-Spend and settled
-recovery keep their 2,000-character ceilings. This preserves useful guidance.
-Candidate measurements must still pass.
+Spend and settled recovery have a 2,000-character ceiling. The later base
+emitted 9,466 writeback characters on both providers. Once an auxiliary poll
+has committed, its recovery guidance now directs settlement of the original
+advancement and leaves monitor-poll instructions on the ordinary path. The
+matched recovery output is 9,085 characters against the 9,336 ceiling.
 
 辅助 Monitor 的恢复夹具用缩进 JSON 测量完整的原始 writeback 步骤，File 与 SQLite
 均使用固定宽度的临时路由。发布基线均为 8,642 字符，原 7,500 字符回归上限的失败
@@ -1824,7 +1826,22 @@ Candidate measurements must still pass.
 判断、原始身份和命令。删除这些义务或给这段小型恢复指令另加引用都会改变消费
 合同，因此只将该回归上限校准为 9,336，保留原 694 字符余量，并与最初准入合同
 逐字段比较完整 authoring 约束与解析后的 semantic-closeout 命令参数；恢复步骤保留
-已完成 Task 所需的具体结算边界。spend 和 settled 恢复仍受 2,000 字符上限约束。候选版仍须重新测量并通过检查。
+已完成 Task 所需的具体结算边界。spend 和 settled 恢复的上限是 2,000 字符。
+后续基线的两种后端均输出 9,466 字符。辅助轮询提交后，恢复指令引导原推进轮结算，
+轮询指令由普通路径提供。同条件下恢复输出为 9,085 字符，上限为 9,336。
+
+The auxiliary Monitor recovery projection is built beside the existing
+settlement readback. A committed poll keeps the short guidance that names the
+original advancement Todo and confirms that neither refresh nor spend is
+required; a plain advancement plan omits the unrelated Monitor clauses, while
+ordinary Monitor plans retain them. The File and SQLite fixtures remain below
+the 9,336-character recovery ceiling, preserve the original identity, commands
+and Vision authoring, and replay one settlement.
+
+辅助 Monitor 的恢复投影与既有结算读回放在一起。已提交的巡检保留短指引，明确指出
+原推进 Todo 且无需刷新或扣额；普通推进计划省去无关的 Monitor 条件，普通 Monitor
+计划仍保留这些条件。File 和 SQLite 夹具都低于 9,336 字符恢复上限，并保留原身份、
+命令、Vision 编写约束及一次结算重放。
 
 Native progressive-context qualification found an existing default-output
 budget failure: immutable base `fb331f45c` and candidate `edbd56b14` both emit
