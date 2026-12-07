@@ -707,6 +707,61 @@ def test_install_launchd_uninstall_verifies_launchd_readback_across_all_paths(
     assert not plist_path.exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="macOS LaunchAgents run POSIX executables")
+def test_launchd_preserves_the_explicit_node_for_a_cold_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node = shutil.which("node")
+    assert node is not None
+    private_node = tmp_path / "bundled node"
+    private_node.symlink_to(node)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOOPX_NODE_BIN", "./bundled node")
+    repo = Path(__file__).resolve().parents[1]
+    options = {
+        "goal_id": "goal", "agent_id": "worker", "conversation_id": "thread",
+        "cli_bin": str(repo / "scripts" / "loopx"),
+    }
+    plist = launchd_watchdog.build_antigravity_launchd_plist(**options)
+    environment = plist["EnvironmentVariables"]
+    assert isinstance(environment, dict)
+    assert environment["LOOPX_NODE_BIN"] == str(private_node)
+    assert str(private_node.parent) not in environment["PATH"].split(os.pathsep)
+    probe = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from loopx.control_plane.runtime.node_probe import probe_node; "
+            "p = probe_node(); assert p.ready; print(p.executable)",
+            str(repo),
+        ],
+        env=environment, cwd=tmp_path.parent, capture_output=True, text=True, check=True,
+    )
+    assert probe.stdout.strip() == str(private_node)
+
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(tmp_path / "absent node"))
+    with pytest.raises(ValueError, match="LOOPX_NODE_BIN"):
+        launchd_watchdog.build_antigravity_launchd_plist(**options)
+    monkeypatch.setenv("PATH", str(tmp_path / "installer tools"))
+    template = launchd_watchdog.build_antigravity_launchd_plist(**options, resolve_local_executable=False)
+    assert isinstance(template["EnvironmentVariables"], dict)
+    assert "LOOPX_NODE_BIN" not in template["EnvironmentVariables"]
+    assert str(tmp_path) not in template["EnvironmentVariables"]["PATH"]
+    empty = launchd_watchdog.build_antigravity_launchd_plist(
+        **options, resolve_local_executable=False, env_path=""
+    )
+    assert empty["EnvironmentVariables"] == template["EnvironmentVariables"]
+    target = launchd_watchdog.build_antigravity_launchd_plist(
+        **options, resolve_local_executable=False, env_path="/target/bin"
+    )
+    assert isinstance(target["EnvironmentVariables"], dict)
+    assert target["EnvironmentVariables"]["PATH"] == "/target/bin"
+    monkeypatch.delenv("LOOPX_NODE_BIN")
+    host = launchd_watchdog.build_antigravity_launchd_plist(**options)
+    assert isinstance(host["EnvironmentVariables"], dict)
+    assert "LOOPX_NODE_BIN" not in host["EnvironmentVariables"]
+
+
 def test_launchd_plist_resolves_relative_paths_and_supports_cold_boot_from_root_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -892,6 +947,32 @@ def _make_release_snapshot(release_dir: Path, repo_root: Path) -> None:
         pkg_dir / "hosts",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    package_json_src = repo_root / "package.json"
+    if package_json_src.exists() and not (release_dir / "package.json").exists():
+        (release_dir / "package.json").symlink_to(package_json_src)
+    node_modules_src = repo_root / "node_modules"
+    oar_manifest_src = node_modules_src / "@botiverse" / "oar" / "package.json"
+    node_modules_dst = release_dir / "node_modules"
+    if oar_manifest_src.is_file():
+        if not node_modules_dst.exists():
+            node_modules_dst.symlink_to(node_modules_src, target_is_directory=True)
+    elif not node_modules_dst.exists():
+        # Fresh worktrees or checkouts without `npm ci` lack node_modules/@botiverse/oar;
+        # seed the release snapshot manifest so `loopx doctor` inside rollback tests stays self-contained.
+        oar_version = "0.0.0"
+        if package_json_src.is_file():
+            try:
+                deps = json.loads(package_json_src.read_text(encoding="utf-8")).get("dependencies", {})
+                if isinstance(deps, dict) and isinstance(deps.get("@botiverse/oar"), str):
+                    oar_version = deps["@botiverse/oar"].lstrip("^~>=< ") or oar_version
+            except (OSError, json.JSONDecodeError):
+                pass
+        oar_manifest_dst = node_modules_dst / "@botiverse" / "oar" / "package.json"
+        oar_manifest_dst.parent.mkdir(parents=True, exist_ok=True)
+        oar_manifest_dst.write_text(
+            json.dumps({"name": "@botiverse/oar", "version": oar_version}) + "\n",
+            encoding="utf-8",
+        )
 
 
 def test_release_snapshot_hooks_and_launchd_survive_upgrades_without_site_packages_loopx(
@@ -1903,6 +1984,17 @@ def _connected_agy_project(tmp_path: Path, name: str = "project") -> tuple[Path,
     return project, registry_path, runtime_root
 
 
+def _isolated_node_and_python(tmp_path, node_bin):
+    node_dir = tmp_path / "node-only-bin"
+    node_dir.mkdir()
+    (node_dir / "node").symlink_to(node_bin)
+
+    provider_venv = tmp_path / "provider-venv"
+    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
+    provider_python = provider_venv / "bin" / "python"
+    return node_dir, provider_python
+
+
 def test_real_cli_shim_activation_survives_old_snapshot_deletion_with_or_without_path(
     tmp_path: Path,
 ) -> None:
@@ -1911,13 +2003,7 @@ def test_real_cli_shim_activation_survives_old_snapshot_deletion_with_or_without
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     v1 = tmp_path / "releases" / "v1"
     v2 = tmp_path / "releases" / "v2"
@@ -2245,13 +2331,7 @@ def test_invoked_release_shim_overrides_different_install_on_path(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     install_a = tmp_path / "install-a" / "release"
     install_b = tmp_path / "install-b" / "release"
@@ -2469,13 +2549,7 @@ def test_direct_release_invocation_picks_later_matching_shim_on_path(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     install_a_v1 = tmp_path / "install-a" / "releases" / "v1"
     install_a_v2 = tmp_path / "install-a" / "releases" / "v2"
@@ -2753,13 +2827,7 @@ def test_archive_rollback_to_pre_consolidation_release_preserves_saved_commands(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     home_dir = tmp_path / "fake-home"
     releases_dir = home_dir / ".local" / "share" / "loopx" / "releases"

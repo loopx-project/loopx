@@ -28,9 +28,10 @@ test('personal files: ensure scaffolds once and never overwrites what is already
   try {
     const files = new PersonalFiles(dir);
     await files.ensure();
+    assert.match(readFileSync(join(dir, '.gitignore'), 'utf8'), /(^|\n)\.loopx-workbench\/(\n|$)/);
     assert.match(readFileSync(join(dir, '.gitignore'), 'utf8'), /(^|\n)\.loochat\/(\n|$)/);
     const agents = readFileSync(join(dir, 'AGENTS.md'), 'utf8');
-    assert.match(agents, /loochat todo/);
+    assert.match(agents, /loopx-context todo/);
     assert.match(agents, /matters/);
     const profile = readFileSync(join(dir, 'profile.md'), 'utf8');
     for (const heading of ['我在意什么', '老板和 PM', '周报节奏', '重要的判断', '不要打扰我的时间']) {
@@ -79,7 +80,7 @@ test('personal files: write, lane mapping, rename on title change, remove, git h
     // Every write is committed, as LoopX, with the operation and the id in the message.
     await wait(() => git(dir, ['log', '--format=%s']).includes(`matter update m-7f3a`));
     const log = git(dir, ['log', '--format=%an|%ae|%s']);
-    assert.match(log, /LoopX\|loochat@localhost\|matter update m-7f3a/);
+    assert.match(log, /LoopX\|loopx-workbench@localhost\|matter update m-7f3a/);
 
     // Done items carry the done lane; the same directory is overwritten in place.
     await files.writeMatter(todo({ ...base, state: 'done', done: true, doneAt: '2026-10-31T11:00:00.000Z' }), note('完成'), []);
@@ -210,11 +211,24 @@ test('personal files: a LoopX-created repository commits only the managed paths'
     writeFileSync(join(dir, 'sketch.txt'), 'the person\'s own draft');
     await files.writeMatter(todo({ id: 'm-owned', text: 'note' }), note('x'), []);
     await wait(() => git(dir, ['log', '--format=%s']).includes('matter update m-owned'));
-    assert.ok(existsSync(join(dir, '.loochat', 'git-owned')));
+    assert.ok(existsSync(join(dir, '.loopx-workbench', 'git-owned')));
     for (const path of git(dir, ['ls-files']).split('\n').filter(Boolean)) {
       assert.match(path, /^(matters\/|AGENTS\.md$|profile\.md$|\.gitignore$)/);
     }
     assert.match(git(dir, ['status', '--porcelain']), /sketch\.txt/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('personal files: legacy .loochat/git-owned marker is still recognized as owned', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-personal-legacy-owned-'));
+  try {
+    git(dir, ['init', '--quiet']);
+    mkdirSync(join(dir, '.loochat'), { recursive: true });
+    writeFileSync(join(dir, '.loochat', 'git-owned'), 'owned\n');
+    const files = new PersonalFiles(dir);
+    await files.writeMatter(todo({ id: 'm-legacy', text: 'legacy note' }), note('y'), []);
+    await wait(() => git(dir, ['log', '--format=%s']).includes('matter update m-legacy'));
+    assert.match(git(dir, ['log', '--format=%s']), /matter update m-legacy/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -327,7 +341,7 @@ test('PersonalService mirrors adds, edits, notes and removals; credential checks
     // Removal, through the hook the web's plan-page delete uses, takes the directory away.
     service.mirrorTodoRemoval(created.id);
     await wait(() => !existsSync(renamedDir));
-    assert.match(git(personal, ['log', '--format=%an|%ae']), /LoopX\|loochat@localhost/);
+    assert.match(git(personal, ['log', '--format=%an|%ae']), /LoopX\|loopx-workbench@localhost/);
     // Everything queued has been written before the store and the directory go away.
     await service.flushMirror();
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }

@@ -8,7 +8,7 @@ import { remarkLatexMath } from '../markdown-math';
 import { copyText } from '../clipboard';
 import { collapseCrumbs, crumbsOf, escapeHtml, foldersTo, languageOf, parentDir, resolveRelative, sizeLabel, splitHighlighted } from '../files';
 import { pictureUrl, saveAs } from '../images';
-import { folderName, IMAGE_FILE, PDF_FILE, VIDEO_FILE } from '../paths';
+import { folderName, HTML_FILE, IMAGE_FILE, PDF_FILE, VIDEO_FILE } from '../paths';
 import { enlargeMermaidDiagram, renderMermaidDiagram } from '../mermaid';
 import { conflictHash, readBodyDraft, relativePicture, stageLabel, writeBodyDraft } from '../writing';
 import { Dialog } from './Dialog';
@@ -47,6 +47,8 @@ interface Props {
   /** Notes picked out of this panel and waiting in the composer. On a phone the panel covers the
    * box, so they are counted at the bottom until the writer goes back to send them. */
   noted?: { count: number; nonce: number } | null;
+  /** Opens a previewable file (.html/.htm) in the isolated-origin sandbox preview panel. */
+  onOpenPreview?: (path: string) => void;
   onClose: () => void;
 }
 
@@ -104,7 +106,7 @@ const loadHighlighter = () => (highlighter ??= import('../highlight'));
  * and highlighting, and the folder tree beside it. On a computer it sits to the right of the
  * conversation; on a phone it is a page of its own, with the tree one step back from the file.
  */
-export function FilesPanel({ api, threadId, target, phone, revision, writingStage = null, writingHabits = null, noted = null, onClose }: Props) {
+export function FilesPanel({ api, threadId, target, phone, revision, writingStage = null, writingHabits = null, noted = null, onOpenPreview, onClose }: Props) {
   const [root, setRoot] = useState<string | null>(target.file?.root ?? null);
   const [dirs, setDirs] = useState<Map<string, FolderListing | 'loading' | 'error'>>(new Map());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -531,6 +533,24 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
     ? t('writing.articleMeta', bodyArticle && writingStage ? stageLabel(writingStage) : null, countWords(shown.file.text ?? '').toLocaleString())
     : null;
   const svg = shown?.state === 'picture' && /\.svg$/i.test(shown.file.path);
+  const htmlFile = shown?.state === 'text' && shown.file.text !== null && HTML_FILE.test(shown.file.path);
+  const [inlinePreviewUrl, setInlinePreviewUrl] = useState<string | null>(null);
+  const [inlinePreviewOn, setInlinePreviewOn] = useState(false);
+
+  useEffect(() => {
+    setInlinePreviewOn(false);
+    setInlinePreviewUrl(null);
+  }, [filePath, target.seq]);
+
+  const openHtmlPreview = useCallback(() => {
+    if (!filePath) return;
+    if (onOpenPreview) {
+      onOpenPreview(filePath);
+      return;
+    }
+    setInlinePreviewOn(true);
+    void api.previewLink(threadId, filePath).then((res) => setInlinePreviewUrl(res.url)).catch(() => setInlinePreviewOn(false));
+  }, [api, filePath, onOpenPreview, threadId]);
 
   // React treats each renderer as a component type. Stable types keep diagrams and pictures
   // mounted while unrelated panel state changes, including a theme switch.
@@ -771,19 +791,51 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           </Markdown>
         </div>
       )}
-      {shown?.state === 'text' && shown.file.text !== null && (!markdown || source) && <Code key={`${shown.file.path}:${target.seq}`} file={shown.file} line={line} wrap={wrap} />}
+      {shown?.state === 'text' && shown.file.text !== null && htmlFile && inlinePreviewOn && inlinePreviewUrl && (
+        <iframe
+          className="preview-frame files-html-preview"
+          src={inlinePreviewUrl}
+          sandbox="allow-scripts allow-same-origin"
+          title={t('preview.label', shown.file.path.split('/').pop() || shown.file.path)}
+        />
+      )}
+      {shown?.state === 'text' && shown.file.text !== null && (!markdown || source) && !(htmlFile && inlinePreviewOn && inlinePreviewUrl) && <Code key={`${shown.file.path}:${target.seq}`} file={shown.file} line={line} wrap={wrap} />}
       {shown?.state === 'text' && shown.file.truncated && <div className="files-truncated">{t('files.truncated', sizeLabel((shown.file.text ?? '').length))}</div>}
+    </div>
+  );
+
+  // Clear segmented Preview | Source toggle for HTML/HTM and SVG files in the panel top bar.
+  const previewSourceToggle = (htmlFile || svg) && (
+    <div className="files-seg" role="group" aria-label={t('view.display')} data-testid="files-preview-source-toggle">
+      <button
+        type="button"
+        className={(htmlFile ? inlinePreviewOn : !source) ? 'on' : ''}
+        aria-pressed={htmlFile ? inlinePreviewOn : !source}
+        data-testid="files-mode-preview"
+        onClick={() => (htmlFile ? openHtmlPreview() : setSource(false))}
+      >
+        {t('files.preview')}
+      </button>
+      <button
+        type="button"
+        className={(htmlFile ? !inlinePreviewOn : source) ? 'on' : ''}
+        aria-pressed={htmlFile ? !inlinePreviewOn : source}
+        data-testid="files-mode-source"
+        onClick={() => (htmlFile ? setInlinePreviewOn(false) : setSource(true))}
+      >
+        {t('files.source')}
+      </button>
     </div>
   );
 
   const secondaryActions = filePath && (
     <>
-      {(markdown || svg) && (
+      {markdown && (
         <button type="button" className={phone ? 'pop-item' : `icon-btn files-toggle${source ? ' on' : ''}`} role={phone ? 'menuitem' : undefined} aria-pressed={source} title={source ? t('files.showRendered') : t('files.showSource')} onClick={() => setSource((v) => !v)}>
           <span className="files-toggle-text">{source ? t('files.preview') : t('files.source')}</span>
         </button>
       )}
-      {((shown?.state === 'text' && (!markdown || source)) || (svg && source)) && (
+      {((shown?.state === 'text' && (!markdown || source) && !(htmlFile && inlinePreviewOn)) || (svg && source)) && (
         <button
           type="button"
           className={phone ? 'pop-item' : `icon-btn${wrap ? ' on' : ''}`}
@@ -806,7 +858,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       <DownloadButton api={api} threadId={threadId} path={filePath} label={t('files.download')} icon={!phone} menu={phone} />
     </>
   );
-  const fileActions = filePath && (editActions || <>{savedState}{readWrite}{secondaryActions}</>);
+  const fileActions = filePath && (editActions || <>{savedState}{readWrite}{previewSourceToggle}{secondaryActions}</>);
 
   if (phone) {
     const inFolder = phoneFolder !== null;
@@ -840,6 +892,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           </div>
           {!inFolder && (editing ? editActions : <>
             {readWrite}
+            {previewSourceToggle}
             <Popover label={t('files.more')} triggerLabel={t('files.more')} triggerClassName="icon-btn" trigger={<IconMore size={18} />} placement="below" align="end">
               {closeMenu => <>
                 <div className="files-menu-path">{filePath}</div>
@@ -873,6 +926,9 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       </div>
     );
   }
+
+  const treeOnly = shown === null && !editing;
+  const showTree = treeOpen || treeOnly;
 
   return (
     <aside className={`files-panel${article ? ' article' : ''}`} style={{ width }} aria-label={t('files.files')}>
@@ -939,11 +995,13 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           {fileActions}
           <button
             type="button"
-            className={`icon-btn${treeOpen ? ' on' : ''}`}
-            aria-pressed={treeOpen}
+            className={`icon-btn${showTree ? ' on' : ''}`}
+            aria-pressed={showTree}
+            disabled={treeOnly}
             aria-label={t('files.tree')}
             title={t('files.tree')}
             onClick={() => {
+              if (treeOnly) return;
               setTreeOpen(!treeOpen);
               remember(TREE_KEY, !treeOpen);
             }}
@@ -955,10 +1013,10 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           </button>
         </div>
       </div>
-      {/* Nothing open: the folder is the content, not a dead pane beside an empty viewer. */}
-      <div className={`files-body${shown === null && !editing && treeOpen ? ' only-tree' : ''}`}>
-        {!(shown === null && !editing && treeOpen) && viewer}
-        {treeOpen && (
+      {/* Nothing open: always show the full folder tree so the panel never opens as an empty pane. */}
+      <div className={`files-body${treeOnly ? ' only-tree' : ''}`}>
+        {!treeOnly && viewer}
+        {showTree && (
           <div className="files-tree">
             <div className="files-toolbar">
               {rootsMenu}

@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${LOOCHAT_REPO:-https://github.com/loopx-project/loopx.git}"
-REF="${LOOCHAT_REF:-main}"
-INSTALL_DIR="${LOOCHAT_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/loochat}"
+REPO_URL="${LOOPX_WORKBENCH_REPO:-${LOOCHAT_REPO:-https://github.com/loopx-project/loopx.git}}"
+REF="${LOOPX_WORKBENCH_REF:-${LOOCHAT_REF:-main}}"
+INSTALL_DIR="${LOOPX_WORKBENCH_HOME:-${LOOCHAT_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/loopx-workbench}}"
 APP_DIR="$INSTALL_DIR/apps/workbench"
-ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/loochat/.env"
-DATA_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/loochat/data"
-NAME=loochat
+ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/loopx-workbench/.env"
+DATA_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/loopx-workbench/data"
+NAME=loopx-workbench
 
 usage() {
   cat <<'USAGE'
-Install or update LooChat from the LoopX repository.
+Install or update LoopX Workbench from the LoopX repository.
 
 Usage: bash install.sh [--dry-run] [--no-service] [--uninstall]
        ... | bash -s -- [options]
@@ -21,7 +21,7 @@ Usage: bash install.sh [--dry-run] [--no-service] [--uninstall]
   --uninstall   Remove the service and checkout, keeping configuration and data.
   -h, --help    Show this help.
 
-LOOCHAT_REPO, LOOCHAT_REF (default: main), and LOOCHAT_HOME override
+LOOPX_WORKBENCH_REPO, LOOPX_WORKBENCH_REF (default: main), and LOOPX_WORKBENCH_HOME override
 the source, revision and checkout directory. Install LoopX Core separately.
 USAGE
 }
@@ -50,7 +50,7 @@ service_installed() { has_systemd && systemctl --user cat "$NAME" >/dev/null 2>&
 same_dir() { [ -n "$1" ] && [ -d "$1" ] && [ -d "$2" ] && [ "$(cd "$1" && pwd -P)" = "$(cd "$2" && pwd -P)" ]; }
 
 if [ "$UNINSTALL" = 1 ]; then
-  step "Uninstalling LooChat"
+  step "Uninstalling LoopX Workbench"
   # Also recognize installations made before Workbench moved into the monorepo.
   REMOVE_APP="$APP_DIR"
   [ -d "$REMOVE_APP" ] || REMOVE_APP="$INSTALL_DIR"
@@ -64,7 +64,7 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
-step "Checking what LooChat needs"
+step "Checking what LoopX Workbench needs"
 command -v git >/dev/null 2>&1 || die "git is not installed."
 command -v node >/dev/null 2>&1 || die "Node.js 22 or newer is needed and none is installed. See https://nodejs.org/en/download (or use nvm), then run this again."
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
@@ -72,44 +72,46 @@ NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 command -v npm >/dev/null 2>&1 || die "npm is not installed (it comes with Node.js)."
 say "git, Node.js $(node -v) and npm are here."
 
-case "$REF" in -*) die "LOOCHAT_REF must be a branch, tag or commit, not an option." ;; esac
+case "$REF" in -*) die "LOOPX_WORKBENCH_REF must be a branch, tag or commit, not an option." ;; esac
 UPDATE=0
 step "Getting $REF from $REPO_URL into $INSTALL_DIR"
 if [ -d "$INSTALL_DIR/.git" ]; then
   UPDATE=1
   [ "$(git -C "$INSTALL_DIR" remote get-url origin)" = "$REPO_URL" ] \
-    || die "$INSTALL_DIR has a different origin. Use its LOOCHAT_REPO, or choose a new LOOCHAT_HOME; settings and data can be reused."
+    || die "$INSTALL_DIR has a different origin. Use its LOOPX_WORKBENCH_REPO, or choose a new LOOPX_WORKBENCH_HOME; settings and data can be reused."
   # Someone's own edits or commits there are theirs: stop instead of overwriting them.
   [ -z "$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no)" ] \
     || die "$INSTALL_DIR has local changes. Save them elsewhere or discard them, then run this again."
-  [ ! -f "$INSTALL_DIR/.git/loochat-installed-revision" ] || \
-    [ "$(git -C "$INSTALL_DIR" rev-parse HEAD)" = "$(cat "$INSTALL_DIR/.git/loochat-installed-revision")" ] \
+  INSTALLED_REV_FILE="$INSTALL_DIR/.git/loopx-workbench-installed-revision"
+  [ -f "$INSTALLED_REV_FILE" ] || INSTALLED_REV_FILE="$INSTALL_DIR/.git/loochat-installed-revision"
+  [ ! -f "$INSTALLED_REV_FILE" ] || \
+    [ "$(git -C "$INSTALL_DIR" rev-parse HEAD)" = "$(cat "$INSTALLED_REV_FILE")" ] \
     || die "$INSTALL_DIR has local commits. Keep them in another checkout before updating."
 elif [ -e "$INSTALL_DIR" ]; then
-  die "$INSTALL_DIR exists and is not a Workbench checkout. Move it away, or set LOOCHAT_HOME to another directory."
+  die "$INSTALL_DIR exists and is not a Workbench checkout. Move it away, or set LOOPX_WORKBENCH_HOME to another directory."
 else
   run mkdir -p "$(dirname "$INSTALL_DIR")"
   run git clone --filter=blob:none --depth 1 --no-checkout "$REPO_URL" "$INSTALL_DIR"
 fi
-run git -C "$INSTALL_DIR" sparse-checkout set apps/workbench
+run git -C "$INSTALL_DIR" sparse-checkout set apps/workbench loopx/control_plane
 run git -C "$INSTALL_DIR" fetch --depth 1 origin "$REF"
 if [ "$DRY" != 1 ]; then
   git -C "$INSTALL_DIR" cat-file -e FETCH_HEAD:apps/workbench/package.json 2>/dev/null \
-    || die "$REF does not contain apps/workbench/package.json. Choose a Workbench ref with LOOCHAT_REF."
+    || die "$REF does not contain apps/workbench/package.json. Choose a Workbench ref with LOOPX_WORKBENCH_REF."
 fi
 run git -C "$INSTALL_DIR" checkout --detach FETCH_HEAD
 if [ "$DRY" != 1 ]; then
   REVISION="$(git -C "$INSTALL_DIR" rev-parse HEAD)"
-  printf '%s\n' "$REVISION" > "$INSTALL_DIR/.git/loochat-installed-revision"
+  printf '%s\n' "$REVISION" > "$INSTALL_DIR/.git/loopx-workbench-installed-revision"
 fi
 
 step "Installing dependencies and building"
 if [ "$DRY" = 1 ]; then
-  say "  $ (cd $APP_DIR && npm install && npm run build)"
+  say "  $ (cd $APP_DIR && npm install --no-save && npm run build)"
 else
   cd "$APP_DIR"
-  # npm install, not ci: on an update the running hub keeps its modules where they are.
-  if ! npm install --no-audit --no-fund; then
+  # Keep live modules in place on update and preserve the committed lockfile.
+  if ! npm install --no-save --no-audit --no-fund; then
     say ""
     say "npm install failed. The terminal needs a native module (node-pty); without a C++ toolchain it cannot build."
     say "  Debian/Ubuntu: sudo apt install -y build-essential python3"
@@ -124,14 +126,17 @@ step "Settings in $ENV_FILE"
 if [ -f "$ENV_FILE" ]; then
   say "Already there; kept as it is."
 else
+  # Keep a fresh standalone installation scoped to its own projects directory.
+  workdirs="${LOOPX_WORKBENCH_WORKDIRS:-${LOOCHAT_WORKDIRS:-$DATA_DIR/projects}}"
+  if [ -z "${LOOPX_WORKBENCH_WORKDIRS:-${LOOCHAT_WORKDIRS:-}}" ]; then run mkdir -p "$workdirs"; fi
   run node "$APP_DIR/scripts/setup.mjs" --quiet --env "$ENV_FILE" \
-    --set "LOOCHAT_DATA_DIR=$DATA_DIR" --set "LOOCHAT_WORKDIRS=$HOME" \
-    --set "LOOCHAT_LOOPX_CORE_URL=${LOOCHAT_LOOPX_CORE_URL:-http://127.0.0.1:8792}"
-  [ "$DRY" = 1 ] || say "Created it: a random token, threads in $DATA_DIR, agents working in $HOME (LOOCHAT_WORKDIRS)."
+    --set "LOOPX_WORKBENCH_DATA_DIR=$DATA_DIR" --set "LOOPX_WORKBENCH_WORKDIRS=$workdirs" \
+    --set "LOOPX_WORKBENCH_LOOPX_CORE_URL=${LOOPX_WORKBENCH_LOOPX_CORE_URL:-${LOOCHAT_LOOPX_CORE_URL:-http://127.0.0.1:8767}}"
+  [ "$DRY" = 1 ] || say "Created it: a random token, threads in $DATA_DIR, agent workspaces: $workdirs (LOOPX_WORKBENCH_WORKDIRS)."
 fi
 
 # Empty while there is no .env yet (a dry run).
-env_get() { [ -f "$ENV_FILE" ] || return 0; sed -n "s/^LOOCHAT_$1=//p" "$ENV_FILE" | tail -1 | sed -E "s/^['\"]|['\"]$//g"; }
+env_get() { [ -f "$ENV_FILE" ] || return 0; sed -nE "s/^(LOOPX_WORKBENCH|LOOCHAT)_$1=//p" "$ENV_FILE" | tail -1 | sed -E "s/^['\"]|['\"]$//g"; }
 HOST="$(env_get HOST)"; HOST="${HOST:-127.0.0.1}"
 PORT="$(env_get PORT)"; PORT="${PORT:-8787}"
 case "$HOST" in 0.0.0.0 | ::) URL_HOST=127.0.0.1 ;; *) URL_HOST="$HOST" ;; esac
@@ -140,7 +145,7 @@ URL="http://$URL_HOST:$PORT/"
 STARTED=0
 if [ "$SERVICE" = 1 ] && ! has_systemd; then
   say ""
-  say "No systemd user session here, so LooChat is not set up to run in the background."
+  say "No systemd user session here, so LoopX Workbench is not set up to run in the background."
   SERVICE=0
 fi
 if [ "$SERVICE" = 1 ]; then
@@ -152,7 +157,7 @@ if [ "$SERVICE" = 1 ]; then
     run "$APP_DIR/scripts/restart.sh" --no-build
     STARTED=1
   else
-    step "Running LooChat as a service"
+    step "Running LoopX Workbench as a service"
     run "$APP_DIR/scripts/install-service.sh" "$ENV_FILE"
     STARTED=1
   fi
@@ -164,17 +169,17 @@ say ""
 say "Installed Workbench revision: $REVISION (requested ref: $REF)"
 say "Workbench directory: $APP_DIR"
 if [ "$STARTED" = 1 ]; then
-  say "LooChat is running: $URL"
+  say "LoopX Workbench is running: $URL"
 else
-  say "To start LooChat:"
-  printf '  cd %q && LOOCHAT_ENV_FILE=%q npm start -w @loopx/loochat\n' "$APP_DIR" "$ENV_FILE"
+  say "To start LoopX Workbench:"
+  printf '  cd %q && LOOPX_WORKBENCH_ENV_FILE=%q npm start -w @loopx/workbench-daemon\n' "$APP_DIR" "$ENV_FILE"
   say "Then open $URL"
 fi
 say "Token: $(env_get TOKEN)"
 say "Open the address, choose Connect hub and paste the token. To reach it from a phone, see"
 say "  https://github.com/loopx-project/loopx/tree/main/apps/workbench#远程访问"
 say ""
-CORE_URL="$(env_get LOOPX_CORE_URL)"; CORE_URL="${CORE_URL:-http://127.0.0.1:8792}"
+CORE_URL="$(env_get LOOPX_CORE_URL)"; CORE_URL="${CORE_URL:-http://127.0.0.1:8767}"
 if node --input-type=module -e '
   try { const r = await fetch(new URL("/healthz", process.argv[1]), { signal: AbortSignal.timeout(3000) }); process.exit(r.ok ? 0 : 1); }
   catch { process.exit(1); }
@@ -183,6 +188,6 @@ if node --input-type=module -e '
 else
   say "LoopX Core is not reachable at $CORE_URL; Goal features remain unavailable until it is running."
 fi
-say "Core and its CLI are installed separately; this sparse checkout contains Workbench only."
-say "Set LOOCHAT_LOOPX_CORE_URL and, for a source Core, LOOCHAT_LOOPX_CMD / LOOCHAT_LOOPX_CWD in $ENV_FILE."
+say "Core and its CLI are installed separately; the shared source in this checkout is used to build Workbench."
+say "Set LOOPX_WORKBENCH_LOOPX_CORE_URL and, for a source Core, LOOPX_WORKBENCH_LOOPX_CMD / LOOPX_WORKBENCH_LOOPX_CWD in $ENV_FILE."
 say "See $APP_DIR/docs/install-agent.md for Core setup and connection checks."

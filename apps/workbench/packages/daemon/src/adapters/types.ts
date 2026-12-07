@@ -44,6 +44,8 @@ export interface PermissionOption {
 }
 
 export interface ApprovalRequest {
+  /** Ends the card when the native request loses its turn or tool call. */
+  signal?: AbortSignal;
   title: string;
   options: PermissionOption[];
   /** Raw tool-call payload from the agent, shown to the user as-is. */
@@ -86,10 +88,24 @@ export interface TurnResult {
   refused?: string[];
 }
 
+/** Public display fields shared with the Core Chat OAR status response. */
+export interface OarSessionObservation {
+  kind: 'idle' | 'running';
+  phase?: 'waiting_model' | 'thinking' | 'responding' | 'compacting' | 'tool';
+  last_outcome?: 'completed' | 'aborted' | 'failed';
+  context_percent?: number;
+  model?: string;
+  effort?: string;
+  persistence_degraded?: true;
+  failed_record_count?: number;
+}
+
 /** A live agent session bound to one thread. */
 export interface AgentSession {
   /** Stable id on the agent side, used to resume the session after a restart. */
   readonly agentSessionId: string;
+  /** Reads the already-open session without creating, resuming or prompting a runtime. */
+  oarStatus?(): OarSessionObservation | null | Promise<OarSessionObservation | null>;
   /** Changes the permission level of a live session. Only called when the adapter lists modes. */
   setPermissionMode?(mode: PermissionMode): Promise<void>;
   setWorkMode?(mode: WorkMode): Promise<void>;
@@ -135,6 +151,27 @@ export interface SkillDir {
   scope: 'personal' | 'shared';
 }
 
+/** Runtime discovery may return useful entries while reporting an incomplete scan. */
+export interface ReadOnlyInventory<T> {
+  items: T[];
+  partial: boolean;
+}
+
+/** A read-only skill reported by a runtime's own inventory, never treated as a writable directory. */
+export interface ReadOnlySkillInfo {
+  name: string;
+  description: string;
+  /** Optional file or directory path reported by the runtime (read-only). */
+  path?: string;
+  source?: string;
+  scope?: 'builtin' | 'user' | 'project' | 'managed' | 'other';
+  plugin?: string;
+  enabled?: boolean;
+  userInvocable?: boolean;
+  disableModelInvocation?: boolean;
+  observedAt?: string;
+}
+
 /**
  * An MCP server as the agent's own config states it. `config` is the server object exactly as it
  * stands there, so it can be shown, copied and reinstalled without the hub understanding every
@@ -143,8 +180,10 @@ export interface SkillDir {
 export interface McpServerInfo {
   name: string;
   config: Record<string, unknown>;
-  /** The config file the entry was read from, shown on the page. */
+  /** The config file the entry was read from, shown on the page. Empty or provenance label for read-only inventories. */
   sourcePath: string;
+  /** True when reported by a runtime's read-only inventory without raw editable config files. */
+  readOnly?: boolean;
 }
 
 /** A slash command the agent understands, shown when the user types "/" in the composer. */
@@ -289,11 +328,13 @@ export interface StartOptions {
   onSpeed?: (speed: string) => void;
   /** The native goal changed, or was cleared with null. */
   onGoal?: (goal: GoalSnapshot | null) => void;
-  /** Ephemeral loochat connection context. Never persisted in agent configuration. */
+  /** Ephemeral loopx-context connection context. Never persisted in agent configuration. */
   coordinationEnv?: Record<string, string>;
   cwd: string;
   /** Agent-side session id to resume, if the thread already has one. */
   resumeId?: string;
+  /** Title to persist with a new native Goal conversation before publishing its id. */
+  newSessionTitle?: string;
   /** A lazily created native conversation announced its id during a real prompt. */
   onSessionId?: (id: string) => void;
   /** Permission level for this session. Adapters without permission modes ignore it. */
@@ -316,9 +357,15 @@ export interface StreamBridgeCapability {
   temporaryMegabytes: number;
 }
 
+export type CliInstallGuide =
+  | { name: string; install: string; verify: string; docs: string }
+  | { name: string; configuredExecutable: string };
+
 export interface AgentAdapter {
   /** Why a discovered runtime cannot run in this host, distinct from a missing CLI. */
   readonly unavailableReason?: string;
+  /** A detected CLI version that cannot run can still be diagnosed for updates. */
+  readonly unsupportedVersion?: { readonly reason: string };
   /** Optional task capabilities exposed through LoopX's on-demand CLI. */
   readonly borrowedTools?: readonly import('./borrowed-tools.js').BorrowedTool[];
   readonly id: string;
@@ -331,16 +378,19 @@ export interface AgentAdapter {
    *  any preparation inside prompt). Otherwise the manager emits it just before calling prompt. */
   readonly reportsPromptSent?: boolean;
   readonly capabilities: {
+    oarSessionStatus?: boolean;
     /** The adapter can inspect existing generated memory; this does not imply generation is enabled. */
     memory?: boolean;
     workModes?: readonly WorkMode[];
     speed?: boolean;
-    /** Accepts runtime-only loochat CLI connection context. */
+    /** Accepts runtime-only loopx-context CLI connection context. */
     coordination?: boolean;
     /** Changing model preserves the native conversation, including through a resumed process. */
     modelSwitch?: boolean;
     /** False when the native CLI has no model catalog; keep its defaults without a picker. */
     modelCatalog?: boolean;
+    /** Installation guidance for the machine that owns the adapter. Commands are presentation only. */
+    cliInstall?: CliInstallGuide;
     /** User-controlled experimental streaming bridge, not a native protocol capability. */
     streamBridge?: StreamBridgeCapability;
     resume: boolean;
@@ -396,12 +446,12 @@ export interface AgentAdapter {
    */
   streamBridgeEnvironment?(enabled: boolean): Promise<{ environment: Record<string, string>; incompatible?: string }>;
   memoryReader?(): MemoryReader;
-  /** Whether the agent can be started on this host. */
-  available(): Promise<boolean>;
+  /** Whether the agent can be started on this host. Refresh bypasses a cached installation result. */
+  available(refresh?: boolean): Promise<boolean>;
   /** Read-only protocol probe; account authorization is checked again when voice starts. */
   realtimeSupport?(): Promise<{ supported: boolean; reason?: string; login?: 'ready' | 'required' }>;
-  /** Models the user can pick from. May start a short-lived process to ask the agent. */
-  models(refresh?: boolean): Promise<ModelOption[]>;
+  /** Models the user can pick from. A diagnostic can reuse its already checked installation. */
+  models(refresh?: boolean, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]>;
   /** A background catalog or capability probe changed the last published list. */
   onModelsChanged?: (models: ModelOption[]) => void;
   /** Plan usage observed in-band as the agent answers (Claude Code's rate_limit_event): free and
@@ -468,6 +518,11 @@ export interface AgentAdapter {
    * skill locations are not known leave this out; the page then shows no badge for them.
    */
   skillDirs?(): SkillDir[];
+  /**
+   * Read-only skills reported by the runtime itself (for example via OAR inventory), without
+   * exposing writable installation folders. Returns null when this runtime has no skill inventory.
+   */
+  listSkills?(cwd?: string): Promise<ReadOnlyInventory<ReadOnlySkillInfo> | null>;
 
   /**
    * The MCP servers this instance is configured with, read from the agent's own config without
@@ -476,6 +531,11 @@ export interface AgentAdapter {
    * be written back safely, one entry at a time.
    */
   mcpServers?(): McpServerInfo[];
+  /**
+   * Read-only MCP servers reported by the runtime itself (for example via OAR inventory), without
+   * writable config paths or install/remove handlers. Returns null when unsupported.
+   */
+  listMcpServers?(cwd?: string): Promise<ReadOnlyInventory<McpServerInfo> | null>;
   mcpInstall?(name: string, config: Record<string, unknown>): void;
   mcpRemove?(name: string): void;
 
@@ -528,18 +588,48 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
   // to a new session. Undefined also masks inherited keys in adapters that merge env again.
   const env: NodeJS.ProcessEnv = {
     ...process.env, ...base,
+    LOOPX_WORKBENCH_TEAM_SOCKET: undefined, LOOPX_WORKBENCH_TEAM_KEY: undefined, LOOPX_WORKBENCH_BIN_DIR: undefined,
+    LOOPX_WORKBENCH_HANDOVER_SOCKET: undefined, LOOPX_WORKBENCH_HANDOVER_KEY: undefined,
+    LOOPX_WORKBENCH_TODO_SOCKET: undefined, LOOPX_WORKBENCH_TODO_KEY: undefined,
+    LOOPX_WORKBENCH_TOOLS_SOCKET: undefined, LOOPX_WORKBENCH_TOOLS_KEY: undefined, LOOPX_WORKBENCH_TOKEN: undefined,
+    LOOPX_WORKBENCH_STEWARD_CREDENTIAL: undefined, LOOPX_WORKBENCH_STEWARD_SOCKET: undefined,
+    LOOPX_WORKBENCH_MAIN_SOCKET: undefined, LOOPX_WORKBENCH_MAIN_TOKEN: undefined,
     LOOCHAT_TEAM_SOCKET: undefined, LOOCHAT_TEAM_KEY: undefined, LOOCHAT_BIN_DIR: undefined,
     LOOCHAT_HANDOVER_SOCKET: undefined, LOOCHAT_HANDOVER_KEY: undefined,
     LOOCHAT_TODO_SOCKET: undefined, LOOCHAT_TODO_KEY: undefined,
     LOOCHAT_TOOLS_SOCKET: undefined, LOOCHAT_TOOLS_KEY: undefined, LOOCHAT_TOKEN: undefined,
+    LOOCHAT_STEWARD_SOCKET: undefined, LOOCHAT_MAIN_SOCKET: undefined, LOOCHAT_MAIN_TOKEN: undefined,
     CALLI_TEAM_SOCKET: undefined, CALLI_TEAM_KEY: undefined, CALLI_BIN_DIR: undefined,
     CALLI_HANDOVER_SOCKET: undefined, CALLI_HANDOVER_KEY: undefined,
     CALLI_TODO_SOCKET: undefined, CALLI_TODO_KEY: undefined,
     CALLI_TOOLS_SOCKET: undefined, CALLI_TOOLS_KEY: undefined, CALLI_TOKEN: undefined,
     LIMI_SOCKET: undefined, LIMI_KEY: undefined, RAH_TOKEN: undefined,
     ...context,
+    LOOPX_WORKBENCH_HUB_TOKEN: undefined, LOOCHAT_HUB_TOKEN: undefined, CALLI_HUB_TOKEN: undefined, LOOPX_OAR_HOST_TOKEN: undefined,
+    LOOPX_WORKBENCH_OAR_CORE_ROOT: undefined, LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY: undefined, LOOPX_WORKBENCH_OAR_CORE_ENV: undefined,
+    LOOPX_WORKBENCH_OAR_CORE_PYTHON: undefined, LOOPX_WORKBENCH_OAR_CORE_ENTRY: undefined,
+    LOOCHAT_OAR_CORE_ROOT: undefined, LOOCHAT_OAR_CORE_HOST_ENTRY: undefined, LOOCHAT_OAR_CORE_ENV: undefined,
+    LOOCHAT_OAR_CORE_PYTHON: undefined, LOOCHAT_OAR_CORE_ENTRY: undefined,
   };
-  if (context?.LOOCHAT_BIN_DIR) env.PATH = `${context.LOOCHAT_BIN_DIR}${process.platform === 'win32' ? ';' : ':'}${base.PATH ?? process.env.PATH ?? ''}`;
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (
+      upper === 'LOOPX_OAR_HOST_TOKEN' ||
+      upper === 'LOOPX_WORKBENCH_HUB_TOKEN' ||
+      upper === 'LOOPX_WORKBENCH_TOKEN' ||
+      upper === 'LOOCHAT_HUB_TOKEN' ||
+      upper === 'CALLI_HUB_TOKEN' ||
+      upper === 'LOOCHAT_TOKEN' ||
+      upper === 'CALLI_TOKEN' ||
+      upper.startsWith('LOOPX_WORKBENCH_OAR_CORE_') ||
+      upper.startsWith('LOOCHAT_OAR_CORE_') ||
+      upper.startsWith('LOOPX_OAR_QUOTA_BRIDGE_')
+    ) {
+      env[key] = undefined;
+    }
+  }
+  const binDir = context?.LOOPX_WORKBENCH_BIN_DIR ?? context?.LOOCHAT_BIN_DIR;
+  if (binDir) env.PATH = `${binDir}${process.platform === 'win32' ? ';' : ':'}${base.PATH ?? process.env.PATH ?? ''}`;
   return env;
 }
 
@@ -551,12 +641,14 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
  */
 export function sessionStoreKey(instance: { adapter: string; env?: Record<string, string> }): string {
   switch (instance.adapter) {
+    case 'agy':
+      return `agy:${instance.env?.LOOPX_WORKBENCH_AGY_HOME ?? instance.env?.LOOCHAT_AGY_HOME ?? instance.env?.HOME ?? ''}`;
     case 'claude':
       return `claude:${instance.env?.CLAUDE_CONFIG_DIR ?? ''}`;
     case 'codex':
       return `codex:${instance.env?.CODEX_HOME ?? ''}`;
     case 'traex':
-      return `traex:${instance.env?.LOOCHAT_TRAEX_HOME ?? instance.env?.CODEX_HOME ?? ''}`;
+      return `traex:${instance.env?.LOOPX_WORKBENCH_TRAEX_HOME ?? instance.env?.LOOCHAT_TRAEX_HOME ?? instance.env?.CODEX_HOME ?? ''}`;
     default:
       return instance.adapter;
   }

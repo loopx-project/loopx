@@ -169,7 +169,9 @@ def test_restart_verifies_original_locator_and_never_resends(owner):
 
 
 @pytest.mark.parametrize("failure", ["timeout", "crash_after_effect", "spawn"])
-def test_write_failure_semantics_survive_process_restart(owner, failure):
+def test_write_failure_semantics_survive_process_restart(owner, tmp_path, failure):
+    from loopx.extensions.lark.cli_transport import default_subprocess_runner
+
     o = owner
     o.configure()
     o.tasks([{"id": "todo_new", "text": "A real new owner task"}])
@@ -177,7 +179,11 @@ def test_write_failure_semantics_survive_process_restart(owner, failure):
     def runner(args, cwd=None, timeout=None):
         if "+messages-send" in args:
             if failure == "spawn":
-                raise FileNotFoundError("private credential must not leak")
+                return default_subprocess_runner(
+                    [str(tmp_path / "private credential must not leak"), *args[1:]],
+                    cwd,
+                    timeout,
+                )
             original(args, cwd, timeout)  # effect happened; no locator returned
             if failure == "crash_after_effect":
                 raise KeyboardInterrupt("simulated process crash")

@@ -8,10 +8,11 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { legacyDashboardDir } from "./legacy-dashboard-paths.mjs";
 
 const require = createRequire(import.meta.url);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const dashboardDir = resolve(repoRoot, "apps/presentation/dashboard");
+const dashboardDir = legacyDashboardDir(repoRoot);
 const projectionResponse = require(
   resolve(dashboardDir, "src/data/fixtures/presentation-projection.example.json"),
 );

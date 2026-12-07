@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Literal, TypedDict
 
+from loopx.control_plane.runtime.node_probe import resolve_node_executable
 from loopx.extensions.process_runtime import prepare_owned_process_cleanup
 
 InterfaceStatus = Literal["advertised", "not_advertised", "unverified"]
@@ -173,9 +174,9 @@ def _inspect_cli(path: Path | None, *, discovery: str) -> dict[str, Any]:
         observation.update(status="invalid", next_action="This is a Desktop installation. Use --zcode-desktop; the GUI executable is never used for CLI probes.")
         return observation
     is_js = path.suffix.lower() in {".js", ".cjs", ".mjs"}
-    node = shutil.which("node") if is_js else None
+    node = resolve_node_executable() if is_js else None
     if is_js and node is None:
-        observation.update(status="probe_failed", next_action="Make node available on PATH to inspect this JS bundle.")
+        observation.update(status="probe_failed", next_action="Configure LOOPX_NODE_BIN or install Node on PATH to inspect this JS bundle.")
         return observation
     command = [node, str(path)] if node else [str(path)]
     version = _run_probe([*command, "--version"])

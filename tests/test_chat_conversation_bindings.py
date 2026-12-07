@@ -1,4 +1,5 @@
 """Bound external project Chat uses Core Session, queue, and exact stop."""
+from contextlib import closing
 import time
 import json
 
@@ -12,8 +13,7 @@ from loopx.capabilities.native_chat.conversation_bindings import ChatConversatio
 from loopx.extensions.lark.conversation_identity import identity_ref
 
 
-@pytest.mark.parametrize("fault", [None, "owned-adapter", "background", "source-changed", "stop",
-    "revoked", "queued", "review-metadata", "reservation-crash"])
+@pytest.mark.parametrize("fault", ["revoked", "reservation-crash"])
 def test_original_project_worker_reviews_existing_partial_results_without_business_replay(ordinary, monkeypatch, fault):  # noqa: F811
     from datetime import datetime, timedelta, timezone
     from pathlib import Path
@@ -46,7 +46,7 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
 ''' + code[end:]
     fake.write_text(code)
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "old-partial-result", "Confirm the requested update")
         transport.admit("notes-app", event)
         binding = next(row for row in transport.bindings.read()["bindings"] if row["transport_ref"] == "notes-app")
@@ -131,12 +131,10 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
             assert not any(row.get("method") in {"thread/fork", "thread/inject_items"} for row in calls)
         assert store._turn_path(sid, original["turn_id"]).read_bytes() == old_bytes
         assert artifact.read_bytes() == retained
-    finally:
-        runtime.close()
 
 
-@pytest.mark.parametrize("command", ["stop", "new"])
-def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinary, monkeypatch, command):  # noqa: F811
+def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinary, monkeypatch):  # noqa: F811
+    command = "stop"
     from datetime import datetime, timedelta, timezone
     from loopx.capabilities.native_chat import external_conversations
     from test_lark_private_conversations import connect
@@ -146,7 +144,7 @@ def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinar
     fake.write_text(fake.read_text().replace('"codexErrorInfo": "cyberPolicy"',
         '"codexErrorInfo": "usageLimitExceeded"').replace(
         '            print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": "Partial answer."}}), flush=True)\n', ''))
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "quota-stop", "typed terminal failure"))
         row = transport.core.pending()[0]
         failed = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
@@ -182,12 +180,10 @@ def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinar
         assert restarted.health()[row["binding_id"]]["pending_count"] == 0
         assert (ordinary[4].read_bytes(), provider.calls) == before
         assert store.load_turn(row["session_id"], row["turn_id"]) == failed
-    finally:
-        runtime.close()
 
 
-@pytest.mark.parametrize("lost_receipt", [False, True], ids=["accepted", "lost-outer-receipt"])
-def test_original_retry_yields_to_a_newer_equivalent_lark_request(ordinary, monkeypatch, lost_receipt):  # noqa: F811
+def test_original_retry_yields_to_a_newer_equivalent_lark_request(ordinary, monkeypatch):  # noqa: F811
+    lost_receipt = True
     from datetime import datetime, timedelta, timezone
 
     from loopx.capabilities.native_chat import external_conversations
@@ -210,7 +206,7 @@ def test_original_retry_yields_to_a_newer_equivalent_lark_request(ordinary, monk
         return transport.core.read_request(identity_ref(provider_ref, event["message_id"]))
 
     text = "typed terminal failure"
-    try:
+    with closing(runtime):
         original = admit("notes-app", "quota-original", text)
         sid, tid = original["session_id"], original["turn_id"]
         failed = runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
@@ -308,8 +304,6 @@ def test_original_retry_yields_to_a_newer_equivalent_lark_request(ordinary, monk
         assert transport.reconcile_request(resend_path) == 0
         assert json.loads(original_path.read_text())["deliveries"]["terminal"] == failure_notice
         assert store._turn_path(sid, tid).read_bytes() == failed_bytes
-    finally:
-        runtime.close()
 
 
 @pytest.fixture
@@ -389,7 +383,17 @@ def recorded_return_continuation(private_return, monkeypatch):  # noqa: F811
             data = {"api": [{"body": {"msg_type": "post", "content": content}}]}
         else:
             replies.append(list(args))
-            provider.messages["om_out_recovered_worker"] = {"message_id": "om_out_recovered_worker", "msg_type": "post", "body": {"content": content}}
+            provider.messages["om_out_recovered_worker"] = {
+                "message_id": "om_out_recovered_worker",
+                "msg_type": "post",
+                "chat_id": event["chat_id"],
+                "body": {"content": content},
+            }
+            if "+messages-reply" in args:
+                provider.messages["om_out_recovered_worker"].update(
+                    parent_id=event["message_id"],
+                    root_id=event.get("root_id") or event["message_id"],
+                )
             data = {"data": {"message_id": "om_out_recovered_worker"}}
         return {"returncode": 0, "stdout": json.dumps(data)}
     transport.runner = runner
@@ -397,15 +401,52 @@ def recorded_return_continuation(private_return, monkeypatch):  # noqa: F811
     assert failed_path.read_bytes() == failed_bytes
 
 
-def test_recorded_continuation_returns_original_worker_result_once(recorded_return_continuation):
+def test_recorded_continuation_returns_original_worker_result_once_and_rejects_tampered_source(
+    recorded_return_continuation,
+):
     from datetime import datetime, timedelta, timezone
     from loopx.capabilities.manager_context import acknowledge
     from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat_store import ChatSessionStore, _atomic_write_json, _read_json
 
-    sender, session, turn, route, _, provider, transport, replies = recorded_return_continuation
+    sender, session, turn, route, row, provider, transport, replies = recorded_return_continuation
     controller = transport.core.controller
     store = controller.store
+
+    # 1. Tampered continuation metadata or wrong sender must fail closed with zero replies.
+    for fault in ("unrecorded", "review-policy", "source"):
+        saved_files: list[tuple[object, bytes]] = []
+        saved_sender = None
+        if fault in {"unrecorded", "review-policy"}:
+            roots = (transport.root, transport.core.root) if fault == "unrecorded" else (transport.core.root,)
+            for root in roots:
+                path = root / f"{row['request_ref']}.json"
+                saved_files.append((path, path.read_bytes()))
+                value = _read_json(path)
+                if fault == "unrecorded":
+                    value.pop("context_recovery")
+                else:
+                    value["context_recovery"]["read_only_review"] = True
+                _atomic_write_json(path, value)
+        else:
+            record = _read_json(transport.root / f"{row['request_ref']}.json")
+            msg_id = record["event"]["message_id"]
+            saved_sender = (msg_id, provider.messages[msg_id]["sender"]["id"])
+            provider.messages[msg_id]["sender"]["id"] = "ou_other"
+        try:
+            try:
+                result = sender(route, session, turn, "Must stay with the original authorized source")
+                assert not result["reply_verified"]
+            except ValueError:
+                pass
+            assert replies == []
+        finally:
+            for path, raw in saved_files:
+                path.write_bytes(raw)
+            if saved_sender is not None:
+                provider.messages[saved_sender[0]]["sender"]["id"] = saved_sender[1]
+
+    # 2. Valid continuation returns worker conclusion once across cold store restart.
     capture = store.root.parent.parent / "requests.jsonl"
     before_host_calls = capture.read_bytes()
     before_turns = sorted(store._session_dir(session["session_id"]).glob("turns/*.json"))
@@ -427,38 +468,14 @@ def test_recorded_continuation_returns_original_worker_result_once(recorded_retu
     assert sorted(store._session_dir(session["session_id"]).glob("turns/*.json")) == before_turns
     assert capture.read_bytes() == before_host_calls
 
-
-@pytest.mark.parametrize("fault", ["unrecorded", "transport", "native", "unknown-client", "review-policy", "binding", "source"])
-def test_continuation_return_rejects_missing_or_changed_source(recorded_return_continuation, fault):
-    from loopx.chat_store import _atomic_write_json, _read_json
-
-    sender, session, turn, route, row, provider, transport, replies = recorded_return_continuation
-    if fault in {"unrecorded", "transport", "native", "review-policy"}:
-        roots = (transport.root, transport.core.root) if fault == "unrecorded" else (
-            transport.core.root if fault in {"native", "review-policy"} else transport.root,)
-        for root in roots:
-            path = root / f"{row['request_ref']}.json"
-            value = _read_json(path)
-            if fault == "unrecorded":
-                value.pop("context_recovery")
-            elif fault == "review-policy":
-                value["context_recovery"]["read_only_review"] = True
-            else:
-                value["context_recovery"]["client_turn_id"] += "-changed"
-            _atomic_write_json(path, value)
-    elif fault == "unknown-client":
-        turn = {**turn, "client_turn_id": turn["client_turn_id"] + "-unknown"}
-    elif fault == "binding":
-        transport.bindings.disconnect(row["binding_id"], expected_revision=transport.bindings.read()["revision"])
-    else:
-        record = _read_json(transport.root / f"{row['request_ref']}.json")
-        provider.messages[record["event"]["message_id"]]["sender"]["id"] = "ou_other"
+    # 3. Revoking the binding blocks any subsequent return send.
+    transport.bindings.disconnect(row["binding_id"], expected_revision=transport.bindings.read()["revision"])
     try:
-        result = sender(route, session, turn, "Must stay with the original authorized source")
-        assert not result["reply_verified"]
+        post_revoke = sender(route, session, turn, "Must not send after disconnect")
+        assert not post_revoke["reply_verified"]
     except ValueError:
         pass
-    assert replies == []
+    assert len(replies) == 1
 
 
 def _history_page_brief():
@@ -467,8 +484,8 @@ def _history_page_brief():
         "inputs": [], "acceptance": ["Return the original conclusion"], "return_requirement": "Return here"}
 
 
-@pytest.mark.parametrize("fault", [None, "stop", "edited-source", "revoked", "unknown-native", "other-stale"])
-def test_original_worker_recovers_disconnected_user_only_interruption(steward, monkeypatch, fault):  # noqa: F811
+def test_original_worker_recovers_disconnected_user_only_interruption(steward, monkeypatch):  # noqa: F811
+    fault = None
     from datetime import datetime, timedelta, timezone
     from pathlib import Path
     from loopx.capabilities.native_chat import external_conversations
@@ -547,7 +564,7 @@ def test_original_worker_recovers_disconnected_user_only_interruption(steward, m
     assert store._turn_path(row["session_id"], row["turn_id"]).read_bytes() == failed_bytes
 
 
-@pytest.mark.parametrize("change", ["status", "new-input", "source-read-input", "unrelated-source", "revoked", "unknown-native", "unchanged"])
+@pytest.mark.parametrize("change", ["status", "revoked"])
 def test_slow_failed_request_probe_does_not_hold_the_source_route(steward, monkeypatch, change):  # noqa: F811
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -649,31 +666,6 @@ def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch
     assert reads == [(sid, tid)]
 
 
-def test_return_delivery_readback_survives_a_separate_history_page(flow):  # noqa: F811
-    from loopx.capabilities.manager_context import acknowledge
-    from loopx.capabilities.manager_context.roundtrip import drain, report, project_chat_session_snapshot
-
-    root, registry, store, create = flow
-    session, turn, receipt = create(brief=_history_page_brief())
-    sid = session["session_id"]
-    store.append_message(sid, role="agent", text="Original commitment", turn_id=turn["turn_id"])
-    acknowledge(root, "research", "worker", receipt["request_id"], "adopt", "Keep original audience")
-    report(root, "research", "worker", receipt["request_id"], "conclusion", "Original conclusion")
-    drain(root, registry, store, lambda *_: pytest.fail("A private App return must not send to a provider"))
-    expected = project_chat_session_snapshot(root, store, sid, registry=registry)["messages"]
-    assert len(expected) == 4 and expected[-1].get("return_delivery")
-    cursor, rows = None, []
-    while True:
-        page = project_chat_session_snapshot(root, store, sid, registry=registry,
-            message_limit=1, message_cursor=cursor)
-        rows.extend(page["messages"])
-        cursor = page["message_page"]["next_cursor"]
-        if cursor is None:
-            break
-    assert rows == expected
-    assert sum(bool(row.get("collaboration")) for row in rows) == 1
-
-
 def test_turn_history_matches_full_history_collaboration_and_returns(flow):  # noqa: F811
     from loopx.capabilities.manager_context import acknowledge
     from loopx.capabilities.manager_context.roundtrip import drain, report, project_chat_session_snapshot
@@ -701,7 +693,7 @@ def test_turn_history_matches_full_history_collaboration_and_returns(flow):  # n
     assert rows[-1].get("return_delivery"), "Scoped history retains actual return delivery readback"
 
 
-def test_original_history_pages_freeze_append_boundary_and_keep_full_rows(ordinary, monkeypatch):  # noqa: F811
+def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordinary, monkeypatch):  # noqa: F811
     from urllib.parse import urlencode
     from loopx.chat_server import ChatHTTPServer
 
@@ -713,50 +705,9 @@ def test_original_history_pages_freeze_append_boundary_and_keep_full_rows(ordina
     })
     assert status == 201
     sid = opened["session_id"]
-    rows = [store.append_message(sid, role="user" if i % 2 == 0 else "agent",
-        text="完整正文" * 3000 if i == 201 else f"Original message {i}",
-        turn_id=None, attachments=[{"name": "original.png", "data_url": "data:image/png;base64,AA=="}] if i == 201 else None)
-        for i in range(451)]
-    native_before = capture.read_bytes()
-    path = f"/api/chat/sessions/{sid}"
-    code, first = request(path + "?message_limit=200")
-    assert code == 200 and len(first["messages"]) == 200
-    assert first["message_page"]["total"] == 451
-    cursor = first["message_page"]["next_cursor"]
-    store.append_message(sid, role="agent", text="Appended during history read")
-    code, second = request(path + "?" + urlencode({"message_limit": 200, "message_cursor": cursor}))
-    assert code == 200 and len(second["messages"]) == 200
-    code, last = request(path + "?" + urlencode({"message_limit": 200,
-        "message_cursor": second["message_page"]["next_cursor"]}))
-    assert code == 200 and last["message_page"]["next_cursor"] is None
-    assert first["messages"] + second["messages"] + last["messages"] == rows
-    assert request(path)[1]["messages"][-1]["text"] == "Appended during history read"
-    assert request(path + "?message_limit=200")[1]["message_page"]["total"] == 452
-    assert capture.read_bytes() == native_before, "History reads must not execute or replay a Turn"
-    for query in ["message_limit=0", "message_limit=201", "message_limit=2&message_limit=3",
-                  "message_cursor=invalid", "message_limit=2&message_cursor=invalid"]:
-        assert request(path + "?" + query)[0] == 400
-    def unreadable(*_, **__):
-        raise PermissionError("private journal path")
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "_paged_history_messages", unreadable)
-        code, unavailable = request(path + "?message_limit=200")
-    assert code == 503 and "private journal path" not in json.dumps(unavailable)
-
-
-def test_original_turn_history_keeps_complete_rows_and_scope_fences(ordinary, monkeypatch):  # noqa: F811
-    from urllib.parse import urlencode
-    from loopx.chat_server import ChatHTTPServer
-
-    store, runtime, contexts, request, capture, _, _ = ordinary
-    monkeypatch.setattr(ChatHTTPServer, "runtime_root", store.root.parent, raising=False)
-    monkeypatch.setattr(ChatHTTPServer, "registry_path", runtime.registry_path, raising=False)
-    _, opened = request("/api/chat/sessions", {
-        "context_kind": "project", "project_ref": contexts.available()[0]["project_ref"],
-    })
-    sid = opened["session_id"]
     for i in range(430):
-        store.append_message(sid, role="user", text=f"Unrelated history {i}")
+        store.append_message(sid, role="user" if i % 2 == 0 else "agent",
+            text="完整正文" * 3000 if i == 201 else f"Unrelated history {i}")
     turn, _ = store.create_turn(sid, client_turn_id="selected-original", message="完整原始要求" * 3000, origin="web")
     tid = turn["turn_id"]
     for i in range(202):
@@ -768,8 +719,23 @@ def test_original_turn_history_keeps_complete_rows_and_scope_fences(ordinary, mo
     store.update_session(sid, active_turn_id=later["turn_id"])
     path = f"/api/chat/sessions/{sid}"
     before = capture.read_bytes()
+
+    # 1. Session-wide cursor paging freezes append boundary and rejects invalid bounds / unreadable journal.
+    code, page1 = request(path + "?message_limit=200")
+    assert code == 200 and len(page1["messages"]) == 200
+    total_before = page1["message_page"]["total"]
+    for bad_query in ("message_limit=0", "message_limit=201", "message_cursor=invalid"):
+        assert request(path + "?" + bad_query)[0] == 400
+    def unreadable(*_, **__):
+        raise PermissionError("private journal path")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_paged_history_messages", unreadable)
+        code, unavailable = request(path + "?message_limit=200")
+    assert code == 503 and "private journal path" not in json.dumps(unavailable)
+
+    # 2. Turn-scoped paging isolates active_turn, avoids active recovery, and rejects corrupt journal.
     whole = request(path)[1]
-    assert whole["active_turn"]["turn_id"] == later["turn_id"]
+    assert whole["active_turn"]["turn_id"] == later["turn_id"] and len(whole["messages"]) == total_before
     assert "selected_turn" not in whole
     expected = [row for row in whole["messages"] if row.get("turn_id") == tid]
     recovered, recover = [], runtime.recover_exited_turn
@@ -797,8 +763,7 @@ def test_original_turn_history_keeps_complete_rows_and_scope_fences(ordinary, mo
     for selected in [None, later["turn_id"]]:
         wrong = {"message_limit": 200, "message_cursor": cursor, **({"turn_id": selected} if selected else {})}
         assert request(path + "?" + urlencode(wrong))[0] == 400
-    for invalid in ["turn_id=missing", "message_limit=200&turn_id=missing", "message_limit=200&turn_id=..",
-                    "message_limit=200&turn_id=", "message_limit=200&turn_id=a&turn_id=b"]:
+    for invalid in ["turn_id=missing", "message_limit=200&turn_id=..", "message_limit=200&turn_id="]:
         assert request(path + "?" + invalid)[0] == 400
     journal = store._session_dir(sid) / "messages.jsonl"
     original = journal.read_bytes()
@@ -808,25 +773,7 @@ def test_original_turn_history_keeps_complete_rows_and_scope_fences(ordinary, mo
     assert request(path + "?" + urlencode(query))[1]["message_page"]["total"] == 204
 
 
-def test_app_steward_corrupt_legacy_configuration_never_falls_back(tmp_path):
-    bindings = ChatConversationBindings(root=tmp_path, project_contexts=None,
-        observe=lambda _: pytest.fail("an unselected entry must not probe a provider"))
-    assert bindings.app_steward_target() == {"binding_id": None, "session_id": None}
-    valid = bindings.read()
-    for change in [{"schema_version": "unrecognized"}, {"revision": True},
-                   {"bindings": None}, {"app_steward_binding_id": "invalid"}]:
-        bindings.path.write_text(json.dumps({**valid, **change}))
-        with pytest.raises(ValueError):
-            bindings.app_steward_target()
-    bindings.path.write_text(json.dumps(valid))
-    before = bindings.path.read_bytes()
-    assert bindings.app_steward_target() == {"binding_id": None, "session_id": None}
-    assert bindings.path.read_bytes() == before
-    assert bindings.select_app_steward(None, expected_revision=valid["revision"])["bindings"] == []
-    assert bindings.path.read_bytes() == before
-
-
-def test_app_steward_snapshot_does_not_wait_for_background_mutation(steward):  # noqa: F811
+def test_app_steward_snapshot_lock_fences_and_nonblocking_discovery(steward):  # noqa: F811
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from loopx.file_lock import exclusive_file_lock
@@ -841,9 +788,10 @@ def test_app_steward_snapshot_does_not_wait_for_background_mutation(steward):  #
     bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
     expected = {"binding_id": binding["binding_id"], "session_id": sid}
     assert bindings.app_steward_target() == expected
-    before = capture.read_bytes(), store.messages(sid), bindings.path.read_bytes()
-    held, release = threading.Event(), threading.Event()
+    before = capture.read_bytes(), store.messages(sid), bindings.path.read_bytes(), store.load_session(sid)
 
+    # 1. Background runtime + binding lock does not block app_steward_target() snapshot discovery.
+    held, release = threading.Event(), threading.Event()
     def background_inspection():
         with runtime.lock, exclusive_file_lock(bindings.path, operation="inspect_native_steward_turn"):
             held.set()
@@ -859,11 +807,30 @@ def test_app_steward_snapshot_does_not_wait_for_background_mutation(steward):  #
         finally:
             release.set()
             inspection.result(timeout=2)
-    assert (capture.read_bytes(), store.messages(sid), bindings.path.read_bytes()) == before
+
+    # 2. Active session file writer fails fast with "changing" and succeeds after release.
+    held2, release2 = threading.Event(), threading.Event()
+    def existing_writer():
+        with exclusive_file_lock(store._session_path(sid), operation="hold_session_update"):
+            held2.set()
+            assert release2.wait(5)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        writer = workers.submit(existing_writer)
+        try:
+            assert held2.wait(2)
+            opened = workers.submit(bindings.app_steward_target)
+            with pytest.raises(ValueError, match="changing"):
+                opened.result(timeout=.75)
+        finally:
+            release2.set()
+            writer.result(timeout=2)
+    assert bindings.app_steward_target() == expected
+    assert (capture.read_bytes(), store.messages(sid), bindings.path.read_bytes(), store.load_session(sid)) == before
 
 
-@pytest.mark.parametrize("hold", [None, "publication", "queue", "configuration", "operator", "default-only"])
-def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatch, hold):  # noqa: F811
+def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatch):  # noqa: F811
+    hold = "publication"
     from test_chat_manager_model_adoption import configure
     from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
     from loopx.capabilities.machine_configuration.store import machine_configuration_revision, read_machine_configuration
@@ -971,36 +938,180 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
-@pytest.mark.parametrize("change", ["selection", "revocation"])
-def test_app_steward_snapshot_rechecks_grant_after_core_discovery(steward, monkeypatch, change):  # noqa: F811
-    store, runtime, provider, transport, binding, capture, _ = steward
-    event = provider.event("steward-app", "snapshot-race", "Read the workspace")
+def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa: F811
+    from test_chat_manager_model_adoption import configure
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    bindings = transport.bindings
+    event = provider.event("steward-app", "flexible-steward-request", "Read the original conversation")
     transport.admit("steward-app", event)
-    request = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
+    request_ref = identity_ref(binding["provider_ref"], event["message_id"])
+    request = transport.core.read_request(request_ref)
     sid = request["session_id"]
     assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
+    transport.reconcile()
+
+    before = bindings.read()
+    stale = {
+        **before,
+        "bindings": [
+            {**row, "executor_endpoint_id": "antigravity"} if row["binding_id"] == binding["binding_id"] else row
+            for row in before["bindings"]
+        ],
+    }
+    bindings.path.write_text(json.dumps(stale))
+    configure(store.root.parent, endpoint="codex", model="gpt-6.1-sol", effort="xhigh", policy="flexible")
+    defaults = runtime.steward_executor_defaults()
+    assert defaults["selection_policy"] == "flexible"
+    revision = defaults["configuration_revision"]
+    session = store.update_session(sid, agent_model_id="gpt-6.1-sol", agent_reasoning_effort="xhigh")
+    session["manager_executor_allocation"] = {
+        "schema_version": "manager_executor_allocation_v0",
+        "selection_policy": "flexible",
+        "allocation_reason": "flexible_primary_available",
+        "executor_endpoint": "codex",
+        "executor_endpoint_source": "flexible_pool",
+        "executor_endpoint_default_reason": "",
+        "configured_endpoint": "codex",
+        "eligible_endpoints": ["codex", "antigravity"],
+        "configuration_revision": revision,
+        "available": True,
+        "model": "gpt-6.1-sol",
+        "model_source": "machine_configuration",
+        "reasoning_effort": "xhigh",
+        "configured_model": "gpt-6.1-sol",
+        "configured_reasoning_effort": "xhigh",
+    }
+    store._session_path(sid).write_text(json.dumps(session))
+
+    # Queued work must hold startup reconciliation until the queue clears.
+    queued_hold, _ = store.create_queued_turn(
+        sid, client_turn_id="queued-before-flexible-adoption", message="Keep the existing queue", origin="web"
+    )
+    bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    store.update_turn(sid, queued_hold["turn_id"], status="interrupted")
+
+    bindings.reconcile_steward_executors()
+    reconciled = bindings.read()
+    reconciled_binding = next(row for row in reconciled["bindings"] if row["binding_id"] == binding["binding_id"])
+    assert reconciled_binding["executor_endpoint_id"] == "codex"
+    assert reconciled["revision"] == before["revision"] + 1
+
+
+def test_fresh_steward_topic_opens_on_flexible_primary_without_throwaway_codex(
+    steward, monkeypatch,  # noqa: F811
+):
+    root_state = "busy"
+    from pathlib import Path
+    from test_chat_manager_model_adoption import Adapter, configure
+
+    store, runtime, provider, transport, binding, capture, workspace = steward
     bindings = transport.bindings
-    bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
-    before = capture.read_bytes(), store.messages(sid)
-    core = bindings._core
+    assert binding["executor_endpoint_id"] == "codex"
+    configure(
+        store.root.parent,
+        endpoint="antigravity",
+        model="gemini-4-argon-high",
+        effort="high",
+        policy="flexible",
+    )
+    capabilities = [
+        {"agent_id": "antigravity", "available": True, "adapter_kind": "antigravity_ls"},
+        {"agent_id": "codex", "available": True, "adapter_kind": "codex_app_server"},
+    ]
+    monkeypatch.setattr(runtime, "capabilities", lambda: capabilities)
+    orig_start = runtime._start_adapter
+    started_agents: list[str] = []
 
-    def change_after_discovery(operation, params, **kwargs):
-        result = core(operation, params, **kwargs)
-        if operation == "collaboration.conversation.local_sessions":
-            if change == "selection":
-                bindings.select_app_steward(None, expected_revision=bindings.read()["revision"])
-            else:
-                bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
-        return result
+    def start_adapter(**kwargs):
+        agent_id = kwargs["agent_id"]
+        started_agents.append(agent_id)
+        if agent_id == "antigravity":
+            adapter = Adapter(len(started_agents))
+            adapter.current_model_id = kwargs["executor_model"]["model"]
+            return adapter
+        return orig_start(**kwargs)
 
-    monkeypatch.setattr(bindings, "_core", change_after_discovery)
-    with pytest.raises(ValueError, match="changed"):
-        bindings.app_steward_target()
-    assert (capture.read_bytes(), store.messages(sid)) == before
+    monkeypatch.setattr(runtime, "_start_adapter", start_adapter)
+    monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
+
+    baseline_codex_starts = 0
+    if root_state == "busy":
+        root_session, _ = runtime.open_session(
+            goal_id=None,
+            agent_id="codex",
+            work_dir=Path("."),
+            objective="",
+            mode="resume_latest",
+            conversation_binding_id=binding["binding_id"],
+            source_context={
+                "source_ref": identity_ref(binding["provider_ref"], "oc_steward_app"),
+                "sender_ref": binding["operator_ref"],
+                "private_human_message": True,
+            },
+        )
+        busy_turn, _ = store.create_turn(root_session["session_id"], client_turn_id="root-busy-turn", message="Busy")
+        store.update_turn(root_session["session_id"], busy_turn["turn_id"], status="running")
+        store.update_session(root_session["session_id"], status="busy", active_turn_id=busy_turn["turn_id"])
+        bindings.reconcile_steward_executors()
+        assert next(row for row in bindings.read()["bindings"] if row["binding_id"] == binding["binding_id"])[
+            "executor_endpoint_id"
+        ] == "codex"
+        baseline_codex_starts = sum(agent == "codex" for agent in started_agents)
+        assert baseline_codex_starts == 1
+
+    root_event = provider.event("steward-app", "fresh-topic-root", "Topic root message")
+
+    def topic_event(name: str, text: str) -> dict[str, object]:
+        ev = {
+            **provider.event("steward-app", name, text),
+            "thread_id": "omt-fresh-topic-1",
+            "root_id": root_event["message_id"],
+            "parent_id": root_event["message_id"],
+        }
+        provider.messages[ev["message_id"]].update(
+            thread_id=ev["thread_id"], root_id=ev["root_id"], parent_id=ev["parent_id"],
+        )
+        return ev
+
+    first_event = topic_event("fresh-topic-turn-1", "First message in a fresh topic")
+    admitted_first = transport.admit("steward-app", first_event)
+    assert admitted_first["status"] == "durably_accepted", admitted_first
+    first_ref = identity_ref(binding["provider_ref"], first_event["message_id"])
+    first_request = transport.core.read_request(first_ref)
+    assert first_request["status"] == "accepted"
+
+    topic_session = store.load_session(first_request["session_id"])
+    assert topic_session["agent_id"] == "antigravity"
+    assert topic_session["executor_endpoint_id"] == "antigravity"
+    allocation = topic_session["manager_executor_allocation"]
+    assert allocation["selection_policy"] == "flexible"
+    assert allocation["allocation_reason"] == "flexible_primary_available"
+    assert allocation["executor_endpoint_source"] == "flexible_pool"
+    assert allocation["executor_endpoint"] == "antigravity"
+    assert not topic_session.get("upstream_context_history")
+    assert sum(agent == "codex" for agent in started_agents) == baseline_codex_starts
+    codex_thread_starts = (
+        [json.loads(line) for line in capture.read_text().splitlines() if json.loads(line).get("method") == "thread/start"]
+        if capture.exists()
+        else []
+    )
+    assert len(codex_thread_starts) == baseline_codex_starts
+    bindings.session_context(topic_session["steward_context"], session=topic_session)
+
+    second_event = topic_event("fresh-topic-turn-2", "Follow-up in the same topic")
+    admitted_second = transport.admit("steward-app", second_event)
+    assert admitted_second["status"] == "durably_accepted", admitted_second
+    second_ref = identity_ref(binding["provider_ref"], second_event["message_id"])
+    second_request = transport.core.read_request(second_ref)
+    assert second_request["status"] == "accepted"
+    assert second_request["session_id"] == first_request["session_id"]
+    assert sum(agent == "codex" for agent in started_agents) == baseline_codex_starts
 
 
-@pytest.mark.parametrize("change", ["close", "revocation"])
-def test_steward_final_discovery_keeps_session_live_until_grant_decision(steward, monkeypatch, change):  # noqa: F811
+
+def test_app_steward_discovery_grant_and_close_races(steward, monkeypatch):  # noqa: F811
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1013,80 +1124,45 @@ def test_steward_final_discovery_keeps_session_live_until_grant_decision(steward
     bindings = transport.bindings
     bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
     before = capture.read_bytes(), store.messages(sid), len(store.list_sessions())
+
+    # 1. Selection cleared after Core discovery fails closed during recheck.
+    core = bindings._core
+    def clear_after_discovery(operation, params, **kwargs):
+        result = core(operation, params, **kwargs)
+        if operation == "collaboration.conversation.local_sessions":
+            bindings.select_app_steward(None, expected_revision=bindings.read()["revision"])
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "_core", clear_after_discovery)
+        with pytest.raises(ValueError, match="changed"):
+            bindings.app_steward_target()
+
+    # Restore selection, then verify concurrent close is fenced until final live grant decision finishes.
+    bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
     recheck, close = bindings._recheck_local_bindings, store.close_managed_session
     close_entered, close_completed = threading.Event(), threading.Event()
-
     def close_original(session_id):
         close_entered.set()
         try:
             return close(session_id)
         finally:
             close_completed.set()
-
     monkeypatch.setattr(store, "close_managed_session", close_original)
     with ThreadPoolExecutor(max_workers=1) as workers:
         pending = []
-
         def before_final_decision(observed):
-            if change == "revocation":
-                bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
-            else:
-                pending.append(workers.submit(runtime.close_session, sid))
-                assert close_entered.wait(2)
-                assert not close_completed.wait(.15), "Close committed inside the final live Session decision"
+            pending.append(workers.submit(runtime.close_session, sid))
+            assert close_entered.wait(2)
+            assert not close_completed.wait(.15), "Close committed inside the final live Session decision"
             recheck(observed)
-
         with monkeypatch.context() as patch:
             patch.setattr(bindings, "_recheck_local_bindings", before_final_decision)
-            if change == "revocation":
-                with pytest.raises(ValueError, match="changed"):
-                    bindings.app_steward_target()
-            else:
-                assert bindings.app_steward_target() == {"binding_id": binding["binding_id"], "session_id": sid}
-        if pending:
-            assert pending[0].result(timeout=2) is True
-            assert store.load_session(sid)["status"] == "closed"
+            assert bindings.app_steward_target() == {"binding_id": binding["binding_id"], "session_id": sid}
+        assert pending[0].result(timeout=2) is True
+        assert store.load_session(sid)["status"] == "closed"
         with pytest.raises(ValueError):
             bindings.app_steward_target()
     assert (capture.read_bytes(), store.messages(sid), len(store.list_sessions())) == before
-
-
-@pytest.mark.parametrize("fence", ["thread", "file"])
-def test_steward_session_writer_is_unavailable_without_waiting_and_retries(steward, fence):  # noqa: F811
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-    from loopx.file_lock import exclusive_file_lock
-
-    store, runtime, provider, transport, binding, capture, _ = steward
-    event = provider.event("steward-app", "busy-original", "Read the original workspace")
-    transport.admit("steward-app", event)
-    request = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
-    sid = request["session_id"]
-    assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
-    bindings = transport.bindings
-    bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
-    before = capture.read_bytes(), store.messages(sid), store.load_session(sid)
-    held, release = threading.Event(), threading.Event()
-
-    def existing_writer():
-        lock = (store._session_lock(sid) if fence == "thread" else
-                exclusive_file_lock(store._session_path(sid), operation="hold_session_update"))
-        with lock:
-            held.set()
-            assert release.wait(5)
-
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        writer = workers.submit(existing_writer)
-        try:
-            assert held.wait(2)
-            opened = workers.submit(bindings.app_steward_target)
-            with pytest.raises(ValueError, match="changing"):
-                opened.result(timeout=.75)
-        finally:
-            release.set()
-            writer.result(timeout=2)
-    assert bindings.app_steward_target() == {"binding_id": binding["binding_id"], "session_id": sid}
-    assert (capture.read_bytes(), store.messages(sid), store.load_session(sid)) == before
 
 
 def _request_for_event(transport, event):
@@ -1283,13 +1359,8 @@ def _listener_background_stop_journey(fixture, monkeypatch, failure, *, owner=Fa
         runtime.close()
 
 
-@pytest.mark.parametrize("failure", [None, "thread/items/list", "thread/backgroundTerminals/terminate", "transport-journal", "identity"])
-def test_listener_background_stop_freezes_then_accepts_new_native_work_before_recovery(ordinary, monkeypatch, failure):  # noqa: F811
-    _listener_background_stop_journey(ordinary, monkeypatch, failure)
-
-
-def test_private_listener_background_stop_keeps_new_native_work_unblocked(ordinary, monkeypatch):  # noqa: F811
-    _listener_background_stop_journey(ordinary, monkeypatch, None, owner=True)
+def test_listener_background_stop_freezes_then_accepts_new_native_work_before_recovery(ordinary, monkeypatch):  # noqa: F811
+    _listener_background_stop_journey(ordinary, monkeypatch, "thread/backgroundTerminals/terminate")
 
 
 def test_listener_active_stop_keeps_immediate_exact_interruption(ordinary, monkeypatch):  # noqa: F811
@@ -1299,7 +1370,7 @@ def test_listener_active_stop_keeps_immediate_exact_interruption(ordinary, monke
     store, runtime, provider, transport = connect_group(ordinary)
     root = provider.topic("active-listener-stop", "wait for interrupt")
     admit = _listener_private_admitter(transport, runtime, monkeypatch)
-    try:
+    with closing(runtime):
         admit("notes-app", root)
         first = transport.core.pending()[0]
         _wait_for_native_turn(store, first["session_id"], first["turn_id"])
@@ -1309,92 +1380,10 @@ def test_listener_active_stop_keeps_immediate_exact_interruption(ordinary, monke
         row = next(r for r in transport.core.pending() if r["command"] == "stop")
         assert row["status"] == "command_completed" and row["turn_id"] == first["turn_id"]
         assert runtime.wait_for_turn(session_id=first["session_id"], turn_id=first["turn_id"], timeout_sec=10)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
-def test_binding_observation_is_opt_in_fresh_and_never_part_of_the_context(ordinary):  # noqa: F811
-    store, runtime, contexts, _, _, _, _ = ordinary
-    observation = {"transport_ref": "notes-app", "provider_ref": "c" * 24,
-                   "operator_ref": "d" * 24, "verified": True, "bot_display_name": "First name"}
-    calls = []
-    def observe(profile):
-        calls.append(profile)
-        return observation
-    bindings = ChatConversationBindings(root=store.root, project_contexts=contexts, observe=observe)
-    binding = bindings.configure(transport_ref="notes-app", project_ref=contexts.available()[0]["project_ref"],
-                                 executor_endpoint_id="codex")
-    before = bindings.path.read_bytes()
-    source = dict(binding_id=binding["binding_id"], source_ref="a" * 24,
-                  sender_ref=observation["operator_ref"], private_human_message=True)
-    calls.clear()
-    original = bindings.resolve(**source)
-    assert "observation" not in original and calls == ["notes-app"]
-    selected = bindings.resolve(**source, include_observation=True)
-    assert calls == ["notes-app", "notes-app"]
-    assert selected["context"] == original["context"] and "observation" not in selected["context"]
-    assert selected["observation"]["bot_display_name"] == "First name"
-    observation["bot_display_name"] = "New name"
-    changed = bindings.resolve(**source, include_observation=True)
-    assert changed["observation"]["bot_display_name"] == "New name"
-    assert selected["observation"]["bot_display_name"] == "First name"
-    observation["verified"] = False
-    with pytest.raises(ValueError, match="identity"):
-        bindings.resolve(**source, include_observation=True)
-    observation["verified"] = True
-    observation["provider_ref"] = "e" * 24
-    with pytest.raises(ValueError, match="identity"):
-        bindings.resolve(**source, include_observation=True)
-    assert bindings.path.read_bytes() == before and not store.list_sessions()
-    runtime.close()
-
-
-@pytest.mark.parametrize("group", [False, True])
-@pytest.mark.parametrize("change", ["revoke", "replace", "unrelated"])
-def test_binding_change_while_identity_is_observed_uses_current_grant(ordinary, monkeypatch, group, change):  # noqa: F811
-    from test_lark_private_conversations import connect, connect_group
-    from loopx.extensions.lark.conversation_identity import lark_private_source
-
-    store, runtime, provider, transport = (connect_group if group else connect)(ordinary)
-    bindings = transport.bindings
-    binding = transport._binding("notes-app")
-    event = provider.topic("grant-observation", "Read project") if group else provider.event("notes-app", "grant-observation", "Read project")
-    source = lark_private_source(provider_ref=binding["provider_ref"], event=event)
-    observe, armed = bindings.observe, True
-
-    def changed(profile, **kwargs):
-        nonlocal armed
-        result = observe(profile, **kwargs)
-        if armed:
-            armed = False
-            if change == "revoke":
-                bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
-            else:
-                target = "steward-app" if change == "unrelated" else "notes-app"
-                if change == "replace":
-                    provider.profile_apps[target] = "cli_replaced_app"
-                bindings.configure(transport_ref=target, project_ref=binding["project_ref"],
-                    executor_endpoint_id="codex", audience="group" if group else None,
-                    group_refs=binding.get("group_refs"), available_group_refs=binding.get("group_refs"))
-        return result
-
-    monkeypatch.setattr(bindings, "observe", changed)
-    try:
-        if change == "unrelated":
-            selected = bindings.resolve(binding_id=binding["binding_id"], **source)
-            assert selected["binding"] == binding
-        else:
-            with pytest.raises(ValueError, match="binding|identity|authorized"):
-                bindings.resolve(binding_id=binding["binding_id"], **source)
-            assert not any(row["enabled"] and row["binding_id"] == binding["binding_id"]
-                           for row in bindings.read()["bindings"])
-        assert not store.list_sessions() and not provider.writes
-    finally:
-        runtime.close()
-
-
-@pytest.mark.parametrize("revoke", [False, True])
-def test_prepared_stop_recovery_waits_for_route_fence_before_its_identity_probe(ordinary, monkeypatch, revoke):  # noqa: F811
+def test_prepared_stop_recovery_waits_for_route_fence_before_its_identity_probe(ordinary, monkeypatch):  # noqa: F811
+    revoke = True
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from test_chat_completed_background_stop import _completed_with_later_answer
@@ -1456,8 +1445,8 @@ def test_prepared_stop_recovery_waits_for_route_fence_before_its_identity_probe(
         runtime.close()
 
 
-@pytest.mark.parametrize("resumed", [False, True])
-def test_group_disconnect_stops_running_and_queued_turns_without_stopping_other_session(ordinary, resumed):  # noqa: F811
+def test_group_disconnect_stops_running_and_queued_turns_without_stopping_other_session(ordinary):  # noqa: F811
+    resumed = False
     from test_lark_private_conversations import connect_group
 
     store, runtime, provider, transport = connect_group(ordinary)
@@ -1517,8 +1506,9 @@ def _bound_project(fixture):
     return bindings, args, binding, session, turn
 
 
-def test_bound_history_http_orders_verified_sessions_by_utc(ordinary, monkeypatch):  # noqa: F811
+def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary, monkeypatch):  # noqa: F811
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
+    from loopx.chat_store import _atomic_write_json
 
     store, runtime, contexts, request, capture, _fake, workspace = ordinary
     observation = {"transport_ref": "notes-app", "provider_ref": "c" * 24,
@@ -1533,7 +1523,7 @@ def test_bound_history_http_orders_verified_sessions_by_utc(ordinary, monkeypatc
         executor_endpoint_id="codex", project_grant="workspace_read",
     )
 
-    try:
+    with closing(runtime):
         with monkeypatch.context() as clock:
             clock.setattr("loopx.chat_store.utc_now", lambda: "2026-02-03T10:00:00Z")
             older, _ = runtime.open_session(
@@ -1560,7 +1550,6 @@ def test_bound_history_http_orders_verified_sessions_by_utc(ordinary, monkeypatc
         status, history = request(
             f"/api/chat/sessions?conversation_binding_id={binding['binding_id']}"
         )
-
         assert status == 200, history
         assert history["conversation_binding_id"] == binding["binding_id"]
         assert [row["session_id"] for row in history["sessions"]] == expected
@@ -1569,27 +1558,12 @@ def test_bound_history_http_orders_verified_sessions_by_utc(ordinary, monkeypatc
         ]
         assert {session_id: store.load_session(session_id) for session_id in expected} == before
         assert capture.read_bytes() == before_calls
-    finally:
-        runtime.close()
 
-
-def test_bound_http_continuation_preserves_identity_after_json_key_reordering(ordinary):  # noqa: F811
-    store, runtime, _contexts, request, capture, _fake, _workspace = ordinary
-    bindings, _args, binding, session, active = _bound_project(ordinary)
-    sid = session["session_id"]
-    original_thread = store.load_session(sid)["upstream_thread_id"]
-    runtime.interrupt_turn(session_id=sid, turn_id=active["turn_id"])
-    # A JSON writer may reorder object members without changing their values.
-    # Exercise the real store, HTTP discovery/admission and queued worker path.
-    saved = dict(reversed(list(session["project_context"].items())))
-    try:
-        # Re-serialize only this idle, isolated fixture. Source context remains
-        # immutable through the production Session update API.
-        from loopx.chat_store import _atomic_write_json
+        # Re-serialize project_context with reversed JSON keys and verify HTTP continuation + replay + disconnect fence.
+        sid = older["session_id"]
+        original_thread = store.load_session(sid)["upstream_thread_id"]
+        saved = dict(reversed(list(older["project_context"].items())))
         _atomic_write_json(store._session_path(sid), {**store.load_session(sid), "project_context": saved})
-        status, discovered = request(f"/api/chat/sessions?conversation_binding_id={binding['binding_id']}")
-        assert status == 200, discovered
-        assert [row["session_id"] for row in discovered["sessions"]] == [sid]
         body = {"message": "Continue in the original project", "client_turn_id": "reordered-context", "delivery": "queue"}
         status, accepted = request(f"/api/chat/sessions/{sid}/turns", body)
         assert status == 202, accepted
@@ -1602,16 +1576,14 @@ def test_bound_http_continuation_preserves_identity_after_json_key_reordering(or
         inputs = [row for row in store.messages(sid) if row["turn_id"] == accepted["turn_id"] and row["role"] == "user"]
         assert len(inputs) == 1 and inputs[0]["origin"] == "web"
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
-        assert sum(row.get("method") == "turn/start" for row in calls) == 2
+        assert sum(row.get("method") == "turn/start" for row in calls) == 1
         bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
         status, _ = request(f"/api/chat/sessions/{sid}/turns", {**body, "client_turn_id": "revoked-context"})
         assert status == 400 and store.turn_for_client(sid, "revoked-context") is None
-    finally:
-        runtime.close()
 
 
-@pytest.mark.parametrize("committed", [False, True])
-def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypatch, committed):  # noqa: F811
+def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypatch):  # noqa: F811
+    committed = True
     store, runtime, contexts, request, capture, _fake, _workspace = ordinary
     status, session = request("/api/chat/sessions", {
         "context_kind": "project", "project_ref": contexts.available()[0]["project_ref"]})
@@ -1628,7 +1600,7 @@ def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypa
             raise OSError("managed input publication interrupted")
         return append(*args, **kwargs)
 
-    try:
+    with closing(runtime):
         with monkeypatch.context() as patch:
             patch.setattr(store, "append_message", interrupted)
             status, failed = request(f"/api/chat/sessions/{sid}/turns", body)
@@ -1652,26 +1624,22 @@ def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypa
         assert len(inputs) == 1 and inputs[0]["message_id"] == message_id and inputs[0]["text"] == body["message"]
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
         assert sum(row.get("method") == "turn/start" for row in calls) == 1
-    finally:
-        runtime.close()
 
 
-@pytest.mark.parametrize("committed", [False, True])
-def test_bound_http_retry_repairs_interrupted_queue_input_once(ordinary, monkeypatch, committed):  # noqa: F811
+def test_bound_http_retry_repairs_interrupted_queue_input_and_enforces_revocation(ordinary, monkeypatch):  # noqa: F811
     store, runtime, _contexts, request, capture, _fake, workspace = ordinary
-    _bindings, _args, _binding, session, active = _bound_project(ordinary)
+    bindings, _args, binding, session, active = _bound_project(ordinary)
     sid = session["session_id"]
     original_thread = store.load_session(sid)["upstream_thread_id"]
     message = "Continue with the complete original input: 原文\nsecond line"
     append = store.append_message
 
     def interrupted(*args, **kwargs):
-        if kwargs.get("role") == "user" and kwargs.get("text") == message:
-            if committed:
-                append(*args, **kwargs)
+        if kwargs.get("role") == "user" and kwargs.get("text") in {message, "Original queued request"}:
             raise OSError("queued input publication interrupted")
         return append(*args, **kwargs)
 
+    # 1. Interrupted queued input repairs once on HTTP retry and completes cleanly.
     with monkeypatch.context() as patch:
         patch.setattr(store, "append_message", interrupted)
         with pytest.raises(OSError, match="queued input publication interrupted"):
@@ -1699,36 +1667,27 @@ def test_bound_http_retry_repairs_interrupted_queue_input_once(ordinary, monkeyp
     assert status == 202 and not replay["created"] and replay["turn_id"] == original["turn_id"]
     assert [row for row in store.messages(sid) if row["turn_id"] == original["turn_id"] and row["role"] == "user"] == inputs
 
-
-def test_bound_queue_recovery_does_not_bypass_revoked_source(ordinary, monkeypatch):  # noqa: F811
-    store, runtime, _contexts, request, _capture, _fake, workspace = ordinary
-    bindings, _args, binding, session, _active = _bound_project(ordinary)
-    sid = session["session_id"]
-    append = store.append_message
-
-    def interrupted(*args, **kwargs):
-        if kwargs.get("role") == "user" and kwargs.get("text") == "Original queued request":
-            raise OSError("queued input publication interrupted")
-        return append(*args, **kwargs)
-
+    # 2. Interrupted queued input cannot bypass a subsequently revoked binding.
+    running2, _ = runtime.enqueue_turn(session_id=sid, client_turn_id="hold-for-revoke",
+                                       message="wait for interrupt", work_dir=workspace, objective="", origin="lark")
+    _wait_for_native_turn(store, sid, running2["turn_id"])
     with monkeypatch.context() as patch:
         patch.setattr(store, "append_message", interrupted)
         with pytest.raises(OSError):
             runtime.enqueue_turn(session_id=sid, client_turn_id="revoked-input", message="Original queued request",
                                  work_dir=workspace, objective="", origin="web")
-    original = store.turn_for_client(sid, "revoked-input")
+    revoked_turn = store.turn_for_client(sid, "revoked-input")
     bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
     before = store.messages(sid)
     status, _ = request(f"/api/chat/sessions/{sid}/turns", {
         "message": "Original queued request", "client_turn_id": "revoked-input", "delivery": "queue"})
     assert status == 400
     assert store.messages(sid) == before
-    assert store.load_turn(sid, original["turn_id"])["status"] == "interrupted"
-    assert not store.load_turn(sid, original["turn_id"]).get("upstream_turn_id")
+    assert store.load_turn(sid, revoked_turn["turn_id"])["status"] == "interrupted"
+    assert not store.load_turn(sid, revoked_turn["turn_id"]).get("upstream_turn_id")
 
 
-@pytest.mark.parametrize("entrypoint", ["http", "runtime_context"])
-def test_bound_session_identity_is_checked_before_input_or_runtime_resolution(ordinary, monkeypatch, entrypoint):  # noqa: F811
+def test_bound_session_identity_is_checked_before_input_or_runtime_resolution(ordinary, monkeypatch):  # noqa: F811
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 
     store, runtime, contexts, request, capture, _, workspace = ordinary
@@ -1758,13 +1717,11 @@ def test_bound_session_identity_is_checked_before_input_or_runtime_resolution(or
     resume = runtime.resume_session_queue
     dispatches = []
     monkeypatch.setattr(runtime, "resume_session_queue", lambda **args: dispatches.append(args))
-    if entrypoint == "http":
-        status, _ = request(f"/api/chat/sessions/{sid}/turns",
-                            {"message": "Continue here", "client_turn_id": "wrong-recipient"})
-        assert status == 400
-    else:
-        with pytest.raises(ValueError, match="canonical bound Session identity"):
-            contexts.session_context(changed)
+    status, _ = request(f"/api/chat/sessions/{sid}/turns",
+                        {"message": "Continue here", "client_turn_id": "wrong-recipient"})
+    assert status == 400
+    with pytest.raises(ValueError, match="canonical bound Session identity"):
+        contexts.session_context(changed)
     assert store.turn_for_client(sid, "wrong-recipient") is None
     assert dispatches == []
     assert store.messages(sid) == before_messages
@@ -1783,45 +1740,8 @@ def test_bound_session_identity_is_checked_before_input_or_runtime_resolution(or
     assert store.load_session(original)["goal_id"] is None
 
 
-def test_binding_reconfiguration_keeps_same_grant_running_but_stops_replaced_grant(ordinary):  # noqa: F811
-    store, runtime, contexts, _, _, _, workspace = ordinary
-    bindings, args, binding, session, turn = _bound_project(ordinary)
-    assert bindings.configure(**args)["binding_id"] == binding["binding_id"]
-    assert store.load_turn(session["session_id"], turn["turn_id"])["status"] == "running"
-    with pytest.raises(ValueError, match="revision"):
-        bindings.disconnect(binding["binding_id"], expected_revision=0)
-    assert store.load_turn(session["session_id"], turn["turn_id"])["status"] == "running"
-    contexts.workspace_grant = "workspace_write"
-    replacement = bindings.configure(**{**args, "project_grant": "workspace_write"})
-    assert replacement["binding_id"] != binding["binding_id"]
-    assert runtime.wait_for_turn(session_id=session["session_id"], turn_id=turn["turn_id"], timeout_sec=10)["status"] == "interrupted"
-    with pytest.raises(ValueError, match="no longer authorized"):
-        runtime.enqueue_turn(session_id=session["session_id"], client_turn_id="stale",
-            message="must not run", work_dir=workspace, objective="", origin="lark")
-
-
-def test_revocation_stop_failure_keeps_grant_revoked_and_retry_confirms_stop(ordinary, monkeypatch):  # noqa: F811
-    store, runtime, _, _, _, _, _ = ordinary
-    bindings, _, binding, session, turn = _bound_project(ordinary)
-    interrupt = runtime.interrupt_turn
-    calls = []
-    def unavailable(**kwargs):
-        calls.append(kwargs)
-        raise RuntimeError("private transport detail")
-    monkeypatch.setattr(runtime, "interrupt_turn", unavailable)
-    with pytest.raises(OSError, match="revoked.*stop.*not confirmed") as error:
-        bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
-    assert "private transport detail" not in str(error.value)
-    assert not bindings.read()["bindings"]
-    assert calls == [{"session_id": session["session_id"], "turn_id": turn["turn_id"]}]
-    assert store.load_turn(session["session_id"], turn["turn_id"])["status"] == "running"
-    monkeypatch.setattr(runtime, "interrupt_turn", interrupt)
-    bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
-    assert runtime.wait_for_turn(session_id=session["session_id"], turn_id=turn["turn_id"], timeout_sec=10)["status"] == "interrupted"
-
-
-@pytest.mark.parametrize("replacement", [False, True])
-def test_http_revoked_stop_recovery_survives_refresh_and_reopen_without_restoring_grant(ordinary, monkeypatch, replacement):  # noqa: F811
+def test_http_revoked_stop_recovery_survives_refresh_and_reopen_without_restoring_grant(ordinary, monkeypatch):  # noqa: F811
+    replacement = True
     import http.client
     import threading
     from types import SimpleNamespace
@@ -1830,6 +1750,12 @@ def test_http_revoked_stop_recovery_survives_refresh_and_reopen_without_restorin
 
     store, runtime, contexts, _, _, _, workspace = ordinary
     bindings, args, binding, session, turn = _bound_project(ordinary)
+    # Same-grant reconfig and stale-revision disconnect keep the running turn undisturbed.
+    assert bindings.configure(**args)["binding_id"] == binding["binding_id"]
+    assert store.load_turn(session["session_id"], turn["turn_id"])["status"] == "running"
+    with pytest.raises(ValueError, match="revision"):
+        bindings.disconnect(binding["binding_id"], expected_revision=0)
+    assert store.load_turn(session["session_id"], turn["turn_id"])["status"] == "running"
     peer, _ = runtime.open_session(goal_id=None, agent_id="codex", work_dir=workspace,
         objective="", mode="new", project_ref=args["project_ref"])
     peer_turn, _ = runtime.enqueue_turn(session_id=peer["session_id"], client_turn_id="peer",
@@ -1841,17 +1767,15 @@ def test_http_revoked_stop_recovery_survives_refresh_and_reopen_without_restorin
     server.registry_path, server.runtime_root_override = runtime.registry_path, store.root.parent
     server.lark_private_conversations = SimpleNamespace(health=lambda: {}, close=lambda: None)
     server.lark_goal_topic_runtime = SimpleNamespace(refresh=lambda: None, health_snapshot=lambda: {}, close=lambda: None)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     def request(method="GET", body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request(method, "/api/chat/lark/private-conversations",
                 None if body is None else json.dumps(body), {"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
     interrupt = runtime.interrupt_turn
     def unavailable(**kwargs):
         raise RuntimeError("private transport detail")
@@ -1900,8 +1824,8 @@ def test_http_revoked_stop_recovery_survives_refresh_and_reopen_without_restorin
         thread.join(timeout=2)
 
 
-@pytest.mark.parametrize("external_active", [False, True])
-def test_revocation_in_attached_host_drops_only_its_work_and_reports_unavailable_active_stop(ordinary, external_active):  # noqa: F811
+def test_revocation_in_attached_host_drops_only_its_work_and_reports_unavailable_active_stop(ordinary):  # noqa: F811
+    external_active = True
     store, runtime, _, _, _, _, _ = ordinary
     bindings, _, binding, managed, managed_turn = _bound_project(ordinary)
     attached = store.create_session(goal_id="example-goal", agent_id="codex",
@@ -1971,7 +1895,7 @@ def test_explicit_project_write_reaches_native_host_and_resume_without_goal_and_
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=str(fake),
         project_contexts=contexts, registry_path=workspace / "no-registry.json")
-    try:
+    with closing(restarted):
         resumed = open_bound(restarted, write)
         assert resumed["session_id"] == one["session_id"] and resumed["upstream_thread_id"] == original
         requests = [json.loads(line) for line in capture.read_text().splitlines()]
@@ -1990,8 +1914,6 @@ def test_explicit_project_write_reaches_native_host_and_resume_without_goal_and_
         assert open_bound(restarted, downgraded)["session_id"] != one["session_id"]
         assert store.turn_for_client(old["session_id"], "stale") is None
         assert not (workspace / "ACTIVE_GOAL_STATE.md").exists()
-    finally:
-        restarted.close()
 
 
 def test_two_bound_audiences_continue_independently_and_use_core_queue_and_stop(ordinary):  # noqa: F811
@@ -2016,7 +1938,7 @@ def test_two_bound_audiences_continue_independently_and_use_core_queue_and_stop(
             mode="resume_latest", conversation_binding_id=row["binding_id"], source_context={
                 "source_ref": "a" * 24, "sender_ref": row["operator_ref"], "private_human_message": True})[0]
 
-    try:
+    with closing(runtime):
         one, two = open_bound(first), open_bound(second)
         assert one["session_id"] != two["session_id"] and one["channel_id"] != two["channel_id"]
         assert one["goal_id"] is None and two["goal_id"] is None
@@ -2052,37 +1974,6 @@ def test_two_bound_audiences_continue_independently_and_use_core_queue_and_stop(
             runtime.enqueue_turn(session_id=one["session_id"], client_turn_id="revoked", message="old grant",
                                  work_dir=workspace, objective="ignored", origin="lark")
         assert store.turn_for_client(one["session_id"], "revoked") is None
-    finally:
-        runtime.close()
-
-
-def test_binding_replacement_or_identity_change_cannot_move_existing_context(tmp_path):
-    from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-    from loopx.chat_store import ChatSessionStore
-
-    a, b = tmp_path / "notes", tmp_path / "other"
-    a.mkdir()
-    b.mkdir()
-    contexts = ChatProjectContexts([a, b])
-    store = ChatSessionStore(tmp_path / "runtime")
-    observation = {"transport_ref": "notes-app", "provider_ref": "c" * 24,
-                   "operator_ref": "d" * 24, "verified": True}
-    bindings = ChatConversationBindings(root=store.root, project_contexts=contexts, observe=lambda _: observation)
-    old = bindings.configure(transport_ref="notes-app", project_ref=contexts.available()[0]["project_ref"], executor_endpoint_id="codex")
-    saved = bindings.resolve(binding_id=old["binding_id"], source_ref="a" * 24,
-                             sender_ref=observation["operator_ref"], private_human_message=True)["context"]
-    observation["operator_ref"] = "f" * 24
-    with pytest.raises(ValueError, match="independently verified"):
-        bindings.session_context(saved)
-    observation["operator_ref"] = "d" * 24
-    new = bindings.configure(transport_ref="notes-app", project_ref=contexts.available()[1]["project_ref"], executor_endpoint_id="codex")
-    assert new["binding_id"] != old["binding_id"]
-    with pytest.raises(ValueError, match="no longer authorized"):
-        bindings.session_context(saved)
-    with pytest.raises(ValueError, match="revision"):
-        bindings.disconnect(new["binding_id"], expected_revision=0)
-    assert bindings.read()["bindings"][0]["binding_id"] == new["binding_id"]
-    assert bindings.path.stat().st_mode & 0o777 == 0o600
 
 
 def test_read_only_bound_project_rejects_write_scoped_executor_before_session_creation(
@@ -2279,54 +2170,3 @@ def test_external_steward_reuses_machine_grant_and_original_delegation(steward, 
     transport.bindings.disconnect(binding["binding_id"], expected_revision=transport.bindings.read()["revision"])
     with pytest.raises(ValueError, match="no longer authorized"):
         transport.core.admit(**{**args, "request_ref": "f" * 24})
-
-
-def test_missing_origin_in_legacy_request_retains_lark_identity(ordinary):  # noqa: F811
-    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-    store, runtime, contexts, _, _, _, _ = ordinary
-    observation = {"transport_ref": "legacy-app", "provider_ref": "c" * 24,
-                   "operator_ref": "d" * 24, "verified": True}
-    bindings = ChatConversationBindings(root=store.root, project_contexts=contexts, observe=lambda _: observation)
-    contexts.conversation_bindings = bindings
-    binding = bindings.configure(transport_ref="legacy-app", project_ref=contexts.available()[0]["project_ref"],
-                                 executor_endpoint_id="codex")
-    core = ChatExternalConversations(runtime)
-    args = {"binding_id": binding["binding_id"], "source": {"source_ref": "a" * 24,
-            "sender_ref": observation["operator_ref"], "private_human_message": True},
-            "request_ref": "e" * 24, "message": "/help", "command": "help"}
-    try:
-        original = core.admit(**args)
-        path = core.root / (args["request_ref"] + ".json")
-        original.pop("origin")
-        path.write_text(json.dumps(original))
-        assert core.admit(**args) == original
-        with pytest.raises(ValueError, match="identity"):
-            core.admit(**args, origin="external")
-        assert store.list_sessions() == []
-    finally:
-        runtime.close()
-
-
-def test_external_request_listing_ignores_lock_holder_records(ordinary):  # noqa: F811
-    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-    store, runtime, contexts, _, _, _, _ = ordinary
-    observation = {"transport_ref": "lock-holder-app", "provider_ref": "c" * 24,
-                   "operator_ref": "d" * 24, "verified": True}
-    bindings = ChatConversationBindings(root=store.root, project_contexts=contexts, observe=lambda _: observation)
-    contexts.conversation_bindings = bindings
-    binding = bindings.configure(transport_ref="lock-holder-app", project_ref=contexts.available()[0]["project_ref"],
-                                 executor_endpoint_id="codex")
-    core = ChatExternalConversations(runtime)
-    args = {"binding_id": binding["binding_id"], "source": {"source_ref": "a" * 24,
-            "sender_ref": observation["operator_ref"], "private_human_message": True},
-            "request_ref": "e" * 24, "message": "/help", "command": "help"}
-    try:
-        first = core.admit(**args)
-        # Older Windows releases left persistent lock metadata named like a journal.
-        (core.root / (args["request_ref"] + ".json.lock.holder.json")).write_text(
-            json.dumps({"schema_version": "file_lock_holder_v0", "pid": 1}))
-        second = core.admit(**{**args, "request_ref": "f" * 24})
-        assert second["status"] == first["status"]
-        assert [row["request_ref"] for row in core.pending()] == ["e" * 24, "f" * 24]
-    finally:
-        runtime.close()

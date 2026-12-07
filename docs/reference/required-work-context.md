@@ -313,20 +313,20 @@ read the complete original plan at `/interaction_contract/cli_channel/settlement
 from the original recovery reference before acting. Delivery and spend require
 their existing separate authorization.
 
-The generated `first_read_command` and its paging cursor default to a 12,000-byte
+The generated `first_read_command` and its paging cursor default to a 10,000-byte
 serialized UTF-8 output limit when the caller supplied no tool budget. This
 applies after explicit Todo selection as well. An explicit output limit still
 controls the opening, and the ordinary bulk and recovery commands keep their
 existing budgets.
 
 中文：调用方未指定工具预算时，生成的 `first_read_command` 与续页默认每次最多
-返回 12,000 个序列化 UTF-8 字节。显式选择 Todo 后的首读也适用。调用方可以显式
+返回 10,000 个序列化 UTF-8 字节。显式选择 Todo 后的首读也适用。调用方可以显式
 指定首读预算，完整读取与恢复命令继续使用原有预算。
 
 For a saved benchmark preflight, the ordinary wake prompt carries the command for
 the first page: native JSON `quota context-project --initial-read` publishes the
 saved decision and reads it in one call. Replace `--initial-read` with repeated
-`--select` for known fields. The opening defaults to 12,000 serialized UTF-8
+`--select` for known fields. The opening defaults to 10,000 serialized UTF-8
 bytes including navigation. With a known tool and retained-history budget,
 set `--max-page-output-bytes` to a compatible byte limit, up to 64,000. A byte
 limit is not a model-token or retention guarantee. An optional `--page-bytes`
@@ -374,7 +374,7 @@ and read its complete current scopes before editing. This presentation changes
 neither admission nor the explicit off view.
 
 中文：对于已保存的 benchmark 准入结果，唤醒正文直接给出首读命令。一次调用即可
-取得首屏，已知字段可改用多个 `--select`。首读默认最多 12,000 个 UTF-8 字节，含导航。
+取得首屏，已知字段可改用多个 `--select`。首读默认最多 10,000 个 UTF-8 字节，含导航。
 已知工具直出与历史保留上限时，可用 `--max-page-output-bytes` 指定匹配的字节预算，最高
 64,000。字节数不能保证模型实际收到的 token 数或历史保留。附带页及续读也可用
 `--page-bytes` 限制正文的 UTF-8 字节数，沿用 `context-read` 的窗口规则。
@@ -1113,8 +1113,8 @@ first reader and every observed reader output,
 including complete byte coverage of the pinned capture, with
 matching session, workspace, model and permission mode, and no intervening
 compaction, rollback, replacement or unknown replay record. This bounded IO
-profile is qualified on Codex 0.162.1, 0.167.0-alpha.3.2 and 0.169.0-alpha.11.1
-paginated rollouts. It streams only the
+profile is qualified on paginated rollouts from Codex 0.162.1, 0.167.0-alpha.3.2,
+0.169.0-alpha.11.1 and 0.171.0-alpha.13. It streams only the
 baseline's reader interval and subsequent records; unrelated earlier history is
 neither hashed nor decoded, and total file size does not decide reuse. The
 session metadata's creator version is not the running host version. Code-mode
@@ -1420,8 +1420,8 @@ context journal。当前工作到达正常安全边界后，沿宿主正常启�
 共享 Codex adapter 可核对完整读取时的原生重放检查点：原生实际选择的物理历史文件，
 须保留从当前基线首次 reader 开始的摘要固定区间，以及每份精确 reader 输出，完整覆盖固定捕获的全部字节；
 会话、工作区、模型和权限模式相同，
-中间没有压缩、回滚、替换或未知重放记录。此 IO profile 在 Codex 0.162.1、0.167.0-alpha.3.2
-和 0.169.0-alpha.11.1 的分页
+中间没有压缩、回滚、替换或未知重放记录。此 IO profile 在 Codex 0.162.1、0.167.0-alpha.3.2、
+0.169.0-alpha.11.1 和 0.171.0-alpha.13 的分页
 rollout 上验证；流式读取当前基线对应区间及后续记录，不哈希或解码无关旧历史，
 文件总大小不决定是否差分。session metadata 的创建版本不等于当前宿主版本。
 code-mode 父调用的保留输出须包含嵌套 reader hook 观察到的全部精确页字节。
@@ -1506,6 +1506,15 @@ Admission and accounting retain their registry/runtime route checks.
 The existing page envelope keeps the original `sha256` and adds
 `selected_pointers` and `selection_sha256`. Concatenated `content` is a
 `context_capture_selection_v1` object with `selections: [{pointer, value}]`.
+Large, unsplit native work openings can use `context_capture_selection_v2` when
+its encoding is smaller. Each selection carries a prefix index, the rest of the
+absolute pointer, its value, and any presentation metadata. The observed view
+and its same-capture fallback choose their layouts independently against the
+opening threshold. Each reference pins its own encoding and view digest.
+Explicit selections and list
+reads keep their existing formats. For a reader that cannot open the packed
+reference, use `recovery.command --select` on the original capture from offset
+zero.
 Its offsets, total bytes and EOF describe only that derived view. Follow
 `next_command`, which retains both hashes and the exact selection; a nonzero
 offset requires `--selection-sha256`. The reader verifies both hashes, preserves

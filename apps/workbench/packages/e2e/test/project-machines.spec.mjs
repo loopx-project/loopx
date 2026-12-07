@@ -19,8 +19,8 @@ before(async () => {
     symlinkSync(real, alias);
   }
   const agents = JSON.stringify({ agents: [{ id: 'pi', adapter: 'pi', command: [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-pi.mjs')] }] });
-  remote = await startDaemon({ HOME: remoteHome, LOOCHAT_WORKDIRS: remoteCode, LOOCHAT_SOCKET: join(remoteHome, '.local/state/loochat/daemon.sock'), LOOCHAT_AGENTS_JSON: agents });
-  hub = await startDaemon({ LOOCHAT_WORKDIRS: localCode, LOOCHAT_AGENTS_JSON: agents });
+  remote = await startDaemon({ HOME: remoteHome, LOOPX_WORKBENCH_WORKDIRS: remoteCode, LOOPX_WORKBENCH_SOCKET: join(remoteHome, '.local/state/loochat/daemon.sock'), LOOPX_WORKBENCH_AGENTS_JSON: agents });
+  hub = await startDaemon({ LOOPX_WORKBENCH_WORKDIRS: localCode, LOOPX_WORKBENCH_AGENTS_JSON: agents });
   await linkDaemon(hub, remote);
   for (const [daemon, code, name] of [[hub, localCode, '本机项目'], [remote, remoteCode, '远端项目']]) {
     mkdirSync(join(code, name));
@@ -33,9 +33,9 @@ after(async () => {
   if (root) rmSync(root, { recursive: true, force: true });
 });
 async function shot(page, name) {
-  if (!process.env.LOOCHAT_E2E_SHOTS_DIR) return;
-  mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-  await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `${name}.png`) });
+  if (!process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) return;
+  mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+  await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `${name}.png`) });
 }
 async function projects(page, cwd) {
   await page.locator('.composer').getByTitle(cwd, { exact: true }).click();

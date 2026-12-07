@@ -27,10 +27,15 @@ from .decision_capture import (
 from .native_context_profile import (
     NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES, NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     NATIVE_CONTEXT_LARGE_OUTPUT_BYTES, NATIVE_CONTEXT_HISTORY_TOKENS, NATIVE_CONTEXT_OUTPUT_ENV,
+    NATIVE_CONTEXT_STDIO_CONFIG_KEY,
     native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
-from .codex_execution_preparation import compact_execution_preparation_request, native_preparation_workspace
+from .codex_execution_preparation import (
+    compact_execution_preparation_request,
+    native_claim_operation_id,
+    native_preparation_workspace,
+)
 
 # Native adapter activation reuses scheduler-owned host declarations. These
 # settings are presentation opt-ins, never host authentication or authority.
@@ -118,13 +123,13 @@ def context_delivery_activation(setting: str, *, runtime_profile: str | None = N
                     and context.execution_mode is ExecutionMode.INTERACTIVE
                     and benchmark_mode == "heartbeat"):
                 scenario = "codex_benchmark_heartbeat"
-            elif (context is not None and context.host_surface is HostSurface.ANTIGRAVITY_APP
-                    and context.scheduler_owner is SchedulerOwner.HOST_AUTOMATION
+            elif (context is not None and context.scheduler_owner is SchedulerOwner.HOST_AUTOMATION
                     and context.execution_mode is ExecutionMode.HOSTED_AUTOMATION and setting == "on"):
-                from ...hosts.agy import ANTIGRAVITY_APP_INSTALL_SURFACE
+                from ...hosts.capabilities import builtin_captured_file_host
 
-                scenario = HostSurface.ANTIGRAVITY_APP.value
-                captured_file_host = ANTIGRAVITY_APP_INSTALL_SURFACE
+                captured_file_host = builtin_captured_file_host(context.host_surface.value)
+                if captured_file_host is not None:
+                    scenario = context.host_surface.value
         if scenario is None and setting == "on":
             raise ValueError(
                 "--context-delivery on requires a supported declared run mode: "
@@ -468,7 +473,7 @@ def codex_context_configuration(directory: str, *, goal_id: str, agent_id: str,
     # The App shell sandbox can deny even loopback TCP. Use the existing local
     # pipe transport for POSIX App shell calls without opening sandbox networking.
     if scenario == "codex_app_heartbeat" and os.name == "posix":
-        config_overrides["shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT"] = "stdio"
+        config_overrides[NATIVE_CONTEXT_STDIO_CONFIG_KEY] = "stdio"
     # Native Interrupt handlers have a 3s ceiling. Declare the effective value
     # rather than letting discovery silently clamp a different configuration.
     return {"config_overrides": config_overrides,
@@ -520,12 +525,14 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                     read_state = state
                     same_session = state.get("session_id") == session
                     same = same_session and state.get("cwd") == event.get("cwd")
+                    full_pages: list[dict[str, Any]] = []
                     if same:
                         recovery = state.get("recovery")
                         if name == "PostToolUse":
-                            pages = _verified_context_pages(state, pages)
-                            read_state = observe_native_read(state, event,
-                                [page for page in pages if "read_sections" not in page])
+                            pages = _verified_context_pages(state, pages, event=event)
+                            full_pages = [page for page in pages if "read_sections" not in page
+                                          and page.get("schema_version") != "heartbeat_agent_input_v1"]
+                            read_state = observe_native_read(state, event, full_pages)
                     elif same_session and name == "PostToolUse":
                         # Tool workdirs are not host lifecycle transitions. Keep
                         # only byte-verified selections from the current capture.
@@ -538,7 +545,6 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         resume_verified=resume_verified,
                         resume_sections=native_resume_sections(state, event) if name == "SessionStart" and not resume_verified else None)
                     if name == "PostToolUse" and same:
-                        full_pages = [page for page in pages if "read_sections" not in page]
                         checkpoint_native_read(read_state, updated, event, full_pages)
                         observe_completed_native_reread(read_state, updated, event, full_pages)
                         checkpoint_native_selection(state, updated, event, raw_pages, pages)
@@ -645,6 +651,31 @@ def _preparation_readback(action: dict[str, Any], previous: dict[str, Any], *,
     return readback
 
 
+def _restore_legacy_preparation_capabilities(
+    action: dict[str, Any], source: object,
+) -> dict[str, Any]:
+    if "runtime_available_capabilities" in action or "ready_capture" in action:
+        return action
+    # Older journals omitted the capability inputs. The private full capture
+    # retains them even when the active recovery view has been projected.
+    if isinstance(source, dict):
+        try:
+            _, _, payload = read_context_capture_file(source["path"], source["sha256"], private=True)
+            identity = payload.get("agent_identity")
+            original = (
+                compact_execution_preparation_request(payload)
+                if isinstance(identity, dict) and isinstance(identity.get("runtime_available_capabilities"), list)
+                else None
+            )
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            original = None
+        if original and all(original.get(key) == action.get(key) for key in (
+            "goal_id", "agent_id", "todo_id", "turn_instance_id", "authority_route",
+        )):
+            return {**action, "runtime_available_capabilities": original["runtime_available_capabilities"]}
+    return {**action, "readback_only": True, "runtime_capability_capture_unavailable": True}
+
+
 def _retired_preparation_readback(root: Path, state: dict[str, Any], *,
                                   session: str, event_name: str,
                                   readback_for: str | None) -> dict[str, Any] | None:
@@ -710,15 +741,22 @@ def native_execution_preparation_request(
                 if previous.get("state") == "rejected":
                     return None
                 if previous.get("state") in {"attempted", "ready"}:
-                    return _preparation_readback(action, previous, event_name=event["hook_event_name"])
+                    readback = _preparation_readback(action, previous, event_name=event["hook_event_name"])
+                    if readback is None:
+                        return None
+                    return _restore_legacy_preparation_capabilities(readback, state.get("source_recovery"))
             if readback_for is not None:
                 return None
             if request.get("turn_instance_id"):
+                action = _restore_legacy_preparation_capabilities(action, state.get("source_recovery"))
+                if action.get("readback_only"):
+                    return action
                 # Commit the reservation before the ordinary claim can run.
                 # An interrupted Hook may have committed the claim; only the
                 # exact provider receipt and current lease answer that question.
                 state["host_execution_preparation"] = {
                     "source_sha256": source_sha256,
+                    "journal_directory": native_preparation_workspace(root),
                     **(
                         {"claim_source_sha256": claim_source_sha256}
                         if isinstance(claim_source_sha256, str)
@@ -757,8 +795,12 @@ def record_native_execution_preparation(
             or recovery.get("sha256") != source_sha256
         ):
             raise ValueError("execution-preparation source moved before receipt publication")
+        previous = state.get("host_execution_preparation")
+        journal_directory = (previous.get("journal_directory")
+            if isinstance(previous, dict) and previous.get("source_sha256") == source_sha256 else None)
+        if journal_directory is not None and native_preparation_workspace(root) != journal_directory:
+            raise ValueError("execution-preparation journal moved before receipt publication")
         if receipt is None:
-            previous = state.get("host_execution_preparation")
             if (claim_rejected and isinstance(previous, dict) and previous.get("source_sha256") == source_sha256
                     and previous.get("state") == "attempted"):
                 previous["state"] = "rejected"
@@ -784,6 +826,7 @@ def record_native_execution_preparation(
             ready_capture = {"path": capture_path, "sha256": capture_sha256}
         state["host_execution_preparation"] = {
             "source_sha256": source_sha256,
+            **({"journal_directory": journal_directory} if journal_directory is not None else {}),
             **(
                 {"claim_source_sha256": claim_source_sha256}
                 if isinstance(claim_source_sha256, str)
@@ -833,6 +876,9 @@ def _context_pages(value: object) -> list[dict[str, Any]]:
             return pages
     if not isinstance(value, dict):
         return []
+    if value.get("schema_version") == "heartbeat_agent_input_v1":
+        # Keep the full record until the IO adapter can hash the actual body.
+        return [value] if value.get("ok") is True and value.get("wake_nonce") else []
     if value.get("schema_version") in ("context_capture_page_v1", "context_capture_selection_page_v1"):
         return [value]
     if isinstance(value.get("output"), str):
@@ -843,13 +889,16 @@ def _context_pages(value: object) -> list[dict[str, Any]]:
         pages = [page for item in content if isinstance(item, dict)
                  for page in _context_pages(item.get("text"))] if isinstance(content, list) else []
         failed = False
+    if value.get("session_id") is not None or value.get("truncated") is True:
+        pages = [p for p in pages if p["schema_version"] != "heartbeat_agent_input_v1"]
     if pages and (failed or value.get("isError") is True):
-        return [{"schema_version": "context_capture_page_v1", "ok": False}]
+        return ([{"schema_version": "context_capture_page_v1", "ok": False}]
+                if any(p["schema_version"] != "heartbeat_agent_input_v1" for p in pages) else [])
     return pages
 
 
 def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], *,
-                            selected_only: bool = False) -> list[dict[str, Any]]:
+                            selected_only: bool = False, event: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Compare observed output with trusted journal references before reduction.
 
     Cache each bounded immutable file only within this hook. Neither output
@@ -866,6 +915,13 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
     # One tool response can contain the terminal page anywhere in its batch.
     defer_section_digests = not any(page.get("eof") is True for page in pages)
     for page in pages:
+        if page.get("schema_version") == "heartbeat_agent_input_v1":
+            from .native_heartbeat_wake import verified_wake_receipt, wake_output_anchor
+
+            if not selected_only and (receipt := verified_wake_receipt(state, page)):
+                if anchor := wake_output_anchor(event):
+                    result.append({**receipt, "output_anchor": anchor})
+            continue
         # These observations originate only below, after byte/source checks.
         page = {key: value for key, value in page.items() if key not in ("read_sections", "source_sha256")}
         source = state.get("source_recovery")
@@ -966,6 +1022,35 @@ class NativeContextPreparation:
 
     delivery: dict[str, Any]
     initial_read_plan: dict[str, Any] | None = None
+    published_natively: bool = False
+
+
+@dataclass(frozen=True)
+class NativePreparedSource:
+    """The original claim and physical source of a ready recovery."""
+
+    claim_operation_id: str
+    capture_path: Path
+
+    def matches(self, root: Path, state: dict[str, Any], session: str, *,
+                todo_id: object, turn_id: object, capture_id: str) -> bool:
+        previous = state.get("host_execution_preparation")
+        if (not isinstance(previous, dict)
+                or previous.get("state") not in {"attempted", "ready"}
+                or previous.get("todo_id") != todo_id or previous.get("turn_instance_id") != turn_id
+                or previous.get("journal_directory") != native_preparation_workspace(root)
+                or not _original_native_claim_source(root, session, previous.get("claim_source_sha256"))
+                or native_claim_operation_id(previous) != self.claim_operation_id):
+            return False
+        ready = previous.get("ready_capture")
+        if isinstance(ready, dict):
+            ready_path = ready.get("path")
+            return (ready.get("sha256") == capture_id and isinstance(ready_path, str)
+                    and Path(ready_path).resolve() == self.capture_path
+                    and self.capture_path.is_relative_to(root))
+        # The lost-result recovery template stages the capture directly
+        # beneath the journal that reserved the original claim.
+        return self.capture_path.parent.parent == root
 
 
 def _preserve_preparation_readback(state: dict[str, Any], recovery: dict[str, Any], *, capture_sha256: str) -> None:
@@ -1068,7 +1153,8 @@ def _commit_native_context_recovery(
 
 def _record_native_delivery(root: Path, state: dict[str, Any], result: dict[str, Any],
                             transaction: dict[str, Any], request: dict[str, Any], *,
-                            directory: str, progressive: bool) -> dict[str, Any] | None:
+                            directory: str, progressive: bool,
+                            prefix_layout_output_bytes: int | None = None) -> dict[str, Any] | None:
     """Record the validated delivery and its associated page observations."""
     recovery = result["recovery"]
     read_plan = transaction.get("initial_read_plan")
@@ -1086,9 +1172,13 @@ def _record_native_delivery(root: Path, state: dict[str, Any], result: dict[str,
             full_read_sections=read_sections, read_sections=read_sections if result["mode"] == "full" else {})
         if plan := transaction.get("observed_first_read"):
             from .native_first_read import observed_first_read_reference
+            from .native_selection_layout import native_opening_prefix_threshold
 
+            context = transaction["context"]
+            prefix_threshold = (native_opening_prefix_threshold(read_plan, prefix_layout_output_bytes)
+                if prefix_layout_output_bytes is not None and context.get("normal_delivery_allowed") is True else None)
             pinned = observed_first_read_reference(directory, result["target"], recovery,
-                transaction["context"], plan, read_plan)
+                context, plan, read_plan, prefix_layout_minimum_bytes=prefix_threshold)
             if pinned is not None:
                 reference, opening = pinned
                 state["pending"]["observed_first_read"] = reference
@@ -1104,6 +1194,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           goal_id: str, agent_id: str, surface: str, capture_id: str,
                           continuity_generation: str | None = None,
                           include_initial_read_plan: bool = True,
+                          include_work_opening: bool = False,
                           progressive_enabled: bool | None = None,
                           max_page_output_bytes: int | None = None,
                           selection_command_args_template: str | None = None,
@@ -1111,6 +1202,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           hook_session: str | None = None,
                           captured_file_session: str | None = None,
                           saved_capture: bool = False,
+                          prepared_source: NativePreparedSource | None = None,
                           publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
                           include_vision_detail: bool = False,
                           include_goal_acceptance_detail: bool = False,
@@ -1174,6 +1266,13 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     raise ValueError("context recovery requires the same native session and workspace")
                 if not isinstance(epoch, str) or not epoch:
                     raise ValueError("context recovery requires a native context epoch")
+                if prepared_source is not None:
+                    receipt = payload["heartbeat_receipt"]
+                    selected = payload["selected_todo"]
+                    if not prepared_source.matches(root, state, session,
+                            todo_id=selected["todo_id"], turn_id=receipt["turn_instance_id"],
+                            capture_id=capture_id):
+                        return NativeContextPreparation(payload)
                 scope = dict(goal_id=goal_id, agent_id=agent_id, session_id=session, context_epoch=epoch)
                 if continuity_generation is not None:
                     scope["continuity_generation"] = continuity_generation
@@ -1257,8 +1356,10 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     if check_saved_source or projected:
                         publish_recovery(recovery)
                     read_plan = _record_native_delivery(root, state, result, transaction, request,
-                        directory=directory, progressive=progressive)
-                return NativeContextPreparation(result, read_plan)
+                        directory=directory, progressive=progressive,
+                        prefix_layout_output_bytes=first_read_output_bytes
+                        if include_work_opening and not include_vision_detail else None)
+                return NativeContextPreparation(result, read_plan, published_natively=True)
             except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
                 if check_saved_source:
                     raise QuotaDecisionTransportError(

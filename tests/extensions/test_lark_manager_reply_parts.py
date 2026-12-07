@@ -417,6 +417,19 @@ def _stalled_state(parts: list[str], *, stalls: int, sent: int) -> dict:
     }
 
 
+def _retry_after_length_failure(state, delivery):
+    return deliver_manager_reply_after_length_failure(
+        reply_text=BODY,
+        delivery_state=state,
+        delivery_path=delivery["tmp"] / "delivery.json",
+        write_delivery=lambda path, payload: None,
+        reply_runner=object(),
+        root=delivery["tmp"],
+        config_path=delivery["tmp"] / "config.json",
+        message_id="om_fixture",
+    )
+
+
 def test_a_stalled_sequence_tells_the_reader_once_after_real_retries(
     monkeypatch, delivery,
 ):
@@ -436,16 +449,7 @@ def test_a_stalled_sequence_tells_the_reader_once_after_real_retries(
 
     monkeypatch.setattr(parts_module, "reply_lark_event_inbox", failing_parts)
 
-    reply, reason = deliver_manager_reply_after_length_failure(
-        reply_text=BODY,
-        delivery_state=state,
-        delivery_path=delivery["tmp"] / "delivery.json",
-        write_delivery=lambda path, payload: None,
-        reply_runner=object(),
-        root=delivery["tmp"],
-        config_path=delivery["tmp"] / "config.json",
-        message_id="om_fixture",
-    )
+    reply, reason = _retry_after_length_failure(state, delivery)
 
     assert reply is None
     assert reason == PART_DELIVERY_INCOMPLETE
@@ -457,16 +461,7 @@ def test_a_stalled_sequence_tells_the_reader_once_after_real_retries(
     # sequence does not repeat the notice.
     sent_texts.clear()
     state[PART_STALL_COUNT_KEY] = 4
-    deliver_manager_reply_after_length_failure(
-        reply_text=BODY,
-        delivery_state=state,
-        delivery_path=delivery["tmp"] / "delivery.json",
-        write_delivery=lambda path, payload: None,
-        reply_runner=object(),
-        root=delivery["tmp"],
-        config_path=delivery["tmp"] / "config.json",
-        message_id="om_fixture",
-    )
+    _retry_after_length_failure(state, delivery)
     assert [text for text in sent_texts if text.startswith("本条答复")] == []
 
 
@@ -500,16 +495,7 @@ def test_a_rejected_notice_is_offered_again_on_the_next_attempt(
 
     monkeypatch.setattr(parts_module, "reply_lark_event_inbox", rejecting_everything)
 
-    deliver_manager_reply_after_length_failure(
-        reply_text=BODY,
-        delivery_state=state,
-        delivery_path=delivery["tmp"] / "delivery.json",
-        write_delivery=lambda path, payload: None,
-        reply_runner=object(),
-        root=delivery["tmp"],
-        config_path=delivery["tmp"] / "config.json",
-        message_id="om_fixture",
-    )
+    _retry_after_length_failure(state, delivery)
 
     assert state.get(PART_STALL_NOTICE_KEY) is not True
     assert state["last_delivery_notice_status"] == "reply_provider_failed"
@@ -517,16 +503,7 @@ def test_a_rejected_notice_is_offered_again_on_the_next_attempt(
 
     state[PART_STALL_COUNT_KEY] = 4
     attempts.clear()
-    deliver_manager_reply_after_length_failure(
-        reply_text=BODY,
-        delivery_state=state,
-        delivery_path=delivery["tmp"] / "delivery.json",
-        write_delivery=lambda path, payload: None,
-        reply_runner=object(),
-        root=delivery["tmp"],
-        config_path=delivery["tmp"] / "config.json",
-        message_id="om_fixture",
-    )
+    _retry_after_length_failure(state, delivery)
     assert any(text.startswith("本条答复") for text in attempts)
 
 
@@ -586,16 +563,7 @@ def test_a_notice_the_provider_took_but_did_not_read_back_is_confirmed(
     monkeypatch.setattr(parts_module, "verify_lark_inbox_reply", confirmed_notice)
 
     def deliver_with_stalls():
-        return deliver_manager_reply_after_length_failure(
-            reply_text=BODY,
-            delivery_state=state,
-            delivery_path=delivery["tmp"] / "delivery.json",
-            write_delivery=lambda path, payload: None,
-            reply_runner=object(),
-            root=delivery["tmp"],
-            config_path=delivery["tmp"] / "config.json",
-            message_id="om_fixture",
-        )
+        return _retry_after_length_failure(state, delivery)
 
     deliver_with_stalls()
 

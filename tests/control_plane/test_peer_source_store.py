@@ -66,7 +66,7 @@ def source_request(tmp_path, monkeypatch, *, provider="file", colocated=False):
                      message=turn["message"], source_id="lark:fixture-source")
     # The host authorization scope is a separate boundary; recipient/source
     # grants and all collaboration admission below use the real typed owner.
-    monkeypatch.setattr("loopx.chat_manager_context.manager_authorization_scope_is_current",
+    monkeypatch.setattr("loopx.chat.manager_context.manager_authorization_scope_is_current",
                         lambda *args, **kwargs: True)
     controller = SimpleNamespace(store=store, coordination_runtime_root=root,
                                  registry_path=registry, manager_scope_resolver=None)
@@ -492,6 +492,7 @@ def test_pinned_source_still_requires_the_exact_available_conversation(tmp_path,
 
 
 def test_source_session_recovery_preserves_goal_ref_and_rejects_new_instance(tmp_path, monkeypatch):
+    from loopx.control_plane.collaboration import peer_mailbox
     from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
 
     root, registry, store, session, turn, receipt = source_request(tmp_path, monkeypatch, provider="source_session")
@@ -502,7 +503,8 @@ def test_source_session_recovery_preserves_goal_ref_and_rejects_new_instance(tmp
     assert recover_source_chat_provenance(root, registry, store) == 1
     assert json.loads(path.read_text())["goal_ref"] == receipt["goal_ref"]
     peer = forward(root, registry, receipt)
-    peer_route = json.loads(route_path(root, peer).read_text())
+    peer_route = peer_mailbox.return_route(route_path(root, peer))
+    assert peer_route is not None
     assert peer_route["goal_ref"] == receipt["goal_ref"]
     with source_session_registry_transaction(registry, operation="replace_fixture") as transaction:
         payload = transaction.payload_copy()

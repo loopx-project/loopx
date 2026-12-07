@@ -232,9 +232,17 @@ export function boundConversationExecutorMatches(row: Record<string, unknown>, s
   const configured = row.executor_endpoint_id;
   if (configured !== "antigravity" && configured !== "codex") return false;
   const fallback = configured === "antigravity" ? "codex" : "antigravity";
-  const flexiblePoolMatch =
-    (allocation?.configured_endpoint === configured && allocation.allocation_reason === "flexible_availability_fallback")
-    || (allocation?.configured_endpoint === fallback && allocation.allocation_reason === "flexible_primary_available");
+  const flexibleFallback =
+    allocation?.configured_endpoint === configured && allocation.allocation_reason === "flexible_availability_fallback";
+  const flexiblePrimary =
+    allocation?.configured_endpoint === fallback && allocation.allocation_reason === "flexible_primary_available";
+  const flexiblePoolMatch = flexibleFallback || flexiblePrimary;
+  const hasPriorConfiguredThread =
+    Array.isArray(session.upstream_context_history) && session.upstream_context_history.some(value =>
+      value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).agent_id === configured
+      && typeof (value as Record<string, unknown>).thread_id === "string");
+  const directFlexiblePrimary =
+    flexiblePrimary && allocation?.available === true && allocation?.executor_endpoint_source === "flexible_pool";
   return row.context_kind === "steward" && row.audience !== "group"
     && session.agent_id === fallback && session.executor_endpoint_id === fallback
     && allocation?.schema_version === "manager_executor_allocation_v0"
@@ -243,7 +251,5 @@ export function boundConversationExecutorMatches(row: Record<string, unknown>, s
     && typeof allocation.configuration_revision === "string" && allocation.configuration_revision.length > 0
     && Array.isArray(allocation.eligible_endpoints) && allocation.eligible_endpoints.length === 2
     && allocation.eligible_endpoints.includes("antigravity") && allocation.eligible_endpoints.includes("codex")
-    && Array.isArray(session.upstream_context_history) && session.upstream_context_history.some(value =>
-      value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).agent_id === configured
-      && typeof (value as Record<string, unknown>).thread_id === "string");
+    && (hasPriorConfiguredThread || directFlexiblePrimary);
 }

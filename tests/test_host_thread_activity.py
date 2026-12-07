@@ -367,6 +367,14 @@ def test_unbound_status_is_unchanged_and_does_not_read_any_host() -> None:
     assert payload == expected
 
 
+def _unknown_delivery_window():
+    return {
+        "schema_version": "loopx_host_delivery_window_v0",
+        "state": "unknown",
+        "reason": "no_expectation",
+    }
+
+
 def test_app_status_route_attaches_codex_thread_activity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = CodexHome(tmp_path / ".codex")
     home.thread("t-open", [_event(T0, "task_started"), _item(T1)])
@@ -401,11 +409,7 @@ def test_app_status_route_attaches_codex_thread_activity(tmp_path: Path, monkeyp
             "last_event_at": T1,
             # This home installs no automation, so the expected cadence is
             # unknown rather than assumed healthy.
-            "delivery_window": {
-                "schema_version": "loopx_host_delivery_window_v0",
-                "state": "unknown",
-                "reason": "no_expectation",
-            },
+            "delivery_window": _unknown_delivery_window(),
         }
     ]
 
@@ -831,11 +835,7 @@ def test_status_route_does_not_measure_a_lane_against_another_threads_automation
         now=datetime(2026, 9, 25, 10, 7, tzinfo=timezone.utc),
     )
 
-    assert window == {
-        "schema_version": "loopx_host_delivery_window_v0",
-        "state": "unknown",
-        "reason": "no_expectation",
-    }
+    assert window == _unknown_delivery_window()
 
 
 @pytest.mark.parametrize("rrule", ["FREQ=MINUTELY;INTERVAL=-3", "FREQ=MINUTELY", "FREQ=MINUTELYISH;INTERVAL=1"])
@@ -943,11 +943,7 @@ def test_an_oversized_interval_cannot_take_down_the_workspace_status(
 
     if oversized_lane == "own":
         # Unreadable is unknown; it is never a guessed cadence.
-        assert window == {
-            "schema_version": "loopx_host_delivery_window_v0",
-            "state": "unknown",
-            "reason": "no_expectation",
-        }
+        assert window == _unknown_delivery_window()
     else:
         # The unrelated manifest is skipped, so the healthy lane keeps its window.
         assert window["state"] == "fresh"
@@ -1021,11 +1017,7 @@ def test_a_lane_bound_to_two_threads_is_offered_without_an_identity() -> None:
 
     assert [scope.thread_id for scope in _offered_scopes(payload)] == [None, None]
     assert all(
-        row["delivery_window"] == {
-            "schema_version": "loopx_host_delivery_window_v0",
-            "state": "unknown",
-            "reason": "no_expectation",
-        }
+        row["delivery_window"] == _unknown_delivery_window()
         for row in payload["run_history"]["goals"][0]["host_thread_activity"]["threads"]
     )
 
@@ -1054,11 +1046,7 @@ def test_delivery_window_never_reports_absence_as_fresh() -> None:
         "reason": "no_observation",
         "source": "test",
     }
-    assert build_host_delivery_window(observed, None, now=now).to_payload() == {
-        "schema_version": "loopx_host_delivery_window_v0",
-        "state": "unknown",
-        "reason": "no_expectation",
-    }
+    assert build_host_delivery_window(observed, None, now=now).to_payload() == _unknown_delivery_window()
     unreadable = HostThreadActivity(state=HostThreadState.IDLE, last_event_at="not-a-time")
     assert (
         build_host_delivery_window(unreadable, expected, now=now).state

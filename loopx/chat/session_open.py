@@ -52,10 +52,12 @@ from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
 from ..chat_agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
+from .endpoint_catalog import managed_host_capability
 from ..chat_manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
     is_manager_channel,
+    is_private_global_manager_scope,
     manager_agent_objective,
     manager_workspace,
     open_manager_session,
@@ -297,7 +299,9 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 
 def _supports_live_model_id(adapter: object) -> bool:
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter)) or (
+    from .oar_chat_adapter import OarChatAdapter
+
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
 
@@ -356,10 +360,17 @@ class ChatSessionLifecycleMixin:
             return None, work_dir, objective
         runtime = self.manager_runtime_profile(str(channel_id or "manager"), steward_context=steward_context)
         runtime_profile = str(runtime["runtime_profile"])
+        private_global = is_private_global_manager_scope(runtime.get("conversation_scope"))
         return (
             runtime,
-            manager_workspace(self.store.root, str(channel_id), runtime_profile=runtime_profile),
-            manager_agent_objective(runtime_profile),
+            manager_workspace(
+                self.store.root,
+                str(channel_id),
+                runtime_profile=runtime_profile,
+                steward_context=steward_context,
+                private_global_scope=private_global,
+            ),
+            manager_agent_objective(runtime_profile, private_global_scope=private_global),
         )
 
     def _start_acp_adapter(
@@ -368,6 +379,8 @@ class ChatSessionLifecycleMixin:
     ) -> ChatRuntimeAdapter:
         return ACPStdioAdapter.start(
             command=command, work_dir=work_dir,
+            # The endpoint contract specifies stdio, including cwd mapping and resume.
+            allow_oar=False,
             **({"agent_work_dir": agent_work_dir} if agent_work_dir is not None else {}),
             resume_thread_id=resume_thread_id, startup_timeout_sec=self.acp_startup_timeout_sec,
             idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
@@ -417,7 +430,8 @@ class ChatSessionLifecycleMixin:
             from ..capabilities.native_chat.codex_adapter import native_runtime_context, start_runtime_adapter
             native_context = native_runtime_context(
                 self, goal_id=goal_id, objective=objective, manager_profile=manager_profile,
-                project_coordination=project_coordination, execution_mode=execution_mode)
+                project_coordination=project_coordination, execution_mode=execution_mode,
+                work_dir=work_dir, agent_id=agent_id)
         if agent_id == "antigravity":
             from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
             if execution_mode or project_context is not None or read_only_review:
@@ -444,9 +458,7 @@ class ChatSessionLifecycleMixin:
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
                 model=agent_config.get("model") if agent_config else None)
         if agent_id == MANAGED_TURN_HOST:
-            # The managed host has no interactive session transport, so this
-            # channel holds one bounded segment per turn on the resolved managed
-            # execution profile, authenticated by the operator credential.
+            # Both DSH engines use the same managed profile and operator credential.
             from .. import chat_runtime as _runtime
 
             operator_environ = _runtime.operator_credential_resolution(self)["environ"]
@@ -460,8 +472,7 @@ class ChatSessionLifecycleMixin:
                     goal_id=goal_id, objective=objective, project_coordination=project_coordination and not execution_mode),
                 work_dir=work_dir, provider=str(profile["provider"]), model=model, reasoning_effort=reasoning_effort,
                 timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 900.0,
-                # A segment is fresh, so this adapter carries the visible history
-                # itself instead of relying on a host session to remember it.
+                # The adapter replays visible history when opening a fresh native session.
                 history=list(history or []), credential=_runtime.operator_credential_pair(self))
         if agent_id in {"anthropic-api", "openai-api"}:
             return direct_model_from_environment(
@@ -476,6 +487,21 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=endpoint.command, work_dir=work_dir, agent_work_dir=endpoint.mapped_work_dir(work_dir),
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
+        from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+        oar_spec = OAR_CHAT_RUNTIME_BY_AGENT_ID.get(agent_id)
+        if oar_spec is not None:
+            from .oar_chat_adapter import OarChatAdapter
+
+            return OarChatAdapter.start(
+                runtime_id=oar_spec["runtime_id"],
+                display_name=oar_spec["display_name"],
+                work_dir=work_dir,
+                executable=oar_spec["executable"],
+                resume_thread_id=resume_thread_id,
+                context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
+                model=agent_config.get("model") if agent_config else None,
+                reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
+            )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 
     def open_session(
@@ -500,13 +526,16 @@ class ChatSessionLifecycleMixin:
     ) -> tuple[dict[str, Any], bool]:
         if agent_model_id:
             agent_model_id = normalize_agent_model_id(agent_model_id)
-        capability = next((item for item in self.capabilities() if item["agent_id"] == agent_id), None)
+        if agent_id == MANAGED_TURN_HOST:
+            capability = managed_host_capability(self.store.root.parent, verify_installation=True)
+        else:
+            capability = next((item for item in self.capabilities() if item["agent_id"] == agent_id), None)
         if (
             capability
             and capability.get("available")
             and agent_model_id
             and agent_id not in {"codex", "antigravity", "claude-code"}
-            and capability.get("adapter_kind") != "acp"
+            and capability.get("adapter_kind") not in {"acp", "oar_runtime"}
         ):
             raise CodexChatAgentError("This Agent does not offer model selection.",
                                       error_code="unsupported_configuration", gate=None)
@@ -516,7 +545,7 @@ class ChatSessionLifecycleMixin:
                 capability
                 and capability.get("available")
                 and agent_id not in {"codex", "antigravity"}
-                and capability.get("adapter_kind") != "acp"
+                and capability.get("adapter_kind") not in {"acp", "oar_runtime"}
             ):
                 raise CodexChatAgentError("This Agent does not offer reasoning choices.",
                                           error_code="unsupported_configuration", gate=None)
@@ -534,6 +563,8 @@ class ChatSessionLifecycleMixin:
                 raise ValueError("bound conversation authority is unavailable")
             context = self.project_contexts.open_bound(
                 conversation_binding_id, source_context, executor=agent_id, channel_id=channel_id,
+                **({"manager_executor_allocation": manager_executor_allocation}
+                   if manager_executor_allocation is not None else {}),
             )
             goal_id, selected_channel = context["goal_id"], context["channel_id"]
             project_context, steward_context = context["project_context"], context["steward_context"]
@@ -819,7 +850,7 @@ class ChatSessionLifecycleMixin:
         recovery: dict[str, Any] = {}
         if self.project_contexts.conversation_bindings is not None:
             from ..capabilities.native_chat.external_conversations import ChatExternalConversations
-            recovery = ChatExternalConversations(self).queued_recovery_context(session, active, accepted_turn_id)
+            recovery = ChatExternalConversations.for_controller(self).queued_recovery_context(session, active, accepted_turn_id)
         quota_route = None
         metadata_fallback = recovery.get("metadata_review") is True and recovery.get("metadata_executor") == "codex"
         quota_fallback = bool(recovery.get("quota_attempt") and recovery.get("quota_executor") == "codex")

@@ -13,6 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -28,15 +29,53 @@ from tests.control_plane.test_dsh_operation_sdk import prepared_request_ref
 service = delegation_service
 
 
+def _native_operation_selection(root, module):
+    module_marker = root / "operation-module-loaded"
+    patch_marker = root / "cordis-patch-loaded"
+    selected_module = root / "selected-operation.mjs"
+    selected_module.write_text(
+        "import { writeFileSync } from 'node:fs';\n"
+        f"import * as native from {json.dumps(Path(module).resolve().as_uri())};\n"
+        "export const name = native.name;\n"
+        "export function apply(...args) {\n"
+        f"  writeFileSync({json.dumps(str(module_marker))}, 'loaded');\n"
+        "  return native.apply(...args);\n"
+        "}\n"
+    )
+    patch_module = root / "restrict.mjs"
+    patch_module.write_text(
+        "import { writeFileSync } from 'node:fs';\n"
+        "export const name='fixture-operation-only';\nexport function apply(ctx){"
+        f"writeFileSync({json.dumps(str(patch_marker))}, 'loaded');\n"
+        "ctx.on('agent/created',({agent})=>{agent.ctx.tools.presentAs('native');"
+        "agent.ctx.tools.restrict({allow:['loopx_operation']})})}\n"
+    )
+    patch = root / "restrict.patch.yml"
+    patch.write_text("- insert:\n    - id: fixture-operation-only\n      name: " + json.dumps(patch_module.as_uri()) + "\n")
+    return str(selected_module), ["--dsh-cordis", str(patch)], (module_marker, patch_marker)
+
+
 @pytest.mark.parametrize("request_transport", ["inline", "frozen"])
 @pytest.mark.parametrize("original_owner", [False, True], ids=["peer", "original-owner"])
-def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch, original_owner, request_transport):
-    pytest.importorskip("deepseek_harness")
-    module = os.environ.get("DSH_NATIVE_OPERATION_MODULE")
-    runtime = os.environ.get("DSH_NATIVE_OPERATION_RUNTIME")
-    if not module or not runtime:
-        pytest.skip("explicit built operation module and resume-capable runtime required")
+@pytest.mark.parametrize("transport", ["native", "oar"])
+def test_public_dsh_operation_entry_and_confirmed_callback(
+    service, monkeypatch, original_owner, request_transport, transport,
+):
     root, runner = service
+    if transport == "native":
+        pytest.importorskip("deepseek_harness")
+        module = os.environ.get("DSH_NATIVE_OPERATION_MODULE")
+        runtime = os.environ.get("DSH_NATIVE_OPERATION_RUNTIME")
+        if not module or not runtime:
+            pytest.skip("explicit built operation module and resume-capable runtime required")
+        selector, patch_options, markers = _native_operation_selection(root, module)
+        revision = "dsh-native-operation-tools-v0"
+    else:
+        # The unsupported budget must be refused even before executable lookup.
+        runtime = str(root / "must-not-launch-dsh")
+        monkeypatch.setenv("LOOPX_OAR_HOST_DIR", str(root / "oar-private"))
+        selector, patch_options, markers = "oar", [], ()
+        revision = "oar-dsh-operation-mcp-v0"
     store = ChatActionStore(runner.root / "chat" / "actions")
     intent = fixtures.request(
         goal_id=runner.goal_id,
@@ -47,6 +86,8 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
     terms.update(agent_id="analyst", domain="qualification",
                  operation_kind="qualification.observe", operation_schema="qualification_v0")
     terms["projection"]["simulated"] = False
+    limit = 1024 if request_transport == "inline" else 32_768
+    wire_limits = []
     steps, errors, responses = [], [], []
 
     def operation():
@@ -80,6 +121,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             try:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert self.path.endswith("/messages") and body["model"] == "fixture-model"
+                wire_limits.append(body.get("max_tokens"))
                 index = len(steps)
                 assert index < 9, "bounded scripted request budget exceeded"
                 steps.append(index)
@@ -90,7 +132,9 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
                     "summary": "Original no-effect result retained",
                     "recommended_action": "Continue separate live qualification",
                 })} if terminal else {"type": "tool_use", "id": f"entry-{index}",
-                                      "name": "loopx_operation", "input": arguments(index)})
+                                      "name": next(tool["name"] for tool in body["tools"]
+                                                   if tool["name"].endswith("loopx_operation")),
+                                      "input": arguments(index)})
                 events = [
                     {"type": "message_start", "message": {"id": f"fixture-{index}",
                      "model": "fixture-model", "usage": {"input_tokens": 1, "output_tokens": 0}}},
@@ -115,21 +159,13 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
     thread.start()
     monkeypatch.setenv("DEEPSEEK_API_KEY", "loopback-fixture-placeholder")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", f"http://127.0.0.1:{server.server_port}/anthropic")
-    patch_module = root / "restrict.mjs"
-    patch_module.write_text(
-        "export const name='fixture-operation-only';\nexport function apply(ctx){"
-        "ctx.on('agent/created',({agent})=>{agent.ctx.tools.presentAs('native');"
-        "agent.ctx.tools.restrict({allow:['loopx_operation']})})}\n"
-    )
-    patch = root / "restrict.patch.yml"
-    patch.write_text("- insert:\n    - id: fixture-operation-only\n      name: " + json.dumps(patch_module.as_uri()) + "\n")
     config = json.loads(runner.config.read_text())
     binding = config["bindings"][0]
     binding["timeout_seconds"] = 120
-    binding["host_args"] = ["--host", "dsh", "--dsh-operation-module", module,
+    binding["host_args"] = ["--host", "dsh", "--dsh-operation-module", selector,
         "--dsh-runtime-bin", runtime, "--dsh-home", str(root / "sdk-home"),
-        "--dsh-cordis", str(patch), "--dsh-provider", "deepseek-official",
-        "--dsh-model", "fixture-model", "--dsh-reasoning-effort", "high", "--dsh-max-tokens", "1024"]
+        *patch_options, "--dsh-provider", "deepseek-official",
+        "--dsh-model", "fixture-model", "--dsh-reasoning-effort", "high", "--dsh-max-tokens", str(limit)]
     if request_transport == "frozen":
         source_file = root / "frozen-request.json"
         source_file.write_text(json.dumps(intent))
@@ -152,13 +188,36 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             refused = subprocess.run(invalid, capture_output=True, text=True, timeout=20)
             assert expected in refused.stdout + refused.stderr, refused
             assert not steps  # Invalid transport never reaches the provider.
+        if transport == "oar":
+            rejected = subprocess.run([*command, "--dsh-cordis", str(root / "custom.yml")],
+                                      capture_output=True, text=True, timeout=20)
+            assert rejected.returncode and "--dsh-cordis requires" in rejected.stdout + rejected.stderr
+            assert not steps
+        oversized = command.copy()
+        oversized[oversized.index("--dsh-max-tokens") + 1] = "32769"
+        refused = subprocess.run([*oversized, "--turn-instance-id", "oversized-operation"],
+                                 capture_output=True, text=True, timeout=20)
+        refusal = json.loads(refused.stdout)
+        assert refused.returncode and refusal["reason"] == "invalid_output_token_limit", refusal
+        assert not refusal["effects"]["host_invoked"] and not refusal["effects"]["quota_spent"]
+        assert not steps
         first = subprocess.run(command, capture_output=True, text=True, timeout=150)
         (root / "preparation-cli.json").write_text(first.stdout)
         (root / "preparation-cli.stderr").write_text(first.stderr)
         result = json.loads(first.stdout)
+        if transport == "oar":
+            assert first.returncode and result["reason"] == "oar_dsh_output_token_limit_unsupported"
+            assert not steps and not errors and not store.list(goal_id=runner.goal_id)
+            assert load_codex_cli_session(runner.root, lineage=lineage, host="dsh") is None
+            return
         assert first.returncode == 0 and result["ok"] and result["status"] == "stopped", (result, errors)
         assert len(steps) == 4 and not errors, (steps, errors)
+        assert wire_limits == [limit] * len(steps), wire_limits
+        for marker in markers:
+            assert marker.is_file(), f"initial Turn did not load {marker.name}"
+            marker.unlink()
         session = load_codex_cli_session(runner.root, lineage=lineage, host="dsh")
+        assert session["operation_transport"] == revision
         proposal = operation()
         assert proposal["operation"].get("agent_handoff") is None
         delivered = store.record_operation_delivery(proposal["proposal_id"], delivery=fixtures.delivery(proposal))
@@ -228,6 +287,9 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             completion = wait(runner, receipt["operation_id"])
         stored = store.load(proposal["proposal_id"])
         resumed = load_codex_cli_session(runner.root, lineage=lineage, host="dsh")
+        for marker in markers:
+            assert marker.is_file(), f"confirmed wake did not reload {marker.name}"
+        assert resumed["operation_transport"] == revision
         assert resumed["session_id"] == session["session_id"]
         assert resumed["operation_profile_digest"] == session["operation_profile_digest"]
         assert len(steps) == 9 and not errors, (completion, steps, errors)
@@ -258,6 +320,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
         assert dispatch_confirmed_operation_wake(stored, runtime_root=runner.root,
             configuration=wake_config)["state"] == ("existing_turn" if original_owner else "existing_delegation")
         assert len(steps) == 9
+        assert wire_limits == [limit] * 9, wire_limits
         task_read = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(runner.registry),
             "--runtime-root", str(runner.root), "--format", "json", "todo", "list",
             "--goal-id", runner.goal_id, "--todo-id", binding["todo_id"]],

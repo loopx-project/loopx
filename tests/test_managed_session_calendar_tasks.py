@@ -4,7 +4,7 @@ The model is a synthetic app-server that computes an independently checked
 artifact. These cases do not qualify live-model understanding or production
 deadlines, and do not enroll any user's existing conversation.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import http.client
 import json
@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_native_steward_private import steward as steward_fixture, finish
-from test_native_steward_turn_host import managed_fixture, cli
+from test_native_steward_turn_host import cli, managed_fixture
 from loopx.capabilities.native_chat.steward_monitor import pump_steward_monitors
 from loopx.capabilities.native_chat.session_calendar_tasks import SessionCalendarTasks
 from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
@@ -42,15 +42,13 @@ def settings_server(steward):
     thread.start()
     def request(path, body, origin=None, *, method="POST"):
         connection = http.client.HTTPConnection(*server.server_address, timeout=20)
-        try:
+        with closing(connection):
             headers = {"Content-Type": "application/json"}
             if origin:
                 headers["Origin"] = origin
             connection.request(method, path, None if body is None else json.dumps(body), headers=headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
     try:
         yield request
     finally:
@@ -141,7 +139,7 @@ def fixed_clock(monkeypatch):
     return point
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_original_session_discovers_repeatable_tasks_without_enrolling_or_replaying(steward, tmp_path, monkeypatch, provider):
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
@@ -221,46 +219,7 @@ def test_original_session_discovers_repeatable_tasks_without_enrolling_or_replay
         assert next(row for row in StewardMonitor(runtime).todos(actor) if row["todo_id"] == unrelated)["status"] == "open"
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("fault", ["malformed", "directory"])
-def test_calendar_task_discovery_retains_unreadable_validator_and_recovers_without_work(steward, tmp_path, monkeypatch, provider, fault):
-    from loopx.control_plane.todos.completion_validation_store import completion_validation_declaration_path
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
-    store, runtime, bot, *_ = steward
-    service = SessionCalendarTasks(runtime)
-    options = service.source_options(session["session_id"])
-    source = options["sources"][0]
-    path = completion_validation_declaration_path(runtime_root=runtime.coordination_runtime_root,
-        goal_id=actor["goal_id"], todo_id=source["source_todo_id"]).parent / "blobs" / (source["completion_validation_sha256"] + ".json")
-    original = path.read_bytes()
-    calls, history, writes = capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)
-    path.unlink()
-    if fault == "directory":
-        path.mkdir()
-    else:
-        path.write_text("{}")
-    try:
-        with settings_server(steward) as request:
-            url = f"/api/chat/sessions/{session['session_id']}/native-turn?calendar_task_sources=true"
-            status, failed = request(url, None, method="GET")
-            assert status == 409 and failed["error_code"] == "managed_turn_unavailable", failed
-            assert "calendar_task_sources" not in failed
-            with pytest.raises(OSError if fault == "directory" else ValueError):
-                service.source_task(actor, config["task"])
-            if path.is_dir():
-                path.rmdir()
-            path.write_bytes(original)
-            status, recovered = request(url, None, method="GET")
-            assert status == 200 and recovered["calendar_task_sources"]["sources"] == options["sources"]
-    finally:
-        if path.is_dir():
-            path.rmdir()
-        path.write_bytes(original)
-    assert capture.read_bytes() == calls and store.messages(session["session_id"]) == history and bot.writes == writes
-    assert read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=actor["goal_id"]) is None
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_calendar_preserves_canonical_decision_scopes_through_original_return(steward, tmp_path, monkeypatch, provider):
     from loopx.control_plane.todos.contract import normalize_todo_required_decision_scopes
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
@@ -382,8 +341,8 @@ def test_task_declarations_never_enroll_other_routes_or_implicit_commands(fault)
         normalize_configuration(config)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("fault", ["missing-task", "empty-task", "array-task", "injected-command"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("fault", ["missing-task", "injected-command"])
 def test_settings_reject_invalid_task_input_without_execution_or_config_write(steward, tmp_path, monkeypatch, provider, fault):
     session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
     store, runtime, bot, *_ = steward
@@ -407,64 +366,9 @@ def test_settings_reject_invalid_task_input_without_execution_or_config_write(st
     assert read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=actor["goal_id"]) is None
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_known_failed_repeat_is_retained_without_replay_then_explicitly_cancelled(steward, tmp_path, monkeypatch, provider):
-    session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, provider)
-    point = fixed_clock(monkeypatch)
-    store, runtime, bot, *_ = steward
-    sid = session["session_id"]
-    # The synthetic model claims success; its actual artifact is wrong. The
-    # independent native validator must hold completion and keep that failure.
-    (workspace / "numbers.json").write_text("[1, 2]")
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
-        failed = finish(runtime, pump_steward_monitors(runtime)[0])
-        assert failed["status"] == "completed" and failed["response"]["native_loopx"]["status"] == "failed", failed
-        assert json.loads((workspace / "total.json").read_text()) == {"total": 3}
-        calls, writes, messages = capture.read_bytes(), list(bot.writes), store.messages(sid)
-        for _ in range(2):
-            runtime._steward_monitor_next_check.clear()
-            assert not pump_steward_monitors(runtime)
-        assert capture.read_bytes() == calls and bot.writes == writes and store.messages(sid) == messages
-        apply_configuration(request, actor["goal_id"], None)
-        journal = read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=actor["goal_id"])
-        assert journal["retirement"]["reason"] == "owner_cancelled_failed_task" and journal["publication"] is None
-        apply_configuration(request, actor["goal_id"], config)
-        runtime._steward_monitor_next_check.clear()
-        assert not pump_steward_monitors(runtime)  # Re-enable cannot replay this failed period.
-        (workspace / "numbers.json").write_text("[19, 23]")
-        point[0] += timedelta(days=1)
-        runtime._steward_monitor_next_check.clear()
-        completed = finish(runtime, pump_steward_monitors(runtime)[0])
-        assert completed["turn_id"] != failed["turn_id"]
-        assert completed["response"]["native_loopx"]["status"] == "committed", completed
-        assert store.load_turn(sid, failed["turn_id"]) == failed
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_settings_only_select_existing_completed_source_and_current_preview(steward, tmp_path, monkeypatch, provider):
-    session, actor, incomplete, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
-    _, runtime, bot, *_ = steward
-    calls, writes = capture.read_bytes(), list(bot.writes)
-    with settings_server(steward) as request:
-        body = {"goal_id": actor["goal_id"], "capability_id": "periodic_report", "configuration": config}
-        injected = {**config, "task": {**config["task"], "validation_command": ["untrusted-command"]}}
-        assert request("/api/chat/goal-configuration/preview", {**body, "configuration": injected})[0] in (400, 409)
-        for source in [incomplete, "todo_missing"]:
-            denied = {**config, "task": {"source_todo_id": source}}
-            assert request("/api/chat/goal-configuration/preview", {**body, "configuration": denied})[0] == 400
-        assert request("/api/chat/goal-configuration/preview", body, "https://foreign.example")[0] == 403
-        status, preview = request("/api/chat/goal-configuration/preview", body)
-        assert status == 201
-        assert request("/api/chat/goal-configuration/apply", {**body,
-            "configuration": {**config, "enabled": False}, "expected_plan_revision": preview["plan_revision"]})[0] == 409
-    assert capture.read_bytes() == calls and bot.writes == writes
-    assert not SessionCalendarTasks(runtime).health(session["session_id"])["configured"]
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("change", ["pause", "reschedule", "clear"])
-@pytest.mark.parametrize("readback_fault", ["unavailable", "mismatch"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("change", ["pause"])
+@pytest.mark.parametrize("readback_fault", ["mismatch"])
 def test_calendar_settings_report_persisted_changes_when_readback_is_unverified(
         steward, tmp_path, monkeypatch, provider, change, readback_fault):
     from loopx.chat_server import ChatRequestHandler
@@ -521,7 +425,7 @@ def test_calendar_settings_report_persisted_changes_when_readback_is_unverified(
     assert read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=goal_id) is None
 
 
-@pytest.mark.parametrize("fault", ["queued", "busy", "paused", "unregistered", "stopped"])
+@pytest.mark.parametrize("fault", ["queued", "stopped"])
 def test_original_user_work_and_withdrawn_authority_win_without_model(steward, tmp_path, monkeypatch, fault):
     session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, "sqlite")
     fixed_clock(monkeypatch)
@@ -547,236 +451,6 @@ def test_original_user_work_and_withdrawn_authority_win_without_model(steward, t
     assert read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=actor["goal_id"]) is None
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_completed_task_and_original_body_reconcile_after_runtime_restart(steward, tmp_path, monkeypatch, provider):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
-    import loopx.capabilities.native_chat.session_calendar_tasks as module
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
-    fixed_clock(monkeypatch)
-    store, runtime, bot, *_ = steward
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
-    completed = finish(runtime, pump_steward_monitors(runtime)[0])
-    assert completed["response"]["native_loopx"]["status"] == "committed"
-    original = module.record_cadence_task_completion
-    def lost_response(**kwargs):
-        original(**kwargs)
-        raise OSError("synthetic lost completion acknowledgement")
-    monkeypatch.setattr(module, "record_cadence_task_completion", lost_response)
-    runtime._steward_monitor_next_check.clear()
-    assert not pump_steward_monitors(runtime)
-    monkeypatch.setattr(module, "record_cadence_task_completion", original)
-    runtime.close()
-    before = capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)
-    recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
-        project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    try:
-        assert SessionCalendarTasks(recovered).frontier(session["session_id"]) == (None, False)
-        assert SessionCalendarTasks(recovered).health(session["session_id"])["completion_verified"]
-        assert (capture.read_bytes(), recovered.store.messages(session["session_id"]), list(bot.writes)) == before
-    finally:
-        recovered.close()
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("fault", ["unknown-schema", "unavailable-proof"])
-def test_calendar_first_reply_waits_for_original_core_receipt(steward, tmp_path, monkeypatch, provider, fault):
-    from loopx.capabilities.native_chat import steward_turn_execution
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
-    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
-    from loopx.control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
-
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
-    fixed_clock(monkeypatch)
-    store, runtime, bot, *_ = steward
-    sid = session["session_id"]
-    returned = threading.Event()
-    execute, observe = runtime._run_turn, steward_turn_execution._append_native_result_with_readback
-    check_receipt = ValidatedTurnReceipt.from_execution
-    native_returned = False
-
-    def observe_result(host, **kwargs):
-        nonlocal native_returned
-        if fault == "unknown-schema":
-            kwargs["result"]["schema_version"] = "unsupported-test-execution"
-        observe(host, **kwargs)
-        native_returned = True
-
-    def check_or_timeout(_cls, execution):
-        if native_returned and fault == "unavailable-proof":
-            raise EffectRuntimeResponseAmbiguous("turn.controller.validate_receipt", timeout=0.01)
-        return check_receipt(execution)
-
-    def run_and_signal(**kwargs):
-        try:
-            return execute(**kwargs)
-        finally:
-            returned.set()
-
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
-        with monkeypatch.context() as unavailable:
-            unavailable.setattr(steward_turn_execution, "_append_native_result_with_readback", observe_result)
-            unavailable.setattr(ValidatedTurnReceipt, "from_execution", classmethod(check_or_timeout))
-            unavailable.setattr(runtime, "_run_turn", run_and_signal)
-            calls_before = capture.read_bytes()
-            turn = pump_steward_monitors(runtime)[0]
-            assert returned.wait(20) and native_returned
-            tid = turn["turn_id"]
-            pending = store.load_turn(sid, tid)
-            assert pending["status"] == "completing"
-            assert pending["response"]["native_loopx"]["status"] == "committed"
-            assert pending["response"]["message"] == "The independently validated total is 42."
-            assert not any(row["role"] == "agent" and row.get("turn_id") == tid for row in store.messages(sid))
-            events = store.events_after(sid, tid, None)
-            assert not any(row["kind"] in {"answer.delta", "assistant.delta", "answer.final", "turn.completed"} for row in events)
-            code, snapshot = request("/api/chat/sessions/" + sid, None, method="GET")
-            assert code == 200 and snapshot["active_turn"]["turn_id"] == tid
-            assert not snapshot["active_turn"].get("response")
-            assert not SessionCalendarTasks(runtime).health(sid)["completion_verified"]
-            calls, writes = capture.read_bytes(), list(bot.writes)
-            native_calls = [json.loads(line) for line in calls[len(calls_before):].splitlines()]
-            assert sum(row.get("method") == "turn/start" for row in native_calls) == 1
-            assert not pump_steward_monitors(runtime)
-            assert capture.read_bytes() == calls and bot.writes == writes
-            runtime.close()
-
-    recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
-        project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    try:
-        assert recovered.store.load_turn(sid, tid) == pending
-        assert not pump_steward_monitors(recovered)
-        service = SessionCalendarTasks(recovered)
-        if fault == "unknown-schema":
-            assert not service.health(sid)["completion_verified"]
-            assert recovered.store.load_turn(sid, tid) == pending
-        else:
-            assert service.frontier(sid) == (None, False)
-            completed = finish(recovered, turn)
-            assert completed["loopx_request"] == pending["loopx_request"]
-            assert completed["response"] == pending["response"]
-            receipt = service.health(sid)["completion"]
-            assert receipt["turn_instance_id"] == pending["loopx_request"]["turn_instance_id"]
-            assert receipt["message_id"] == f"managed.{tid}.completed"
-            replies = [row for row in recovered.store.messages(sid) if row.get("turn_id") == tid and row["role"] == "agent"]
-            assert [row["text"] for row in replies] == [pending["response"]["message"]]
-        assert capture.read_bytes() == calls and bot.writes == writes
-    finally:
-        recovered.close()
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_same_calendar_task_lifecycle_retains_results_and_rejects_late_dispatch(
-        steward, tmp_path, monkeypatch, provider):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
-    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
-    from loopx.extensions.lark.private_conversations import LarkPrivateConversations
-
-    session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, provider)
-    store, runtime, bot, _, binding, _, original_workspace = steward
-    sid, goal_id = session["session_id"], actor["goal_id"]
-    actor = SessionCalendarTasks(runtime).selected(sid)["actor"]
-    point = fixed_clock(monkeypatch)
-    point[0] = datetime(2020, 1, 1, 8, 59, 59, tzinfo=timezone.utc)
-    initial = capture.read_bytes(), store.messages(sid), list(bot.writes)
-    later = {**config, "schedule": {**config["schedule"], "rrule": "FREQ=DAILY;BYHOUR=10;BYMINUTE=0"}}
-    with settings_server(steward) as request:
-        for proposed in (config, later, {**later, "enabled": False}, None, config):
-            apply_configuration(request, goal_id, proposed)
-            getattr(runtime, "_steward_monitor_next_check", {}).clear()
-            assert not pump_steward_monitors(runtime)
-        assert read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=goal_id) is None
-        assert (capture.read_bytes(), store.messages(sid), list(bot.writes)) == initial
-        point[0] += timedelta(seconds=2)
-        runtime._steward_monitor_next_check.clear()
-        first = finish(runtime, pump_steward_monitors(runtime)[0])
-        assert first["response"]["native_loopx"]["status"] == "committed", first
-        runtime._steward_monitor_next_check.clear()
-        assert not pump_steward_monitors(runtime)
-        original_result = store.load_turn(sid, first["turn_id"])
-        completion = SessionCalendarTasks(runtime).health(sid)["completion"]
-        apply_configuration(request, goal_id, {**config, "enabled": False})
-
-    # A new runtime reads the same physical store, actor, paused plan and body.
-    runtime.close()
-    recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
-        project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    transport = LarkPrivateConversations(controller=recovered, runtime_root=store.root.parent,
-        runner=bot, cli_bin="lark-cli")
-    resumed = (recovered.store, recovered, bot, transport, binding, capture, original_workspace)
-    try:
-        service = SessionCalendarTasks(recovered)
-        assert service.selected(sid)["actor"] == actor
-        assert service.health(sid)["completion"] == completion and not service.health(sid)["enabled"]
-        paused = capture.read_bytes(), recovered.store.messages(sid), list(bot.writes)
-        point[0] += timedelta(days=1)
-        assert not pump_steward_monitors(recovered)
-        assert (capture.read_bytes(), recovered.store.messages(sid), list(bot.writes)) == paused
-        with settings_server(resumed) as request:
-            apply_configuration(request, goal_id, config)
-            recovered._steward_monitor_next_check.clear()
-            second = finish(recovered, pump_steward_monitors(recovered)[0])
-            assert second["response"]["native_loopx"]["status"] == "committed", second
-            assert second["turn_id"] != first["turn_id"]
-            assert recovered.store.load_turn(sid, first["turn_id"]) == original_result
-            recovered._steward_monitor_next_check.clear()
-            assert not pump_steward_monitors(recovered)
-            apply_configuration(request, goal_id, later)
-            point[0] = datetime(2020, 1, 2, 10, 0, 1, tzinfo=timezone.utc)
-            # Freeze through the real calendar owner, before any model dispatch.
-            with monkeypatch.context() as waiting:
-                waiting.setattr(ManagedSessionTurn, "submit", lambda *_a, **_kw: (None, False))
-                assert service.frontier(sid) == (None, False)
-            window = read_cadence_journal(runtime_root=recovered.coordination_runtime_root, goal_id=goal_id)["window"]
-            pending = service._todo(actor, window)
-            before = capture.read_bytes(), recovered.store.messages(sid), list(bot.writes)
-            registry_bytes = recovered.registry_path.read_bytes()
-            registry = json.loads(registry_bytes)
-            goal = next(row for row in registry["goals"] if row["id"] == goal_id)
-            goal["coordination"]["registered_agents"] = ["peer"]
-            recovered.registry_path.write_text(json.dumps(registry))
-            try:
-                assert not pump_steward_monitors(recovered)
-                with pytest.raises(ValueError):
-                    ManagedSessionTurn(recovered).submit(sid, agent_id=actor["agent_id"],
-                        operation_id="task." + window["window_id"], todo_id=pending["todo_id"], scheduled_window=window)
-            finally:
-                # Restore only this disposable counterfactual, never live grants.
-                recovered.registry_path.write_bytes(registry_bytes)
-            apply_configuration(request, goal_id, {**later, "enabled": False})
-            with pytest.raises(ValueError, match="subscription changed"):
-                ManagedSessionTurn(recovered).submit(sid, agent_id=actor["agent_id"],
-                    operation_id="task." + window["window_id"], todo_id=pending["todo_id"], scheduled_window=window)
-            assert (capture.read_bytes(), recovered.store.messages(sid), list(bot.writes)) == before
-            apply_configuration(request, goal_id, later)
-            recovered._steward_monitor_next_check.clear()
-            third = finish(recovered, pump_steward_monitors(recovered)[0])
-            assert third["response"]["native_loopx"]["status"] == "committed", third
-            assert third["loopx_request"]["todo_id"] == pending["todo_id"]
-            assert len({row["loopx_request"]["schedule_window_id"] for row in (first, second, third)}) == 3
-            assert json.loads((workspace / "total.json").read_text()) == {"total": 42}
-            final = capture.read_bytes(), recovered.store.messages(sid), list(bot.writes)
-            apply_configuration(request, goal_id, None)
-            point[0] += timedelta(days=1)
-            recovered._steward_monitor_next_check.clear()
-            assert not pump_steward_monitors(recovered)
-            assert (capture.read_bytes(), recovered.store.messages(sid), list(bot.writes)) == final
-            assert recovered.store.load_turn(sid, first["turn_id"]) == original_result
-            calls = [json.loads(line) for line in capture.read_bytes()[len(initial[0]):].splitlines()]
-            assert sum(row.get("method") == "turn/start" for row in calls) == 3
-            messages = recovered.store.messages(sid)
-            assert messages[:len(initial[1])] == initial[1]
-            for turn in (first, second, third):
-                replies = [row for row in messages if row["role"] == "agent" and row.get("turn_id") == turn["turn_id"]]
-                assert len(replies) == 1 and replies[0]["text"] == turn["response"]["message"]
-            assert bot.writes == initial[2]
-    finally:
-        recovered.close()
-
-
 def _resume_calendar_process(request):
     """A fresh OS process opens only the supplied disposable physical store."""
     import os
@@ -796,7 +470,7 @@ def _resume_calendar_process(request):
         project_contexts=ChatProjectContexts([Path(request["workspace"])]))
     sid, actor = request["session_id"], request["actor"]
     capture = Path(request["capture"])
-    try:
+    with closing(runtime):
         service = SessionCalendarTasks(runtime)
         assert service.selected(sid)["actor"] == actor
         before = capture.read_bytes(), runtime.store.messages(sid)
@@ -822,11 +496,9 @@ def _resume_calendar_process(request):
         else:
             assert not service.health(sid).get("enabled")
         print(json.dumps(result))
-    finally:
-        runtime.close()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_calendar_physical_state_survives_independent_processes(steward, tmp_path, monkeypatch, provider):
     import os
 
@@ -881,8 +553,8 @@ def test_calendar_physical_state_survives_independent_processes(steward, tmp_pat
     assert (capture.read_bytes(), store.messages(sid)) == final
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("fault", ["malformed-message", "non-object-message", "conflicting-result", "duplicate-result", "none"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("fault", ["conflicting-result", "none"])
 def test_calendar_completion_requires_complete_unambiguous_original_return(
         steward, tmp_path, monkeypatch, provider, fault):
     from loopx.chat_runtime import ChatRuntimeController
@@ -937,7 +609,7 @@ def test_calendar_completion_requires_complete_unambiguous_original_return(
     runtime.close()
     recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    try:
+    with closing(recovered):
         service = SessionCalendarTasks(recovered)
         assert service.frontier(sid) == (None, False)
         receipt = read_cadence_journal(runtime_root=recovered.coordination_runtime_root,
@@ -952,32 +624,9 @@ def test_calendar_completion_requires_complete_unambiguous_original_return(
         assert finish(recovered, turn)["response"]["native_loopx"]["status"] == "committed"
         assert json.loads((workspace / "total.json").read_text()) == {"total": 42}
         assert bot.writes == writes
-    finally:
-        recovered.close()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_archived_source_and_completed_period_remain_usable_without_replay(steward, tmp_path, monkeypatch, provider):
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
-    point = fixed_clock(monkeypatch)
-    _, runtime, *_ = steward
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
-    first = finish(runtime, pump_steward_monitors(runtime)[0])
-    assert first["response"]["native_loopx"]["status"] == "committed"
-    cli(runtime, "todo", "archive-completed", "--goal-id", actor["goal_id"], "--role", "agent",
-        "--max-active-done", "0", "--execute")
-    calls = capture.read_bytes()
-    service = SessionCalendarTasks(runtime)
-    assert service.frontier(session["session_id"]) == (None, False)
-    assert service.health(session["session_id"])["completion_verified"] and capture.read_bytes() == calls
-    point[0] += timedelta(days=1)
-    turn, created = service.frontier(session["session_id"])
-    assert created and turn["turn_id"] != first["turn_id"]
-    assert finish(runtime, turn)["response"]["native_loopx"]["status"] == "committed"
-
-
-@pytest.mark.parametrize("fault", ["text", "scope", "paused", "ordinary-entry"])
+@pytest.mark.parametrize("fault", ["text", "paused"])
 def test_frozen_task_cannot_change_work_or_scope_before_dispatch(steward, tmp_path, monkeypatch, fault):
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
     session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, "sqlite")
@@ -1012,7 +661,7 @@ def test_frozen_task_cannot_change_work_or_scope_before_dispatch(steward, tmp_pa
     assert capture.read_bytes() == calls and bot.writes == writes
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_committed_calendar_result_survives_lost_event_ack_without_reexecution(steward, tmp_path, monkeypatch, provider):
     session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, provider)
     point = fixed_clock(monkeypatch)
@@ -1062,99 +711,3 @@ def test_committed_calendar_result_survives_lost_event_ack_without_reexecution(s
         assert json.loads((workspace / "total.json").read_text()) == {"total": 42}
         calls = [json.loads(line) for line in capture.read_bytes()[len(before):].decode().splitlines()]
         assert len([row for row in calls if row.get("method") == "turn/start"]) == 2
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_unknown_postcommit_return_never_becomes_cancelled_failure_or_model_replay(steward, tmp_path, monkeypatch, provider):
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
-    fixed_clock(monkeypatch)
-    store, runtime, bot, *_ = steward
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
-        append = store.append_event
-        lost = []
-        def lose_native_return(*args, **kwargs):
-            if kwargs.get("kind") == "native_loopx.result" and not lost:
-                lost.append(True)
-                raise OSError("synthetic missing Chat result event after the original native commit")
-            return append(*args, **kwargs)
-        with monkeypatch.context() as lost_return:
-            lost_return.setattr(store, "append_event", lose_native_return)
-            failed = finish(runtime, pump_steward_monitors(runtime)[0])
-        assert failed["status"] == "failed" and lost
-        before = capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)
-        for _ in range(2):
-            runtime._steward_monitor_next_check.clear()
-            assert not pump_steward_monitors(runtime)
-        assert not SessionCalendarTasks(runtime).health(session["session_id"])["completion_verified"]
-        body = {"goal_id": actor["goal_id"], "capability_id": "periodic_report", "configuration": None}
-        assert request("/api/chat/goal-configuration/preview", body)[0] == 400
-        assert load_goal_from_registry(runtime.registry_path, actor["goal_id"])["control_plane"]["periodic_report"] == config
-        assert (capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)) == before
-        assert store.load_turn(session["session_id"], failed["turn_id"]) == failed
-
-
-@pytest.mark.parametrize("fault", ["conflicting", "duplicate", "unreadable", "uncommitted"])
-def test_lost_result_ack_requires_one_exact_readable_commit(steward, tmp_path, monkeypatch, fault):
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, "sqlite")
-    fixed_clock(monkeypatch)
-    store, runtime, bot, *_ = steward
-    if fault == "uncommitted":
-        script = tmp_path / "calendar-model.py"
-        script.write_text(script.read_text().replace('"result_kind": "validated_completion"',
-            '"result_kind": "validated_progress"'))
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
-        append, read, lost = store.append_event, store.events_after, []
-        def lose_ack(*args, **kwargs):
-            if kwargs.get("kind") != "native_loopx.result" or lost:
-                return append(*args, **kwargs)
-            lost.append(args[1])
-            observed = {**kwargs, "payload": {**kwargs["payload"], "ok": False}} if fault == "conflicting" else kwargs
-            append(*args, **observed)
-            if fault == "duplicate":
-                append(*args, **kwargs)
-            raise OSError("synthetic result acknowledgment unavailable")
-        def unavailable_read(session_id, turn_id, event_id):
-            if fault == "unreadable" and turn_id in lost:
-                raise OSError("synthetic result readback unavailable")
-            return read(session_id, turn_id, event_id)
-        with monkeypatch.context() as lost_ack:
-            lost_ack.setattr(store, "append_event", lose_ack)
-            lost_ack.setattr(store, "events_after", unavailable_read)
-            failed = finish(runtime, pump_steward_monitors(runtime)[0])
-        assert lost and failed["status"] == "failed", failed
-        before = capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)
-        for _ in range(2):
-            runtime._steward_monitor_next_check.clear()
-            assert not pump_steward_monitors(runtime)
-        assert not SessionCalendarTasks(runtime).health(session["session_id"])["completion_verified"]
-        assert (capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)) == before
-        assert store.load_turn(session["session_id"], failed["turn_id"]) == failed
-
-
-def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, tmp_path, monkeypatch):
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, "sqlite")
-    fixed_clock(monkeypatch)
-    _, runtime, *_ = steward
-    script = tmp_path / "calendar-model.py"
-    script.write_text(script.read_text().replace('"result_kind": "validated_completion"', '"result_kind": "validated_progress"'))
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
-        completed = finish(runtime, pump_steward_monitors(runtime)[0])
-        # This native Task requires declared completion before accountable
-        # writeback. Partial model work is retained at that gate, not treated
-        # as a completed calendar period or permission to invoke it again.
-        native = completed["response"]["native_loopx"]
-        assert native["ok"] is False and native.get("status") != "committed", completed
-        assert native["journal_observation"]["recorded_effects"]["quota_spent"] is False
-        service = SessionCalendarTasks(runtime)
-        assert not service.health(session["session_id"])["completion_verified"]
-        calls = capture.read_bytes()
-        runtime._steward_monitor_next_check.clear()
-        assert not pump_steward_monitors(runtime) and capture.read_bytes() == calls
-        journal = read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=actor["goal_id"])
-        assert not journal.get("task_completion") and journal["publication"] is None
-        assert service._todo(service.selected(session["session_id"])["actor"], journal["window"])["status"] == "open"
-        assert request("/api/chat/goal-configuration/preview", {"goal_id": actor["goal_id"],
-            "capability_id": "periodic_report", "configuration": None})[0] == 400

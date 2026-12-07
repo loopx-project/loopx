@@ -24,6 +24,8 @@ from .effective_action import EffectiveAction
 from .error_codes import HeartbeatReceiptIdentityConflictError
 from .execution_preparation import quota_prepared_lease_receipt_fields
 from .heartbeat_receipt import (
+    heartbeat_admission_next_action_details,
+    heartbeat_admission_resume_details,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
     upgrade_identityless_heartbeat_receipt,
@@ -534,13 +536,11 @@ def quota_rollout_details(
         "quiet_noop_allowed": bool(agent_channel.get("quiet_noop_allowed")),
         "closeout_required": closeout_required,
     }
-    if closeout_required and selected_todo and selected_todo.get("todo_id") == todo_id:
-        # Freeze canonical selection facts at positive admission. Reentry must
-        # not mistake this already-runnable timer for a newly authored wait.
-        # The TypeScript recovery owner validates the comparison; unknown
-        # readiness and an absent timer remain explicit null facts here.
-        details["admission_resume_when"] = selected_todo.get("resume_when")
-        details["admission_resume_ready"] = selected_todo.get("resume_ready")
+    if closeout_required:
+        details.update(heartbeat_admission_resume_details(todo_id=todo_id, selected_todo=selected_todo))
+        details.update(heartbeat_admission_next_action_details(
+            todo_id=todo_id, agent_id=getattr(args, "agent_id", None), lane=payload.get("agent_lane_next_action"),
+        ))
     recovery = payload.get("unsettled_host_turn_recovery")
     if (
         not getattr(args, "scheduler_observation", False)
@@ -568,7 +568,9 @@ def quota_rollout_details(
             # otherwise lossy sources keep legacy strict recovery.
             try:
                 safe = _safe_details({"semantic_replan_review_kind": review["kind"],
-                    "semantic_replan_review_stop_condition": review["stop_condition"]})
+                    "semantic_replan_review_stop_condition": review["stop_condition"],
+                    **({"semantic_replan_review_frontier_revision": review["frontier_revision"]}
+                       if "frontier_revision" in review else {})})
             except ValueError:
                 safe = {}
             stop_condition = review.get("stop_condition")
@@ -592,6 +594,9 @@ def quota_rollout_details(
                     "semantic_replan_review_stop_condition_sha256": hashlib.sha256(
                         stop_condition.encode("utf-8")
                     ).hexdigest(),
+                    **({"semantic_replan_review_frontier_revision":
+                        safe["semantic_replan_review_frontier_revision"]}
+                       if "semantic_replan_review_frontier_revision" in safe else {}),
                 }
                 if stop_condition == AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION:
                     stop_details["semantic_replan_review_stop_contract_id"] = (

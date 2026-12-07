@@ -1064,13 +1064,13 @@ class CodexSession implements AgentSession {
 
   async close(): Promise<void> {
     this.voice?.handleClosed();
-    this.onClosed();
+    this.onPeerClosed();
     this.peer.close();
     await this.computer?.close();
   }
 
   /** The peer is gone: a running turn can only end as an error now. */
-  onClosed(): void {
+  onPeerClosed(): void {
     this.voice?.handleClosed();
     void this.computer?.close();
     if (this.turn) {
@@ -1410,13 +1410,13 @@ export class CodexAppServerAdapter implements AgentAdapter {
       {
         onNotification: (method, params) => holder.session?.onNotification(method, params),
         onRequest: async (method, params, id) => holder.session?.onRequest(method, params, id),
-        onClosed: () => holder.session?.onClosed(),
+        onClosed: () => holder.session?.onPeerClosed(),
       },
       this.name,
     );
 
     try {
-      await peer.request('initialize', { clientInfo: { name: 'loochat', title: 'LoopX', version: '0.1.0' }, capabilities: { experimentalApi: true } });
+      await peer.request('initialize', { clientInfo: { name: 'loopx-workbench', title: 'LoopX', version: '0.1.0' }, capabilities: { experimentalApi: true } });
       peer.notify('initialized', {});
 
       const mode = opts.permissionMode ? CODEX_MODES[opts.permissionMode] : null;
@@ -1434,9 +1434,10 @@ export class CodexAppServerAdapter implements AgentAdapter {
           ...toolConfig,
           ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy, approvalsReviewer: mode.approvalsReviewer } : {}),
         });
+        if (res?.thread?.id !== opts.resumeId) throw new Error('Codex did not confirm the original native session on resume');
+        threadId = opts.resumeId;
         nativeModel = res?.model;
         nativeEffort = res?.reasoningEffort;
-        threadId = String(res?.thread?.id ?? opts.resumeId);
       } else {
         const res = await peer.request('thread/start', {
           cwd: opts.cwd,
@@ -1448,6 +1449,14 @@ export class CodexAppServerAdapter implements AgentAdapter {
         nativeEffort = res?.reasoningEffort;
         threadId = String(res?.thread?.id ?? '');
         if (!threadId) throw new Error('Codex did not return a thread id');
+        if (opts.newSessionTitle) {
+          // A bare thread/start can return an id before its native rollout exists.
+          // Materialize it before the hub can save the binding or dispatch a prompt.
+          await peer.request('thread/name/set', { threadId, name: opts.newSessionTitle }).catch((error: unknown) => {
+            // Older providers can still start ordinary work without the naming RPC.
+            if (!(error instanceof RpcError && error.code === -32601)) throw error;
+          });
+        }
       }
 
       const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages);
@@ -1483,7 +1492,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const run = async () => {
-        await peer.request('initialize', { clientInfo: { name: 'loochat', title: 'LoopX', version: '0.1.0' }, capabilities: { experimentalApi: true } });
+        await peer.request('initialize', { clientInfo: { name: 'loopx-workbench', title: 'LoopX', version: '0.1.0' }, capabilities: { experimentalApi: true } });
         peer.notify('initialized', {});
         return job(peer);
       };

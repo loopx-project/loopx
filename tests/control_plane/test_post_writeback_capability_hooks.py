@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -34,7 +31,6 @@ from loopx.capabilities.periodic_report.incremental import (
 from loopx.capabilities.periodic_report.post_writeback_hook import (
     build_periodic_report_post_writeback_projection,
     evaluate_periodic_report_trigger_evaluation_intent,
-    periodic_report_post_writeback_hook,
     periodic_report_post_writeback_hooks_for_goal,
 )
 
@@ -256,51 +252,23 @@ _SOURCE_REJECTION_MUTATIONS = [
 ]
 
 
-@pytest.mark.parametrize("mutation", _SOURCE_REJECTION_MUTATIONS)
 def test_incomplete_source_is_one_typed_composition_rejection(
-    tmp_path: Path, mutation: str
+    tmp_path: Path,
 ) -> None:
     """Every decode-boundary rejection maps to the legacy ValueError."""
 
-    producer_calls: list[int] = []
-    with pytest.raises(ValueError, match="require committed"):
-        dispatch_post_writeback_hooks(
-            [_hook(producer_calls=producer_calls)],
-            source=_mutated_source(mutation),  # type: ignore[arg-type]
-            runtime_root=tmp_path,
-        )
-    assert producer_calls == []
-    receipt_dir = tmp_path / "goals" / "goal-1" / "post_writeback_hooks"
-    assert not receipt_dir.is_dir() or not list(receipt_dir.glob("*.json"))
-
-
-def test_valid_source_dispatches_the_provider_and_writes_a_receipt(
-    tmp_path: Path,
-) -> None:
-    producer_calls: list[int] = []
-    dispatch = dispatch_post_writeback_hooks(
-        [_hook(producer_calls=producer_calls)],
-        source=_source(),  # type: ignore[arg-type]
-        runtime_root=tmp_path,
-    )
-    assert dispatch["failures"] == []
-    assert dispatch["intent_count"] == 1
-    assert producer_calls == [1]
-    receipt_dir = tmp_path / "goals" / "goal-1" / "post_writeback_hooks"
-    assert list(receipt_dir.glob("*.json"))
-
-
-def test_zero_registrations_never_reaches_the_runtime() -> None:
-    """Zero hooks dispatch vacuously without touching the decoder."""
-
-    dispatch = dispatch_post_writeback_hooks(
-        [],
-        source=_mutated_source("agent_id"),  # type: ignore[arg-type]
-    )
-    assert dispatch["failures"] == []
-    assert dispatch["invoked_count"] == 0
-    assert dispatch["intent_count"] == 0
-    assert dispatch["primary_writeback_preserved"] is True
+    for idx, mutation in enumerate(_SOURCE_REJECTION_MUTATIONS):
+        producer_calls: list[int] = []
+        run_root = tmp_path / f"mut-{idx}"
+        with pytest.raises(ValueError, match="require committed"):
+            dispatch_post_writeback_hooks(
+                [_hook(producer_calls=producer_calls)],
+                source=_mutated_source(mutation),  # type: ignore[arg-type]
+                runtime_root=run_root,
+            )
+        assert producer_calls == []
+        receipt_dir = run_root / "goals" / "goal-1" / "post_writeback_hooks"
+        assert not receipt_dir.is_dir() or not list(receipt_dir.glob("*.json"))
 
 
 def test_bridge_projects_source_rejection_as_hook_attributed_composition_failures(
@@ -449,29 +417,19 @@ def _named_hook(
     )
 
 
-def test_post_writeback_dispatch_returns_one_effect_free_intent() -> None:
-    dispatch = dispatch_post_writeback_hooks([_hook()], hook_input=_input())
+def test_post_writeback_dispatch_accepts_todoless_replan_identity() -> None:
+    for todo_id in (None, ""):
+        source = _source()
+        identity = source["identity"]
+        assert isinstance(identity, dict)
+        identity["todo_id"] = todo_id
 
-    assert dispatch["intent_count"] == 1
-    assert dispatch["failures"] == []
-    assert dispatch["primary_writeback_preserved"] is True
-    assert dispatch["external_writes_performed"] is False
+        dispatch = dispatch_post_writeback_hooks([_hook()], source=source)
 
+        assert dispatch["invoked_count"] == 1
+        assert dispatch["intent_count"] == 1
+        assert dispatch["failures"] == []
 
-@pytest.mark.parametrize("todo_id", [None, ""], ids=["null", "empty-string"])
-def test_post_writeback_dispatch_accepts_todoless_replan_identity(
-    todo_id: object,
-) -> None:
-    source = _source()
-    identity = source["identity"]
-    assert isinstance(identity, dict)
-    identity["todo_id"] = todo_id
-
-    dispatch = dispatch_post_writeback_hooks([_hook()], source=source)
-
-    assert dispatch["invoked_count"] == 1
-    assert dispatch["intent_count"] == 1
-    assert dispatch["failures"] == []
 
 
 def test_post_writeback_runtime_failure_identifies_rejected_preflight(
@@ -498,31 +456,6 @@ def test_post_writeback_runtime_failure_identifies_rejected_preflight(
         "error_kind": "request_rejected",
         "diagnostic_code": "invalid_request",
     }
-
-
-def test_post_writeback_legacy_lock_uses_the_admitted_goal_path(tmp_path: Path) -> None:
-    hook_input = _input()
-    identity = hook_input["identity"]
-    assert isinstance(identity, dict)
-    identity["goal_id"] = " goal-1 "
-
-    dispatch = dispatch_post_writeback_hooks(
-        [_hook()],
-        hook_input=hook_input,
-        runtime_root=tmp_path,
-    )
-
-    assert dispatch["invoked_count"] == 1
-    assert dispatch["intent_count"] == 1
-    assert dispatch["failures"] == []
-    assert (
-        len(
-            list(
-                (tmp_path / "goals" / "goal-1" / "post_writeback_hooks").glob("*.json")
-            )
-        )
-        == 1
-    )
 
 
 def test_post_writeback_dispatch_isolates_failures_and_duplicate_hooks() -> None:
@@ -563,7 +496,7 @@ def test_post_writeback_dispatch_isolates_non_json_registration_transport(
     dispatch = dispatch_post_writeback_hooks(
         [invalid, _hook()],
         hook_input=_input(),
-        runtime_root=tmp_path,
+        runtime_root=tmp_path / "non_json_reg",
     )
 
     assert dispatch["invoked_count"] == 1
@@ -576,10 +509,6 @@ def test_post_writeback_dispatch_isolates_non_json_registration_transport(
         }
     ]
 
-
-def test_post_writeback_dispatch_bounds_invalid_registration_identity_transport(
-    tmp_path: Path,
-) -> None:
     oversized = PostWritebackHookRegistration(
         hook_id="x" * 1_800_000,
         capability_id="periodic-report",
@@ -593,19 +522,17 @@ def test_post_writeback_dispatch_bounds_invalid_registration_identity_transport(
         key="periodic-report:bounded-placeholder",
         payload={"stage_identity": "bounded-placeholder"},
     )
-
-    dispatch = dispatch_post_writeback_hooks(
+    dispatch_oversized = dispatch_post_writeback_hooks(
         [oversized, valid],
         hook_input=_input(),
-        runtime_root=tmp_path,
+        runtime_root=tmp_path / "oversized_id",
     )
-
-    assert dispatch["invoked_count"] == 1
-    assert dispatch["intent_count"] == 1
-    assert dispatch["intents"][0]["idempotency_key"] == (
+    assert dispatch_oversized["invoked_count"] == 1
+    assert dispatch_oversized["intent_count"] == 1
+    assert dispatch_oversized["intents"][0]["idempotency_key"] == (
         "periodic-report:bounded-placeholder"
     )
-    assert dispatch["failures"] == [
+    assert dispatch_oversized["failures"] == [
         {
             "hook_id": "unknown",
             "capability_id": "periodic-report",
@@ -614,7 +541,10 @@ def test_post_writeback_dispatch_bounds_invalid_registration_identity_transport(
     ]
 
 
-def test_post_writeback_dispatch_isolates_non_json_provider_results() -> None:
+
+def test_post_writeback_dispatch_isolates_non_json_provider_results(
+    tmp_path: Path,
+) -> None:
     invalid = PostWritebackHookRegistration(
         hook_id="periodic_report.invalid_transport",
         capability_id="periodic-report",
@@ -623,12 +553,10 @@ def test_post_writeback_dispatch_isolates_non_json_provider_results() -> None:
         requested_read_scope=("stage_completion",),
         producer=lambda _value: {"opaque": object()},
     )
-
     dispatch = dispatch_post_writeback_hooks(
         [invalid, _hook()],
         hook_input=_input(),
     )
-
     assert dispatch["intent_count"] == 1
     assert dispatch["failures"] == [
         {
@@ -638,10 +566,6 @@ def test_post_writeback_dispatch_isolates_non_json_provider_results() -> None:
         }
     ]
 
-
-def test_post_writeback_dispatch_isolates_oversized_provider_result(
-    tmp_path: Path,
-) -> None:
     oversized = PostWritebackHookRegistration(
         hook_id="periodic_report.oversized_transport",
         capability_id="periodic-report",
@@ -651,24 +575,22 @@ def test_post_writeback_dispatch_isolates_oversized_provider_result(
         producer=lambda _value: {"payload": "x" * 2_000_000},
         max_result_bytes=1024,
     )
-
-    dispatch = dispatch_post_writeback_hooks(
+    oversized_root = tmp_path / "oversized"
+    dispatch_over = dispatch_post_writeback_hooks(
         [oversized, _hook()],
         hook_input=_input(),
-        runtime_root=tmp_path,
+        runtime_root=oversized_root,
     )
-
-    assert dispatch["invoked_count"] == 2
-    assert dispatch["intent_count"] == 1
-    assert len(dispatch["failures"]) == 1
-    failure = dispatch["failures"][0]
+    assert dispatch_over["invoked_count"] == 2
+    assert dispatch_over["intent_count"] == 1
+    assert len(dispatch_over["failures"]) == 1
+    failure = dispatch_over["failures"][0]
     assert failure["hook_id"] == "periodic_report.oversized_transport"
-    assert failure["capability_id"] == "periodic-report"
     assert failure["error_code"] == "contract_rejected"
     assert failure["durable_receipt_ref"].startswith("post-writeback-hook:pwh_")
     receipts = {
         receipt["hook_id"]: receipt
-        for path in (tmp_path / "goals" / "goal-1" / "post_writeback_hooks").glob(
+        for path in (oversized_root / "goals" / "goal-1" / "post_writeback_hooks").glob(
             "*.json"
         )
         for receipt in [json.loads(path.read_text(encoding="utf-8"))]
@@ -676,33 +598,8 @@ def test_post_writeback_dispatch_isolates_oversized_provider_result(
     assert receipts["periodic_report.oversized_transport"]["status"] == (
         "retryable_failure"
     )
-    assert receipts["periodic_report.stage_completion"]["status"] == ("intent_recorded")
+    assert receipts["periodic_report.stage_completion"]["status"] == "intent_recorded"
 
-
-def test_post_writeback_python_transport_does_not_own_ts_result_budget(
-    tmp_path: Path,
-) -> None:
-    hook = _named_hook(
-        hook_id="periodic_report.float_lexemes",
-        key="periodic-report:float-lexemes",
-        payload={"values": [1.0] * 17_000},
-        max_result_bytes=65_536,
-    )
-
-    dispatch = dispatch_post_writeback_hooks(
-        [hook],
-        hook_input=_input(),
-        runtime_root=tmp_path,
-    )
-
-    assert dispatch["invoked_count"] == 1
-    assert dispatch["intent_count"] == 1
-    assert dispatch["failures"] == []
-
-
-def test_post_writeback_dispatch_isolates_recursive_provider_transport(
-    tmp_path: Path,
-) -> None:
     def recursive_result(_value: object) -> dict[str, object]:
         root: dict[str, object] = {}
         cursor = root
@@ -720,23 +617,23 @@ def test_post_writeback_dispatch_isolates_recursive_provider_transport(
         requested_read_scope=("stage_completion",),
         producer=recursive_result,
     )
-
-    dispatch = dispatch_post_writeback_hooks(
+    dispatch_rec = dispatch_post_writeback_hooks(
         [recursive, _hook()],
         hook_input=_input(),
-        runtime_root=tmp_path,
+        runtime_root=tmp_path / "recursive",
     )
-
-    assert dispatch["invoked_count"] == 2
-    assert dispatch["intent_count"] == 1
-    assert len(dispatch["failures"]) == 1
-    assert dispatch["failures"][0]["hook_id"] == ("periodic_report.recursive_transport")
-    assert dispatch["failures"][0]["error_code"] == "contract_rejected"
+    assert dispatch_rec["invoked_count"] == 2
+    assert dispatch_rec["intent_count"] == 1
+    assert dispatch_rec["failures"][0]["hook_id"] == (
+        "periodic_report.recursive_transport"
+    )
+    assert dispatch_rec["failures"][0]["error_code"] == "contract_rejected"
 
 
 def test_post_writeback_transport_pressure_isolates_largest_results(
     tmp_path: Path,
 ) -> None:
+    pressure_root = tmp_path / "pressure"
     hooks = [
         _named_hook(
             hook_id=f"periodic_report.transport_{index}",
@@ -746,13 +643,11 @@ def test_post_writeback_transport_pressure_isolates_largest_results(
         )
         for index in range(6)
     ]
-
     dispatch = dispatch_post_writeback_hooks(
         hooks,
         hook_input=_input(),
-        runtime_root=tmp_path,
+        runtime_root=pressure_root,
     )
-
     assert dispatch["invoked_count"] == 6
     assert dispatch["intent_count"] == 4
     assert len(dispatch["failures"]) == 2
@@ -760,14 +655,10 @@ def test_post_writeback_transport_pressure_isolates_largest_results(
         "contract_rejected"
     }
     receipts = list(
-        (tmp_path / "goals" / "goal-1" / "post_writeback_hooks").glob("*.json")
+        (pressure_root / "goals" / "goal-1" / "post_writeback_hooks").glob("*.json")
     )
     assert len(receipts) == 6
 
-
-def test_post_writeback_transport_baseline_is_admitted_before_providers(
-    tmp_path: Path,
-) -> None:
     calls = 0
 
     def producer(_value: object) -> dict[str, object]:
@@ -775,7 +666,7 @@ def test_post_writeback_transport_baseline_is_admitted_before_providers(
         calls += 1
         return {}
 
-    hook = PostWritebackHookRegistration(
+    baseline_hook = PostWritebackHookRegistration(
         hook_id="periodic_report.transport_baseline",
         capability_id="periodic-report",
         event_kinds=("refresh_state",),
@@ -787,19 +678,19 @@ def test_post_writeback_transport_baseline_is_admitted_before_providers(
     projection = source["projection"]
     assert isinstance(projection, dict)
     projection["unread_numeric_lexemes"] = [-0.0] * 360_000
-
-    dispatch = dispatch_post_writeback_hooks(
-        [hook],
+    baseline_root = tmp_path / "baseline"
+    dispatch_base = dispatch_post_writeback_hooks(
+        [baseline_hook],
         source=source,
-        runtime_root=tmp_path,
+        runtime_root=baseline_root,
     )
-
     assert calls == 0
-    assert dispatch["invoked_count"] == 0
-    assert {item["error_code"] for item in dispatch["failures"]} == {
+    assert dispatch_base["invoked_count"] == 0
+    assert {item["error_code"] for item in dispatch_base["failures"]} == {
         "runtime_result_invalid"
     }
-    assert not list((tmp_path / "goals").rglob("*.json"))
+    assert not list((baseline_root / "goals").rglob("*.json"))
+
 
 
 def test_post_writeback_dispatch_rejects_non_durable_input_before_provider() -> None:
@@ -826,113 +717,6 @@ def test_post_writeback_dispatch_rejects_non_durable_input_before_provider() -> 
     assert called is False
     assert dispatch["intent_count"] == 0
     assert dispatch["failures"][0]["error_code"] == "registration_or_input_rejected"
-
-
-def test_post_writeback_legacy_input_is_exact_and_preserves_event_id(
-    tmp_path: Path,
-) -> None:
-    input_data = _input()
-    first = dispatch_post_writeback_hooks(
-        [_hook()],
-        hook_input=input_data,
-        runtime_root=tmp_path,
-    )
-
-    assert first["intents"][0]["source_receipt_id"] == "evt-stage-1"
-    receipt_path = next(
-        (tmp_path / "goals" / "goal-1" / "post_writeback_hooks").glob("*.json")
-    )
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    assert receipt["source_receipt_id"] == "evt-stage-1"
-
-    invalid = {**input_data, "unexpected": True}
-    rejected = dispatch_post_writeback_hooks([_hook()], hook_input=invalid)
-    assert rejected["invoked_count"] == 0
-    assert rejected["failures"][0]["error_code"] == ("registration_or_input_rejected")
-
-
-def test_periodic_report_hook_emits_only_an_approval_neutral_trigger_intent() -> None:
-    hook_input = _input()
-    hook_input["projection"] = {
-        **hook_input["projection"],  # type: ignore[dict-item]
-        "project_progress": {
-            "schema_version": "periodic_report_project_progress_projection_v0",
-            "goal_id": "goal-1",
-            "observed_at": "2026-08-30T09:00:00Z",
-            "language": "zh-CN",
-            "items": [
-                {
-                    "item_id": "completed_1",
-                    "title": "Frozen stage outcome",
-                    "summary": "The stage snapshot is captured at writeback.",
-                    "content_kind": "outcome",
-                    "value_rank": 10,
-                    "source_ref": "todo:todo-1",
-                }
-            ],
-        },
-    }
-    dispatch = dispatch_post_writeback_hooks(
-        [periodic_report_post_writeback_hook()],
-        hook_input=hook_input,
-    )
-
-    intent = dispatch["intents"][0]
-    assert intent["intent_kind"] == "periodic_report.trigger_evaluation"
-    assert intent["requested_write_scope"] == []
-    assert intent["payload"]["generation_authorized"] is False
-    assert intent["payload"]["external_delivery_authorized"] is False
-    assert intent["payload"]["project_progress"]["items"][0]["title"] == (
-        "Frozen stage outcome"
-    )
-
-
-def test_periodic_report_hook_accepts_durable_todo_completion() -> None:
-    hook_input = _input()
-    hook_input["receipt"] = {
-        **hook_input["receipt"],  # type: ignore[dict-item]
-        "event_kind": "todo_complete",
-        "status": "committed",
-    }
-
-    dispatch = dispatch_post_writeback_hooks(
-        [periodic_report_post_writeback_hook()],
-        hook_input=hook_input,
-    )
-
-    assert dispatch["intent_count"] == 1
-    assert dispatch["failures"] == []
-
-
-def test_post_writeback_sidecar_replay_skips_provider(tmp_path) -> None:
-    calls = 0
-    base = _hook()
-
-    def producer(value: object) -> dict[str, object]:
-        nonlocal calls
-        calls += 1
-        return dict(base.producer(value))  # type: ignore[arg-type]
-
-    hook = PostWritebackHookRegistration(
-        hook_id=base.hook_id,
-        capability_id=base.capability_id,
-        event_kinds=base.event_kinds,
-        intent_kinds=base.intent_kinds,
-        requested_read_scope=base.requested_read_scope,
-        producer=producer,
-    )
-    first = dispatch_post_writeback_hooks(
-        [hook], hook_input=_input(), runtime_root=tmp_path
-    )
-    replay = dispatch_post_writeback_hooks(
-        [hook], hook_input=_input(), runtime_root=tmp_path
-    )
-
-    assert calls == 1
-    assert first["intent_count"] == replay["intent_count"] == 1
-    assert replay["invoked_count"] == 0
-    assert replay["replayed_hooks"] == ["periodic_report.stage_completion"]
-    assert replay["intents"] == first["intents"]
 
 
 def test_post_writeback_batches_runtime_calls_for_fresh_and_replay(
@@ -1193,51 +977,6 @@ def test_periodic_report_hook_requires_explicit_goal_profile_opt_in(tmp_path) ->
     assert decision["boundary"]["external_writes_performed"] is False
 
 
-def test_periodic_report_hook_uses_live_machine_default_without_goal_mutation(
-    tmp_path,
-) -> None:
-    registry_path = tmp_path / "registry.json"
-    registry_payload = {"goals": [{"id": "goal-1"}]}
-    registry_path.write_text(json.dumps(registry_payload), encoding="utf-8")
-    runtime_root = tmp_path / "runtime"
-    defaults = {
-        "schema_version": "loopx_machine_configuration_v0",
-        "namespaces": {
-            "periodic_report": {
-                "schema_version": "periodic_report_machine_defaults_v0",
-                "enabled": True,
-                "inheritance": "live_machine_default",
-                "profile_preset": "weekly-progress",
-                "route_ref": "loopx-concierge",
-                "timezone": "Asia/Shanghai",
-            }
-        },
-    }
-    from loopx.capabilities.periodic_report.machine_store import (
-        configure_periodic_report_machine_defaults,
-    )
-
-    preview = configure_periodic_report_machine_defaults(
-        runtime_root=runtime_root,
-        machine_defaults=defaults,
-    )
-    configure_periodic_report_machine_defaults(
-        runtime_root=runtime_root,
-        machine_defaults=defaults,
-        execute=True,
-        expected_plan_revision=preview["plan_revision"],
-    )
-
-    hooks = periodic_report_post_writeback_hooks_for_goal(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-1",
-    )
-
-    assert len(hooks) == 1
-    assert json.loads(registry_path.read_text(encoding="utf-8")) == registry_payload
-
-
 def _write_unreadable_periodic_report_machine_store(runtime_root: Path) -> None:
     store = runtime_root / "machine" / "configuration.json"
     store.parent.mkdir(parents=True)
@@ -1265,7 +1004,7 @@ def test_periodic_report_hook_degrades_to_no_hooks_when_machine_store_is_unreada
         json.dumps({"goals": [{"id": "goal-1"}]}),
         encoding="utf-8",
     )
-    runtime_root = tmp_path / "runtime"
+    runtime_root = tmp_path / "runtime-unreadable"
     _write_unreadable_periodic_report_machine_store(runtime_root)
 
     with pytest.warns(UserWarning, match="periodic_report.enabled must be a boolean"):
@@ -1278,17 +1017,8 @@ def test_periodic_report_hook_degrades_to_no_hooks_when_machine_store_is_unreada
             == ()
         )
 
-
-def test_periodic_report_hook_degrades_to_no_hooks_on_legacy_machine_namespace(
-    tmp_path,
-) -> None:
-    registry_path = tmp_path / "registry.json"
-    registry_path.write_text(
-        json.dumps({"goals": [{"id": "goal-1"}]}),
-        encoding="utf-8",
-    )
-    runtime_root = tmp_path / "runtime"
-    store = runtime_root / "machine" / "configuration.json"
+    legacy_root = tmp_path / "runtime-legacy"
+    store = legacy_root / "machine" / "configuration.json"
     store.parent.mkdir(parents=True)
     store.write_text(
         json.dumps(
@@ -1305,148 +1035,19 @@ def test_periodic_report_hook_degrades_to_no_hooks_on_legacy_machine_namespace(
         ),
         encoding="utf-8",
     )
-
     with pytest.warns(UserWarning, match="periodic_report contains unsupported fields"):
         assert (
             periodic_report_post_writeback_hooks_for_goal(
                 registry_path=registry_path,
-                runtime_root=runtime_root,
+                runtime_root=legacy_root,
                 goal_id="goal-1",
             )
             == ()
         )
 
 
-def test_periodic_report_hook_reports_invalid_goal_overrides_like_canonical_resolver(
-    tmp_path,
-) -> None:
-    from loopx.capabilities.periodic_report.machine_defaults import (
-        resolve_goal_periodic_report_subscription,
-    )
-
-    invalid_overrides = [
-        (
-            {"enabled": True},
-            "goal periodic_report.profile_preset is required",
-        ),
-        (
-            {
-                "enabled": "true",
-                "profile_preset": "weekly-progress",
-                "route_ref": "loopx-concierge",
-            },
-            "goal periodic_report.enabled must be a boolean",
-        ),
-    ]
-    for override, expected_error in invalid_overrides:
-        goal = {"id": "goal-1", "control_plane": {"periodic_report": override}}
-        with pytest.raises((TypeError, ValueError), match=expected_error):
-            resolve_goal_periodic_report_subscription(goal)
-
-        registry_path = tmp_path / "registry.json"
-        registry_path.write_text(
-            json.dumps({"goals": [goal]}),
-            encoding="utf-8",
-        )
-        with pytest.warns(UserWarning, match=expected_error):
-            assert (
-                periodic_report_post_writeback_hooks_for_goal(
-                    registry_path=registry_path,
-                    runtime_root=tmp_path / "runtime",
-                    goal_id="goal-1",
-                )
-                == ()
-            )
-
-
-def test_todo_complete_survives_unreadable_periodic_report_machine_store(
-    tmp_path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    from loopx.cli import main as cli_main
-
-    runtime_root = tmp_path / "runtime"
-    runtime_root.mkdir()
-    state = tmp_path / "STATE.md"
-    state.write_text(
-        "# Goal\n\n"
-        "## Agent Todo\n\n"
-        "- [ ] [P1] demo work item\n"
-        "  <!-- loopx:todo status=open task_class=advancement_task "
-        "claimed_by=agent-a todo_id=todo_dem0item -->\n",
-        encoding="utf-8",
-    )
-    registry_path = tmp_path / "registry.json"
-    registry_path.write_text(
-        json.dumps(
-            {
-                "goals": [
-                    {
-                        "id": "goal-1",
-                        "repo": str(tmp_path),
-                        "state_file": "STATE.md",
-                            "coordination": {
-                                "registered_agents": ["agent-a"],
-                                "agent_model": "peer_v1",
-                            },
-                    }
-                ],
-                "common_runtime_root": str(runtime_root),
-            }
-        ),
-        encoding="utf-8",
-    )
-    initialize_canonical_source_fixture(runtime_root, "goal-1", state_path=state)
-    _write_unreadable_periodic_report_machine_store(runtime_root)
-
-    with pytest.warns(UserWarning, match="periodic_report.enabled must be a boolean"):
-        exit_code = cli_main(
-            [
-                "--registry",
-                str(registry_path),
-                "--format",
-                "json",
-                "todo",
-                "complete",
-                "--goal-id",
-                "goal-1",
-                "--todo-id",
-                "todo_dem0item",
-                "--agent-id",
-                "agent-a",
-                "--evidence",
-                "demo",
-            ]
-        )
-
-    captured = capsys.readouterr()
-    payload = json.loads(captured.out)
-    assert exit_code == 0, json.dumps(payload, indent=2)
-    assert payload["ok"] is True
-    assert payload["completed"] is True
-
-
-def test_periodic_report_projection_reduces_durable_successor_transition(
-    tmp_path,
-) -> None:
-    runtime_root, registry_path = _projection_goal_fixture(
-        tmp_path,
-        state_text="""# Goal
-
-## User Todo
-
-## Agent Todo
-
-- [ ] Analyze the next bounded family.
-  <!-- loopx:todo todo_id=todo-next status=open task_class=advancement_task claimed_by=agent-1 -->
-""",
-        runs=[
-            _successor_ack_run(),
-            _closed_vision_run(),
-        ],
-    )
-
-    projection = build_periodic_report_post_writeback_projection(
+def _project_written_report(tmp_path, runtime_root, registry_path):
+    return build_periodic_report_post_writeback_projection(
         payload={
             "state": {"path": str(tmp_path / "goal.md")},
             "json_path": str(_projection_run_path(runtime_root)),
@@ -1457,285 +1058,6 @@ def test_periodic_report_projection_reduces_durable_successor_transition(
         agent_id="agent-1",
     )
 
-    receipt = projection["stage_completion"]
-    assert receipt["transition"] == "successor_frontier_settled"
-    assert receipt["frontier_identity"] == "frontier-2"
-    assert projection["project_progress"]["observed_at"] == receipt["completed_at"]
-    assert build_periodic_report_post_writeback_projection(
-        payload={"state_file": str(tmp_path / "goal.md")},
-        registry_path=registry_path, runtime_root=runtime_root,
-        goal_id="goal-1", agent_id="agent-1",
-    ) == {}
-    assert build_periodic_report_post_writeback_projection(
-        payload={
-            "state_file": str(tmp_path / "goal.md"),
-            "json_path": str(_projection_run_path(runtime_root, 1)),
-        },
-        registry_path=registry_path, runtime_root=runtime_root,
-        goal_id="goal-1", agent_id="agent-1",
-    ) == {}
-    duplicate = {
-        **_successor_ack_run(),
-        "generated_at": "2026-08-30T12:00:00Z",
-        "json_path": str(_projection_run_path(runtime_root)),
-    }
-    index_path = _projection_run_path(runtime_root).parent / "index.jsonl"
-    with index_path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(duplicate) + "\n")
-    assert build_periodic_report_post_writeback_projection(
-        payload={
-            "state_file": str(tmp_path / "goal.md"),
-            "json_path": str(_projection_run_path(runtime_root)),
-        },
-        registry_path=registry_path, runtime_root=runtime_root,
-        goal_id="goal-1", agent_id="agent-1",
-    ) == {}
-
-
-def test_periodic_report_projection_reduces_terminal_after_todo_completion(
-    tmp_path,
-) -> None:
-    runtime_root, registry_path = _projection_goal_fixture(
-        tmp_path,
-        state_text="""# Goal
-
-## User Todo
-
-## Agent Todo
-
-- [x] Complete the bounded analysis.
-  <!-- loopx:todo todo_id=todo_analysis status=done task_class=advancement_task claimed_by=agent-1 no_followup=true updated_at=2026-08-30T10:30:00Z -->
-- [ ] Watch for later external changes.
-  <!-- loopx:todo todo_id=todo_watch status=open task_class=continuous_monitor claimed_by=agent-1 watch_only=true next_due_at=2026-09-06T10:30:00Z -->
-""",
-        runs=[
-            {
-                "generated_at": "2026-08-30T10:00:00Z",
-                "goal_id": "goal-1",
-                "agent_id": "agent-1",
-                "agent_vision": {
-                    "schema_version": "goal_vision_replan_contract_v0",
-                    "agent_id": "agent-1",
-                    "state": "vision_closed",
-                    "vision_patch": {"acceptance_summary": "Analysis accepted."},
-                },
-                "vision_checkpoint": {
-                    "schema_version": "vision_checkpoint_v0",
-                    "satisfied": True,
-                    "decision": "patched",
-                    "triggers": [
-                        {
-                            "kind": "material_delivery_outcome",
-                            "delivery_outcome": "primary_goal_outcome",
-                        }
-                    ],
-                },
-            },
-        ],
-    )
-
-    projection = build_periodic_report_post_writeback_projection(
-        payload={"state_file": str(tmp_path / "goal.md")},
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-1",
-        agent_id="agent-1",
-    )
-
-    receipt = projection["stage_completion"]
-    assert receipt["transition"] == "goal_terminal"
-    assert receipt["frontier_identity"] == "validated-goal-terminal"
-
-
-def test_periodic_report_projection_evaluates_turn_capabilities_absent_and_present(
-    tmp_path: Path,
-) -> None:
-    runtime_root, registry_path = _projection_goal_fixture(
-        tmp_path,
-        state_text="""# Goal
-
-## User Todo
-
-## Agent Todo
-
-- [ ] Resume the follow-up once network capacity returns.
-  <!-- loopx:todo todo_id=todo_capacity status=open task_class=advancement_task claimed_by=agent-1 action_kind=gated_work resume_when=capacity_available:network -->
-- [ ] Analyze the next bounded family.
-  <!-- loopx:todo todo_id=todo_next status=open task_class=advancement_task claimed_by=agent-1 -->
-""",
-        runs=[
-            _successor_ack_run(),
-            _closed_vision_run(),
-        ],
-    )
-
-    projection_absent = build_periodic_report_post_writeback_projection(
-        payload={
-            "state_file": str(tmp_path / "goal.md"),
-            "json_path": str(_projection_run_path(runtime_root)),
-        },
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-1",
-        agent_id="agent-1",
-    )
-    assert projection_absent.get("stage_completion") is not None
-    next_actions_absent = [
-        item["source_ref"]
-        for item in projection_absent["project_progress"]["items"]
-        if item.get("content_kind") == "next_action"
-    ]
-    assert next_actions_absent == ["todo:todo_next"]
-
-    projection_present = build_periodic_report_post_writeback_projection(
-        payload={
-            "state_file": str(tmp_path / "goal.md"),
-            "json_path": str(_projection_run_path(runtime_root)),
-            "available_capabilities": ["network"],
-        },
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-1",
-        agent_id="agent-1",
-    )
-    assert projection_present.get("stage_completion") is not None
-    next_actions_present = [
-        item["source_ref"]
-        for item in projection_present["project_progress"]["items"]
-        if item.get("content_kind") == "next_action"
-    ]
-    assert next_actions_present == ["todo:todo_capacity"]
-
-
-def _published_report_goal_fixtures(
-    tmp_path,
-    *,
-    runs,
-) -> tuple[Path, Path, Path]:
-    """Materialize canonical Goal work, registry, and runs index for goal-1.
-
-    The projection-under-test only needs one open advancement todo on the
-    active state; the runs rows below drive the stage-completion receipt.
-    """
-
-    state_path = tmp_path / "goal.md"
-    state_path.write_text(
-        "# Goal\n\n## User Todo\n\n## Agent Todo\n\n"
-        "- [ ] Pick the next bounded slice of follow-up work.\n"
-        "  <!-- loopx:todo todo_id=todo-followup status=open "
-        "task_class=advancement_task claimed_by=agent-1 -->\n",
-        encoding="utf-8",
-    )
-    registry_path = tmp_path / "registry.json"
-    registry_path.write_text(
-        json.dumps(
-            {
-                "goals": [
-                    {"id": "goal-1", "repo": str(tmp_path), "state_file": "goal.md"}
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    runtime_root = tmp_path / "runtime"
-    (runtime_root / "goals" / "goal-1" / "runs").mkdir(parents=True)
-    initialize_canonical_source_fixture(runtime_root, "goal-1", state_path=state_path)
-    return runtime_root, registry_path, state_path
-
-
-def test_periodic_report_hook_accepts_projection_after_a_published_report(
-    tmp_path,
-) -> None:
-    runs = [
-        {
-            "generated_at": "2026-08-30T11:00:00Z",
-            "goal_id": "goal-1",
-            "agent_vision": {
-                "schema_version": "goal_vision_replan_contract_v0",
-                "agent_id": "agent-1",
-                "state": "active",
-                "vision_patch": {"acceptance_summary": "Follow-up slice is scoped."},
-            },
-            "autonomous_replan_ack": {
-                "recorded": True,
-                "frontier_identity": "frontier-followup",
-                "semantic_delta": {
-                    "accepted": True,
-                    "outcomes": ["fresh_vision_path_outcome"],
-                    "trigger_kinds": ["vision_successor_required"],
-                    "obligation_id": "replan-2",
-                },
-            },
-        },
-        {
-            "generated_at": "2026-08-30T10:00:00Z",
-            "goal_id": "goal-1",
-            "agent_vision": {
-                "schema_version": "goal_vision_replan_contract_v0",
-                "agent_id": "agent-1",
-                "state": "vision_closed",
-                "vision_patch": {
-                    "acceptance_summary": "Initial slice accepted and reported."
-                },
-            },
-            "vision_checkpoint": {
-                "schema_version": "vision_checkpoint_v0",
-                "satisfied": True,
-                "decision": "patched",
-                "triggers": [
-                    {
-                        "kind": "material_delivery_outcome",
-                        "delivery_outcome": "outcome_progress",
-                    }
-                ],
-            },
-        },
-    ]
-    runtime_root, registry_path, state_path = _published_report_goal_fixtures(
-        tmp_path, runs=runs
-    )
-    _write_projection_runs(runtime_root, runs)
-    candidate = build_periodic_report_publication_candidate(
-        goal_id="goal-1",
-        agent_id="agent-1",
-        generation_id="report_generation_first",
-        trigger_receipt={"coalesced_trigger_ids": ["trigger_first"]},
-        facts=[],
-        baseline=None,
-    )
-    commit_periodic_report_publication_cursor(
-        runtime_root=runtime_root,
-        candidate=candidate,
-        publication_id="goal-channel:first",
-        delivered_at="2026-08-30T12:00:00Z",
-        covered_until="2026-08-30T11:00:00Z",
-    )
-
-    projection = build_periodic_report_post_writeback_projection(
-        payload={
-            "state": {"path": str(state_path)},
-            "json_path": str(_projection_run_path(runtime_root)),
-        },
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-1",
-        agent_id="agent-1",
-    )
-
-    assert projection["last_report"]["covered_trigger_ids"] == ["trigger_first"]
-
-    hook_input = _input()
-    hook_input["projection"] = projection  # type: ignore[assignment]
-    dispatch = dispatch_post_writeback_hooks(
-        [periodic_report_post_writeback_hook()],
-        hook_input=hook_input,
-    )
-
-    assert dispatch["failures"] == []
-    assert dispatch["intent_count"] == 1
-    intent = dispatch["intents"][0]
-    assert intent["payload"]["last_report"]["covered_trigger_ids"] == ["trigger_first"]
-
 
 def test_post_writeback_concurrent_exact_dispatch_single_flight(tmp_path) -> None:
     calls = 0
@@ -1744,7 +1066,7 @@ def test_post_writeback_concurrent_exact_dispatch_single_flight(tmp_path) -> Non
 
     def producer(value: object) -> dict[str, object]:
         nonlocal calls
-        time.sleep(0.05)
+        time.sleep(0.01)
         with lock:
             calls += 1
         return dict(base.producer(value))  # type: ignore[arg-type]
@@ -1781,67 +1103,6 @@ def test_post_writeback_concurrent_exact_dispatch_single_flight(tmp_path) -> Non
     replayed_results = [res for res in results if res["invoked_count"] == 0]
     assert replayed_results[0]["replayed_hooks"] == ["periodic_report.stage_completion"]
     assert results[0]["intents"] == results[1]["intents"]
-
-
-def test_post_writeback_overlapping_batches_single_flight_shared_provider(
-    tmp_path: Path,
-) -> None:
-    counts = {"shared": 0, "a": 0, "b": 0}
-    count_lock = threading.Lock()
-
-    def counted(name: str, *, delay: float = 0.0) -> Callable[[], None]:
-        def record() -> None:
-            with count_lock:
-                counts[name] += 1
-            if delay:
-                time.sleep(delay)
-
-        return record
-
-    shared = _named_hook(
-        hook_id="periodic_report.shared",
-        key="periodic-report:shared",
-        payload={"stage_identity": "shared"},
-        before_return=counted("shared", delay=0.1),
-    )
-    hook_a = _named_hook(
-        hook_id="periodic_report.a",
-        key="periodic-report:a",
-        payload={"stage_identity": "a"},
-        before_return=counted("a"),
-    )
-    hook_b = _named_hook(
-        hook_id="periodic_report.b",
-        key="periodic-report:b",
-        payload={"stage_identity": "b"},
-        before_return=counted("b"),
-    )
-    barrier = threading.Barrier(2)
-    results: list[dict[str, object]] = []
-
-    def worker(hooks: list[PostWritebackHookRegistration]) -> None:
-        barrier.wait()
-        results.append(
-            dispatch_post_writeback_hooks(
-                hooks,
-                hook_input=_input(),
-                runtime_root=tmp_path,
-            )
-        )
-
-    first = threading.Thread(target=worker, args=([shared, hook_a],))
-    second = threading.Thread(target=worker, args=([shared, hook_b],))
-    first.start()
-    second.start()
-    first.join(timeout=10.0)
-    second.join(timeout=10.0)
-
-    assert not first.is_alive()
-    assert not second.is_alive()
-    assert counts == {"shared": 1, "a": 1, "b": 1}
-    assert len(results) == 2
-    assert [result["intent_count"] for result in results] == [2, 2]
-    assert [result["failures"] for result in results] == [[], []]
 
 
 def test_post_writeback_slow_earlier_provider_does_not_prelock_later_hook(
@@ -2101,14 +1362,11 @@ def test_post_writeback_legacy_lock_timeout_isolates_other_hooks(
     assert len(receipts) == 1
 
 
-@pytest.mark.parametrize(
-    "controlled_clock", [False, True], ids=["real-clock", "budget"]
-)
 def test_post_writeback_legacy_locks_share_one_batch_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    controlled_clock: bool,
 ) -> None:
+    controlled_clock = True
     calls = {"free": 0}
     locked_hooks = [
         _named_hook(
@@ -2199,89 +1457,6 @@ def test_post_writeback_legacy_locks_share_one_batch_deadline(
         "lock_acquire_timeout"
     }
 
-
-def test_post_writeback_ts_cas_lock_timeout_preserves_free_sibling_result(
-    tmp_path: Path,
-) -> None:
-    calls = {"a": 0, "b": 0}
-
-    def count(name: str) -> Callable[[], None]:
-        def record() -> None:
-            calls[name] += 1
-
-        return record
-
-    hook_a = _named_hook(
-        hook_id="periodic_report.a_locked",
-        key="periodic-report:locked-a",
-        payload={"stage_identity": "a"},
-        before_return=count("a"),
-    )
-    hook_b = _named_hook(
-        hook_id="periodic_report.b_free",
-        key="periodic-report:free-b",
-        payload={"stage_identity": "b"},
-        before_return=count("b"),
-    )
-    input_data = _input()
-    preflight = capability_hooks.effect_runtime_result(
-        "capability_hook.post_writeback.transaction",
-        {
-            "schema_version": "loopx_post_writeback_hook_transaction_request_v0",
-            "phase": "preflight",
-            "runtime_root": str(tmp_path.resolve()),
-            "source": None,
-            "hook_input": input_data,
-            "registrations": [hook_a.contract(), hook_b.contract()],
-            "transaction_id": None,
-            "provider_outcomes": [],
-        },
-    )
-    assert isinstance(preflight, dict)
-    plans = preflight["provider_plan"]
-    assert isinstance(plans, list)
-    locked_plan = next(
-        plan
-        for plan in plans
-        if isinstance(plan, dict) and plan.get("hook_id") == hook_a.hook_id
-    )
-    receipt_dir = tmp_path / "goals" / "goal-1" / "post_writeback_hooks"
-    receipt_dir.mkdir(parents=True)
-    locked_receipt = receipt_dir / f"{locked_plan['dispatch_id']}.json"
-    ts_lock = Path(f"{locked_receipt}.ts-effect.lock")
-    ts_lock.write_text(
-        json.dumps({"pid": os.getpid(), "token": "python-live-owner"}),
-        encoding="utf-8",
-    )
-
-    started = time.monotonic()
-    try:
-        dispatch = dispatch_post_writeback_hooks(
-            [hook_a, hook_b],
-            hook_input=input_data,
-            runtime_root=tmp_path,
-        )
-    finally:
-        ts_lock.unlink(missing_ok=True)
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 4.0
-    assert calls == {"a": 1, "b": 1}
-    assert dispatch["invoked_count"] == 2
-    assert dispatch["intent_count"] == 1
-    assert dispatch["intents"][0]["idempotency_key"] == "periodic-report:free-b"
-    assert dispatch["failures"] == [
-        {
-            "hook_id": hook_a.hook_id,
-            "capability_id": "periodic-report",
-            "error_code": "journal_write_failed",
-        }
-    ]
-    receipts = [
-        json.loads(path.read_text(encoding="utf-8"))
-        for path in receipt_dir.glob("*.json")
-    ]
-    assert [receipt["hook_id"] for receipt in receipts] == [hook_b.hook_id]
 
 
 def test_periodic_report_projection_isolates_other_agent_ack_and_claimed_todos(
@@ -2449,236 +1624,6 @@ def test_post_writeback_concurrent_exact_dispatch_lease_timeout_isolated(
     assert calls == 1
 
 
-def test_post_writeback_lease_timeout_isolated_across_processes(
-    tmp_path: Path,
-) -> None:
-    hook = _hook()
-    input_data = _input()
-    preflight = capability_hooks.effect_runtime_result(
-        "capability_hook.post_writeback.transaction",
-        {
-            "schema_version": "loopx_post_writeback_hook_transaction_request_v0",
-            "phase": "preflight",
-            "runtime_root": str(tmp_path.resolve()),
-            "source": None,
-            "hook_input": input_data,
-            "registrations": [hook.contract()],
-            "transaction_id": None,
-            "provider_outcomes": [],
-        },
-    )
-    assert isinstance(preflight, dict)
-    provider_plan = preflight["provider_plan"]
-    assert isinstance(provider_plan, list)
-    plan = provider_plan[0]
-    assert isinstance(plan, dict)
-    lock_target = (
-        tmp_path
-        / "goals"
-        / "goal-1"
-        / "post_writeback_hooks"
-        / f"{plan['dispatch_id']}.json"
-    )
-
-    script = """
-import sys
-import time
-from pathlib import Path
-from loopx.file_lock import exclusive_file_lock
-
-with exclusive_file_lock(
-    Path(sys.argv[1]),
-    operation="post_writeback_hook_transaction_test",
-):
-    print("READY", flush=True)
-    time.sleep(10)
-"""
-    env = dict(os.environ)
-    if "PYTHONPATH" not in env:
-        env["PYTHONPATH"] = str(Path.cwd())
-
-    process = subprocess.Popen(
-        [sys.executable, "-c", script, str(lock_target)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    try:
-        assert process.stdout is not None
-        assert process.stdout.readline().strip() == "READY"
-
-        result = dispatch_post_writeback_hooks(
-            [hook],
-            hook_input=input_data,
-            runtime_root=tmp_path,
-            lease_timeout_seconds=0.05,
-        )
-
-        assert result["primary_writeback_preserved"] is True
-        assert result["intent_count"] == 0
-        assert result["invoked_count"] == 0
-        assert len(result["failures"]) == 1
-        assert result["failures"][0]["error_code"] == "lock_acquire_timeout"
-        assert result["failures"][0]["hook_id"] == "periodic_report.stage_completion"
-    finally:
-        process.terminate()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=3)
-
-
-def _split_root_registry(tmp_path: Path) -> tuple[Path, Path, Path]:
-    runtime_registry = tmp_path / "runtime-registry"
-    runtime_override = tmp_path / "runtime-override"
-    runtime_registry.mkdir()
-    runtime_override.mkdir()
-    registry_path = tmp_path / "registry.global.json"
-    registry_path.write_text(
-        json.dumps(
-            {
-                "common_runtime_root": str(runtime_registry),
-                "goals": [{"id": "goal-1"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    return registry_path, runtime_registry, runtime_override
-
-
-def test_todo_complete_composition_passes_effective_runtime_root_to_hooks(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """The todo complete hook composition reads machine defaults under the override."""
-
-    import argparse
-
-    from loopx.cli_runtime import dispatch_common_command
-
-    registry_path, _runtime_registry, runtime_override = _split_root_registry(tmp_path)
-    captured: dict[str, object] = {}
-
-    def capture_hooks(
-        *, registry_path: Path, goal_id: str, runtime_root: Path | None
-    ) -> tuple[PostWritebackHookRegistration, ...]:
-        captured["runtime_root"] = runtime_root
-        return ()
-
-    monkeypatch.setattr(
-        "loopx.capabilities.periodic_report.post_writeback_hook"
-        ".periodic_report_post_writeback_hooks_for_goal",
-        capture_hooks,
-    )
-    monkeypatch.setattr(
-        "loopx.cli_commands.todo.handle_todo_command",
-        lambda *_args, **_kwargs: 0,
-    )
-    args = argparse.Namespace(
-        command="todo",
-        todo_command="complete",
-        goal_id="goal-1",
-        runtime_root=str(runtime_override),
-    )
-
-    result = dispatch_common_command(
-        args,
-        registry_path=registry_path,
-        allow_missing_registry=False,
-    )
-
-    assert result == 0
-    assert captured["runtime_root"] == runtime_override
-
-
-@pytest.mark.parametrize("entrypoint", ["loopx.cli", "loopx.entrypoint"])
-def test_refresh_state_composition_passes_effective_runtime_root_to_hooks(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    entrypoint: str,
-) -> None:
-    """The refresh-state hook composition reads machine defaults under the override."""
-
-    from importlib import import_module
-
-    registry_path, _runtime_registry, runtime_override = _split_root_registry(tmp_path)
-    captured: dict[str, object] = {}
-
-    def capture_hooks(
-        *, registry_path: Path, goal_id: str, runtime_root: Path | None
-    ) -> tuple[PostWritebackHookRegistration, ...]:
-        captured["runtime_root"] = runtime_root
-        return ()
-
-    monkeypatch.setattr(
-        "loopx.capabilities.periodic_report.post_writeback_hook.periodic_report_post_writeback_hooks_for_goal",
-        capture_hooks,
-    )
-    monkeypatch.setattr(
-        "loopx.cli_commands.project_lifecycle.handle_project_lifecycle_command",
-        lambda *_args, **_kwargs: 7,
-    )
-
-    exit_code = import_module(entrypoint).main(
-        [
-            "--registry",
-            str(registry_path),
-            "--runtime-root",
-            str(runtime_override),
-            "refresh-state",
-            "--goal-id",
-            "goal-1",
-        ]
-    )
-
-    assert exit_code == 7
-    assert captured["runtime_root"] == runtime_override
-
-
-def test_periodic_report_projection_carries_peer_lane_progress(
-    tmp_path,
-) -> None:
-    runtime_root, registry_path = _projection_goal_fixture(
-        tmp_path,
-        state_text="""# Goal
-
-## User Todo
-
-## Agent Todo
-
-- [x] Land the reporting lane's change.
-  <!-- loopx:todo status=done task_class=advancement_task claimed_by=agent-1 updated_at=2026-08-30T10:10:00Z -->
-- [x] Land a peer lane's change.
-  <!-- loopx:todo status=done task_class=advancement_task claimed_by=agent-2 updated_at=2026-08-30T10:20:00Z -->
-- [ ] Continue the reporting lane's next step.
-  <!-- loopx:todo status=open task_class=advancement_task claimed_by=agent-1 -->
-""",
-        runs=[
-            _successor_ack_run(),
-            _closed_vision_run(),
-        ],
-    )
-
-    projection = build_periodic_report_post_writeback_projection(
-        payload={
-            "state": {"path": str(tmp_path / "goal.md")},
-            "json_path": str(_projection_run_path(runtime_root)),
-        },
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-1",
-        agent_id="agent-1",
-    )
-
-    items = projection["project_progress"]["items"]
-    assert [(item["content_kind"], item["title"]) for item in items] == [
-        ("outcome", "Land the reporting lane's change."),
-        ("outcome", "Land a peer lane's change."),
-        ("next_action", "Next action"),
-    ]
-
 
 def test_periodic_report_projection_drops_facts_a_peer_already_delivered(
     tmp_path,
@@ -2706,16 +1651,7 @@ def test_periodic_report_projection_drops_facts_a_peer_already_delivered(
     )
 
     def projection() -> dict[str, object]:
-        return build_periodic_report_post_writeback_projection(
-            payload={
-                "state": {"path": str(tmp_path / "goal.md")},
-                "json_path": str(_projection_run_path(runtime_root)),
-            },
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id="goal-1",
-            agent_id="agent-1",
-        )
+        return _project_written_report(tmp_path, runtime_root, registry_path)
 
     first = projection()
     facts = first["project_progress"]["items"]

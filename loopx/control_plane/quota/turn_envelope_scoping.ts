@@ -20,7 +20,7 @@
 import {isDeepStrictEqual} from "node:util";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import type {JsonObject} from "../effect_program.ts";
-import {OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
+import {GOAL_OUTCOMES_SCHEMA, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {canonicalHash, shellQuote} from "./turn_envelope_codec.ts";
@@ -344,6 +344,34 @@ function replaceInlineOutcomeRequirements(
   };
 }
 
+/** Relationship navigation applies only to the captured provider, revision and
+ * selected work. Callers keep their complete projection when it cannot apply. */
+export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObject,
+    requirements: JsonObject | undefined): Set<string> | null {
+  const content = object(source.content);
+  const navigation = object(content.outcome_context);
+  const identityAgent = object(payload.agent_identity).agent_id;
+  const agentId = payload.agent_id ?? identityAgent;
+  const todoId = object(payload.selected_todo).todo_id;
+  const outcomes = requirements?.outcomes;
+  const suggested = navigation.suggested_outcome_ids;
+  const applicable = source.source === "goal_acceptance" && content.ok !== false
+    && content.status === "loaded" && content.decision_read_from_provider === true
+    && content.legacy_fallback_used === false && content.read_complete !== false
+    && requirements?.schema_version === GOAL_OUTCOMES_SCHEMA && requirements.current_lifetime === true
+    && navigation.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA && navigation.coverage_complete === true
+    && typeof payload.goal_id === "string" && navigation.goal_id === payload.goal_id
+    && typeof agentId === "string" && agentId.length > 0 && navigation.agent_id === agentId
+    && (payload.agent_id === undefined || identityAgent === undefined || payload.agent_id === identityAgent)
+    && typeof todoId === "string" && navigation.todo_id === todoId
+    && navigation.outcome_revision === requirements.revision
+    && typeof content.provider_revision === "string" && navigation.provider_revision === content.provider_revision
+    && Array.isArray(outcomes) && Array.isArray(suggested)
+    && suggested.every(id => typeof id === "string"
+      && outcomes.filter(value => object(value).id === id).length === 1);
+  return applicable ? new Set(suggested as string[]) : null;
+}
+
 export function scopeTurnGoalAcceptance(
   payload: JsonObject,
   options: ScopeGoalAcceptanceOptions = {},
@@ -490,10 +518,18 @@ export function scopeTurnGoalAcceptance(
   };
 }
 
+type ExploreColdReadBase = {
+  cliArgv: readonly string[];
+  registry: unknown;
+  runtimeRoot: unknown;
+  goalId: string;
+  agentId: string;
+};
+
 function compactExploreGraphBoilerplate(
   sources: unknown[],
   affordance: JsonObject,
-  coldReadCommand: string,
+  coldReadBase: ExploreColdReadBase,
 ): {sources: unknown[]; changed: boolean} {
   let changed = false;
   const next = sources.map(value => {
@@ -515,7 +551,10 @@ function compactExploreGraphBoilerplate(
       }
     }
     nextGraph.result_writeback_guidance_summary_only = true;
-    nextGraph.result_writeback_guidance_cold_read_command = coldReadCommand;
+    nextGraph.result_writeback_guidance_cold_read_command = exploreColdReadCommand({
+      ...coldReadBase,
+      todoId: nonEmptyString(content.todo_id),
+    });
     changed = true;
     return {...item, content: {...content, graph: nextGraph}};
   });
@@ -524,9 +563,8 @@ function compactExploreGraphBoilerplate(
 
 function compactExploreBoilerplateForNonExploreTurn(
   payload: JsonObject,
-  options: CompactSettlementOptions,
   exploreEnabled: boolean,
-  exploreColdRead: string,
+  coldReadBase: ExploreColdReadBase,
 ): JsonObject {
   if (exploreEnabled) return payload;
   const action = payload.effective_action;
@@ -538,7 +576,7 @@ function compactExploreBoilerplateForNonExploreTurn(
   const workContext = jsonObject(agent?.work_context);
   if (!interaction || !agent || !workContext || !Array.isArray(workContext.sources)) return payload;
   const knownExplore = exploreResultWritebackAffordance();
-  const updated = compactExploreGraphBoilerplate(workContext.sources, knownExplore, exploreColdRead);
+  const updated = compactExploreGraphBoilerplate(workContext.sources, knownExplore, coldReadBase);
   if (!updated.changed) return payload;
   return {
     ...payload,
@@ -574,35 +612,38 @@ export function compactRoutineSettlementPlan(
   const exploreEnabled = requiredCaps.has("explore");
   const cliArgv = options.cliArgv ?? ["loopx"];
   const todoId = nonEmptyString(object(payload.selected_todo).todo_id ?? identityObj.todo_id);
-  const exploreColdRead = exploreColdReadCommand({
+  const exploreColdReadBase: ExploreColdReadBase = {
     cliArgv,
     registry: options.registry ?? payload.registry,
     runtimeRoot: options.runtimeRoot ?? payload.runtime_root,
     goalId,
     agentId,
+  };
+  const exploreColdRead = exploreColdReadCommand({
+    ...exploreColdReadBase,
     todoId,
   });
 
   if (!isRoutineNormalRun(payload)) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
   const frontier = object(payload.goal_frontier_projection);
   if (Array.isArray(frontier.acceptance_gaps) && frontier.acceptance_gaps.length > 0) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
 
   const interaction = jsonObject(payload.interaction_contract);
   const cli = jsonObject(interaction?.cli_channel);
   const plan = jsonObject(cli?.settlement_plan);
   if (!interaction || !cli || !plan || !Array.isArray(plan.ordered_steps)) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
 
   const identity = object(plan.identity);
   const isTodoBound = identity.binding_kind === "todo"
     || (identity.binding_kind === undefined && nonEmptyString(identity.todo_id) !== null && identity.replan_obligation_id == null);
   if (!isTodoBound) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
 
   const knownExplore = exploreResultWritebackAffordance();
@@ -651,7 +692,7 @@ export function compactRoutineSettlementPlan(
   });
 
   if (!planChanged) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
 
   let nextInteraction: JsonObject = {
@@ -669,7 +710,7 @@ export function compactRoutineSettlementPlan(
     const agent = jsonObject(interaction.agent_channel);
     const workContext = jsonObject(agent?.work_context);
     if (agent && workContext && Array.isArray(workContext.sources)) {
-      const updated = compactExploreGraphBoilerplate(workContext.sources, knownExplore, exploreColdRead);
+      const updated = compactExploreGraphBoilerplate(workContext.sources, knownExplore, exploreColdReadBase);
       if (updated.changed) {
         nextInteraction = {
           ...nextInteraction,
@@ -694,5 +735,5 @@ export function compactRoutineSettlementPlan(
   };
   return compactedExploreAttachment
     ? nextPayload
-    : compactExploreBoilerplateForNonExploreTurn(nextPayload, options, exploreEnabled, exploreColdRead);
+    : compactExploreBoilerplateForNonExploreTurn(nextPayload, exploreEnabled, exploreColdReadBase);
 }

@@ -33,7 +33,6 @@ from ..capabilities.periodic_report.pending_intent import (
 from ..capabilities.progress_review.context import external_progress_review_context
 from ..control_plane.quota.live_decision import build_live_quota_should_run_decision
 from ..control_plane.capability_hooks import TurnStartContextProjector
-from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.error_codes import TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE
 from ..control_plane.quota.turn_envelope import (
     compose_turn_decision,
@@ -49,8 +48,9 @@ from ..control_plane.scheduler.execution_context import (
     scheduler_execution_context_for_turn,
 )
 from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
-from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
+from ..control_plane.work_items.replan_settlement import project_replan_settlement_contract
 from ..turn_identity import normalize_turn_instance_id
 from .lark_inbox import build_lark_operator_inbox_urgency_projector
 from .quota_action_selection import read_quota_action_selection, require_matching_receipt_todo
@@ -77,23 +77,28 @@ def _attach_original_replan_settlement(
         return decision
     agent = (decision.get("interaction_contract") or {}).get("agent_channel") or {}
     selected = decision.get("selected_todo")
-    original_task = (isinstance(selected, Mapping) and receipt_bound_todo_id is not None
-                     and selected.get("todo_id") == receipt_bound_todo_id)
-    if (agent.get("must_attempt") is True and agent.get("delivery_allowed") is False
-            and decision.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
-            and not original_task):
-        # A fallback business Todo is context, not the selected owner of a
-        # required semantic replan. An original receipt-bound Task already
-        # owns its replan, so only an unbound fallback yields to the obligation.
-        decision.pop("selected_todo", None)
-    if decision.get("selected_todo"):
+    if selected and (not isinstance(selected, Mapping) or not selected.get("todo_id")):
+        raise ValueError("Projected replan Todo is missing its identity")
+    contract = project_replan_settlement_contract(
+        selected_todo_id=selected.get("todo_id") if isinstance(selected, Mapping) else None,
+        semantic_replan_obligation_id=obligation,
+        turn_observation={
+            "effective_action": decision.get("effective_action"),
+            "must_attempt": agent.get("must_attempt"),
+            "delivery_allowed": agent.get("delivery_allowed"),
+            "receipt_bound_todo_id": receipt_bound_todo_id,
+        },
+    )
+    binding = contract["settlement_binding"]
+    if binding["kind"] == "todo":
         return decision
+    decision.pop("selected_todo", None)
     cli = (decision.get("interaction_contract") or {}).get("cli_channel")
     if not isinstance(cli, dict) or cli.get("settlement_plan"):
         return decision
     cli["settlement_plan"] = build_turn_scoped_cli_settlement_plan(
         goal_id=goal_id, agent_id=agent_id,
-        replan_obligation_id=obligation, turn_instance_id=turn_instance_id,
+        replan_obligation_id=binding["id"], turn_instance_id=turn_instance_id,
         command_prefix=shlex.join(["loopx", "--registry", str(registry_path),
                                   "--runtime-root", str(runtime_root)]),
         scoped_cli_args="", lifecycle_actor_args="", goal_ref=goal_ref,
@@ -249,22 +254,23 @@ def apply_controller_advisory_primary(
 ) -> dict[str, Any]:
     """Build the decision, preferring the controller's advisory primary Todo."""
 
-    decision = build_turn_decision()
-    controller_default = turn_controller_advisory_primary(decision)
-    if controller_default is None:
+    with effect_runtime_request_scope():
+        decision = build_turn_decision()
+        controller_default = turn_controller_advisory_primary(decision)
+        if controller_default is None:
+            return decision
+        primary_todo_id, advisory_portfolio = controller_default
+        decision = build_turn_decision(requested_action_todo_id=primary_todo_id)
+        selected_todo = decision.get("selected_todo")
+        if not isinstance(selected_todo, dict) or (
+            selected_todo.get("todo_id") != primary_todo_id
+        ):
+            raise ValueError(
+                "Turn controller advisory primary failed current eligibility"
+            )
+        selected_todo["selected_by"] = "turn_controller_advisory_primary"
+        decision["action_portfolio"] = advisory_portfolio
         return decision
-    primary_todo_id, advisory_portfolio = controller_default
-    decision = build_turn_decision(requested_action_todo_id=primary_todo_id)
-    selected_todo = decision.get("selected_todo")
-    if not isinstance(selected_todo, dict) or (
-        selected_todo.get("todo_id") != primary_todo_id
-    ):
-        raise ValueError(
-            "Turn controller advisory primary failed current eligibility"
-        )
-    selected_todo["selected_by"] = "turn_controller_advisory_primary"
-    decision["action_portfolio"] = advisory_portfolio
-    return decision
 
 
 @dataclass(frozen=True)
@@ -289,20 +295,21 @@ class FreshTurnDecisionOwner:
     def resolve(self) -> dict[str, Any]:
         """Honor the original binding, explicit selection or controller choice."""
 
-        if self.request_subject is not None or self.receipt_bound_todo_id is not None:
-            return self.build_turn_decision()
-        if self.requested_todo_id is None:
-            return apply_controller_advisory_primary(self.build_turn_decision)
-        decision = self.build_turn_decision(requested_action_todo_id=self.requested_todo_id)
-        selected = decision.get("selected_todo")
-        if not isinstance(selected, dict) or selected.get("todo_id") != self.requested_todo_id:
-            summary = self.status_payload.get("contract_summary")
-            raise TurnTodoSelectionError(effect_runtime_result("turn.selection.rejection", {
-                "requested_todo_id": self.requested_todo_id, "decision": decision,
-                "contract_error_count": summary.get("errors") if isinstance(summary, Mapping) else None,
-            }))
-        selected["selected_by"] = "turn_explicit_todo"
-        return decision
+        with effect_runtime_request_scope():
+            if self.request_subject is not None or self.receipt_bound_todo_id is not None:
+                return self.build_turn_decision()
+            if self.requested_todo_id is None:
+                return apply_controller_advisory_primary(self.build_turn_decision)
+            decision = self.build_turn_decision(requested_action_todo_id=self.requested_todo_id)
+            selected = decision.get("selected_todo")
+            if not isinstance(selected, dict) or selected.get("todo_id") != self.requested_todo_id:
+                summary = self.status_payload.get("contract_summary")
+                raise TurnTodoSelectionError(effect_runtime_result("turn.selection.rejection", {
+                    "requested_todo_id": self.requested_todo_id, "decision": decision,
+                    "contract_error_count": summary.get("errors") if isinstance(summary, Mapping) else None,
+                }))
+            selected["selected_by"] = "turn_explicit_todo"
+            return decision
 
 
 def build_fresh_turn_decision_owner(
@@ -326,51 +333,52 @@ def build_fresh_turn_decision_owner(
     extension state instead of this registry's own.
     """
 
-    turn_instance_id = normalize_turn_instance_id(getattr(args, "turn_instance_id", None))
-    status_payload = collect_turn_status_payload(
-        args,
-        registry_path=registry_path,
-        runtime_root_arg=runtime_root_arg,
-    )
-    scheduler_execution_context = scheduler_execution_context_for_turn(
-        host=args.host,
-        execution_mode=args.execution_mode,
-        scheduler_owner=args.scheduler_owner,
-    )
-    operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-        runtime_root_arg=runtime_root,
-    )
-    selection = read_quota_action_selection(
-        runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
-        turn_instance_id=turn_instance_id, goal_ref=goal_ref,
-        requested_todo_id=getattr(args, "todo_id", None),
-    )
-    if selection.receipt_bound_todo_id is not None:
-        require_matching_receipt_todo(
-            selection.requested_todo_id, selection.receipt_bound_todo_id,
-            conflict_message=TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE,
-        )
-    return FreshTurnDecisionOwner(
-        status_payload=status_payload,
-        scheduler_execution_context=scheduler_execution_context,
-        operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-        build_turn_decision=_build_turn_decision(
+    with effect_runtime_request_scope():
+        turn_instance_id = normalize_turn_instance_id(getattr(args, "turn_instance_id", None))
+        status_payload = collect_turn_status_payload(
             args,
             registry_path=registry_path,
-            runtime_root=runtime_root,
+            runtime_root_arg=runtime_root_arg,
+        )
+        scheduler_execution_context = scheduler_execution_context_for_turn(
+            host=args.host,
+            execution_mode=args.execution_mode,
+            scheduler_owner=args.scheduler_owner,
+        )
+        operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
+            runtime_root_arg=runtime_root,
+        )
+        selection = read_quota_action_selection(
+            runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+            turn_instance_id=turn_instance_id, goal_ref=goal_ref,
+            requested_todo_id=getattr(args, "todo_id", None),
+        )
+        if selection.receipt_bound_todo_id is not None:
+            require_matching_receipt_todo(
+                selection.requested_todo_id, selection.receipt_bound_todo_id,
+                conflict_message=TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE,
+            )
+        return FreshTurnDecisionOwner(
             status_payload=status_payload,
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-            turn_instance_id=turn_instance_id,
-            turn_start_hook_dispatch=turn_start_hook_dispatch,
-            turn_context_projector=turn_context_projector,
-            goal_ref=goal_ref, request_subject=request_subject,
+            build_turn_decision=_build_turn_decision(
+                args,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                status_payload=status_payload,
+                scheduler_execution_context=scheduler_execution_context,
+                operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+                turn_instance_id=turn_instance_id,
+                turn_start_hook_dispatch=turn_start_hook_dispatch,
+                turn_context_projector=turn_context_projector,
+                goal_ref=goal_ref, request_subject=request_subject,
+                receipt_bound_todo_id=selection.receipt_bound_todo_id,
+                receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
+            ),
+            requested_todo_id=selection.requested_todo_id, request_subject=request_subject,
             receipt_bound_todo_id=selection.receipt_bound_todo_id,
-            receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
-        ),
-        requested_todo_id=selection.requested_todo_id, request_subject=request_subject,
-        receipt_bound_todo_id=selection.receipt_bound_todo_id,
-    )
+        )
 
 
 def current_turn_host_launch_decision(
@@ -397,95 +405,102 @@ def current_turn_host_launch_decision(
     # observed obligation as well would erase the original Todo selection.
     # A fresh dispatch has no causal cutoff. An earlier observation for its
     # ID cannot exclude a host attempt that started while the plan waited.
-    current = build_live_quota_should_run_decision(
-        collect_turn_status_payload(args, registry_path=registry_path,
-                                    runtime_root_arg=str(runtime_root)),
-        goal_id=identity.goal_id, agent_id=identity.agent_id,
-        available_capabilities=args.available_capabilities, include_scheduler_detail=False,
-        codex_app_current_rrule=None, registry_path=registry_path, runtime_root=runtime_root,
-        route_source=TURN_DECISION_ROUTE_SOURCE,
-        scheduler_execution_context=scheduler_execution_context,
-        operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-        bounded_research_frontier_projector=project_live_explore_composition_frontier,
-        progress_review_context_reader=external_progress_review_context,
-        receipt_bound_todo_id=identity.todo_id or None,
-        receipt_bound_replan_obligation_id=identity.replan_obligation_id,
-        turn_instance_id=None if fresh_dispatch else identity.turn_instance_id,
-        turn_start_hook_dispatch=turn_start_hook_dispatch,
-        workspace_path=Path(args.project).expanduser().resolve(), goal_ref=goal_ref,
-        interaction_projection_hooks=(periodic_report_pending_intent_interaction_hook(
-            registry_path=registry_path, runtime_root=runtime_root,
+    with effect_runtime_request_scope():
+        current = build_live_quota_should_run_decision(
+            collect_turn_status_payload(args, registry_path=registry_path,
+                                        runtime_root_arg=str(runtime_root)),
             goal_id=identity.goal_id, agent_id=identity.agent_id,
-        ),),
-    )
-    current = _attach_request_settlement(current, registry_path=registry_path,
-        runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
-        request_subject=identity.request_subject,
-        turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref)
-    _attach_original_replan_settlement(current, registry_path=registry_path,
-        runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
-        turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref,
-        receipt_bound_todo_id=identity.todo_id or None)
-    launch = {"current": current, "planned_effective_action": planned_effective_action}
-    # The shared typed launch owner retains refusal precedence (including
-    # Stop/witness failures) and compares the original effective action.
-    if (current.get("should_run") is not True
-            or current.get("effective_action") != planned_effective_action):
-        return launch
-    current_contract = compose_turn_decision(
-        current, scheduler_execution_context=scheduler_execution_context,
-    )
-    # Reuse the existing side-effect-free Host route projection, including
-    # delivery, user-gate and protocol checks. No plan/session is persisted.
-    host = getattr(args, "host", "generic-cli")
-    from ..control_plane.turn_driver.driver import resolve_turn_session_scope
-
-    session_scope = resolve_turn_session_scope(
-        host=host,
-        requested_session_scope=getattr(args, "session_scope", None),
-        codex_operation_tools=bool(getattr(args, "codex_operation_tools", False)),
-        dsh_operation_module=getattr(args, "dsh_operation_module", None),
-        dsh_runner=getattr(args, "dsh_runner", None),
-        delegated_request=identity.request_subject is not None,
-        decision=(
-            current_contract
-            if identity.replan_obligation_id and not identity.todo_id
-            else None
-        ),
-        expected_turn_instance_id=identity.turn_instance_id,
-        expected_replan_obligation_id=identity.replan_obligation_id,
-    )
-    plan = build_loopx_turn_plan(
-        current_contract, host=args.host, execution_mode=args.execution_mode,
-        scheduler_owner=args.scheduler_owner, turn_instance_id=identity.turn_instance_id,
-        iteration_context_policy=getattr(args, "iteration_context", "resume"),
-        session_scope=session_scope,
-        goal_ref=goal_ref, include_selected_work_basis=planned_selected_work_basis is not None,
-    )
-    route = plan["route"]
-    if route.get("would_invoke_host") is not True:
-        raise FirstPartyHostRuntimeRejected("goal_launch_not_allowed")
-    if identity.request_subject is None and (plan["route"].get("selected_todo") or {}).get("todo_id") != identity.todo_id:
-        raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
-    if (identity.replan_obligation_id or identity.request_subject is not None) and plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict():
-        raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
-    if planned_selected_work_basis is not None and plan.get("_selected_work_basis") != planned_selected_work_basis:
-        raise FirstPartyHostRuntimeRejected("current_turn_work_changed")
-    if getattr(args, "resume_turn_key", None) and identity.todo_id is not None:
-        # A new Host attempt must qualify against the retained preparation,
-        # just like quota reentry. Frozen-result settlement never launches a
-        # Host and keeps its separate completion-lease recovery path.
-        current_details = quota_rollout_details(current, args, todo_id=identity.todo_id)
-        current_details["settlement_effect_id"] = identity.effect_id
-        retained = read_heartbeat_settlement(
-            runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
-            todo_id=identity.todo_id, turn_instance_id=identity.turn_instance_id,
-            registry_path=registry_path, goal_ref=goal_ref,
-            heartbeat_reentry_guard=current_details,
+            available_capabilities=args.available_capabilities, include_scheduler_detail=False,
+            codex_app_current_rrule=None, registry_path=registry_path, runtime_root=runtime_root,
+            route_source=TURN_DECISION_ROUTE_SOURCE,
+            scheduler_execution_context=scheduler_execution_context,
+            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+            bounded_research_frontier_projector=project_live_explore_composition_frontier,
+            progress_review_context_reader=external_progress_review_context,
+            receipt_bound_todo_id=identity.todo_id or None,
+            receipt_bound_replan_obligation_id=identity.replan_obligation_id,
+            turn_instance_id=None if fresh_dispatch else identity.turn_instance_id,
+            turn_start_hook_dispatch=turn_start_hook_dispatch,
+            workspace_path=Path(args.project).expanduser().resolve(), goal_ref=goal_ref,
+            interaction_projection_hooks=(periodic_report_pending_intent_interaction_hook(
+                registry_path=registry_path, runtime_root=runtime_root,
+                goal_id=identity.goal_id, agent_id=identity.agent_id,
+            ),),
         )
-        if retained is None or (retained.native_child_admission or {}).get("report_permission") != "new_operation":
+        current = _attach_request_settlement(current, registry_path=registry_path,
+            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
+            request_subject=identity.request_subject,
+            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref)
+        launch = {"current": current, "planned_effective_action": planned_effective_action}
+        # The shared typed launch owner retains refusal precedence (including
+        # Stop/witness failures) and compares the original effective action.
+        if (current.get("should_run") is not True
+                or current.get("effective_action") != planned_effective_action):
+            return launch
+        selected = current.get("selected_todo")
+        if (
+            identity.request_subject is None and identity.todo_id is not None
+            and isinstance(selected, Mapping) and selected.get("todo_id") != identity.todo_id
+        ):
+            raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
+        _attach_original_replan_settlement(current, registry_path=registry_path,
+            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
+            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref,
+            receipt_bound_todo_id=identity.todo_id or None)
+        current_contract = compose_turn_decision(
+            current, scheduler_execution_context=scheduler_execution_context,
+        )
+        # Reuse the existing side-effect-free Host route projection, including
+        # delivery, user-gate and protocol checks. No plan/session is persisted.
+        host = getattr(args, "host", "generic-cli")
+        from ..control_plane.turn_driver.driver import resolve_turn_session_scope
+
+        session_scope = resolve_turn_session_scope(
+            host=host,
+            requested_session_scope=getattr(args, "session_scope", None),
+            codex_operation_tools=bool(getattr(args, "codex_operation_tools", False)),
+            dsh_operation_module=getattr(args, "dsh_operation_module", None),
+            dsh_runner=getattr(args, "dsh_runner", None),
+            delegated_request=identity.request_subject is not None,
+            decision=(
+                current_contract
+                if identity.replan_obligation_id and not identity.todo_id
+                else None
+            ),
+            expected_turn_instance_id=identity.turn_instance_id,
+            expected_replan_obligation_id=identity.replan_obligation_id,
+        )
+        plan = build_loopx_turn_plan(
+            current_contract, host=args.host, execution_mode=args.execution_mode,
+            scheduler_owner=args.scheduler_owner, turn_instance_id=identity.turn_instance_id,
+            iteration_context_policy=getattr(args, "iteration_context", "resume"),
+            session_scope=session_scope,
+            goal_ref=goal_ref, include_selected_work_basis=planned_selected_work_basis is not None,
+        )
+        route = plan["route"]
+        if route.get("would_invoke_host") is not True:
             raise FirstPartyHostRuntimeRejected("goal_launch_not_allowed")
-    return launch
+        if identity.request_subject is None and (plan["route"].get("selected_todo") or {}).get("todo_id") != identity.todo_id:
+            raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
+        if (identity.replan_obligation_id or identity.request_subject is not None) and plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict():
+            raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
+        if planned_selected_work_basis is not None and plan.get("_selected_work_basis") != planned_selected_work_basis:
+            raise FirstPartyHostRuntimeRejected("current_turn_work_changed")
+        if getattr(args, "resume_turn_key", None) and identity.todo_id is not None:
+            # A new Host attempt must qualify against the retained preparation,
+            # just like quota reentry. Frozen-result settlement never launches a
+            # Host and keeps its separate completion-lease recovery path.
+            current_details = quota_rollout_details(current, args, todo_id=identity.todo_id)
+            current_details["settlement_effect_id"] = identity.effect_id
+            retained = read_heartbeat_settlement(
+                runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
+                todo_id=identity.todo_id, turn_instance_id=identity.turn_instance_id,
+                registry_path=registry_path, goal_ref=goal_ref,
+                heartbeat_reentry_guard=current_details,
+            )
+            if retained is None or (retained.native_child_admission or {}).get("report_permission") != "new_operation":
+                raise FirstPartyHostRuntimeRejected("goal_launch_not_allowed")
+        return launch
 
 
 def current_heartbeat_host_launch_decision(
@@ -506,51 +521,52 @@ def current_heartbeat_host_launch_decision(
     from ..control_plane.quota.heartbeat_receipt import heartbeat_receipt_view
     from ..control_plane.scheduler.execution_context import scheduler_execution_context_for_runtime_profile
 
-    original_turn = normalize_turn_instance_id(turn_instance_id)
-    if original_turn is None:
-        raise FirstPartyHostRuntimeRejected("heartbeat_launch_turn_missing")
-    args = argparse.Namespace(
-        goal_id=goal_id, agent_id=agent_id, limit=0,
-        available_capabilities=["shell", "filesystem_write"],
-    )
-    selection = read_quota_action_selection(
-        runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
-        turn_instance_id=original_turn, goal_ref=goal_ref,
-    )
-    if original_quota is not None:
-        held = original_quota.get("heartbeat_receipt")
-        if (original_quota.get("goal_id") != goal_id or not isinstance(held, Mapping)
-                or held.get("turn_instance_id") != original_turn or selection.receipt is None):
-            raise FirstPartyHostRuntimeRejected("heartbeat_launch_original_receipt_missing")
-        current_receipt = heartbeat_receipt_view(
-            selection.receipt, turn_instance_id=original_turn, status="replayed",
+    with effect_runtime_request_scope():
+        original_turn = normalize_turn_instance_id(turn_instance_id)
+        if original_turn is None:
+            raise FirstPartyHostRuntimeRejected("heartbeat_launch_turn_missing")
+        args = argparse.Namespace(
+            goal_id=goal_id, agent_id=agent_id, limit=0,
+            available_capabilities=["shell", "filesystem_write"],
         )
-        if (not held.get("event_id") or current_receipt.get("event_id") != held.get("event_id")
-                or current_receipt.get("settlement_identity") != held.get("settlement_identity")):
-            raise FirstPartyHostRuntimeRejected("heartbeat_launch_original_binding_changed")
-    current = build_live_quota_should_run_decision(
-        collect_turn_status_payload(args, registry_path=registry_path, runtime_root_arg=str(runtime_root)),
-        goal_id=goal_id, agent_id=agent_id, available_capabilities=args.available_capabilities,
-        include_scheduler_detail=False, codex_app_current_rrule=None,
-        registry_path=registry_path, runtime_root=runtime_root,
-        scheduler_execution_context=scheduler_execution_context_for_runtime_profile("generic_cli"),
-        operator_inbox_urgency_projector=build_lark_operator_inbox_urgency_projector(runtime_root_arg=runtime_root),
-        bounded_research_frontier_projector=project_live_explore_composition_frontier,
-        progress_review_context_reader=external_progress_review_context,
-        receipt_bound_todo_id=selection.receipt_bound_todo_id,
-        receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
-        retained_action_selection_todo_id=selection.retained_todo_id_for_decision,
-        turn_instance_id=original_turn, workspace_path=project, goal_ref=goal_ref,
-        interaction_projection_hooks=(periodic_report_pending_intent_interaction_hook(
-            registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
-        ),),
-    )
-    # Initial heartbeat/planning has not chosen an action yet. Its generic
-    # prompt asks the Host to consume the current decision after launch. A
-    # held continuation already has an action and cannot substitute another.
-    return {"current": current, "planned_effective_action": (
-        original_quota.get("effective_action") if original_quota is not None
-        else current.get("effective_action"))}
+        selection = read_quota_action_selection(
+            runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+            turn_instance_id=original_turn, goal_ref=goal_ref,
+        )
+        if original_quota is not None:
+            held = original_quota.get("heartbeat_receipt")
+            if (original_quota.get("goal_id") != goal_id or not isinstance(held, Mapping)
+                    or held.get("turn_instance_id") != original_turn or selection.receipt is None):
+                raise FirstPartyHostRuntimeRejected("heartbeat_launch_original_receipt_missing")
+            current_receipt = heartbeat_receipt_view(
+                selection.receipt, turn_instance_id=original_turn, status="replayed",
+            )
+            if (not held.get("event_id") or current_receipt.get("event_id") != held.get("event_id")
+                    or current_receipt.get("settlement_identity") != held.get("settlement_identity")):
+                raise FirstPartyHostRuntimeRejected("heartbeat_launch_original_binding_changed")
+        current = build_live_quota_should_run_decision(
+            collect_turn_status_payload(args, registry_path=registry_path, runtime_root_arg=str(runtime_root)),
+            goal_id=goal_id, agent_id=agent_id, available_capabilities=args.available_capabilities,
+            include_scheduler_detail=False, codex_app_current_rrule=None,
+            registry_path=registry_path, runtime_root=runtime_root,
+            scheduler_execution_context=scheduler_execution_context_for_runtime_profile("generic_cli"),
+            operator_inbox_urgency_projector=build_lark_operator_inbox_urgency_projector(runtime_root_arg=runtime_root),
+            bounded_research_frontier_projector=project_live_explore_composition_frontier,
+            progress_review_context_reader=external_progress_review_context,
+            receipt_bound_todo_id=selection.receipt_bound_todo_id,
+            receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
+            retained_action_selection_todo_id=selection.retained_todo_id_for_decision,
+            turn_instance_id=original_turn, workspace_path=project, goal_ref=goal_ref,
+            interaction_projection_hooks=(periodic_report_pending_intent_interaction_hook(
+                registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+            ),),
+        )
+        # Initial heartbeat/planning has not chosen an action yet. Its generic
+        # prompt asks the Host to consume the current decision after launch. A
+        # held continuation already has an action and cannot substitute another.
+        return {"current": current, "planned_effective_action": (
+            original_quota.get("effective_action") if original_quota is not None
+            else current.get("effective_action"))}
 
 
 def build_fresh_envelope_for_managed_step(
@@ -567,16 +583,17 @@ def build_fresh_envelope_for_managed_step(
     may wake the same failed Turn again.
     """
 
-    owner = build_fresh_turn_decision_owner(
-        args,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        runtime_root_arg=runtime_root_arg,
-    )
-    return compose_turn_decision(
-        owner.resolve(),
-        scheduler_execution_context=owner.scheduler_execution_context,
-    )
+    with effect_runtime_request_scope():
+        owner = build_fresh_turn_decision_owner(
+            args,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            runtime_root_arg=runtime_root_arg,
+        )
+        return compose_turn_decision(
+            owner.resolve(),
+            scheduler_execution_context=owner.scheduler_execution_context,
+        )
 
 
 __all__ = [

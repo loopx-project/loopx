@@ -45,9 +45,9 @@ test('Antigravity effort picker, reload and compact preserve the native ACP conv
         await page.getByRole('slider', { name: '思考强度' }).press('End');
         await waitFor(async () => (await get(`/api/threads/${thread.id}`)).effort === 'high');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-        if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-          mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-          await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `agy-effort-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`), animations: 'disabled' });
+        if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+          mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+          await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `agy-effort-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`), animations: 'disabled' });
         }
         await page.keyboard.press('Escape');
         await send('Think more deeply');

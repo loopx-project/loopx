@@ -17,33 +17,60 @@ def _host(root: Path, *, material: bool) -> Path:
     # The material arm writes a distinct artifact checked by the outer validator;
     # the replan arm ends the iteration and earns no writeback or debit.
     return write_python_host_fixture(root / "native-host", f'''#!/usr/bin/env python3
-import json, pathlib, sys
-request = json.loads(sys.stdin.read().split("Turn request:\\n", 1)[1])
-with pathlib.Path("host-requests.jsonl").open("a") as stream:
-    stream.write(json.dumps(request) + "\\n")
-material = {material!r}
-if material:
-    pathlib.Path("checked-source.txt").write_text("independently checked source\\n")
-print(json.dumps({{"type": "thread.started", "thread_id": "fixture-launch-session"}}), flush=True)
-result = {{
-    "schema_version": "loopx_turn_result_v0", "turn_key": request["turn_key"],
-    "result_kind": "validated_progress" if material else "iteration_failed",
-    "completed_phases": ["host_execute", "typed_result"],
-    "classification": "source_checked" if material else "",
-    "recommended_action": "Retain the original source criteria." if material else "",
-    "next_action": "Continue independent source validation." if material else "",
-    "delivery_batch_scale": "single_surface" if material else "",
-    "delivery_outcome": "outcome_progress" if material else "",
-    "path_delta_mode": "unchanged" if material else "", "agent_vision_json": "",
-    "vision_unchanged_reason": "Original source criteria still apply." if material else "",
-    "progress_observation_json": "",
-    "summary": "Source checked." if material else "Source remains unverified.",
-}}
-if material:
-    result.update(work_evidence=["artifact:checked-source"],
-                  validation_evidence=["check:independent-source-validator"])
+import json, os, pathlib, sys
 args = sys.argv[1:]
-pathlib.Path(args[args.index("--output-last-message") + 1]).write_text(json.dumps(result))
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+thread_id = "fixture-launch-session"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        thread_id = params.get("threadId") or thread_id
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        request = json.loads(prompt.split("Turn request:\\n", 1)[1])
+        with pathlib.Path("host-requests.jsonl").open("a") as stream:
+            stream.write(json.dumps(request) + "\\n")
+        material = {material!r}
+        if material:
+            pathlib.Path("checked-source.txt").write_text("independently checked source\\n")
+        result = {{
+            "schema_version": "loopx_turn_result_v0", "turn_key": request["turn_key"],
+            "result_kind": "validated_progress" if material else "iteration_failed",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "source_checked" if material else "",
+            "recommended_action": "Retain the original source criteria." if material else "",
+            "next_action": "Continue independent source validation." if material else "",
+            "delivery_batch_scale": "single_surface" if material else "",
+            "delivery_outcome": "outcome_progress" if material else "",
+            "path_delta_mode": "unchanged" if material else "", "agent_vision_json": "",
+            "vision_unchanged_reason": "Original source criteria still apply." if material else "",
+            "progress_observation_json": "",
+            "summary": "Source checked." if material else "Source remains unverified.",
+        }}
+        if material:
+            result.update(work_evidence=["artifact:checked-source"],
+                          validation_evidence=["check:independent-source-validator"])
+        _send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)}}}}}})
+        _send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
 ''')
 
 

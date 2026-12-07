@@ -442,6 +442,23 @@ def _replan_gate_stop_vision(registry_path: Path, runtime_root: Path) -> dict:
     }
 
 
+def _active_peer_registry(project, state):
+    return {
+        "goals": [
+            {
+                "id": GOAL_ID,
+                "status": "active",
+                "repo": str(project),
+                "state_file": str(state.relative_to(project)),
+                "coordination": {
+                    "agent_model": "peer_v1",
+                    "registered_agents": [AGENT_ID],
+                },
+            }
+        ]
+    }
+
+
 def _replan_gate_tmp_fixture(
     tmp_path: Path,
 ) -> tuple[Path, Path, Path, Path]:
@@ -452,20 +469,7 @@ def _replan_gate_tmp_fixture(
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(
         json.dumps(
-            {
-                "goals": [
-                    {
-                        "id": GOAL_ID,
-                        "status": "active",
-                        "repo": str(project),
-                        "state_file": str(state.relative_to(project)),
-                        "coordination": {
-                            "agent_model": "peer_v1",
-                            "registered_agents": [AGENT_ID],
-                        },
-                    }
-                ]
-            }
+            _active_peer_registry(project, state)
         ),
         encoding="utf-8",
     )
@@ -873,20 +877,7 @@ def test_refresh_state_run_rejects_maintenance_after_vision_obligation_rotation(
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(
         json.dumps(
-            {
-                "goals": [
-                    {
-                        "id": GOAL_ID,
-                        "status": "active",
-                        "repo": str(project),
-                        "state_file": str(state.relative_to(project)),
-                        "coordination": {
-                            "agent_model": "peer_v1",
-                            "registered_agents": [AGENT_ID],
-                        },
-                    }
-                ]
-            }
+            _active_peer_registry(project, state)
         ),
         encoding="utf-8",
     )
@@ -1211,6 +1202,23 @@ def test_todo_lifecycle_rejection_projects_exact_direct_settlement() -> None:
     assert all("spend-slot" not in action for action in actions)
 
 
+def _connected_goal(project, state):
+    return {
+        "id": GOAL_ID,
+        "status": "active",
+        "repo": str(project),
+        "state_file": state.name,
+        "adapter": {
+            "kind": "fixture_connected_delivery_v0",
+            "status": "connected-delivery",
+        },
+        "coordination": {
+            "agent_model": "peer_v1",
+            "registered_agents": [AGENT_ID],
+        },
+    }
+
+
 @pytest.mark.parametrize("independent_deferred", [False, True])
 def test_todo_complete_then_refresh_cli_projects_direct_settlement(
     independent_deferred: bool,
@@ -1244,20 +1252,7 @@ def test_todo_complete_then_refresh_cli_projects_direct_settlement(
             {
                 "common_runtime_root": str(runtime_root),
                 "goals": [
-                    {
-                        "id": GOAL_ID,
-                        "status": "active",
-                        "repo": str(project),
-                        "state_file": state.name,
-                        "adapter": {
-                            "kind": "fixture_connected_delivery_v0",
-                            "status": "connected-delivery",
-                        },
-                        "coordination": {
-                            "agent_model": "peer_v1",
-                            "registered_agents": [AGENT_ID],
-                        },
-                    }
+                    _connected_goal(project, state)
                 ],
             }
         ),
@@ -1494,20 +1489,7 @@ def test_completed_todo_identity_repair_preserves_settlement_fence(
             {
                 "common_runtime_root": str(tmp_path / "runtime"),
                 "goals": [
-                    {
-                        "id": GOAL_ID,
-                        "status": "active",
-                        "repo": str(project),
-                        "state_file": state.name,
-                        "adapter": {
-                            "kind": "fixture_connected_delivery_v0",
-                            "status": "connected-delivery",
-                        },
-                        "coordination": {
-                            "agent_model": "peer_v1",
-                            "registered_agents": [AGENT_ID],
-                        },
-                    }
+                    _connected_goal(project, state)
                 ],
             }
         ),

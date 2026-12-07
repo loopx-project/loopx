@@ -41,14 +41,13 @@ def _validate(bundle: dict[str, Any], *, new: bool = False) -> dict[str, Any]:
     if checked != bundle or len(_encoded(bundle)) > MAX_BUNDLE_BYTES:
         raise ValueError("Report bundle is invalid or exceeds its reading bound")
     if new:
-        # Only LoopX's escaped report renderers enter this reader. Arbitrary
-        # supplied HTML cannot impersonate a built-in artifact by hashing it.
-        from ...presentation.renderers.periodic_report_html import render_periodic_report_html
-        from ...presentation.renderers.periodic_report_markdown import render_periodic_report_markdown
-        canonical = build_periodic_report_generation_bundle(document=bundle["document"], artifacts=[
-            render_periodic_report_markdown(bundle["document"]), render_periodic_report_html(bundle["document"])])
-        if canonical != bundle:
-            raise ValueError("Review requires matching built-in Markdown and HTML artifacts")
+        # Only LoopX's shipped escaped report renderers enter this reader.
+        # Arbitrary supplied HTML cannot impersonate a built-in artifact by
+        # hashing it, while pre-upgrade frozen bundles keep their bounded
+        # shipped summary and presentation rules.
+        from .private_generation import validate_shipped_report_bundle
+
+        validate_shipped_report_bundle(checked)
     return checked
 
 
@@ -86,7 +85,8 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
         "todos": _review_facts(source["todos"])}, large_local_snapshot=True)
     # A canonical binding already owns these exact bytes. Recovery can restore
     # them after an interrupted write without reinterpreting an older renderer
-    # or reopening a human decision. First requests require current renderers.
+    # or reopening a human decision. First requests require shipped built-in
+    # renderers.
     if not plan.get("existing_todo_id"):
         _validate(bundle, new=True)
     if execute:
@@ -109,10 +109,10 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
         "review_decision_recorded": False, "model_invoked": False, "external_writes_performed": False}
 
 
-def report_review_inventory(*, registry_path: Path, runtime_root: Path, goal_id: str) -> list[dict[str, Any]]:
+def report_review_inventory(*, registry_path: Path, runtime_root: Path, goal_id: str, query: str = "") -> list[dict[str, Any]]:
     from ...control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     source = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
-    return effect_runtime_result("presentation.report_review.project", {"goal_id": goal_id, "todos": _review_facts(source["todos"])},
+    return effect_runtime_result("presentation.report_review.project", {"goal_id": goal_id, "todos": _review_facts(source["todos"]), "query": query},
                                  large_local_snapshot=True)["items"]
 
 

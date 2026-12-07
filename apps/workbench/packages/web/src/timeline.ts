@@ -247,7 +247,7 @@ export type Item =
    */
   | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
-  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel }
+  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel; at?: string }
   /** The turn's answer: the text after everything the agent did. */
   | { kind: 'assistant'; key: string; turnId: string; text: string; done: boolean }
   /**
@@ -268,6 +268,8 @@ export type Item =
       /** From the turn's start to its end; until it ends, to the last thing that happened. */
       startedAt: string;
       endedAt: string | null;
+      /** Precomputed local image paths observed in this work block (for collapsed history folds). */
+      images?: string[];
       done: boolean;
       /** False for turns imported from the agent's history: their events were all written at once. */
       timed: boolean;
@@ -385,8 +387,8 @@ const NOTE_HEAD = /^\[注释 (\d+)\]$/;
 const NOTE_FILE = '文件：';
 const NOTE_COMMENT = '评论：';
 const NOTE_ELSEWHERE = '另一个会话';
-const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 loochat history (\S+) --turn (\S+) 读$/;
-const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_ELSEWHERE : '交接前的会话'}，原文和上下文用 loochat history ${source.threadId} --turn ${source.turnId} 读`;
+const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history (\S+) --turn (\S+) 读$/;
+const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_ELSEWHERE : '交接前的会话'}，原文和上下文用 loopx-context history ${source.threadId} --turn ${source.turnId} 读`;
 
 /**
  * A message with numbered notes in front, in plain text any agent reads and can refer back to
@@ -394,7 +396,7 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  *
  *   [注释 1]
  *   文件：writing/题目.md
- *   来源：交接前的会话，原文和上下文用 loochat history THREAD --turn TURN 读
+ *   来源：交接前的会话，原文和上下文用 loopx-context history THREAD --turn TURN 读
  *   > the passage
  *   评论：what the user says about it
  *
@@ -665,6 +667,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           ...(ev.data.source === 'background' ? { background: true } : {}),
           ...(delivered ? { coordination: delivered.note } : {}),
           ...(turnChannel(ev.data.channel) ? { channel: turnChannel(ev.data.channel)! } : {}),
+          ...(ev.ts ? { at: ev.ts } : {}),
         });
         break;
       }
@@ -768,6 +771,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         block.deferred = { turnId: turn, id: ev.seq, version: ev.data.version };
         block.count = ev.data.count;
         block.files = ev.data.files;
+        if (Array.isArray(ev.data.images) && ev.data.images.length) block.images = ev.data.images;
         block.liveEvents = [...(ev.data.liveEvents ?? [])];
         // A deferred stretch that no turn ending ever closes — events that arrived after their
         // turn's ending — still knows how long it ran; the placeholder carries its last timestamp.
@@ -975,7 +979,7 @@ export function usageSummary(usage: Usage): { percent: number; high: boolean; de
   return { percent, high: percent >= 80, detail: t('timeline.contextUsed', compactTokens(usage.used), compactTokens(usage.size)) + cost };
 }
 
-const MAX_IMAGE_PATHS = 6;
+const MAX_IMAGE_PATHS = 16;
 
 /**
  * Local image files an answer points at: Markdown images, and paths written out in the text.

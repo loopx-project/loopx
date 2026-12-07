@@ -1,9 +1,13 @@
 import { isAbsolute, join } from "node:path";
 import {isDeepStrictEqual} from "node:util";
+import {ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 
-import { readReceiptLogSnapshot } from "../runtime/receipt_log_snapshot.ts";
+import {
+  isDeeplyFrozenReceiptLogRecords,
+  readReceiptLogSnapshot,
+} from "../runtime/receipt_log_snapshot.ts";
 import {
   committedGoalRolloutEvents,
   heartbeatReceiptsFromEvents,
@@ -45,6 +49,7 @@ import {
   isAcceptedProgressWriteback,
   isAcceptedReplanWriteback,
   isCapabilityRetirementWriteback,
+  needsCheckpointSupplement,
   receiptBoundMonitorPhase,
   receiptBoundReplayPhase,
   type ReceiptBoundReplayPhase,
@@ -376,16 +381,32 @@ function appendIndexed(
   else index.set(key, [record]);
 }
 
-function indexSettlementSnapshot(
-  runtimeRoot: string,
-  goalId: string,
-  events: readonly JsonObject[],
-  runs: readonly JsonObject[],
-): QuotaSettlementReadbackSnapshot {
+interface CachedRunsIndex {
+  readonly runsByTurn: ReadonlyMap<string, readonly JsonObject[]>;
+  readonly runsByEffectRef: ReadonlyMap<string, readonly JsonObject[]>;
+  readonly runPositions: ReadonlyMap<JsonObject, number>;
+}
+
+const eventsByTurnCache = new WeakMap<
+  readonly JsonObject[],
+  ReadonlyMap<string, readonly JsonObject[]>
+>();
+const runsIndexCache = new WeakMap<
+  readonly JsonObject[],
+  CachedRunsIndex
+>();
+
+function freezeIndexedBuckets(index: Map<string, JsonObject[]>): void {
+  for (const bucket of index.values()) Object.freeze(bucket);
+}
+
+function indexEventsByTurn(events: readonly JsonObject[]): ReadonlyMap<string, readonly JsonObject[]> {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(events);
+  if (cacheable) {
+    const cached = eventsByTurnCache.get(events);
+    if (cached !== undefined) return cached;
+  }
   const eventsByTurn = new Map<string, JsonObject[]>();
-  const runsByTurn = new Map<string, JsonObject[]>();
-  const runsByEffectRef = new Map<string, JsonObject[]>();
-  const runPositions = new Map<JsonObject, number>();
   for (const event of events) {
     appendIndexed(
       eventsByTurn,
@@ -397,6 +418,22 @@ function indexSettlementSnapshot(
       event,
     );
   }
+  if (cacheable) {
+    freezeIndexedBuckets(eventsByTurn);
+    eventsByTurnCache.set(events, eventsByTurn);
+  }
+  return eventsByTurn;
+}
+
+function indexRunsRecords(runs: readonly JsonObject[]): CachedRunsIndex {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(runs);
+  if (cacheable) {
+    const cached = runsIndexCache.get(runs);
+    if (cached !== undefined) return cached;
+  }
+  const runsByTurn = new Map<string, JsonObject[]>();
+  const runsByEffectRef = new Map<string, JsonObject[]>();
+  const runPositions = new Map<JsonObject, number>();
   for (const [position, run] of runs.entries()) {
     runPositions.set(run, position);
     appendIndexed(
@@ -408,8 +445,34 @@ function indexSettlementSnapshot(
       ),
       run,
     );
-    appendIndexed(runsByEffectRef, optionalString(run.effect_ref), run);
+    const ref = optionalString(run.effect_ref);
+    appendIndexed(runsByEffectRef, ref, run);
+    const effect = optionalString(jsonObject(run.settlement_identity)?.effect_id);
+    const step = run.classification === "quota_slot_spent" ? "quota_spend" : "durable_writeback";
+    const nestedRef = effect ? `${effect}#${step}` : null;
+    if (nestedRef !== ref) appendIndexed(runsByEffectRef, nestedRef, run);
+    if (step === "quota_spend") {
+      const debitRef = optionalString(jsonObject(run.quota_spend_commit)?.effect_id);
+      if (debitRef !== ref && debitRef !== nestedRef) appendIndexed(runsByEffectRef, debitRef, run);
+    }
   }
+  const result: CachedRunsIndex = { runsByTurn, runsByEffectRef, runPositions };
+  if (cacheable) {
+    freezeIndexedBuckets(runsByTurn);
+    freezeIndexedBuckets(runsByEffectRef);
+    runsIndexCache.set(runs, result);
+  }
+  return result;
+}
+
+function indexSettlementSnapshot(
+  runtimeRoot: string,
+  goalId: string,
+  events: readonly JsonObject[],
+  runs: readonly JsonObject[],
+): QuotaSettlementReadbackSnapshot {
+  const eventsByTurn = indexEventsByTurn(events);
+  const { runsByTurn, runsByEffectRef, runPositions } = indexRunsRecords(runs);
   return {
     runtimeRoot,
     goalId,
@@ -524,6 +587,49 @@ function spendCandidateRuns(
   );
 }
 
+function contradictsBinding(record: JsonObject | null, identity: SettlementIdentity): boolean {
+  if (!record) return false;
+  if (record.request_subject != null && !isDeepStrictEqual(record.request_subject, identity.request_subject)) return true;
+  const fields = ["goal_id", "agent_id", "turn_instance_id", "todo_id", "replan_obligation_id", "binding_kind", "binding_id"] as const;
+  for (const field of fields) {
+    const raw = record[field];
+    if (raw == null) continue;
+    if (typeof raw !== "string") return true;
+    const value = raw.trim();
+    if (!value) continue;
+    if (field === "agent_id") {
+      if (normalizeAgentId(value) !== identity.agent_id) return true;
+    } else if (field === "todo_id") {
+      if (value.toLowerCase() !== identity.todo_id) return true;
+    } else if (value !== identity[field]) return true;
+  }
+  return false;
+}
+
+/** A legacy row can omit its binding, but a claimed effect cannot name two different Turns. */
+function conflictingRunBinding(snapshot: QuotaSettlementReadbackSnapshot, identity: SettlementIdentity,
+  owner: QuotaProjectionScope, turnRuns: readonly JsonObject[]): boolean {
+  const writebacks = new Set(snapshot.runsByEffectRef.get(`${identity.effect_id}#durable_writeback`) ?? []);
+  const candidates = new Set(turnRuns.filter(run => runMatchesBinding(run, identity)));
+  for (const step of ["durable_writeback", "quota_spend"]) {
+    for (const run of snapshot.runsByEffectRef.get(`${identity.effect_id}#${step}`) ?? []) candidates.add(run);
+  }
+  for (const run of candidates) {
+    if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
+    const spend = run.classification === "quota_slot_spent";
+    if (!spend && !isTurnScopedSettlementOutcome(run.delivery_outcome, run.progress_observation, identity.binding_id)) {
+      const observedWorkItem = optionalString(jsonObject(run.progress_observation)?.work_item_id);
+      if (writebacks.has(run) && isTurnScopedSettlementOutcome(
+        run.delivery_outcome, run.progress_observation, observedWorkItem,
+      )) return true;
+      continue;
+    }
+    if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return true;
+    if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return true;
+  }
+  return false;
+}
+
 function persistedIdentityMatches(
   rawIdentity: unknown,
   expectedEffectId: string,
@@ -597,7 +703,8 @@ function requalifyHeartbeatReceipt(
 
   const upgraded = {...originalDetails};
   for (const field of ["semantic_replan_review_kind", "semantic_replan_review_stop_condition",
-    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id"]) {
+    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id",
+    "semantic_replan_review_frontier_revision"]) {
     if (currentDetails[field] !== undefined) upgraded[field] = currentDetails[field]!;
   }
   upgraded.settlement_receipt_revision = "review_guard_upgrade";
@@ -1392,6 +1499,9 @@ function readQuotaSettlementFromRequest(
   if (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true) {
     throw new EffectRuntimeRequestError("Turn readiness requirement is malformed", "malformed_settlement_state");
   }
+  if (conflictingRunBinding(snapshot, identity, request.owner, runs)) {
+    return failedReadback(failedIdentity("a Run claiming this effect names a different settlement binding", "identity_mismatch"));
+  }
   const writebackRun = findWriteback(runs, identity);
   const writebackEvent = findStepEvent(events, identity, "refresh_state");
   const spendRun = findSpend(
@@ -1418,8 +1528,15 @@ function readQuotaSettlementFromRequest(
     writebackRun.classification === "execution_loss_closeout" ||
     writebackRun.execution_loss_closeout !== undefined || writebackRun.execution_loss_commit !== undefined ||
     jsonObject(writebackRun.blocked_retry)?.schema_version === EXECUTION_LOSS_CLOSEOUT_SCHEMA);
-  const originalPreparedReceipt = executionLoss || includeOriginalPreparedReceipt
+  const readsNextActionBasis = identity.binding_kind === "todo" &&
+    typeof request.refresh_retry?.mutation?.next_action === "string";
+  const originalPreparedReceipt = executionLoss || includeOriginalPreparedReceipt || readsNextActionBasis
     ? heartbeatValidationEvent(events, heartbeatReceipt, identity) : null;
+  const nextActionBasis = readsNextActionBasis && originalPreparedReceipt
+    ? details(originalPreparedReceipt).admission_next_action_basis : undefined;
+  if (nextActionBasis !== undefined && (typeof nextActionBasis !== "string" || !ENVELOPED_SHA256_PATTERN.test(nextActionBasis))) {
+    throw new EffectRuntimeRequestError("Turn admission Next Action basis is malformed", "malformed_settlement_state");
+  }
   if (executionLoss && writebackRun !== null) {
     const closeout = jsonObject(writebackRun.execution_loss_closeout);
     const commit = jsonObject(writebackRun.execution_loss_commit);
@@ -1532,14 +1649,14 @@ function readQuotaSettlementFromRequest(
   const spendPendingAfterWriteback = writeback.failure === null && spend.failure !== null;
   const receiptProgress = settlementProgress(identityResult, writeback, spend, writebackRun, spendRun,
     receiptDetails.quota_spend_source ?? spendRun?.source, noSpendKind);
-  const progress = missingBlockedReplanQualification
+  const replanProgress = missingBlockedReplanQualification
     ? {...receiptProgress, state: "writeback_required", next_step: "durable_writeback",
       checkpoint_recovery_required: true}
     : receiptProgress;
   // The Run can commit before the CLI records its refresh event. Its original
   // Todo still owes receipt repair even when the Todo itself remains open.
-  const pendingTodoReceipt = identity.binding_kind === "todo" && progress.state === "writeback_receipt_required";
-  const replayPhase = monitorPhase === "settled" ? "settled"
+  const pendingTodoReceipt = identity.binding_kind === "todo" && receiptProgress.state === "writeback_receipt_required";
+  const receiptPhase = monitorPhase === "settled" ? "settled"
     : pendingTodoReceipt ? "settlement_pending" : receiptBoundReplayPhase({
     binding_kind: identity.binding_kind,
     writeback_completes_binding: todoBoundReplan || noSpendKind !== null || progressWriteback ||
@@ -1552,17 +1669,26 @@ function readQuotaSettlementFromRequest(
     no_spend_closeout_present: noSpendKind !== null,
   });
 
+  // Accounting may be complete while the exact open Todo Turn still owes its
+  // explicitly required semantic checkpoint. Never reopen work or debit again.
+  const paidMissingCheckpoint = identity.binding_kind === "todo" && receiptPhase === "open" &&
+    writeback.failure === null && spend.failure === null && writebackRun?.delivery_outcome === "outcome_progress" &&
+    needsCheckpointSupplement(writebackRun.vision_checkpoint);
+  // Reuse the refresh owner's supersession fence. Once a later judgment exists
+  // the paid original can neither overwrite it nor run its business work again.
+  const laterAgentVision = (paidMissingCheckpoint || request.refresh_retry !== null) && writebackRun !== null &&
+    snapshot.runs.slice((snapshot.runPositions.get(writebackRun) ?? -1) + 1).some(run =>
+      quotaOwnerOwnsProjection(request.owner, run.goal_ref) &&
+      run.goal_id === identity.goal_id && run.agent_id === identity.agent_id &&
+      (jsonObject(run.agent_vision) !== null || jsonObject(run.vision_checkpoint)?.required === true));
+  const progress = paidMissingCheckpoint && !laterAgentVision
+    ? {...receiptProgress, checkpoint_recovery_required: true} : replanProgress;
+  let replayPhase = receiptPhase;
+  if (paidMissingCheckpoint) replayPhase = laterAgentVision ? "settled" : "settlement_pending";
+
   const refreshDecision = request.refresh_retry === null ? null : refreshRecovery(
     request.refresh_retry, writebackRun, writeback.failure === null,
-    workspaceCausality?.requirement,
-    writebackRun !== null && snapshot.runs.slice(
-      (snapshot.runPositions.get(writebackRun) ?? -1) + 1,
-    ).filter((run) =>
-      quotaOwnerOwnsProjection(request.owner, run.goal_ref)
-    ).some((run) =>
-      run.goal_id === identity.goal_id && run.agent_id === identity.agent_id &&
-      (jsonObject(run.agent_vision) !== null || jsonObject(run.vision_checkpoint)?.required === true)
-    ),
+    workspaceCausality?.requirement, laterAgentVision,
     missingBlockedReplanQualification,
   );
   // A non-material poll need not appear as findWriteback's advancement run.
@@ -1603,6 +1729,7 @@ function readQuotaSettlementFromRequest(
     ...(includeOriginalPreparedReceipt && originalPreparedReceipt &&
       heartbeatPreparedWorkAdmission(originalPreparedReceipt, identity)
       ? {original_prepared_receipt: originalPreparedReceipt} : {}),
+    ...(nextActionBasis === undefined ? {} : {admission_next_action_basis: nextActionBasis}),
     ...(preparedLease === null ? {} : {prepared_lease: preparedLease}),
     ...(receiptDetails.prepared_lease_required === true ? {prepared_lease_required: true} : {}),
     admission_recorded_at: typeof admissionReceipt?.recorded_at === "string"
@@ -1815,7 +1942,7 @@ function originalSpendRejection(
   ledger: SpendTerms, receipt: SpendTerms,
 ): SettlementResult<JsonObject> | null {
   const progress = requireJsonObject(readback.progress, "quota settlement progress");
-  if (progress.checkpoint_recovery_required === true) {
+  if (progress.checkpoint_recovery_required === true && progress.state !== "settled") {
     return rejectedSpend("the original blocked writeback requires replan qualification; run checkpoint-context for this same Turn");
   }
   const guard = jsonObject(readback.heartbeat_receipt);

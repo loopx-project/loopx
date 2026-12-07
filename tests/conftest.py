@@ -8,6 +8,7 @@ import stat
 import sys
 import tempfile
 import warnings
+from contextlib import suppress
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -198,6 +199,12 @@ def _isolated_worker_effect_runtime(tmp_path_factory, request):
     # must not retire another worker's real runtime.
     temporary = tmp_path_factory.mktemp("effect-runtime")
     request.config.stash[_WORKER_TEMP] = temporary
+    if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+        # Preserve tiktoken's implicit, best-effort cache writes across temp roots.
+        caller_cache = Path(tempfile.gettempdir()) / "data-gym-cache"
+        with suppress(OSError):
+            if caller_cache.is_dir():
+                (temporary / caller_cache.name).symlink_to(caller_cache, target_is_directory=True)
     with pytest.MonkeyPatch.context() as patch:
         for variable in ("TMPDIR", "TEMP", "TMP"):
             patch.setenv(variable, str(temporary))
@@ -235,6 +242,9 @@ def _isolated_default_runtime_routes(case_mktemp, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("LOOPX_OPERATION_DELIVERY_JOURNAL_DIR", raising=False)
+    # Keep retained return evidence off the operator's configured volume.
+    monkeypatch.setenv("LOOPX_RETURN_WITNESS_DIR", str(home / "return-witnesses"))
     # Prevent an active Antigravity host conversation from leaking ambient
     # thread identity into hermetic start-goal / hook template tests.
     monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)

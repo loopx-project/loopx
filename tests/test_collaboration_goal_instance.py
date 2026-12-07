@@ -280,7 +280,9 @@ def test_exact_scheduled_steward_return_recovers_in_original_app(tmp_path, monke
     assert state_path.read_bytes() == after
 
 
-def _external_manager_request(root: Path, registry: Path):
+def _external_manager_request(
+    root: Path, registry: Path, *, source_id: str = "lark:source"
+):
     store = ChatSessionStore(root)
     session = store.create_session(
         goal_id="loopx-manager",
@@ -315,7 +317,7 @@ def _external_manager_request(root: Path, registry: Path):
         channel=session["channel_id"],
         sender_id="owner",
         message=turn["message"],
-        source_id="lark:source",
+        source_id=source_id,
     )
     receipt = deliver(
         root,
@@ -653,6 +655,17 @@ def test_historical_request_does_not_borrow_work_from_recreated_goal(tmp_path, m
     assert reads == []
 
 
+def _read_conclusion_delivery(tmp_path, receipt):
+    return json.loads(
+        (
+            _root(tmp_path)
+            / "replies"
+            / receipt["request_id"]
+            / "conclusion.delivery.json"
+        ).read_text(encoding="utf-8")
+    )
+
+
 def test_late_prior_instance_result_returns_only_to_its_saved_conversation(
     tmp_path: Path,
 ) -> None:
@@ -689,14 +702,7 @@ def test_late_prior_instance_result_returns_only_to_its_saved_conversation(
     ]
     assert len(returned) == 1
     assert "A completed its bounded review." in returned[0]["text"]
-    state = json.loads(
-        (
-            _root(tmp_path)
-            / "replies"
-            / receipt["request_id"]
-            / "conclusion.delivery.json"
-        ).read_text(encoding="utf-8")
-    )
+    state = _read_conclusion_delivery(tmp_path, receipt)
     assert state["status"] == "delivered"
     assert state["goal_ref"] == goal_ref_a
 
@@ -827,14 +833,7 @@ def test_exact_return_single_flight_outlives_admission_without_holding_lifetime(
         assert first.result(timeout=5) == 1
 
     assert transport.calls == 1
-    state = json.loads(
-        (
-            _root(tmp_path)
-            / "replies"
-            / receipt["request_id"]
-            / "conclusion.delivery.json"
-        ).read_text(encoding="utf-8")
-    )
+    state = _read_conclusion_delivery(tmp_path, receipt)
     assert state["status"] == "delivered"
     assert state["goal_ref"] == receipt["goal_ref"]
     assert "admission" not in state
@@ -844,7 +843,9 @@ def test_exact_external_return_does_not_resend_after_expired_unknown_admission(
     tmp_path: Path,
 ) -> None:
     registry = _create_source_registry(tmp_path)
-    store, _, receipt = _external_manager_request(tmp_path, registry)
+    store, _, receipt = _external_manager_request(
+        tmp_path, registry, source_id="external:source"
+    )
     admitted_at = datetime(2026, 9, 28, tzinfo=timezone.utc)
     state_path = (
         _root(tmp_path)
@@ -897,6 +898,7 @@ def test_exact_external_return_does_not_resend_after_expired_unknown_admission(
         "status": "explicit_unverified",
         "error": "provider_delivery_unverified",
         "goal_ref": receipt["goal_ref"],
+        "unverified_since": None,
     }
 
 
@@ -966,14 +968,7 @@ def test_exact_external_return_verifies_after_recreation_without_resend(
             transport,
             now=admitted_at,
         )
-    first = json.loads(
-        (
-            _root(tmp_path)
-            / "replies"
-            / receipt["request_id"]
-            / "conclusion.delivery.json"
-        ).read_text(encoding="utf-8")
-    )
+    first = _read_conclusion_delivery(tmp_path, receipt)
     assert first["status"] == "admitted"
     assert first["attempt"]["message_ref"] == "om_exact_reply"
     assert first["goal_ref"] == receipt["goal_ref"]
@@ -1016,14 +1011,7 @@ def test_exact_external_return_verifies_after_recreation_without_resend(
             assert json.loads(state_path.read_text(encoding="utf-8")) == failed
             assert observations == []
             return
-    state = json.loads(
-        (
-            _root(tmp_path)
-            / "replies"
-            / receipt["request_id"]
-            / "conclusion.delivery.json"
-        ).read_text(encoding="utf-8")
-    )
+    state = _read_conclusion_delivery(tmp_path, receipt)
     assert state["status"] == "delivered"
     assert state["goal_ref"] == receipt["goal_ref"]
     assert state["verification"] == "reconciled_after_restart"
@@ -1598,6 +1586,7 @@ def test_exact_instance_updates_keep_original_route_and_http_readback(tmp_path):
 
 def test_native_return_process_exit_recovers_the_original_attempt(tmp_path):
     from loopx.capabilities.manager_context import target_authority
+    from loopx.control_plane.collaboration.inbox import return_witness_directory
     from loopx.control_plane.collaboration.source_chat_observation import original_delivery_facts
 
     registry = _create_source_registry(tmp_path)
@@ -1612,6 +1601,7 @@ def test_native_return_process_exit_recovers_the_original_attempt(tmp_path):
                              target={"goal_id": "delivery", "agent_id": "builder"})
     command = {
         "schema_version": "manager_return_delivery_transaction_v0", "runtime_root": str(tmp_path),
+        "witness_directory": return_witness_directory(tmp_path),
         "request_id": rid, "result_key": "conclusion", "exact": True,
         "now": "2026-01-02T03:04:05.123456+00:00",
         "facts": {"entry": entry, "entry_path": str(entry_path), "route": route,

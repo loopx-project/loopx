@@ -138,7 +138,14 @@ def _write_turn_receipt(
     runtime_root: Path,
     *,
     identity: SettlementIdentity,
+    admission_next_action_basis: str | None = None,
 ) -> None:
+    details: dict[str, object] = {
+        "todo_id": identity.todo_id,
+        "settlement_effect_id": identity.effect_id,
+    }
+    if admission_next_action_basis is not None:
+        details["admission_next_action_basis"] = admission_next_action_basis
     path = rollout_event_log_path(runtime_root, identity.goal_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -150,10 +157,7 @@ def _write_turn_receipt(
                 "goal_id": identity.goal_id,
                 "agent_id": identity.agent_id,
                 "run_id": identity.turn_instance_id,
-                "details": {
-                    "todo_id": identity.todo_id,
-                    "settlement_effect_id": identity.effect_id,
-                },
+                "details": details,
             }
         )
         + "\n",
@@ -617,7 +621,48 @@ def test_refresh_state_run_sqlite_next_action_eliminates_redundant_rereads(
         todo_id="todo_agent_a",
         turn_instance_id="turn-sqlite-1",
     )
-    _write_turn_receipt(runtime_root, identity=identity)
+    registry_doc = history_load_registry(registry_path)
+    registry_goal = registry_doc["goals"][0]
+    initial_planning = load_refresh_planning_source(
+        runtime_root,
+        goal_id,
+        state_path,
+        require_display=True,
+        registry_path=registry_path,
+        registry=registry_doc,
+    )
+    initial_agent_todos = initial_planning.todo_fields.get("agent_todos")
+    initial_items = (
+        initial_agent_todos.get("items")
+        if isinstance(initial_agent_todos, Mapping)
+        else []
+    )
+    initial_task = next(
+        dict(item)
+        for item in initial_items
+        if isinstance(item, Mapping) and item.get("todo_id") == identity.todo_id
+    )
+    initial_task["selection_binding"] = "heartbeat_receipt"
+    initial_source_context = recommendation_source_io.recommendation_source_context(
+        registry_goal,
+        initial_planning.state_text,
+        source_registry=registry_path,
+        todo_fields=initial_planning.todo_fields,
+    )
+    admission_basis = str(
+        recommendation_source_io.lane_recommendation_context(
+            initial_source_context,
+            agent_id=identity.agent_id,
+            selected_todo=initial_task,
+            task=initial_task,
+            settlement_identity=identity.as_dict(),
+        )["basis"]
+    )
+    _write_turn_receipt(
+        runtime_root,
+        identity=identity,
+        admission_next_action_basis=admission_basis,
+    )
 
     state_reads: list[Path] = []
     planning_state_reads: list[Path] = []
@@ -811,3 +856,63 @@ def test_same_turn_replay_uses_current_registry_state_file(
     assert "[P1] advance owned scheduler slice" not in state_a.read_text(encoding="utf-8")
     assert index_path.read_text(encoding="utf-8") == index_before
     assert rollout_event_log_path(runtime_root, goal_id).read_text(encoding="utf-8") == rollout_before
+
+
+def test_load_refresh_planning_source_and_goal_context_use_rollout_event_source_pointer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import ExitStack
+    from loopx import rollout_event_log as rollout_mod
+    from loopx.control_plane.todos.resume_condition import TodoResumeRolloutEvents
+    from loopx.refresh_state.admission import load_and_validate_goal_context
+
+    goal_id = "goal-rollout-ptr"
+    project, state_path, registry_path, runtime_root = _setup_goal_fixture(
+        tmp_path, monkeypatch, goal_id=goal_id, provider="file"
+    )
+    log_path = rollout_event_log_path(runtime_root, goal_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        json.dumps({"schema_version": "loopx_rollout_event_v0", "event_kind": "pr_merge", "pr": 1}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _forbid_full_load(*args, **kwargs):
+        raise AssertionError("full load_rollout_events must not run on refresh planning read")
+
+    monkeypatch.setattr(rollout_mod, "load_rollout_events", _forbid_full_load)
+
+    source = load_refresh_planning_source(
+        runtime_root,
+        goal_id,
+        state_path,
+        require_display=False,
+        registry_path=registry_path,
+    )
+    assert isinstance(source.events, TodoResumeRolloutEvents)
+    assert list(source.events) == []
+    assert source.events.source == {"runtime_root": str(runtime_root), "goal_id": goal_id}
+
+    registry = dict(history_load_registry(registry_path))
+    with ExitStack() as guard:
+        goal_ctx = load_and_validate_goal_context(
+            registry=registry,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            project=None,
+            state_file=None,
+            sync_global=False,
+            next_action=None,
+            normalized_next_action=None,
+            normalized_agent_id="worker-a",
+            settlement_readback=None,
+            goal_acceptance_preview=None,
+            research_write_guard=guard,
+            load_refresh_planning_source_fn=load_refresh_planning_source,
+            registered_agents_fn=lambda g: list((g or {}).get("registered_agents") or []),
+        )
+    assert isinstance(goal_ctx.planning_events, TodoResumeRolloutEvents)
+    assert list(goal_ctx.planning_events) == []
+    assert goal_ctx.planning_events.source == {"runtime_root": str(runtime_root), "goal_id": goal_id}

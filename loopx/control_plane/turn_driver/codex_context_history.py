@@ -63,7 +63,8 @@ from .codex_context_history_replay import (
 
 @contextmanager
 def _snapshot(
-    event: Mapping[str, object],
+    event: Mapping[str, object], *, additional_writer_versions: tuple[str, ...] = (),
+    allow_wake_workdir: bool = False, wake_scope_end: int | None = None,
 ) -> Iterator[tuple[dict[str, object], BinaryIO]]:
     path = Path(str(event.get("transcript_path") or ""))
     if not path.is_absolute() or path.resolve(strict=True) != path:
@@ -91,7 +92,6 @@ def _snapshot(
         if (
             first.get("type") != "session_meta"
             or meta.get("id") != event.get("session_id")
-            or meta.get("cwd") != event.get("cwd")
             or meta.get("forked_from_id")
             or meta.get("history_mode") != "paginated"
             or meta.get("cli_version")
@@ -103,6 +103,8 @@ def _snapshot(
                 "0.166.0-alpha.5.1",
                 "0.167.0-alpha.3.2",
                 "0.169.0-alpha.11.1",
+                "0.171.0-alpha.13",
+                *additional_writer_versions,
             )
             or not event.get("model")
             or not event.get("permission_mode")
@@ -111,6 +113,14 @@ def _snapshot(
         stream.seek(info.st_size - 1)
         if stream.read(1) != b"\n":
             raise ValueError("native replay observation ends within a record")
+        if meta.get("cwd") != event.get("cwd"):
+            from .native_heartbeat_wake import observed_root_turn_workdir
+
+            scope_end = info.st_size if wake_scope_end is None else wake_scope_end
+            if (not allow_wake_workdir or not isinstance(meta.get("cwd"), str)
+                    or not len(first_raw) < scope_end <= info.st_size
+                    or not observed_root_turn_workdir(stream, len(first_raw), scope_end, event)):
+                raise ValueError("unqualified native replay workdir")
         # cli_version describes the original writer, not the current host.
         # Qualify the supported replay records below, including after upgrade.
         facts: dict[str, object] = {

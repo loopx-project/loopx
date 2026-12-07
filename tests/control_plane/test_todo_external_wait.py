@@ -25,6 +25,7 @@ from loopx.control_plane.todos.external_wait_contract import (
 from loopx.todos import complete_goal_todo, update_goal_todo
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
+    isolate_sqlite_runtime,
 )
 
 
@@ -123,19 +124,23 @@ def _summary_todos(runtime: Path) -> dict[str, dict]:
     }
 
 
+def _link_waiting_successor(registry, *, resume_when):
+    return update_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        todo_id=WAITING_ID,
+        resume_when=resume_when,
+        successor_todo_ids=[FALLBACK_ID],
+        agent_id=AGENT_ID,
+    )
+
+
 def test_monitor_change_wait_binds_generation_and_resumes_only_after_increment(
     tmp_path: Path,
 ) -> None:
     registry, runtime, state_file = _write_fixture(tmp_path)
 
-    update_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=WAITING_ID,
-        resume_when=f"monitor_changed:{MONITOR_ID}",
-        successor_todo_ids=[FALLBACK_ID],
-        agent_id=AGENT_ID,
-    )
+    _link_waiting_successor(registry, resume_when=f"monitor_changed:{MONITOR_ID}")
 
     waiting = _todos(runtime)[WAITING_ID]
     assert waiting["status"] == "open"
@@ -194,14 +199,74 @@ def test_monitor_change_wait_binds_generation_and_resumes_only_after_increment(
     assert replay["material_change_generation"] == 3
 
     with pytest.raises(ValueError, match="clear the satisfied resume_when"):
-        update_goal_todo(
-            registry_path=registry,
-            goal_id=GOAL_ID,
-            todo_id=WAITING_ID,
-            resume_when=f"monitor_changed:{MONITOR_ID}",
-            successor_todo_ids=[FALLBACK_ID],
-            agent_id=AGENT_ID,
+        _link_waiting_successor(registry, resume_when=f"monitor_changed:{MONITOR_ID}")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_cli_rearms_consumed_monitor_wait_in_one_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, _ = _write_fixture(tmp_path, provider=provider)
+    condition = f"monitor_changed:{MONITOR_ID}"
+    _link_waiting_successor(registry, resume_when=condition)
+
+    def cli(*args: str) -> tuple[int, dict]:
+        return run_json_cli_result(*args, "--goal-id", GOAL_ID, registry_path=registry,
+                                   runtime_root=runtime)
+
+    def observe(result_hash: str, hour: int) -> None:
+        write_monitor_poll_todo_state(
+            registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID,
+            todo_id=MONITOR_ID, execute=True, material_change=True,
+            generated_at=f"2026-08-25T{hour:02}:00:00Z", result_hash=result_hash,
+            reason_summary="external review changed", agent_id=AGENT_ID,
         )
+
+    edit = ("todo", "update", "--todo-id", WAITING_ID, "--agent-id", AGENT_ID,
+            "--resume-when", condition, "--clear-resume-when",
+            "--successor-todo-id", FALLBACK_ID)
+    code, pending = cli(*edit, "--dry-run")
+    assert code == 1 and pending["error_code"] == "external_wait_rearm_condition_invalid"
+    assert _todos(runtime)[WAITING_ID]["resume_monitor_generation"] == 2
+
+    observe("review-v3", 2)
+    assert _summary_todos(runtime)[WAITING_ID]["resume_ready"] is True
+    wrong_scope = tuple(f"{condition}@other" if value == condition else value for value in edit)
+    code, invalid = cli(*wrong_scope, "--dry-run")
+    assert code == 1 and invalid["error_code"] == "external_wait_rearm_condition_invalid"
+    assert _todos(runtime)[WAITING_ID]["resume_monitor_generation"] == 2
+    code, decision = cli("quota", "should-run", "--agent-id", AGENT_ID)
+    assert code == 0 and decision["selected_todo"]["todo_id"] == WAITING_ID
+    code, canonical = cli("todo", "list", "--todo-id", WAITING_ID)
+    assert code == 0
+    revision = canonical["authority_read"]["provider_revision"]
+    operation = (*edit, "--update-operation-id", "rearm-consumed-review-v3",
+                 "--update-expected-provider-revision", revision)
+    code, preview = cli(*operation, "--dry-run")
+    assert code == 0 and preview["ok"] and preview["changed"], preview.get("error")
+    assert _todos(runtime)[WAITING_ID]["resume_monitor_generation"] == 2
+
+    code, applied = cli(*operation, "--execute")
+    assert code == 0 and applied["ok"] and applied["changed"]
+    assert _todos(runtime)[WAITING_ID]["resume_monitor_generation"] == 3
+    assert _summary_todos(runtime)[WAITING_ID]["resume_ready"] is False
+    code, decision = cli("quota", "should-run", "--agent-id", AGENT_ID)
+    assert code == 0 and decision["selected_todo"]["todo_id"] == FALLBACK_ID
+
+    observe("review-v4", 3)
+    stale = (*edit, "--update-operation-id", "rearm-stale-review",
+             "--update-expected-provider-revision", revision)
+    code, rejected = cli(*stale, "--execute")
+    assert code != 0 and not rejected["ok"]
+    assert _todos(runtime)[WAITING_ID]["resume_monitor_generation"] == 3
+    code, replay = cli(*operation, "--execute")
+    assert code == 0 and replay["ok"]
+    assert _todos(runtime)[WAITING_ID]["resume_monitor_generation"] == 3
+    assert _summary_todos(runtime)[WAITING_ID]["resume_ready"] is True
+    code, decision = cli("quota", "should-run", "--agent-id", AGENT_ID)
+    assert code == 0 and decision["selected_todo"]["todo_id"] == WAITING_ID
 
 
 def test_monitor_wait_diagnoses_status_and_successor_faults_separately(
@@ -244,14 +309,7 @@ def test_monitor_wait_diagnoses_status_and_successor_faults_separately(
         )
     assert successor_error.value.code == "external_wait_successor_required"
 
-    update_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=WAITING_ID,
-        resume_when=f"monitor_changed:{MONITOR_ID}@Case-B/Run-2",
-        successor_todo_ids=[FALLBACK_ID],
-        agent_id=AGENT_ID,
-    )
+    _link_waiting_successor(registry, resume_when=f"monitor_changed:{MONITOR_ID}@Case-B/Run-2")
     with pytest.raises(TodoExternalWaitAuthoringError) as persisted_scope_error:
         update_goal_todo(
             registry_path=registry,
@@ -421,14 +479,7 @@ def test_monitor_provider_effect_replay_reuses_material_successor(
 def test_dependency_completion_automatically_resumes_waiting_todo(tmp_path: Path) -> None:
     registry, runtime, _ = _write_fixture(tmp_path, dependency=True)
 
-    update_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=WAITING_ID,
-        resume_when=f"todo_done:{DEPENDENCY_ID}",
-        successor_todo_ids=[FALLBACK_ID],
-        agent_id=AGENT_ID,
-    )
+    _link_waiting_successor(registry, resume_when=f"todo_done:{DEPENDENCY_ID}")
     waiting = _todos(runtime)[WAITING_ID]
     assert waiting["resume_when"] == f"todo_done:{DEPENDENCY_ID}"
     assert waiting["successor_todo_ids"] == [FALLBACK_ID]

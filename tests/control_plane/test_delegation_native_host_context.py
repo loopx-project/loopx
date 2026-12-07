@@ -69,10 +69,8 @@ def test_original_material_reaches_capture_and_actual_codex_stdin(saved_handoff,
     # Turn, a paid model or a claim that a model adopted the material.
     executable, log = _fake_codex(root)
     prompt_file = root / "native-prompt.txt"
-    executable.write_text(executable.read_text().replace("prompt = sys.stdin.read()",
-        "prompt = sys.stdin.read()\npathlib.Path(os.environ['FAKE_CODEX_PROMPT']).write_text(prompt)"))
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
-    monkeypatch.setenv("FAKE_CODEX_PROMPT", str(prompt_file))
+    monkeypatch.setenv("FAKE_CODEX_PROMPT_CAPTURE", str(prompt_file))
     result = run_codex_cli_host(host_request, runtime_root=worker.root,
         project=Path(binding["workspace"]), codex_bin=str(executable), registry_path=worker.registry,
         timeout_seconds=10)
@@ -84,14 +82,22 @@ def test_original_material_reaches_capture_and_actual_codex_stdin(saved_handoff,
 
 
 def test_historical_operation_retains_its_recorded_input_profile(saved_handoff):  # noqa: F811
-    from loopx.control_plane.collaboration.delegation_context import delegated_turn_context_arguments
     root, worker, binding, _, operation = saved_handoff
     row = _read(worker.path(operation))
     row.pop("work_context_required")
     _write(worker.path(operation), row)
-    assert not delegated_turn_context_arguments(worker, row)
+    refused = preview(worker, binding, operation, **{"turn-instance-id": "different-original-turn"})
+    assert refused["ok"] is False and "original Turn" in refused["error"]
+
+    host = root / "fixture-host.py"
+    host.write_text(host.read_text().replace("root = Path(sys.argv[1])",
+        "root = Path(sys.argv[1])\n(root / 'received-request.json').write_text(json.dumps(request))"))
     worker.execute(operation)
     assert worker.read(operation)["status"] == "accepted"
+    host_request = json.loads((root / "received-request.json").read_text())
+    context = host_request["work_contract"]["interaction_contract"]["agent_channel"].get("work_context", {})
+    assert all(source.get("source") != "delegation_work" for source in context.get("sources", []))
+    assert "delegation_operation_locator" not in json.dumps(host_request)
     assert (Path(binding["workspace"]) / "host-invocations").read_text() == "1"
 
 

@@ -186,8 +186,9 @@ CONSUMER_MODULES = (
     "loopx.capabilities.periodic_report.machine_defaults",
     "loopx.capabilities.periodic_report.review",
     "loopx.capabilities.progress_review.receipt",
-    "loopx.chat.result_files_api",
     "loopx.chat.action_normalization",
+    "loopx.chat.goal_lifecycle_actions",
+    "loopx.chat.result_files_api",
     "loopx.capabilities.manager_context.chat_history",
     "loopx.cli_commands.context_delivery_retention_scan",
     "loopx.cli_commands.quota_capture",
@@ -199,6 +200,7 @@ CONSUMER_MODULES = (
     "loopx.control_plane.collaboration.delegation_inventory",
     "loopx.control_plane.collaboration.inbox",
     "loopx.control_plane.collaboration.links",
+    "loopx.control_plane.collaboration.peer_mailbox",
     "loopx.control_plane.collaboration.peers",
     "loopx.control_plane.collaboration.request_control_source",
     "loopx.control_plane.collaboration.result_files",
@@ -210,7 +212,10 @@ CONSUMER_MODULES = (
     "loopx.control_plane.goals.deletion_service",
     "loopx.control_plane.goals.goal_amendment_proposal",
     "loopx.control_plane.projects.registry_codec",
+    "loopx.control_plane.quota.heartbeat_receipt",
+    "loopx.control_plane.quota.turn_envelope",
     "loopx.control_plane.scheduler.monitor_batch_receipts",
+    "loopx.control_plane.runtime.local_state_migration",
     "loopx.control_plane.status.goal_source",
     "loopx.control_plane.testing.cli_output_semantics",
     "loopx.control_plane.testing.release_commit_qualification",
@@ -221,9 +226,12 @@ CONSUMER_MODULES = (
     "loopx.control_plane.todos.machine_section_projection",
     "loopx.control_plane.turn_driver.codex_context",
     "loopx.control_plane.turn_driver.codex_execution_preparation",
+    "loopx.control_plane.turn_driver.codex_role_continuity",
     "loopx.control_plane.turn_driver.codex_sessions",
     "loopx.control_plane.turn_driver.decision_capture",
+    "loopx.control_plane.turn_driver.epoch_prefetch",
     "loopx.control_plane.turn_driver.operation_requests",
+    "loopx.control_plane.turn_driver.session_recovery",
     "loopx.control_plane.work_items.governed_transition_proposal",
     "loopx.control_plane.work_items.progress_review_policy",
     "loopx.domain_packs.issue_fix",
@@ -236,6 +244,7 @@ CONSUMER_MODULES = (
     "loopx.presentation.chat_bundle",
     "loopx.presentation.content_media_api",
     "loopx.presentation.static_site",
+    "loopx.release_manifest",
     "loopx.self_update",
 )
 
@@ -812,42 +821,48 @@ def _needs_digest_scan(source: str) -> bool:
     return False
 
 
-def _repo_scan() -> list[dict[str, Any]]:
-    """One pass over every module under `loopx/`, shared by all four layers.
+def _dotted_module(path: Path) -> str:
+    return ".".join(path.with_suffix("").relative_to(PACKAGE_ROOT.parent).parts)
 
-    Cache the consumed read model once per session, not the temporary syntax trees,
-    scopes or raw source. Every layer still sees the same complete analysed snapshot.
-    """
+
+def _scan_module(path: Path) -> dict[str, Any]:
+    source = read_text_cached(path)
+    if _needs_digest_scan(source):
+        entry = _analyse(source, str(path))
+    else:
+        entry = {
+            "statements": [],
+            "constructions": [],
+            "owner_imports": {},
+            "owner_text_reads": [],
+            "loaded": set(),
+        }
+    entry["path"] = path
+    entry["relative"] = f"loopx/{path.relative_to(PACKAGE_ROOT).as_posix()}"
+    entry["dotted"] = _dotted_module(path)
+    return entry
+
+
+def _repo_scan() -> list[dict[str, Any]]:
+    """Read every module under `loopx/` once for repository-wide assertions."""
 
     global _REPO_SCAN
     if _REPO_SCAN is None:
-        entries: list[dict[str, Any]] = []
-        for path in iter_python_sources(PACKAGE_ROOT):
-            source = read_text_cached(path)
-            if _needs_digest_scan(source):
-                entry = _analyse(source, str(path))
-            else:
-                entry = {
-                    "statements": [],
-                    "constructions": [],
-                    "owner_imports": {},
-                    "owner_text_reads": [],
-                    "loaded": set(),
-                }
-            entry["path"] = path
-            entry["relative"] = f"loopx/{path.relative_to(PACKAGE_ROOT).as_posix()}"
-            parts = list(path.relative_to(PACKAGE_ROOT.parent).parts)
-            parts[-1] = parts[-1][: -len(".py")]
-            entry["dotted"] = ".".join(parts)
-            entries.append(entry)
-        _REPO_SCAN = entries
+        _REPO_SCAN = [_scan_module(path) for path in iter_python_sources(PACKAGE_ROOT)]
     return _REPO_SCAN
 
 
 def _module_of(dotted: str) -> dict[str, Any]:
-    for entry in _repo_scan():
-        if entry["dotted"] == dotted:
-            return entry
+    # An isolated shard may only run an assertion about named modules. Use
+    # the same scan for those files without parsing the rest of the corpus.
+    if _REPO_SCAN is None:
+        for path in iter_python_sources(PACKAGE_ROOT):
+            if _dotted_module(path) == dotted:
+                return _scan_module(path)
+    else:
+        for entry in _REPO_SCAN:
+            if entry["dotted"] == dotted:
+                return entry
     raise AssertionError(f"{dotted} is no longer a module under loopx/")
 
 
@@ -908,11 +923,11 @@ def test_owner_module_defines_each_shape_exactly_once() -> None:
 def test_deferred_sites_are_still_the_ones_this_branch_recorded() -> None:
     for relative, reason in DEFERRED_WHOLE_VALUE_SITES.items():
         assert reason, relative
-        entry = next(
-            (item for item in _repo_scan() if item["relative"] == relative), None
+        path = PACKAGE_ROOT.parent / relative
+        assert path in iter_python_sources(PACKAGE_ROOT), (
+            f"{relative} moved or vanished; update the allowlist"
         )
-        assert entry is not None, f"{relative} moved or vanished; update the allowlist"
-        assert entry["statements"], f"{relative} no longer restates the shape"
+        assert _scan_module(path)["statements"], f"{relative} no longer restates the shape"
 
 
 # --- layer 1 self-check: the scan is judged by value, never by spelling -----------------

@@ -244,7 +244,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-caller-repo-branch-smoke-") as tmp:
         repo_path = Path(tmp)
         _init_fixture_git_repo(repo_path)
-        caller_payload = _run_caller_repo_json_command(repo_path)
+        caller_payload = _run_caller_repo_json_command(repo_path, expect_success=False)
         assert caller_payload["ok"] is True, caller_payload
         assert caller_payload["schema_version"] == "issue_fix_caller_repo_branch_packet_v0"
         assert caller_payload["mode"] == "issue-fix-caller-repo-branch"
@@ -296,6 +296,7 @@ def main() -> int:
         current_payload = _run_caller_repo_json_command(
             repo_path,
             issue_branch="codex/issue-123-current-base",
+            expect_success=False,
         )
         assert current_payload["ok"] is True
         current_snapshot = current_payload["caller_repo_branch"]["base_snapshot"]
@@ -370,6 +371,7 @@ def main() -> int:
         pinned_payload = _run_caller_repo_json_command(
             repo_path,
             issue_branch="codex/issue-123-pinned-base",
+            expect_success=False,
             env={
                 **os.environ,
                 "PATH": str(shim_dir) + os.pathsep + os.environ.get("PATH", ""),
@@ -391,6 +393,7 @@ def main() -> int:
         existing_payload = _run_caller_repo_json_command(
             repo_path,
             issue_branch=issue_branch,
+            expect_success=False,
         )
         existing_branch = existing_payload["caller_repo_branch"]
         assert existing_branch["branch_action"] == "claimed_current"

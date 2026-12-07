@@ -50,6 +50,14 @@ for line in sys.stdin:
         if method == "thread/start":
             assert row["params"]["dynamicTools"][0]["name"] == "loopx_operation"
         emit({"id": row["id"], "result": {"thread": {"id": thread}, "model": "test-model", "reasoningEffort": "xhigh"}})
+    elif method == "thread/name/set":
+        if marker := os.environ.get("FAKE_OPERATION_THREAD_NAME_FILE"):
+            with open(marker, "a") as log:
+                print(json.dumps(row["params"]), file=log)
+        if os.environ.get("FAKE_OPERATION_REFUSE_THREAD_NAME"):
+            emit({"id": row["id"], "error": {"code": -32000, "message": "cannot persist fixture thread"}})
+        else:
+            emit({"id": row["id"], "result": {}})
     elif method == "turn/start":
         assert row["params"]["outputSchema"]["type"] == "object"
         properties = row["params"]["outputSchema"]["properties"]
@@ -284,14 +292,14 @@ Path({str(marker)!r}).touch()
 def _claimed_native_fixture(tmp_path: Path):
     from examples import operation_action_fixtures as fixtures
     from loopx.control_plane.turn_driver.managed_operation_host import operation_tool_handler
+    from test_dsh_goal_mode import _signed_request
 
     service, store = fixtures.service(tmp_path, goal_id="fixture-goal")
     executable = tmp_path / "fake-codex-operation"
     executable.write_text(FAKE_SERVER)
     executable.chmod(0o700)
-    request = _request()
-    request["turn_envelope"]["agent_id"] = "finance-fixture-agent"
-    request["turn_envelope"]["action"]["selected_todo"]["todo_id"] = "todo-managed"
+    request = _signed_request(goal_id="fixture-goal", agent_id="finance-fixture-agent", todo_id="todo-managed")
+    request["session"]["action"] = "start_new"
     options = dict(runtime_root=store.root.parent.parent, registry_path=service.registry_path,
                    project=service.registry_path.parent.parent, codex_bin=str(executable),
                    model="test-model", reasoning_effort="xhigh", timeout_seconds=5)
@@ -319,10 +327,25 @@ def _claimed_native_fixture(tmp_path: Path):
     return store, claimed, request, options
 
 
+def _enable_default_oar_for_codex(monkeypatch, executable: Path) -> None:
+    from loopx.control_plane.turn_driver import codex_cli
+
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
+    # The fixture implements app-server locally. Represent an already
+    # successful OAR binary probe without running a second model provider.
+    executable = executable.resolve()
+    monkeypatch.setitem(
+        codex_cli._OAR_CODEX_BINARY_CACHE,
+        (str(executable), executable.stat().st_mtime_ns),
+        True,
+    )
+
+
 def test_confirmed_operation_is_automatically_carried_into_accepted_native_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store, claimed, request, options = _claimed_native_fixture(tmp_path)
+    _enable_default_oar_for_codex(monkeypatch, Path(options["codex_bin"]))
     prompt = tmp_path / "native-prompt.txt"
     monkeypatch.setenv("FAKE_OPERATION_PROMPT_FILE", str(prompt))
     result = run_codex_operation_host(request, **options)
@@ -582,6 +605,8 @@ for line in sys.stdin:
     elif row.get("method") == "thread/start":
         emit({"id": row["id"], "result": {"thread": {"id": thread},
             "model": "test-model", "reasoningEffort": "xhigh"}})
+    elif row.get("method") == "thread/name/set":
+        emit({"id": row["id"], "result": {}})
     elif row.get("method") == "turn/start":
         emit({"id": row["id"], "result": {"turn": {"id": turn}}})
         call_next()
@@ -615,12 +640,16 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
         service,
     )
     from loopx.chat_agent import CodexChatAgentSession
+    from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
     from loopx.control_plane.turn_driver.managed_operation_host import OPERATION_TOOL, operation_tool_handler
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
     from loopx.thread_agent_binding import (
         bind_thread_agent_in_registry,
         resolve_registry_thread_agent_binding,
     )
 
+    retained_directory = tmp_path / "retained-journals"
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(retained_directory))
     api, store = service(tmp_path)
     route = {"host_surface": "custom-host", "thread_id": thread_id}
     for source in [
@@ -720,6 +749,13 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
             replay["proposal"]["proposal_id"] == persisted["proposal_id"]
             and len(store.list()) == 1
         )
+        journal = OperationDeliveryJournal(store.root.parent.parent)
+        assert journal.root.parent == retained_directory
+        (entry,) = journal.root.glob("*.json")
+        retained = json.loads(entry.read_text())
+        assert retained["proposal_id"] == persisted["proposal_id"]
+        assert retained["request_digest"] == persisted["request_digest"]
+        assert retained["dispatch"] is None
         assert refused["ok"] is False
 
 
@@ -732,6 +768,8 @@ def test_owned_app_server_process_authenticates_native_metadata_and_resumes_same
     executable.chmod(0o700)
     config_log = tmp_path / "mcp-config.jsonl"
     monkeypatch.setenv("FAKE_OPERATION_MCP_LOG", str(config_log))
+    name_log = tmp_path / "thread-names.jsonl"
+    monkeypatch.setenv("FAKE_OPERATION_THREAD_NAME_FILE", str(name_log))
     options = {
         "runtime_root": tmp_path / "runtime",
         "registry_path": _registered_host_goal(tmp_path),
@@ -762,6 +800,7 @@ def test_owned_app_server_process_authenticates_native_metadata_and_resumes_same
         **{**options, "source_route": {"host_surface": "codex-app", "thread_id": "source-two"}},
     )
     assert second["turn_key"] == "sha256:" + "b" * 64
+    assert [json.loads(line)["threadId"] for line in name_log.read_text().splitlines()] == [binding["session_id"]]
     configs = [json.loads(line) for line in config_log.read_text().splitlines()]
     assert [config["loopx_delegation"]["env"] for config in configs] == [
         {
@@ -787,15 +826,40 @@ def test_owned_app_server_process_authenticates_native_metadata_and_resumes_same
         )
 
 
-def test_admitted_turn_cli_launches_owned_transport_without_plain_cli_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from loopx.cli import main as cli_main
-
-    project, runtime, registry = _write_live_fixture(tmp_path)
+def test_owned_app_server_refuses_to_publish_unpersisted_thread(tmp_path, monkeypatch):
     executable = tmp_path / "fake-codex-operation"
     executable.write_text(FAKE_SERVER)
     executable.chmod(0o700)
+    request = _request()
+    runtime = tmp_path / "runtime"
+    prompt = tmp_path / "unexpected-prompt.txt"
+    monkeypatch.setenv("FAKE_OPERATION_REFUSE_THREAD_NAME", "1")
+    monkeypatch.setenv("FAKE_OPERATION_PROMPT_FILE", str(prompt))
+
+    with pytest.raises(BuiltInHostError, match="codex_operation_host_host_gate") as error:
+        run_codex_operation_host(
+            request, runtime_root=runtime, registry_path=_registered_host_goal(tmp_path),
+            project=tmp_path, codex_bin=str(executable), model="test-model", reasoning_effort="xhigh",
+        )
+    assert error.value.recovery_kind is None
+    assert load_codex_cli_session(runtime, lineage=_lineage(request)) is None
+    assert not prompt.exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_admitted_turn_cli_launches_owned_transport_without_plain_cli_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.cli import main as cli_main
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    executable = tmp_path / "fake-codex-operation"
+    executable.write_text(FAKE_SERVER)
+    executable.chmod(0o700)
+    _enable_default_oar_for_codex(monkeypatch, executable)
 
     def forbidden_plain_cli(*args, **kwargs):
         pytest.fail("Operation opt-in must not downgrade to plain Codex exec")

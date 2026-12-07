@@ -166,6 +166,7 @@ def qualify_vision_replan_and_completion(
         explicit_action=recommended_action,
         next_step=normalized_next_action,
         next_step_basis=next_action_basis,
+        admitted_next_step_basis=(settlement_readback.admission_next_action_basis if settlement_readback else None),
         source_context=recommendation_context,
         runs=newest_first_runs,
         agent_id=normalized_agent_id or None,
@@ -219,6 +220,7 @@ def qualify_vision_replan_and_completion(
             goal_id=read_goal_id,
             agent_id=read_agent_id,
             review_pages=explore_review.get("result_pages"),
+            preferred_yardstick_todo_id=settlement_identity.todo_id if settlement_identity else None,
         )
 
     selected_obligation = settlement_replan_guard.get("selected_obligation_id")

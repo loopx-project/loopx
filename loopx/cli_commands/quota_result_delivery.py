@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -12,7 +13,10 @@ from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
 )
-from ..control_plane.scheduler.execution_context import HostSurface
+from ..control_plane.scheduler.execution_context import (
+    SchedulerRuntimeProfile,
+    scheduler_runtime_profile_for_execution_context,
+)
 from ..control_plane.turn_driver.decision_capture import (
     context_capture_read_command,
     project_captured_context,
@@ -97,8 +101,15 @@ def _emit_and_prune_result(
     context: QuotaCommandContext | None,
     capture_directory: Path | None,
     exit_code: int,
+    on_delivered: Callable[[Mapping[str, object]], None] | None = None,
 ) -> int:
     print_payload(payload, args.format, renderer)
+    if exit_code == 0 and on_delivered is not None:
+        sys.stdout.flush()
+        try:
+            on_delivered(payload)
+        except Exception:  # noqa: BLE001 - best-effort cursor commit never breaks delivered output.
+            pass
     try:
         _prune_ephemeral_context_delivery(
             args,
@@ -142,32 +153,17 @@ def _emit_bounded_settlement(
     return 0 if payload.get("ok") is True else 1
 
 
-def prepare_quota_result_context(
-    payload: dict[str, object],
+def _quota_result_context_activation(
+    payload: Mapping[str, object],
     args: argparse.Namespace,
-    *,
-    registry_path: Path,
-    heartbeat_turn_id: str | None,
-    attach_recall: bool = True,
-) -> tuple[dict[str, object], dict[str, Any]]:
-    """Resolve presentation and optionally attach recall before composition."""
+) -> dict[str, Any]:
     try:
-        activation = native_context_activation(args)
+        return native_context_activation(args)
     except QuotaCommandValidationError:
         if payload.get("ok") is True:
             raise
         # Keep the original diagnostic on a refused guard.
-        activation = {"progressive_enabled": False, "enabled": False}
-    if attach_recall and args.quota_command == "should-run":
-        attach_reward_memory_recall_after_should_run(
-            payload,
-            quota_command=args.quota_command,
-            heartbeat_turn_id=heartbeat_turn_id,
-            registry_path=registry_path,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-        )
-    return payload, activation
+        return {"progressive_enabled": False, "enabled": False}
 
 
 def _observe_live_quota_result(
@@ -237,6 +233,7 @@ def emit_quota_result(
     capture_directory: Path | None,
     detail_sections: frozenset[str],
     print_payload: PrintPayload,
+    on_delivered: Callable[[Mapping[str, object]], None] | None = None,
 ) -> int:
     """Capture the full decision before projecting and printing the CLI view."""
     capture_sha256: str | None = None
@@ -261,6 +258,7 @@ def emit_quota_result(
             detail_sections=detail_sections,
             print_payload=print_payload,
             record_capture=record_capture,
+            on_delivered=on_delivered,
         )
     except Exception as exc:  # noqa: BLE001 - publication cannot revoke a durable guard.
         receipt = payload.get("heartbeat_receipt")
@@ -294,6 +292,7 @@ def _publish_quota_result(
     detail_sections: frozenset[str],
     print_payload: PrintPayload,
     record_capture: Callable[[dict[str, object], str | None], None],
+    on_delivered: Callable[[Mapping[str, object]], None] | None = None,
 ) -> int:
     from ..command_invocation import current_loopx_cli_argv
 
@@ -317,13 +316,7 @@ def _publish_quota_result(
     )
     activation = None
     if not budgeted_spend:
-        payload, activation = quota_module._prepare_quota_result_context(
-            payload,
-            args,
-            registry_path=registry_path,
-            heartbeat_turn_id=heartbeat_turn_id,
-            attach_recall=False,
-        )
+        activation = _quota_result_context_activation(payload, args)
     receipt = payload.get("heartbeat_receipt")
     if (
         args.quota_command == "should-run"
@@ -382,11 +375,18 @@ def _publish_quota_result(
     assert activation is not None
     context_delivery_enabled = activation["enabled"]
     if (
-        activation.get("scenario") == HostSurface.ANTIGRAVITY_APP.value
+        args.quota_command == "should-run"
         and args.format == "json"
+        and activation["progressive_enabled"]
         and getattr(args, "max_page_output_bytes", None) is None
     ):
-        args.max_page_output_bytes = ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES
+        # The shell limits each reader response even without a Delta cursor.
+        profile = (
+            scheduler_runtime_profile_for_execution_context(context.scheduler_context)
+            if context is not None else activation.get("scenario")
+        )
+        if profile == SchedulerRuntimeProfile.ANTIGRAVITY_APP:
+            args.max_page_output_bytes = ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES
     bind_capture_selection_transport(payload, args, capture_directory=capture_directory)
     delivery_request = None
     if capture_directory is not None and payload.get("replan_action_packet"):
@@ -462,16 +462,6 @@ def _publish_quota_result(
             }
             if additions:
                 payload = attach_complete_turn_context(payload, additions)
-        else:
-            attach_reward_memory_recall_after_should_run(
-                payload,
-                quota_command=args.quota_command,
-                heartbeat_turn_id=heartbeat_turn_id,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                decision=pre_contract_decision,
-            )
     captured_digest = capture_decision(
         capture_directory,
         payload,
@@ -493,6 +483,7 @@ def _publish_quota_result(
             context=context,
             capture_directory=capture_directory,
             exit_code=0,
+            on_delivered=on_delivered,
         )
     if (
         payload.get("ok") is False
@@ -541,11 +532,6 @@ def _publish_quota_result(
         args,
         detail_sections,
         scheduler_context,
-        captured_decision_path=(
-            str(capture_directory / "decision.json")
-            if capture_directory is not None
-            else None
-        ),
     )
     succeeded = bool(payload.get("ok"))
     # Handoff releases the immutable original before any presentation. Native
@@ -622,4 +608,5 @@ def _publish_quota_result(
         context=context,
         capture_directory=capture_directory,
         exit_code=0 if succeeded else 1,
+        on_delivered=on_delivered,
     )

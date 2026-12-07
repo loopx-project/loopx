@@ -240,6 +240,16 @@ def test_legacy_configured_chat_event_without_addressing_evidence_fails_closed(
     assert urgency["material_review_due"] is True
 
 
+def _settle_informational_message(tmp_path, config, *, no_follow_up_reason):
+    return settle_lark_event_inbox_material_review(
+        project=tmp_path,
+        config_path=config,
+        message_id="om_material_text",
+        no_follow_up_reason=no_follow_up_reason,
+        execute=True,
+    )
+
+
 def test_material_review_no_follow_up_settlement_is_idempotent(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _ingest(tmp_path, config)
@@ -255,20 +265,8 @@ def test_material_review_no_follow_up_settlement_is_idempotent(tmp_path: Path) -
     assert preview["receipt_recorded"] is False
     assert preview["write_performed"] is False
 
-    first = settle_lark_event_inbox_material_review(
-        project=tmp_path,
-        config_path=config,
-        message_id="om_material_text",
-        no_follow_up_reason="Informational context already captured.",
-        execute=True,
-    )
-    replay = settle_lark_event_inbox_material_review(
-        project=tmp_path,
-        config_path=config,
-        message_id="om_material_text",
-        no_follow_up_reason="Informational context already captured.",
-        execute=True,
-    )
+    first = _settle_informational_message(tmp_path, config, no_follow_up_reason="Informational context already captured.")
+    replay = _settle_informational_message(tmp_path, config, no_follow_up_reason="Informational context already captured.")
 
     assert first["status"] == "settled"
     assert first["effect_kind"] == "no_follow_up"
@@ -276,13 +274,7 @@ def test_material_review_no_follow_up_settlement_is_idempotent(tmp_path: Path) -
     assert first["write_performed"] is True
     assert replay["status"] == "already_settled"
     assert replay["write_performed"] is False
-    conflict = settle_lark_event_inbox_material_review(
-        project=tmp_path,
-        config_path=config,
-        message_id="om_material_text",
-        no_follow_up_reason="A conflicting replay rationale.",
-        execute=True,
-    )
+    conflict = _settle_informational_message(tmp_path, config, no_follow_up_reason="A conflicting replay rationale.")
     assert conflict["ok"] is False
     assert conflict["status"] == "material_review_receipt_conflict"
     assert inspect_lark_event_inbox(
@@ -461,13 +453,7 @@ def test_material_settlement_repairs_ledger_written_ack_missing(
         interrupted_ack,
     )
     with pytest.raises(RuntimeError, match="simulated interruption"):
-        settle_lark_event_inbox_material_review(
-            project=tmp_path,
-            config_path=config,
-            message_id="om_material_text",
-            no_follow_up_reason="Reviewed before interruption.",
-            execute=True,
-        )
+        _settle_informational_message(tmp_path, config, no_follow_up_reason="Reviewed before interruption.")
     inbox = tmp_path / ".loopx" / "inbox" / "lark" / "material-review"
     assert (inbox / "material-review" / "receipts.json").is_file()
     assert not (inbox / "processed.json").is_file()
@@ -477,13 +463,7 @@ def test_material_settlement_repairs_ledger_written_ack_missing(
         "_acknowledge_lark_event_inbox_state",
         original_ack,
     )
-    repaired = settle_lark_event_inbox_material_review(
-        project=tmp_path,
-        config_path=config,
-        message_id="om_material_text",
-        no_follow_up_reason="Reviewed before interruption.",
-        execute=True,
-    )
+    repaired = _settle_informational_message(tmp_path, config, no_follow_up_reason="Reviewed before interruption.")
     assert repaired["status"] == "settled"
     assert repaired["receipt_recorded"] is True
     assert json.loads((inbox / "processed.json").read_text(encoding="utf-8"))[
@@ -590,3 +570,158 @@ def test_material_review_receipt_path_damage_is_not_an_empty_ledger(
             message_id="om_material_text",
             no_follow_up_reason="Reviewed before ledger damage.",
         )
+
+
+def test_read_material_disposition_tracks_event_and_never_acknowledges(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import read_routed_material_review
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    inbox = tmp_path / ".loopx/inbox/lark/material-review"
+
+    def lookup(message: str) -> dict:
+        before = {p: p.read_bytes() for p in inbox.rglob("*") if p.is_file()}
+        result = read_routed_material_review(project=tmp_path, config_path=config, message_id=message)
+        assert before == {p: p.read_bytes() for p in inbox.rglob("*") if p.is_file()}
+        assert result["write_performed"] is False
+        return result
+
+    assert lookup("om_material_text")["status"] == "pending"
+    assert lookup("om_direct")["status"] == "not_material_review"
+    assert lookup("om_missing")["status"] == "not_captured"
+    settled = _settle_informational_message(tmp_path, config, no_follow_up_reason="Recorded.")
+    receipt_path = inbox / "material-review/receipts.json"
+    ledger = json.loads(receipt_path.read_text())
+    row = ledger["receipts"]["om_material_text"]
+    row["extra"] = "private material"
+    receipt_path.write_text(json.dumps(ledger))
+    observed = lookup("om_material_text")
+    assert observed["status"] == "committed"
+    assert observed["receipt"] == {
+        "effect_kind": "no_follow_up", "event_ref": settled["event_ref"], "effect_ref": row["effect_ref"]
+    }
+    processed = (inbox / "processed.json").read_bytes()
+    (inbox / "processed.json").unlink()
+    assert lookup("om_material_text") == observed
+    (inbox / "processed.json").write_bytes(processed)
+    for key, bad in (("event_ref", "wrong"), ("effect_ref", "raw effect id"), ("effect_kind", "unknown"), ("status", "proposed")):
+        receipt_path.write_text(json.dumps({**ledger, "receipts": {"om_material_text": {**row, key: bad}}}))
+        result = lookup("om_material_text")
+        assert result["status"] == "readback_unavailable" and "receipt" not in result
+    receipt_path.unlink()
+    assert lookup("om_material_text")["status"] == "processed_without_receipt"
+    (inbox / "om_material_text.json").write_text("[]")
+    assert lookup("om_material_text")["status"] == "readback_unavailable"
+
+
+def test_read_material_disposition_fails_closed_on_unreadable_ack_or_ledger(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.routed_inbox import read_routed_material_review
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    inbox = tmp_path / ".loopx/inbox/lark/material-review"
+
+    def lookup(message: str) -> dict:
+        return read_routed_material_review(
+            project=tmp_path, config_path=config, message_id=message
+        )
+
+    assert lookup("om_material_text")["status"] == "pending"
+
+    settled = _settle_informational_message(tmp_path, config, no_follow_up_reason="Recorded.")
+    receipt_path = inbox / "material-review/receipts.json"
+    processed_path = inbox / "processed.json"
+    receipt_bytes = receipt_path.read_bytes()
+    processed_bytes = processed_path.read_bytes()
+
+    # Stage ACK removal (ledger committed before ACK written): still reads original receipt.
+    processed_path.unlink()
+    committed = lookup("om_material_text")
+    assert committed["status"] == "committed"
+    assert committed["receipt"]["event_ref"] == settled["event_ref"]
+    assert committed["receipt"]["effect_kind"] == "no_follow_up"
+
+    # Point ledger at dangling target while ACK is staged: must fail closed (never pending).
+    receipt_path.unlink()
+    receipt_path.symlink_to(tmp_path / "missing-receipts-target.json")
+    dangling_ledger = lookup("om_material_text")
+    assert dangling_ledger["ok"] is False
+    assert dangling_ledger["status"] == "readback_unavailable"
+    assert "receipt" not in dangling_ledger
+
+    # Restore ACK while ledger remains dangling: must still report readback_unavailable
+    # (never processed_without_receipt).
+    processed_path.write_bytes(processed_bytes)
+    dangling_with_ack = lookup("om_material_text")
+    assert dangling_with_ack["ok"] is False
+    assert dangling_with_ack["status"] == "readback_unavailable"
+
+    # Non-regular ledger directory also fails closed.
+    receipt_path.unlink()
+    receipt_path.mkdir()
+    assert lookup("om_material_text")["status"] == "readback_unavailable"
+    receipt_path.rmdir()
+
+    # Restore original ledger: committed receipt summary is read back intact.
+    receipt_path.write_bytes(receipt_bytes)
+    assert lookup("om_material_text") == committed
+
+    # Dangling ACK file also fails closed instead of ignoring processed state.
+    processed_path.unlink()
+    processed_path.symlink_to(tmp_path / "missing-processed-target.json")
+    dangling_ack = lookup("om_material_text")
+    assert dangling_ack["ok"] is False
+    assert dangling_ack["status"] == "readback_unavailable"
+
+    # Restoring ACK brings back committed summary.
+    processed_path.unlink()
+    processed_path.write_bytes(processed_bytes)
+    assert lookup("om_material_text") == committed
+
+
+def test_read_material_disposition_keeps_not_material_review_after_ordinary_ack(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox
+    from loopx.extensions.lark.routed_inbox import read_routed_material_review
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+
+    def lookup(message: str) -> dict:
+        return read_routed_material_review(
+            project=tmp_path, config_path=config, message_id=message
+        )
+
+    assert lookup("om_direct")["status"] == "not_material_review"
+    assert lookup("om_material_text")["status"] == "pending"
+
+    # Settle om_material_attachment first so we can verify receipt priority survives
+    # ordinary ACK and toggling material_review.enabled=False.
+    settle_lark_event_inbox_material_review(
+        project=tmp_path,
+        config_path=config,
+        message_id="om_material_attachment",
+        no_follow_up_reason="Settled.",
+        execute=True,
+    )
+    assert lookup("om_material_attachment")["status"] == "committed"
+
+    acknowledge_lark_event_inbox(
+        project=tmp_path,
+        config_path=config,
+        message_ids=["om_direct", "om_material_text", "om_material_attachment"],
+        execute=True,
+    )
+    assert lookup("om_direct")["status"] == "not_material_review"
+    assert lookup("om_material_text")["status"] == "processed_without_receipt"
+    assert lookup("om_material_attachment")["status"] == "committed"
+
+    # Settled receipt retains committed priority even if material_review is later disabled.
+    cfg_payload = json.loads(config.read_text(encoding="utf-8"))
+    cfg_payload["material_review"] = {"enabled": False}
+    config.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    assert lookup("om_material_attachment")["status"] == "committed"
+    assert lookup("om_material_text")["status"] == "not_material_review"

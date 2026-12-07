@@ -173,14 +173,7 @@ def test_benchmark_continuation_decision_rejects_invalid_public_progress() -> No
         )
 
 
-def test_benchmark_continuation_decision_cli_is_read_only_and_content_free(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    private_path = tmp_path / "private-progress.json"
-    private_path.write_text(json.dumps(_progress(2)), encoding="utf-8")
-    digest = "a" * 64
-
+def _resume_from_private_evidence(private_path, digest, capsys):
     exit_code = main(
         [
             "--format",
@@ -210,6 +203,18 @@ def test_benchmark_continuation_decision_cli_is_read_only_and_content_free(
 
     output = capsys.readouterr().out
     payload = json.loads(output)
+    return exit_code, output, payload
+
+
+def test_benchmark_continuation_decision_cli_is_read_only_and_content_free(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    private_path = tmp_path / "private-progress.json"
+    private_path.write_text(json.dumps(_progress(2)), encoding="utf-8")
+    digest = "a" * 64
+
+    exit_code, output, payload = _resume_from_private_evidence(private_path, digest, capsys)
     assert exit_code == 0
     assert payload["decision"] == "continue"
     assert digest not in output
@@ -229,35 +234,7 @@ def test_benchmark_continuation_decision_cli_fails_closed_without_leaking_input(
     private_path.write_text("not-json", encoding="utf-8")
     digest = "b" * 64
 
-    exit_code = main(
-        [
-            "--format",
-            "json",
-            "benchmark",
-            "continuation-decision",
-            "--progress-json",
-            str(private_path),
-            "--expected-first-prompt-sha256",
-            digest,
-            "--observed-first-prompt-sha256",
-            digest,
-            "--expected-total-unit-count",
-            "5",
-            "--previous-completed-unit-count",
-            "1",
-            "--completed-segment-count",
-            "1",
-            "--max-agent-segments",
-            "2",
-            "--elapsed-ms",
-            "400",
-            "--total-budget-ms",
-            "1000",
-        ]
-    )
-
-    output = capsys.readouterr().out
-    payload = json.loads(output)
+    exit_code, output, payload = _resume_from_private_evidence(private_path, digest, capsys)
     assert exit_code == 1
     assert payload["decision"] == "input_invalid"
     assert digest not in output

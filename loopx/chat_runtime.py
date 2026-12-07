@@ -30,6 +30,7 @@ from .capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter as CodexAppServerAdapter,
     start_attachment_turn,
 )
+from .capabilities.native_chat.session_queue import notify_steward_lane_waiters
 from .capabilities.native_chat.steward_managed_mode import require_managed_agent_session
 from .capabilities.native_chat.turn_release import TurnReleaseWakeup
 from .control_plane.collaboration import conversation_scope
@@ -51,10 +52,14 @@ from .chat.codex_goal import (
 from .chat.dsh import DshChatAdapter as DshChatAdapter
 from .chat.endpoint_catalog import builtin_chat_endpoints
 from .chat.endpoints import AgentEndpointRegistry
+from .chat.ingress_common import (
+    QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+)
 from .control_plane.chat_turn_acceptance import managed_turn_recovery_allowed
 from .file_lock import (
     LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED, LockAcquireTimeoutError,
-    _lock_id, lock_holder_host_label, lock_holder_liveness, process_is_alive, try_exclusive_file_lock,
+    _lock_id, lock_holder_liveness, lock_holder_matches_local_machine, process_is_alive, try_exclusive_file_lock,
 )
 from .hosts.kiro_cli import KIRO_CLI_BIN
 from .chat_store import (
@@ -271,11 +276,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.project_contexts = project_contexts or project_context_policy.ChatProjectContexts([])
         self.codex_bin = codex_bin
         # Capture once; the service's startup environment is not session identity.
-        self.codex_home = Path(
-            os.environ.get("LOOPX_CHAT_CODEX_HOME")
-            or os.environ.get("CODEX_HOME")
-            or "~/.codex"
-        ).expanduser().resolve()
+        configured_home = os.environ.get("LOOPX_CHAT_CODEX_HOME") or os.environ.get("CODEX_HOME")
+        self.codex_home = Path(configured_home or "~/.codex").expanduser().resolve()
+        self.implicit_codex_home = None if configured_home else self.codex_home
         self.claude_bin, self.kiro_cli_bin = claude_bin, kiro_cli_bin
         self.acp_startup_timeout_sec = startup_timeout_sec
         self.startup_timeout_sec = 30.0 if startup_timeout_sec is None else startup_timeout_sec
@@ -296,7 +299,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.session_queue_wakeups: set[str] = set()
         self.original_task_action_store = None
         self.closed = threading.Event()
-        from .chat_loopx_mode import ChatLoopXMode
+        from .chat.loopx_mode import ChatLoopXMode
         self.loopx_mode = ChatLoopXMode(self)
         # Optional projection of an admitted steward team preview into the typed
         # action surface. It is injected by the host that owns that surface, so a
@@ -331,7 +334,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             kiro_cli_bin=self.kiro_cli_bin,
             runtime_root=self.store.root.parent,
         )
-        return [*builtins, *(endpoint.public_summary() for endpoint in self.endpoint_registry.list())]
+        registered = self.endpoint_registry.list()
+        registered_ids = {endpoint.agent_id for endpoint in registered}
+        # OAR discovery must not replace an existing owner-configured endpoint
+        # just because a same-named executable appears on PATH.
+        builtins = [row for row in builtins
+                    if row.get("source") != "builtin_oar" or row["agent_id"] not in registered_ids]
+        return [*builtins, *(endpoint.public_summary() for endpoint in registered)]
 
     def inspect_agent_model_options(self, agent_id: str, *, work_dir: Path, goal_id: str | None = None,
                                     agent_model_id: str | None = None) -> dict[str, Any]:
@@ -707,12 +716,27 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         path = self.store.turn_execution_lock_path(session_id, turn_id)
         state, observed = lock_holder_liveness(path)
         if (state not in {LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED}
-                or observed.get("host") != lock_holder_host_label()
+                or not lock_holder_matches_local_machine(observed)
                 or type(observed.get("pid")) is not int or observed["pid"] <= 0
                 or observed.get("lock_id") != _lock_id(path)
                 or observed.get("agent_id") != "loopx-chat"
                 or observed.get("operation") != "execute_chat_turn"
                 or observed.get("policy") != "single_flight"):
+            turn = self.store.load_turn(session_id, turn_id)
+            if (
+                turn is not None
+                and turn.get("status") == "failed"
+                and turn.get("error_code") == QUEUED_TURN_ATTACHMENTS_INVALID_CODE
+            ):
+                self.store.complete_recovered_terminalization(
+                    session_id,
+                    turn_id,
+                    session,
+                    turn,
+                    recovery_messages={
+                        QUEUED_TURN_ATTACHMENTS_INVALID_CODE: QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+                    },
+                )
             return
         # Take the execution fence without consuming its death evidence, so
         # dependency failures remain retryable. Recheck under the fence: a
@@ -721,7 +745,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             state, current = lock_holder_liveness(path)
             if (ownership is None or current != observed
                     or state not in {LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED}
-                    or current.get("host") != lock_holder_host_label()):
+                    or not lock_holder_matches_local_machine(current)):
                 return
             session = self.store.load_session(session_id)
             turn = self.store.load_turn(session_id, turn_id)
@@ -919,8 +943,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             report_context_rebind = False
             if native_loopx:
                 from .capabilities.native_chat.steward_turn import StewardTurnHost
+                raw_actor = native_request.get("actor")
+                prepare_steward_context = (
+                    native_request.get("work_kind") == "report"
+                    or (
+                        native_request.get("work_kind") in {None, "native_turn"}
+                        and isinstance(raw_actor, Mapping)
+                        and raw_actor.get("schema_version") == "loopx_steward_managed_actor_v0"
+                    )
+                )
                 admitted = StewardTurnHost(self)._admit(native_request, turn=current_turn,
-                    **({"prepare_context": True} if native_request.get("work_kind") == "report" else {}))
+                    **({"prepare_context": True} if prepare_steward_context else {}))
                 report_context_rebind = admitted.get("context_rebind_required") is True
                 session = self.store.load_session(session_id) or {}
             # Internal native work has no external message event. Its typed
@@ -994,7 +1027,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         return
                     execution_context = None
                     if loopx_execution:
-                        from .chat_loopx_mode import execution_guidance
+                        from .chat.loopx_mode import execution_guidance
                         execution_lock = self.loopx_mode.prepare(session_id, turn_id, adapter, adapter.session.read_tool_handler, event_sink)
                         execution_context = execution_guidance(self.store.load_turn(session_id, turn_id)) + "\nFresh scoped evidence:\n" + json.dumps(context, ensure_ascii=False)
                     if execution_ended():
@@ -1072,7 +1105,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if (session.get("project_context") is not None
                             and self.project_contexts.conversation_bindings is not None):
                         from .capabilities.native_chat.external_conversations import ChatExternalConversations
-                        message = ChatExternalConversations(self).prepare_continuation_input(
+                        message = ChatExternalConversations.for_controller(self).prepare_continuation_input(
                             session, current_turn, adapter.session, message)
                 # Manager/native/external conversations have different execution
                 # and waiting boundaries. Do not invent Goal timing for them.
@@ -1389,6 +1422,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             event_buffer = self.turn_event_buffers.get((session_id, turn_id))
             done_event = self.turn_done_events.get((session_id, turn_id))
             self.cancelled_turns.add((session_id, turn_id))
+        notify_steward_lane_waiters(self)
         try:
             if target_is_active:
                 with self._session_adapter_lock(session_id):
@@ -1406,7 +1440,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                             adapter.interrupt_turn(upstream_turn_id)
                     elif adapter is not None:
                         adapter.interrupt_turn(upstream_turn_id or None)
-                    elif upstream_turn_id or queued_interrupt is None and turn.get("status") in {"running", "interrupting"}:
+                    elif upstream_turn_id or (
+                        queued_interrupt is None
+                        and (
+                            turn.get("status") == "running"
+                            or (turn.get("status") == "interrupting" and turn.get("started_at") is not None)
+                        )
+                    ):
                         raise RuntimeError("active Turn transport is unavailable")
             if done_event is not None and not done_event.wait(timeout=5.0):
                 raise TimeoutError("Turn worker has not acknowledged stop")
@@ -1474,6 +1514,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
     def close(self) -> None:
         self.closed.set()
         self.turn_release_wakeup.notify()
+        notify_steward_lane_waiters(self)
         with self.lock:
             adapters = list(self.adapters.values())
             event_buffers = list(self.turn_event_buffers.values())

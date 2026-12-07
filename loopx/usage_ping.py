@@ -15,7 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .control_plane.runtime.node_probe import node_typescript_flags
+from .control_plane.runtime.node_probe import (
+    NODE_BIN_ENV_VAR,
+    node_typescript_flags,
+    resolve_node_executable,
+)
 from .paths import select_default_runtime_root
 
 STATE_FILENAME = "usage-ping.json"
@@ -116,7 +120,11 @@ def _request(action: str, path: Path, **fields: Any) -> dict[str, Any]:
 
 
 def _command() -> list[str]:
-    node = shutil.which("node")
+    node = (
+        resolve_node_executable()
+        if os.environ.get(NODE_BIN_ENV_VAR, "").strip(" \t")
+        else shutil.which("node")
+    )
     if node is None:
         raise UsageSettingsUnavailable(message="Usage settings require the supported Node.js runtime.")
     # Keep the Python sender's proxy behavior when moving I/O to Node. This
@@ -132,9 +140,22 @@ def _command() -> list[str]:
 
 
 def control(action: str, path: Path | None = None, **fields: Any) -> dict[str, Any]:
+    from .extensions.process_runtime import no_console_creationflags
+
+    if path is None:
+        try:
+            path = state_path()
+        except ValueError:
+            # Both default runtime roots hold state, or one is invalid. Collection
+            # already stops there (begin() skips); report it without a traceback.
+            raise UsageSettingsUnavailable(message=(
+                "Usage settings unavailable: the default LoopX runtime route is ambiguous or "
+                "invalid. Run loopx status for the route diagnosis, then retry."
+            )) from None
     try:
-        result = subprocess.run(_command(), input=json.dumps(_request(action, path or state_path(), **fields)),
-                                capture_output=True, text=True, encoding="utf-8", timeout=4, check=False)
+        result = subprocess.run(_command(), input=json.dumps(_request(action, path, **fields)),
+                                capture_output=True, text=True, encoding="utf-8", timeout=4, check=False,
+                                creationflags=no_console_creationflags())
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         raise UsageSettingsUnavailable() from None
     try:
@@ -279,5 +300,17 @@ def _detach(request: dict[str, Any], *, command: list[str] | None = None) -> Non
         kwargs["start_new_session"] = True
     child = subprocess.Popen(command or _command(), **kwargs)
     assert child.stdin is not None
-    child.stdin.write(json.dumps(request).encode())
-    child.stdin.close()
+    try:
+        child.stdin.write(json.dumps(request).encode())
+        child.stdin.close()
+    except OSError:
+        # A detached child that exits before reading (for example a suppressed
+        # or busy observer) closes its stdin pipe first; Windows then fails the
+        # parent's write with ERROR_NO_DATA ("The pipe is being closed", the
+        # 0x800700E8 detach failure in issue #9430). The observation is already
+        # best-effort, so the race must stay non-fatal instead of surfacing as
+        # a launch error. Closing the write end is idempotent enough for GC.
+        try:
+            child.stdin.close()
+        except OSError:
+            pass

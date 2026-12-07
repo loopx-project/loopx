@@ -377,6 +377,26 @@ def test_frozen_report_recovers_host_result_contract_failure_without_model_call(
     assert task["status"] == "done"
 
 
+def _flexible_executor(defaults):
+    return {
+        "schema_version": "manager_executor_allocation_v0",
+        "selection_policy": "flexible",
+        "allocation_reason": "flexible_availability_fallback",
+        "executor_endpoint": "antigravity",
+        "executor_endpoint_source": "flexible_pool",
+        "executor_endpoint_default_reason": "",
+        "configured_endpoint": "codex",
+        "eligible_endpoints": ["codex", "antigravity"],
+        "configuration_revision": defaults["configuration_revision"],
+        "available": True,
+        "model": "gemini-4-carbon-high",
+        "model_source": "vendor_default",
+        "reasoning_effort": "high",
+        "configured_model": "gpt-6.2-sol",
+        "configured_reasoning_effort": "xhigh",
+    }
+
+
 def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_without_codex_spawn(
     steward, tmp_path, monkeypatch, caplog,
 ):
@@ -406,23 +426,7 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     store.update_turn(sid, turn_switch["turn_id"], status="queued")
     store.update_session(sid, status="ready", active_turn_id=turn_switch["turn_id"], agent_model_id="gpt-6.2-sol")
     session = store.load_session(sid)
-    allocation = {
-        "schema_version": "manager_executor_allocation_v0",
-        "selection_policy": "flexible",
-        "allocation_reason": "flexible_availability_fallback",
-        "executor_endpoint": "antigravity",
-        "executor_endpoint_source": "flexible_pool",
-        "executor_endpoint_default_reason": "",
-        "configured_endpoint": "codex",
-        "eligible_endpoints": ["codex", "antigravity"],
-        "configuration_revision": defaults["configuration_revision"],
-        "available": True,
-        "model": "gemini-4-carbon-high",
-        "model_source": "vendor_default",
-        "reasoning_effort": "high",
-        "configured_model": "gpt-6.2-sol",
-        "configured_reasoning_effort": "xhigh",
-    }
+    allocation = _flexible_executor(defaults)
     store.update_session(
         sid,
         status="ready",
@@ -510,7 +514,8 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return cls(
             work_dir=work_dir,
             objective=objective,
@@ -523,6 +528,7 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
             runtime_profile=runtime_profile,
             idle_timeout_sec=idle_timeout_sec,
             hard_timeout_sec=hard_timeout_sec,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     turns_seen: list[dict[str, Any]] = []
@@ -642,23 +648,7 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
     store.update_turn(sid, turn_switch["turn_id"], status="queued")
     store.update_session(sid, status="ready", active_turn_id=turn_switch["turn_id"], agent_model_id="gpt-6.2-sol")
     session = store.load_session(sid)
-    allocation = {
-        "schema_version": "manager_executor_allocation_v0",
-        "selection_policy": "flexible",
-        "allocation_reason": "flexible_availability_fallback",
-        "executor_endpoint": "antigravity",
-        "executor_endpoint_source": "flexible_pool",
-        "executor_endpoint_default_reason": "",
-        "configured_endpoint": "codex",
-        "eligible_endpoints": ["codex", "antigravity"],
-        "configuration_revision": defaults["configuration_revision"],
-        "available": True,
-        "model": "gemini-4-carbon-high",
-        "model_source": "vendor_default",
-        "reasoning_effort": "high",
-        "configured_model": "gpt-6.2-sol",
-        "configured_reasoning_effort": "xhigh",
-    }
+    allocation = _flexible_executor(defaults)
     store.update_session(
         sid,
         status="ready",
@@ -788,7 +778,8 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return cls(
             work_dir=work_dir,
             objective=objective,
@@ -801,6 +792,7 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
             runtime_profile=runtime_profile,
             idle_timeout_sec=idle_timeout_sec,
             hard_timeout_sec=hard_timeout_sec,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     monkeypatch.setattr(AntigravityAdapter, "start", classmethod(fake_start))
@@ -1745,6 +1737,29 @@ def test_advancement_followup_recovers_after_failed_inline_replan_and_pre_dispat
     assert resolve_advancement_turn_id(outer_only_store, actor, todo, now=after_cooldown) == (
         base + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
     )
+    started_resume_failed = {**pre_dispatch_failed_turn, "started_at": completed_iso}
+    portfolio_scope_failed = {
+        **pre_dispatch_failed_turn,
+        "error_code": "runtime_error",
+        "error": "the original portfolio changed beyond the prepared steward creation",
+        "started_at": completed_iso,
+    }
+    lease_identity_failed = {
+        **pre_dispatch_failed_turn,
+        "error_code": "runtime_error",
+        "error": "the native steward operation was not committed: coordination_operation_identity_mismatch: operation id already names a different coordination request",
+        "started_at": completed_iso,
+        "first_event_at": completed_iso,
+    }
+    for retryable in (started_resume_failed, portfolio_scope_failed, lease_identity_failed):
+        retry_store = FakeStore({base_client: retryable})
+        assert resolve_advancement_turn_id(retry_store, actor, todo, now=after_cooldown) == (
+            base + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+        )
+        both_failed = FakeStore({base_client: retryable, retry_client: retryable})
+        assert resolve_advancement_turn_id(both_failed, actor, todo, now=after_cooldown) is None
+        assert is_exhausted_zero_write_followup_todo(both_failed, actor, todo, now=after_cooldown) is True
+
     started_outer_failure = {**pre_dispatch_failed_turn, "upstream_turn_id": "started-turn-1"}
     worker_exited_started = {
         **pre_dispatch_failed_turn,
@@ -1752,7 +1767,72 @@ def test_advancement_followup_recovers_after_failed_inline_replan_and_pre_dispat
         "started_at": completed_iso,
     }
     unmapped_worker_exit = {**pre_dispatch_failed_turn, "error_code": "execution_worker_exited_before_dispatch"}
-    for non_retryable in (started_outer_failure, worker_exited_started, unmapped_worker_exit):
+    generic_runtime_error = {
+        **pre_dispatch_failed_turn,
+        "error_code": "runtime_error",
+        "error": "unexpected post-model failure",
+        "started_at": completed_iso,
+    }
+    portfolio_scope_after_first_event = {
+        **portfolio_scope_failed,
+        "first_event_at": completed_iso,
+    }
+    for non_retryable in (
+        started_outer_failure,
+        worker_exited_started,
+        unmapped_worker_exit,
+        generic_runtime_error,
+        portfolio_scope_after_first_event,
+    ):
         unsafe_store = FakeStore({base_client: non_retryable})
         assert resolve_advancement_turn_id(unsafe_store, actor, todo, now=after_cooldown) is None
         assert is_exhausted_zero_write_followup_todo(unsafe_store, actor, todo, now=after_cooldown) is False
+
+
+def test_acquire_steward_task_lease_rotates_idempotency_key_when_expired_lease_consumed_turn_instance(
+    monkeypatch,
+) -> None:
+    import loopx.capabilities.native_chat.steward_commands as sc
+
+    calls: list[list[str]] = []
+
+    def fake_native_command(_controller, argv: list[str]) -> dict[str, object]:
+        calls.append(list(argv))
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {
+                "ok": True,
+                "active": False,
+                "lease": {
+                    "version": 1,
+                    "owner": "steward",
+                    "status": "active",
+                    "idempotency_key": "advancement.same-instance",
+                },
+            }
+        assert argv[:2] == ["task-lease", "acquire"]
+        return {
+            "ok": True,
+            "lease": {
+                "version": 2,
+                "owner": "steward",
+                "status": "active",
+                "idempotency_key": argv[argv.index("--idempotency-key") + 1],
+            },
+        }
+
+    monkeypatch.setattr(sc, "native_command", fake_native_command)
+    lease = sc.acquire_steward_task_lease(
+        object(),
+        {
+            "actor": {"goal_id": "steward-agent-test", "agent_id": "steward"},
+            "todo_id": "todo_followup_1",
+            "turn_instance_id": "advancement.same-instance",
+        },
+        "turn-retry-42",
+        recovery=False,
+        admission_retry=False,
+        claim_args=None,
+    )
+    assert lease["idempotency_key"] == "advancement.same-instance.admission-retry.turn-retry-42"
+    acquire_argv = calls[1]
+    assert acquire_argv[acquire_argv.index("--expected-version") + 1] == "1"

@@ -1,4 +1,5 @@
 """Advertised reasoning choices reach native Chat without rewriting old work."""
+from contextlib import closing
 import json
 from pathlib import Path
 import subprocess
@@ -161,28 +162,41 @@ def test_explicit_new_settings_preserve_the_original_running_conversation(ordina
     assert not store.messages(selected["session_id"])
 
 
-def test_registered_acp_discovery_and_selection_share_native_configuration(tmp_path):
-    script, capture = tmp_path / "agent.py", tmp_path / "capture.jsonl"
-    script.write_text(ACP_CONFIG)
+@pytest.mark.parametrize("agent_id", ["fixture-acp", "opencode"])
+def test_registered_acp_discovery_and_selection_share_native_configuration(tmp_path, monkeypatch, agent_id):
+    capture = tmp_path / "capture.jsonl"
+    if agent_id == "opencode":
+        monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+        binary = tmp_path / ("opencode.cmd" if sys.platform == "win32" else "opencode")
+        if sys.platform == "win32":
+            binary.write_text(f'@"{sys.executable}" %*\n')
+        else:
+            binary.symlink_to(sys.executable)
+        (tmp_path / "acp").write_text(
+            f"import sys\nsys.argv[1:] = [{str(capture)!r}, 'apply']\n" + ACP_CONFIG
+        )
+        command = [str(binary), "acp"]
+    else:
+        script = tmp_path / "agent.py"
+        script.write_text(ACP_CONFIG)
+        command = [sys.executable, str(script), str(capture), "apply"]
     store = ChatSessionStore(tmp_path / "runtime")
     endpoints = AgentEndpointRegistry(store.root)
-    endpoints.upsert({"agent_id": "fixture-acp", "display_name": "Fixture ACP", "location": "local",
-                      "command": [sys.executable, str(script), str(capture), "apply"]})
+    endpoints.upsert({"agent_id": agent_id, "display_name": "Fixture ACP", "location": "local",
+                      "command": command})
     runtime = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex", endpoint_registry=endpoints)
-    try:
-        discovery = runtime.inspect_agent_model_options("fixture-acp", work_dir=tmp_path, agent_model_id="second")
+    with closing(runtime):
+        discovery = runtime.inspect_agent_model_options(agent_id, work_dir=tmp_path, agent_model_id="second")
         assert discovery["model"]["selected"] == "second"
         assert discovery["reasoning_effort"]["id"] == "depth"
         assert not store.list_sessions(), "Discovery must not publish a conversation or run a prompt"
-        session, _ = runtime.open_session(goal_id="fixture", agent_id="fixture-acp", work_dir=tmp_path,
+        session, _ = runtime.open_session(goal_id="fixture", agent_id=agent_id, work_dir=tmp_path,
             objective="Inspect.", mode="new", agent_model_id="second", agent_reasoning_effort="high")
         assert store.public_session(session)["agent_reasoning_effort"] == "high"
         assert store.public_session(session)["agent_model_id"] == "second"
         assert not store.messages(session["session_id"])
         packets = [json.loads(line) for line in capture.read_text().splitlines()]
         assert not any(row["method"] == "session/prompt" for row in packets)
-    finally:
-        runtime.close()
 
 
 def test_acp_restart_records_provider_restored_settings_instead_of_failing(tmp_path):
@@ -195,7 +209,7 @@ def test_acp_restart_records_provider_restored_settings_instead_of_failing(tmp_p
                       "command": [sys.executable, str(script), str(capture), "apply"]})
     first = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex",
                                   endpoint_registry=endpoints)
-    try:
+    with closing(first):
         session, was_resumed = first.open_session(
             goal_id="fixture-restart", agent_id="fixture-acp", work_dir=tmp_path,
             objective="Resume after a Chat restart.", mode="new",
@@ -204,12 +218,10 @@ def test_acp_restart_records_provider_restored_settings_instead_of_failing(tmp_p
         assert session["agent_model_id"] == "second"
         assert session["requested_agent_model_id"] == "second"
         assert session["agent_reasoning_effort"] == "high"
-    finally:
-        first.close()
 
     second = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex",
                                    endpoint_registry=endpoints)
-    try:
+    with closing(second):
         restored, was_resumed = second.open_session(
             goal_id="fixture-restart", agent_id="fixture-acp", work_dir=tmp_path,
             objective="Resume after a Chat restart.", mode="resume_latest")
@@ -222,22 +234,18 @@ def test_acp_restart_records_provider_restored_settings_instead_of_failing(tmp_p
         assert restored["requested_agent_model_id"] == "second"
         assert any(json.loads(line)["method"] == "session/load"
                    for line in capture.read_text().splitlines())
-    finally:
-        second.close()
 
 
 def test_codex_catalog_failure_is_retryable_without_inventing_current_model(tmp_path, monkeypatch):
     runtime = ChatRuntimeController(store=ChatSessionStore(tmp_path / "runtime"), codex_bin="fixture")
     monkeypatch.setattr(runtime, "capabilities", lambda: [{"agent_id": "codex", "available": True}])
     monkeypatch.setattr("loopx.chat.providers.codex_model_options", lambda *_args, **_kwargs: None)
-    try:
+    with closing(runtime):
         with pytest.raises(CodexChatAgentError) as error:
             runtime.inspect_agent_model_options("codex", work_dir=tmp_path)
         assert error.value.error_code == "provider_unavailable"
         assert "account" in str(error.value) and "retry" in str(error.value)
         assert not runtime.store.list_sessions()
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("field", ["requested_agent_model_id", "requested_agent_reasoning_effort", "agent_reasoning_effort"])
@@ -265,26 +273,85 @@ def test_unsupported_executor_settings_fail_before_native_start(tmp_path, monkey
     runtime = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex")
     monkeypatch.setattr(runtime, "capabilities", lambda: [{"agent_id": "fixture-direct", "adapter_kind": "direct", "available": True}])
     monkeypatch.setattr(runtime, "_start_adapter", lambda **_kwargs: pytest.fail("Unsupported setting must fail before starting a host"))
-    try:
+    with closing(runtime):
         with pytest.raises(CodexChatAgentError) as error:
             runtime.open_session(goal_id="fixture", agent_id="fixture-direct", work_dir=tmp_path,
                                  objective="Inspect.", mode="new", **{field: "high"})
         assert error.value.error_code == "unsupported_configuration"
         assert not store.list_sessions()
-    finally:
-        runtime.close()
 
 
 def test_setting_validation_preserves_the_real_endpoint_readiness_error(tmp_path, monkeypatch):
     runtime = ChatRuntimeController(store=ChatSessionStore(tmp_path / "runtime"), codex_bin="unavailable-fixture-codex")
     monkeypatch.setattr(runtime, "capabilities", lambda: [{"agent_id": "fixture-direct", "adapter_kind": "direct",
                                                          "available": False, "unavailable_reason": "api_key_not_set"}])
-    try:
+    with closing(runtime):
         with pytest.raises(CodexChatAgentError) as error:
             runtime.open_session(goal_id="fixture", agent_id="fixture-direct", work_dir=tmp_path,
                 objective="Inspect.", mode="new", agent_model_id="fixture-model", agent_reasoning_effort="high")
         assert error.value.error_code == "agent_endpoint_unavailable"
         assert "api_key_not_set" in str(error.value)
         assert not runtime.store.list_sessions()
-    finally:
-        runtime.close()
+
+
+def test_core_chat_refuses_installed_oar_endpoint_without_read_only_support(tmp_path, monkeypatch):
+    import os
+
+    binary = tmp_path / ("grok.exe" if sys.platform == "win32" else "grok")
+    binary.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    with closing(ChatRuntimeController(store=ChatSessionStore(tmp_path / "runtime"), codex_bin="missing-codex")) as controller:
+        row = next(row for row in controller.capabilities() if row["agent_id"] == "grok")
+        assert row["available"] is False
+        assert row["unavailable_reason"] == "oar_read_only_unavailable"
+        monkeypatch.setattr(controller, "_start_adapter", lambda **_: pytest.fail("opened an unavailable endpoint"))
+        with pytest.raises(CodexChatAgentError, match=row["unavailable_reason"]) as discovery:
+            controller.inspect_agent_model_options("grok", work_dir=tmp_path)
+        with pytest.raises(CodexChatAgentError, match=row["unavailable_reason"]) as admission:
+            controller.open_session(agent_id="grok", goal_id="fixture", mode="new", work_dir=tmp_path, objective="")
+        assert discovery.value.error_code == admission.value.error_code == "agent_endpoint_unavailable"
+        assert not controller.store.list_sessions()
+
+
+def test_oar_grok_form_uses_local_catalog_and_confirms_first_session(tmp_path, monkeypatch):
+    from loopx.chat.oar_chat_adapter import OarChatAdapter
+
+    returned_model = "native-model"
+    listing = {"kind": "ok", "models": [
+        {"id": returned_model, "displayName": "Native model", "effortLevels": ["low", "high"], "default": True},
+        {"id": "retired", "disabled": {"reason": "Unavailable"}},
+    ]}
+    probes = []
+
+    def probe(runtime_id, **options):
+        probes.append((runtime_id, options))
+        return {"available": True, "models": listing}
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    with closing(ChatRuntimeController(store=store, codex_bin="codex")) as controller:
+        monkeypatch.setattr(controller, "capabilities", lambda: [
+            {"agent_id": "grok", "adapter_kind": "oar_runtime", "oar_runtime_id": "grok", "available": True}])
+        monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client",
+                            lambda: SimpleNamespace(probe_runtime=probe))
+        catalog = controller.inspect_agent_model_options("grok", work_dir=tmp_path)
+        assert probes == [("grok", {"cwd": str(tmp_path), "include_models": True})]
+        assert catalog["oar_runtime_id"] == "grok" and catalog["model"]["options"] == [
+            {"value": returned_model, "label": "Native model", "reasoning_efforts": ["low", "high"]}]
+        assert not store.list_sessions()
+        listing.update(kind="unauthenticated")
+        with pytest.raises(CodexChatAgentError, match="Sign in"):
+            controller.inspect_agent_model_options("grok", work_dir=tmp_path)
+        listing.update(kind="ok", models=[])
+        assert not controller.inspect_agent_model_options("grok", work_dir=tmp_path)["supported"]
+
+        adapter = OarChatAdapter("grok", "Grok", tmp_path, "native-session",
+                                 resolved_model=returned_model, resolved_reasoning_effort="high")
+        monkeypatch.setattr(controller, "_start_adapter", lambda **kwargs: adapter)
+        opened, _ = controller.open_session(goal_id="test-goal", agent_id="grok", mode="new", work_dir=tmp_path,
+                                            objective="", agent_model_id=returned_model, agent_reasoning_effort="high")
+        assert store.public_session(opened)["agent_model_id"] == returned_model
+        assert store.public_session(opened)["agent_reasoning_effort"] == "high"
+        with pytest.raises(CodexChatAgentError, match="did not confirm"):
+            controller.open_session(goal_id="test-goal", agent_id="grok", mode="new", work_dir=tmp_path,
+                                    objective="", agent_model_id="different")
+        assert len(store.list_sessions()) == 1

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,21 +14,175 @@ import sys
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.time import now_utc, utc_isoformat
-from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
+from loopx.control_plane.testing.canary_harness import write_fixture_registry
+from loopx.entrypoint import main as loopx_cli_main
 from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
+    active_task_lease_matches_prepared_receipt,
     apply_selected_todo_execution_preparation,
     guard_first_writeback_execution,
     prepared_lease_receipt_fields,
+    project_selected_todo_execution_preparation,
+    read_active_task_lease_epoch,
 )
 
 
 GOAL = "goal-execution-preparation"
 TODO = "todo_execution_preparation"
 AGENT = "agent-a"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("exec-prep-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def run_json_cli_result(
+    *args: str,
+    registry_path: Path,
+    runtime_root: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[int, dict]:
+    argv = ["--format", "json", "--registry", str(registry_path)]
+    if runtime_root is not None:
+        argv.extend(["--runtime-root", str(runtime_root)])
+    argv.extend(args)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    target_cwd = REPO_ROOT if cwd is None else cwd
+    # Match canary_harness.run_json_cli_result: machine consumers need the raw
+    # projection by default while explicit CLI argv (--context-delivery on) can still opt in.
+    previous_context_delivery = os.environ.get("LOOPX_CONTEXT_DELIVERY")
+    os.environ["LOOPX_CONTEXT_DELIVERY"] = "off"
+    try:
+        os.chdir(target_cwd)
+        with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = int(loopx_cli_main(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.chdir(previous_cwd)
+        if previous_context_delivery is None:
+            os.environ.pop("LOOPX_CONTEXT_DELIVERY", None)
+        else:
+            os.environ["LOOPX_CONTEXT_DELIVERY"] = previous_context_delivery
+    raw = stdout_buf.getvalue().strip()
+    assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
+    return code, json.loads(raw)
+
+
+def test_inprocess_run_json_cli_result_preserves_raw_default_and_explicit_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _make_fixture(root: Path) -> tuple[Path, Path]:
+        root.mkdir(parents=True, exist_ok=True)
+        runtime = root / "runtime"
+        registry = root / "registry.json"
+        state = root / "state.md"
+        state.write_text(
+            "---\nstatus: active\n---\n# Goal\n\n## Objective\n"
+            "Deliver one validated synthetic change.\n\n## Next Action\n"
+            "Run the selected Todo.\n",
+            encoding="utf-8",
+        )
+        write_fixture_registry(
+            project=root,
+            runtime_root=runtime,
+            registry_path=registry,
+            goal_id=GOAL,
+            domain="execution-preparation",
+            adapter_kind="generic_project_goal_v0",
+            state_file=str(state),
+            registered_agents=[AGENT, "agent-b"],
+            quota_allowed_slots=None,
+            extra_goal_fields={
+                "coordination": {
+                    "registered_agents": [AGENT, "agent-b"],
+                    "handoff_mode": "hard_lease",
+                }
+            },
+        )
+        projection = build_todo_runtime_shadow_projection(
+            goal_id=GOAL,
+            todos=[_todo()],
+            leases=[],
+            handoff_mode="hard_lease",
+        )
+        initialize_canonical_authority(
+            runtime, GOAL, projection, state_path=state, provider="file"
+        )
+        return registry, runtime
+
+    raw_registry, raw_runtime = _make_fixture(tmp_path / "raw")
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "on")
+
+    code_raw, raw_packet = run_json_cli_result(
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--runtime-profile",
+        "codex_app_heartbeat",
+        "--todo-id",
+        TODO,
+        "--turn-instance-id",
+        "raw-default-turn",
+        registry_path=raw_registry,
+        runtime_root=raw_runtime,
+    )
+    assert code_raw == 0, raw_packet
+    assert raw_packet.get("schema_version") != "context_capture_navigation_v1"
+    assert raw_packet["execution_preparation"]["state"] == "claim_required"
+    assert os.environ.get("LOOPX_CONTEXT_DELIVERY") == "on"
+
+    nav_registry, nav_runtime = _make_fixture(tmp_path / "nav")
+    code_nav, nav_packet = run_json_cli_result(
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--runtime-profile",
+        "codex_app_heartbeat",
+        "--todo-id",
+        TODO,
+        "--turn-instance-id",
+        "nav-optin-turn",
+        "--context-delivery",
+        "on",
+        registry_path=nav_registry,
+        runtime_root=nav_runtime,
+    )
+    assert code_nav == 0, nav_packet
+    assert nav_packet.get("schema_version") == "context_capture_navigation_v1"
+    assert "first_read_command" in nav_packet
 
 
 def test_default_runner_keeps_a_valid_receipt_when_stderr_is_undecodable(
@@ -131,7 +287,6 @@ def _run(
     write_scopes: list[str] | None = None,
     guard_cwd: Path | None = None,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
     state = tmp_path / "state.md"
@@ -226,6 +381,84 @@ def test_matching_active_lease_preserves_delivery(tmp_path, monkeypatch, provide
     }
     assert packet["normal_delivery_allowed"] is True
     assert packet["interaction_contract"]["agent_channel"]["delivery_allowed"] is True
+
+
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="independent worktree fixture requires POSIX Git")
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("inherit_git_context", [False, True], ids=["clean_git", "inherited_git"])
+def test_active_managed_claim_stays_with_its_original_worktree(
+    tmp_path, monkeypatch, provider, inherit_git_context,
+):
+    project = tmp_path / "repo"
+    project.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+
+    git("init")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit",
+        "--allow-empty", "-m", "fixture")
+    git("remote", "add", "origin", "https://github.com/example/project.git")
+    original, sibling = tmp_path / "original", tmp_path / "sibling"
+    git("worktree", "add", "-b", "original", str(original))
+    git("worktree", "add", "-b", "sibling", str(sibling))
+    child = original / "nested"
+    child.mkdir()
+    if inherit_git_context:
+        # A Git hook can launch LoopX in a different checkout while retaining
+        # the parent command's repository selection.
+        git_directory = subprocess.check_output(
+            ["git", "-C", str(sibling), "rev-parse", "--absolute-git-dir"], text=True,
+        ).strip()
+        monkeypatch.setenv("GIT_DIR", git_directory)
+        monkeypatch.setenv("GIT_WORK_TREE", str(sibling))
+        monkeypatch.setenv("GIT_COMMON_DIR", str(project / ".git"))
+
+    todo = {**_todo(), "task_domain": "code", "task_repository": "git:github.com/example/project",
+            "required_write_scopes": ["src/**"]}
+    prepared = _run(tmp_path, monkeypatch, provider, [], todos=[todo], write_scopes=["src/**"], guard_cwd=child)
+    assert prepared.get("execution_preparation", {}).get("state") == "claim_required", prepared.get("reason")
+
+    def cli(workspace, *args):
+        return run_json_cli_result(*args, registry_path=tmp_path / "registry.json",
+                                   runtime_root=tmp_path / "runtime", cwd=workspace)
+
+    claim = ["todo", "claim", "--goal-id", GOAL, "--todo-id", TODO,
+             "--agent-id", AGENT, "--claimed-by", AGENT, "--claim-operation-id"]
+    code, committed = cli(child, *claim, "original-claim")
+    assert code == 0 and committed["execution_managed"], committed
+    runtime = tmp_path / "runtime"
+    before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL, include_leases=True)
+    assert before["leases"][0]["write_workspace"]["repository"] == todo["task_repository"]
+
+    guard = ["quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT]
+    code, ready = cli(child, *guard)
+    assert code == 0 and ready["execution_preparation"]["state"] == "ready", ready
+    gate_code, blocked = cli(sibling, *guard)
+    new_code, new_claim = cli(sibling, *claim, "different-worktree")
+    replay_code, replay = cli(sibling, *claim, "original-claim")
+    assert (gate_code, blocked["normal_delivery_allowed"], new_code, replay_code) == (0, False, 1, 1)
+    assert blocked["execution_preparation"]["reason_code"] == "lease_workspace_divergence"
+    assert not blocked["interaction_contract"]["agent_channel"]["delivery_allowed"]
+    assert new_claim["error_code"] == replay["error_code"] == "lease_workspace_divergence"
+    code, unavailable = cli(tmp_path, *claim, "original-claim")
+    assert code == 1 and unavailable["error_code"] == "lease_workspace_divergence"
+    update = ["todo", "update", "--goal-id", GOAL, "--todo-id", TODO, "--agent-id", AGENT,
+              "--note", "Validated work", "--update-operation-id", "save-progress",
+              "--claim-operation-id", "original-claim"]
+    code, rejected = cli(sibling, *update)
+    assert code == 1 and rejected["error_code"] == "lease_workspace_divergence", rejected
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL, include_leases=True) == before
+    code, historical = cli(sibling, "todo", "receipt", "--goal-id", GOAL, "--operation-id", "original-claim")
+    assert code == 0 and historical["status"] == "found"
+    assert historical["receipts"][0]["result"]["lease"] == before["leases"][0]
+    alias = tmp_path / "original-alias"
+    alias.symlink_to(original, target_is_directory=True)
+    code, retry = cli(alias, *claim, "original-claim")
+    assert code == 0 and retry["status"] == "replayed"
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL, include_leases=True) == before
+    code, saved = cli(child, *update)
+    assert code == 0 and saved["status"] == "applied", saved
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -385,10 +618,12 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     event = {"session_id": "preparation-session", "cwd": str(tmp_path),
         "hook_event_name": "SessionStart", "source": "startup"}
     assert codex_context.codex_context_hook(str(native), event) == {}
-    original = {**_todo(), "text": "Deliver the complete synthetic request: 保留原文" + "。不可截断的验收条件" * 100,
+    original = {**_todo(), "required_capabilities": ["filesystem_write"],
+        "text": "Deliver the complete synthetic request: 保留原文" + "。不可截断的验收条件" * 100,
         "note": "Preserve the original stop and once-only settlement."}
     capture = tmp_path / "before-claim"
     before = _run(tmp_path, monkeypatch, provider, [], "--runtime-profile", scenario,
+        "--available-capability", "filesystem_write", "--available-capability", "shell",
         "--turn-instance-id", "preparation-turn", "--todo-id", TODO,
         "--defer-context-presentation", "--codex-context-dir", str(native), "--decision-output-dir", str(capture),
         todos=[original], context_delivery="on",
@@ -427,7 +662,9 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     if location == "root":
         assert list(root.iterdir()) == [native]
     read = shlex.split(ready["recovery"]["command"])
+    runtime_capabilities = "/agent_identity/runtime_available_capabilities"
     pointers = ["/execution_preparation", "/selected_todo", "/heartbeat_receipt", "/interaction_contract/cli_channel",
+        runtime_capabilities,
         "/interaction_contract/agent_channel/work_context", "/interaction_contract/agent_channel/required_reads"]
     for pointer in pointers:
         read.extend(("--select", pointer))
@@ -437,6 +674,7 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     assert page["eof"] is True and page["offset"] == 0
     selected = {item["pointer"]: item["value"] for item in json.loads(page["content"])["selections"]}
     assert selected["/execution_preparation"]["state"] == "ready"
+    assert selected[runtime_capabilities] == before["agent_identity"]["runtime_available_capabilities"]
     assert selected["/heartbeat_receipt"]["turn_instance_id"] == "preparation-turn"
     plan = selected["/interaction_contract/cli_channel"]["settlement_plan"]
     assert plan["identity"]["todo_id"] == TODO and plan["identity"]["turn_instance_id"] == "preparation-turn"
@@ -447,6 +685,8 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     writeback, spend = [step for step in plan["ordered_steps"]
                         if step["kind"] in {"durable_writeback", "quota_spend"}]
     assert "--settle-turn --settlement-receipt" in writeback["command_template"]
+    for capability in ("filesystem_write", "shell"):
+        assert f"--available-capability {capability}" in writeback["semantic_closeout_command_template"]
     assert spend["owner"] == "runtime" and "command_template" not in spend
     sources = selected["/interaction_contract/agent_channel/work_context"]["sources"]
     task = next(item["content"]["todo"] for item in sources if item["source"] == "selected_todo")
@@ -751,18 +991,26 @@ def test_prepared_hook_refuses_a_replaced_ready_capture_without_reclaim(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("case", [
-    "same-execution", "released-execution", "after-ready-same-execution",
+    "same-execution", "wrong-directory-same-execution", "duplicate-journal-same-execution",
+    "ssh-duplicate-journal-same-execution", "delta-duplicate-journal-same-execution",
+    "backup-journal-same-execution", "ssh-backup-journal-same-execution", "delta-backup-journal-same-execution",
+    "replacement-journal-same-execution", "unbound-journal-same-execution",
+    "released-execution", "after-ready-same-execution",
     "after-ready-released-execution", "legacy-same-execution", "legacy-released-execution",
     "reencoded-released-execution", "legacy-marked-released-execution",
     "ssh-same-execution", "delta-only-same-execution",
     "released-at-delivery", "ssh-released-at-delivery", "delta-released-at-delivery", "replaced-at-delivery",
     "released-during-staging", "ssh-released-during-staging", "delta-released-during-staging",
     "replaced-during-staging",
+    "old-journal-same-execution", "old-journal-missing-source-same-execution",
+    "old-journal-changed-source-same-execution", "after-ready-missing-source-same-execution",
 ])
 def test_native_hook_replays_the_original_claim_after_guard_timeout(
     tmp_path, monkeypatch, capsys, provider, case,
 ):
     import io
+    from shutil import copy2, copytree
+
     from loopx.cli import main
     from loopx.control_plane.turn_driver import codex_context, codex_execution_preparation
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
@@ -780,6 +1028,8 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
     capture = tmp_path / "before-claim"
     legacy = case.startswith("legacy-")
     after_ready = case.startswith("after-ready-")
+    old_journal = case.startswith("old-journal-") or case == "after-ready-missing-source-same-execution"
+    unavailable_source = old_journal and not after_ready and case != "old-journal-same-execution"
     retire_during_staging = case.endswith("-during-staging")
     retire_at_delivery = case.endswith("-at-delivery")
     refuse_delivery = retire_at_delivery or retire_during_staging
@@ -790,9 +1040,12 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
         "--context-delivery", "on",
     )
     native_args = () if legacy else ("--defer-context-presentation", "--codex-context-dir", str(native))
+    capabilities = ("--available-capability", "filesystem_write", "--available-capability", "shell") if old_journal else ()
     before = _run(tmp_path, monkeypatch, provider, [], *host,
         "--turn-instance-id", turn, "--todo-id", TODO, "--decision-output-dir", str(capture),
-        *native_args, *delivery[2:], context_delivery="off" if legacy else delivery[1])
+        *native_args, *delivery[2:], *capabilities,
+        todos=[{**_todo(), "required_capabilities": ["filesystem_write"]}] if old_journal else None,
+        context_delivery="off" if legacy else delivery[1])
     assert before["execution_preparation"]["state"] == "claim_required"
     source = capture / "decision.json"
     original_bytes = source.read_bytes()
@@ -852,6 +1105,17 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
         assert first_request["claim_operation_id"] == original_id
     original = read("todo", "receipt", "--goal-id", GOAL, "--operation-id", original_id)
     lease = original["receipts"][0]["result"]["lease"]
+    if old_journal:
+        # The pre-upgrade Host reserved and committed the same claim with an
+        # older compact journal. Its immutable source included the observations.
+        journal = codex_context._state(native)
+        journal["recovery"]["execution_preparation"].pop("runtime_available_capabilities")
+        original_source = Path(journal["source_recovery"]["path"])
+        if "missing-source" in case:
+            original_source.unlink()
+        if "changed-source" in case:
+            original_source.write_bytes(original_source.read_bytes() + b" ")
+        codex_context._save(native, journal)
     if released:
         read("task-lease", "release", "--goal-id", GOAL, "--todo-id", TODO, "--owner", AGENT,
             "--expected-version", str(lease["version"]), "--idempotency-key", lease["idempotency_key"])
@@ -903,6 +1167,9 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
             if after_ready:
                 assert receipt["context"]["recovery_command"]
                 assert "readiness_command" not in receipt
+            if unavailable_source:
+                assert "original capture" in context
+                assert "readiness_command" not in receipt and "ready_context_command_template" not in receipt
         for command_key in ("receipt_command", "lease_command"):
             proc = subprocess.run(
                 shlex.split(receipt[command_key]), cwd=tmp_path, capture_output=True, text=True, check=True,
@@ -912,6 +1179,11 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
             assert not current["active"] and current["lease"]["lease_epoch"] == lease["lease_epoch"]
         else:
             assert current["active"] and current["lease"] == lease
+        if unavailable_source:
+            assert len(claims) == len(guards) == 1
+            assert read("todo", "receipt", "--goal-id", GOAL, "--operation-id", original_id) == original
+            assert _spend_run_count(runtime, goal_id=GOAL) == 0
+            return
         if after_ready:
             resume_command = shlex.split(receipt["context"]["recovery_command"])
             assert resume_command[resume_command.index("--prepared-claim-operation-id") + 1] == original_id
@@ -934,6 +1206,10 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
             assert guard[guard.index("--registry") + 1] == str(registry)
             assert guard[guard.index("--runtime-root") + 1] == str(runtime)
             assert guard[guard.index("--context-delivery") + 1] == delivery[1]
+            if old_journal:
+                assert [guard[index + 1] for index, part in enumerate(guard) if part == "--available-capability"] == [
+                    "filesystem_write", "shell",
+                ]
             prepared = subprocess.run(guard, cwd=tmp_path, capture_output=True, text=True, timeout=30)
             ready = json.loads(prepared.stdout)
             assert source_marker.read_bytes() == marker_before
@@ -955,6 +1231,61 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
                 projection = shlex.split(receipt["ready_context_command_template"].replace(
                     "<capture_sha256>", ready["capture_sha256"]))
                 assert projection[projection.index("--prepared-claim-operation-id") + 1] == original_id
+                duplicate = "duplicate-journal" in case
+                full_backup = "backup-journal" in case
+                replaced_directory = case == "replacement-journal-same-execution"
+                unbound = case == "unbound-journal-same-execution"
+                if case == "wrong-directory-same-execution" or duplicate or full_backup or replaced_directory or unbound:
+                    wrong = projection.copy()
+                    capture_argument = wrong.index("--capture-file") + 1
+                    original_capture = Path(wrong[capture_argument])
+                    original_journal = native
+                    other = original_capture.parent
+                    if duplicate or full_backup:
+                        other = tmp_path / "second-native"
+                        other.mkdir(mode=0o700)
+                        assert codex_context.codex_context_hook(str(other), event) == {}
+                        if full_backup or case.startswith("delta-"):
+                            for name in ("session.json", "claim-source.json"):
+                                copy2(native / name, other / name)
+                        if full_backup:
+                            backup_capture = other / original_capture.parent.name
+                            copytree(original_capture.parent, backup_capture)
+                            wrong[capture_argument] = str(backup_capture / original_capture.name)
+                    elif replaced_directory:
+                        original_journal = native.rename(tmp_path / "original-native")
+                        copytree(original_journal, native)
+                        other = native
+                    elif unbound:
+                        other = native
+                        saved_journal = (native / "session.json").read_bytes()
+                        legacy_journal = json.loads(saved_journal)
+                        legacy_journal["host_execution_preparation"].pop("journal_directory", None)
+                        codex_context._save(native, legacy_journal)
+                    wrong[wrong.index("--codex-context-dir") + 1] = str(other)
+                    journal_before = (original_journal / "session.json").read_bytes()
+                    other_journal = other / "session.json"
+                    alternate_before = other_journal.read_bytes() if other_journal.is_file() else None
+                    refused = subprocess.run(wrong, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+                    rejected = json.loads(refused.stdout)
+                    assert refused.returncode == 1 and rejected["ok"] is False, rejected
+                    assert "original native session" in rejected["reason"]
+                    assert rejected["heartbeat_receipt"]["settlement_identity"] == before["heartbeat_receipt"]["settlement_identity"]
+                    assert (original_journal / "session.json").read_bytes() == journal_before
+                    if alternate_before is not None:
+                        assert other_journal.read_bytes() == alternate_before
+                    history_args = [word for word in shlex.split(rejected["recovery"]["command"])
+                                    if word != "--list"]
+                    history = subprocess.run([*history_args, "--select", "/heartbeat_receipt"],
+                        cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+                    assert selected_context_values(json.loads(history.stdout)["content"])[
+                        "/heartbeat_receipt"]["settlement_identity"] == before["heartbeat_receipt"]["settlement_identity"]
+                    assert read("task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO)["lease"] == lease
+                    if replaced_directory:
+                        native.rename(tmp_path / "replacement-native")
+                        original_journal.rename(native)
+                    elif unbound:
+                        codex_context._save(native, json.loads(saved_journal))
                 release = ["task-lease", "release", "--goal-id", GOAL, "--todo-id", TODO, "--owner", AGENT,
                     "--expected-version", str(lease["version"]), "--idempotency-key", lease["idempotency_key"]]
                 replacement_args = ["task-lease", "acquire", "--goal-id", GOAL, "--todo-id", TODO,
@@ -1005,6 +1336,8 @@ raise SystemExit(main(projection[projection.index("--registry"):]))
                 if not refuse_delivery:
                     reader += ["--select", "/interaction_contract/cli_channel/settlement_plan/identity",
                                "--select", "/heartbeat_receipt/settlement_identity"]
+                if old_journal:
+                    reader += ["--select", "/agent_identity/runtime_available_capabilities"]
                 selected = subprocess.run(reader, cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
                 page = json.loads(selected.stdout)
                 assert page["eof"]
@@ -1015,11 +1348,29 @@ raise SystemExit(main(projection[projection.index("--registry"):]))
                 else:
                     assert facts["/interaction_contract/cli_channel/settlement_plan/identity"] == identity
                     assert facts["/heartbeat_receipt/settlement_identity"] == identity
+                    if old_journal:
+                        assert facts["/agent_identity/runtime_available_capabilities"] == before["agent_identity"][
+                            "runtime_available_capabilities"
+                        ]
                     assert hook(tool_response=page) == {}
                 assert len(claims) == len(guards) == 1
     readback = read("todo", "receipt", "--goal-id", GOAL, "--operation-id", original_id)
     assert readback["cursor"] == original["cursor"] and readback["receipts"] == original["receipts"]
     assert _spend_run_count(runtime, goal_id=GOAL) == 0
+
+
+def _check_ssh_goal_quota(turn, tmp_path):
+    return run_json_cli_result(
+        "quota", "should-run",
+        "--runtime-profile", "codex_app_ssh_goal",
+        "--context-delivery", "off",
+        "--goal-id", GOAL,
+        "--agent-id", AGENT,
+        "--turn-instance-id", turn,
+        "--todo-id", TODO,
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path / "runtime",
+    )
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1046,17 +1397,7 @@ def test_projected_claim_prepares_the_same_receipt_bound_turn(
     turn = unbound["heartbeat_receipt"]["turn_instance_id"]
     if multiple_candidates:
         assert unbound["interaction_contract"]["cli_channel"]["selection_required"] is True
-    guard_code, before = run_json_cli_result(
-        "quota", "should-run",
-        "--runtime-profile", "codex_app_ssh_goal",
-        "--context-delivery", "off",
-        "--goal-id", GOAL,
-        "--agent-id", AGENT,
-        "--turn-instance-id", turn,
-        "--todo-id", TODO,
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-    )
+    guard_code, before = _check_ssh_goal_quota(turn, tmp_path)
     assert guard_code == 0, json.dumps(before, ensure_ascii=False, indent=2)
     assert before["execution_preparation"]["state"] == "claim_required"
     assert before["heartbeat_receipt"]["turn_instance_id"] == turn
@@ -1133,17 +1474,7 @@ def test_projected_claim_prepares_the_same_receipt_bound_turn(
     )
     assert claim_code == 0, json.dumps(claim, ensure_ascii=False, indent=2)
 
-    guard_code, after = run_json_cli_result(
-        "quota", "should-run",
-        "--runtime-profile", "codex_app_ssh_goal",
-        "--context-delivery", "off",
-        "--goal-id", GOAL,
-        "--agent-id", AGENT,
-        "--turn-instance-id", turn,
-        "--todo-id", TODO,
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-    )
+    guard_code, after = _check_ssh_goal_quota(turn, tmp_path)
     assert guard_code == 0, json.dumps(after, ensure_ascii=False, indent=2)
     assert after["heartbeat_receipt"]["turn_instance_id"] == turn
     assert after["selected_todo"]["todo_id"] == TODO
@@ -1259,17 +1590,7 @@ def test_codex_lifecycle_hook_uses_captured_authority_from_another_project(
     )
     assert child.returncode == 0, child.stderr
     assert json.loads(child.stdout) == {}
-    child_guard_code, child_guard = run_json_cli_result(
-        "quota", "should-run",
-        "--runtime-profile", "codex_app_ssh_goal",
-        "--context-delivery", "off",
-        "--goal-id", GOAL,
-        "--agent-id", AGENT,
-        "--turn-instance-id", turn,
-        "--todo-id", TODO,
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-    )
+    child_guard_code, child_guard = _check_ssh_goal_quota(turn, tmp_path)
     assert child_guard_code == 0
     assert child_guard["execution_preparation"]["state"] == "claim_required"
 
@@ -1289,17 +1610,7 @@ def test_codex_lifecycle_hook_uses_captured_authority_from_another_project(
     assert '"state":"ready"' in additional
     assert turn in additional
 
-    guard_code, after = run_json_cli_result(
-        "quota", "should-run",
-        "--runtime-profile", "codex_app_ssh_goal",
-        "--context-delivery", "off",
-        "--goal-id", GOAL,
-        "--agent-id", AGENT,
-        "--turn-instance-id", turn,
-        "--todo-id", TODO,
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-    )
+    guard_code, after = _check_ssh_goal_quota(turn, tmp_path)
     assert guard_code == 0
     assert after["execution_preparation"]["state"] == "ready"
 
@@ -1412,7 +1723,6 @@ def _writeback_guard_fixture(
 ):
     from types import SimpleNamespace
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir(parents=True, exist_ok=True)
     state_path = project / "ACTIVE_GOAL_STATE.md"
@@ -1489,6 +1799,12 @@ def test_same_generation_lease_renewal_admits_open_todo_writeback_and_rejects_mi
     settlement = make_settlement(prepared_lease=prepared, prepared_lease_required=True)
     stale_proof = {"idempotency_key": f"{AGENT}-execution", "expected_version": 1}
     renewed_proof = {"idempotency_key": f"{AGENT}-execution", "expected_version": 3}
+    validator_lease = dict(
+        runtime_root=tmp_path / "runtime", goal_id=GOAL, todo_id=TODO,
+        agent_id=AGENT, prepared_lease=prepared,
+    )
+    assert active_task_lease_matches_prepared_receipt(**validator_lease, allow_same_generation_lease_renewal=True)
+    assert not active_task_lease_matches_prepared_receipt(**validator_lease, allow_same_generation_lease_renewal=False)
 
     assert run_guard(
         requested_proof=stale_proof,
@@ -1915,3 +2231,57 @@ def test_inconclusive_claim_reply_remains_recoverable(tmp_path, case):
     with pytest.raises(RuntimeError):
         _run_json(["todo", "claim"], registry_path=tmp_path / "registry.json", runtime_root=None,
             cwd=tmp_path, timeout=1, runner=lambda *args, **kwargs: reply, claim_identity=identity)
+
+
+def test_execution_preparation_chains_share_one_effect_runtime_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import execution_preparation
+
+    current = {**_lease(), "idempotency_key": f"{AGENT}-execution", "version": 3, "lease_epoch": 1}
+    make_settlement, run_guard = _writeback_guard_fixture(
+        tmp_path, monkeypatch, todo_status="open", leases=[current],
+    )
+    runtime = tmp_path / "runtime"
+
+    fingerprints: list[str] = []
+    rpc_methods: list[str] = []
+    orig_fp = effect_runtime._runtime_fingerprint
+    orig_rpc = execution_preparation.effect_runtime_result
+
+    def spy_fp() -> str:
+        value = orig_fp()
+        fingerprints.append(value)
+        return value
+
+    def spy_rpc(method: str, *args: object, **kwargs: object) -> object:
+        rpc_methods.append(method)
+        return orig_rpc(method, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(execution_preparation, "effect_runtime_result", spy_rpc)
+
+    projected = project_selected_todo_execution_preparation(
+        runtime_root=runtime, goal_id=GOAL, selected_todo=_todo(), agent_id=AGENT,
+    )
+    assert projected is not None and projected["state"] == "ready"
+    assert len(fingerprints) == 1
+    assert len(rpc_methods) >= 2
+
+    actual_proof = projected["lease_proof"]
+    prepared = prepared_lease_receipt_fields(actual_proof, lease_epoch=1)
+    settlement = make_settlement(prepared_lease=prepared, prepared_lease_required=True)
+    before_epoch_rpcs = len(rpc_methods)
+    epoch = read_active_task_lease_epoch(
+        runtime_root=runtime, goal_id=GOAL, todo_id=TODO, agent_id=AGENT,
+        requested_proof=actual_proof,
+    )
+    assert epoch == 1
+    assert len(fingerprints) == 2
+    assert len(rpc_methods) - before_epoch_rpcs >= 2
+
+    before_guard_rpcs = len(rpc_methods)
+    assert run_guard(requested_proof=actual_proof, settlement=settlement) is True
+    assert len(fingerprints) == 3
+    assert len(rpc_methods) - before_guard_rpcs >= 2

@@ -13,9 +13,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
-from ..quota.error_codes import QuotaCommandValidationError
+from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
+from ..quota.error_codes import QuotaCommandValidationError
+from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
 from .native_context_profile import (
     NATIVE_CONTEXT_PAGE_BYTES as NATIVE_CONTEXT_PAGE_BYTES,
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES as NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
@@ -25,6 +26,23 @@ from .native_context_profile import (
     native_context_page_budget as native_context_page_budget,
     private_capture_supported as private_capture_supported,
 )
+
+from .native_selection_layout import PREFIX_SELECTION_SCHEMA, prefix_selection_document
+
+SelectionPaths = list[list[str | int]] | dict[str, Any]
+
+
+class _SelectionLayoutUnavailable(ValueError):
+    pass
+
+
+def _selection_addresses(value: SelectionPaths) -> tuple[list[list[str | int]], bool]:
+    if isinstance(value, list):
+        return value, False
+    if (isinstance(value, dict) and set(value) == {"schema_version", "paths"}
+            and value["schema_version"] == PREFIX_SELECTION_SCHEMA and isinstance(value["paths"], list)):
+        return value["paths"], True
+    raise ValueError("reader selection layout is unsupported; use the original capture recovery command")
 
 
 def private_capture_uid() -> int:
@@ -50,13 +68,17 @@ def decision_capture_sha256(payload: Mapping[str, Any]) -> str:
 
 def write_decision_capture(
     path: Path, payload: Mapping[str, Any], *, publish: Callable[[str, Path], None] = os.link,
+    expected_sha256: str | None = None,
 ) -> str:
     """Publish complete private JSON once and return its exact byte digest.
 
-    Digest the bytes we publish, rather than reopening the file solely to hash
-    it. Independent readers still verify the original bytes on every read.
+    Check any staged digest before publication. Independent readers verify the
+    original bytes on every read.
     """
     raw = _decision_json(payload).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("Turn decision capture bytes changed before publication")
     descriptor, temporary = tempfile.mkstemp(prefix=".decision-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as stream:
@@ -64,7 +86,7 @@ def write_decision_capture(
             stream.flush()
             os.fsync(stream.fileno())
         publish(temporary, path)
-        return hashlib.sha256(raw).hexdigest()
+        return digest
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -96,7 +118,7 @@ def open_regular_capture(path: Path) -> int:
 
 
 def read_turn_observation_text(path: Path) -> str:
-    with os.fdopen(open_regular_capture(path), encoding="utf-8") as source:
+    with os.fdopen(open_regular_capture(path), encoding="utf-8", newline="") as source:
         return source.read()
 
 
@@ -108,6 +130,7 @@ class StagedTurnDecisionCapture:
     path: Path
     observation: dict[str, Any]
     existed: bool
+    expected_byte_digest: str | None = None
 
     def publish(self) -> dict[str, Any]:
         if self.path.is_symlink():
@@ -124,45 +147,15 @@ class StagedTurnDecisionCapture:
                 if (json.dumps(current, sort_keys=True, allow_nan=False)
                         != json.dumps(self.observation, sort_keys=True, allow_nan=False)):
                     raise ValueError("Turn decision capture changed before publication")
+            if (self.expected_byte_digest is not None
+                    and hashlib.sha256(text.encode("utf-8")).hexdigest() != self.expected_byte_digest):
+                raise ValueError("Original Turn decision capture bytes changed; restore the original observation")
         elif self.existed:
             raise ValueError("Original Turn decision capture is missing; restore the original observation")
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            write_decision_capture(self.path, self.observation)
+            write_decision_capture(self.path, self.observation, expected_sha256=self.expected_byte_digest)
         return self.plan
-
-    def publish_for_host(
-        self, request: Mapping[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Install the published original input without changing recovery bindings."""
-        plan = self.publish()
-        from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION, turn_plan_host_source
-
-        if plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
-            bound_request = {**request, **turn_plan_host_source(plan)}
-            bound_request.pop("turn_envelope", None)
-            return plan, bound_request
-        bound_request = {**request, "turn_envelope": plan["turn_envelope"]}
-        if "work_contract" in plan:
-            contract = plan["work_contract"]
-            bound_request["work_contract"] = dict(contract) if isinstance(contract, Mapping) else contract
-        else:
-            # Only an original historical absence can clear the current input.
-            bound_request.pop("work_contract", None)
-        from ..quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA, captured_turn_host_input
-
-        if request.get("schema_version") == COMPLETE_TURN_HOST_REQUEST_SCHEMA:
-            if "work_contract" in plan:
-                bound_request = captured_turn_host_input(bound_request)
-            else:
-                # The immutable original observation, not a bad current source,
-                # owns restoration of a historical request version.
-                from ..quota.turn_envelope import LOOPX_TURN_HOST_REQUEST_SCHEMA
-
-                bound_request["schema_version"] = LOOPX_TURN_HOST_REQUEST_SCHEMA
-                bound_request.pop("source_decision_hash", None)
-                bound_request.pop("detail_ref", None)
-        return plan, bound_request
 
 
 def stage_turn_decision_capture(
@@ -188,8 +181,21 @@ def stage_turn_decision_capture(
     if path.is_symlink():
         raise ValueError("Turn decision capture must not be a symlink")
     existed = path.exists()
-    if existed:
-        observation = json.loads(read_turn_observation_text(path))
+    host = plan.get("host")
+    host_kind = host.get("kind") if isinstance(host, Mapping) else None
+    reader_admitted = current and (
+        host_kind == "generic-cli"
+        or (host_kind == "codex-cli" and host_supports_capability(host_kind, "local_file_pointer_read"))
+    )
+    expected_byte_digest = None
+    text = read_turn_observation_text(path) if existed else None
+    if text is not None:
+        if reader_admitted and isinstance(capture, Mapping) and "sha256" in capture:
+            expected_byte_digest = capture["sha256"]
+            if (not isinstance(expected_byte_digest, str)
+                    or hashlib.sha256(text.encode("utf-8")).hexdigest() != expected_byte_digest):
+                raise ValueError("Original Turn decision capture bytes changed; restore the original observation")
+        observation = json.loads(text)
     elif existing_journal or capture:
         raise ValueError("Original Turn decision capture is missing; restore the original "
                          "observation, do not rerun the guard to replace it")
@@ -217,7 +223,19 @@ def stage_turn_decision_capture(
         # Historical observations retain their original input contract. Never
         # pair an old capture with a freshly observed complete decision.
         restored.pop("work_contract", None)
-    return StagedTurnDecisionCapture(restored, path, observation, existed)
+    if expected_byte_digest is None and reader_admitted and not existing_journal and private_capture_supported():
+        expected_byte_digest = (
+            hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None
+            else decision_capture_sha256(observation)
+        )
+    if expected_byte_digest is not None:
+        # Prepare the original-reader commitment with the plan. Publication
+        # verifies those exact bytes before this request can reach the Host.
+        detail = restored["detail_ref"]
+        restored["detail_ref"] = {**detail, "captured_decision": {
+            **detail["captured_decision"], "sha256": expected_byte_digest,
+        }}
+    return StagedTurnDecisionCapture(restored, path, observation, existed, expected_byte_digest)
 
 
 def prepare_turn_decision_capture(
@@ -394,7 +412,7 @@ def context_capture_read_command(path: Path, digest: str, *, offset: int = 0,
 
 def write_context_read_reference(path: Path, digest: str, *, selection: dict[str, Any] | None = None,
                                  navigation: dict[str, Any] | None = None, observed_read: dict[str, Any] | None = None,
-                                 selection_paths: list[list[str | int]] | None = None,
+                                 selection_paths: SelectionPaths | None = None,
                                  reference_file: Path | None = None,
                                  reader_argv: list[str] | None = None) -> Path:
     """Immutable reader IO metadata.
@@ -418,6 +436,8 @@ def write_context_read_reference(path: Path, digest: str, *, selection: dict[str
         with_paths = {**payload, "selection_paths": selection_paths}
         if len(_decision_json(with_paths).encode("utf-8")) <= MAX_REQUEST_BYTES:
             payload = with_paths
+        elif isinstance(selection_paths, dict):
+            raise _SelectionLayoutUnavailable("packed selection reference exceeds the existing transport limit")
     suffix = ("." + hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
               if selection is not None or navigation is not None else "")
     if reference_file is not None and selection is not None:
@@ -463,9 +483,10 @@ def read_context_read_reference(value: str) -> tuple[Path, dict[str, Any]]:
             or not isinstance(payload.get("path"), str) or not isinstance(payload.get("sha256"), str)
             or BARE_SHA256_PATTERN.fullmatch(payload["sha256"]) is None
             or ("selection" in payload and not isinstance(payload["selection"], dict))
-            or ("selection_paths" in payload and (
-                "selection" not in payload or not isinstance(payload["selection_paths"], list)))):
+            or ("selection_paths" in payload and "selection" not in payload)):
         raise ValueError("reader reference is incomplete or unsupported")
+    if "selection_paths" in payload:
+        _selection_addresses(payload["selection_paths"])
     if "reader_argv" in payload:
         from ...command_invocation import validate_context_reader_route
 
@@ -475,7 +496,9 @@ def read_context_read_reference(value: str) -> tuple[Path, dict[str, Any]]:
     return path, payload
 
 
-def read_context_capture_file(value: str, digest: str, *, private: bool = False) -> tuple[Path, bytes, dict[str, Any]]:
+def read_context_capture_file(
+    value: str, digest: str, *, private: bool = False, allow_oversized: bool = False,
+) -> tuple[Path, bytes, dict[str, Any]]:
     """One bounded physical-file/hash check for readers and native observations."""
     from ..effect_runtime import MAX_REQUEST_BYTES
 
@@ -491,7 +514,7 @@ def read_context_capture_file(value: str, digest: str, *, private: bool = False)
     descriptor = open_regular_capture(path)
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if metadata.st_size > MAX_REQUEST_BYTES:
+        if not allow_oversized and metadata.st_size > MAX_REQUEST_BYTES:
             raise ValueError("capture must be a regular JSON file within the existing transport size limit")
         if private and (metadata.st_uid != uid or metadata.st_mode & 0o077):
             raise ValueError("native context requires a private capture owned by this user")
@@ -551,9 +574,11 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
                                 captured_decision: dict[str, str] | None = None,
                                 replan_reader_argv: list[str] | None = None,
                                 max_page_output_bytes: int | None = None,
+                                include_initial_read_plan: bool = False,
+                                initial_read: bool = False,
                                 include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
-                                include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+                                include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """Publish the complete current source before optional stateless presentation.
 
     The typed owner applies the shrink guard. This neither creates a native
@@ -571,14 +596,17 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
         **({"replan_reader_argv": replan_reader_argv} if replan_reader_argv is not None else {}),
         "source_path": source["path"],
         "command_template": source["command"] + " --select '<pointer>'",
-    }, include_vision_detail=include_vision_detail,
+    }, include_initial_read_plan=include_initial_read_plan, initial_read=initial_read,
+        include_vision_detail=include_vision_detail,
         include_goal_acceptance_detail=include_goal_acceptance_detail,
         include_agent_todos_detail=include_agent_todos_detail)
+    navigation = transaction.get("navigation_plan")
     if not transaction["projected"]:
-        return payload, source
+        return payload, source, navigation
     required = transaction["context"]
-    return required, capture_context_projection(required, directory=directory, filename="required-context.json",
+    reference = capture_context_projection(required, directory=directory, filename="required-context.json",
         max_page_output_bytes=max_page_output_bytes)
+    return required, reference, navigation
 
 
 def project_captured_context(
@@ -744,7 +772,8 @@ def _context_selection_bytes(payload: dict[str, Any], selections: list[dict[str,
                              *, list_fields: bool, list_depth: int | None,
                              present_goal_narrative: bool,
                              text_append: dict[str, Any] | None = None,
-                             opening_context_instruction: str | None = None) -> tuple[bytes, list[str]]:
+                             opening_context_instruction: str | None = None,
+                             prefix_layout: bool = False) -> tuple[bytes, list[str]]:
     """Render TS-verified addresses from the original, digest-checked values."""
     if text_append is not None and (list_fields or not isinstance(text_append, dict)):
         raise ValueError("observed text append requires a selected value")
@@ -788,8 +817,11 @@ def _context_selection_bytes(payload: dict[str, Any], selections: list[dict[str,
     if text_append is not None and not append_rendered:
         raise ValueError("observed text append does not match a selected value")
     view_options = {"list_depth": list_depth} if list_depth is not None and list_depth != 1 else {}
-    raw = json.dumps({"schema_version": "context_capture_index_v1" if list_fields else "context_capture_selection_v1",
-        "selections": views, **view_options}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    document = (prefix_selection_document(views) if prefix_layout else {
+        "schema_version": "context_capture_index_v1" if list_fields else "context_capture_selection_v1",
+        "selections": views, **view_options,
+    })
+    raw = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
     return raw, presented
 
 
@@ -813,7 +845,8 @@ def initial_context_selection_bytes(payload: dict[str, Any], selections: list[di
 def write_initial_context_read_reference(path: Path, digest: str, payload: dict[str, Any],
                                         selections: list[dict[str, Any]], *,
                                         observed_read: dict[str, Any] | None = None,
-                                        opening_context_instruction: str | None = None) -> tuple[Path, bytes]:
+                                        opening_context_instruction: str | None = None,
+                                        prefix_layout_minimum_bytes: int | None = None) -> tuple[Path, bytes]:
     """Pin the shared rendered selection and return its exact rendered bytes."""
     text_append = observed_read.get("text_append") if observed_read else None
     raw, presented = initial_context_selection_bytes(payload, selections, text_append=text_append,
@@ -821,13 +854,27 @@ def write_initial_context_read_reference(path: Path, digest: str, payload: dict[
     instruction_presented = (opening_context_instruction
         if opening_context_instruction is not None and "/context_details/instruction" in presented else None)
     goal_presented = any(pointer != "/context_details/instruction" for pointer in presented)
-    reference = write_context_read_reference(path, digest,
-        selection=context_selection_binding([item["pointer"] for item in selections], list_fields=False,
-            list_depth=None, sha256=hashlib.sha256(raw).hexdigest(), presented=goal_presented,
-            opening_context_instruction=instruction_presented),
-        selection_paths=[item["path"] for item in selections],
-        observed_read=observed_read)
-    return reference, raw
+    paths = [item["path"] for item in selections]
+    pointers = [item["pointer"] for item in selections]
+
+    def pin(content: bytes, addresses: SelectionPaths) -> tuple[Path, bytes]:
+        reference = write_context_read_reference(path, digest,
+            selection=context_selection_binding(pointers, list_fields=False,
+                list_depth=None, sha256=hashlib.sha256(content).hexdigest(), presented=goal_presented,
+                opening_context_instruction=instruction_presented),
+            selection_paths=addresses, observed_read=observed_read)
+        return reference, content
+
+    if prefix_layout_minimum_bytes is not None and len(raw) >= prefix_layout_minimum_bytes:
+        packed, _ = _context_selection_bytes(payload, selections, list_fields=False, list_depth=None,
+            present_goal_narrative=True, text_append=text_append,
+            opening_context_instruction=opening_context_instruction, prefix_layout=True)
+        if len(packed) < len(raw):
+            try:
+                return pin(packed, {"schema_version": PREFIX_SELECTION_SCHEMA, "paths": paths})
+            except _SelectionLayoutUnavailable:
+                pass  # Keep the existing replayable view if its layout cannot be pinned.
+    return pin(raw, paths)
 
 
 def _pinned_selection_plan(select: list[str] | None, paths: list[list[str | int]]) -> dict[str, Any]:
@@ -882,17 +929,19 @@ def context_selection_view(payload: dict[str, Any], *, select: list[str] | None,
                            initial_read: bool, list_fields: bool, list_depth: int | None,
                            expected_sha256: str | None, preserve_selection_order: bool = False,
                            present_goal_narrative: bool | None = None,
-                           selection_paths: list[list[str | int]] | None = None,
+                           selection_paths: SelectionPaths | None = None,
                            text_append: dict[str, Any] | None = None,
                            opening_context_instruction: str | None = None,
                            ) -> tuple[dict[str, Any], bytes | None, str | None]:
     """Render the digest-pinned view from a new or previously resolved plan."""
     if text_append is not None and (initial_read or list_fields or expected_sha256 is None):
         raise ValueError("observed text append requires a pinned value selection")
+    prefix_layout = False
     if selection_paths is not None:
         if initial_read or list_fields or list_depth is not None or not preserve_selection_order or expected_sha256 is None:
             raise ValueError("reader selection paths require a pinned value selection")
-        plan = _pinned_selection_plan(select, selection_paths)
+        paths, prefix_layout = _selection_addresses(selection_paths)
+        plan = _pinned_selection_plan(select, paths)
     else:
         from ..quota.turn_envelope import _turn_envelope_result
 
@@ -911,7 +960,7 @@ def context_selection_view(payload: dict[str, Any], *, select: list[str] | None,
     def render(plan: dict[str, Any], present: bool) -> tuple[bytes, str, list[str]]:
         raw, displayed = _context_selection_bytes(payload, plan["selections"], list_fields=list_fields,
             list_depth=list_depth, present_goal_narrative=present, text_append=text_append,
-            opening_context_instruction=opening_context_instruction)
+            opening_context_instruction=opening_context_instruction, prefix_layout=prefix_layout)
         return raw, hashlib.sha256(raw).hexdigest(), displayed
 
     raw, digest, displayed = render(plan, presentation)

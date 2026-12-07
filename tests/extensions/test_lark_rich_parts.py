@@ -13,6 +13,7 @@ from loopx.extensions.lark.outbound import (
     LARK_POST_REQUEST_MAX_BYTES,
     LarkOutboundTextError,
 )
+from loopx.extensions.lark.presentation import markdown_parts
 from loopx.extensions.lark.presentation.markdown_parts import (
     split_lark_markdown_posts,
     post_request_bytes,
@@ -62,6 +63,7 @@ class RichProvider(ReplyRunner):
             self.sent.append(content)
             self.messages[mid] = {
                 "message_id": mid,
+                "chat_id": "oc_project_review",
                 "msg_type": "post",
                 "body": {"content": content},
             }
@@ -138,6 +140,30 @@ def test_split_keeps_code_fences_tables_links_and_complete_data():
     )
     assert sum(link in part for part in parts) == 1
 
+
+def test_table_split_preserves_the_persisted_part_plan(monkeypatch):
+    template = {
+        "msg_type": "post",
+        "content": json.dumps({
+            "zh_cn": {"content": [[{"tag": "md", "text": "示例"}]]},
+            "files": [{"key": "asset_fixture"}],
+        }, ensure_ascii=True, separators=(",", ":")),
+    }
+    header = "| Case | Score |\n| --- | --- |\n"
+    rows = [f"| r{i} | 测😀 |" + ("\n" if i < 5 else "") for i in range(6)]
+    introduction = "Existing introduction. " * 2 + "\n\n"
+    limit = post_request_bytes("（4/4）\n\n" + header + rows[0] + rows[1], template)
+    monkeypatch.setattr(markdown_parts, "LARK_POST_REQUEST_MAX_BYTES", limit)
+
+    expected = [
+        f"（1/4）\n\n{introduction}",
+        f"（2/4）\n\n{header}{rows[0]}{rows[1]}",
+        f"（3/4）\n\n{header}{rows[2]}{rows[3]}",
+        f"（4/4）\n\n{header}{rows[4]}{rows[5]}",
+    ]
+    parts = split_lark_markdown_posts(introduction + header + "".join(rows), template)
+    assert parts == expected
+    assert all(post_request_bytes(part, template) <= limit for part in parts)
 
 @pytest.mark.parametrize("element", [
     "[source](https://example.org/" + "x" * 5000 + ")",

@@ -64,13 +64,47 @@ def test_antigravity_explicit_context_delivery_uses_a_file_session():
     )["enabled"] is False
 
 
+@pytest.mark.parametrize("missing", ["session_identity_binding", "local_file_pointer_read", "delta_captured_file"])
+def test_file_delivery_requires_each_builtin_capability(monkeypatch, missing):
+    from dataclasses import replace
+    from loopx.hosts import capabilities
+
+    descriptor = capabilities.get_builtin_host_capabilities("antigravity-app")
+    partial = replace(descriptor, supported_capabilities=tuple(
+        flag for flag in descriptor.supported_capabilities if flag != missing))
+    monkeypatch.setattr(capabilities, "get_builtin_host_capabilities", lambda _host: partial)
+    with pytest.raises(ValueError, match="supported declared run mode"):
+        native.context_delivery_activation("on", runtime_profile="antigravity_app")
+
+
+def test_display_override_cannot_enable_trae_file_delivery(monkeypatch):
+    from dataclasses import replace
+    from loopx.hosts import capabilities
+
+    registry = capabilities.HostCapabilitiesRegistry()
+    descriptor = capabilities.get_builtin_host_capabilities("trae-app")
+    override = replace(descriptor, supported_capabilities=(
+        "local_file_pointer_read", "session_identity_binding", "delta_captured_file"))
+    registry.register(override)
+    monkeypatch.setattr(capabilities, "DEFAULT_HOST_CAPABILITIES_REGISTRY", registry)
+    assert capabilities.get_host_capabilities("trae_app") is override
+    with pytest.raises(ValueError, match="supported declared run mode"):
+        native.context_delivery_activation("on", runtime_profile="trae_app")
+
+
 @pytest.mark.skipif(os.name != "posix", reason="private context capture requires POSIX file ownership")
-def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_goal, monkeypatch, record_property):
+def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_goal, tmp_path, monkeypatch, record_property):
     import fcntl
 
     from loopx import paths
     from loopx.control_plane.quota.turn_envelope import restore_context_delivery
     from tests.source_cli import run_source_cli
+
+    fake_home = tmp_path / "isolated-home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
 
     project, document, cli, _ = acceptance_goal
     source_registry = project.parent / "registry.json"
@@ -95,8 +129,10 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
     monkeypatch.delenv("LOOPX_RUNTIME_ROOT", raising=False)
     for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
-        root.mkdir(parents=True, exist_ok=True)
-        paths.global_registry_path(root).write_text('{"goals": []}', encoding="utf-8")
+        destination = paths.global_registry_path(root)
+        assert destination.resolve().is_relative_to(tmp_path.resolve())
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text('{"goals": []}', encoding="utf-8")
     monkeypatch.setenv("LOOPX_PYTHON", sys.executable)
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conversation-one")
@@ -128,6 +164,14 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
                 assert len(content.encode()) == page["total_bytes"]
                 return json.loads(content)
             offset, command = page["next_offset"], page["next_command"]
+
+    # The shell output limit also applies to stateless reads. Disabling Delta
+    # must not require a conversation cursor or admit a work Turn.
+    stateless = invoke("quota", "should-run", *route, "--context-delivery", "auto", "--delta-delivery", "off")
+    stateless_current = read(stateless["recovery"]["command"])
+    assert stateless_current["goal_id"] == "goal-acceptance"
+    assert "heartbeat_receipt" not in stateless_current
+    assert "baseline_reference" not in stateless
 
     bootstrap = invoke("bootstrap-command-pack", "--project", str(project),
         "--host-surface", "antigravity-app", "--goal-id", "goal-acceptance",

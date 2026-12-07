@@ -100,14 +100,18 @@ def _entries_with_status(
     return [item for item in _active_leases(projection) if item.get("status") == status]
 
 
-def test_divergent_hard_lease_is_surfaced_with_conflict_reason(tmp_path: Path) -> None:
-    lease = _write_active_lease(tmp_path, owner="agent-a")
-    _seed_observation(tmp_path, claimed_by="agent-b", leases=[lease])
-    projection = build_goal_channel_projection(
+def _project_other_agent_claim(tmp_path):
+    return build_goal_channel_projection(
         goal_id=GOAL_ID,
         status_item=_status_item(claimed_by="agent-b"),
         runtime_root=tmp_path,
     )
+
+
+def test_divergent_hard_lease_is_surfaced_with_conflict_reason(tmp_path: Path) -> None:
+    lease = _write_active_lease(tmp_path, owner="agent-a")
+    _seed_observation(tmp_path, claimed_by="agent-b", leases=[lease])
+    projection = _project_other_agent_claim(tmp_path)
 
     soft = _entries_with_status(projection, "soft_claim")
     assert soft == [
@@ -152,11 +156,7 @@ def test_matching_hard_lease_is_surfaced_without_conflict(tmp_path: Path) -> Non
 
 def test_soft_only_goal_preserves_previous_projection_shape(tmp_path: Path) -> None:
     _seed_observation(tmp_path, claimed_by="agent-b", leases=[])
-    projection = build_goal_channel_projection(
-        goal_id=GOAL_ID,
-        status_item=_status_item(claimed_by="agent-b"),
-        runtime_root=tmp_path,
-    )
+    projection = _project_other_agent_claim(tmp_path)
 
     assert _active_leases(projection) == [
         {"todo_id": TODO_ID, "owner_agent": "agent-b", "status": "soft_claim"}
@@ -196,11 +196,7 @@ def test_expired_lease_is_not_surfaced(tmp_path: Path) -> None:
 
     _seed_observation(tmp_path, claimed_by="agent-b", leases=[lease])
 
-    projection = build_goal_channel_projection(
-        goal_id=GOAL_ID,
-        status_item=_status_item(claimed_by="agent-b"),
-        runtime_root=tmp_path,
-    )
+    projection = _project_other_agent_claim(tmp_path)
 
     assert _entries_with_status(projection, "hard_lease") == []
 
@@ -214,11 +210,7 @@ def test_corrupt_lease_degrades_to_typed_note(tmp_path: Path) -> None:
         "status": "active", "expires_at": "2099-01-01T00:00:00Z",
     }])
 
-    projection = build_goal_channel_projection(
-        goal_id=GOAL_ID,
-        status_item=_status_item(claimed_by="agent-b"),
-        runtime_root=tmp_path,
-    )
+    projection = _project_other_agent_claim(tmp_path)
 
     assert _entries_with_status(projection, "hard_lease_unreadable") == [
         {
@@ -264,11 +256,7 @@ def test_canonical_observation_never_opens_local_lease_files(
         pytest.fail("canonical observation opened a legacy lease file")
 
     monkeypatch.setattr(task_lease_module, "read_lease", _raise_file_not_found)
-    projection = build_goal_channel_projection(
-        goal_id=GOAL_ID,
-        status_item=_status_item(claimed_by="agent-b"),
-        runtime_root=tmp_path,
-    )
+    projection = _project_other_agent_claim(tmp_path)
 
     assert len(_entries_with_status(projection, "hard_lease")) == 1
     assert _entries_with_status(projection, "hard_lease_unreadable") == []
@@ -283,11 +271,7 @@ def test_html_renderer_shows_hard_lease_conflict_fields(tmp_path: Path) -> None:
 
     lease = _write_active_lease(tmp_path, owner="agent-a")
     _seed_observation(tmp_path, claimed_by="agent-b", leases=[lease])
-    projection = build_goal_channel_projection(
-        goal_id=GOAL_ID,
-        status_item=_status_item(claimed_by="agent-b"),
-        runtime_root=tmp_path,
-    )
+    projection = _project_other_agent_claim(tmp_path)
 
     html = render_goal_channel_projection_html(projection)
     assert "hard_lease" in html

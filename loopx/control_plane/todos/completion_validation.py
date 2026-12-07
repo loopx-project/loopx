@@ -97,6 +97,7 @@ def _workspace_failure(label: str, *, status: str, summary: str) -> dict[str, An
 
 def _git_workspace_is_clean(path: Path) -> bool | None:
     """Return clean/dirty without exposing local paths or command output."""
+    from ...extensions.process_runtime import no_console_creationflags
 
     try:
         result = subprocess.run(
@@ -106,6 +107,7 @@ def _git_workspace_is_clean(path: Path) -> bool | None:
             stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
             timeout=2,
+            creationflags=no_console_creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -233,6 +235,30 @@ def _resolve_completion_validation_workspace(
             ),
         )
     return candidate, None
+
+
+def completion_validation_workspace_status(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    task_repository: str | None,
+    delivery_workspace: Mapping[str, Any] | None,
+    validation_workspace_path: Path | None = None,
+) -> str | None:
+    """Report why declared validation could not run here, without running it.
+
+    Returns the path-free receipt status the validation effect would record
+    for this workspace, or None when the workspace qualifies.
+    """
+    _, failure = _resolve_completion_validation_workspace(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        task_repository=task_repository,
+        delivery_workspace=delivery_workspace,
+        validation_workspace_path=validation_workspace_path,
+        label="todo completion validation",
+    )
+    return None if failure is None else str(failure["status"])
 
 
 def _materialized_todo_item(

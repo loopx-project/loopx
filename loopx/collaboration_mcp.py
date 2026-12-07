@@ -46,6 +46,7 @@ from .control_plane.turn_driver.lane_fence import (
     turn_lane_liveness, turn_lane_target,
 )
 from .control_plane.collaboration import delegation_results, delegation_stop_lease, delegation_validation
+from .control_plane.collaboration.mcp_errors import mailbox_tool
 from .control_plane.collaboration.delegation_inventory import (
     DELEGATION_HOST_PROCESS_SUFFIX, DELEGATION_STOP_RECEIPT_SUFFIX,
 )
@@ -59,8 +60,8 @@ from .control_plane.collaboration.inbox import (
     _entry, _hash, _read, _receipt, _root, _write, acknowledge, normalize_request,
 )
 from .control_plane.collaboration.peers import (
-    InboxReadResponseAmbiguous, _goal, consume_return, read_inbox,
-    read_turn_peer_returns, request, require_operation_id, return_result,
+    _goal, consume_return, read_inbox,
+    read_turn_peer_returns, request, require_operation_id,
 )
 from .control_plane.collaboration.source_grant_observation import (
     read_delegation_source_execution, verify_delegation_source_execution,
@@ -175,7 +176,10 @@ def _bound_work_turn_identity(goal_id: str, agent_id: str, workspace: Path) -> s
     """Read the host-owned Turn identity without exposing it as a model argument."""
     from .turn_identity import normalize_turn_instance_id
 
-    host_turn_key = os.environ.get("LOOPX_TURN_KEY", "").strip()
+    host_turn_key = (
+        os.environ.get("LOOPX_TURN_KEY_ID", "").strip()
+        or os.environ.get("LOOPX_TURN_KEY", "").strip()
+    )
     turn_instance_id = normalize_turn_instance_id(host_turn_key or None)
     if turn_instance_id is None:
         return None
@@ -215,7 +219,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         # Revocation is read on every tool call, including a long-lived server.
         _goal(registry, goal_id, agent_id)
 
-    @server.tool()
+    @mailbox_tool(server)
     def read_context(cursor: str | None = None) -> dict:
         """Read pending requests, material version checks and unconsumed peer results.
 
@@ -223,20 +227,15 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         Omit cursor to start a fresh scan.
         Pages are live; reading all pages does not complete outstanding work.
         """
-        try:
-            result = read_inbox(
-                root, registry, goal_id, agent_id, workspace=workspace, cursor=cursor,
-                turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref,
-            )
-        except InboxReadResponseAmbiguous as exc:
-            from mcp.server.fastmcp.exceptions import ToolError
-
-            raise ToolError(json.dumps(exc.result, ensure_ascii=False)) from exc
+        result = read_inbox(
+            root, registry, goal_id, agent_id, workspace=workspace, cursor=cursor,
+            turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref,
+        )
         result["instruction"] += " " + collaboration_answer_instruction()
         return result
 
     if turn_instance_id is not None:
-        @server.tool()
+        @mailbox_tool(server)
         def read_peer_returns(cursor: str | None = None) -> dict:
             """Read only peer results for this bound work Turn.
             Follow next_cursor in this Turn, or omit it to start a fresh scan.
@@ -247,7 +246,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
                 root, registry, goal_id, agent_id,
                 turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref, cursor=cursor)}
 
-    @server.tool()
+    @mailbox_tool(server)
     def assess_request(
         request_id: str,
         decision: Literal["adopt", "defer", "reject", "no_change"],
@@ -263,7 +262,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             request_revision_digest=request_digest,
         )
 
-    @server.tool()
+    @mailbox_tool(server)
     def link_work(request_id: str, todo_ids: list[str] | None = None,
                   evidence_ids: list[str] | None = None) -> dict:
         """Link this request to your existing Core work or opaque evidence IDs.
@@ -280,7 +279,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             todo_ids or [], evidence_ids or [], caller_goal_ref=caller_goal_ref,
         )
 
-    @server.tool(description=(
+    @mailbox_tool(server, description=(
         "Request same-Goal peer help/review with a collaboration_brief_v0 and stable retry id. "
         "Brief fields: schema_version, purpose, context, constraints (strings), inputs "
         "(relative ref, description, optional sha256), acceptance (nonempty strings), "
@@ -300,7 +299,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             brief, parent_request_id, caller_goal_ref=caller_goal_ref,
         )
 
-    @server.tool(description=(
+    @mailbox_tool(server, description=(
         "Return a conclusion to the original requester. For a later changed fact, "
         "append an update with a stable update_id; retry with the same id and text. "
         "For a bound-owner App return, attachment_refs explicitly attaches up to four "
@@ -332,7 +331,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         )
 
     if caller_goal_ref is not None:
-        @server.tool()
+        @mailbox_tool(server)
         def control_peer_request(request_id: str, receiver_agent_id: str,
                                  operation: Literal["inspect", "revise", "cancel", "recover"],
                                  parameters: dict | None = None, execute: bool = False) -> dict:
@@ -350,7 +349,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
                 receiver_agent_id=receiver_agent_id, request_id=request_id, actor_agent_id=agent_id,
                 operation=operation, parameters=parameters, execute=execute)
 
-    @server.tool()
+    @mailbox_tool(server)
     def original_conversation_collaboration(
         operation: Literal["discover", "request", "control"], parameters: dict,
         chat_url: str = "http://127.0.0.1:8767",
@@ -369,7 +368,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         return original_conversation_request(root, registry, goal_id, agent_id,
             operation=operation, parameters=parameters, chat_url=chat_url, caller_goal_ref=caller_goal_ref)
 
-    @server.tool()
+    @mailbox_tool(server)
     def consume_peer_result(
         request_id: str,
         disposition: Literal["accepted", "deferred", "rejected"],
@@ -1213,7 +1212,7 @@ class Delegations:
             environment[HOST_PROCESS_RECORD_ENV] = str(host_record)
         if delegated_lease is None:
             completed = subprocess.run(
-                [*_python_module_command("loopx.cli"), *arguments],
+                [*_python_module_command("loopx.entrypoint"), *arguments],
                 cwd=binding["workspace"], capture_output=True, text=True, encoding="utf-8",
                 # Requests are entirely in argv; never inherit the caller's MCP/HTTP pipe.
                 stdin=subprocess.DEVNULL, timeout=timeout, env=environment,
@@ -1463,7 +1462,7 @@ class Delegations:
         lease = row.get("task_lease", {})
         if lease.get("required") is not True:
             return None
-        prefix = [*_python_module_command("loopx.cli"), *self._cli_arguments()]
+        prefix = [*_python_module_command("loopx.entrypoint"), *self._cli_arguments()]
         selected = ["--goal-id", self.goal_id, "--todo-id", binding["todo_id"]]
         return {
             "lease": lease["lease"], "ttl_seconds": lease["lease"].get("acquire_ttl_seconds"),
@@ -1636,15 +1635,7 @@ class Delegations:
                     self._bound(row, require_active=True, policy_locked=source_request_id is not None)
                     delegation_results.require_dependencies(self, binding, delegation_results.operation_brief(self, row))
                 row["artifacts"] = self._accepted(binding)["artifacts"]
-                if not (_root(self.root) / "replies" / request_id / "conclusion.json").exists():
-                    return_result(
-                        self.root, self.goal_id, binding["agent_id"], request_id,
-                        json.dumps({
-                            "todo_id": binding["todo_id"], "status": "accepted",
-                            "artifacts": [{k: v for k, v in item.items() if k != "text"} for item in row["artifacts"]],
-                        }),
-                        registry=self.registry, caller_goal_ref=self._caller_goal_ref(),
-                    )
+                delegation_results.publish_accepted_conclusion(self, binding, request_id, row["artifacts"])
                 self._observe(
                     path, row, "accepted", already_locked=True,
                     canonical_done=binding["todo_id"] is not None, request_validated=binding["todo_id"] is None,

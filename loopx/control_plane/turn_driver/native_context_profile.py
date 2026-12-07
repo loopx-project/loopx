@@ -11,8 +11,8 @@ NATIVE_CONTEXT_PAGE_OUTPUT_BYTES = 64000
 # it reaches inference. This default includes the JSON framing and cursor.
 ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES = 10000
 # Native openings cross a tool boundary, whether attached or linked. When
-# that tool's cap is unknown, avoid the bulk-reader profile.
-NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES = 12000
+# that tool's cap is unknown, leave room for its wrapper in retained history.
+NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES = 10000
 # A Markdown Inbox capture must remain readable in shells that do not
 # declare the larger native profile, including with multilingual briefs.
 NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES = 5000
@@ -20,6 +20,7 @@ NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES = 5000
 NATIVE_CONTEXT_LARGE_OUTPUT_BYTES = 64000
 NATIVE_CONTEXT_HISTORY_TOKENS = 20000
 NATIVE_CONTEXT_OUTPUT_ENV = "LOOPX_CONTEXT_PAGE_OUTPUT_BYTES"
+NATIVE_CONTEXT_STDIO_CONFIG_KEY = "shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT"
 
 
 def private_capture_supported() -> bool:

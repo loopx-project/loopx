@@ -46,7 +46,7 @@ ANTIGRAVITY_APP_HOST_CAPABILITIES: HostHarnessCapabilities = (
             host_id="antigravity-app",
             integration_tier="orchestrated_app",
             adapter_module="loopx.hosts.agy",
-            supported_capabilities=("session_identity_binding",),
+            supported_capabilities=("local_file_pointer_read", "session_identity_binding", "delta_captured_file"),
             hook_events=("Stop",),
             requires_utf8_stdio=True,
             native_goal_primitive=True,
@@ -184,6 +184,8 @@ def build_antigravity_sidecar_template(
         "每次唤醒先执行：\n"
         f"```sh\n{shlex.join(heartbeat_args)}\n```\n"
         "读取完整结果；仅 ok=true 时按本次 task_body 推进，不复用旧指令。"
+        "跑完 quota should-run 后先执行 first_read_command（或 --select /interaction_contract/agent_channel/required_reads），"
+        "在推进 Todo 前优先完成所有 before_work 的 required_reads（含 manager-inbox read --attention-only、acknowledge 评估及 report 回传）。"
         '通知与执行分开，等待按当前调度契约（遇到 waiting_external / CI 等待时使用原生 schedule(DurationSeconds=..., TimerCondition="any") 挂起，不跑 shell sleep 空查）。'
         "入口异常先做权限内恢复；契约仍不可用时不执行任务或记账，并报告阻塞。"
     )
@@ -717,7 +719,11 @@ def build_antigravity_hooks_template(
     resolve_local_executable: bool = True,
 ) -> dict[str, Any]:
     """Native Stop hook; installation alone never binds an arbitrary chat."""
-    conversation_id = conversation_id or os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+    conversation_id = conversation_id or (
+        os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+        if resolve_local_executable
+        else None
+    )
     args = build_antigravity_host_runtime_args(
         "stop-hook",
         cli_bin=cli_bin,
@@ -749,7 +755,11 @@ def build_antigravity_launchd_command(
     resolve_local_executable: bool = True,
 ) -> list[str]:
     """Return argv to preview or install the reboot-surviving LaunchAgent watchdog."""
-    conversation_id = conversation_id or os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+    conversation_id = conversation_id or (
+        os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+        if resolve_local_executable
+        else None
+    )
     return build_antigravity_host_runtime_args(
         "install-launchd",
         cli_bin=cli_bin,
@@ -830,8 +840,14 @@ def antigravity_app_activation_extras(
     runtime_root: str | None = None,
     registry: str | None = None,
     cli_bin: str = "loopx",
+    resolve_local_executable: bool | None = None,
 ) -> dict[str, Any]:
     """Keyword overrides for ``antigravity_app_activation``'s facade call."""
+    resolve_local = (
+        bool(registry or runtime_root or _is_explicit_cli_path(cli_bin))
+        if resolve_local_executable is None
+        else resolve_local_executable
+    )
     sidecar_template = build_antigravity_sidecar_template(
         goal_id=goal_id,
         agent_id=agent_id,
@@ -845,7 +861,7 @@ def antigravity_app_activation_extras(
         agent_id=agent_id,
         runtime_root=runtime_root,
         registry=registry,
-        resolve_local_executable=True,
+        resolve_local_executable=resolve_local,
     )
     launchd_command = build_antigravity_launchd_command(
         cli_bin=cli_bin,
@@ -853,7 +869,7 @@ def antigravity_app_activation_extras(
         agent_id=agent_id,
         runtime_root=runtime_root,
         registry=registry,
-        resolve_local_executable=True,
+        resolve_local_executable=resolve_local,
     )
     wake_prompt = sidecar_template["sidecar"]["loopx-heartbeat"]["bootstrap_prompt"]
     return {

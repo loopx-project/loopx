@@ -129,7 +129,7 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS = 45.0
 CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS = 15.0
 _RUNTIME_SOURCE_SUFFIXES = frozenset({".json", ".ts"})
-_RUNTIME_SOURCE_PATHS = frozenset({"runtime/private_permissions.py"})
+_RUNTIME_SOURCE_PATHS = frozenset({"runtime/private_permissions.py", "measure-worker.cjs"})
 _RuntimeSourceSnapshot: TypeAlias = tuple[tuple[str, int, int, int], ...]
 _SOURCE_DIGEST_SCHEMA_VERSION = "loopx_effect_runtime_source_digest_v1"
 _SOURCE_DIGEST_MAX_BYTES = 4096
@@ -270,12 +270,13 @@ def _scan_runtime_source_snapshot(root: Path) -> _RuntimeSourceSnapshot:
             except OSError:
                 continue
             if is_dir:
-                if name != "__pycache__":
+                if name not in {"__pycache__", "node_modules"}:
                     stack.append((entry.path, f"{relative_prefix}{name}/"))
                 continue
             relative = f"{relative_prefix}{name}"
             dot = name.rfind(".")
-            if (dot <= 0 or name[dot:] not in suffixes) and relative not in exact_paths:
+            is_meter_module = name.endswith(".js") and relative_prefix.startswith("meter_assets/cjs/")
+            if (dot <= 0 or name[dot:] not in suffixes) and relative not in exact_paths and not is_meter_module:
                 continue
             if use_path_stat:
                 source = Path(directory, name)
@@ -1609,6 +1610,9 @@ def _start_runtime(*, fingerprint: str, info_path: Path) -> _RuntimeInfo:
         # is an unlinked temporary file, so it cannot deadlock the child on a
         # full pipe and it leaves no stale path behind.
         with tempfile.TemporaryFile() as startup_stderr:
+            # Keep cold import paths (loopx.contract) free of the process transport.
+            from ..extensions.process_runtime import no_console_creationflags
+
             try:
                 process = subprocess.Popen(
                     _runtime_command(
@@ -1618,6 +1622,7 @@ def _start_runtime(*, fingerprint: str, info_path: Path) -> _RuntimeInfo:
                     ),
                     env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=startup_stderr, start_new_session=os.name != "nt", close_fds=True,
+                    creationflags=no_console_creationflags(),
                     # The host outlives the command that started it. On Windows
                     # a live child whose working directory is the caller's
                     # directory keeps that directory (and its ancestors) from

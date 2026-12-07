@@ -14,6 +14,7 @@ from ...rollout_event_log import (
     load_rollout_events,
     rollout_event_log_path,
 )
+from ..content_digest import ENVELOPED_SHA256_PATTERN
 from ..todos.contract import normalize_todo_id, normalize_todo_replan_obligation_id
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from .effective_action import EffectiveAction
@@ -279,6 +280,30 @@ def _host_dispatch_receipt_fields(
     return {"host_dispatch_turn_key": turn_key}
 
 
+def heartbeat_admission_resume_details(
+    *, todo_id: str | None, selected_todo: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Keep the exact Todo's resume facts from its original admission."""
+    if todo_id is None or selected_todo is None or selected_todo.get("todo_id") != todo_id:
+        return {}
+    return {
+        "admission_resume_when": selected_todo.get("resume_when"),
+        "admission_resume_ready": selected_todo.get("resume_ready"),
+    }
+
+
+def heartbeat_admission_next_action_details(
+    *, todo_id: str | None, agent_id: str | None, lane: object,
+) -> dict[str, object]:
+    if (todo_id is None or not agent_id or not isinstance(lane, Mapping)
+            or lane.get("todo_id") != todo_id or lane.get("agent_id") != agent_id):
+        return {}
+    basis = lane.get("next_action_basis")
+    if not isinstance(basis, str) or ENVELOPED_SHA256_PATTERN.fullmatch(basis) is None:
+        return {}
+    return {"admission_next_action_basis": basis}
+
+
 def ensure_turn_heartbeat_settlement_receipt(
     runtime_root: Path,
     identity: SettlementIdentity,
@@ -290,6 +315,8 @@ def ensure_turn_heartbeat_settlement_receipt(
     task_lease_proof: Mapping[str, object] | None = None,
     task_lease_epoch: int | None = None,
     prepared_lease_required: bool = False,
+    selected_todo_at_admission: Mapping[str, object] | None = None,
+    agent_lane_at_admission: object = None,
     host_dispatch_turn_key: str | None = None,
     goal_ref: Mapping[str, object] | None = None,
     before_bind: Callable[[], None] | None = None,
@@ -419,6 +446,14 @@ def ensure_turn_heartbeat_settlement_receipt(
             "stall_observation": "not_applicable",
             "source": "loopx_turn_run_once",
         }
+        if observed is None:
+            # Freeze the first Todo-bound admission, including after identityless discovery.
+            details.update(heartbeat_admission_resume_details(
+                todo_id=identity.todo_id, selected_todo=selected_todo_at_admission,
+            ))
+            details.update(heartbeat_admission_next_action_details(
+                todo_id=identity.todo_id, agent_id=identity.agent_id, lane=agent_lane_at_admission,
+            ))
         if identity.todo_id is not None and (prepared_lease_required or task_lease_proof is not None):
             details["prepared_lease_required"] = True
         if rebound_lease_fields is not None:
