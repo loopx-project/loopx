@@ -24,12 +24,9 @@ from loopx.extensions.lark.private_delivery_discovery import PrivateDeliveryDisc
 
 
 # Preserved fault/integration counterexamples for Lark Private Conversations.
-
-
-# Core caller-visible contracts (VT-LARK-PRIV-01..05) live in
-
-
-# tests/verify_tree/test_nextgen_lark_private_tree.py.
+# Core caller-visible contracts (VT-LARK-PRIV-01..05) are hosted in the private
+# L2 `loopx-core-deep` pack (`loopx-project/loopx-verify-trees`), pinned in
+# `tests/verify_tree/external_pack_bindings.json`.
 
 
 _CACHED_FAST_CODEX_SOURCE: str | None = None
