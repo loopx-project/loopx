@@ -332,7 +332,7 @@ test('L2 requires a prior linked work thread inside an explicitly allowed repo a
     h.store.saveHubSetting('personalProactiveRuns', [historical('yesterday', 'sandbox', at(9, 0))]);
     await h.service.tick(now); const run = await h.settled(h.service.runs().at(-1)!.id);
     assert.equal(run.status, 'ready', run.summary); assert.equal(run.kind, 'sandbox'); assert.equal(run.repo, repo);
-    assert.equal(run.branch, `loochat/proactive/${todo.id}`); assert.notEqual(h.store.getThread(run.threadId)!.cwd, repo);
+    assert.equal(run.branch, `loopx/proactive/${todo.id}`); assert.notEqual(h.store.getThread(run.threadId)!.cwd, repo);
     assert.equal(existsSync(join(repo, 'proactive-fixture.txt')), false);
     assert.equal(run.summary, '补好沙盒示例。'); assert.equal(run.testReport, 'fixture check: passed');
     assert.deepEqual(run.files, [{ path: 'proactive-fixture.txt', additions: 1, deletions: 0 }]);
@@ -346,7 +346,7 @@ test('sandbox API: real git diff, refused merge preserves status, merge/revert/d
     const seed = async (matterId: string) => {
       const tree = await sandbox.prepare(repo, matterId);
       writeFileSync(join(tree.root, `${matterId}.txt`), `${matterId}\n`);
-      await h.git(tree.root, 'add', '.'); await h.git(tree.root, 'commit', '-qm', `change\n\nLooChat-Proactive: ${matterId}`);
+      await h.git(tree.root, 'add', '.'); await h.git(tree.root, 'commit', '-qm', `change\n\nLoopX-Proactive: ${matterId}`);
       const run: ProactiveRun = { ...historical(matterId, 'sandbox'), matterId, repo, branch: tree.branch, status: 'ready' };
       h.store.saveHubSetting('personalProactiveRuns', [...h.service.runs(), run]); return run;
     };
@@ -358,7 +358,7 @@ test('sandbox API: real git diff, refused merge preserves status, merge/revert/d
     assert.equal(h.service.runs()[0].status, 'ready'); await h.git(repo, 'switch', 'main');
     const merged = await h.api(`${endpoint}/merge`, 'POST'); assert.equal(merged.status, 200); assert.equal((await merged.json()).status, 'merged');
     assert.equal(readFileSync(join(repo, 'merge-me.txt'), 'utf8'), 'merge-me\n');
-    assert.match(await h.git(repo, 'log', '-1', '--format=%B'), /LooChat-Proactive: merge-me/);
+    assert.match(await h.git(repo, 'log', '-1', '--format=%B'), /LoopX-Proactive: merge-me/);
     assert.equal((await h.api(`${endpoint}/discard`, 'POST')).status, 409);
     assert.equal((await h.api(`${endpoint}/merge`, 'POST')).status, 409);
     const reverted = await h.api(`${endpoint}/revert`, 'POST'); assert.equal(reverted.status, 200); assert.equal((await reverted.json()).status, 'reverted');
@@ -384,7 +384,7 @@ test('merge and revert succeed on a machine with no git identity, leaving a clea
       const matterId = 'no-identity';
       const tree = await sandbox.prepare(repo, matterId);
       writeFileSync(join(tree.root, `${matterId}.txt`), `${matterId}\n`);
-      await h.git(tree.root, 'add', '.'); await h.git(tree.root, 'commit', '-qm', `change\n\nLooChat-Proactive: ${matterId}`);
+      await h.git(tree.root, 'add', '.'); await h.git(tree.root, 'commit', '-qm', `change\n\nLoopX-Proactive: ${matterId}`);
       const run: ProactiveRun = { ...historical(matterId, 'sandbox'), matterId, repo, branch: tree.branch, status: 'ready' };
       h.store.saveHubSetting('personalProactiveRuns', [...h.service.runs(), run]);
       const endpoint = `/api/personal/proactive/runs/${run.id}`;

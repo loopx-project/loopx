@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Iterator, Protocol
 import uuid
 
 from ..file_lock import exclusive_file_lock
@@ -103,6 +103,7 @@ class ChatEventStreamMixin:
 
         def _event_path(self, session_id: str, turn_id: str) -> Path: ...
         def _event_flush_lock(self, key: EventKey) -> threading.Lock: ...
+        def locked_session_maintenance(self, session_id: str, operation: str) -> Any: ...
 
     def _event_rows_locked(self, session_id: str, turn_id: str) -> EventRows:
         from .. import chat_store as _store
@@ -148,85 +149,101 @@ class ChatEventStreamMixin:
             self.flush_events(session_id, turn_id)
         return event
 
-    def flush_events(self, session_id: str, turn_id: str) -> int:
-        """Persist queued events in one ordered append and one data fsync."""
+    def _flush_pending_events_under_lock(self, session_id: str, turn_id: str) -> int:
         from .. import chat_store as _store
 
         key = (session_id, turn_id)
         path = self._event_path(session_id, turn_id)
-        flush_lock = self._event_flush_lock(key)
         flushed = 0
-        with flush_lock:
-            while True:
-                with self._event_lock:
-                    pending = self._event_pending.pop(key, [])
-                if not pending:
-                    return flushed
-                try:
-                    with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_events"):
-                        append_started = False
-                        try:
-                            uncertain = any("sequence" in event for event, _ in pending)
-                            rows = (
-                                _store._read_jsonl(path, raise_on_error=True)
-                                if uncertain
-                                else self._event_rows_locked(session_id, turn_id)
-                            )
-                            # A failed append may already have persisted all or part of
-                            # its batch. Match only this store's stable append ids; two
-                            # otherwise identical events are still separate writes.
-                            durable = _durable_by_append_id(rows) if uncertain else {}
-                            # Allocate after the last persisted sequence under the same
-                            # file lock. Compaction may leave gaps; another writer may
-                            # have appended after a partial failed batch.
-                            sequence = int(rows[-1].get("sequence") or 0) if rows else 0
-                            to_append: EventRows = []
-                            for event, append_id in pending:
-                                committed = durable.get(append_id)
-                                if committed is not None:
-                                    event["event_id"] = committed["event_id"]
-                                    event["sequence"] = committed["sequence"]
-                                    continue
-                                sequence += 1
-                                event["event_id"] = str(sequence)
-                                event["sequence"] = sequence
-                                to_append.append({**event, "_append_id": append_id})
-                            append_started = True
-                            _store._append_jsonl_rows(path, to_append)
-                            if any(event["kind"] in _store.TERMINAL_EVENT_KINDS for event, _ in pending):
-                                self._event_cache.drop(key)
-                            else:
-                                self._event_cache.put(key, self._event_revision(path), [*rows, *to_append])
-                        except Exception:
-                            if not append_started:
-                                raise
-                            # Confirm visible writes before releasing the file lock:
-                            # another store may compact old events before our retry.
-                            try:
-                                written = _durable_by_append_id(_store._read_jsonl(path, raise_on_error=True))
-                            except OSError:
-                                pass  # Keep all uncertain events for a later retry.
-                            else:
-                                remaining = []
-                                for event, append_id in pending:
-                                    committed = written.get(append_id)
-                                    if committed is None:
-                                        remaining.append((event, append_id))
-                                    else:
-                                        event["event_id"] = committed["event_id"]
-                                        event["sequence"] = committed["sequence"]
-                                pending = remaining
-                            raise
-                except Exception:
+        while True:
+            with self._event_lock:
+                pending = self._event_pending.pop(key, [])
+            if not pending:
+                return flushed
+            append_started = False
+            try:
+                uncertain = any("sequence" in event for event, _ in pending)
+                rows = (
+                    _store._read_jsonl(path, raise_on_error=True)
+                    if uncertain
+                    else self._event_rows_locked(session_id, turn_id)
+                )
+                # A failed append may already have persisted all or part of
+                # its batch. Match only this store's stable append ids; two
+                # otherwise identical events are still separate writes.
+                durable = _durable_by_append_id(rows) if uncertain else {}
+                # Allocate after the last persisted sequence under the same
+                # file lock. Compaction may leave gaps; another writer may
+                # have appended after a partial failed batch.
+                sequence = int(rows[-1].get("sequence") or 0) if rows else 0
+                to_append: EventRows = []
+                for event, append_id in pending:
+                    committed = durable.get(append_id)
+                    if committed is not None:
+                        event["event_id"] = committed["event_id"]
+                        event["sequence"] = committed["sequence"]
+                        continue
+                    sequence += 1
+                    event["event_id"] = str(sequence)
+                    event["sequence"] = sequence
+                    to_append.append({**event, "_append_id": append_id})
+                append_started = True
+                _store._append_jsonl_rows(path, to_append)
+                if any(event["kind"] in _store.TERMINAL_EVENT_KINDS for event, _ in pending):
                     self._event_cache.drop(key)
-                    with self._event_lock:
-                        later = self._event_pending.get(key, [])
-                        if pending or later:
-                            self._event_pending[key] = [*pending, *later]
-                        else:
-                            self._event_pending.pop(key, None)
-                    raise
-                flushed += len(pending)
+                else:
+                    self._event_cache.put(key, self._event_revision(path), [*rows, *to_append])
+            except Exception:
+                if append_started:
+                    # Confirm visible writes before releasing the file lock:
+                    # another store may compact old events before our retry.
+                    try:
+                        written = _durable_by_append_id(_store._read_jsonl(path, raise_on_error=True))
+                    except OSError:
+                        pass  # Keep all uncertain events for a later retry.
+                    else:
+                        remaining = []
+                        for event, append_id in pending:
+                            committed = written.get(append_id)
+                            if committed is None:
+                                remaining.append((event, append_id))
+                            else:
+                                event["event_id"] = committed["event_id"]
+                                event["sequence"] = committed["sequence"]
+                        pending = remaining
+                self._event_cache.drop(key)
+                with self._event_lock:
+                    later = self._event_pending.get(key, [])
+                    if pending or later:
+                        self._event_pending[key] = [*pending, *later]
+                    else:
+                        self._event_pending.pop(key, None)
+                raise
+            flushed += len(pending)
+
+    def flush_events(self, session_id: str, turn_id: str) -> int:
+        """Persist queued events in one ordered append and one data fsync."""
+        key = (session_id, turn_id)
+        path = self._event_path(session_id, turn_id)
+        flush_lock = self._event_flush_lock(key)
+        with flush_lock:
+            with self._event_lock:
+                if not self._event_pending.get(key):
+                    return 0
+            with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_events"):
+                return self._flush_pending_events_under_lock(session_id, turn_id)
+
+    @contextmanager
+    def locked_turn_events(self, session_id: str, turn_id: str) -> Iterator[Path]:
+        """Hold event flush and kernel file locks across flush, archive copy, and live removal."""
+        key = (session_id, turn_id)
+        path = self._event_path(session_id, turn_id)
+        with (
+            self._event_flush_lock(key),
+            exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_events"),
+        ):
+            self._flush_pending_events_under_lock(session_id, turn_id)
+            yield path
 
     def events_after(
         self, session_id: str, turn_id: str, event_id: str | None, *, terminal_kind: str | None = None,
@@ -314,30 +331,49 @@ class ChatEventStreamMixin:
                     turn_path, turn_size, event_revisions.get(turn_id)
                 ):
                     continue
-                turn = _store._read_json(turn_path)
+                try:
+                    turn = _store._read_json(turn_path)
+                except (FileNotFoundError, OSError, ValueError):
+                    continue
                 if turn.get("status") not in _store.TERMINAL_TURN_STATES:
                     continue
                 completed = _store._instant(turn.get("completed_at"))
                 if completed is None or completed > cutoff:
                     continue
-                self.flush_events(session_id, turn_id)
-                event_path = turn_path.with_name(f"{turn_id}.events.jsonl")
-                revision = self._event_revision(event_path)
-                if turn.get("event_compaction_revision") == list(revision or ()):
-                    continue
-                with exclusive_file_lock(event_path, agent_id="loopx-chat", operation="compact_chat_events"):
-                    rows = self._event_rows_locked(session_id, turn_id)
-                    retained = _compacted_rows(rows, _store.REPLAY_ONLY_EVENT_KINDS, _store.TERMINAL_EVENT_KINDS)
-                    if len(retained) != len(rows):
-                        _store._replace_jsonl(event_path, retained)
-                        compacted += 1
+                with self.locked_session_maintenance(session_id, "compact_chat_events"):
+                    if not turn_path.exists():
+                        continue
+                    try:
+                        turn = _store._read_json(turn_path)
+                    except (FileNotFoundError, OSError, ValueError):
+                        continue
+                    if turn.get("status") not in _store.TERMINAL_TURN_STATES:
+                        continue
+                    completed = _store._instant(turn.get("completed_at"))
+                    if completed is None or completed > cutoff:
+                        continue
+                    self.flush_events(session_id, turn_id)
+                    event_path = turn_path.with_name(f"{turn_id}.events.jsonl")
                     revision = self._event_revision(event_path)
-                    self._event_cache.drop((session_id, turn_id))
-                with exclusive_file_lock(turn_path, agent_id="loopx-chat", operation="mark_chat_events_compacted"):
-                    current = _store._read_json(turn_path)
-                    if current.get("status") in _store.TERMINAL_TURN_STATES:
-                        current["event_compaction_revision"] = list(revision or ())
-                        _store._atomic_write_json(turn_path, current, preserve_mode=True)
+                    if turn.get("event_compaction_revision") == list(revision or ()):
+                        continue
+                    with exclusive_file_lock(event_path, agent_id="loopx-chat", operation="compact_chat_events"):
+                        if not turn_path.exists():
+                            continue
+                        rows = self._event_rows_locked(session_id, turn_id)
+                        retained = _compacted_rows(rows, _store.REPLAY_ONLY_EVENT_KINDS, _store.TERMINAL_EVENT_KINDS)
+                        if len(retained) != len(rows):
+                            _store._replace_jsonl(event_path, retained)
+                            compacted += 1
+                        revision = self._event_revision(event_path)
+                        self._event_cache.drop((session_id, turn_id))
+                    with exclusive_file_lock(turn_path, agent_id="loopx-chat", operation="mark_chat_events_compacted"):
+                        if not turn_path.exists():
+                            continue
+                        current = _store._read_json(turn_path)
+                        if current.get("status") in _store.TERMINAL_TURN_STATES:
+                            current["event_compaction_revision"] = list(revision or ())
+                            _store._atomic_write_json(turn_path, current, preserve_mode=True)
         return compacted
 
     def start_background_compaction(self) -> None:

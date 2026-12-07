@@ -396,6 +396,7 @@ and requires automatic return to the original route without write requests:
 
 ```sh
 uv run --extra test python scripts/desktop_runtime_bundle.py
+uv run --extra test python scripts/desktop_node_sidecar.py
 cd apps/desktop/loopx-control-plane/src-tauri
 cargo run --example webcontent_recovery
 # Negative control: framework-only reload is expected to exit 1.
@@ -515,21 +516,33 @@ diagnose this Mac App's local bootstrap; only the App's own diagnostics do.
 
 ### Fresh Mac without a usable Node.js stays on the boot screen
 
-The App's automatic runtime installation can also fail with
-`runtime_install_exit_1` when no usable Node.js is reachable: the candidate's
-`doctor --deep --installation-only` validation treats the managed TypeScript
-Effect runtime as required, and it fails closed while `node` is missing or
-older than the required minimum. The App does not bundle Node; Node.js 22.22.3
-or newer is required and 24 LTS is recommended, matching the CLI installation
+Packaged Desktop builds bundle a checksum-verified Node 24 LTS sidecar
+(`loopx-node`, staged via `scripts/desktop_node_sidecar.py` and verified to
+meet the unified Node.js 24.21.0+ floor). Desktop resolves its bundled sidecar
+first via a private `node` shim directory at the front of `PATH`. The installer
+and owned services can still find CLIs such as Codex and Claude in host
+version-manager directories. Desktop only probes host Node versions in unpackaged
+dev runs or when the bundled sidecar is absent or fails verification. With the
+bundled runtime selected, Desktop removes host-specific `NODE_OPTIONS` from
+both version probes and child services. Host fallback preserves those options.
+
+In unpackaged development builds (or if the bundled sidecar is unavailable),
+the App's automatic runtime installation can still fail with
+`runtime_install_exit_1` when no usable host Node.js is reachable: the
+candidate's `doctor --deep --installation-only` validation treats the managed
+TypeScript Effect runtime as required, and it fails closed while `node` is
+missing or older than Node.js 24.21.0 (24 LTS), matching the CLI installation
 guide.
 
-The installer and the owned services resolve `node` through one bounded search
-path, in this order: `~/.local/bin`, an `NVM_BIN` the inherited PATH still
-selects, `/opt/homebrew/bin`, `/usr/local/bin`, the Homebrew keg-only
-`node@24` and `node@22` prefixes, the inherited process PATH, and last the nvm
-installations found on disk. Finder does not load the interactive shell
-profile, so a Node that only fnm or volta puts on the shell PATH stays
-invisible to the App even though it works in a terminal.
+During host fallback, the installer and the owned services scan candidate
+Node.js directories across `~/.local/bin`, an `NVM_BIN` the inherited PATH
+still selects, `/opt/homebrew/bin`, `/usr/local/bin`, the Homebrew keg-only
+`node@24` prefix, the inherited process PATH, and on-disk `nvm`, `fnm`,
+`volta`, `mise`, and `asdf` installations. When the first `node` on that search
+path is older than 24.21.0, Desktop probes the remaining candidates and
+prepends the highest qualifying `>= 24.21.0` candidate ahead of the older
+binary so an older `/opt/homebrew/bin/node` never shadows an installed
+`node@24` or version-manager Node.js 24.21.0+.
 
 Self-service:
 
@@ -537,27 +550,24 @@ Self-service:
    (`error_code: runtime_install_exit_1`, then `environment.node_found` and
    `node_version`). The boot screen names the missing Node.js only when
    `node_found` is `false`, so read the version from Diagnostics.
-2. `node_found` is `false`: no `node` is reachable. Install Node.js 22.22.3+,
-   for example `brew install node` (the keg-only `brew install node@24` is
-   also covered by the search path) or via the official nodejs.org installer.
-   An fnm/volta installation needs a plain installation or a `~/.local/bin`
-   symlink the App can resolve.
-3. `node_found` is `true` with a `node_version` older than 22.22.3: the App
-   reaches a Node that is too old, and Core reports the same
-   `node_unavailable`. Installing another version does not fix this by itself.
-   The App runs the `node` from the first search path entry that holds one,
-   for example a `~/.local/bin/node` ahead of every Homebrew location, and
-   Diagnostics report the version but not the path. Check that order, then
-   update the winning entry. Point it at a supported Node you have confirmed,
-   such as `/opt/homebrew/opt/node@24/bin/node` after `brew install node@24`
-   (`/usr/local/opt/node@24/bin/node` with Intel Homebrew) or the path your own
-   supported Node is installed at, and keep the old file. Do not use `ln -sf`
+2. `node_found` is `false`: no `node` is reachable. Install Node.js 24.21.0+,
+   for example `brew install node` (the keg-only `brew install node@24` and
+   standard `nvm`/`fnm`/`volta`/`mise`/`asdf` layouts are covered by the search
+   path) or via the official nodejs.org installer.
+3. `node_found` is `true` with a `node_version` older than 24.21.0: no candidate
+   in the search path satisfies 24.21.0+, so the App reaches an older Node and
+   Core reports `node_unavailable`. Install Node.js 24.21.0+ via Homebrew
+   (`brew install node@24`), `nvm`/`fnm`/`volta`/`mise`/`asdf`, or update the
+   winning entry such as `~/.local/bin/node` to point at a supported Node you
+   have confirmed, such as `/opt/homebrew/opt/node@24/bin/node` after
+   `brew install node@24` (`/usr/local/opt/node@24/bin/node` with Intel
+   Homebrew), and keep the old file. Do not use `ln -sf`
    on its own: it succeeds even when its target is missing and leaves a
    dangling link in place of the original.
 
    Run the block below in one Terminal window; every line is chained, so the
    sequence stops before anything is moved when the candidate is missing or
-   older than 22.22.3. `--version` prints the candidate for you to read, and
+   older than 24.21.0. `--version` prints the candidate for you to read, and
    the third line re-checks the same version numerically.
 
    ```bash
@@ -575,10 +585,10 @@ Self-service:
          n = split($0, a, /[.+-]/)
          if (n < 3) exit 1
          maj = a[1] + 0; min = a[2] + 0; pat = a[3] + 0
-         if (maj < 22) exit 1
-         if (maj == 22 && min < 22) exit 1
-         if (maj == 22 && min == 22 && pat < 3) exit 1
-         if (maj == 22 && min == 22 && pat == 3) {
+         if (maj < 24) exit 1
+         if (maj == 24 && min < 21) exit 1
+         if (maj == 24 && min == 21 && pat < 0) exit 1
+         if (maj == 24 && min == 21 && pat == 0) {
            plus = index($0, "+")
            dash = index($0, "-")
            if (dash > 0 && (plus == 0 || dash < plus)) exit 1
@@ -664,9 +674,9 @@ Self-service:
    version judgment shared by the candidate and the installed link: the
    normalized output must be exactly one `v?[maj.min.pat]` line with an
    optional prerelease after `-` and an optional build after `+`; malformed
-   fields or missing segments fail. The base triple must reach 22.22.3, and
+   fields or missing segments fail. The base triple must reach 24.21.0, and
    a base sitting exactly on the minimum is rejected when a prerelease is
-   present, while `22.22.3+build-5`, whose hyphen belongs to the build
+   present, while `24.21.0+build-5`, whose hyphen belongs to the build
    metadata, still qualifies. The installed link is qualified through the
    same function after the swap; the failure branches above are the undo
    paths, and the `--version` lines remain as the readback prints. When
@@ -769,7 +779,7 @@ Self-service:
    same `--version` call before replacing it the same way.
 4. Confirm the result through the repair block's own readback. The repair
    qualifies the actual hit entry: its `--version` must exit 0, the raw
-   version must satisfy the floor — a plain 22.22.3, build metadata, or a
+   version must satisfy the floor — a plain 24.21.0, build metadata, or a
    prerelease above the floor all qualify — and Core's `probe_node()` then
    reads the same binary as `ready`. A blank `node_version` in Diagnostics
    is the App's numeric display gap, not a qualification failure: when the
@@ -928,10 +938,11 @@ Session 与委派受众保持不变，不混合不同私聊或扩大权限。借
 - A working Python interpreter for runtime installation; existing managed
   installations preserve their interpreter. Windows requires a separately
   installed LoopX CLI. Set `LOOPX_BIN` only for deliberate runtime overrides.
-- Node.js 22.22.3 or newer (24 LTS recommended) for the managed TypeScript
-  runtime the installed App bootstraps; Node.js 20.19+ or 22.12+ only covers
-  dashboard builds. See Known Issues when a fresh Mac stops on the boot screen
-  without it.
+- Node.js 24.21.0 or newer (24 LTS) for the managed TypeScript control plane,
+  OAR, and Workbench when running unpackaged from source (packaged Desktop
+  builds bundle a checksum-verified Node 24 LTS sidecar via
+  `scripts/desktop_node_sidecar.py`). See Known Issues when an unpackaged dev
+  run stops on the boot screen without it.
 - Rust stable and the platform-specific Tauri build dependencies.
 
 Linux requires WebKitGTK 4.1 and GTK 3 development packages. See the
@@ -943,6 +954,7 @@ Linux requires WebKitGTK 4.1 and GTK 3 development packages. See the
 cd apps/desktop/loopx-control-plane
 npm install
 python3 ../../../scripts/desktop_runtime_bundle.py
+npm run stage:node
 npm run dev
 ```
 
@@ -993,6 +1005,8 @@ ancestry change adds no new UI control or configuration step.
 ![Packaged QA workspace with zero Goals](docs/assets/native-ancestry-qa.jpg)
 
 ```bash
+uv run --extra test python scripts/desktop_runtime_bundle.py
+uv run --extra test python scripts/desktop_node_sidecar.py
 cd apps/desktop/loopx-control-plane/src-tauri
 cargo fmt --check
 cargo test
@@ -1002,6 +1016,12 @@ cd ..
 ./scripts/dashboard.sh build
 npm run build
 ```
+
+For a supported cross-build, pass Tauri the target, for example
+`npm run build -- --target aarch64-apple-darwin`. Its build hook stages the
+Node sidecar for that same target. With no target argument, a configured
+`TAURI_ENV_TARGET_TRIPLE` or `CARGO_BUILD_TARGET` selects the target, otherwise
+Tauri resolves the Cargo configuration or host.
 
 The updater's real loopback HTTP/signature checks run with `cargo test`. Its
 slow-transfer regressions deliberately exceed thirty seconds and are opt-in:

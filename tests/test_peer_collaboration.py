@@ -522,25 +522,77 @@ def test_peer_request_recovers_original_guidance_after_upgrade(scenario, monkeyp
     assert {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")} == settled
 
 
-def test_peer_request_requires_return_route_readback_before_publication(scenario, monkeypatch):
-    from loopx.control_plane.collaboration import peers
+def test_peer_request_rollback_leaves_no_route_or_receiver_entry(scenario, monkeypatch):
+    from contextlib import contextmanager
+    from loopx.control_plane.collaboration import peer_mailbox
 
     root, registry, brief, *_ = scenario
-    original_read = peers._read
+    owner = _root(root)
+    existing_routes = set((owner / "roundtrips").glob("*.json"))
+    connect = peer_mailbox._connection
 
-    def unreadable_route(path):
-        if path.parent.name == "roundtrips":
-            raise OSError("return readback unavailable")
-        return original_read(path)
+    @contextmanager
+    def interrupt_before_commit(*args, **kwargs):
+        with connect(*args, **kwargs) as database:
+            yield database
+            if kwargs.get("write"):
+                raise OSError("publication interrupted before commit")
 
     with monkeypatch.context() as failed:
-        failed.setattr(peers, "_read", unreadable_route)
-        with pytest.raises(OSError, match="return readback unavailable"):
+        failed.setattr(peer_mailbox, "_connection", interrupt_before_commit)
+        with pytest.raises(OSError, match="publication interrupted before commit"):
             request(root, registry, "delivery", "builder", "reviewer", "route-retry", brief)
     assert pending(root, "delivery", "reviewer")["items"] == []
+    assert set((owner / "roundtrips").glob("*.json")) == existing_routes
+
     recovered = request(root, registry, "delivery", "builder", "reviewer", "route-retry", brief)
+    rid = recovered["request_id"]
     assert recovered["replayed"] is False
-    assert [item["request_id"] for item in pending(root, "delivery", "reviewer")["items"]] == [recovered["request_id"]]
+    assert not (owner / "roundtrips" / (rid + ".json")).exists()
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid,
+        "--decision", "adopt", "--reason", "Review the request")
+    cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Review complete")
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
+
+    copied_route = owner / "roundtrips" / (rid + ".json")
+    canonical = peer_mailbox.return_route(copied_route)
+    copied_route.write_text(json.dumps({**canonical, "source_agent_id": "analyst"}))
+    with pytest.raises(ValueError, match="peer return route identity conflict"):
+        returns(root, "delivery", "builder")
+    with pytest.raises(ValueError, match="peer return route identity conflict"):
+        consume_return(root, "delivery", "builder", rid, turn_instance_id="turn-route", disposition="accepted")
+    copied_route.unlink()
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
+
+
+@pytest.mark.parametrize("changed_fields", [
+    {"kind": "unknown"},
+    {"channel_id": "unknown"},
+    {"recipient": None},
+])
+def test_peer_report_rejects_incompatible_legacy_route(scenario, changed_fields):
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    root, registry, brief, *_ = scenario
+    published = request(root, registry, "delivery", "builder", "reviewer", "route-shape", brief)
+    rid = published["request_id"]
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid,
+        "--decision", "adopt", "--reason", "Review the request")
+    owner = _root(root)
+    path = owner / "roundtrips" / (rid + ".json")
+    canonical = peer_mailbox.return_route(path)
+    assert canonical is not None
+    path.write_text(json.dumps({**canonical, **changed_fields}))
+    failed = cli(root, registry, "reviewer", "report", "--request-id", rid,
+        "--reply-text", "Review complete", ok=False)
+    assert "peer return route identity conflict" in failed["error"]
+    assert peer_mailbox.result_keys(owner / "replies" / rid) == []
+
+    path.unlink()
+    result = cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Review complete")
+    assert result["status"] == "queued_for_requester"
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
 
 
 def test_operation_replay_conflicts_and_independent_requests(scenario):
@@ -1289,6 +1341,38 @@ def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario,
     assert accept()["replay"] and receipt.exists()
 
 
+def test_cold_peer_roundtrip_preserves_result_at_extended_database_address(scenario):
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import return_result
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "long-cold-review", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Verify the demand record")
+    return_result(root, "delivery", "reviewer", rid, "Demand verified", registry=registry)
+
+    owner = _root(root)
+    source = root / ("a" * 108) / ("b" * 108) / "peer #1%"
+    native_source = windows_extended_path(source)
+    native_source.parent.mkdir(parents=True)
+    owner.rename(native_source)
+    database = native_source / peer_mailbox.DATABASE
+    assert len(str(source / peer_mailbox.DATABASE)) > 260
+    original = database.read_bytes()
+    exported = source.with_name("export #1%")
+    restored = source.with_name("import #1%")
+
+    assert convert(source, exported, "file") == (1, 1)
+    assert not (windows_extended_path(exported) / peer_mailbox.DATABASE).exists()
+    assert convert(exported, restored, "sqlite") == (1, 1)
+    assert database.read_bytes() == original
+    windows_extended_path(restored).rename(owner)
+    [result] = cli(root, registry, "builder", "read")["peer_returns"]["items"]
+    assert (result["request_id"], result["text"]) == (rid, "Demand verified")
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
@@ -1303,10 +1387,19 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     read_inbox(root, registry, "delivery", "builder", turn_instance_id="first-turn")
     consume_return(root, "delivery", "builder", rid, turn_instance_id="first-turn", disposition="accepted")
     owner = _root(root)
+    route_projection = owner / "roundtrips" / (rid + ".json")
+    assert not route_projection.exists()
+    route_projection.write_text(json.dumps({"request_id": rid, "agent_id": "analyst"}))
+    blocked = owner.with_name("conflicting-file-export")
+    with pytest.raises(ValueError, match="conflicting file"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()
+    route_projection.unlink()
     original = owner.with_name("original")
     owner.rename(original)
     assert convert(original, owner, "file") == (1, 2)
     assert not (owner / DATABASE).exists()
+    assert json.loads(route_projection.read_text())["source_agent_id"] == "builder"
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
@@ -1321,11 +1414,47 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert (owner / DATABASE).is_file()
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
     route = legacy / "roundtrips" / (rid + ".json")
+    copied = owner.with_name("sqlite-copy")
+    assert convert(owner, copied, "sqlite") == (0, 0)
+    assert (copied / DATABASE).read_bytes() == (owner / DATABASE).read_bytes()
+    assert (copied / route.relative_to(legacy)).read_bytes() == route.read_bytes()
     route.write_text("{}")
     blocked = owner.with_name("blocked")
     with pytest.raises(ValueError, match="return route"):
         convert(legacy, blocked, "sqlite")
     assert not blocked.exists() and route.read_text() == "{}"
+
+
+@pytest.mark.parametrize("foreign_recipient", [False, True])
+def test_cold_sqlite_import_rejects_stranded_peer_return_route(scenario, foreign_recipient):
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "keep-result", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Verify the original artifact")
+    return_result(root, "delivery", "reviewer", rid, "Preserve this finding", registry=registry)
+    request(root, registry, "delivery", "builder", "reviewer", "independent-request", brief)
+
+    source, output = root / "cold-file", root / "converted"
+    assert convert(_root(root), source, "file") == (2, 1)
+    route = source / "roundtrips" / (rid + ".json")
+    route_body = json.loads(route.read_text())
+    source_id = route_body["source_id"]
+    if foreign_recipient:
+        route.write_text(json.dumps({**route_body, "recipient": {"session_id": "unrelated"}}))
+    next((source / "peer-operations").glob(f"*/{source_id.removeprefix('peer:')}.json")).unlink()
+    next((source / "entries").glob(f"*/{rid}.json")).unlink()
+    reply = source / "replies" / rid / "conclusion.json"
+    before = {path: path.read_bytes() for path in source.rglob("*.json")}
+
+    with pytest.raises(ValueError, match="peer return route has no matching sender operation"):
+        convert(source, output, "sqlite")
+
+    assert not output.exists()
+    assert {path: path.read_bytes() for path in source.rglob("*.json")} == before
+    assert route in before and reply in before
 
 
 def test_peer_request_and_read_inbox_share_effect_runtime_request_scope_and_unwind(

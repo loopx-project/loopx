@@ -66,7 +66,7 @@ def test_native_followup_request_carries_the_turn_fence(
 
     class _Probe:
         returncode = 0
-        stdout = "v24.19.0"
+        stdout = "v24.21.0"
         stderr = ""
 
     def _run(command, **kwargs):

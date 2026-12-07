@@ -151,7 +151,7 @@ test('focusing the composer keeps its glass edge, and floating buttons share the
 
 test('the phone edges wash only where text scrolls out inside a thread', { timeout: 90000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-glass-thread-'));
-  const daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'first', adapter: 'claude', label: 'Agent 1', command: ['fake-claude'], env: { CLAUDE_CONFIG_DIR: join(dir, 'first'), FAKE_SESSION_ROOT: join(dir, 'first') } }] }) });
+  const daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'first', adapter: 'claude', label: 'Agent 1', command: ['fake-claude'], env: { CLAUDE_CONFIG_DIR: join(dir, 'first'), FAKE_SESSION_ROOT: join(dir, 'first') } }] }) });
   const browser = await launchBrowser();
   try {
     const post = async (path, body) => { const response = await api(daemon, path, { method: 'POST', body: JSON.stringify(body) }); if (!response.ok) assert.fail(await response.text()); return response.json(); };

@@ -9,8 +9,12 @@ import { PushSettingsDialog } from './PushSettingsDialog';
 import { IconCheck, IconChevron, IconClose, IconPlus, IconSearch } from './icons';
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
-const sourceName = (source: string) => ['lark-profile', 'lark-chats', 'lark-messages', 'lark-calendar', 'loochat-threads'].includes(source)
-  ? t(`explore.source.${source as ExploreSourceId}`) : source;
+const normalizeSource = (source: string) => (source === 'loochat-threads' ? 'loopx-threads' : source);
+const sourceName = (source: string) => {
+  const id = normalizeSource(source);
+  return ['lark-profile', 'lark-chats', 'lark-messages', 'lark-calendar', 'loopx-threads'].includes(id)
+    ? t(`explore.source.${id as ExploreSourceId}`) : source;
+};
 
 function Row({ label, why, control, children }: { label: ReactNode; why?: ReactNode; control?: ReactNode; children?: ReactNode }) {
   return <div className="explore-row"><div className="explore-top"><div className="explore-main"><div className="explore-label">{label}</div>{why && <div className="explore-why">{why}</div>}</div>{control && <div className="explore-control">{control}</div>}</div>{children}</div>;
@@ -182,7 +186,7 @@ export function ExploreDialog({ api, onClose, onApplied }: { api: Api; onClose: 
     <header className="explore-head"><div><h2 id={titleId}>{t(ready ? 'explore.checklist' : status ? 'explore.looking' : 'explore.sources')}</h2><p>{t(ready ? 'explore.checkHint' : 'explore.readonly')}</p></div><button type="button" className="icon-btn" disabled={busy} aria-label={t('common.close')} onClick={onClose}><IconClose size={18} /></button></header>
     <div className="explore-body">
       {!status && (!sources ? !error && <p role="status">{t('common.loading')}</p> : sources.map(source => <div key={source.id} className={source.available ? '' : 'explore-unavailable'}>
-        <Row label={sourceName(source.id)} why={<>{t(`explore.source.${source.id}.hint`)}{source.reason && <span className="explore-source-reason">{source.reason}</span>}</>} control={<Switch label={sourceName(source.id)} checked={selected.includes(source.id)} disabled={!source.available || busy} onChange={on => setSelected(old => on ? [...old, source.id] : old.filter(id => id !== source.id))} />} />
+        <Row label={sourceName(source.id)} why={<>{t(`explore.source.${normalizeSource(source.id) as ExploreSourceId}.hint`)}{source.reason && <span className="explore-source-reason">{source.reason}</span>}</>} control={<Switch label={sourceName(source.id)} checked={selected.includes(source.id)} disabled={!source.available || busy} onChange={on => setSelected(old => on ? [...old, source.id] : old.filter(id => id !== source.id))} />} />
       </div>))}
       {status && !ready && <div className="explore-steps" aria-live="polite">
         {status.steps.filter(step => step.state !== 'pending').map((step, i) => <div key={i} className={`explore-step ${step.state}`}>

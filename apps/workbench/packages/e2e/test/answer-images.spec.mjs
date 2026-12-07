@@ -46,10 +46,10 @@ test('an answer\'s pictures sit right after the passage that names them, desktop
         const order = await answer.evaluate(el => [...el.querySelectorAll('.file-image, p')].map(n => n.matches('.file-image') ? 'image' : n.textContent.includes('看完') ? 'end' : 'text'));
         const end = order.indexOf('end');
         assert.deepEqual(order.slice(end - 2, end + 1), ['image', 'image', 'end']);
-        if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-          mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
+        if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+          mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
           await answer.scrollIntoViewIfNeeded();
-          await page.screenshot({ animations: 'disabled', path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `answer-images-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
+          await page.screenshot({ animations: 'disabled', path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `answer-images-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
         }
       } finally { await context.close(); }
     }

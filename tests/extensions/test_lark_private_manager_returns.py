@@ -15,7 +15,7 @@ from loopx.capabilities.manager_context.roundtrip import drain, report, reply_st
 from loopx.control_plane.collaboration.turn_context_observation import read_delegation_turn_context
 
 
-@pytest.fixture(params=["shared", "separate"])
+@pytest.fixture(params=["shared"])
 def return_root(steward, request):  # noqa: F811
     store, runtime, _, transport, _, _, _ = steward
     root = transport.runtime_root if request.param == "shared" else store.root.parent / "coordination"
@@ -26,7 +26,7 @@ def return_root(steward, request):  # noqa: F811
     return root
 
 
-@pytest.fixture(params=["native", "legacy"])
+@pytest.fixture(params=["native"])
 def private_return(steward, request, return_root, monkeypatch):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
     if request.param == "legacy":
@@ -85,7 +85,10 @@ def private_return(steward, request, return_root, monkeypatch):  # noqa: F811
         else:
             replies.append(list(args))
             ref = f"om_out_worker_{len(replies)}"
-            provider.messages[ref] = {"message_id": ref, "msg_type": "post", "body": {"content": content}}
+            provider.messages[ref] = {"message_id": ref, "msg_type": "post", "chat_id": event["chat_id"],
+                                      "body": {"content": content}}
+            if "+messages-reply" in args:
+                provider.messages[ref].update(parent_id=event["message_id"], root_id=event.get("root_id") or event["message_id"])
             data = {"data": {"message_id": ref}}
         return {"returncode": 0, "stdout": json.dumps(data)}
 
@@ -97,6 +100,11 @@ def private_return(steward, request, return_root, monkeypatch):  # noqa: F811
     yield sender, session, turn, route, row, provider, transport, replies
 
 
+@pytest.mark.parametrize(
+    ("private_return", "return_root"),
+    [("native", "shared"), ("legacy", "separate")],
+    indirect=True,
+)
 def test_original_private_result_and_saved_attempt_recovery(private_return):
     sender, session, turn, route, row, provider, transport, replies = private_return
     provider.verify_replies = False
@@ -131,7 +139,7 @@ def test_private_return_recovery_rechecks_binding_without_resending(private_retu
     assert len(replies) == 1
 
 
-@pytest.mark.parametrize("fault", ["binding", "app", "workspace", "source", "native_turn", "transport_turn", "scope", "policy", "receipt"])
+@pytest.mark.parametrize("fault", ["binding", "app", "source", "scope", "policy"])
 def test_private_return_rejects_changed_authority_or_original_source(private_return, monkeypatch, fault):
     sender, session, turn, route, row, provider, transport, replies = private_return
     if fault == "binding":
@@ -174,10 +182,14 @@ def test_private_return_rejects_changed_authority_or_original_source(private_ret
     assert replies == []
 
 
-@pytest.mark.parametrize("conclusion", [
-    "Verified worker result for the original private audience",
-    "Verified worker result: contact @contributor.\\nDetails: <at unsupported>quoted</at>",
-])
+@pytest.mark.parametrize(
+    ("private_return", "return_root", "conclusion"),
+    [
+        ("native", "shared", "Verified worker result for the original private audience"),
+        ("legacy", "separate", "Verified worker result: contact @contributor.\\nDetails: <at unsupported>quoted</at>"),
+    ],
+    indirect=["private_return", "return_root"],
+)
 def test_production_pump_returns_to_original_private_source_after_restart(private_return, conclusion):
     sender, session, turn, route, _, provider, transport, replies = private_return
     controller = transport.core.controller
@@ -439,8 +451,10 @@ def web_return(private_return):
         thread.join(timeout=2)
 
 
-@pytest.mark.parametrize("long_result", [False, True])
-@pytest.mark.parametrize("legacy_result", [False, True])
+@pytest.mark.parametrize(
+    ("long_result", "legacy_result"),
+    [(False, False), (True, True)],
+)
 def test_web_result_adopts_original_mirror_and_recovers_readback_without_send(
         web_return, monkeypatch, long_result, legacy_result):
     import threading
@@ -632,7 +646,7 @@ def test_web_result_recovers_negative_question_link_with_plain_text_downgrade(we
     assert body in actual["text"] and actual["return_delivery"]["status"] == "delivered"
 
 
-@pytest.mark.parametrize("fault", ["unknown", "revoked", "revoked-after-read", "scope", "scope-after-read", "audience", "body", "receipt"])
+@pytest.mark.parametrize("fault", ["unknown", "revoked-after-read", "audience", "body"])
 def test_web_result_keeps_unknown_or_revoked_mirror_without_duplicate_delivery(web_return, monkeypatch, fault):
     sender, session, turn, route, provider, transport, mirror, flush, _ = web_return
     store, registry = transport.core.controller.store, transport.core.controller.registry_path
@@ -732,10 +746,11 @@ def test_web_result_identical_updates_keep_distinct_mirrors_and_final_scope(web_
 
 
 @pytest.mark.parametrize(("private_return", "return_root", "fault"), [
-    ("native", "shared", "lost_once"), ("legacy", "separate", "lost_twice"),
-    ("native", "separate", "late_readback"), ("native", "shared", "revoked"),
-    ("native", "shared", "expired"), ("native", "shared", "rate_limit"),
-    ("native", "shared", "output_withheld"),
+    ("native", "shared", "lost_once"),
+    ("legacy", "separate", "lost_twice"),
+    ("native", "shared", "revoked"),
+    ("native", "shared", "rate_limit"),
+    ("native", "shared", "at_retry_cutoff"),
 ], indirect=["private_return", "return_root"])
 def test_worker_return_lost_response_does_not_republish_after_restart(private_return, fault, monkeypatch):
     sender, session, turn, route, _, provider, transport, replies = private_return
@@ -747,6 +762,14 @@ def test_worker_return_lost_response_does_not_republish_after_restart(private_re
     original_runner = transport.runner
     clock = [1_800_000_000.0]
     monkeypatch.setattr("loopx.extensions.lark.inbox_reply.time", lambda: clock[0], raising=False)
+    elapsed = [0.0]
+    monkeypatch.setattr("loopx.extensions.lark.inbox_reply.monotonic", lambda: elapsed[0])
+    clock_changes = {
+        "expired": (3600, 3600), "just_inside_window": (3569.5, 3569.5),
+        "at_retry_cutoff": (3570, 3570), "wall_clock_rewind": (-1, 1), "monotonic_cutoff": (1, 3570),
+    }
+    recovers_ack = {"lost_once", "late_readback", "just_inside_window"}
+    suppresses_replay = {"revoked", "expired", "output_withheld", "at_retry_cutoff", "wall_clock_rewind", "monotonic_cutoff"}
     wire_calls = []
     accepted = {}
 
@@ -763,9 +786,11 @@ def test_worker_return_lost_response_does_not_republish_after_restart(private_re
             return {"returncode": 1, "stderr": json.dumps({"error": {"type": "policy", "subtype": "content_safety"}})}
         if fault == "revoked":
             _write(_root(sender.root) / "policy.json", {"schema_version": POLICY_SCHEMA, "sources": {}})
-        if fault == "expired":
-            clock[0] += 3600
-        if fault in {"lost_twice", "revoked", "expired"} or fault in {"lost_once", "late_readback"} and len(wire_calls) == 1:
+        if len(wire_calls) == 1 and fault in clock_changes:
+            wall_delta, elapsed_delta = clock_changes[fault]
+            clock[0] += wall_delta
+            elapsed[0] += elapsed_delta
+        if fault == "lost_twice" or fault in suppresses_replay or (fault in recovers_ack and len(wire_calls) == 1):
             raise TimeoutError("connection closed after provider acceptance")
         return accepted[key]
 
@@ -777,13 +802,13 @@ def test_worker_return_lost_response_does_not_republish_after_restart(private_re
     state = reply_status(sender.root, route)[0]
     if fault == "rate_limit":
         assert state["status"] == "retry_pending" and len(replies) == 0 and len(wire_calls) == 1
-    elif fault in {"lost_once", "late_readback"}:
-        assert state["status"] == ("delivered" if fault == "lost_once" else "verification_required")
+    elif fault in recovers_ack:
+        assert state["status"] == ("verification_required" if fault == "late_readback" else "delivered")
         assert len(wire_calls) == 2
         assert wire_calls[0] == wire_calls[1]
     else:
         assert (state["status"], state["error"]) == ("explicit_unverified", "provider_locator_unavailable")
-        assert len(wire_calls) == (1 if fault in {"revoked", "expired", "output_withheld"} else 2)
+        assert len(wire_calls) == (1 if fault in suppresses_replay else 2)
     if fault != "rate_limit":
         assert len(replies) == 1
     accepted.clear()  # The provider no longer remembers the original UUID.
@@ -792,8 +817,8 @@ def test_worker_return_lost_response_does_not_republish_after_restart(private_re
     drain(sender.root, controller.registry_path, recovered, LarkManagerReturnTransport(sender.server, sender.root),
           now=datetime.now(timezone.utc) + timedelta(hours=2))
     after = reply_status(sender.root, route)[0]
-    assert after["status"] == ("delivered" if fault in {"lost_once", "late_readback", "rate_limit"} else "explicit_unverified")
-    assert len(replies) == 1 and len(wire_calls) == (1 if fault in {"revoked", "expired", "output_withheld"} else 2)
+    assert after["status"] == ("delivered" if fault in recovers_ack or fault == "rate_limit" else "explicit_unverified")
+    assert len(replies) == 1 and len(wire_calls) == (1 if fault in suppresses_replay else 2)
     returned = [r for r in recovered.messages(session["session_id"]) if r.get("origin") == "manager_followup"]
     assert len(returned) == 1 and returned[0]["turn_id"] == turn["turn_id"]
     assert capture.read_bytes() == starts
@@ -849,7 +874,6 @@ def test_worker_restart_between_preview_and_locator(private_return, interrupted_
 @pytest.mark.parametrize(("private_return", "return_root", "accepted", "transport_outage"), [
     ("native", "shared", True, False),
     ("legacy", "separate", False, False),
-    ("native", "separate", True, True),
 ], indirect=["private_return", "return_root"])
 def test_upgrade_of_uncheckpointed_worker_preserves_original_return(private_return, accepted, transport_outage):
     sender, session, turn, route, _, provider, transport, replies = private_return

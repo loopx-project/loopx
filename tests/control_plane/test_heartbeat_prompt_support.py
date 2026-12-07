@@ -576,20 +576,28 @@ def test_exact_heartbeat_rejects_invalid_turn_identity(turn_id: str) -> None:
         )
 
 
-def test_exact_heartbeat_requires_agent_and_receipt_producing_profile() -> None:
+def test_exact_heartbeat_requires_agent() -> None:
     with pytest.raises(ValueError, match="exact --agent-id"):
         build_heartbeat_prompt(
             goal_id="loopx-meta",
             runtime_profile="generic_cli",
             turn_instance_id="turn-exact",
         )
-    with pytest.raises(ValueError, match="requires runtime-profile generic_cli"):
-        build_heartbeat_prompt(
-            goal_id="loopx-meta",
-            agent_id="codex-main-control",
-            runtime_profile="codex_cli",
-            turn_instance_id="turn-exact",
-        )
+
+
+@pytest.mark.parametrize("profile", ["codex_cli", "claude_code"])
+def test_visible_goal_can_recover_its_standard_prompt(profile: str) -> None:
+    options = {"goal_id": "loopx-meta", "agent_id": "agent-a", "runtime_profile": profile, "thin": True}
+    with pytest.raises(ValueError) as error:
+        build_heartbeat_prompt(**options, turn_instance_id="turn-exact")
+    message = str(error.value)
+    for supported in ("generic_cli", "codex_app_heartbeat", "trae_app", "antigravity_app"):
+        assert supported in message
+    assert "omit --turn-instance-id and --decision-output-root" in message
+    assert "quota should-run" in message
+    prompt = build_heartbeat_prompt(**options)
+    assert prompt["ok"]
+    assert f"--runtime-profile {profile}" in prompt["quota_guard_command"]
 
 
 def test_antigravity_app_heartbeat_prompt_guides_inplace_schedule_patrol_within_budget() -> None:

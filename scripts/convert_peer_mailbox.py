@@ -9,15 +9,14 @@ import argparse
 import json
 import re
 import shutil
-import sqlite3
 import tempfile
-from contextlib import closing
 from pathlib import Path
 
 from loopx.control_plane.collaboration import peer_mailbox
 from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, _write_file
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.runtime.document_io import fsync_state_directory
+from loopx.control_plane.runtime.file_paths import windows_extended_path
 
 
 def _record(path: Path) -> dict:
@@ -47,11 +46,6 @@ def _addresses(owner: Path, sender: str, operation: str, row: dict):
             or _hash({**scope, "agent_id": row["source_agent_id"]}) != sender
             or _hash([row["source_id"], target]) != rid):
         raise ValueError("peer operation does not match its source and recipient")
-    route = _record(owner / "roundtrips" / (rid + ".json"))
-    if route.get("kind") != "peer" or route.get("channel_id") != "peer" or any(
-        route.get(k) != row.get(k) for k in ("request_id", "source_id", "source_agent_id", "agent_id", "goal_id", "goal_ref")
-    ):
-        raise ValueError("original peer return route is unavailable")
     return owner / "entries" / _hash(target) / (rid + ".json"), owner / "peer-operations" / sender / (operation + ".json")
 
 
@@ -59,13 +53,21 @@ def _import(owner: Path) -> tuple[int, int]:
     from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
 
     count = results = 0
+    verified_routes: set[str] = set()
+    original_recipients: dict[str, dict] = {}
     for path in sorted((owner / "peer-operations").glob("*/*.json")):
         if not BARE_SHA256_PATTERN.fullmatch(path.stem):
             raise ValueError("invalid peer operation filename")
         row = _record(path)
         if "recipient" in row:  # Original conversation transport stays with its existing owner.
+            request_id, recipient = row.get("request_id"), row["recipient"]
+            if isinstance(request_id, str) and isinstance(recipient, dict):
+                original_recipients[request_id] = recipient
             continue
         entry_path, _ = _addresses(owner, path.parent.name, path.stem, row)
+        route_path = owner / "roundtrips" / (row["request_id"] + ".json")
+        if _record(route_path) != peer_mailbox.route_for_request(row):
+            raise ValueError("original peer return route is unavailable")
         entry = _record(entry_path)
         if any(entry.get(k) != row.get(k) for k in ("request_id", "source_id", "source_kind", "source_agent_id", "agent_id", "goal_id", "goal_ref")):
             raise ValueError("receiver entry identity conflict")
@@ -104,9 +106,25 @@ def _import(owner: Path) -> tuple[int, int]:
             result_path.unlink()
         if peer_mailbox.operation(path) != row or peer_mailbox.receiver_entry(entry_path) != entry:
             raise ValueError("peer request import readback failed")
+        verified_routes.add(route_path.name)
         path.unlink()
         count += 1
         results += len(publications)
+    for route_path in (owner / "roundtrips").glob("*.json"):
+        if route_path.name in verified_routes:
+            continue
+        try:
+            route = _record(route_path)
+        except ValueError:
+            # Records with no identifiable local peer kind stay with their existing owners.
+            continue
+        if route.get("kind") != "peer":
+            continue
+        original_recipient = original_recipients.get(route_path.stem)
+        if original_recipient is not None and route.get("recipient") == original_recipient:
+            continue
+        if peer_mailbox.return_route(route_path) != route:
+            raise ValueError("peer return route has no matching sender operation")
     for entry_path in (owner / "entries").glob("*/*.json"):
         entry = _record(entry_path)
         if entry.get("source_kind") == "peer" and "recipient" not in entry and peer_mailbox.receiver_entry(entry_path) is None:
@@ -125,7 +143,7 @@ def _export(owner: Path) -> tuple[int, int]:
     if not database.parent.exists():
         return 0, 0
     count = results = 0
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+    with peer_mailbox._connection(database) as db:
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("SQLite mailbox integrity check failed")
         for sender, key, rid, body in db.execute("SELECT sender_scope, operation, request_id, body FROM requests"):
@@ -138,6 +156,7 @@ def _export(owner: Path) -> tuple[int, int]:
                 raise ValueError("SQLite receiver entry is unavailable")
             _project_peer_entry(entry_path, entry)
             _store(path, row)
+            _store(owner / "roundtrips" / (rid + ".json"), peer_mailbox.route_for_request(row))
             replies = owner / "replies" / rid
             for result_key in peer_mailbox.result_keys(replies):
                 result_path = replies / (result_key + ".json")
@@ -159,9 +178,11 @@ def _export(owner: Path) -> tuple[int, int]:
 def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
     if backend not in {"sqlite", "file"}:
         raise ValueError("unknown mailbox backend")
-    source, output = source.resolve(strict=True), output.absolute()
+    source = windows_extended_path(source).resolve(strict=True)
+    output = windows_extended_path(output.absolute())
     if not source.is_dir() or output.exists() or output.is_symlink() or output.resolve().is_relative_to(source):
         raise ValueError("select a cold source directory and an unused destination outside it")
+    source = windows_extended_path(source)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         stage = Path(temp) / "manager-context"
         shutil.copytree(source, stage, symlinks=True)

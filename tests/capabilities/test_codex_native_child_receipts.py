@@ -122,7 +122,6 @@ def test_feature_off_has_no_observer_and_reports_cannot_attest_reviews(tmp_path:
 def test_complete_host_observes_children_without_reading_legacy_context(tmp_path, monkeypatch, enabled):
     import copy
     from hashlib import sha256
-    import sys
     from loopx.control_plane.quota.turn_envelope import compose_turn_decision
     from loopx.control_plane.turn_driver import codex_cli
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
@@ -156,23 +155,51 @@ def test_complete_host_observes_children_without_reading_legacy_context(tmp_path
     assert request["schema_version"] == "loopx_turn_host_request_v1"
     assert "turn_envelope" not in request
     request["host_attempt"] = 1
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
     _admit(tmp_path)
-    script = tmp_path / "host.py"
-    script.write_text("import json,sys\nfrom pathlib import Path\n"
-        "sys.stdin.read()\n"
-        "print(json.dumps({'type':'thread.started','thread_id':'parent-1'}),flush=True)\n"
-        f"for item in {_turn()['items']!r}:\n"
-        " print(json.dumps({'type':'item.completed','item':item}),flush=True)\n"
-        "Path(sys.argv[1]).write_text(json.dumps({'parent_work':'preserved'}))\n")
-    launched = []
-
-    def command(**kwargs):
-        launched.append(True)
-        return [sys.executable, str(script), str(kwargs["output_path"])]
-
-    monkeypatch.setattr(codex_cli, "_codex_command", command)
+    launch_log = tmp_path / "launches.jsonl"
+    fake_codex = write_python_host_fixture(
+        tmp_path / "fake-codex-native-children",
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+thread_id = "parent-1"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        with Path({str(launch_log)!r}).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({{"method": method}}) + "\\n")
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        for item in {_turn()["items"]!r}:
+            _send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": "turn-1", "item": item}}}})
+        _send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps({{"parent_work": "preserved"}})}}}}}})
+        _send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+""",
+    )
     assert codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
-        codex_bin=sys.executable) == {"parent_work": "preserved"}
+        codex_bin=str(fake_codex)) == {"parent_work": "preserved"}
     activity = load_native_child_activity(tmp_path, goal_id=GOAL, agent_id=AGENT,
         turn_instance_id=TURN, configured_limit=3)
     assert activity["host_attested"] is enabled
@@ -181,6 +208,7 @@ def test_complete_host_observes_children_without_reading_legacy_context(tmp_path
     events = load_rollout_events(rollout_event_log_path(tmp_path, GOAL))
     assert "private child" not in json.dumps(events)
     assert not any(event["event_kind"] == "quota_spend" for event in events)
+    assert len(launch_log.read_text(encoding="utf-8").splitlines()) == 1
 
     # The native adapter does not grant authority. Corrupting the supplied
     # complete source must still stop before another process or receipt.
@@ -188,8 +216,8 @@ def test_complete_host_observes_children_without_reading_legacy_context(tmp_path
     tampered["work_contract"]["reason"] = "different source"
     with pytest.raises(RuntimeError, match="integrity mismatch"):
         codex_cli.run_codex_cli_host(tampered, runtime_root=tmp_path, project=tmp_path,
-            codex_bin=sys.executable)
-    assert launched == [True]
+            codex_bin=str(fake_codex))
+    assert len(launch_log.read_text(encoding="utf-8").splitlines()) == 1
     assert load_rollout_events(rollout_event_log_path(tmp_path, GOAL)) == events
 
     # A historical-context trap cannot be attached to the current producer:
@@ -201,13 +229,12 @@ def test_complete_host_observes_children_without_reading_legacy_context(tmp_path
     ]}}
     with pytest.raises(ValueError, match="without an executor adapter"):
         codex_cli.run_codex_cli_host(mixed, runtime_root=tmp_path, project=tmp_path,
-            codex_bin=sys.executable)
-    assert launched == [True]
+            codex_bin=str(fake_codex))
+    assert len(launch_log.read_text(encoding="utf-8").splitlines()) == 1
     assert load_rollout_events(rollout_event_log_path(tmp_path, GOAL)) == events
 
 
 def test_cli_host_collects_native_items_before_returning_parent_result(tmp_path: Path, monkeypatch):
-    import sys
     from loopx.control_plane.turn_driver import codex_cli
     from tests.test_loopx_turn_codex_cli import _request
 
@@ -219,16 +246,27 @@ def test_cli_host_collects_native_items_before_returning_parent_result(tmp_path:
         "contributions": [{"capability_id": "multi_subagent", "facts": {"max_children": 3}}]})
     request["turn_envelope"]["action"]["selected_todo"]["todo_id"] = "todo_native_1"
 
-    def host(command, **kwargs):
-        kwargs["on_stdout"](json.dumps({"type": "thread.started", "thread_id": "parent-1"}) + "\n")
-        for item in _turn()["items"]:
-            kwargs["on_stdout"](json.dumps({"type": "item.completed", "item": item}) + "\n")
-        Path(command[command.index("--output-last-message") + 1]).write_text(json.dumps({"parent_work": "preserved"}))
-        return {"returncode": 0, "outcome": "exited", "output_complete": True}
+    class _FakeOarClient:
+        def open_session(self, params, **_kwargs):
+            return {"session_key": "sk-native-children", "native_session_id": "parent-1"}
 
-    monkeypatch.setattr(codex_cli, "run_host_process", host)
+        def prompt_stream(self, _params, *, on_event=None, **_kwargs):
+            if on_event is not None:
+                for item in _turn()["items"]:
+                    on_event({"kind": "native_child_item", "item": item})
+            return {
+                "kind": "ended",
+                "outcome": {"kind": "completed"},
+                "native_session_id": "parent-1",
+                "text": json.dumps({"parent_work": "preserved"}),
+                "native_child_items": list(_turn()["items"]),
+            }
+
+        def close_session(self, _session_key):
+            return None
+
     assert codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
-        codex_bin=sys.executable) == {"parent_work": "preserved"}
+        codex_bin="codex", oar_client=_FakeOarClient()) == {"parent_work": "preserved"}
     activity = load_native_child_activity(tmp_path, goal_id=GOAL, agent_id=AGENT,
         turn_instance_id=TURN, configured_limit=3)
     assert activity["host_attested"] is True
@@ -239,32 +277,54 @@ def test_cli_host_collects_native_items_before_returning_parent_result(tmp_path:
 def _real_cli_calls(
     tmp_path, monkeypatch, batches, *, host_attempts=None, reported_resume_thread_id="parent-1",
 ):
-    import sys
     from loopx.control_plane.turn_driver import codex_cli
     from loopx.control_plane.turn_driver.executor import BuiltInHostError
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
     from tests.test_loopx_turn_codex_cli import _request
 
-    script = tmp_path / "host.py"
-    script.write_text("""
-import json, sys
-from pathlib import Path
-sys.stdin.read()
-print(json.dumps({"type": "thread.started", "thread_id": sys.argv[3]}), flush=True)
-for item in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")):
-    print(json.dumps({"type": "item.completed", "item": item}), flush=True)
-Path(sys.argv[2]).write_text(json.dumps({"parent_work": "preserved"}), encoding="utf-8")
-""", encoding="utf-8")
     event_file = tmp_path / "events.json"
-    sessions = []
-
-    def command(**kwargs):
-        sessions.append(kwargs["session_id"])
-        thread_id = reported_resume_thread_id if kwargs["session_id"] else "parent-1"
-        return [sys.executable, str(script), str(event_file), str(kwargs["output_path"]), thread_id]
-
-    # Replace only executable selection; run the real process, stream parser,
-    # session store, receipt admission and durable readback.
-    monkeypatch.setattr(codex_cli, "_codex_command", command)
+    sessions_file = tmp_path / "sessions.jsonl"
+    fake_codex = write_python_host_fixture(
+        tmp_path / "fake-codex-real-cli-calls",
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+thread_id = "parent-1"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        resumed = params.get("threadId")
+        with Path({str(sessions_file)!r}).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(resumed) + "\\n")
+        thread_id = {reported_resume_thread_id!r} if resumed else "parent-1"
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        for item in json.loads(Path({str(event_file)!r}).read_text(encoding="utf-8")):
+            _send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": "turn-1", "item": item}}}})
+        _send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps({{"parent_work": "preserved"}})}}}}}})
+        _send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+""",
+    )
     for attempt, items in enumerate(batches, 1):
         request = _request(session_action="start_new" if attempt == 1 else "resume")
         request["turn_instance_id"] = TURN
@@ -274,12 +334,14 @@ Path(sys.argv[2]).write_text(json.dumps({"parent_work": "preserved"}), encoding=
         request["turn_envelope"]["action"]["selected_todo"]["todo_id"] = "todo_native_1"
         event_file.write_text(json.dumps(items), encoding="utf-8")
         if attempt > 1 and reported_resume_thread_id != "parent-1":
-            with pytest.raises(BuiltInHostError, match="codex_cli_resume_session_identity_changed"):
+            with pytest.raises(BuiltInHostError, match="codex_cli_session_missing") as raised:
                 codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
-                    codex_bin=sys.executable)
+                    codex_bin=str(fake_codex))
+            assert raised.value.failure_kind == "session_missing"
         else:
             assert codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
-                codex_bin=sys.executable) == {"parent_work": "preserved"}
+                codex_bin=str(fake_codex)) == {"parent_work": "preserved"}
+    sessions = [json.loads(line) for line in sessions_file.read_text(encoding="utf-8").splitlines()]
     assert sessions == [None] + ["parent-1"] * (len(batches) - 1)
     return load_native_child_activity(tmp_path, goal_id=GOAL, agent_id=AGENT,
         turn_instance_id=TURN, configured_limit=3)

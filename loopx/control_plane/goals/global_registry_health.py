@@ -1,9 +1,333 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping, Sequence
+import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+
+ATTENTION_OVERRIDE_FIELDS = (
+    "waiting_on",
+    "attention_status",
+    "operator_question",
+    "recommended_action",
+    "next_handoff_condition",
+)
+
+ROUTE_FIELDS = ("source_registry", "repo", "state_file")
+
+
+def _list_items(value: object) -> list[object]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return list(value)
+    return []
+
+
+def _str_items(value: object) -> list[str]:
+    return [str(item) for item in _list_items(value)]
+
+
+def _dict_items(value: object) -> list[dict[str, object]]:
+    return [item for item in _list_items(value) if isinstance(item, dict)]
+
+
+def _equal_except_key(
+    left: Mapping[str, object], right: Mapping[str, object], excluded: str
+) -> bool:
+    return {k: v for k, v in left.items() if k != excluded} == {
+        k: v for k, v in right.items() if k != excluded
+    }
+
+
+def _resolve_source_text(value: object) -> str:
+    text = str(value)
+    try:
+        return str(Path(text).expanduser().resolve())
+    except OSError:
+        return text
+
+
+def _registry_projects(registry: Mapping[str, object], *, source: str) -> list[object]:
+    projects = registry.get("projects")
+    if projects is None:
+        return []
+    if not isinstance(projects, list):
+        raise ValueError(f"{source} projects must be a list")
+    return projects
+
+
+def _goals_by_id(entries: Sequence[object]) -> dict[str, Mapping[str, object]]:
+    return {
+        str(item.get("id")): item
+        for item in entries
+        if isinstance(item, Mapping) and item.get("id")
+    }
+
+
+def sanitize_goal_for_global(
+    goal: Mapping[str, object], *, source_registry: Path, synced_at: str
+) -> dict[str, object]:
+    from ...authority import compact_authority_registry
+
+    copied = dict(copy.deepcopy(goal))
+    authority_sources = copied.pop("authority_sources", [])
+    repo = Path(str(copied.get("repo"))).expanduser() if copied.get("repo") else None
+    authority_registry = compact_authority_registry(copied, project=repo)
+    authority_registry.pop("default_entries", None)
+    copied.pop("authority_registry", None)
+    copied["source_registry"] = str(source_registry.expanduser().resolve())
+    copied["synced_at"] = synced_at
+    copied["authority_source_count"] = (
+        len(authority_sources) if isinstance(authority_sources, list) else 0
+    )
+    copied["authority_registry"] = authority_registry
+    return copied
+
+
+def same_source_registry(
+    existing: Mapping[str, object], incoming: Mapping[str, object]
+) -> bool:
+    existing_source = existing.get("source_registry")
+    incoming_source = incoming.get("source_registry")
+    return bool(existing_source and incoming_source) and (
+        _resolve_source_text(existing_source) == _resolve_source_text(incoming_source)
+    )
+
+
+def _resolved_route_value(goal: Mapping[str, object], field: str) -> str | None:
+    value = goal.get(field)
+    if value is None:
+        return None
+    return _resolve_source_text(value) if field == "source_registry" else str(value)
+
+
+def route_snapshot(goal: Mapping[str, object] | None) -> dict[str, str | None]:
+    if not isinstance(goal, Mapping):
+        return {field: None for field in ROUTE_FIELDS}
+    return {field: _resolved_route_value(goal, field) for field in ROUTE_FIELDS}
+
+
+def route_collision(
+    existing: Mapping[str, object], incoming: Mapping[str, object]
+) -> dict[str, object] | None:
+    existing_route, incoming_route = route_snapshot(existing), route_snapshot(incoming)
+    changed = [
+        field
+        for field in ROUTE_FIELDS
+        if existing_route.get(field)
+        and incoming_route.get(field)
+        and existing_route.get(field) != incoming_route.get(field)
+    ]
+    if not changed:
+        return None
+    return {
+        "goal_id": str(incoming.get("id") or existing.get("id") or ""),
+        "changed_fields": changed,
+        "existing_route": existing_route,
+        "incoming_route": incoming_route,
+    }
+
+
+def collision_message(collision: Mapping[str, object]) -> str:
+    goal_id = collision.get("goal_id") or "<unknown>"
+    fields = ", ".join(_str_items(collision.get("changed_fields")))
+    return (
+        f"global route collision for goal_id {goal_id}: {fields} would change. "
+        "Use the existing source_registry to register agents, choose a new --fork-goal id, "
+        "or rerun with --replace-state to write a global registry backup and replace the route."
+    )
+
+
+def preserve_attention_override(
+    existing: Mapping[str, object], incoming: Mapping[str, object]
+) -> dict[str, object]:
+    merged = {
+        key: value for key, value in incoming.items() if key != "clear_attention_override"
+    }
+    if incoming.get("clear_attention_override") or same_source_registry(existing, incoming):
+        return merged
+
+    preserved = False
+    for field in ATTENTION_OVERRIDE_FIELDS:
+        if merged.get(field) or not existing.get(field):
+            continue
+        merged[field] = existing[field]
+        preserved = True
+    if preserved and existing.get("attention_override_synced_from"):
+        merged["attention_override_synced_from"] = existing.get(
+            "attention_override_synced_from"
+        )
+    return merged
+
+
+def merge_goal_entries(
+    existing: Sequence[object],
+    incoming: Sequence[Mapping[str, object]],
+    *,
+    allow_route_replacement: bool = False,
+    unchanged_siblings: Sequence[Mapping[str, object]] | None = None,
+) -> tuple[list[object], list[str], list[str], list[dict[str, object]]]:
+    merged: list[object] = []
+    seen_incoming = {str(goal.get("id")) for goal in incoming if goal.get("id")}
+    sibling_by_id = _goals_by_id(unchanged_siblings or ())
+    existing_by_id = _goals_by_id(existing)
+    actions: list[str] = []
+    synced_ids: list[str] = []
+    collisions: list[dict[str, object]] = []
+    resolved_incoming: dict[str, dict[str, object]] = {}
+    added_goals: list[dict[str, object]] = []
+    incoming_changed = False
+
+    for goal in incoming:
+        goal_id = str(goal.get("id") or "")
+        if not goal_id:
+            continue
+        existing_goal = existing_by_id.get(goal_id)
+        action = "updated" if existing_goal else "added"
+        if existing_goal:
+            collision = route_collision(existing_goal, goal)
+            if collision:
+                collisions.append(collision)
+                if not allow_route_replacement:
+                    raise ValueError(collision_message(collision))
+                action = "replaced-route"
+            merged_goal = preserve_attention_override(existing_goal, goal)
+            if "synced_at" in existing_goal and _equal_except_key(
+                existing_goal, merged_goal, "synced_at"
+            ):
+                merged_goal["synced_at"] = existing_goal["synced_at"]
+            else:
+                incoming_changed = True
+            resolved_incoming[goal_id] = merged_goal
+        else:
+            incoming_changed = True
+            added_goals.append(goal if isinstance(goal, dict) else dict(goal))
+        actions.append(f"{goal_id}:{action}")
+        synced_ids.append(goal_id)
+
+    for item in existing:
+        if isinstance(item, dict):
+            goal_id = str(item.get("id") or "")
+            if str(item.get("id")) in seen_incoming:
+                if goal_id in resolved_incoming:
+                    merged.append(resolved_incoming.pop(goal_id))
+                continue
+            sibling = sibling_by_id.get(goal_id)
+            if (
+                sibling is not None
+                and (incoming_changed or not item.get("synced_at"))
+                and same_source_registry(item, sibling)
+                and preserve_attention_override({}, {**item, "synced_at": ""})
+                == preserve_attention_override(item, {**sibling, "synced_at": ""})
+            ):
+                item = {**item, "synced_at": sibling["synced_at"]}
+        merged.append(item)
+
+    merged.extend(added_goals)
+    return merged, actions, synced_ids, collisions
+
+
+def merge_project_entries(
+    existing: Sequence[object],
+    incoming: Sequence[Mapping[str, object]],
+) -> list[object]:
+    incoming_by_id = _project_entries_by_id(incoming, source="source registry")
+    existing_by_id = _project_entries_by_id(existing, source="global registry")
+    for project_id, project in incoming_by_id.items():
+        existing_project = existing_by_id.get(project_id)
+        if existing_project is not None and existing_project != project:
+            raise ValueError(
+                f"global ProjectRecord conflicts with source registry: {project_id}"
+            )
+    merged: list[object] = []
+    seen_existing: set[str] = set()
+    for item in existing:
+        if isinstance(item, dict):
+            project_id = str(item.get("project_id") or "")
+            if project_id in incoming_by_id:
+                merged.append(incoming_by_id[project_id])
+                seen_existing.add(project_id)
+                continue
+        merged.append(item)
+    merged.extend(
+        project
+        for project_id, project in incoming_by_id.items()
+        if project_id not in seen_existing
+    )
+    return merged
+
+
+def _project_entries_by_id(
+    entries: Sequence[object], *, source: str
+) -> dict[str, dict[str, object]]:
+    from ..projects.contract import validate_project_record_bindings
+
+    projects: dict[str, dict[str, object]] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError(f"{source} projects entries must be JSON objects")
+        project_id = str(item.get("project_id") or "").strip()
+        if not project_id:
+            raise ValueError(f"{source} ProjectRecord is missing project_id")
+        if project_id in projects:
+            raise ValueError(f"{source} has duplicate project_id: {project_id}")
+        validate_project_record_bindings(item, source=source)
+        projects[project_id] = item
+    return projects
+
+
+def render_global_goal_retirement_markdown(payload: Mapping[str, object]) -> str:
+    lines = [
+        "# LoopX Global Goal Retirement",
+        "",
+        *[
+            f"- {key}: `{payload.get(key)}`"
+            for key in ("ok", "dry_run", "global_registry", "wrote", "backup_path")
+        ],
+    ]
+    if payload.get("error"):
+        lines.append(f"- error: {payload.get('error')}")
+        return "\n".join(lines)
+    if planned := _str_items(payload.get("planned_retired_goal_ids")):
+        lines.extend(["", "## Explicit Goals", *(f"- `{goal_id}`" for goal_id in planned)])
+    return "\n".join(lines)
+
+
+def render_global_sync_markdown(payload: Mapping[str, object]) -> str:
+    lines = [
+        "# LoopX Global Registry Sync",
+        "",
+        *[
+            f"- {key}: `{payload.get(key)}`"
+            for key in (
+                "ok", "dry_run", "skipped", "registry", "global_registry",
+                "runtime_root", "source_goal_count", "global_goal_count",
+            )
+        ],
+    ]
+    if payload.get("error"):
+        lines.append(f"- error: {payload.get('error')}")
+        if payload.get("write_denied"):
+            lines.extend(
+                f"- {key}: `{payload.get(key)}`"
+                for key in ("error_kind", "fallback_registry", "project_registry_usable")
+            )
+            if payload.get("recommended_action"):
+                lines.append(f"- recommended_action: {payload.get('recommended_action')}")
+        return "\n".join(lines)
+    if payload.get("reason"):
+        lines.append(f"- reason: {payload.get('reason')}")
+    if payload.get("backup_path"):
+        lines.append(f"- backup_path: `{payload.get('backup_path')}`")
+    if collisions := _dict_items(payload.get("route_collisions")):
+        lines.extend(["", "## Route Replacements", *(f"- {collision_message(c)}" for c in collisions)])
+    if synced := _str_items(payload.get("synced_goal_ids")):
+        lines.extend(["", "## Synced Goals", *(f"- `{goal_id}`" for goal_id in synced)])
+    if actions := _str_items(payload.get("actions")):
+        lines.extend(["", "## Actions", *(f"- {action}" for action in actions)])
+    return "\n".join(lines)
 
 
 def global_registry_finding(
@@ -58,11 +382,6 @@ def _multi_goal_source_entry_unchanged(
     if source_goal.get("source_registry"):
         return False
     try:
-        from ...global_registry import (
-            preserve_attention_override,
-            sanitize_goal_for_global,
-        )
-
         resolved_source = source_path.expanduser().resolve()
         expected = preserve_attention_override(
             {},

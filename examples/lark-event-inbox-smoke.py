@@ -306,9 +306,31 @@ def main() -> None:
                             "items": [
                                 {
                                     "message_id": "om_reply_1",
+                                    "chat_id": "oc_project_review",
                                     "content": "已记录并修正。",
                                 }
                             ]
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "stderr": "",
+                }
+            if args[3:5] == ["api", "GET"] and args[5].startswith("/open-apis/im/v1/messages/"):
+                reply_id = args[5].rsplit("/", 1)[-1]
+                return {
+                    "returncode": 0,
+                    "stdout": json.dumps(
+                        {
+                            "data": {
+                                "items": [
+                                    {
+                                        "message_id": reply_id,
+                                        "chat_id": "oc_project_review",
+                                        "root_id": "om_review_2",
+                                        "parent_id": "om_review_2",
+                                    }
+                                ]
+                            }
                         },
                         ensure_ascii=False,
                     ),
@@ -382,6 +404,7 @@ def main() -> None:
                                 "items": [
                                     {
                                         "message_id": "om_reply_mention",
+                                        "chat_id": "oc_project_review",
                                         "body": {
                                             "content": json.dumps(
                                                 {"text": "@_user_1 已记录并修正。"},
@@ -402,6 +425,8 @@ def main() -> None:
                         ),
                         "stderr": "",
                     }
+                if args[3:5] == ["api", "GET"] and args[5].startswith("/open-apis/im/v1/messages/"):
+                    return successful_runner(args)
                 raise AssertionError(args)
 
             return run

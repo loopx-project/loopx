@@ -138,7 +138,17 @@ with patch.object(turn_envelope, '_turn_envelope_result', fail):
         first_review = None
         staged = entry in {"original", "copied", "staged", "numeric"}
         if staged:
-            first_review = next(row["value"] for row in json.loads(response["content"])["selections"]
+            staged_bytes = bytearray(response["content"].encode())
+            staged_page = response
+            while not staged_page["eof"]:
+                next_argv = shlex.split(staged_page["next_command"])
+                next_output = run_cli("loopx.entrypoint", fixture["project"], *next_argv[next_argv.index("quota"):])
+                assert next_output.returncode == 0, next_output.stdout + next_output.stderr
+                staged_page = json.loads(next_output.stdout)
+                assert staged_page["ok"] and staged_page["offset"] == len(staged_bytes)
+                staged_bytes.extend(staged_page["content"].encode())
+            assert len(staged_bytes) == staged_page["total_bytes"]
+            first_review = next(row["value"] for row in json.loads(staged_bytes)["selections"]
                                 if row["pointer"] == "/replan_action_packet/review")
         navigation = response.get("navigation", response)
         command, observed = navigation["recovery"]["command"], bytearray()

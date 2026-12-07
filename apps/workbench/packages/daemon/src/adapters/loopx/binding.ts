@@ -103,7 +103,7 @@ export function isBinding(value: unknown): value is LoopxBinding {
 }
 
 /**
- * The LoopX agent a loochat agent stands for, by adapter kind: the endpoints in the core's chat
+ * The LoopX agent a workbench agent stands for, by adapter kind: the endpoints in the core's chat
  * catalog. The hub runs the conversation itself (open_session=false), so the core only needs the
  * endpoint registered, not live. Anything else cannot start a Goal conversation.
  */

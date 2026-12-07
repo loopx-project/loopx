@@ -489,7 +489,7 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
         runtime_root=workspace.parent / "runtime")
     assert code == 0, {key: packet.get(key) for key in ("error", "error_code", "error_detail", "reason", "reason_code")}
     first_read = shlex.split(packet["first_read_command"])
-    assert int(first_read[first_read.index("--max-page-output-bytes") + 1]) == 12000
+    assert int(first_read[first_read.index("--max-page-output-bytes") + 1]) == 10000
     bulk_read = shlex.split(packet["recovery"]["command"])
     assert int(bulk_read[bulk_read.index("--max-page-output-bytes") + 1]) == 64000
     recovery = context._state(lifecycle)["recovery"]

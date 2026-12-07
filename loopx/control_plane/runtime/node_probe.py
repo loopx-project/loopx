@@ -6,6 +6,7 @@ version probe as an unsupported version.
 """
 from __future__ import annotations
 
+import os
 import platform
 import re
 import shutil
@@ -14,8 +15,14 @@ import sys
 from dataclasses import dataclass
 from enum import StrEnum
 
-MINIMUM_NODE_VERSION = (22, 22, 3)
+MINIMUM_NODE_VERSION = (24, 21, 0)
 MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in MINIMUM_NODE_VERSION)
+# Compatibility aliases kept for callers referencing the legacy split names;
+# LoopX enforces one unified Node 24 baseline across Effect, OAR, Workbench, and Desktop.
+EFFECT_MIN_NODE = MINIMUM_NODE_VERSION
+EFFECT_MIN_NODE_TEXT = MINIMUM_NODE_VERSION_TEXT
+OAR_MIN_NODE = MINIMUM_NODE_VERSION
+OAR_MIN_NODE_TEXT = MINIMUM_NODE_VERSION_TEXT
 STARTUP_READY_TIMEOUT_SECONDS = 15.0
 _LINUX_X86_MACHINES = frozenset({"x86_64", "amd64"})
 _LINUX_X86_TYPESCRIPT_V8_FLAGS = (
@@ -28,7 +35,32 @@ HOST_PERMISSION_RECOMMENDATION = (
     "local runtime access; do not enable optional capabilities, replace "
     "authority or spend until the guard succeeds"
 )
-_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(.*?))?(?:\+.*)?$")
+_VERSION_RE = re.compile(
+    r"^v?([0-9]{1,15})\.([0-9]{1,15})\.([0-9]{1,15})"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$",
+    re.ASCII,
+)
+
+
+def _parse_node_version(version_text: str) -> tuple[tuple[int, int, int], str | None] | None:
+    match = _VERSION_RE.fullmatch(version_text.strip(" \t\r\n"))
+    if match is None:
+        return None
+    version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    return version, match.group(4)
+
+
+def _meets_minimum_version(version: tuple[int, int, int], prerelease: str | None) -> bool:
+    return version > MINIMUM_NODE_VERSION or (
+        version == MINIMUM_NODE_VERSION and prerelease is None
+    )
+
+
+def is_supported_node_version(version_text: str) -> bool:
+    """Return whether a version string satisfies ``MINIMUM_NODE_VERSION`` under SemVer precedence."""
+    parsed = _parse_node_version(version_text)
+    return parsed is not None and _meets_minimum_version(*parsed)
 
 
 class NodeProbeOutcome(StrEnum):
@@ -46,7 +78,11 @@ class NodeProbeOutcome(StrEnum):
 
 _FAILURES = {
     NodeProbeOutcome.MISSING: (
-        "node_unavailable", f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH",
+        "node_unavailable",
+        (
+            f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH "
+            "or in the current Python environment's scripts directory"
+        ),
     ),
     NodeProbeOutcome.UNSUPPORTED: (
         "node_unavailable", f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer",
@@ -69,10 +105,10 @@ _FAILURES = {
 }
 _REMEDIATION = {
     "node_unavailable": f"Install or activate Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH, then run `loopx doctor --deep`.",
-    "node_probe_timeout": "Check host load and the Node.js launcher on PATH, then rerun `loopx doctor --deep`. A timed-out probe does not establish version incompatibility.",
-    "node_probe_launch_failed": "Repair the Node.js launcher on PATH, then rerun `loopx doctor --deep`.",
-    "node_probe_exit_failed": "Repair the Node.js launcher on PATH, then rerun `loopx doctor --deep`.",
-    "node_probe_invalid_version": "Verify that the Node.js launcher on PATH returns a valid version, then rerun `loopx doctor --deep`.",
+    "node_probe_timeout": "Check host load and the selected Node.js launcher, then rerun `loopx doctor --deep`. A timed-out probe does not establish version incompatibility.",
+    "node_probe_launch_failed": "Repair the Node.js launcher, then rerun `loopx doctor --deep`.",
+    "node_probe_exit_failed": "Repair the Node.js launcher, then rerun `loopx doctor --deep`.",
+    "node_probe_invalid_version": "Verify that the selected Node.js launcher returns a valid version, then rerun `loopx doctor --deep`.",
     "runtime_host_permission_denied": HOST_PERMISSION_RECOMMENDATION,
 }
 
@@ -111,13 +147,30 @@ class NodeProbe:
         return node_probe_remediation(self.diagnostic_code or "")
 
 
+def resolve_node_executable() -> str | None:
+    """Find Node on PATH or among scripts installed for this Python interpreter."""
+    executable = shutil.which("node")
+    if executable is not None:
+        return executable
+
+    # Exported tool commands can use a private interpreter without putting
+    # that interpreter's other installed scripts on the caller's PATH.
+    from sysconfig import get_path
+
+    name = "node.exe" if sys.platform == "win32" else "node"
+    executable = os.path.join(get_path("scripts"), name)
+    if os.path.isfile(executable) and os.access(executable, os.X_OK):
+        return executable
+    return None
+
+
 def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
     # Pure callers import this module cold; the process transport stays
     # unselected until a probe actually launches a child (see
     # tests/test_process_runtime_loading.py).
     from ...extensions.process_runtime import no_console_creationflags
 
-    executable = shutil.which("node")
+    executable = resolve_node_executable()
     if executable is None:
         return NodeProbe(NodeProbeOutcome.MISSING)
     try:
@@ -136,19 +189,24 @@ def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
         return NodeProbe(NodeProbeOutcome.LAUNCH_FAILED, executable)
     if completed.returncode != 0:
         return NodeProbe(NodeProbeOutcome.EXIT_FAILED, executable)
-    match = _VERSION_RE.fullmatch(completed.stdout.strip())
-    if match is None:
+    parsed = _parse_node_version(completed.stdout)
+    if parsed is None:
         return NodeProbe(NodeProbeOutcome.INVALID_VERSION, executable)
-    version = tuple(int(part) for part in match.groups()[:3])
-    prerelease = match.group(4)
-    below_minimum = version < MINIMUM_NODE_VERSION or (
-        version == MINIMUM_NODE_VERSION and prerelease is not None
+    version, prerelease = parsed
+    outcome = (
+        NodeProbeOutcome.READY
+        if _meets_minimum_version(version, prerelease)
+        else NodeProbeOutcome.UNSUPPORTED
     )
-    outcome = NodeProbeOutcome.UNSUPPORTED if below_minimum else NodeProbeOutcome.READY
     version_text = ".".join(str(part) for part in version)
     if prerelease is not None:
         version_text += f"-{prerelease}"
     return NodeProbe(outcome, executable, version_text)
+
+
+def probe_oar_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
+    """Compatibility alias for ``probe_node`` on the unified Node 24 floor."""
+    return probe_node(timeout=timeout)
 
 
 def node_typescript_flags(

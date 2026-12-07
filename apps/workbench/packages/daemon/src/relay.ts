@@ -43,7 +43,7 @@ interface Task {
   /** Called with the machine's result request. */
   result?: (req: IncomingMessage, res: ServerResponse) => void;
   /** Called with the machine's tunnel once it is upgraded. */
-  tunnel?: (socket: Duplex, head: Buffer) => void;
+  tunnel?: (socket: Duplex, head: Buffer, protocol: string) => void;
   fail: (err: HttpError) => void;
 }
 
@@ -55,6 +55,8 @@ const ANSWER_TIMEOUT_MS = 60_000;
 const PING_MS = 20_000;
 /** Headers that belong to one connection, not to the request. */
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
+
+const RELAY_UPGRADES = new Set(['loopx-relay', 'loochat-relay']);
 
 export function relayForwardable(headers: IncomingHttpHeaders | Record<string, string | string[] | undefined>, drop: string[] = []): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
@@ -175,12 +177,12 @@ export class RelayLink {
   }
 
   /** The machine's tunnel for an upgrade task has been upgraded. */
-  tunnel(id: string, socket: Duplex, head: Buffer): boolean {
+  tunnel(id: string, socket: Duplex, head: Buffer, protocol = 'loopx-relay'): boolean {
     const task = this.tasks.get(id);
     if (!task?.claimed || !task.tunnel) return false;
     clearTimeout(task.timer);
     this.tasks.delete(id);
-    task.tunnel(socket, head);
+    task.tunnel(socket, head, protocol);
     return true;
   }
 
@@ -256,8 +258,8 @@ export class RelayLink {
     const id = randomUUID();
     this.enqueue({
       spec: { id, kind: 'upgrade', method: req.method ?? 'GET', path, headers },
-      tunnel: (machine, machineHead) => {
-        machine.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: loochat-relay\r\n\r\n');
+      tunnel: (machine, machineHead, protocol) => {
+        machine.write(`HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ${protocol}\r\n\r\n`);
         if (head.length) machine.write(head);
         if (machineHead.length) socket.write(machineHead);
         machine.pipe(socket);
@@ -369,7 +371,8 @@ export class RelayServer {
       return true;
     }
     const m = /^\/api\/relay\/tasks\/([0-9a-f-]{36})\/tunnel$/.exec(path);
-    if (!m || String(req.headers.upgrade).toLowerCase() !== 'loochat-relay' || !link.tunnel(m[1], socket, head)) {
+    const upgrade = String(req.headers.upgrade).toLowerCase();
+    if (!m || !RELAY_UPGRADES.has(upgrade) || !link.tunnel(m[1], socket, head, upgrade)) {
       socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     }
     return true;

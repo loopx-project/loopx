@@ -3,6 +3,9 @@
 import json
 from pathlib import Path
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from legacy_dashboard_paths import legacy_dashboard_dir
 import signal
 import subprocess
 import tempfile
@@ -169,8 +172,8 @@ with (
                     # protocol and carrier messages are synthetic. Keep one
                     # non-BMP prefix to exercise character-based detail offsets.
                     reference = (
-                        Path(__file__).resolve().parents[2]
-                        / "apps/presentation/dashboard/src/data/fixtures"
+                        legacy_dashboard_dir(Path(__file__).resolve().parents[2])
+                        / "src/data/fixtures"
                         / "edgebench-grid-context-on-20261103-history.json"
                     )
                     records = [

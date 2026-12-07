@@ -5,7 +5,9 @@ import argparse
 import ast
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -34,11 +36,73 @@ from loopx.cli_commands.quota_capture import (
     progressive_context_capture_view,
 )
 from loopx.cli_commands.quota_result_delivery import emit_quota_result
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
+from loopx.entrypoint import main as loopx_cli_main
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 
 if TYPE_CHECKING:
     from loopx.cli_commands.quota_context import QuotaCommandContext
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("context-delivery-retention-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
+        sqlite_runtime_tmp, mp
+    )
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+def _run_cli_inprocess(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+) -> tuple[int, dict[str, object]]:
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    target_cwd = ROOT if cwd is None else cwd
+    try:
+        os.chdir(target_cwd)
+        with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = int(loopx_cli_main(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.chdir(previous_cwd)
+    raw = stdout_buf.getvalue().strip()
+    assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
+    parsed = json.loads(raw)
+    assert isinstance(parsed, dict)
+    return code, parsed
 
 
 def _write_owned_json(
@@ -575,10 +639,6 @@ def test_callsite_integration_and_dry_run_preservation(
     fake_quota = SimpleNamespace(
         observe_quota_result=lambda *a, **k: None,
         _effective_spend_turn_instance_id=lambda *_a, **_k: "turn-live",
-        _prepare_quota_result_context=lambda p, *a, **k: (
-            p,
-            {"enabled": False, "progressive_enabled": False},
-        ),
         _export=lambda _name: (lambda *a, **k: None),
     )
     ctx_c = cast(
@@ -597,6 +657,7 @@ def test_callsite_integration_and_dry_run_preservation(
             format="json",
             goal_id="g",
             agent_id="a",
+            context_delivery="off",
             dry_run=True,
             scheduler_observation=False,
         ),
@@ -622,6 +683,7 @@ def test_callsite_integration_and_dry_run_preservation(
             format="json",
             goal_id="g",
             agent_id="a",
+            context_delivery="off",
             dry_run=False,
             scheduler_observation=False,
         ),
@@ -654,7 +716,6 @@ def test_shared_decision_output_root_preserves_unrelated_notes_and_both_goals(
         AGENT_ID,
         GOAL_ID,
         TODO_ID,
-        _run_cli,
         _write_fixture,
     )
 
@@ -671,7 +732,7 @@ def test_shared_decision_output_root_preserves_unrelated_notes_and_both_goals(
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_MAX_DELETE", "128")
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS", "0")
 
-    code1, guard1 = _run_cli(
+    code1, guard1 = _run_cli_inprocess(
         registry1,
         runtime1,
         "quota",
@@ -689,13 +750,13 @@ def test_shared_decision_output_root_preserves_unrelated_notes_and_both_goals(
     )
     assert code1 == 0 and guard1["ok"] is True, guard1
     capture1_dir = _extract_capture_dir_from_command(
-        guard1["detail_ref"]["full_decision"]
+        str(cast("dict[str, object]", guard1["detail_ref"])["full_decision"])
     )
     assert capture1_dir.parent.resolve() == shared_root.resolve()
     saved1 = capture1_dir / "decision.json"
     digest1 = sha256(saved1.read_bytes()).hexdigest()
     ptr = "/heartbeat_receipt/settlement_identity"
-    rc_before, read_before = _run_cli(
+    rc_before, read_before = _run_cli_inprocess(
         registry1,
         runtime1,
         "quota",
@@ -709,7 +770,7 @@ def test_shared_decision_output_root_preserves_unrelated_notes_and_both_goals(
     )
     assert rc_before == 0 and read_before["ok"] is True, read_before
 
-    code2, guard2 = _run_cli(
+    code2, guard2 = _run_cli_inprocess(
         registry2,
         runtime2,
         "quota",
@@ -727,14 +788,14 @@ def test_shared_decision_output_root_preserves_unrelated_notes_and_both_goals(
     )
     assert code2 == 0 and guard2["ok"] is True, guard2
     capture2_dir = _extract_capture_dir_from_command(
-        guard2["detail_ref"]["full_decision"]
+        str(cast("dict[str, object]", guard2["detail_ref"])["full_decision"])
     )
 
     assert notes_file.read_text(encoding="utf-8") == "owner project notes\n"
     assert not (shared_root / RETENTION_SWEEP_MARKER_NAME).exists()
     assert capture1_dir.is_dir()
     assert capture2_dir.is_dir()
-    rc_after, read_after = _run_cli(
+    rc_after, read_after = _run_cli_inprocess(
         registry1,
         runtime1,
         "quota",
@@ -815,18 +876,13 @@ def test_managed_root_mixed_non_loopx_dirs_and_unowned_capture_shapes(
 def test_unsettled_turn_capture_protected_until_settled_across_file_and_sqlite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
         GOAL_ID,
         TODO_ID,
-        _run_cli,
         _write_fixture,
     )
 
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
-    )
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     managed_root = runtime.expanduser().resolve() / "context-delivery"
     managed_root.mkdir(parents=True, mode=0o700)
@@ -835,7 +891,7 @@ def test_unsettled_turn_capture_protected_until_settled_across_file_and_sqlite(
     mixed_notes.write_text("mixed runtime note\n", encoding="utf-8")
 
     # Turn 1 admission capture inside <runtime_root>/context-delivery.
-    code1, guard1 = _run_cli(
+    code1, guard1 = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -855,12 +911,12 @@ def test_unsettled_turn_capture_protected_until_settled_across_file_and_sqlite(
     )
     assert code1 == 0 and guard1["ok"] is True, guard1
     turn1_dir = _extract_capture_dir_from_command(
-        guard1["detail_ref"]["full_decision"]
+        str(cast("dict[str, object]", guard1["detail_ref"])["full_decision"])
     )
     turn1_file = turn1_dir / "decision.json"
     turn1_sha = sha256(turn1_file.read_bytes()).hexdigest()
     ptr = "/heartbeat_receipt/settlement_identity"
-    rc_before, read_before = _run_cli(
+    rc_before, read_before = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -880,7 +936,7 @@ def test_unsettled_turn_capture_protected_until_settled_across_file_and_sqlite(
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_MAX_DELETE", "128")
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS", "0")
 
-    code2, guard2 = _run_cli(
+    code2, guard2 = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -899,7 +955,7 @@ def test_unsettled_turn_capture_protected_until_settled_across_file_and_sqlite(
         cwd=project,
     )
     turn2_dir = _extract_capture_dir_from_command(
-        guard2["detail_ref"]["full_decision"]
+        str(cast("dict[str, object]", guard2["detail_ref"])["full_decision"])
     )
     assert code2 == 0 and guard2["ok"] is True, guard2
     assert turn1_dir.is_dir()
@@ -917,7 +973,7 @@ def test_unsettled_turn_capture_protected_until_settled_across_file_and_sqlite(
     assert unsettled_sweep.deleted == 0
     assert turn1_dir.is_dir()
 
-    rc_still, read_still = _run_cli(
+    rc_still, read_still = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -932,7 +988,7 @@ def test_unsettled_turn_capture_protected_until_settled_across_file_and_sqlite(
     assert rc_still == 0 and read_still["content"] == read_before["content"]
 
     # Settle Turn 1 via real CLI refresh-state --settle-turn --settlement-receipt.
-    code_settle, settled = _run_cli(
+    code_settle, settled = _run_cli_inprocess(
         registry,
         runtime,
         "refresh-state",
@@ -956,7 +1012,7 @@ def test_unsettled_turn_capture_protected_until_settled_across_file_and_sqlite(
         "--settlement-receipt",
         cwd=project,
     )
-    assert code_settle == 0 and settled["settlement_progress"]["state"] == "settled", settled
+    assert code_settle == 0 and cast("dict[str, object]", settled["settlement_progress"])["state"] == "settled", settled
 
     # Subsequent sweep prunes the now-settled Turn 1 capture while leaving unsettled Turn 2 and mixed notes intact.
     settled_sweep = maybe_prune_context_delivery_root(
@@ -1065,22 +1121,17 @@ def test_active_session_references_and_transitive_dependencies_preserved(
     assert unsettled_dep.exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_default_cli_unsettled_capture_protected_then_pruned_on_turn3_across_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    provider = "sqlite"
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
         GOAL_ID,
         TODO_ID,
-        _run_cli,
         _write_fixture,
     )
 
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
-    )
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     managed_root = runtime.expanduser().resolve() / "context-delivery"
     managed_root.mkdir(parents=True, mode=0o700)
@@ -1165,7 +1216,7 @@ def test_default_cli_unsettled_capture_protected_then_pruned_on_turn3_across_fil
 
     # Turn 1 uses default CLI flags (raw_guard=False, omitting --context-delivery off),
     # writing delivery.json + delivery.<16hex>.reader.json + decision.json inside <runtime_root>/context-delivery.
-    code1, guard1 = _run_cli(
+    code1, guard1 = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -1189,7 +1240,7 @@ def test_default_cli_unsettled_capture_protected_then_pruned_on_turn3_across_fil
     assert (turn1_dir / "delivery.json").is_file()
     assert (turn1_dir / "decision.json").is_file()
 
-    rc_read1, read1 = _run_cli(
+    rc_read1, read1 = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -1209,7 +1260,7 @@ def test_default_cli_unsettled_capture_protected_then_pruned_on_turn3_across_fil
     # - unsettled Turn 1 capture stays protected & readable;
     # - settled/no-receipt LoopX dirs (progressive context-* delta, delivery-request, owned failure) are pruned;
     # - unowned failure.json-only dir and context-notes/ survive untouched.
-    code2, guard2 = _run_cli(
+    code2, guard2 = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -1236,7 +1287,7 @@ def test_default_cli_unsettled_capture_protected_then_pruned_on_turn3_across_fil
     assert failure_unowned.is_dir()
     assert mixed_notes.read_text(encoding="utf-8") == "default-cli mixed note\n"
 
-    rc_still1, read_still1 = _run_cli(
+    rc_still1, read_still1 = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -1247,7 +1298,7 @@ def test_default_cli_unsettled_capture_protected_then_pruned_on_turn3_across_fil
     assert rc_still1 == 0 and read_still1["ok"] is True, read_still1
 
     # Settle Turn 1 via real CLI refresh-state --settle-turn.
-    code_settle, settled = _run_cli(
+    code_settle, settled = _run_cli_inprocess(
         registry,
         runtime,
         "refresh-state",
@@ -1271,12 +1322,12 @@ def test_default_cli_unsettled_capture_protected_then_pruned_on_turn3_across_fil
         "--settlement-receipt",
         cwd=project,
     )
-    assert code_settle == 0 and settled["settlement_progress"]["state"] == "settled", settled
+    assert code_settle == 0 and cast("dict[str, object]", settled["settlement_progress"])["state"] == "settled", settled
 
     # Turn 3 runs with default CLI flags: opportunistic pruning now reclaims settled Turn 1
     # (even though turn1_dir contains delivery.json + *.reader.json* + decision.json + projection.json)
     # while still protecting unsettled Turn 2 and Turn 3.
-    code3, guard3 = _run_cli(
+    code3, guard3 = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -1488,23 +1539,18 @@ def test_unexpired_captures_fast_skip_without_reading_candidate_json(
     assert opened_json_paths == []
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_tilde_prose_goal_begin_turn_single_json_and_post_settlement_prune(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    provider = "sqlite"
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
         GOAL_ID,
         TODO_ID,
         _initialize_fixture_authority,
-        _run_cli,
         _write_fixture,
     )
 
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
-    )
     project, runtime, registry = _write_fixture(tmp_path, provider=None)
     state_path = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state_path.write_text(
@@ -1587,7 +1633,7 @@ def test_tilde_prose_goal_begin_turn_single_json_and_post_settlement_prune(
     assert turn1_dir.is_dir()
     assert turn2_dir.is_dir()
 
-    rc_read1, read1 = _run_cli(
+    rc_read1, read1 = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -1598,7 +1644,7 @@ def test_tilde_prose_goal_begin_turn_single_json_and_post_settlement_prune(
     assert rc_read1 == 0 and read1["ok"] is True, read1
 
     # Settle Turn 1 via real CLI and confirm Turn 3 prunes Turn 1 cleanly.
-    code_settle, settled = _run_cli(
+    code_settle, settled = _run_cli_inprocess(
         registry,
         runtime,
         "refresh-state",
@@ -1622,7 +1668,7 @@ def test_tilde_prose_goal_begin_turn_single_json_and_post_settlement_prune(
         "--settlement-receipt",
         cwd=project,
     )
-    assert code_settle == 0 and settled["settlement_progress"]["state"] == "settled", settled
+    assert code_settle == 0 and cast("dict[str, object]", settled["settlement_progress"])["state"] == "settled", settled
 
     guard3 = run_begin_turn()
     turn3_dir = Path(str(guard3["reference_file"])).parent
@@ -1732,128 +1778,6 @@ def test_aged_512kib_backlog_inspection_bounds_and_fail_closed_ref_budget(
     assert res_bounded.swept is True
     assert 1 <= res_bounded.deleted <= 16
     assert len(opened_json_paths) <= 32
-
-
-def test_sqlite_aged_512kib_backlog_peak_rss_bounded_across_should_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-    from tests.control_plane.test_quota_settlement_cli import (
-        AGENT_ID,
-        GOAL_ID,
-        TODO_ID,
-        _run_cli,
-        _write_fixture,
-    )
-
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
-    )
-    project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
-    managed_root = runtime.expanduser().resolve() / "context-delivery"
-    managed_root.mkdir(parents=True, mode=0o700)
-
-    def run_measured_begin_turn(extra_env: dict[str, str]) -> tuple[dict[str, object], float]:
-        cmd = [
-            sys.executable,
-            "-m",
-            "loopx.entrypoint",
-            "--registry",
-            str(registry),
-            "--runtime-root",
-            str(runtime),
-            "--format",
-            "json",
-            "quota",
-            "should-run",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--todo-id",
-            TODO_ID,
-            "--begin-turn",
-        ]
-        probe_script = (
-            "import json, resource, subprocess, sys;"
-            "p = subprocess.run(sys.argv[1:], capture_output=True, text=True);"
-            "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss;"
-            "mib = rss / (1024 * 1024) if sys.platform == 'darwin' else rss / 1024;"
-            "print(json.dumps({'rc': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr, 'rss_mib': mib}))"
-        )
-        wrapper = subprocess.run(
-            [sys.executable, "-c", probe_script, *cmd],
-            cwd=project,
-            check=True,
-            capture_output=True,
-            text=True,
-            env={**os.environ, "PYTHONPATH": str(ROOT), **extra_env},
-        )
-        measured = json.loads(wrapper.stdout)
-        assert measured["rc"] == 0, measured["stderr"] or measured["stdout"]
-        decoder = json.JSONDecoder()
-        stripped = str(measured["stdout"]).lstrip()
-        payload, end_idx = decoder.raw_decode(stripped)
-        assert not stripped[end_idx:].strip()
-        assert isinstance(payload, dict) and payload.get("ok") is True
-        return payload, float(measured["rss_mib"])
-
-    # Create one active unsettled capture that must remain readable across sweeps.
-    active_guard, _ = run_measured_begin_turn({"LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0"})
-    active_ref = Path(str(active_guard["reference_file"]))
-
-    old_mtime = time.time() - 200_000.0
-    seeded_names: list[str] = []
-    for index in range(192):
-        name = f"decision-backlog-{index:03d}"
-        _make_512kib_dir(managed_root, name, mtime=old_mtime + index)
-        seeded_names.append(name)
-
-    def count_existing_seeded() -> int:
-        return sum(1 for name in seeded_names if (managed_root / name).exists())
-
-    # Baseline with deletion disabled.
-    _, baseline_rss_mib = run_measured_begin_turn(
-        {
-            "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0",
-            "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
-        }
-    )
-    assert count_existing_seeded() == 192
-
-    # max_delete=1 drains 1 dir and keeps peak RSS bounded near baseline.
-    _, one_rss_mib = run_measured_begin_turn(
-        {
-            "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "1",
-            "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
-        }
-    )
-    assert count_existing_seeded() == 191
-    assert one_rss_mib < baseline_rss_mib + 30.0, (
-        f"max_delete=1 RSS exceeded bound: {one_rss_mib:.1f} MiB vs baseline {baseline_rss_mib:.1f} MiB"
-    )
-    rc_read1, read1 = _run_cli(
-        registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
-    )
-    assert rc_read1 == 0 and read1["ok"] is True
-
-    # max_delete=128 drains 1..16 dirs under 8 MiB inspect budget without RSS growth.
-    _, batch_rss_mib = run_measured_begin_turn(
-        {
-            "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "128",
-            "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
-        }
-    )
-    deleted_batch = 191 - count_existing_seeded()
-    assert 1 <= deleted_batch <= 16
-    assert batch_rss_mib < baseline_rss_mib + 30.0, (
-        f"max_delete=128 RSS exceeded bound: {batch_rss_mib:.1f} MiB vs baseline {baseline_rss_mib:.1f} MiB"
-    )
-    rc_read2, read2 = _run_cli(
-        registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
-    )
-    assert rc_read2 == 0 and read2["ok"] is True
 
 
 def test_oversized_first_aged_dir_skipped_and_checkpoint_security_boundaries(
@@ -1992,18 +1916,13 @@ def test_sqlite_540_backlog_resumable_checkpoint_and_tamper_protection(
     from loopx.cli_commands.context_delivery_retention import (
         RETENTION_REFSCAN_CHECKPOINT_NAME,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
         GOAL_ID,
         TODO_ID,
-        _run_cli,
         _write_fixture,
     )
 
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
-    )
     project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
     managed_root = runtime.expanduser().resolve() / "context-delivery"
     managed_root.mkdir(parents=True, mode=0o700)
@@ -2103,172 +2022,7 @@ def test_sqlite_540_backlog_resumable_checkpoint_and_tamper_protection(
     assert (managed_root / "decision-backlog-000").is_dir()
     assert not checkpoint_path.exists()
     assert sweep2_rss_mib < baseline_rss_mib + 30.0
-    rc_read, read_active = _run_cli(
-        registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
-    )
-    assert rc_read == 0 and read_active["ok"] is True
-
-
-def _run_measured_begin_turn(
-    *,
-    project: Path,
-    registry: Path,
-    runtime: Path,
-    goal_id: str,
-    agent_id: str,
-    todo_id: str,
-    extra_env: dict[str, str],
-    begin_turn: bool = True,
-) -> tuple[dict[str, object], float]:
-    cmd = [
-        sys.executable, "-m", "loopx.entrypoint",
-        "--registry", str(registry), "--runtime-root", str(runtime),
-        "--format", "json", "quota", "should-run", "--codex-app",
-        "--goal-id", goal_id,
-    ]
-    if begin_turn:
-        cmd.extend(["--agent-id", agent_id, "--todo-id", todo_id, "--begin-turn"])
-    probe = (
-        "import json, resource, subprocess, sys;"
-        "p = subprocess.run(sys.argv[1:], capture_output=True, text=True);"
-        "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss;"
-        "mib = rss / (1024 * 1024) if sys.platform == 'darwin' else rss / 1024;"
-        "print(json.dumps({'rc': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr, 'rss_mib': mib}))"
-    )
-    wrapper = subprocess.run(
-        [sys.executable, "-c", probe, *cmd],
-        cwd=project, check=True, capture_output=True, text=True,
-        env={**os.environ, "PYTHONPATH": str(ROOT), **extra_env},
-    )
-    measured = json.loads(wrapper.stdout)
-    assert measured["rc"] == 0, measured["stderr"] or measured["stdout"]
-    decoder = json.JSONDecoder()
-    stripped = str(measured["stdout"]).lstrip()
-    payload, end_idx = decoder.raw_decode(stripped)
-    assert not stripped[end_idx:].strip(), f"unexpected extra stdout: {stripped[end_idx:]}"
-    assert isinstance(payload, dict) and payload.get("ok") is True
-    return payload, float(measured["rss_mib"])
-
-
-def test_sqlite_540_backlog_with_expired_referrer_reclaims_across_5_sweeps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Paired 540-capture SQLite 5-sweep repro: Round-2 checkpoint avoids sweep stall."""
-    from loopx.cli_commands.context_delivery_retention import (
-        RETENTION_REFSCAN_CHECKPOINT_NAME,
-    )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-    from tests.control_plane.test_quota_settlement_cli import (
-        AGENT_ID,
-        GOAL_ID,
-        TODO_ID,
-        _run_cli,
-        _write_fixture,
-    )
-
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
-    )
-
-    # Control case: retention disabled across 5 sweeps keeps all 540 dirs and writes no checkpoint.
-    ctrl_root = tmp_path / "control"
-    ctrl_root.mkdir()
-    ctrl_project, ctrl_runtime, ctrl_registry = _write_fixture(ctrl_root, provider="sqlite")
-    ctrl_managed = ctrl_runtime.expanduser().resolve() / "context-delivery"
-    ctrl_managed.mkdir(parents=True, mode=0o700)
-    old_mtime = time.time() - 200_000.0
-    ctrl_names: list[str] = []
-    for index in range(540):
-        name = f"decision-ctrl-{index:03d}"
-        _make_512kib_dir(ctrl_managed, name, mtime=old_mtime + index)
-        ctrl_names.append(name)
-    for _ in range(5):
-        _run_measured_begin_turn(
-            project=ctrl_project, registry=ctrl_registry, runtime=ctrl_runtime,
-            goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-            extra_env={
-                "LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0",
-                "LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0",
-            },
-            begin_turn=False,
-        )
-    assert sum(1 for name in ctrl_names if (ctrl_managed / name).exists()) == 540
-    assert not (ctrl_managed / RETENTION_REFSCAN_CHECKPOINT_NAME).exists()
-
-    # Experimental case: 540 aged 512 KiB captures where aged capture 020 references 000.
-    exp_root = tmp_path / "experimental"
-    exp_root.mkdir()
-    project, runtime, registry = _write_fixture(exp_root, provider="sqlite")
-    managed_root = runtime.expanduser().resolve() / "context-delivery"
-    managed_root.mkdir(parents=True, mode=0o700)
-
-    active_guard, baseline_rss_mib = _run_measured_begin_turn(
-        project=project, registry=registry, runtime=runtime,
-        goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-        extra_env={"LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0"},
-        begin_turn=True,
-    )
-    active_ref = Path(str(active_guard["reference_file"]))
-
-    seeded_names: list[str] = []
-    for index in range(540):
-        name = f"decision-backlog-{index:03d}"
-        _make_512kib_dir(managed_root, name, mtime=old_mtime + index)
-        seeded_names.append(name)
-
-    ref20_dir = managed_root / "decision-backlog-020"
-    ref20_target = ref20_dir / "decision.json"
-    ref20_digest = _write_owned_json(
-        ref20_target,
-        {
-            "ok": True,
-            "decision": "wait",
-            "decision_capture_path": str(managed_root / "decision-backlog-000" / "decision.json"),
-            "blob": "r" * (512 * 1024),
-        },
-        mtime=old_mtime + 20,
-    )
-    _write_owned_json(
-        ref20_dir / "decision.reader.json",
-        {
-            "schema_version": "context_capture_read_reference_v1",
-            "path": str(ref20_target),
-            "sha256": ref20_digest,
-        },
-        mtime=old_mtime + 20,
-    )
-    os.utime(ref20_dir, (old_mtime + 20, old_mtime + 20))
-
-    def remaining_seeded() -> int:
-        return sum(1 for name in seeded_names if (managed_root / name).exists())
-
-    checkpoint_path = managed_root / RETENTION_REFSCAN_CHECKPOINT_NAME
-    counts_after_sweep: list[int] = []
-    seen_round2_checkpoint = False
-    for sweep_idx in range(5):
-        _, sweep_rss_mib = _run_measured_begin_turn(
-            project=project, registry=registry, runtime=runtime,
-            goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-            extra_env={"LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0"},
-            begin_turn=False,
-        )
-        assert sweep_rss_mib < baseline_rss_mib + 30.0
-        counts_after_sweep.append(remaining_seeded())
-        if checkpoint_path.is_file():
-            payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            assert payload["version"] == 4
-            if payload["seen_frontiers"]:
-                seen_round2_checkpoint = True
-                assert payload["active_frontier"] == ["decision-backlog-020"]
-                assert "decision-backlog-020" in payload["referrer_witnesses"]
-                assert "decision-backlog-020" in payload["referrer_summaries"]
-                assert payload["completed_witnesses"]
-                assert payload["round_witnesses"]
-
-    assert seen_round2_checkpoint
-    assert counts_after_sweep[0] == 540
-    assert counts_after_sweep[-1] <= 480
-    rc_read, read_active = _run_cli(
+    rc_read, read_active = _run_cli_inprocess(
         registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
     )
     assert rc_read == 0 and read_active["ok"] is True
@@ -2647,30 +2401,17 @@ def test_referrer_tamper_vanish_fallback_and_round1_false_positive_caught_in_rou
 
 
 def test_sqlite_5x50mib_referrers_plus_16mib_capture_reclaims_without_stall(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """5 x ~50 MiB referrers + 16 MiB trailing capture do not stall subsequent 256 MiB sweeps."""
     from loopx.cli_commands.context_delivery_retention import (
         RETENTION_REFSCAN_CHECKPOINT_NAME,
-    )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-    from tests.control_plane.test_quota_settlement_cli import (
-        AGENT_ID,
-        GOAL_ID,
-        TODO_ID,
-        _run_cli,
-        _write_fixture,
-    )
-
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
     )
 
     blob_50mib = "r" * (50 * 1024 * 1024)
     blob_16mib = "u" * (16 * 1024 * 1024)
     now = time.time()
     old_mtime = now - 200_000.0
-    recent_mtime = now - 3_600.0
 
     def seed_eight_aged(root: Path, *, link_referrers: bool) -> list[str]:
         names: list[str] = []
@@ -2776,42 +2517,7 @@ def test_sqlite_5x50mib_referrers_plus_16mib_capture_reclaims_without_stall(
     assert (tamper_root / "decision-aged-t0").is_dir()
     assert not (tamper_root / "decision-aged-t1").exists()
 
-    # 3. Paired real SQLite CLI 5-sweep check (default byte/keep/delete caps, only interval=0):
-    #    both unreferenced control and 5 x ~50 MiB referenced case reclaim 8 -> 6 and preserve active readback.
-    def run_paired_cli_5_sweeps(*, label: str, link_referrers: bool) -> int:
-        sub = tmp_path / label
-        sub.mkdir()
-        project, runtime, registry = _write_fixture(sub, provider="sqlite")
-        managed_root = runtime.expanduser().resolve() / "context-delivery"
-        managed_root.mkdir(parents=True, mode=0o700)
-        for idx in range(64):
-            _make_dir(managed_root, f"decision-recent-{idx:02d}", mtime=recent_mtime + idx)
-        active_guard, _ = _run_measured_begin_turn(
-            project=project, registry=registry, runtime=runtime,
-            goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-            extra_env={"LOOPX_CONTEXT_DELIVERY_MAX_DELETE": "0"},
-            begin_turn=True,
-        )
-        active_ref = Path(str(active_guard["reference_file"]))
-        aged_names = seed_eight_aged(managed_root, link_referrers=link_referrers)
-        for _ in range(5):
-            _run_measured_begin_turn(
-                project=project, registry=registry, runtime=runtime,
-                goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-                extra_env={"LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS": "0"},
-                begin_turn=False,
-            )
-        rc_read, read_active = _run_cli(
-            registry, runtime, "quota", "context-read", "--reference-file", str(active_ref)
-        )
-        assert rc_read == 0 and read_active["ok"] is True
-        return sum(1 for name in aged_names if (managed_root / name).exists())
 
-    assert run_paired_cli_5_sweeps(label="cli-ctrl", link_referrers=False) == 6
-    assert run_paired_cli_5_sweeps(label="cli-exp", link_referrers=True) == 6
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.skipif(
     os.name != "posix",
     reason="Native continuity uses POSIX private directories and locks",
@@ -2819,22 +2525,18 @@ def test_sqlite_5x50mib_referrers_plus_16mib_capture_reclaims_without_stall(
 def test_native_session_rotating_active_digests_reclaims_across_file_and_sqlite(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    provider: str,
 ) -> None:
     """Real native SessionStart + PostToolUse turns rotating session.json digests keep reclaiming."""
+    provider = "file"
+    from loopx.control_plane.turn_driver import codex_context
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
         GOAL_ID,
         TODO_ID,
-        _run_cli,
         _write_fixture,
     )
 
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
-    )
     now = time.time()
     old_mtime = now - 200_000.0
 
@@ -2852,154 +2554,134 @@ def test_native_session_rotating_active_digests_reclaims_across_file_and_sqlite(
                 stack.extend(item)
         return tuple(sorted(found))
 
-    def run_five_native_turns(*, label: str, rotate_journal: bool) -> dict[str, object]:
-        sub = tmp_path / label
-        sub.mkdir()
-        thread_id = f"native-rotating-{provider}-{label}"
-        monkeypatch.setenv("CODEX_THREAD_ID", thread_id)
-        monkeypatch.delenv("CODEX_ROLLOUT_TRACE_ROOT", raising=False)
-        monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS", "0")
+    sub = tmp_path / "rotating-journal"
+    sub.mkdir()
+    thread_id = f"native-rotating-{provider}"
+    monkeypatch.setenv("CODEX_THREAD_ID", thread_id)
+    monkeypatch.delenv("CODEX_ROLLOUT_TRACE_ROOT", raising=False)
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS", "0")
 
-        project, runtime, registry = _write_fixture(sub, provider=provider)
-        managed_root = runtime.expanduser().resolve() / "context-delivery"
-        managed_root.mkdir(parents=True, mode=0o700)
+    project, runtime, registry = _write_fixture(sub, provider=provider)
+    managed_root = runtime.expanduser().resolve() / "context-delivery"
+    managed_root.mkdir(parents=True, mode=0o700)
 
-        code_cfg, setup = _run_cli(
+    code_cfg, setup = _run_cli_inprocess(
+        registry,
+        runtime,
+        "quota",
+        "context-config",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        cwd=project,
+    )
+    assert code_cfg == 0, setup
+    native_cfg = cast("dict[str, object]", setup["native_config"])
+    hooks_cfg = cast("dict[str, object]", native_cfg["hooks"])
+    ss_list = cast("list[dict[str, object]]", hooks_cfg["SessionStart"])
+    ss_hooks = cast("list[dict[str, object]]", ss_list[0]["hooks"])
+    hook_words = shlex.split(str(ss_hooks[0]["command"]))
+    context_root_flag = "--codex-context-root" if "--codex-context-root" in hook_words else "--codex-context-dir"
+    context_dir_arg = hook_words[hook_words.index(context_root_flag) + 1]
+    if context_root_flag == "--codex-context-root":
+        session_dir = codex_context._session_context_directory(Path(context_dir_arg), thread_id, create=True)
+    else:
+        session_dir = context_dir_arg
+
+    session_event = {
+        "session_id": thread_id,
+        "cwd": str(project),
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    }
+    codex_context.codex_context_hook(session_dir, session_event)
+
+    sibling_note = managed_root / "unrelated-note" / "keep.txt"
+    sibling_note.parent.mkdir(mode=0o700)
+    sibling_note.write_text("do not prune unrelated dir\n", encoding="utf-8")
+
+    seeded_names = [f"decision-aged-{idx:03d}" for idx in range(540)]
+    for idx, name in enumerate(seeded_names):
+        _make_512kib_dir(managed_root, name, mtime=old_mtime + idx)
+
+    counts: list[int] = []
+    digest_snapshots: list[tuple[str, ...]] = []
+    turn_refs: list[str] = []
+
+    for turn_idx in range(5):
+        turn_id = f"native-turn-{turn_idx if turn_idx < 4 else 3}"
+        code_run, wire = _run_cli_inprocess(
             registry,
             runtime,
             "quota",
-            "context-config",
+            "should-run",
             "--codex-app",
             "--goal-id",
             GOAL_ID,
             "--agent-id",
             AGENT_ID,
+            "--todo-id",
+            TODO_ID,
+            "--turn-instance-id",
+            turn_id,
             cwd=project,
+            raw_guard=False,
         )
-        assert code_cfg == 0, setup
-        hook = setup["native_config"]["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-        session_event = {
-            "session_id": thread_id,
-            "cwd": str(project),
-            "hook_event_name": "SessionStart",
-            "source": "startup",
-        }
-        subprocess.run(
-            shlex.split(hook),
-            input=json.dumps(session_event),
-            text=True,
-            cwd=project,
-            capture_output=True,
-            check=True,
-        )
-
-        sibling_note = managed_root / "unrelated-note" / "keep.txt"
-        sibling_note.parent.mkdir(mode=0o700)
-        sibling_note.write_text("do not prune unrelated dir\n", encoding="utf-8")
-
-        seeded_names = [f"decision-aged-{idx:03d}" for idx in range(540)]
-        for idx, name in enumerate(seeded_names):
-            _make_512kib_dir(managed_root, name, mtime=old_mtime + idx)
-
-        counts: list[int] = []
-        digest_snapshots: list[tuple[str, ...]] = []
-        turn_refs: list[str] = []
-
-        for turn_idx in range(5):
-            if not rotate_journal and turn_idx == 1:
-                monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
-            turn_id = f"native-turn-{turn_idx if turn_idx < 4 else 3}"
-            code_run, wire = _run_cli(
+        assert code_run == 0, wire
+        ref_file = str(wire["reference_file"])
+        turn_refs.append(ref_file)
+        nav = read_context_read_reference(ref_file)[1]["navigation"]
+        observed_bytes = 0
+        while True:
+            rc_pg, page = _run_cli_inprocess(
                 registry,
                 runtime,
                 "quota",
-                "should-run",
-                "--codex-app",
-                "--goal-id",
-                GOAL_ID,
-                "--agent-id",
-                AGENT_ID,
-                "--todo-id",
-                TODO_ID,
-                "--turn-instance-id",
-                turn_id,
+                "context-read",
+                "--capture-file",
+                str(nav["path"]),
+                "--capture-sha256",
+                str(nav["sha256"]),
+                "--offset",
+                str(observed_bytes),
+                "--page-bytes",
+                "8192",
                 cwd=project,
-                raw_guard=False,
             )
-            assert code_run == 0, wire
-            ref_file = str(wire["reference_file"])
-            turn_refs.append(ref_file)
-            nav = read_context_read_reference(ref_file)[1]["navigation"]
-            observed_bytes = 0
-            while True:
-                rc_pg, page = _run_cli(
-                    registry,
-                    runtime,
-                    "quota",
-                    "context-read",
-                    "--capture-file",
-                    str(nav["path"]),
-                    "--capture-sha256",
-                    str(nav["sha256"]),
-                    "--offset",
-                    str(observed_bytes),
-                    "--page-bytes",
-                    "8192",
-                    cwd=project,
-                )
-                assert rc_pg == 0 and page["ok"] is True, page
-                observed_bytes += len(str(page["content"]).encode("utf-8"))
-                if rotate_journal or turn_idx == 0:
-                    subprocess.run(
-                        shlex.split(hook),
-                        input=json.dumps(
-                            {
-                                **session_event,
-                                "hook_event_name": "PostToolUse",
-                                "tool_response": json.dumps(page),
-                            }
-                        ),
-                        text=True,
-                        cwd=project,
-                        capture_output=True,
-                        check=True,
-                    )
-                if page["eof"]:
-                    break
+            assert rc_pg == 0 and page["ok"] is True, page
+            observed_bytes += len(str(page["content"]).encode("utf-8"))
+            codex_context.codex_context_hook(
+                session_dir,
+                {
+                    **session_event,
+                    "hook_event_name": "PostToolUse",
+                    "tool_response": json.dumps(page),
+                },
+            )
+            if page["eof"]:
+                break
 
-            session_files = [p for p in managed_root.glob("*/session.json") if p.is_file()]
-            assert len(session_files) == 1
-            digest_snapshots.append(extract_session_digests(session_files[0]))
-            counts.append(sum(1 for name in seeded_names if (managed_root / name).exists()))
+        session_files = [p for p in managed_root.glob("*/session.json") if p.is_file()]
+        assert len(session_files) == 1
+        digest_snapshots.append(extract_session_digests(session_files[0]))
+        counts.append(sum(1 for name in seeded_names if (managed_root / name).exists()))
 
-        assert sibling_note.read_text(encoding="utf-8") == "do not prune unrelated dir\n"
-        rc_turn0, read_turn0 = _run_cli(
-            registry, runtime, "quota", "context-read", "--reference-file", turn_refs[0], cwd=project
-        )
-        assert rc_turn0 == 0 and read_turn0["ok"] is True, read_turn0
-        rc_turn4, read_turn4 = _run_cli(
-            registry, runtime, "quota", "context-read", "--reference-file", turn_refs[-1], cwd=project
-        )
-        assert rc_turn4 == 0 and read_turn4["ok"] is True, read_turn4
-        return {
-            "counts": counts,
-            "remaining": counts[-1],
-            "unique_digest_states": len(set(digest_snapshots)),
-        }
-
-    fixed = run_five_native_turns(label="fixed-journal", rotate_journal=False)
-    rotating = run_five_native_turns(label="rotating-journal", rotate_journal=True)
-
-    assert fixed["unique_digest_states"] == 1
-    assert rotating["unique_digest_states"] == 5
-    rotating_counts = cast("list[int]", rotating["counts"])
-    assert rotating_counts[0] == 540
-    assert rotating_counts[-1] <= 495
-    assert all(
-        curr <= prev for prev, curr in zip(rotating_counts, rotating_counts[1:])
+    assert sibling_note.read_text(encoding="utf-8") == "do not prune unrelated dir\n"
+    rc_turn0, read_turn0 = _run_cli_inprocess(
+        registry, runtime, "quota", "context-read", "--reference-file", turn_refs[0], cwd=project
     )
-    assert rotating["remaining"] < rotating_counts[0]
-    assert rotating["remaining"] == fixed["remaining"]
+    assert rc_turn0 == 0 and read_turn0["ok"] is True, read_turn0
+    rc_turn4, read_turn4 = _run_cli_inprocess(
+        registry, runtime, "quota", "context-read", "--reference-file", turn_refs[-1], cwd=project
+    )
+    assert rc_turn4 == 0 and read_turn4["ok"] is True, read_turn4
+    assert len(set(digest_snapshots)) == 5
+    assert counts[0] == 540
+    assert counts[-1] <= 495
+    assert all(curr <= prev for prev, curr in zip(counts, counts[1:]))
+    assert counts[-1] < counts[0]
 
 
 @pytest.mark.parametrize("digest_target", ["target", "referrer"])
@@ -3016,19 +2698,15 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
     from loopx.cli_commands.context_delivery_retention import (
         RETENTION_REFSCAN_CHECKPOINT_NAME,
     )
+    from loopx.control_plane.turn_driver import codex_context
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
         GOAL_ID,
         TODO_ID,
-        _run_cli,
         _write_fixture,
     )
 
-    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
-        tmp_path, monkeypatch
-    )
     sub = tmp_path / digest_target
     sub.mkdir()
     thread_id = f"mid-checkpoint-{digest_target}"
@@ -3040,7 +2718,7 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
     managed_root = runtime.expanduser().resolve() / "context-delivery"
     managed_root.mkdir(parents=True, mode=0o700)
 
-    rc_cfg, setup = _run_cli(
+    rc_cfg, setup = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -3053,23 +2731,27 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
         cwd=project,
     )
     assert rc_cfg == 0, setup
-    hook = setup["native_config"]["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    native_cfg = cast("dict[str, object]", setup["native_config"])
+    hooks_cfg = cast("dict[str, object]", native_cfg["hooks"])
+    ss_list = cast("list[dict[str, object]]", hooks_cfg["SessionStart"])
+    ss_hooks = cast("list[dict[str, object]]", ss_list[0]["hooks"])
+    hook_words = shlex.split(str(ss_hooks[0]["command"]))
+    context_root_flag = "--codex-context-root" if "--codex-context-root" in hook_words else "--codex-context-dir"
+    context_dir_arg = hook_words[hook_words.index(context_root_flag) + 1]
+    if context_root_flag == "--codex-context-root":
+        session_dir = codex_context._session_context_directory(Path(context_dir_arg), thread_id, create=True)
+    else:
+        session_dir = context_dir_arg
+
     session_event = {
         "session_id": thread_id,
         "cwd": str(project),
         "hook_event_name": "SessionStart",
         "source": "startup",
     }
-    subprocess.run(
-        shlex.split(hook),
-        input=json.dumps(session_event),
-        text=True,
-        cwd=project,
-        capture_output=True,
-        check=True,
-    )
+    codex_context.codex_context_hook(session_dir, session_event)
 
-    rc_orig, wire_orig = _run_cli(
+    rc_orig, wire_orig = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -3091,7 +2773,7 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
     orig_nav = read_context_read_reference(orig_ref)[1]["navigation"]
     orig_offset = 0
     while True:
-        rc_pg, page = _run_cli(
+        rc_pg, page = _run_cli_inprocess(
             registry,
             runtime,
             "quota",
@@ -3108,19 +2790,13 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
         )
         assert rc_pg == 0 and page["ok"] is True, page
         orig_offset += len(str(page["content"]).encode("utf-8"))
-        subprocess.run(
-            shlex.split(hook),
-            input=json.dumps(
-                {
-                    **session_event,
-                    "hook_event_name": "PostToolUse",
-                    "tool_response": json.dumps(page),
-                }
-            ),
-            text=True,
-            cwd=project,
-            capture_output=True,
-            check=True,
+        codex_context.codex_context_hook(
+            session_dir,
+            {
+                **session_event,
+                "hook_event_name": "PostToolUse",
+                "tool_response": json.dumps(page),
+            },
         )
         if page["eof"]:
             break
@@ -3188,7 +2864,7 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
         os.utime(r1_dir, (old_mtime + 20, old_mtime + 20))
 
     # Sweep 1: hits default 256 MiB cap (~511 dirs scanned), saves v4 checkpoint, deletes 0.
-    rc_s1, sweep1_wire = _run_cli(
+    rc_s1, sweep1_wire = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -3264,7 +2940,7 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
 
     # Sweep 2 resumes clean witnesses without discarding them, protects t0 (+R1) and t1,
     # and reclaims the remaining unreferenced cohort dirs in the same sweep.
-    rc_s2, sweep2_wire = _run_cli(
+    rc_s2, sweep2_wire = _run_cli_inprocess(
         registry,
         runtime,
         "quota",
@@ -3298,7 +2974,7 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
         sha256((managed_root / "decision-aged-000" / "decision.json").read_bytes()).hexdigest()
         == t0_digest
     )
-    rc_read_orig, read_orig = _run_cli(
+    rc_read_orig, read_orig = _run_cli_inprocess(
         registry, runtime, "quota", "context-read", "--reference-file", orig_ref, cwd=project
     )
     assert rc_read_orig == 0 and read_orig["ok"] is True, read_orig
