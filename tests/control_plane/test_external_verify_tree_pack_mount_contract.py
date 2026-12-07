@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-BINDINGS_PATH = Path(__file__).resolve().with_name("external_pack_bindings.json")
+BINDINGS_PATH = Path(__file__).resolve().parents[1] / "verify_tree" / "external_pack_bindings.json"
 EXPECTED_SCHEMA_VERSION = "external_verify_tree_pack_bindings_v0"
 EXPECTED_MOUNT_ENV_VAR = "LOOPX_PRIVATE_VERIFY_TREES_DIR"
 _SHA1_RE = re.compile(r"^[0-9a-f]{40}$")

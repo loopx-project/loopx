@@ -26,14 +26,14 @@ No private repository access is required to run the public VerifyTree suite:
 pytest -q tests/verify_tree/
 ```
 
-When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is unset or empty, `test_external_pack_mount_contract.py` resolves `external_pack_bindings.json` cleanly and records the typed unmounted status `skipped_unmounted_public_contributor`—it neither fails nor fakes a `passed` result for the unmounted private pack.
+When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is unset or empty, `tests/control_plane/test_external_verify_tree_pack_mount_contract.py` resolves `external_pack_bindings.json` cleanly and records the typed unmounted status `skipped_unmounted_public_contributor`—it neither fails nor fakes a `passed` result for the unmounted private pack.
 
 ## Optional Private Pack Mount Contract (`LOOPX_PRIVATE_VERIFY_TREES_DIR`)
 
 Maintainers with access to `loopx-project/loopx-verify-trees` may mount a local checkout by setting `LOOPX_PRIVATE_VERIFY_TREES_DIR` to the checkout root directory:
 
 ```sh
-LOOPX_PRIVATE_VERIFY_TREES_DIR=/path/to/loopx-verify-trees pytest -q tests/verify_tree/
+LOOPX_PRIVATE_VERIFY_TREES_DIR=/path/to/loopx-verify-trees pytest -q tests/verify_tree/ tests/control_plane/test_external_verify_tree_pack_mount_contract.py
 ```
 
 When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is set, the mount contract fails closed unless:
