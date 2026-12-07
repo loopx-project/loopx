@@ -160,7 +160,9 @@ def _build_verify_tree_pack_advisory(
     rw_mounted = [
         {key: value for key, value in pack.items() if key != "mounted"}
         for pack in packs
-        if pack.get("access_mode") == "read_write_pr" and pack.get("mounted") is True
+        if pack.get("access_mode") == "read_write_pr"
+        and pack.get("mounted") is True
+        and pack.get("status") in {"mounted_verified", "mounted_unverified"}
     ]
     if not rw_mounted:
         return None

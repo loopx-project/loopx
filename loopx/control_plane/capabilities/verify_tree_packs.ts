@@ -3,8 +3,14 @@ import type {JsonObject} from "../effect_program.ts";
 import {jsonObject} from "../runtime_decode.ts";
 
 export const VERIFY_TREE_PACKS_CONTEXT_SCHEMA = "external_verify_tree_packs_context_v0";
+export const VERIFY_TREE_PACK_STATUSES = [
+  "mounted_verified",
+  "mounted_unverified",
+  "missing_checkout",
+] as const;
+export type VerifyTreePackStatus = (typeof VERIFY_TREE_PACK_STATUSES)[number];
 const ACCESS_MODES = new Set(["read_only", "read_write_pr"]);
-const MOUNT_STATUSES = new Set(["mounted_verified", "mounted_unverified"]);
+const MOUNT_STATUSES = new Set<string>(VERIFY_TREE_PACK_STATUSES);
 const TIERS = new Set(["L2_private_deep", "L3_held_out"]);
 const MAX_PACKS = 32;
 

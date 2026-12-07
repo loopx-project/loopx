@@ -39,7 +39,7 @@ from ..canary.smoke_health import (
     build_smoke_fleet_health,
     render_smoke_fleet_health_markdown,
 )
-from ..control_plane.projects.registry_codec import load_registry
+from ..control_plane.projects.registry_codec import ProjectRegistryError, load_registry
 from ..paths import resolve_runtime_root
 from .canary_release_qualification import (
     build_canary_release_qualification_payload,
@@ -53,6 +53,31 @@ PrintPayload = Callable[
 ]
 FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
+
+
+def _resolve_optional_premerge_runtime_root(
+    *,
+    registry_path: Path | None,
+    runtime_root_arg: str | None,
+) -> Path | None:
+    """Resolve runtime root for optional premerge advisories without failing on broken registries."""
+
+    if runtime_root_arg and str(runtime_root_arg).strip():
+        try:
+            return resolve_runtime_root({}, runtime_root_arg)
+        except (OSError, TypeError, ValueError):
+            return None
+    if registry_path is None:
+        return None
+    try:
+        resolved_reg = load_registry(registry_path)
+        return resolve_runtime_root(
+            resolved_reg,
+            None,
+            registry_path=registry_path,
+        )
+    except (ProjectRegistryError, OSError, TypeError, ValueError):
+        return None
 
 
 def _dedupe_preserving_order(values: list[str]) -> list[str]:
@@ -781,14 +806,10 @@ def handle_canary_command(
                 lambda value: str(value["error"]) + "\n",
             )
             return 1
-        premerge_runtime_root: Path | None = None
-        if runtime_root_arg or registry_path is not None:
-            resolved_reg = load_registry(registry_path) if registry_path is not None else {}
-            premerge_runtime_root = resolve_runtime_root(
-                resolved_reg,
-                runtime_root_arg,
-                registry_path=registry_path,
-            )
+        premerge_runtime_root = _resolve_optional_premerge_runtime_root(
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+        )
         payload = build_premerge_validation_gate(
             catalog_path=catalog_path,
             changed_files=changed_files,

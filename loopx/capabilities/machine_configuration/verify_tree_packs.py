@@ -379,11 +379,14 @@ def _pack_policy_fields(
     status: str,
     access_mode: str,
     tiers: list[str],
-) -> tuple[str, str]:
+) -> tuple[str, str | None]:
     tiers_text = ",".join(tiers)
     policy_summary = (
         f"{status}; access_mode={access_mode}; tiers={tiers_text}; local_path_redacted"
     )
+    if status == "missing_checkout":
+        # Non-mounted pack entries must not advertise mounted contribution guidance.
+        return policy_summary, None
     if access_mode == "read_write_pr":
         contribution_rule = (
             "Mounted read_write_pr pack: maintainers may open L2/L3 verification "
@@ -416,9 +419,12 @@ def resolve_verify_tree_pack_statuses(
         access_mode = str(pack["access_mode"])
         tiers = list(pack["tiers"])
         local_dir = Path(str(pack["local_path"]))
-        mounted = local_dir.is_dir() and ((local_dir / ".git").exists() or (local_dir / "packs" / pack_id / "manifest.json").is_file())
-        git_head = _resolve_pack_git_head(local_dir) if local_dir.is_dir() else None
-        manifest_sha = _resolve_manifest_sha256(local_dir, pack_id) if local_dir.is_dir() else None
+        mounted = local_dir.is_dir() and (
+            (local_dir / ".git").exists()
+            or (local_dir / "packs" / pack_id / "manifest.json").is_file()
+        )
+        git_head = _resolve_pack_git_head(local_dir) if mounted else None
+        manifest_sha = _resolve_manifest_sha256(local_dir, pack_id) if mounted else None
         binding = bindings.get(pack_id)
         binding_repo_ok = (
             binding is None
@@ -426,16 +432,22 @@ def resolve_verify_tree_pack_statuses(
             or binding.get("repository") == repository
         )
         verified = bool(
-            binding is not None
+            mounted
+            and binding is not None
             and binding_repo_ok
             and git_head is not None
             and manifest_sha is not None
             and binding.get("pinned_revision") == git_head
             and binding.get("manifest_sha256") == manifest_sha
         )
-        status = "mounted_verified" if verified else "mounted_unverified"
-        pinned_revision = git_head or (binding.get("pinned_revision") if binding else None)
-        manifest_sha256 = manifest_sha or (binding.get("manifest_sha256") if binding else None)
+        if not mounted:
+            status = "missing_checkout"
+            pinned_revision = None
+            manifest_sha256 = None
+        else:
+            status = "mounted_verified" if verified else "mounted_unverified"
+            pinned_revision = git_head or (binding.get("pinned_revision") if binding else None)
+            manifest_sha256 = manifest_sha or (binding.get("manifest_sha256") if binding else None)
         policy_summary, contribution_rule = _pack_policy_fields(
             status=status,
             access_mode=access_mode,
@@ -450,8 +462,9 @@ def resolve_verify_tree_pack_statuses(
             "pinned_revision": pinned_revision,
             "manifest_sha256": manifest_sha256,
             "policy_summary": policy_summary,
-            "contribution_rule": contribution_rule,
         }
+        if contribution_rule is not None:
+            summary["contribution_rule"] = contribution_rule
         if include_mount_flag:
             summary["mounted"] = mounted
         resolved.append(summary)
@@ -658,17 +671,18 @@ def collect_verify_tree_pack_doctor_diagnostics(
             None,
         )
     verified = sum(1 for item in packs if item.get("status") == "mounted_verified")
-    unverified = len(packs) - verified
+    unverified = sum(1 for item in packs if item.get("status") == "mounted_unverified")
+    missing = sum(1 for item in packs if item.get("status") == "missing_checkout")
+    detail = f"configured={len(packs)}, mounted_verified={verified}, mounted_unverified={unverified}"
+    if missing:
+        detail = f"{detail}, missing_checkout={missing}"
     return (
         {
             "id": "verify_tree_packs",
             "required": False,
             "ok": True,
             "applicable": True,
-            "detail": (
-                f"configured={len(packs)}, mounted_verified={verified}, "
-                f"mounted_unverified={unverified}"
-            ),
+            "detail": detail,
         },
         packs,
     )

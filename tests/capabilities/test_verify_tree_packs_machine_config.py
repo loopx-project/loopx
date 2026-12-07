@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from loopx import doctor
+from loopx.command_invocation import loopx_cli_argv
 from loopx.canary.premerge import build_premerge_validation_gate, render_premerge_validation_gate_markdown
 from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
 from loopx.capabilities.machine_configuration.contract import merge_machine_configuration_namespace
@@ -19,6 +20,7 @@ from loopx.capabilities.machine_configuration.verify_tree_packs import (
     VERIFY_TREE_PACKS_MACHINE_SCHEMA,
     VERIFY_TREE_PACKS_NAMESPACE,
     normalize_verify_tree_packs_machine_configuration,
+    collect_verify_tree_pack_doctor_diagnostics,
     project_verify_tree_packs_public,
     resolve_verify_tree_pack_statuses,
 )
@@ -671,3 +673,347 @@ def test_doctor_and_premerge_advisory_respect_default_off_and_private_boundary(
     md = render_premerge_validation_gate_markdown(premerge_core)
     assert "VerifyTree Pack Advisory" in md
     assert str(pack_dir) not in md
+
+
+def test_missing_checkout_vs_mounted_unpinned_vs_verified_across_surfaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("CODEX_THREAD_ID", "vt-missing-vs-mounted-session")
+    monkeypatch.delenv("CODEX_ROLLOUT_TRACE_ROOT", raising=False)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime, provider="sqlite")
+    premerge_repo = tmp_path / "premerge-repo"
+    _init_git_repo(
+        premerge_repo,
+        files={
+            "README.md": "# Fixture\n",
+            "examples/README.md": "fixture\n",
+            "loopx/control_plane/sample.py": "VALUE = 1\n",
+            "docs/concepts/interaction-pattern-catalog.md": (
+                Path(__file__).resolve().parents[2] / "docs" / "concepts" / "interaction-pattern-catalog.md"
+            ).read_text(encoding="utf-8"),
+        },
+    )
+
+    monkeypatch.setattr(
+        doctor,
+        "installed_skill_summary",
+        lambda _roots: {
+            "loopx-project": {
+                "exists": True,
+                "required_phrases": True,
+                "route_conflict": False,
+                "path": str(tmp_path / "loopx-project"),
+            }
+        },
+    )
+    monkeypatch.setattr(
+        "loopx.control_plane.effect_runtime.collect_effect_runtime_readiness",
+        lambda *, deep: {"ready": True, "status": "ready", "deep": deep},
+    )
+    monkeypatch.setattr(
+        "loopx.control_plane.agents.host_delivery_diagnosis.collect_host_delivery_diagnosis_route",
+        lambda **_kwargs: {"status": "healthy", "reason": "none", "lane_count": 0, "counts": {}, "lanes": []},
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.decision_context.freshness.collect_capture_host_diagnostics",
+        lambda _root: {"healthy": True, "host_count": 0, "unhealthy_count": 0},
+    )
+
+    # Plan A compatibility: repo has external_pack_bindings.json without optional pins.
+    bindings_path = project / "tests" / "verify_tree" / "external_pack_bindings.json"
+    bindings_path.parent.mkdir(parents=True, exist_ok=True)
+    bindings_path.write_text(
+        json.dumps(
+            {
+                "packs": [
+                    {
+                        "pack_id": "vt-pack",
+                        "repository": "loopx-project/loopx-private-verify",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    missing_dir = tmp_path / "not-yet-cloned-pack"
+    assert not missing_dir.exists()
+    _configure_verify_tree_packs(
+        registry,
+        runtime,
+        tmp_path,
+        [
+            {
+                "pack_id": "vt-pack",
+                "repository": "loopx-project/loopx-private-verify",
+                "local_path": str(missing_dir),
+                "access_mode": "read_write_pr",
+                "tiers": ["L2_private_deep", "L3_held_out"],
+            }
+        ],
+    )
+
+    # 1. Missing checkout: resolver, doctor, premerge, and Turn projection do not treat it as mounted.
+    resolved_missing = resolve_verify_tree_pack_statuses(
+        runtime,
+        repo_root=project,
+        include_mount_flag=True,
+    )
+    assert len(resolved_missing) == 1
+    assert resolved_missing[0]["status"] == "missing_checkout"
+    assert resolved_missing[0]["mounted"] is False
+    assert resolved_missing[0]["pinned_revision"] is None
+    assert resolved_missing[0]["manifest_sha256"] is None
+    assert "contribution_rule" not in resolved_missing[0]
+    assert "Mounted " not in json.dumps(resolved_missing)
+    assert str(missing_dir) not in json.dumps(resolved_missing)
+
+    doc_missing = doctor.collect_doctor(
+        registry_path=registry,
+        runtime_root_override=str(runtime),
+    )
+    vt_missing_check = next(item for item in doc_missing["checks"] if item["id"] == "verify_tree_packs")
+    assert vt_missing_check["ok"] is True
+    assert "configured=1, mounted_verified=0, mounted_unverified=0, missing_checkout=1" == vt_missing_check["detail"]
+    assert str(missing_dir) not in json.dumps(doc_missing)
+
+    premerge_missing = build_premerge_validation_gate(
+        repo_root=premerge_repo,
+        changed_files=["loopx/control_plane/sample.py"],
+        base_ref="HEAD",
+        execute=False,
+        runtime_root=runtime,
+    )
+    assert "verify_tree_pack_advisory" not in premerge_missing
+
+    # Start codex-app session while checkout is missing -> emits missing_checkout without mounted guidance.
+    code, setup = _run_cli(
+        registry,
+        runtime,
+        "quota",
+        "context-config",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        cwd=project,
+    )
+    assert code == 0, setup
+    hook_cmd = setup["native_config"]["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    event = {
+        "session_id": "vt-missing-vs-mounted-session",
+        "cwd": str(project),
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    }
+    subprocess.run(shlex.split(hook_cmd), input=json.dumps(event), text=True, cwd=project, check=True)
+
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+
+    def _read_native(wire: dict[str, Any]) -> dict[str, Any]:
+        nav = read_context_read_reference(wire["reference_file"])[1]["navigation"]
+        observed = bytearray()
+        while True:
+            c, page = _run_cli(
+                registry,
+                runtime,
+                "quota",
+                "context-read",
+                "--capture-file",
+                nav["path"],
+                "--capture-sha256",
+                nav["sha256"],
+                "--offset",
+                str(len(observed)),
+                "--page-bytes",
+                "4096",
+                cwd=project,
+            )
+            assert c == 0 and page["ok"], page
+            observed.extend(page["content"].encode("utf-8"))
+            subprocess.run(
+                shlex.split(hook_cmd),
+                input=json.dumps({**event, "hook_event_name": "PostToolUse", "tool_response": json.dumps(page)}),
+                text=True,
+                cwd=project,
+                check=True,
+            )
+            if page["eof"]:
+                break
+        return json.loads(observed.decode("utf-8"))
+
+    guard_args = [
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--todo-id",
+        TODO_ID,
+        "--turn-instance-id",
+        "vt-turn-mount-transition",
+    ]
+    code, wire_missing = _run_cli(registry, runtime, *guard_args, cwd=project, raw_guard=False)
+    assert code == 0 and wire_missing["mode"] == "full", wire_missing
+    missing_doc = _read_native(wire_missing)
+    missing_json = json.dumps(missing_doc)
+    assert "missing_checkout" in missing_json
+    assert "Mounted read_write_pr pack" not in missing_json
+    assert str(missing_dir) not in missing_json
+
+    # 2. Clone checkout locally without pinned_revision/manifest_sha256 (Plan A) ->
+    # delta invalidates missing_checkout -> mounted_unverified and emits mounted guidance.
+    manifest_text = '{"pack_id":"vt-pack","tier":"L2_private_deep"}\n'
+    manifest_sha = "sha256:" + hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
+    pack_head = _init_git_repo(missing_dir, files={"packs/vt-pack/manifest.json": manifest_text})
+
+    code, wire_cloned = _run_cli(registry, runtime, *guard_args, cwd=project, raw_guard=False)
+    assert code == 0 and wire_cloned["mode"] == "delta", wire_cloned
+    cloned_doc = _read_native(wire_cloned)
+    cloned_json = json.dumps(cloned_doc)
+    assert "mounted_unverified" in cloned_json
+    assert "Mounted read_write_pr pack" in cloned_json
+    assert pack_head in cloned_json
+    assert str(missing_dir) not in cloned_json
+
+    doc_unpinned = doctor.collect_doctor(
+        registry_path=registry,
+        runtime_root_override=str(runtime),
+    )
+    vt_unpinned_check = next(item for item in doc_unpinned["checks"] if item["id"] == "verify_tree_packs")
+    assert "configured=1, mounted_verified=0, mounted_unverified=1" == vt_unpinned_check["detail"]
+
+    premerge_unpinned = build_premerge_validation_gate(
+        repo_root=premerge_repo,
+        changed_files=["loopx/control_plane/sample.py"],
+        base_ref="HEAD",
+        execute=False,
+        runtime_root=runtime,
+    )
+    assert premerge_unpinned["verify_tree_pack_advisory"]["packs"][0]["status"] == "mounted_unverified"
+
+    # 3. Pin exact revision + manifest hash -> mounted_verified across resolver, doctor, and delta.
+    bindings_path.write_text(
+        json.dumps(
+            {
+                "packs": [
+                    {
+                        "pack_id": "vt-pack",
+                        "repository": "loopx-project/loopx-private-verify",
+                        "pinned_revision": pack_head,
+                        "manifest_sha256": manifest_sha,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, wire_verified = _run_cli(registry, runtime, *guard_args, cwd=project, raw_guard=False)
+    assert code == 0 and wire_verified["mode"] == "delta", wire_verified
+    verified_doc = _read_native(wire_verified)
+    assert "mounted_verified" in json.dumps(verified_doc)
+    vt_verified_check, vt_verified_packs = collect_verify_tree_pack_doctor_diagnostics(
+        runtime,
+        repo_root=project,
+    )
+    assert vt_verified_check["ok"] is True
+    assert "configured=1, mounted_verified=1, mounted_unverified=0" == vt_verified_check["detail"]
+    assert vt_verified_packs is not None and vt_verified_packs[0]["status"] == "mounted_verified"
+    assert str(missing_dir) not in json.dumps(vt_verified_packs)
+
+
+def test_canary_premerge_cli_fails_open_on_corrupt_registry_for_optional_advisory(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(
+        repo,
+        files={
+            "README.md": "# LoopX\n",
+            "examples/README.md": "fixture\n",
+            "loopx/control_plane/quota.py": "VALUE = 1\n",
+            "docs/concepts/interaction-pattern-catalog.md": (
+                Path(__file__).resolve().parents[2] / "docs" / "concepts" / "interaction-pattern-catalog.md"
+            ).read_text(encoding="utf-8"),
+        },
+    )
+    runtime = tmp_path / "runtime"
+    seed_registry = tmp_path / "seed_registry.json"
+    seed_registry.write_text(
+        json.dumps({"schema_version": "0.1", "goals": [], "common_runtime_root": str(runtime)}),
+        encoding="utf-8",
+    )
+    pack_dir = tmp_path / "mounted-pack"
+    _init_git_repo(pack_dir, files={"packs/vt-pack/manifest.json": '{"pack_id":"vt-pack"}\n'})
+    _configure_verify_tree_packs(
+        seed_registry,
+        runtime,
+        tmp_path,
+        [
+            {
+                "pack_id": "vt-pack",
+                "repository": "loopx-project/loopx-private-verify",
+                "local_path": str(pack_dir),
+                "access_mode": "read_write_pr",
+                "tiers": ["L2_private_deep"],
+            }
+        ],
+    )
+
+    corrupt_registry = tmp_path / "corrupt_registry.json"
+    corrupt_registry.write_text("{broken-registry-json", encoding="utf-8")
+
+    # Explicit valid --runtime-root + corrupt --registry exits 0, outputs JSON, and keeps advisory.
+    completed = subprocess.run(
+        [
+            *loopx_cli_argv(),
+            "--registry",
+            str(corrupt_registry),
+            "--runtime-root",
+            str(runtime),
+            "canary",
+            "premerge",
+            "--changed-file",
+            "loopx/control_plane/quota.py",
+            "--no-execute",
+            "--format",
+            "json",
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["verify_tree_pack_advisory"]["packs"][0]["pack_id"] == "vt-pack"
+    assert str(pack_dir) not in completed.stdout
+
+    # Without --runtime-root, broken --registry still fails open for optional advisory and exits 0.
+    completed_no_rt = subprocess.run(
+        [
+            *loopx_cli_argv(),
+            "--registry",
+            str(corrupt_registry),
+            "canary",
+            "premerge",
+            "--changed-file",
+            "loopx/control_plane/quota.py",
+            "--no-execute",
+            "--format",
+            "json",
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed_no_rt.returncode == 0, completed_no_rt.stderr
+    payload_no_rt = json.loads(completed_no_rt.stdout)
+    assert isinstance(payload_no_rt.get("gate"), dict)

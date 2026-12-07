@@ -3,6 +3,7 @@ import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {reusableTurnContext} from "../../loopx/control_plane/capability_hooks.ts";
 import {
+  VERIFY_TREE_PACK_STATUSES,
   VERIFY_TREE_PACKS_CONTEXT_SCHEMA,
   verifyTreePacksReusableContextPaths,
 } from "../../loopx/control_plane/capabilities/verify_tree_packs.ts";
@@ -205,5 +206,104 @@ test("external_verify_tree_packs reusableTurnContext fails closed on local_path 
     {...valid, kind: "other_kind"},
   ]) {
     assert.equal(reusableTurnContext(invalid, scope), null);
+  }
+});
+
+test("missing_checkout stays reusable without contribution_rule and invalidates when cloned", () => {
+  assert.deepEqual(VERIFY_TREE_PACK_STATUSES, [
+    "mounted_verified",
+    "mounted_unverified",
+    "missing_checkout",
+  ]);
+  const missingPack: JsonObject = {
+    pack_id: "private-verify-pack",
+    repository: "loopx-project/loopx-private-verify",
+    status: "missing_checkout",
+    access_mode: "read_write_pr",
+    tiers: ["L2_private_deep", "L3_held_out"],
+    pinned_revision: null,
+    manifest_sha256: null,
+    policy_summary: "missing_checkout; access_mode=read_write_pr; tiers=L2_private_deep,L3_held_out; local_path_redacted",
+  };
+  const missingSource: JsonObject = {
+    ...makeSource(),
+    content: {
+      ok: true,
+      status: "read",
+      schema_version: VERIFY_TREE_PACKS_CONTEXT_SCHEMA,
+      goal_id: scope.goal_id,
+      agent_id: scope.agent_id,
+      packs: [missingPack],
+    },
+  };
+  const longGoal = "Preserve VerifyTree invariants and stop boundaries. ".repeat(120);
+  const goalSource: JsonObject = {
+    source: "goal_state",
+    command: "read-goal",
+    content: {
+      state_file: "ACTIVE_GOAL_STATE.md",
+      revision: `sha256:${"b".repeat(64)}`,
+      excluded_todo_regions: [{role: "agent", start_line: 1, end_line: 2, revision: "sha256:" + "c".repeat(64)}],
+      text: longGoal,
+    },
+  };
+  const workMissing = {
+    complete: true,
+    instruction: "Read current sources before work.",
+    sources: [goalSource, missingSource],
+  };
+  const mountedSource = makeSource({
+    status: "mounted_verified",
+    access_mode: "read_write_pr",
+    contribution_rule:
+      "Mounted read_write_pr pack: maintainers may open L2/L3 verification follow-up PRs in this pack repository; local_path stays machine-private.",
+  });
+  const workMounted = {
+    complete: true,
+    instruction: "Read current sources before work.",
+    sources: [goalSource, mountedSource],
+  };
+
+  for (const surface of ["work_context", "quota_packet", "turn_envelope"] as const) {
+    const wrap = (value: JsonObject): JsonObject =>
+      surface === "quota_packet"
+        ? {interaction_contract: {agent_channel: {work_context: value}}}
+        : surface === "turn_envelope"
+          ? {work_context: value}
+          : value;
+    const baseCtx = wrap(workMissing);
+    const baseline = prepareContextDelivery({context: baseCtx, scope, capture_id: "cap-miss-1", surface});
+
+    // Unchanged missing_checkout deduplicates across turns without contribution_rule.
+    const unchanged = prepareContextDelivery({
+      context: baseCtx,
+      scope,
+      capture_id: "cap-miss-2",
+      surface,
+      baseline,
+      retained: {complete: true, target: baseline.target},
+    });
+    assert.equal(unchanged.mode, "delta");
+    assert.equal(JSON.stringify(unchanged.changes).includes("missing_checkout"), false);
+
+    // Cloning checkout later transitions status -> mounted_verified and adds contribution_rule.
+    const mountedCtx = wrap(workMounted);
+    const delta = prepareContextDelivery({
+      context: mountedCtx,
+      scope,
+      capture_id: "cap-cloned",
+      surface,
+      baseline,
+      retained: {complete: true, target: baseline.target},
+    });
+    assert.equal(delta.mode, "delta");
+    assert.equal(JSON.stringify(delta.changes).includes("mounted_verified"), true);
+    assert.equal(JSON.stringify(delta.changes).includes("Mounted read_write_pr pack"), true);
+    const restored = restoreContextDelivery({
+      delivery: delta,
+      baseline,
+      current: prepareContextDelivery({context: mountedCtx, scope, capture_id: "cap-cloned", surface}),
+    });
+    assert.deepEqual(restored.context, mountedCtx);
   }
 });
