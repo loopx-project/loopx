@@ -7,28 +7,30 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from loopx.hosts.oar_distribution import BUNDLE_MANIFEST, OAR_DIRECTORY, prepared_oar_bundle  # noqa: E402
+from loopx.presentation.chat_bundle import source_inputs, validate_bundle  # noqa: E402
 from scripts.chat_bundle import prepare_archive_bundle  # noqa: E402
 
 
 def add_tree(tar: tarfile.TarFile, root: Path, name: str) -> None:
+    relative = PurePosixPath(name)
+    if ".git" in relative.parts or "__pycache__" in relative.parts:
+        return
+    # Skip generated Chat before stat reads a directory a build can replace.
+    if relative.parts[:3] == ("loopx", "web", "chat"):
+        return
     path = root / name
-    if path.is_dir():
-        for child in sorted(path.rglob("*")):
-            if ".git" in child.parts or "__pycache__" in child.parts:
-                continue
-            tar.add(
-                child,
-                arcname=str(Path("loopx-main") / child.relative_to(root)),
-                recursive=False,
-            )
-    else:
-        tar.add(path, arcname=str(Path("loopx-main") / name))
+    tar.add(path, arcname=f"loopx-main/{name}", recursive=False)
+    if not path.is_symlink() and path.is_dir():
+        for child in sorted(path.iterdir()):
+            add_tree(tar, root, child.relative_to(root).as_posix())
 
 
 def main() -> None:
@@ -71,6 +73,10 @@ def main() -> None:
                 "LICENSE",
             ):
                 add_tree(tar, REPO_ROOT, name)
+            # The source archive builds Chat from the same inputs as a checkout.
+            for name in source_inputs(REPO_ROOT):
+                if name.startswith("apps/presentation/dashboard/"):
+                    add_tree(tar, REPO_ROOT, name)
             if oar_bundle is not None and oar_bundle != REPO_ROOT / OAR_DIRECTORY:
                 for name in (BUNDLE_MANIFEST, "node_modules"):
                     tar.add(oar_bundle / name, arcname=(Path("loopx-main") / OAR_DIRECTORY / name).as_posix())
@@ -85,7 +91,7 @@ def main() -> None:
                 "LOOPX_SHELL_PROFILE": str(home / ".profile"),
                 "LOOPX_ARCHIVE_URL": f"file://{archive}",
                 "LOOPX_INSTALL_CANARY": "0",
-                "LOOPX_PREBUILT_RUNTIME": "1",
+                "LOOPX_PREBUILT_RUNTIME": "0",
                 "LOOPX_PYTHON": sys.executable,
                 "PATH": f"{fake_bin}:{env.get('PATH', '')}",
             }
@@ -117,6 +123,7 @@ def main() -> None:
         )
         doctor_payload = json.loads(doctor_json.stdout)
         release_root = Path(doctor_payload["package"]["release_root"])
+        validate_bundle(release_root / "loopx" / "web" / "chat", source_root=REPO_ROOT)
         manifest_path = release_root / "release.json"
         assert manifest_path.is_file(), manifest_path
         manifest = doctor_payload["release_manifest"]["manifest"]

@@ -176,7 +176,8 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
         try:
             navigation_plan = navigation_plan if navigation_plan is not None else _turn_envelope_result(
                 "context_select", context=current_document,
-                select=[""], list_fields=True, include_initial_read_plan=True, normal_work_initial_read=True,
+                select=[""], list_fields=True, include_initial_read_plan=True,
+                normal_work_initial_read=not include_vision_detail,
                 **({"include_vision_detail": True} if include_vision_detail else {}))
         except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
             pass

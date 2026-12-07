@@ -645,7 +645,7 @@ export function StewardConversation({
         token={token}
         onChanged={() => refreshSurface()}
         onOpenGoal={onOpenGoal}
-        onOpenThread={onOpenThread}
+        onOpenThread={onPeekSession ? (threadId) => onPeekSession({ kind: 'thread', threadId }) : onOpenThread}
       />
     </div>
     {/* Floating composer shell with separated Needs-you / In-progress / Steward-reviewing / Concerns / Ledger pills. */}
