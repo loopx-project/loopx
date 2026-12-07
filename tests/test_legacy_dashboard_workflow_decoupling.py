@@ -84,3 +84,24 @@ def test_legacy_dashboard_resolver_shell_block_handles_both_layouts(tmp_path: Pa
         check=True,
     )
     assert out_deprecated.read_text(encoding="utf-8").strip() == "dir=deprecated/dashboard"
+
+
+def test_windows_python_exe_rebuild_step_uses_resolved_dashboard_and_npm_entry():
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "python-tests.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["windows-powershell"]["steps"]
+    rebuild = next(
+        step
+        for step in steps
+        if step.get("name") == "Rebuild the Chat bundle where only python.exe is usable"
+    )
+    assert rebuild.get("working-directory") == "${{ steps.legacy-dashboard.outputs.dir }}"
+    assert "python3.exe" in rebuild.get("run", "")
+    assert "npm run build:chat" in rebuild.get("run", "")
+    verify = next(
+        step
+        for step in steps
+        if step.get("name") == "Verify the Windows-built Chat bundle"
+    )
+    assert "python scripts/chat_bundle.py verify --source" in verify.get("run", "")

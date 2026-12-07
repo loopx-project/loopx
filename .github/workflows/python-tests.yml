@@ -1415,7 +1415,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path $shadow | Out-Null
           # Supported Windows installs may expose python.exe alone, and a
           # python3.exe App Execution Alias stub is not runnable. The npm entry
-          # must resolve a real 3.11+ interpreter either way.
+          # must resolve a real 3.11+ interpreter either way (depth-agnostic
+          # deprecated/dashboard invocation relies on companion PR #10307's
+          # repo-root-anchor.mjs entry in package.json).
           Set-Content -Path (Join-Path $shadow "python3.exe") `
             -Value "unusable python3 stand-in" -Encoding ascii
           $env:PATH = "$shadow;$env:PATH"
