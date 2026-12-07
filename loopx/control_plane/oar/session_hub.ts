@@ -2002,6 +2002,11 @@ export class OarSessionHub {
     this.sessions.delete(sessionKey);
     entry.mcpBridge?.revokeActiveGrant("session_closed");
     entry.activeTurnAbort?.abort(new Error("session_closed"));
+    // Track whether the finally cleanup already ran synchronously (e.g. when
+    // entry.session.dispose() throws synchronously with no async cleanup) so we
+    // never leak an already-settled promise into closingSessions while still
+    // starting entry.session.dispose() synchronously for abort callers.
+    let settleFinished = false;
     let trackedClose!: Promise<void>;
     trackedClose = (async () => {
       try {
@@ -2025,12 +2030,15 @@ export class OarSessionHub {
           }
         }
       } finally {
+        settleFinished = true;
         if (this.closingSessions.get(sessionKey) === trackedClose) {
           this.closingSessions.delete(sessionKey);
         }
       }
     })();
-    this.closingSessions.set(sessionKey, trackedClose);
+    if (!settleFinished) {
+      this.closingSessions.set(sessionKey, trackedClose);
+    }
     await trackedClose;
     return {
       schema_version: "loopx_oar_session_closed_v0",
