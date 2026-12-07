@@ -691,12 +691,13 @@ test('default daemon path without independent reviewer holds task pending_verifi
     assert.equal(reviews[0]!.closeout?.verification, 'agent_reported');
     assert.equal(reviews[0]!.closeout?.did[0], 'Read notes and generated report.md');
 
-    // Surface keeps the task visible in stewardReviewing with explicit self-report待核 wording
-    // and projects pending_verification review state so the UI can show honest status + owner decision controls.
+    // Surface identifies self-report provenance structurally, without repeating the label in prose,
+    // and keeps pending_verification explicit so the UI can show honest owner decision controls.
     const surf = await h.ledger.inbox.surface(h.now());
     const revItem = surf.stewardReviewing.find((item) => item.taskId === taskId);
     assert.ok(revItem);
-    assert.match(revItem.summary ?? '', /Worker 自述/);
+    assert.equal(revItem.summarySource, 'worker_closeout');
+    assert.equal(revItem.summary, 'Read notes and generated report.md');
     assert.equal(revItem.reviewStatus, 'pending_verification');
     assert.match(revItem.reviewSummary ?? '', /保持待核/);
 
