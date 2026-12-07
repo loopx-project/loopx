@@ -28,7 +28,10 @@ def _write_node_script(path: Path, body: str, *, mode: int = 0o755) -> Path:
 def test_loopx_node_bin_takes_precedence_over_path_and_scripts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    custom = _write_node_script(tmp_path / "bundled" / "loopx-node", "#!/bin/sh\necho v24.23.0\n")
+    if os.name == "nt":
+        custom = _write_node_script(tmp_path / "bundled" / "loopx-node.cmd", "@echo off\necho v24.23.0\n")
+    else:
+        custom = _write_node_script(tmp_path / "bundled" / "loopx-node", "#!/bin/sh\necho v24.23.0\n")
     monkeypatch.setenv("LOOPX_NODE_BIN", str(custom))
     monkeypatch.setattr(node_probe.shutil, "which", lambda _: pytest.fail("PATH must not be consulted"))
     monkeypatch.setattr(sysconfig, "get_path", lambda _: pytest.fail("scripts dir must not be consulted"))
@@ -42,6 +45,23 @@ def test_loopx_node_bin_takes_precedence_over_path_and_scripts(
     assert probe.outcome is node_probe.NodeProbeOutcome.READY
     assert probe.executable == str(custom)
     assert probe.version == "24.23.0"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable fixture")
+@pytest.mark.parametrize("configured", ["./bundled/loopx-node", "loopx-node"])
+def test_explicit_node_can_launch_from_a_different_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_node_script(tmp_path / "bundled" / "loopx-node", "#!/bin/sh\necho v24.23.0\n")
+    monkeypatch.setenv("PATH", "bundled")
+    monkeypatch.setenv("LOOPX_NODE_BIN", configured)
+    probe = node_probe.probe_node()
+    assert probe.ready and probe.executable
+    daemon_dir = tmp_path / "daemon"
+    daemon_dir.mkdir()
+    observed = subprocess.check_output([probe.executable, "--version"], cwd=daemon_dir, text=True)
+    assert observed.strip() == "v24.23.0"
 
 
 @pytest.mark.parametrize("blank_value", [None, "", "   ", "\t  \t"])

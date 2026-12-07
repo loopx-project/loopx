@@ -162,12 +162,12 @@ def _resolve_explicit_node_executable(configured: str) -> str | None:
         os.path.altsep is not None and os.path.altsep in configured
     )
     if has_separator or os.path.dirname(configured):
-        return configured if _is_executable_file(configured) else None
+        return os.path.abspath(configured) if _is_executable_file(configured) else None
     if configured.startswith("-"):
         return None
     resolved = shutil.which(configured)
     if resolved is not None and _is_executable_file(resolved):
-        return resolved
+        return os.path.abspath(resolved)
     return None
 
 
