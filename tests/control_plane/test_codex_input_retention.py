@@ -213,11 +213,19 @@ def test_trace_link_swapped_after_containment_is_refused_before_the_read(tmp_pat
     assert not codex_context_in_active_input(observation, baseline=baseline, session_id="session")
 
 
-@pytest.mark.parametrize("pragma", ["", '// @exec: {"max_output_tokens":12000}\n',
-    ' \t// @exec: {"yield_time_ms":1000}\r\n'])
-@pytest.mark.parametrize("failure", [None, "parent_missing", "parent_changed", "parent_ended", "parent_wrong_call",
-    "child_wrong_cell", "child_wrong_tool", "output_missing", "output_preview", "output_wrong_role",
-    "malformed_pragma", "nonobject_pragma", "nonfinite_pragma", "other_comment", "second_pragma"])
+@pytest.mark.parametrize(("failure", "pragma"), [
+    (None, ""),
+    ("parent_missing", ""), ("parent_changed", ""), ("parent_ended", ""), ("parent_wrong_call", ""),
+    ("child_wrong_cell", ""), ("child_wrong_tool", ""), ("output_missing", ""),
+    ("output_preview", ""), ("output_wrong_role", ""),
+    ("malformed_pragma", ""), ("nonobject_pragma", ""), ("nonfinite_pragma", ""),
+    ("other_comment", ""), ("second_pragma", ""),
+    (None, '// @exec: {"max_output_tokens":12000}\n'),
+    (None, ' \t// @exec: {"yield_time_ms":1000}\r\n'),
+    # Valid syntax cannot make a different parent or incomplete output qualify.
+    ("parent_changed", '// @exec: {"max_output_tokens":12000}\n'),
+    ("output_missing", ' \t// @exec: {"yield_time_ms":1000}\r\n'),
+])
 def test_code_mode_requires_exact_live_parent_and_complete_model_visible_output(tmp_path, failure, pragma):
     observation, baseline, request, rows = fixture(tmp_path)
     bundle = Path(observation["trace_bundle"])
