@@ -1126,10 +1126,12 @@ class CodexAppServerAdapter:
         attachments: list[JsonDict] | None = None,
         reply_image_turn_id: str | None = None,
         reply_documents: bool = False,
+        on_usage_observed: Callable[[JsonMap], None] | None = None,
     ) -> JsonDict:
         check = self._managed_read_turn_guard
+        usage_callback = {"on_usage_observed": on_usage_observed} if on_usage_observed is not None else {}
         if check is None and not attachments and reply_image_turn_id is None and not reply_documents:
-            return self.session.send(message, on_event=event_sink)
+            return self.session.send(message, on_event=event_sink, **usage_callback)
         policy: JsonDict | None = {"type": "readOnly", "networkAccess": False} if check is not None else None
         previous_guard = self.session._launch_guard
 
@@ -1154,6 +1156,7 @@ class CodexAppServerAdapter:
                 reply_documents=reply_documents,
                 sandbox_policy=policy,
                 turn_start_guard=turn_guard,
+                **usage_callback,
             )
         return self.session.send(
             message,
@@ -1162,6 +1165,7 @@ class CodexAppServerAdapter:
             turn_start_guard=turn_guard,
             reply_image_turn_id=reply_image_turn_id,
             reply_documents=reply_documents,
+            **usage_callback,
         )
 
     def start_turn(
@@ -1172,6 +1176,7 @@ class CodexAppServerAdapter:
         reply_image_turn_id: str | None = None,
         attachments: list[JsonDict] | None = None,
         reply_documents: bool = False,
+        on_usage_observed: Callable[[JsonMap], None] | None = None,
     ) -> JsonDict:
         return self._send_ordinary_turn(
             message,
@@ -1179,12 +1184,17 @@ class CodexAppServerAdapter:
             reply_image_turn_id=reply_image_turn_id,
             attachments=attachments,
             reply_documents=reply_documents,
+            on_usage_observed=on_usage_observed,
         )
 
-    def start_native_task_turn(self, message: str, event_sink: EventSink, policy: JsonDict) -> JsonDict:
+    def start_native_task_turn(
+        self, message: str, event_sink: EventSink, policy: JsonDict, *,
+        on_usage_observed: Callable[[JsonMap], None] | None = None,
+    ) -> JsonDict:
         """Transport one Core-admitted Task through its existing launch fence."""
         return self.session.send(message, on_event=event_sink, _native_task=True,
-                                 sandbox_policy=deepcopy(policy), turn_start_guard=self.session._launch_guard)
+                                 sandbox_policy=deepcopy(policy), turn_start_guard=self.session._launch_guard,
+                                 on_usage_observed=on_usage_observed)
 
     def steer_turn(self, message: str, expected_turn_id: str, client_message_id: str | None = None) -> str:
         if client_message_id is not None:

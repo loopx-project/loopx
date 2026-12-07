@@ -534,6 +534,7 @@ class CodexChatAgentSession:
     _backend_route: Any = field(default=None, repr=False)
     workspace_instructions_loaded: bool = False
     _primed_turn_prompt_mode: tuple[bool, str, bool] | None = field(default=None, repr=False)
+    _native_home: Path | None = field(default=None, repr=False)
 
     @property
     def uses_oar_backend(self) -> bool:
@@ -821,6 +822,7 @@ class CodexChatAgentSession:
             model_catalog_compatibility_applied=_compatibility_catalog_path is not None,
             _launch_guard=launch_guard,
             workspace_instructions_loaded=workspace_instructions_loaded,
+            _native_home=runtime_home,
         )
         try:
             session._request(
@@ -1666,6 +1668,7 @@ class CodexChatAgentSession:
         output_schema: dict[str, Any] | None = None,
         project_collaboration: bool = False,
         on_native_item: Callable[[dict[str, Any]], None] | None = None,
+        on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
         turn_start_guard: Callable[[], AbstractContextManager[None]] | None = None,
         check_running: Callable[[], None] | None = None,
         reply_image_turn_id: str | None = None,
@@ -1734,6 +1737,9 @@ class CodexChatAgentSession:
         turn_input: list[dict[str, Any]] = [{"type": "text", "text": text}]
         from .chat.attachments import native_attachment_inputs
         turn_input.extend(native_attachment_inputs(attachments))
+        from .control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage
+        usage = CodexAppAttemptUsage.open(self.work_dir, self.thread_id, self._native_home,
+            on_usage_observed, text_only=len(turn_input) == 1, model=self.model)
         # A running app-server is not permission for a new native Turn. Hold
         # the caller's fence through its write, then release before waiting for
         # the native acknowledgement or model output.
@@ -1820,6 +1826,8 @@ class CodexChatAgentSession:
                 self.current_turn_id = turn_id
             method = str(message.get("method") or "")
             params = message.get("params")
+            if usage is not None and method == "thread/tokenUsage/updated":
+                usage.update(params, same_turn=event_thread_id == self.thread_id and event_turn_id == turn_id)
             if method == "item/completed" and isinstance(params, dict) and on_native_item:
                 native_item = params.get("item")
                 if isinstance(native_item, dict) and native_item.get("type") == "collabAgentToolCall":
@@ -1914,6 +1922,9 @@ class CodexChatAgentSession:
                             "Send a new message to continue in the same session.",
                         ),
                     )
+                if usage is not None:
+                    usage.finish(prompt=text, turn_id=turn_id,
+                        completed=turn_status == "completed" and event_thread_id == self.thread_id and event_turn_id == turn_id)
                 break
             elif method == "error":
                 if isinstance(params, dict) and params.get("willRetry") is True:

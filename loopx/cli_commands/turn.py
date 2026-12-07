@@ -56,6 +56,7 @@ def handle_turn_command(
     print_payload: PrintPayload,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -71,6 +72,7 @@ def handle_turn_command(
             print_payload=print_payload,
             native_host_runner=native_host_runner,
             native_session_binding_resolver=native_session_binding_resolver,
+            native_host_usage_readback=native_host_usage_readback,
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
             native_task_validator=native_task_validator,
@@ -86,6 +88,7 @@ def _handle_turn_command_scoped(
     print_payload: PrintPayload,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -133,6 +136,8 @@ def _handle_turn_command_scoped(
             raise ValueError("an app-server Turn requires its original host connection and session resolver")
         if native_completion_lease_resolver is not None and native_host_runner is None:
             raise ValueError("a native completion lease requires its original host connection")
+        if native_host_usage_readback is not None and native_host_runner is None:
+            raise ValueError("a native usage readback requires its original host connection")
         if native_task_validator is not None and native_host_runner is None:
             raise ValueError("a native task validator requires its original host connection")
         if native_execution_preparer is not None and native_host_runner is None:
@@ -766,6 +771,7 @@ def _handle_turn_command_scoped(
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 native_host_runner=native_host_runner,
                 native_session_binding_resolver=native_session_binding_resolver,
+                native_host_usage_readback=native_host_usage_readback,
                 native_completion_lease_resolver=native_completion_lease_resolver,
                 recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,
