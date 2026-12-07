@@ -77,9 +77,12 @@ export function projectDelegationTurnItem(value: unknown): JsonObject | null {
   };
 }
 
-function visibleRows(rows: JsonObject[]): JsonObject[] {
+function visibleRows(rows: JsonObject[], prioritizeAssessments: boolean): JsonObject[] {
   const incoming = rows.filter(row => row.direction === "incoming");
   const outgoing = rows.filter(row => row.direction === "outgoing");
+  if (prioritizeAssessments) {
+    incoming.sort((left, right) => Number(right.step === "assess_request") - Number(left.step === "assess_request"));
+  }
   const visible: JsonObject[] = [];
   for (let index = 0; visible.length < 20 && index < Math.max(incoming.length, outgoing.length); index++) {
     if (incoming[index]) visible.push(incoming[index]);
@@ -160,7 +163,7 @@ export function projectDelegationTurnItems(params: JsonObject): JsonObject {
     ?? unlinked.find(row => row.step === "review_request_work" && row.remaining_work === undefined);
   const planning = pending && {request_id: pending.request_id, request_revision: pending.request_revision,
     agent_id: pending.agent_id, step: pending.step};
-  return {...(planning ? {planning_request: planning} : {}), items: visibleRows(rows),
+  return {...(planning ? {planning_request: planning} : {}), items: visibleRows(rows, params.prioritize_assessments === true),
     incoming_count: rows.filter(row => row.direction === "incoming").length,
     outgoing_count: rows.filter(row => row.direction === "outgoing").length,
     return_attention: peerReturnAttention(rows)};
@@ -199,7 +202,7 @@ export function projectDelegationTurnContext(params: JsonObject, contended = fal
     }
   }
   const incoming = total("incoming_count"), outgoing = total("outgoing_count");
-  const visible = visibleRows(rows);
+  const visible = visibleRows(rows, params.prioritize_assessments === true);
   const attention = batches.map(batch => requirePeerReturnAttention(batch.return_attention));
   const attentionCount = attention.reduce((sum, batch) => sum + batch.count, 0);
   const attentionItems = attention.flatMap(batch => batch.items).slice(0, RETURN_ATTENTION_LIMIT);

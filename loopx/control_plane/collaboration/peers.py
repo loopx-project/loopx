@@ -852,6 +852,15 @@ def read_inbox(
         final = retry_mailbox_operation(
             record, registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
         )
+        if unavailable := final.get("unavailable_peer_reads"):
+            addresses = set(unavailable["addresses"])
+            returns = result["peer_returns"]
+            returns["items"] = [
+                item for item in returns["items"]
+                if f"{item['request_id']}:{item.get('result_key', 'conclusion')}" not in addresses
+            ]
+            returns["unavailable_count"] = returns.get("unavailable_count", 0) + len(addresses)
+            returns["instruction"] = unavailable["instruction"]
     else:
         final = snapshot
         for item in result["items"]:
