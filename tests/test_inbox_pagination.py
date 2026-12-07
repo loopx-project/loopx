@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -140,6 +141,7 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
     from loopx.thread_agent_binding import bind_thread_agent_in_registry
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
+    from tests.control_plane.codex_checkpoint_fixture import selected_context_values
     from tests.control_plane.test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _write_fixture
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -191,9 +193,29 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
                            "--decision-output-root", str(captures), cwd=project)
     assert code == 0 and guard["ok"], (guard.get("reason"), guard.get("error"))
 
-    def read(*arguments, ok=True):
-        return cli(root, registry, "read", "--attention-only", "--codex-context-dir", str(context),
-                   *arguments, agent=AGENT_ID, goal=GOAL_ID, ok=ok)
+    def run_native_command(argv, *, ok=True):
+        result = subprocess.run(argv, cwd=project, capture_output=True, text=True, timeout=60)
+        assert result.returncode == (0 if ok else 1), (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    command = guard["first_read_command"]
+    content = []
+    while command:
+        page = run_native_command(shlex.split(command))
+        content.append(page["content"])
+        command = None if page["eof"] else page["next_command"]
+    opening = selected_context_values("".join(content))
+    required_reads = opening["/interaction_contract/agent_channel/required_reads"]
+    inbox = next(item for item in required_reads if item["kind"] == "operator_inbox")
+    inbox_argv = shlex.split(inbox["command"])
+    turn_index = inbox_argv.index("--turn-instance-id") + 1
+    assert inbox_argv[turn_index] == turn
+    inbox_argv[inbox_argv.index("--format") + 1] = "json"
+
+    def read(*arguments, ok=True, turn_id=turn):
+        argv = inbox_argv.copy()
+        argv[turn_index] = turn_id
+        return run_native_command([*argv, *arguments], ok=ok)
 
     first = read()
     peer = first["peer_returns"]
@@ -207,7 +229,7 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
         assert "peer_returns" not in page.keys(), "the incoming continuation repeats the independent return page"
 
     assert "cursor" in read("--cursor", first["next_cursor"] + "x", ok=False)["error"]
-    wrong_turn = read("--cursor", peer["next_cursor"], "--turn-instance-id", "different-turn", ok=False)
+    wrong_turn = read("--cursor", peer["next_cursor"], turn_id="different-turn", ok=False)
     assert "cursor scope mismatch" in wrong_turn["error"]
     tail = read("--cursor", peer["next_cursor"])
     assert not tail["items"] and "unfinished_delegations" not in tail
@@ -227,12 +249,12 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
         row["result_key"] for row in tail_items[:-1]
     }
 
-    unbound = read("--turn-instance-id", "different-turn")
+    unbound = read(turn_id="different-turn")
     unbound_peer = unbound["peer_returns"]
     assert len(unbound_peer["items"]) == 20 and unbound_peer["has_more"]
-    unbound_next = read("--turn-instance-id", "different-turn", "--cursor", unbound["next_cursor"])
+    unbound_next = read("--cursor", unbound["next_cursor"], turn_id="different-turn")
     assert ids(unbound_next) == incoming[20:40] and "peer_returns" not in unbound_next
-    unbound_tail = read("--turn-instance-id", "different-turn", "--cursor", unbound_peer["next_cursor"])
+    unbound_tail = read("--cursor", unbound_peer["next_cursor"], turn_id="different-turn")
     assert unbound_tail["items"] == [] and not unbound_tail["peer_returns"]["has_more"]
     unbound_returns = unbound_peer["items"] + unbound_tail["peer_returns"]["items"]
     assert {row.get("result_key", "conclusion"): row["text"] for row in unbound_returns} == {
