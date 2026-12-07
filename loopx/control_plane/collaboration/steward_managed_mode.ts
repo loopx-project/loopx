@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
 import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
+import { floorEpochSecondsMicros, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
@@ -18,10 +19,67 @@ import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 
 /** A stopped observation may get a new Chat carrier for the same native
- * identity. After a recovery starts, only another proven process restart can
- * continue it. The host reads the stopped worker lock, journals and native poll
- * receipts. Normal admission still checks ownership, deadline, permissions and user work. */
-function admitMonitorRestartRecovery(params: JsonObject, request: JsonObject, session: JsonObject): void {
+ * identity. After a recovery starts, only another proven process restart or a
+ * cooldown-bounded pre-poll transient failure can continue it. The host reads
+ * the stopped worker lock, journals and native poll receipts. Normal admission
+ * still checks ownership, deadline, permissions and user work. */
+const WORKER_EXITED_ERROR =
+  "The LoopX Chat execution worker exited before this turn finished. Your conversation is saved; execution may have occurred. This turn was not retried automatically.";
+const FILE_LOCK_TIMEOUT_ERROR_PATTERN =
+  /^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$/;
+const READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN =
+  /^TypeScript Effect runtime (?:returned no verifiable response for collaboration\.steward\.managed_turn\.admit \(request budget \d+(?:\.\d+)?(?:e[+-]?\d+)?s\); the operation may have committed\. Read its exact durable receipt before any retry|did not connect for collaboration\.steward\.managed_turn\.admit within \d+(?:\.\d+)?(?:e[+-]?\d+)?s)$/;
+const MONITOR_RECOVERY_RETRY_COOLDOWN_MICROS = 300_000_000n;
+const REPORT_VALIDATOR_PREFIX =
+  "from pathlib import Path; from loopx.capabilities.periodic_report.private_generation import validate_private_generation; "
+  + "validate_private_generation(Path(";
+
+function sameReportValidatorCommand(frozenCmd: unknown, requestCmd: unknown): boolean {
+  return Array.isArray(frozenCmd) && Array.isArray(requestCmd)
+    && frozenCmd.length === 3 && requestCmd.length === 3
+    && frozenCmd.every(part => typeof part === "string" && part.length > 0 && !part.includes("\0"))
+    && requestCmd.every(part => typeof part === "string" && part.length > 0 && !part.includes("\0"))
+    && frozenCmd[1] === "-c" && requestCmd[1] === "-c"
+    && frozenCmd[2] === requestCmd[2]
+    && frozenCmd[2].startsWith(REPORT_VALIDATOR_PREFIX)
+    && frozenCmd[2].endsWith("))");
+}
+
+function sameReportRequestField(key: string, priorValue: unknown, requestValue: unknown): boolean {
+  if (key === "validation_command" && sameReportValidatorCommand(priorValue, requestValue)) {
+    return true;
+  }
+  return JSON.stringify(priorValue) === JSON.stringify(requestValue);
+}
+
+function sameReportRequest(priorValue: unknown, request: JsonObject): boolean {
+  const prior = jsonObject(priorValue);
+  if (!prior) return false;
+  const keys = Object.keys(request);
+  return Object.keys(prior).length === keys.length
+    && keys.every(key => Object.hasOwn(prior, key) && sameReportRequestField(key, prior[key], request[key]));
+}
+
+function hasSingleManagerContextEvidence(basis: JsonObject, prior: JsonObject, events: unknown): boolean {
+  if (requireJsonObject(prior.actor, "original watch actor").schema_version !== "loopx_steward_managed_actor_v0"
+      || !Array.isArray(basis.contexts) || basis.contexts.length !== 1
+      || !Array.isArray(basis.phases) || basis.phases.length !== 1
+      || requireJsonObject(basis.phases[0], "original watch phase").phase !== "manager_context"
+      || !Array.isArray(events)
+      || events.filter(kind => kind === "agent.phase").length !== 1
+      || events.filter(kind => kind === "manager.context").length !== 1) {
+    return false;
+  }
+  return requireJsonObject(basis.contexts[0], "watch context").schema_version === "manager_turn_context_v1";
+}
+
+function admitMonitorRestartRecovery(
+  params: JsonObject,
+  request: JsonObject,
+  session: JsonObject,
+  legacySessionId?: string,
+  queuedTurnCount?: unknown,
+): void {
   if (request.monitor_restart_recovery === undefined) {
     if (params.monitor_restart_basis != null) throw new EffectRuntimeRequestError("watch recovery lacks its original request");
     return;
@@ -62,14 +120,43 @@ function admitMonitorRestartRecovery(params: JsonObject, request: JsonObject, se
     && Array.isArray(basis.phases) && basis.phases.length === 1
     && requireJsonObject(basis.phases[0], "original watch phase").phase === "manager_context"
     && Array.isArray(events) && events.filter(kind => kind === "agent.phase").length === 1;
+  // Post-context monitor failures (external signal outage, daemon worker exit,
+  // storage I/O or file lock timeout, or runtime unavailability) before any poll
+  // receipt or upstream model turn may recover once immediately and retry only
+  // after a bounded cooldown when strict single-context and zero-effect journal
+  // proofs hold; pre-context unknown worker launches remain closed.
+  const postContextWatchRecoverable = hasSingleManagerContextEvidence(basis, prior, events) && (
+    original.error_code === "runtime_unavailable"
+    || original.error_code === "lock_acquire_timeout"
+    || original.error_code === "runtime_error" && (
+      original.error === "steward monitor external signal source temporarily unavailable"
+      || original.error === "the portfolio scope changed after observation"
+      || original.error === "disk I/O error"
+      || original.error === WORKER_EXITED_ERROR
+      || (typeof original.error === "string" && (
+        FILE_LOCK_TIMEOUT_ERROR_PATTERN.test(original.error)
+        || READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN.test(original.error)
+      ))
+    )
+  );
+  const completedAt = typeof original.completed_at === "string"
+    ? parseTodoTimestampMicros(original.completed_at.trim()) : null;
+  const observedAt = floorEpochSecondsMicros(basis.observed_at);
+  const chainedPostContextWatchRecoverable = postContextWatchRecoverable
+    && completedAt !== null && observedAt !== null
+    && observedAt - completedAt >= MONITOR_RECOVERY_RETRY_COOLDOWN_MICROS;
+  const effectiveQueuedCount = queuedTurnCount !== undefined ? queuedTurnCount : params.queued_turn_count;
+  const originalSessionMatches = original.session_id === session.session_id
+    || (legacySessionId !== undefined && original.session_id === legacySessionId);
   if (Object.keys(recovery).join() !== "original_turn_id"
       || recovery.original_turn_id !== original.turn_id || typeof original.turn_id !== "string"
-      || !/^[a-f0-9]{32}$/.test(original.turn_id) || original.session_id !== session.session_id
-      || original.status !== "failed" || !(original.error_code === "server_restarted" || scopeRefused || identityRefused)
+      || !/^[a-f0-9]{32}$/.test(original.turn_id) || !originalSessionMatches
+      || original.status !== "failed"
+      || !(original.error_code === "server_restarted" || scopeRefused || identityRefused || postContextWatchRecoverable)
       || original.origin !== "native_loopx" || original.loopx_execution !== true
       || original.response !== null || original.upstream_turn_id !== null || original.delta_count !== 0
       || prior.work_kind !== "monitor" || request.work_kind !== "monitor" || request.validation_command !== null
-      || (predecessor !== null && (original.error_code !== "server_restarted"
+      || (predecessor !== null && (!(original.error_code === "server_restarted" || chainedPostContextWatchRecoverable)
         || Object.keys(predecessor).join() !== "original_turn_id"
         || typeof predecessor.original_turn_id !== "string" || !/^[a-f0-9]{32}$/.test(predecessor.original_turn_id)
         || predecessor.original_turn_id === original.turn_id))
@@ -78,7 +165,7 @@ function admitMonitorRestartRecovery(params: JsonObject, request: JsonObject, se
       || events.some(kind => !["turn.queued", "agent.phase", "manager.context", "turn.failed"].includes(String(kind)))
       || priorKeys.length !== keys.length
       || keys.some(key => key !== "monitor_lease_version" && JSON.stringify(request[key]) !== JSON.stringify(prior[key]))
-      || Number(params.queued_turn_count) !== 0) {
+      || Number(effectiveQueuedCount) !== 0) {
     throw new EffectRuntimeRequestError("watch restart requires independent proof before any native observation");
   }
 }
@@ -117,7 +204,9 @@ function admitReportQuotaRecovery(params: JsonObject, request: JsonObject, sessi
     }
     return requireNonEmptyString(item.thread_id, "original native context thread");
   })];
-  if (request.work_kind !== "report" || prior.work_kind !== "report" || prior.report_quota_recovery !== undefined
+  if (request.work_kind !== "report" || prior.work_kind !== "report"
+      || prior.report_quota_recovery !== undefined || prior.report_timeout_recovery !== undefined
+      || request.report_timeout_recovery !== undefined
       || request.resume_turn_key !== undefined || prior.resume_turn_key !== undefined
       || Object.keys(recovery).sort().join() !== "native_observation,original_turn_id"
       || typeof original.turn_id !== "string" || !/^[a-f0-9]{32}$/.test(original.turn_id)
@@ -125,9 +214,9 @@ function admitReportQuotaRecovery(params: JsonObject, request: JsonObject, sessi
       || original.origin !== "native_loopx" || original.loopx_execution !== true || original.status !== "completed"
       || original.delta_count !== 0 || typeof original.upstream_turn_id !== "string" || !original.upstream_turn_id
       || Object.keys(prior).length !== keys.length
-      || keys.some(key => key === "turn_instance_id"
+      || keys.some(key => !Object.hasOwn(prior, key) || (key === "turn_instance_id"
         ? request[key] !== String(prior[key]) + ".quota-recovery"
-        : JSON.stringify(request[key]) !== JSON.stringify(prior[key]))
+        : !sameReportRequestField(key, prior[key], request[key])))
       || result.schema_version !== "loopx_turn_execution_v0" || result.ok !== false || result.mode !== "run_once"
       || result.status !== "failed" || result.result_kind !== "host_failure"
       || failure.schema_version !== "loopx_turn_host_failure_v0" || failure.attempt !== 1
@@ -151,6 +240,69 @@ function admitReportQuotaRecovery(params: JsonObject, request: JsonObject, sessi
   }
 }
 
+/** One new report Turn in an isolated cascade after an untouched Antigravity timeout.
+ * Preserves the failed Turn and its immutable artifacts without rewriting or resuming it.
+ */
+function admitReportTimeoutRecovery(params: JsonObject, request: JsonObject, session: JsonObject): void {
+  if (request.report_timeout_recovery === undefined) {
+    if (params.report_timeout_basis != null) throw new EffectRuntimeRequestError("timeout recovery lacks its original report");
+    return;
+  }
+  if (request.report_quota_recovery !== undefined) {
+    throw new EffectRuntimeRequestError("report continuation cannot combine quota and timeout recovery");
+  }
+  const recovery = requireJsonObject(request.report_timeout_recovery, "report timeout continuation");
+  const observation = requireJsonObject(recovery.native_observation, "native timeout observation");
+  const basis = requireJsonObject(params.report_timeout_basis, "original timeout failure basis");
+  const original = requireJsonObject(basis.original, "original failed Chat Turn");
+  const prior = requireJsonObject(original.loopx_request, "original report request");
+  const result = requireJsonObject(requireJsonObject(original.response, "original response").native_loopx, "original failure");
+  const failure = requireJsonObject(result.host_failure, "original host failure");
+  const effects = requireJsonObject(result.effects, "original effects");
+  const receipt = requireJsonObject(result.receipt, "original native receipt");
+  const inspection = requireJsonObject(basis.inspection, "original native inspection");
+  const recorded = requireJsonObject(inspection.recorded_effects, "original recorded effects");
+  const actor = requireJsonObject(request.actor, "original report actor");
+  const lineage = requireJsonObject(receipt.lineage, "original report lineage");
+  const keys = Object.keys(request).filter(key => key !== "report_timeout_recovery");
+  const accepting = params.turn == null && params.report_settlement_recovery == null;
+  if (request.work_kind !== "report" || prior.work_kind !== "report"
+      || prior.report_timeout_recovery !== undefined || prior.report_quota_recovery !== undefined
+      || request.resume_turn_key !== undefined || prior.resume_turn_key !== undefined
+      || Object.keys(recovery).sort().join() !== "native_observation,original_turn_id"
+      || typeof original.turn_id !== "string" || !/^[a-f0-9]{32}$/.test(original.turn_id)
+      || recovery.original_turn_id !== original.turn_id || original.session_id !== session.session_id
+      || original.origin !== "native_loopx" || original.loopx_execution !== true || original.status !== "completed"
+      || original.delta_count !== 0 || typeof original.upstream_turn_id !== "string" || !original.upstream_turn_id
+      || Object.keys(prior).length !== keys.length
+      || keys.some(key => !Object.hasOwn(prior, key) || (key === "turn_instance_id"
+        ? request[key] !== String(prior[key]) + ".timeout-recovery"
+        : !sameReportRequestField(key, prior[key], request[key])))
+      || result.schema_version !== "loopx_turn_execution_v0" || result.ok !== false || result.mode !== "run_once"
+      || result.status !== "failed" || result.result_kind !== "host_failure"
+      || failure.schema_version !== "loopx_turn_host_failure_v0" || failure.attempt !== 1
+      || effects.host_invoked !== true
+      || ["state_written", "quota_spent", "scheduler_acknowledged"].some(key => effects[key] !== false || recorded[key] !== false)
+      || receipt.ok !== true || receipt.failed_phase !== "host_execute" || receipt.status !== "failed"
+      || JSON.stringify(receipt.completed_phases) !== "[]" || JSON.stringify(inspection.completed_phases) !== "[]"
+      || lineage.goal_id !== actor.goal_id || lineage.agent_id !== actor.agent_id || lineage.todo_id !== request.todo_id
+      || inspection.schema_version !== "loopx_turn_journal_inspection_v1" || inspection.ok !== true
+      || ["goal_matches", "owner_matches", "turn_key_matches", "journal_consistent"].some(key => inspection[key] !== true)
+      || inspection.journal_status !== "failed"
+      || ![null, true].includes(recorded.host_invoked as null | boolean)
+      || observation.adapter_kind !== "antigravity_ls"
+      || typeof observation.thread_id !== "string" || !observation.thread_id
+      || observation.turn_id !== original.upstream_turn_id
+      || observation.cascade_idle !== true || observation.no_final_response !== true
+      || observation.native_timeout !== true || observation.quota_available !== true
+      || typeof observation.quota_observed_at !== "number" || !Number.isFinite(observation.quota_observed_at)
+      || typeof basis.observed_at !== "number" || !Number.isFinite(basis.observed_at)
+      || accepting && (basis.generation_present !== false
+        || basis.observed_at < observation.quota_observed_at || basis.observed_at - observation.quota_observed_at > 60)) {
+    throw new EffectRuntimeRequestError("report timeout continuation requires its original idle Antigravity timeout observation and current usable allowance");
+  }
+}
+
 /** A native refusal before execution can owe governance, never a business replay. */
 function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, sessionId: unknown): void {
   if (params.report_selection_recovery == null) return;
@@ -165,8 +317,7 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   if (original.session_id !== sessionId || original.origin !== "native_loopx"
       || original.loopx_execution !== true || original.status !== "completed"
       || original.delta_count !== 0 || original.upstream_turn_id !== null
-      || Object.keys(prior).length !== Object.keys(request).length
-      || Object.keys(request).some(key => JSON.stringify(prior[key]) !== JSON.stringify(request[key]))
+      || !sameReportRequest(prior, request)
       || result.schema_version !== "loopx_turn_execution_v0" || result.ok !== false
       || result.mode !== "run_once" || result.effects_scope !== "current_invocation"
       || result.error_code !== "turn_todo_selection_deferred" || result.resume_turn_key != null
@@ -180,8 +331,6 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
     throw new EffectRuntimeRequestError("report selection recovery requires the original proven pre-execution replan refusal");
   }
   if (proof.probe == null) return;
-  // The original host returned before calling its model when a fresh guard
-  // no longer owed governance. Absence of output alone cannot prove that.
   const probe = requireJsonObject(proof.probe, "original host admission probe");
   const observed = requireJsonObject(probe.turn, "original probe Chat Turn");
   const journal = requireJsonObject(probe.journal, "canonical probe journal");
@@ -191,41 +340,72 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   const plan = requireJsonObject(journal.plan, "probe plan");
   const route = requireJsonObject(plan.route, "probe route");
   const envelope = turnPlanWorkSource(plan, probe.source_number_tokens).work;
-  const action = requireJsonObject(envelope.action, "probe action");
-  const selected = requireJsonObject(action.selected_todo, "probe selected task");
   const identity = requireJsonObject(requireJsonObject(requireJsonObject(plan.transaction, "probe transaction")
     .settlement_plan, "probe settlement").identity, "probe identity");
   const host = requireJsonObject(journal.host, "probe host");
-  const stopped = requireJsonObject(journal.host_result, "probe host result");
+  const actor = requireJsonObject(request.actor, "report actor");
   const runningHere = params.turn != null && requireJsonObject(params.turn, "current Chat Turn").turn_id === observed.turn_id
     && ["starting", "running"].includes(String(observed.status));
-  if (observed.session_id !== sessionId || typeof observed.turn_id !== "string" || !/^[a-f0-9]{32}$/.test(observed.turn_id)
-      || observed.turn_id === original.turn_id
-      || observed.origin !== "native_loopx" || observed.loopx_execution !== true
-      || observed.delta_count !== 0 || observed.upstream_turn_id !== null || observed.error_code != null || observed.error != null
-      || JSON.stringify(observed.loopx_request) !== JSON.stringify(request)
-      || !(runningHere || observed.status === "completed"
-        && JSON.stringify(requireJsonObject(observed.response, "probe response").native_loopx) === JSON.stringify(result))
-      || journal.schema_version !== "loopx_turn_journal_v0" || !ENVELOPED_SHA256_PATTERN.test(String(journal.turn_key))
-      || journal.status !== "stopped" || journal.goal_id !== envelope.goal_id
-      || journal.host_attempt_count !== 1 || journal.result_kind !== "wait"
+  const commonInvalid = observed.session_id !== sessionId || typeof observed.turn_id !== "string"
+    || !/^[a-f0-9]{32}$/.test(observed.turn_id) || observed.turn_id === original.turn_id
+    || observed.origin !== "native_loopx" || observed.loopx_execution !== true
+    || observed.error_code != null || observed.error != null
+    || !sameReportRequest(observed.loopx_request, request)
+    || !(runningHere || observed.status === "completed"
+      && JSON.stringify(requireJsonObject(observed.response, "probe response").native_loopx) === JSON.stringify(result))
+    || journal.schema_version !== "loopx_turn_journal_v0" || !ENVELOPED_SHA256_PATTERN.test(String(journal.turn_key))
+    || journal.goal_id !== envelope.goal_id || journal.host_attempt_count !== 1
+    || host.kind !== "codex-app-server" || host.executable !== "built-in"
+    || inspection.schema_version !== "loopx_turn_journal_inspection_v1" || inspection.ok !== true
+    || inspection.goal_matches !== true || inspection.owner_matches !== true || inspection.turn_key_matches !== true
+    || inspection.journal_consistent !== true
+    || recovery.action !== "return_existing" || recovery.reinvoke_host !== false
+    || recorded.host_invoked !== true
+    || ["state_written", "quota_spent", "scheduler_acknowledged"].some(key => recorded[key] !== false)
+    || identity.goal_id !== envelope.goal_id || identity.agent_id !== envelope.agent_id
+    || identity.goal_id !== actor.goal_id || identity.agent_id !== actor.agent_id
+    || identity.turn_instance_id !== request.turn_instance_id + ".replan";
+  if (commonInvalid) {
+    throw new EffectRuntimeRequestError("report continuation requires its canonical host-only admission stop; retain all model or unknown work");
+  }
+  if (journal.status === "failed" && journal.result_kind === "validation_failed"
+      && (journal.validation_stage === "host_result_contract"
+        || journal.validation_stage === "task_postcondition")) {
+    // Only once the blocking autonomous replan obligation is cleared elsewhere
+    // may a report whose prior governance probe failed pre-commit validation
+    // resume cleanly via one bounded .admission-resume carrier.
+    const receipt = requireJsonObject(journal.receipt, "probe receipt");
+    const eligibility = requireJsonObject(receipt.commit_eligibility, "probe commit eligibility");
+    const guard = requireJsonObject(probe.current_guard, "current guard observation");
+    if (inspection.journal_status !== "failed"
+        || JSON.stringify(journal.completed_phases) !== JSON.stringify(["host_execute", "typed_result"])
+        || receipt.ok !== true || receipt.failed_phase !== "validation" || receipt.status !== "failed"
+        || ["writeback", "quota_spend", "scheduler_ack"].some(key => eligibility[key] !== false)
+        || route.kind !== "replan_required"
+        || route.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+        || envelope.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+        || identity.binding_kind !== "autonomous_replan"
+        || guard.effective_action !== EffectiveAction.NORMAL_RUN
+        || guard.replan_action_packet != null) {
+      throw new EffectRuntimeRequestError("report continuation after validation failure requires a zero-write governance refusal and cleared replan");
+    }
+    return;
+  }
+  // The original host returned before calling its model when a fresh guard
+  // no longer owed governance. Absence of output alone cannot prove that.
+  const action = requireJsonObject(envelope.action, "probe action");
+  const selected = requireJsonObject(action.selected_todo, "probe selected task");
+  const stopped = requireJsonObject(journal.host_result, "probe host result");
+  if (observed.delta_count !== 0 || observed.upstream_turn_id !== null
+      || journal.status !== "stopped" || journal.result_kind !== "wait"
       || JSON.stringify(journal.completed_phases) !== JSON.stringify(["host_execute", "typed_result", "validation"])
-      || host.kind !== "codex-app-server" || host.executable !== "built-in"
       || stopped.schema_version !== "loopx_turn_result_v0" || stopped.turn_key !== journal.turn_key
       || stopped.result_kind !== "wait" || stopped.classification !== "report_replan_not_admitted"
-      || inspection.schema_version !== "loopx_turn_journal_inspection_v1" || inspection.ok !== true
-      || inspection.goal_matches !== true || inspection.owner_matches !== true || inspection.turn_key_matches !== true
-      || inspection.journal_consistent !== true || inspection.journal_status !== "stopped"
-      || recovery.action !== "return_existing" || recovery.reinvoke_host !== false
-      || recorded.host_invoked !== true || ["state_written", "quota_spent", "scheduler_acknowledged"].some(key => recorded[key] !== false)
+      || inspection.journal_status !== "stopped"
       || route.kind !== "ready_for_host" || route.effective_action !== EffectiveAction.NORMAL_RUN
       || envelope.effective_action !== EffectiveAction.NORMAL_RUN || envelope.replan_action_packet != null
       || action.must_attempt !== true || action.delivery_allowed !== true || selected.todo_id !== identity.todo_id
-      || identity.goal_id !== envelope.goal_id || identity.agent_id !== envelope.agent_id
-      || identity.goal_id !== requireJsonObject(request.actor, "report actor").goal_id
-      || identity.agent_id !== requireJsonObject(request.actor, "report actor").agent_id
-      || typeof identity.todo_id !== "string" || !/^todo_[A-Za-z0-9_-]{1,100}$/.test(identity.todo_id)
-      || identity.turn_instance_id !== request.turn_instance_id + ".replan") {
+      || typeof identity.todo_id !== "string" || !/^todo_[A-Za-z0-9_-]{1,100}$/.test(identity.todo_id)) {
     throw new EffectRuntimeRequestError("report continuation requires its canonical host-only admission stop; retain all model or unknown work");
   }
 }
@@ -290,7 +470,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
-    ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery"] : []),
+    ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
     ...(scheduledWork ? ["schedule_window_id", "schedule_subscription_revision"] : [])];
   if (Object.keys(request).some(key => !requestFields.includes(key))
       || request.operation !== "native_turn" || request.host !== "codex-app-server" || !["native_turn", "monitor", "report", "scheduled_task"].includes(String(request.work_kind))
@@ -340,7 +520,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
         || todo.action_kind !== "generate_periodic_report" || !(todo.status === "open" && !recovery || settlementOnly)) {
       throw new EffectRuntimeRequestError("report execution requires the original Session subscription, window and task");
     }
-  } else if (params.report_settlement_recovery != null) {
+  } else if (params.report_settlement_recovery != null || params.report_frozen_contract_recovery != null) {
     throw new EffectRuntimeRequestError("report recovery belongs only to its original calendar report");
   }
   if (scheduledWork) {
@@ -392,19 +572,54 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
+  admitReportTimeoutRecovery(params, request, session);
   return {actor, workspace_path: goal.workspace_path, host: "codex-app-server", observation_only: observationOnly};
 }
 
 /** Both original conversation hosts use the native journal's no-model recovery. */
 function reportSettlementOnly(params: JsonObject, request: JsonObject, todo: JsonObject): boolean {
-  if (params.report_settlement_recovery == null) return false;
+  if (params.report_settlement_recovery == null) {
+    if (params.report_frozen_contract_recovery != null) {
+      throw new EffectRuntimeRequestError("original report recovery requires validated remaining effects without a model");
+    }
+    return false;
+  }
   const recovery = requireJsonObject(params.report_settlement_recovery, "native original report recovery");
   const decision = requireJsonObject(recovery.recovery_decision, "native journal recovery decision");
+  if (params.report_frozen_contract_recovery != null) {
+    const frozen = requireJsonObject(params.report_frozen_contract_recovery, "frozen report contract recovery");
+    const effects = requireJsonObject(recovery.recorded_effects, "native recorded effects");
+    const commonProof = recovery.schema_version === "loopx_turn_journal_inspection_v1" && recovery.ok === true
+      && recovery.goal_matches === true && recovery.owner_matches === true && recovery.turn_key_matches === true
+      && recovery.journal_consistent === true && todo.status === "open"
+      && effects.host_invoked === true && effects.state_written === false
+      && effects.quota_spent === false && effects.scheduler_acknowledged === false
+      && typeof frozen.turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(frozen.turn_key)
+      && frozen.host_attempt_count === 1
+      && frozen.generation_verified === true && frozen.saved_candidate_verified === true;
+    const acceptedFrozen = commonProof && recovery.journal_status === "failed"
+      && Array.isArray(recovery.completed_phases) && recovery.completed_phases.length === 2
+      && recovery.completed_phases[0] === "host_execute" && recovery.completed_phases[1] === "typed_result"
+      && decision.action === "continue" && decision.resume_from === "host_execute" && decision.reinvoke_host === true
+      && frozen.result_kind === "validation_failed" && frozen.validation_stage === "host_result_contract";
+    const acceptedStoppedCandidate = commonProof && recovery.journal_status === "stopped"
+      && Array.isArray(recovery.completed_phases) && recovery.completed_phases.length === 3
+      && recovery.completed_phases[0] === "host_execute" && recovery.completed_phases[1] === "typed_result"
+      && recovery.completed_phases[2] === "validation"
+      && decision.action === "return_existing" && decision.resume_from === null && decision.reinvoke_host === false
+      && frozen.result_kind === "wait" && frozen.classification === "no_typed_host_result"
+      && !Object.hasOwn(frozen, "validation_stage");
+    if ((!acceptedFrozen && !acceptedStoppedCandidate) || params.preparing_model_context === true) {
+      throw new EffectRuntimeRequestError("original report recovery requires validated remaining effects without a model");
+    }
+    return true;
+  }
   const cachedGeneration = todo.status === "open" && recovery.journal_status === "failed"
     && decision.action === "continue" && decision.resume_from === "validation"
     && Array.isArray(recovery.completed_phases) && recovery.completed_phases.length === 2
     && recovery.completed_phases[0] === "host_execute" && recovery.completed_phases[1] === "typed_result";
-  const completedGeneration = todo.status === "done" && todo.completion_turn_key === request.turn_instance_id
+  const completedGeneration = todo.status === "done"
+    && [request.turn_instance_id, `${String(request.turn_instance_id)}.saved-candidate`].includes(String(todo.completion_turn_key))
     && (decision.action === "continue" && ["durable_writeback", "quota_spend", "scheduler_apply", "scheduler_ack"].includes(String(decision.resume_from))
       || decision.action === "return_existing" && recovery.journal_status === "committed");
   const accepted = recovery.schema_version === "loopx_turn_journal_inspection_v1" && recovery.ok === true
@@ -418,6 +633,8 @@ function reportSettlementOnly(params: JsonObject, request: JsonObject, todo: Jso
 }
 
 export const STEWARD_MANAGED_ACTOR_SCHEMA = "loopx_steward_managed_actor_v0";
+export const STEWARD_BACKGROUND_SESSION_PREFIX = "steward.background.";
+export const STEWARD_BACKGROUND_CHANNEL_PREFIX = "manager.external.steward.background.";
 const AGENT_ID = "steward";
 
 function text(value: unknown, name: string, expression?: RegExp): string {
@@ -426,6 +643,35 @@ function text(value: unknown, name: string, expression?: RegExp): string {
     throw new EffectRuntimeRequestError(`invalid ${name}`);
   }
   return result;
+}
+
+export function stewardBackgroundSessionId(bindingId: string): string {
+  const id = text(bindingId, "binding identity", /^[a-f0-9]{24}$/);
+  return `${STEWARD_BACKGROUND_SESSION_PREFIX}${id}`;
+}
+
+function validateStewardBackgroundCarrier(carrierRaw: unknown, bindingId: string, parentContext: JsonObject): JsonObject {
+  const carrier = requireJsonObject(carrierRaw, "steward background carrier Session");
+  const bgContext = requireJsonObject(carrier.steward_background_context, "steward background carrier authority");
+  if (carrier.session_id !== stewardBackgroundSessionId(bindingId)
+      || carrier.channel_id !== `${STEWARD_BACKGROUND_CHANNEL_PREFIX}${bindingId}`
+      || carrier.goal_id !== "loopx-manager"
+      || carrier.session_mode !== "managed_runtime"
+      || carrier.status === "closed"
+      || carrier.project_context != null
+      || carrier.steward_context != null
+      || carrier.managed_agent_id != null
+      || bgContext.kind !== "bound_steward"
+      || bgContext.audience !== "bound_owner"
+      || bgContext.grant !== "portfolio_read"
+      || (parentContext.kind !== undefined && bgContext.kind !== parentContext.kind)
+      || (parentContext.audience !== undefined && bgContext.audience !== parentContext.audience)
+      || (parentContext.grant !== undefined && bgContext.grant !== parentContext.grant)
+      || ["binding_id", "source_ref", "provider_ref", "operator_ref", "project_ref"].some(
+        key => bgContext[key] !== parentContext[key])) {
+    throw new EffectRuntimeRequestError("the steward background watch carrier Session is invalid");
+  }
+  return carrier;
 }
 
 export function normalizeStewardManagedActor(value: unknown): JsonObject {
@@ -448,8 +694,10 @@ export function normalizeStewardManagedActor(value: unknown): JsonObject {
 export function observeStewardNativeExecutor(params: JsonObject): JsonObject {
   const binding = requireJsonObject(params.binding, "steward binding");
   const session = requireJsonObject(params.session, "original steward Session");
-  const supported = session.agent_id === "codex" && (binding.executor_endpoint_id === "codex"
-    || boundConversationExecutorMatches(binding, session));
+  const supported = (session.agent_id === "codex" && (binding.executor_endpoint_id === "codex"
+    || boundConversationExecutorMatches(binding, session)))
+    || (binding.executor_endpoint_id === "codex" && session.agent_id === "antigravity"
+      && boundConversationExecutorMatches(binding, session));
   return {execution_available: supported, ...(!supported ? {execution_error_code: "unsupported_executor"} : {})};
 }
 
@@ -460,12 +708,17 @@ export function stewardManagedBasis(params: JsonObject, executing = false) {
   const observation = requireJsonObject(params.observation, "current provider observation");
   const id = text(binding.binding_id, "binding identity", /^[a-f0-9]{24}$/);
   const source = text(context.source_ref, "steward source", /^[a-f0-9]{24}$/);
+  const hasCarrier = params.carrier_session != null;
+  if (hasCarrier && jsonObject(params.request)?.work_kind !== "monitor") {
+    throw new EffectRuntimeRequestError("steward background carrier is reserved for observation-only monitor work");
+  }
+  const carrier = hasCarrier ? validateStewardBackgroundCarrier(params.carrier_session, id, context) : null;
   if (binding.context_kind !== "steward" || binding.grant !== "portfolio_read" || binding.enabled !== true
       || binding.audience === "group" || observeStewardNativeExecutor(params).execution_available !== true
       || session.goal_id !== "loopx-manager"
       || session.session_mode === "attached_host" || session.status === "closed"
       || session.channel_id !== `manager.external.native.${id}.${source}`
-      || !executing && (session.active_turn_id || params.queued_turn_count !== 0)) {
+      || !executing && !hasCarrier && (session.active_turn_id || params.queued_turn_count !== 0)) {
     throw new EffectRuntimeRequestError("prepare the original idle private steward, retaining its current work");
   }
   for (const key of ["binding_id", "provider_ref", "operator_ref", "project_ref"]) {
@@ -489,7 +742,7 @@ export function stewardManagedBasis(params: JsonObject, executing = false) {
       || !Array.isArray(goal.registered_agents) || !goal.registered_agents.includes(AGENT_ID))) {
     throw new EffectRuntimeRequestError("the prepared steward identity or its original Goal lifetime is unavailable");
   }
-  return {binding, session, id, source, workspace, sessionId, goalId, creation, goal, actor};
+  return {binding, session, id, source, workspace, sessionId, goalId, creation, goal, actor, carrier};
 }
 
 /** Bind an internal host dispatch to the prepared actor and original Core Turn.
@@ -504,7 +757,7 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
   }
   const request = requireJsonObject(params.request, "native steward Turn request");
   const fields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
-    "monitor_deadline", "monitor_lease_version", "monitor_restart_recovery", "report_window_id", "report_subscription_revision", "resume_turn_key", "report_quota_recovery"];
+    "monitor_deadline", "monitor_lease_version", "monitor_restart_recovery", "report_window_id", "report_subscription_revision", "resume_turn_key", "report_quota_recovery", "report_timeout_recovery"];
   if (Object.keys(request).some(key => !fields.includes(key))
       || request.operation !== "native_turn" || request.host !== "codex-app-server"
       || ![undefined, "native_turn", "monitor", "report"].includes(request.work_kind as string | undefined)
@@ -520,18 +773,37 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
   }
   admitReportSelectionRecovery(params, request, current.sessionId);
   admitReportQuotaRecovery(params, request, current.session);
-  admitMonitorRestartRecovery(params, request, current.session);
-  if (turn && (turn.session_id !== current.sessionId || turn.turn_id !== current.session.active_turn_id
-      || !["starting", "running"].includes(String(turn.status)) || turn.origin !== "native_loopx"
-      || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request))) {
-    throw new EffectRuntimeRequestError("the original native Chat Turn no longer owns execution");
+  admitReportTimeoutRecovery(params, request, current.session);
+  if (current.carrier !== null) {
+    const rawCarrierQueued = params.carrier_queued_turn_count ?? 0;
+    if (!Number.isSafeInteger(rawCarrierQueued) || Number(rawCarrierQueued) < 0) {
+      throw new EffectRuntimeRequestError("invalid steward background carrier queue count");
+    }
+    const carrierQueuedCount = Number(rawCarrierQueued);
+    admitMonitorRestartRecovery(params, request, current.carrier, current.sessionId, carrierQueuedCount);
+    if (turn === null) {
+      if (current.carrier.active_turn_id || carrierQueuedCount !== 0) {
+        throw new EffectRuntimeRequestError("the steward background watch carrier is busy; retain its current observation");
+      }
+    } else if (turn.session_id !== current.carrier.session_id || turn.turn_id !== current.carrier.active_turn_id
+        || !["starting", "running"].includes(String(turn.status)) || turn.origin !== "native_loopx"
+        || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)) {
+      throw new EffectRuntimeRequestError("the original native Chat Turn no longer owns execution");
+    }
+  } else {
+    admitMonitorRestartRecovery(params, request, current.session);
+    if (turn && (turn.session_id !== current.sessionId || turn.turn_id !== current.session.active_turn_id
+        || !["starting", "running"].includes(String(turn.status)) || turn.origin !== "native_loopx"
+        || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request))) {
+      throw new EffectRuntimeRequestError("the original native Chat Turn no longer owns execution");
+    }
   }
   const monitor = params.monitor_todo == null ? null : requireJsonObject(params.monitor_todo, "native monitor");
   const observationOnly = request.work_kind === "monitor";
   if (monitor && !observationOnly) {
     throw new EffectRuntimeRequestError("a native watch must retain its no-model observation transport");
   }
-  if (observationOnly && (!monitor || !isStewardMonitorTodo(monitor)
+  if (observationOnly && (!monitor || !isStewardNativeMonitorTodo(monitor)
       || monitor.todo_id !== request.todo_id || monitor.status !== "open"
       || typeof request.monitor_deadline !== "string" || request.monitor_deadline !== monitor.next_due_at
       || !Number.isSafeInteger(request.monitor_lease_version) || Number(request.monitor_lease_version) < 0)) {
@@ -579,7 +851,7 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
             || original.loopx_execution !== true || original.status !== "completed"
             || original.delta_count !== 0 || original.upstream_turn_id !== null
             || Object.keys(prior).length !== keys.length
-            || keys.some(key => JSON.stringify(prior[key]) !== JSON.stringify(request[key]))
+            || keys.some(key => !Object.hasOwn(prior, key) || !sameReportRequestField(key, prior[key], request[key]))
             || result.schema_version !== "loopx_turn_execution_v0" || result.ok !== false
             || result.mode !== "run_once" || result.status !== "failed" || result.result_kind !== "host_failure"
             || result.reason !== "first-party Host runtime rejected: stale_goal_authority"
@@ -609,7 +881,8 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
       throw new EffectRuntimeRequestError("launch recovery must retain the original native Turn key");
     }
   } else if (request.report_window_id !== undefined || request.report_subscription_revision !== undefined
-      || request.resume_turn_key !== undefined || params.report_settlement_recovery != null || params.report_launch_recovery != null) {
+      || request.resume_turn_key !== undefined || params.report_settlement_recovery != null
+      || params.report_frozen_contract_recovery != null || params.report_launch_recovery != null) {
     throw new EffectRuntimeRequestError("report fields belong only to an original calendar report");
   }
   let refreshScope = false;
@@ -626,11 +899,14 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
       // external-conversation isolation boundary.
       const knownSelfRegistration = current.binding.goal_scope === "all_registered"
         && scope.without_actor && current.session.manager_authorization_scope_id === scope.without_actor;
-      // A due report may enter only the existing context-preparation owner.
-      // It must discard old model context before strict execution admission;
-      // this phase never updates the saved scope hash or permits a model call.
+      // A due report or steward native follow-up may enter only the existing
+      // context-preparation owner. It must discard old model context before
+      // strict execution admission; this phase never updates the saved scope
+      // hash or permits a model call.
+      const supportsContextRebind = request.work_kind === "report"
+        || request.work_kind === "native_turn" || request.work_kind === undefined;
       rebindContext = !knownSelfRegistration && current.binding.goal_scope === "all_registered"
-        && request.work_kind === "report" && params.preparing_model_context === true;
+        && supportsContextRebind && params.preparing_model_context === true;
       if (!knownSelfRegistration && !observationOnly && !rebindContext) {
         throw new EffectRuntimeRequestError("the original portfolio changed beyond the prepared steward creation");
       }
@@ -650,6 +926,15 @@ export const STEWARD_MONITOR_TARGET = "steward-portfolio-watch";
 function isStewardMonitorTodo(row: JsonObject): boolean {
   return row.target_key === STEWARD_MONITOR_TARGET && row.task_class === "continuous_monitor"
     && row.claimed_by === AGENT_ID && (row.watch_only === true || row.watch_only === "true");
+}
+
+function isStewardNativeMonitorTodo(row: JsonObject): boolean {
+  if (row.target_key === STEWARD_MONITOR_TARGET) return isStewardMonitorTodo(row);
+  return row.task_class === "continuous_monitor" && row.claimed_by === AGENT_ID
+    && typeof row.target_key === "string"
+    && !row.target_key.startsWith("managed-session-watch.")
+    && !row.target_key.startsWith("steward-monitor-followup:")
+    && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/.test(row.target_key);
 }
 
 /** The monitor Todo is the configuration authority; the binding stores no toggle. */
@@ -711,6 +996,501 @@ function monitorObservation(facts: unknown, previousHash: unknown): JsonObject {
   }
   const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
   return {result_hash: resultHash, material_change: previousHash != null && previousHash !== resultHash};
+}
+
+const PR_SIGNAL_VERDICTS = new Set(["APPROVE", "REQUEST_CHANGES", "NONE"]);
+const PR_AUTHOR_MODES = new Set(["include", "exclude"]);
+const SIGNAL_SCOPE_SCHEMA = "steward_signal_monitor_scope_v0";
+
+export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject | null {
+  if (value === undefined || value === null) return null;
+  const scope = requireJsonObject(value, "steward monitor signal scope");
+  const allowedKeys = new Set(["schema_version", "include_portfolio", "include_inbox", "pr_filter"]);
+  for (const key of Object.keys(scope)) {
+    if (!allowedKeys.has(key)) {
+      throw new EffectRuntimeRequestError(`unsupported signal_scope field: ${key}`);
+    }
+  }
+  if (scope.schema_version !== SIGNAL_SCOPE_SCHEMA) {
+    throw new EffectRuntimeRequestError(`signal_scope requires schema_version=${SIGNAL_SCOPE_SCHEMA}`);
+  }
+  const includePortfolio = scope.include_portfolio === undefined ? true : scope.include_portfolio;
+  const includeInbox = scope.include_inbox === undefined ? true : scope.include_inbox;
+  if (typeof includePortfolio !== "boolean" || typeof includeInbox !== "boolean") {
+    throw new EffectRuntimeRequestError("signal_scope include_portfolio and include_inbox must be booleans");
+  }
+  let normalizedFilter: JsonObject | null = null;
+  if (scope.pr_filter !== undefined && scope.pr_filter !== null) {
+    const rawFilter = requireJsonObject(scope.pr_filter, "PR signal filter");
+    const allowedFilterKeys = new Set([
+      "exclude_drafts",
+      "exclude_conflicting",
+      "effective_verdicts",
+      "required_approver_declarations",
+      "author_mode",
+      "authors",
+      "min_stalled_hours",
+    ]);
+    for (const key of Object.keys(rawFilter)) {
+      if (!allowedFilterKeys.has(key)) {
+        throw new EffectRuntimeRequestError(`unsupported pr_filter field: ${key}`);
+      }
+    }
+    const nextFilter: JsonObject = {};
+    for (const boolKey of ["exclude_drafts", "exclude_conflicting"] as const) {
+      if (rawFilter[boolKey] !== undefined) {
+        if (typeof rawFilter[boolKey] !== "boolean") {
+          throw new EffectRuntimeRequestError(`pr_filter.${boolKey} must be a boolean`);
+        }
+        nextFilter[boolKey] = rawFilter[boolKey];
+      }
+    }
+    if (rawFilter.required_approver_declarations !== undefined) {
+      if (!Array.isArray(rawFilter.required_approver_declarations) || rawFilter.required_approver_declarations.length === 0) {
+        throw new EffectRuntimeRequestError("pr_filter.required_approver_declarations must be a non-empty array");
+      }
+      const tokens = rawFilter.required_approver_declarations.map((entry) =>
+        requireNonEmptyString(entry, "pr_filter.required_approver_declarations[]").toLowerCase(),
+      );
+      nextFilter.required_approver_declarations = [...new Set(tokens)].sort();
+    }
+    if (rawFilter.effective_verdicts !== undefined) {
+      if (!Array.isArray(rawFilter.effective_verdicts) || rawFilter.effective_verdicts.length === 0) {
+        throw new EffectRuntimeRequestError("pr_filter.effective_verdicts must be a non-empty array");
+      }
+      const verdicts = rawFilter.effective_verdicts.map((item) => {
+        if (typeof item !== "string" || !PR_SIGNAL_VERDICTS.has(item)) {
+          throw new EffectRuntimeRequestError(`invalid pr_filter.effective_verdicts entry: ${String(item)}`);
+        }
+        return item;
+      });
+      nextFilter.effective_verdicts = [...new Set(verdicts)];
+    }
+    if (rawFilter.author_mode !== undefined || rawFilter.authors !== undefined) {
+      if (typeof rawFilter.author_mode !== "string" || !PR_AUTHOR_MODES.has(rawFilter.author_mode)) {
+        throw new EffectRuntimeRequestError("pr_filter.author_mode must be include or exclude");
+      }
+      if (!Array.isArray(rawFilter.authors) || rawFilter.authors.length === 0) {
+        throw new EffectRuntimeRequestError("pr_filter.authors must be a non-empty array when author_mode is set");
+      }
+      const authors = rawFilter.authors.map((entry) => requireNonEmptyString(entry, "pr_filter.authors[]").toLowerCase());
+      nextFilter.author_mode = rawFilter.author_mode;
+      nextFilter.authors = [...new Set(authors)].sort();
+    }
+    if (rawFilter.min_stalled_hours !== undefined) {
+      if (
+        typeof rawFilter.min_stalled_hours !== "number"
+        || !Number.isFinite(rawFilter.min_stalled_hours)
+        || rawFilter.min_stalled_hours <= 0
+      ) {
+        throw new EffectRuntimeRequestError("pr_filter.min_stalled_hours must be a positive finite number");
+      }
+      nextFilter.min_stalled_hours = rawFilter.min_stalled_hours;
+    }
+    normalizedFilter = nextFilter;
+  }
+  return {
+    schema_version: SIGNAL_SCOPE_SCHEMA,
+    include_portfolio: includePortfolio,
+    include_inbox: includeInbox,
+    ...(normalizedFilter !== null ? { pr_filter: normalizedFilter } : {}),
+  };
+}
+
+function prAuthorLogin(item: JsonObject): string {
+  const authorObj = jsonObject(item.author);
+  const raw = authorObj ? authorObj.login : item.author;
+  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+}
+
+function actionableExactHeadReviewVerdict(
+  review: JsonObject,
+): "DISMISSED" | "CONFLICT" | "APPROVE" | "REQUEST_CHANGES" | null {
+  if (review.state === "DISMISSED") return "DISMISSED";
+  const verdict = review.verdict === "APPROVE" || review.verdict === "REQUEST_CHANGES" ? review.verdict : null;
+  if (review.valid_verdict_review === true) return verdict;
+  const formal = review.author_is_pr_author === true
+    ? null
+    : (review.formal_github_verdict === "APPROVE" || review.formal_github_verdict === "REQUEST_CHANGES"
+      ? review.formal_github_verdict
+      : null);
+  if (formal !== null && verdict !== null && formal !== verdict) return "CONFLICT";
+  if (formal !== null) return formal;
+  return null;
+}
+
+function classifyApprovalSource(review: JsonObject): string {
+  const declaration = String(review.reviewer_declaration ?? "").trim().toLowerCase();
+  if (declaration) {
+    if (declaration.includes("gpt") || declaration.includes("openai")) {
+      return "declared_gpt_openai";
+    }
+    if (declaration.includes("gemini") || declaration.includes("google") || declaration.includes("antigravity")) {
+      return "declared_gemini_antigravity";
+    }
+    return "declared_other";
+  }
+  if (review.valid_verdict_review === true) {
+    return "legacy_bilingual_no_declaration";
+  }
+  if (review.author_is_pr_author !== true && review.formal_github_verdict === "APPROVE") {
+    return "formal_github_approved_no_declaration";
+  }
+  return "other_approved";
+}
+
+function activeExactHeadReviewMap(
+  reviewSummary: JsonObject,
+): { latestByActor: Map<string, { verdict: string; declaration: string; review: JsonObject }>; hasConflict: boolean } {
+  const exactReviews = Array.isArray(reviewSummary.exact_head_reviews) ? reviewSummary.exact_head_reviews : [];
+  const latestByActor = new Map<string, { verdict: string; declaration: string; review: JsonObject }>();
+  let hasConflict = reviewSummary.has_review_conflict === true;
+  for (const entry of exactReviews) {
+    const review = jsonObject(entry);
+    if (!review) continue;
+    const actionable = actionableExactHeadReviewVerdict(review);
+    if (actionable === null) continue;
+    const actorKey = `${String(review.author_login ?? "").trim().toLowerCase()}\0${String(review.reviewer_declaration ?? "").trim().toLowerCase()}`;
+    if (actionable === "DISMISSED") {
+      latestByActor.delete(actorKey);
+    } else if (actionable === "CONFLICT") {
+      hasConflict = true;
+      latestByActor.set(actorKey, {
+        verdict: "REQUEST_CHANGES",
+        declaration: String(review.reviewer_declaration ?? "").toLowerCase(),
+        review,
+      });
+    } else {
+      latestByActor.set(actorKey, {
+        verdict: actionable,
+        declaration: String(review.reviewer_declaration ?? "").toLowerCase(),
+        review,
+      });
+    }
+  }
+  return { latestByActor, hasConflict };
+}
+
+function hasMatchingApprovedReviewerDeclaration(item: JsonObject, requiredTokens: string[]): boolean {
+  const reviewSummary = jsonObject(item.review_summary);
+  if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
+    return false;
+  }
+  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
+  if (hasConflict) return false;
+  return Array.from(latestByActor.values()).some(
+    (entry) => entry.verdict === "APPROVE" && requiredTokens.some((tok) => entry.declaration.includes(tok)),
+  );
+}
+
+function collectApprovalSources(item: JsonObject): string[] {
+  const reviewSummary = jsonObject(item.review_summary);
+  if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
+    return [];
+  }
+  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
+  if (hasConflict) return [];
+  const sources = new Set<string>();
+  for (const entry of latestByActor.values()) {
+    if (entry.verdict === "APPROVE") {
+      sources.add(classifyApprovalSource(entry.review));
+    }
+  }
+  if (sources.size === 0 && Array.isArray(reviewSummary.approval_sources)) {
+    for (const raw of reviewSummary.approval_sources) {
+      if (typeof raw === "string" && raw.trim()) sources.add(raw.trim());
+    }
+  }
+  if (sources.size === 0) {
+    sources.add("other_approved");
+  }
+  return [...sources].sort();
+}
+
+function buildApprovalSourceBuckets(items: JsonObject[]): JsonObject {
+  const buckets = new Map<string, Set<number>>();
+  for (const item of items) {
+    const prNumber = typeof item.number === "number" && Number.isInteger(item.number) ? item.number : null;
+    if (prNumber === null) continue;
+    for (const source of collectApprovalSources(item)) {
+      let numbers = buckets.get(source);
+      if (!numbers) {
+        numbers = new Set<number>();
+        buckets.set(source, numbers);
+      }
+      numbers.add(prNumber);
+    }
+  }
+  return Object.fromEntries(
+    [...buckets.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([bucket, numbers]) => [bucket, [...numbers].sort((a, b) => a - b)]),
+  );
+}
+
+function hasIncompleteReviewCoverage(item: JsonObject, reviewSummary: JsonObject | null): boolean {
+  return item.reviews_coverage_incomplete === true || reviewSummary?.reviews_coverage_incomplete === true;
+}
+
+const MICROS_PER_HOUR = 3_600_000_000n;
+
+function stalledAgeThresholdMicros(hours: number): bigint {
+  const [mantissa, exponent = "0"] = hours.toString().split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  const shift = Number(exponent) - fraction.length;
+  const micros = BigInt(whole + fraction) * MICROS_PER_HOUR;
+  if (shift >= 0) return micros * 10n ** BigInt(shift);
+  const divisor = 10n ** BigInt(-shift);
+  // Ages are integral microseconds, so a fractional cutoff must round up.
+  return (micros + divisor - 1n) / divisor;
+}
+
+function classifyStalledBucket(stalledAgeMicros: bigint, authorReplyBypass: boolean): string {
+  if (authorReplyBypass) return "awaiting_maintainer_reply";
+  if (stalledAgeMicros >= 168n * MICROS_PER_HOUR) return "7d_plus";
+  if (stalledAgeMicros >= 72n * MICROS_PER_HOUR) return "72h_plus";
+  if (stalledAgeMicros >= 24n * MICROS_PER_HOUR) return "24h_to_72h";
+  return "under_24h";
+}
+
+function filterScopedRepositoryItems(
+  rawItems: unknown[],
+  filter: JsonObject | null,
+  observedAtValue: unknown,
+): { items: JsonObject[]; observationIncomplete: boolean } {
+  const thresholdMicros = typeof filter?.min_stalled_hours === "number"
+    ? stalledAgeThresholdMicros(filter.min_stalled_hours) : null;
+  const observedAtMicros = thresholdMicros !== null && typeof observedAtValue === "string"
+    ? parseTodoTimestampMicros(observedAtValue.trim()) : null;
+  if (thresholdMicros !== null && observedAtMicros === null) {
+    throw new EffectRuntimeRequestError("scoped monitor min_stalled_hours requires a valid observed_at timestamp");
+  }
+  const effectiveVerdicts = Array.isArray(filter?.effective_verdicts)
+    ? new Set(filter.effective_verdicts.map(String))
+    : null;
+  const requiredApprovers = Array.isArray(filter?.required_approver_declarations)
+    ? filter.required_approver_declarations.map(String)
+    : null;
+  const authorMode = typeof filter?.author_mode === "string" ? filter.author_mode : null;
+  const authors = Array.isArray(filter?.authors) ? new Set(filter.authors.map(String)) : null;
+
+  const matched: JsonObject[] = [];
+  for (const rawItem of rawItems) {
+    const item = jsonObject(rawItem);
+    if (!item) continue;
+    if (filter?.exclude_drafts === true && item.isDraft === true) continue;
+    if (authorMode !== null && authors !== null) {
+      const login = prAuthorLogin(item);
+      if (authorMode === "include" && (!login || !authors.has(login))) continue;
+      if (authorMode === "exclude" && login && authors.has(login)) continue;
+    }
+    const reviewSummary = jsonObject(item.review_summary);
+    if (hasIncompleteReviewCoverage(item, reviewSummary)) {
+      return { items: [], observationIncomplete: true };
+    }
+    if (
+      filter?.exclude_conflicting === true
+      && (String(item.mergeable ?? "").toUpperCase() === "CONFLICTING" || reviewSummary?.has_review_conflict === true)
+    ) {
+      continue;
+    }
+    if (effectiveVerdicts !== null) {
+      const verdict = String(reviewSummary?.effective_verdict ?? "NONE");
+      if (!effectiveVerdicts.has(verdict)) continue;
+    }
+    if (requiredApprovers !== null && !hasMatchingApprovedReviewerDeclaration(item, requiredApprovers)) {
+      continue;
+    }
+    if (thresholdMicros !== null && observedAtMicros !== null) {
+      const authorReplied = item.author_replied_after_request_changes === true
+        || reviewSummary?.author_replied_after_request_changes === true;
+      const hasExplicitStalledSince = Object.prototype.hasOwnProperty.call(item, "stalled_since")
+        || (reviewSummary !== null && Object.prototype.hasOwnProperty.call(reviewSummary, "stalled_since"));
+      const rawStalledSince = typeof item.stalled_since === "string"
+        ? item.stalled_since
+        : (typeof reviewSummary?.stalled_since === "string" ? reviewSummary.stalled_since : null);
+      if (
+        hasExplicitStalledSince
+        && rawStalledSince === null
+        && effectiveVerdicts !== null
+        && effectiveVerdicts.size === 1
+        && effectiveVerdicts.has("REQUEST_CHANGES")
+      ) {
+        continue;
+      }
+      // Fail closed when comment pagination did not reach the stalled anchor or a newer
+      // author/maintainer reply, so evicted replies cannot drop awaiting_maintainer_reply.
+      const commentsCoverageIncomplete = item.comments_coverage_incomplete === true
+        || reviewSummary?.comments_coverage_incomplete === true;
+      if (commentsCoverageIncomplete) {
+        return { items: [], observationIncomplete: true };
+      }
+      const basisIso = rawStalledSince ?? (typeof item.updatedAt === "string" ? item.updatedAt : null);
+      const basisMicros = basisIso === null ? null : parseTodoTimestampMicros(basisIso.trim());
+      const stalledAgeMicros = basisMicros === null ? null : observedAtMicros - basisMicros;
+      const authorReplyBypass = authorReplied && authorMode === "exclude";
+      const thresholdMet = stalledAgeMicros !== null && stalledAgeMicros >= thresholdMicros;
+      if (!authorReplyBypass && !thresholdMet) {
+        continue;
+      }
+      matched.push({
+        ...item,
+        stalled_threshold_met: thresholdMet,
+        stalled_bucket: classifyStalledBucket(stalledAgeMicros ?? 0n, authorReplyBypass),
+      });
+    } else {
+      matched.push(item);
+    }
+  }
+  return { items: matched, observationIncomplete: false };
+}
+
+const PAGINATION_AND_DERIVED_ITEM_FIELDS = [
+  "reviews_coverage_incomplete",
+] as const;
+
+const PAGINATION_AND_DERIVED_REVIEW_SUMMARY_FIELDS = [
+  "reviews_coverage_incomplete",
+  "approval_sources",
+] as const;
+
+const AGE_FILTER_ITEM_FIELDS = [
+  "stalled_since",
+  "author_replied_after_request_changes",
+  "comments_coverage_incomplete",
+  "stalled_threshold_met",
+  "stalled_bucket",
+] as const;
+
+const AGE_FILTER_REVIEW_SUMMARY_FIELDS = [
+  "latest_request_changes_review_id",
+  "stalled_since",
+  "author_replied_after_request_changes",
+  "comments_coverage_incomplete",
+] as const;
+
+function omitKeys(obj: JsonObject, keysToOmit: readonly string[]): JsonObject {
+  const omit = new Set(keysToOmit);
+  return Object.fromEntries(Object.entries(obj).filter(([key]) => !omit.has(key)));
+}
+
+function projectRepositoryItemForMaterialHash(rawItem: unknown, usesStalledAgeFilter: boolean): unknown {
+  const item = jsonObject(rawItem);
+  if (!item) return rawItem;
+  const reviewSummary = jsonObject(item.review_summary);
+  if (usesStalledAgeFilter) {
+    const hasStalledSinceClock = typeof item.stalled_since === "string"
+      || typeof reviewSummary?.stalled_since === "string";
+    const omittedItemFields = hasStalledSinceClock
+      ? ["comments_coverage_incomplete", "updatedAt", ...PAGINATION_AND_DERIVED_ITEM_FIELDS]
+      : ["comments_coverage_incomplete", ...PAGINATION_AND_DERIVED_ITEM_FIELDS];
+    const projectedItem = omitKeys(item, omittedItemFields);
+    if (reviewSummary !== null) {
+      projectedItem.review_summary = omitKeys(reviewSummary, [
+        "comments_coverage_incomplete",
+        ...PAGINATION_AND_DERIVED_REVIEW_SUMMARY_FIELDS,
+      ]);
+    }
+    return projectedItem;
+  }
+  const projectedItem = omitKeys(item, [...AGE_FILTER_ITEM_FIELDS, ...PAGINATION_AND_DERIVED_ITEM_FIELDS]);
+  if (reviewSummary !== null) {
+    projectedItem.review_summary = omitKeys(reviewSummary, [
+      ...AGE_FILTER_REVIEW_SUMMARY_FIELDS,
+      ...PAGINATION_AND_DERIVED_REVIEW_SUMMARY_FIELDS,
+    ]);
+  }
+  return projectedItem;
+}
+
+/** Combine authorized local portfolio, inbox and optional repository signal
+ * snapshots into one deterministic change gate for custom Steward monitors.
+ * Unavailable external signal reads fail closed so transient provider errors
+ * never overwrite the last verified hash or trigger spurious model wakeups. */
+export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
+  const previousHash = typeof params.previous_hash === "string" && params.previous_hash
+    ? params.previous_hash : null;
+  const incompleteObservation: JsonObject = {
+    result_hash: previousHash,
+    material_change: false,
+    observation_incomplete: true,
+    own_monitor_bookkeeping_excluded: true,
+  };
+  const signalScope = normalizeStewardSignalMonitorScope(params.signal_scope);
+  const repo = params.repository_snapshot == null ? null : requireJsonObject(params.repository_snapshot, "repository signal");
+  if (repo !== null && (repo.status === "unavailable" || repo.truncated === true || !Array.isArray(repo.items))) {
+    return incompleteObservation;
+  }
+  const portfolio = params.portfolio_observation == null ? null
+    : requireJsonObject(params.portfolio_observation, "portfolio observation");
+  const inboxItems = Array.isArray(params.inbox_items) ? params.inbox_items : [];
+  const rawRepoItems = repo === null ? null : (Array.isArray(repo.items) ? repo.items : []);
+  if (signalScope === null && rawRepoItems !== null) {
+    for (const rawItem of rawRepoItems) {
+      const item = jsonObject(rawItem);
+      if (item && hasIncompleteReviewCoverage(item, jsonObject(item.review_summary))) {
+        return incompleteObservation;
+      }
+    }
+  }
+  const prFilter = signalScope === null ? null : jsonObject(signalScope.pr_filter);
+  const rawMinStalledHours = prFilter?.min_stalled_hours;
+  const usesStalledAgeFilter = typeof rawMinStalledHours === "number"
+    && Number.isFinite(rawMinStalledHours)
+    && rawMinStalledHours > 0;
+  const scopedResult = signalScope !== null && rawRepoItems !== null
+    ? filterScopedRepositoryItems(
+      rawRepoItems,
+      prFilter,
+      params.observed_at ?? repo?.observed_at,
+    )
+    : null;
+  if (scopedResult?.observationIncomplete) {
+    return incompleteObservation;
+  }
+  const scopedRepoItems = scopedResult === null ? null : scopedResult.items;
+  const baseRepoItems = scopedRepoItems ?? rawRepoItems;
+  const hashedRepoItems = baseRepoItems === null
+    ? null
+    : baseRepoItems.map((item) => projectRepositoryItemForMaterialHash(item, usesStalledAgeFilter));
+  const includePortfolio = signalScope === null ? true : signalScope.include_portfolio === true;
+  const includeInbox = signalScope === null ? true : signalScope.include_inbox === true;
+  const facts = signalScope === null
+    ? {
+      portfolio_hash: portfolio?.result_hash ?? null,
+      inbox_items: inboxItems,
+      repository_items: hashedRepoItems,
+    }
+    : {
+      signal_scope: signalScope,
+      portfolio_hash: includePortfolio ? (portfolio?.result_hash ?? null) : null,
+      inbox_items: includeInbox ? inboxItems : [],
+      repository_items: hashedRepoItems,
+    };
+  const clocks = new Set(["snapshot_id", "portfolio_snapshot_id", "collected_at",
+    "collection_completed_at", "generated_at", "evaluated_at", "age_seconds", "observed_at"]);
+  function canonical(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(canonical);
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
+      .filter(([key]) => !clocks.has(key)).sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, item]) => [key, canonical(item)]));
+    return value;
+  }
+  const effectiveVerdicts = Array.isArray(prFilter?.effective_verdicts)
+    ? new Set(prFilter.effective_verdicts.map(String))
+    : null;
+  const approvalSourceBuckets = scopedRepoItems !== null && effectiveVerdicts?.has("APPROVE")
+    ? buildApprovalSourceBuckets(scopedRepoItems)
+    : null;
+  const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
+  return {
+    result_hash: resultHash,
+    material_change: previousHash !== resultHash,
+    observation_incomplete: false,
+    own_monitor_bookkeeping_excluded: true,
+    ...(scopedRepoItems !== null ? { scoped_repository_items: scopedRepoItems } : {}),
+    ...(approvalSourceBuckets !== null ? { approval_source_buckets: approvalSourceBuckets } : {}),
+  };
 }
 
 /** The local Agent watches its native work, never the private steward portfolio.

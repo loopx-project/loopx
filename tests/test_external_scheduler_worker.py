@@ -579,6 +579,7 @@ counter.write_text(str(n))
 if n>1:
     assert os.environ.get('LOOPX_HOST_RETRY_SESSION_ID') == {session!r}
 result={receipt!r}
+result['host_attempt_id'] = os.environ['LOOPX_HOST_ATTEMPT_ID']
 if {recover_at!r} is not None and n=={recover_at!r}:
     result.pop('host_failure');result.update(ok=True,return_code=0)
 print(json.dumps(result))
@@ -725,7 +726,13 @@ def test_core_deadline_during_retry_backoff_does_not_launch_again(tmp_path, monk
 
 
 @pytest.mark.parametrize("stdout,returncode", [(b'{"ok":true}', 0), (b'{"ok":false}', 1),
-                                               (b'{"ok":true,"session":', 0), (b'{}', 0)])
+    (b'{"ok":true,"session":', 0), (b'{}', 0),
+    pytest.param({"ok": True, "session": {"binding_scope": "agent", "session_id": "session-b"}},
+        0, id="foreign-success"),
+    pytest.param({"ok": False, "session": {"binding_scope": "agent", "session_id": "session-b"},
+        "host_failure": {"schema_version": "loopx_turn_host_failure_v0", "kind": "provider_capacity",
+            "attempt": 1, "retryable": True, "retry": {"strategy": "same_configuration",
+                "max_attempts": 3, "backoff_seconds": 30}}}, 1, id="foreign-capacity")])
 def test_unconfirmed_receipt_never_clears_original_session(tmp_path, monkeypatch, stdout, returncode):
     from loopx.extensions.process_runtime import CappedProcessResult
     args, count = _guarded_host(tmp_path, kind="provider_capacity")
@@ -735,12 +742,53 @@ def test_unconfirmed_receipt_never_clears_original_session(tmp_path, monkeypatch
     def response(*a, **kw):
         if not count.exists():
             return original(*a, **kw)
-        return CappedProcessResult(returncode, stdout, None)
+        response_bytes = (json.dumps({
+            **stdout, "host_attempt_id": kw["environment"]["LOOPX_HOST_ATTEMPT_ID"],
+        }).encode() if isinstance(stdout, dict) else stdout)
+        return CappedProcessResult(returncode, response_bytes, None)
     monkeypatch.setattr(worker, "_run_wake", response)
     assert worker.run_worker(args, clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)) == 2
     state = json.loads(Path(args.state_file).read_text())["host_attempt"]
     assert state["host_failure"]["kind"] == "unknown"
     assert state["session_id"] == "session-a" and state["attempt"] == 2
+
+
+@pytest.mark.parametrize("result", ["missing-attempt", "previous-success", "previous-retryable-failure"])
+def test_guarded_cli_requires_receipt_for_the_original_attempt(tmp_path, result):
+    failed = result == "previous-retryable-failure"
+    args, count = _guarded_host(tmp_path, kind="provider_capacity", recover_at=None if failed else 1)
+    host = tmp_path / "host.py"
+    original = host.read_text()
+    binding = "result['host_attempt_id'] = os.environ['LOOPX_HOST_ATTEMPT_ID']\n"
+    assert original.count(binding) == 1
+    wrong_binding = (
+        "attempt = os.environ['LOOPX_HOST_ATTEMPT_ID']\n"
+        "result['host_attempt_id'] = ('0' if attempt[0] != '0' else '1') + attempt[1:]\n"
+    )
+    host.write_text(original.replace(binding, "" if result == "missing-attempt" else wrong_binding))
+    payload = json.dumps(_hint_payload(should_run=True))
+    _write_executable(Path(args.cli_bin), f"#!{sys.executable}\nprint({payload!r})\n")
+    command = [sys.executable, str(SCRIPTS / "external_scheduler_worker.py"),
+               "--cli-bin", args.cli_bin, "--registry", args.registry,
+               "--goal-id", args.goal_id, "--agent-id", args.agent_id,
+               "--state-file", args.state_file, "--wake-cmd", args.wake_cmd,
+               "--wake-host-failure", "--once"]
+    first = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert first.returncode == (1 if failed else 2), first.stdout + first.stderr
+    state = Path(args.state_file)
+    retained = json.loads(state.read_text())["host_attempt"]
+    assert retained["host_failure"]["kind"] == "unknown"
+    assert retained["host_failure"]["retryable"] is False
+    assert retained["session_id"] is None and count.read_text() == "1"
+    witness = Path(args.state_file + ".host-attempt")
+    assert json.loads(witness.read_text()) == {"pending": True}
+
+    host.write_text(original)
+    second = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert second.returncode == 2 and "host_failure_hold" in second.stdout, second.stderr
+    assert json.loads(state.read_text())["host_attempt"] == retained
+    assert json.loads(witness.read_text()) == {"pending": True}
+    assert count.read_text() == "1"
 
 
 def test_guarded_cli_restart_keeps_hard_failure_and_public_safe_liveness(tmp_path):
@@ -1101,3 +1149,47 @@ def test_success_committed_before_lock_supersedes_contender_observation(tmp_path
     assert worker.run_worker(args) == 0
     assert ordinary.exists() and calls.read_text() == "1"
     assert json.loads(witness.read_text()) == {"pending": False}
+
+
+def test_external_worker_disables_core_dumps_and_logs_wake_stderr_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    if os.name == "posix":
+        import resource
+
+        recorded: list[tuple[int, int]] = []
+        monkeypatch.setattr(resource, "getrlimit", lambda kind: (1024, 2048))
+        monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: recorded.append(limits))
+        worker._disable_core_dumps()
+        assert recorded == [(0, 2048)]
+
+    registry = tmp_path / "registry.json"
+    registry.write_text("{}")
+    args = argparse.Namespace(
+        cli_bin="loopx",
+        registry=str(registry),
+        runtime_root=str(tmp_path / "runtime"),
+        runtime_profile="generic_cli",
+        goal_id="goal-1",
+        agent_id="agent-1",
+        state_file=str(tmp_path / "state.json"),
+        wake_cmd="false",
+        wake_host_failure=False,
+        wake_stop_exit_code=None,
+        once=True,
+        error_backoff_seconds=5.0,
+        quota_timeout_seconds=10.0,
+        wake_timeout_seconds=10.0,
+    )
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *a, **kw: _hint_payload(should_run=True))
+    from loopx.extensions.process_runtime import CappedProcessResult
+
+    monkeypatch.setattr(
+        worker,
+        "_run_wake",
+        lambda *a, **kw: CappedProcessResult(1, b"", None, b"line 1\nTraceback: runtime node failed\n"),
+    )
+    rc = worker.run_worker(args)
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "wake_failed" in out and "stderr_tail=" in out and "Traceback: runtime node failed" in out

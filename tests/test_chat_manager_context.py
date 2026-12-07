@@ -1,5 +1,6 @@
 """Manager scope, restart migration and per-turn Core evidence contracts."""
 
+from contextlib import closing
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -7,12 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-import loopx.chat_manager_context as context
+import loopx.chat.manager_context as context
 from loopx.chat_manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_AGENT_OBJECTIVE,
     MANAGER_CONTEXT_VERSION,
     manager_model_config,
+    manager_skill_text,
     manager_workspace,
 )
 from loopx.chat_agent import CodexChatAgentError
@@ -442,8 +444,8 @@ def test_manager_prompt_uses_the_window_source_health_rows_as_guidance():
 
     The rows ship as data in every Turn; without a matching sentence the answer
     only reads remote_evidence, and a source that was declared but contributed
-    nothing stays an unexplained gap. The wording also keeps the coverage effect
-    explicitly guidance rather than a machine-checked obligation.
+    nothing stays an unexplained gap. The prompt identifies the coverage effect
+    as guidance.
     """
 
     assert "evidence_window.source_health carries one typed row per declared source" in (
@@ -451,7 +453,9 @@ def test_manager_prompt_uses_the_window_source_health_rows_as_guidance():
     )
     assert "including the local source" in MANAGER_AGENT_OBJECTIVE
     assert "next_action as the repair" in MANAGER_AGENT_OBJECTIVE
-    assert "not a machine-checked obligation" in MANAGER_AGENT_OBJECTIVE
+    assert "Read coverage_effect as guidance about what that gap can support" in (
+        MANAGER_AGENT_OBJECTIVE
+    )
 
 
 def test_manager_reporting_guidance_scopes_diagnostics_to_the_requested_answer():
@@ -930,8 +934,11 @@ def test_trusted_manager_profile_drives_host_and_session_readback(
     assert resumed is False
     assert starts[0]["runtime_profile"] == "trusted_owner"
     assert starts[0]["sandbox"] == "danger-full-access"
-    assert "normal tools and skills" in starts[0]["objective"]
-    assert "Do not inspect arbitrary repositories" not in starts[0]["objective"]
+    assert starts[0]["workspace_instructions_loaded"] is True
+    assert starts[0]["objective"] == ""
+    agents_text = starts[0]["work_dir"].joinpath("AGENTS.md").read_text(encoding="utf-8")
+    assert "normal tools and skills" in agents_text
+    assert "Do not inspect arbitrary repositories" not in agents_text
     readback = store.public_session(session)["manager_runtime"]
     assert readback["runtime_profile"] == "trusted_owner"
     assert readback["sandbox"] == "danger-full-access"
@@ -981,7 +988,11 @@ def test_external_manager_channel_remains_restricted_without_scoped_host_grant(
 
     assert starts[0]["runtime_profile"] == "restricted"
     assert starts[0]["sandbox"] == "read-only"
-    assert "Do not inspect arbitrary repositories" in starts[0]["objective"]
+    assert starts[0]["workspace_instructions_loaded"] is True
+    assert starts[0]["objective"] == manager_skill_text()
+    agents_text = starts[0]["work_dir"].joinpath("AGENTS.md").read_text(encoding="utf-8")
+    assert "Do not inspect arbitrary repositories" in agents_text
+    assert "normal tools and skills" not in agents_text
     readback = store.public_session(session)["manager_runtime"]
     assert readback["runtime_profile"] == "restricted"
     assert readback["status"] == "external_audience_restricted"
@@ -1209,7 +1220,7 @@ def test_legacy_manager_migrates_without_project_and_refreshes_each_turn(
         return snapshot
 
     monkeypatch.setattr(context, "manager_turn_context", fresh)
-    try:
+    with closing(runtime):
         for index in range(2):
             turn, created = runtime.submit_turn(
                 session_id=session["session_id"],
@@ -1238,8 +1249,6 @@ def test_legacy_manager_migrates_without_project_and_refreshes_each_turn(
             for m in store.messages(session["session_id"])
             if m["role"] == "user"
         )
-    finally:
-        runtime.close()
 
 
 def test_external_session_anchor_never_supplies_read_authority(monkeypatch, tmp_path):
@@ -1413,7 +1422,7 @@ def test_empty_external_authority_never_reaches_the_model(monkeypatch, tmp_path)
         codex_home=str(runtime.codex_home),
     )
     runtime.adapters[session["session_id"]] = adapter
-    try:
+    with closing(runtime):
         turn, _ = runtime.submit_turn(
             session_id=session["session_id"],
             client_turn_id="revoked-scope",
@@ -1427,8 +1436,6 @@ def test_empty_external_authority_never_reaches_the_model(monkeypatch, tmp_path)
         assert done["status"] == "failed"
         assert done["error_code"] == "manager_authorization_unavailable"
         assert adapter.messages == []
-    finally:
-        runtime.close()
 
 
 def test_changed_external_scope_rotates_upstream_before_model_call(
@@ -1482,7 +1489,7 @@ def test_changed_external_scope_rotates_upstream_before_model_call(
         ),
     )
     runtime.adapters[session["session_id"]] = old_adapter
-    try:
+    with closing(runtime):
         turn, _ = runtime.submit_turn(
             session_id=session["session_id"],
             client_turn_id="changed-scope",
@@ -1517,8 +1524,6 @@ def test_changed_external_scope_rotates_upstream_before_model_call(
         assert retried["status"] == "completed"
         assert len(starts) == 1
         assert len(replacement.messages) == 2
-    finally:
-        runtime.close()
 
 
 def test_external_handoff_rechecks_the_exact_goal_scope_after_model_return(
@@ -1597,7 +1602,7 @@ def test_external_handoff_rechecks_the_exact_goal_scope_after_model_return(
         manager_authorization_scope_id=scope_id,
     )
     runtime.adapters[session["session_id"]] = adapter
-    try:
+    with closing(runtime):
         turn, _ = runtime.submit_turn(
             session_id=session["session_id"],
             client_turn_id="same-alias-handoff",
@@ -1612,8 +1617,6 @@ def test_external_handoff_rechecks_the_exact_goal_scope_after_model_return(
         )
         assert done["status"] == "completed"
         assert checks == [False]
-    finally:
-        runtime.close()
 
 
 def test_current_external_scope_is_fresh_and_excludes_other_labels(
@@ -1659,17 +1662,8 @@ def test_current_external_scope_is_fresh_and_excludes_other_labels(
     assert reads == ["currently-authorized"]
 
 
-@pytest.mark.parametrize("mode", ["metadata_touch", "bound_steward_goal_added"])
-def test_remote_evidence_without_ssh_grants_recollects_on_concurrent_registry_update(
-    monkeypatch, tmp_path, mode
-):
-    """Non-Codex stewards pass remote_evidence=True; without SSH grants they still recover once."""
-    registry = tmp_path / "registry.json"
-    payload = {"goals": [{"id": "authorized", "goal_instance_id": "ginst_" + "a" * 32}]}
-    registry.write_text(json.dumps(payload))
-    collect = context.build_goal_portfolio
-    calls = []
-    session = {
+def _bound_manager_session(tmp_path):
+    return {
         "goal_id": "loopx-manager",
         "channel_id": "manager.external.native." + "b" * 24 + "." + "c" * 24,
         "steward_context": {
@@ -1685,6 +1679,19 @@ def test_remote_evidence_without_ssh_grants_recollects_on_concurrent_registry_up
             "goal_ids": ["authorized"],
         },
     }
+
+
+@pytest.mark.parametrize("mode", ["metadata_touch", "bound_steward_goal_added"])
+def test_remote_evidence_without_ssh_grants_recollects_on_concurrent_registry_update(
+    monkeypatch, tmp_path, mode
+):
+    """Non-Codex stewards pass remote_evidence=True; without SSH grants they still recover once."""
+    registry = tmp_path / "registry.json"
+    payload = {"goals": [{"id": "authorized", "goal_instance_id": "ginst_" + "a" * 32}]}
+    registry.write_text(json.dumps(payload))
+    collect = context.build_goal_portfolio
+    calls = []
+    session = _bound_manager_session(tmp_path)
 
     def racing_collection(**kwargs):
         result = collect(**kwargs)
@@ -1718,3 +1725,87 @@ def test_remote_evidence_without_ssh_grants_recollects_on_concurrent_registry_up
     assert [g["goal_id"] for g in result["goals"]] == expected_ids
     assert result.get("authorization_scope_id")
 
+
+@pytest.mark.parametrize("mutation", ["sync_timestamps_always", "observation_always", "replacement"])
+def test_bound_steward_survives_repeated_sync_timestamp_churn_but_rejects_semantic_changes(
+    monkeypatch, tmp_path, mutation
+):
+    """Repeated updated_at/synced_at touches stay safe on retry; semantic changes still fail closed."""
+    registry = tmp_path / "registry.json"
+    payload = {
+        "updated_at": "2026-11-22T18:00:00Z",
+        "goals": [
+            {
+                "id": "authorized",
+                "goal_instance_id": "ginst_" + "a" * 32,
+                "synced_at": "2026-11-22T18:00:00Z",
+            }
+        ],
+    }
+    registry.write_text(json.dumps(payload))
+    collect = context.build_goal_portfolio
+    calls = []
+    session = _bound_manager_session(tmp_path)
+
+    def racing_collection(**kwargs):
+        result = collect(**kwargs)
+        calls.append(result["inventory_revision"])
+        stamp = f"2026-11-22T18:00:0{len(calls)}Z"
+        payload["updated_at"] = stamp
+        payload["goals"][0]["synced_at"] = stamp
+        if mutation == "observation_always" or (mutation == "replacement" and len(calls) == 2):
+            payload["observation_generation"] = len(calls)
+        if mutation == "replacement" and len(calls) == 2:
+            payload["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+        registry.write_text(json.dumps(payload))
+        return result
+
+    monkeypatch.setattr(context, "build_goal_portfolio", racing_collection)
+    result = context.collect_manager_turn_context(
+        registry,
+        session,
+        tmp_path,
+        lambda _s: ["authorized"],
+        include_details=False,
+        remote_evidence=True,
+    )
+    assert len(calls) == 2
+    if mutation == "sync_timestamps_always":
+        assert result.get("warnings") != ["external_authorization_changed"]
+        assert [g["goal_id"] for g in result["goals"]] == ["authorized"]
+        assert result.get("authorization_scope_id") == context.manager_authorization_scope_id(
+            [{"goal_id": "authorized", "goal_instance_id": "ginst_" + "a" * 32}]
+        )
+    else:
+        assert result["goals"] == []
+        assert result["warnings"] == ["external_authorization_changed"]
+
+
+def test_collect_manager_turn_context_shares_single_effect_runtime_request_scope(
+    monkeypatch, tmp_path
+):
+    from loopx.control_plane import effect_runtime
+
+    revisions = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def spy_cache_enabled(**_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return False
+
+    def spy_manager_turn_context(*_args, **_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"goals": [], "warnings": []}
+
+    monkeypatch.setattr(context, "is_manager_turn_context_cache_enabled", spy_cache_enabled)
+    monkeypatch.setattr(context, "manager_turn_context", spy_manager_turn_context)
+
+    result = context.collect_manager_turn_context(
+        None,
+        {"channel_id": "manager", "goal_id": "anchor"},
+        tmp_path,
+    )
+    assert result == {"goals": [], "warnings": []}
+    assert len(revisions) == 2
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

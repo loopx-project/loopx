@@ -1,5 +1,7 @@
 """A deferred selection must expose a runnable recovery before settlement."""
+import contextlib
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -15,9 +17,84 @@ from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, SELECTED_REPLAN_TODO_ID, TODO_ID,
     _configure_autonomous_replan_fixture, _configure_selected_todo_replan_fixture,
     _configure_selectable_alternative, _heartbeat_receipt_count,
-    _initialize_fixture_authority, _initialize_git_checkout, _projected_cli_args, _run_cli, _run_generated_cli,
+    _initialize_fixture_authority, _initialize_git_checkout, _projected_cli_args,
     _spend_run_count, _write_fixture,
 )
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        import test_quota_settlement_cli as quota_cli
+
+        kwargs = {"raw_guard": raw_guard}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return quota_cli._run_cli(registry_path, runtime, *args, **kwargs)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    code, stdout, _stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    return code, json.loads(stdout)
+
+
+def _run_generated_cli(
+    command: str,
+    *,
+    registry_path: Path,
+    cwd: Path | None = None,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        import test_quota_settlement_cli as quota_cli
+
+        kwargs: dict[str, object] = {"registry_path": registry_path}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return quota_cli._run_generated_cli(command, **kwargs)
+    from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+    argv = shlex.split(command)
+    assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
+    if "--registry" not in argv:
+        argv[1:1] = ["--registry", str(registry_path)]
+    code, stdout, _stderr = _invoke_loopx_entrypoint(argv[1:], cwd=cwd)
+    return code, read_cli_policy_payload(stdout, returncode=code)
 
 
 def _advance_frontier(project, runtime, operation_id):
@@ -36,12 +113,13 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     if initial_replan:
-        _configure_selected_todo_replan_fixture(project, registry, stride_strategy="off")
+        _configure_selected_todo_replan_fixture(project, registry)
     _initialize_fixture_authority(project, runtime, provider="sqlite")
+    use_subprocess = binding == "autonomous_replan" and not initial_replan
     turn = "turn-selection-preempted"
     guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
              "--agent-id", AGENT_ID, "--turn-instance-id", turn, )
-    rc, first = _run_cli(registry, runtime, *guard)
+    rc, first = _run_cli(registry, runtime, *guard, via_subprocess=use_subprocess)
     assert rc == 0, first
     assert first["decision"] == ("autonomous_replan_required" if initial_replan else "run")
     assert first["interaction_contract"]["cli_channel"]["selection_required"]
@@ -54,13 +132,13 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
             trigger["kind"] for trigger in first["autonomous_replan_obligation"]["triggers"]
         }
     if binding == "todo":
-        _configure_selected_todo_replan_fixture(project, registry, stride_strategy="off")
+        _configure_selected_todo_replan_fixture(project, registry)
         selected_id = SELECTED_REPLAN_TODO_ID
     else:
-        _configure_autonomous_replan_fixture(project, runtime, registry, stride_strategy="off")
+        _configure_autonomous_replan_fixture(project, runtime, registry)
         selected_id = TODO_ID
     _advance_frontier(project, runtime, "fixture-frontier-after-selection")
-    rc, selected = _run_cli(registry, runtime, *guard, "--todo-id", selected_id)
+    rc, selected = _run_cli(registry, runtime, *guard, "--todo-id", selected_id, via_subprocess=use_subprocess)
     selection_deferred = binding == "todo"
     expected_before_resume = 2 if selection_deferred else 1
     if selection_deferred:
@@ -84,7 +162,9 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
         assert "--todo-id" not in argv and "--replan-obligation-id" not in argv
         assert _heartbeat_receipt_count(runtime, turn) == 1
         rc, resumed = _run_generated_cli(
-            shlex.join([*argv, "--context-delivery", "off"]), registry_path=registry,
+            shlex.join([*argv, "--context-delivery", "off"]),
+            registry_path=registry,
+            via_subprocess=use_subprocess,
         )
         assert rc == 0, resumed
     receipt = resumed["heartbeat_receipt"]
@@ -123,7 +203,7 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
         assert replay_cli["replan_settlement_contract"] == cli["replan_settlement_contract"]
         assert _heartbeat_receipt_count(runtime, turn) == expected_after_resume
     refresh = next(c for c in cli["next_cli_actions"] if "refresh-state" in c)
-    if binding == "todo":
+    if "<path-to-evidence-linked-goal-vision-replan-contract-v0.json>" in refresh:
         decision = tmp_path / "selection-replan-vision.json"
         decision.write_text(
             json.dumps(
@@ -153,6 +233,9 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
                         "changed": ["Proceed with the first validation slice"],
                         "evidence_refs": ["evidence:selection-replan"],
                     },
+                    "stride_decision": resumed["replan_action_packet"][
+                        "stride_control"
+                    ]["minimal_example"],
                 }
             )
             + "\n",
@@ -166,24 +249,24 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
                        "<surface-id>": "accepted-artifact", "<hypothesis-id>": "adoption",
                        "<probe-kind>": "acceptance", "<evidence-id>": "evidence:readback"}.items():
         refresh = refresh.replace(key, value)
-    rc, result = _run_cli(registry, runtime, *_projected_cli_args(refresh, turn_instance_id=turn), cwd=project)
+    rc, result = _run_cli(registry, runtime, *_projected_cli_args(refresh, turn_instance_id=turn), cwd=project, via_subprocess=use_subprocess)
     assert rc == 0, result
     assert result["settlement_result"]["ok"]
     spend = next(c for c in cli["next_cli_actions"] if "spend-slot" in c)
     spend_args = _projected_cli_args(spend, turn_instance_id=turn)
     for replay in (False, True):
-        rc, result = _run_cli(registry, runtime, *spend_args,  cwd=project)
+        rc, result = _run_cli(registry, runtime, *spend_args, cwd=project, via_subprocess=use_subprocess)
         assert rc == 0, result
         assert result["settlement_result"]["ok"]
         if replay:
             assert result["idempotent_replay"] and not result["appended"]
     assert _spend_run_count(runtime) == 1
-    rc, settled = _run_cli(registry, runtime, *guard)
+    rc, settled = _run_cli(registry, runtime, *guard, via_subprocess=use_subprocess)
     assert rc == 0
     if binding == "autonomous_replan":
         assert settled["effective_action"] == "heartbeat_settled_skip"
     assert settled["heartbeat_receipt"]["settlement_identity"] == identity
-    rc, conflict = _run_cli(registry, runtime, *guard, "--todo-id", "todo_another_selection")
+    rc, conflict = _run_cli(registry, runtime, *guard, "--todo-id", "todo_another_selection", via_subprocess=use_subprocess)
     assert rc == 1 and conflict["ok"] is False
     if binding == "autonomous_replan":
         facts = conflict["action_selection_conflict"]
@@ -203,10 +286,12 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
     assert _spend_run_count(runtime) == 1
 
 
-def _settle_replan_from_captured_actions(project, registry, runtime, turn, actions, identity):
+def _settle_replan_from_captured_actions(
+    project, registry, runtime, turn, actions, identity, *, stride_decision=None,
+):
     refresh = next(c for c in actions if "refresh-state" in c)
     decision = project.parent / "retained-selection-replan.json"
-    decision.write_text(json.dumps({
+    payload = {
         "schema_version": "goal_vision_replan_contract_v0",
         "state": "vision_patch_proposed",
         "vision_patch": {
@@ -222,7 +307,10 @@ def _settle_replan_from_captured_actions(project, registry, runtime, turn, actio
             "changed": ["Complete the review before a fresh delivery Turn"],
             "evidence_refs": ["evidence:recommendation-drift"],
         },
-    }) + "\n", encoding="utf-8")
+    }
+    if stride_decision is not None:
+        payload["stride_decision"] = stride_decision
+    decision.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     refresh = refresh.replace("<path-to-evidence-linked-goal-vision-replan-contract-v0.json>", str(decision))
     for key, value in {"<advanced|blocked|exploration_exhausted|no_followup>": "advanced",
                        "<surface-id>": "accepted-artifact", "<hypothesis-id>": "adoption",
@@ -245,7 +333,7 @@ def test_reentry_never_replaces_retained_selection_with_recommended_todo(tmp_pat
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     if initial_replan:
-        _configure_selected_todo_replan_fixture(project, registry, stride_strategy="off")
+        _configure_selected_todo_replan_fixture(project, registry)
     _initialize_fixture_authority(project, runtime, provider="sqlite")
     turn = "turn-selection-recommendation-drift"
     guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
@@ -264,7 +352,7 @@ def test_reentry_never_replaces_retained_selection_with_recommended_todo(tmp_pat
 
     # The original explicit choice leaves the refreshed frontier while a
     # different recommended Todo becomes visible under a hard replan.
-    _configure_selected_todo_replan_fixture(project, registry, stride_strategy="off")
+    _configure_selected_todo_replan_fixture(project, registry)
     _advance_frontier(project, runtime, "fixture-recommendation-drift")
     retained_todo_id = "todo_chain_000000000001"
     rc, resumed = _run_cli(
@@ -297,6 +385,7 @@ def test_reentry_never_replaces_retained_selection_with_recommended_todo(tmp_pat
     _settle_replan_from_captured_actions(
         project, registry, runtime, turn,
         resumed["interaction_contract"]["cli_channel"]["next_cli_actions"], identity,
+        stride_decision=resumed["replan_action_packet"]["stride_control"]["minimal_example"],
     )
     rc, conflict = _run_cli(
         registry, runtime, *guard, "--todo-id", SELECTED_REPLAN_TODO_ID
@@ -453,7 +542,7 @@ def test_first_inline_result_binds_the_complete_replan_contract(tmp_path, discov
         rc, first = _run_cli(registry, runtime, *guard)
         assert rc == 0 and first["interaction_contract"]["cli_channel"]["selection_required"]
     rc, decision = _run_cli(registry, runtime, *guard,
-                            "--todo-id", SELECTED_REPLAN_TODO_ID, "--turn-envelope")
+                            "--todo-id", SELECTED_REPLAN_TODO_ID)
     assert rc == 0, decision
     assert_complete_turn_decision(decision)
     contract = decision["interaction_contract"]
@@ -487,7 +576,7 @@ def test_first_reentry_does_not_overwrite_concurrently_created_receipt(tmp_path,
     def concurrent_receipt(*args, **kwargs):
         result = original(*args, **kwargs)
         assert result.rejected and result.receipt is None
-        rc, competing = _run_cli(registry, runtime, *guard)
+        rc, competing = _run_cli(registry, runtime, *guard, via_subprocess=True)
         assert rc == 0 and competing["heartbeat_receipt"]["status"] == "committed"
         return result
 
@@ -537,13 +626,13 @@ def test_inline_replan_failure_reports_the_actual_receipt(
     tmp_path, monkeypatch, capsys, provider, failure_stage, limit,
 ):
     from loopx.cli import main
-    from loopx.cli_commands import quota
+    from loopx.cli_commands import quota, quota_result_delivery
     from loopx.control_plane.turn_driver import codex_context, decision_capture
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
-    _configure_selected_todo_replan_fixture(project, registry, stride_strategy="off")
+    _configure_selected_todo_replan_fixture(project, registry)
     _initialize_fixture_authority(project, runtime, provider=provider)
     turn = "turn-inline-replan-publication"
     retained = "todo_chain_000000000001"
@@ -648,7 +737,7 @@ def test_inline_replan_failure_reports_the_actual_receipt(
         elif failure_stage == "registration":
             patch.setattr(codex_context, "record_native_claim_source", fail_registration)
         elif failure_stage in {"capture", "long_no_capture", "long_diagnostic_reference_io"}:
-            patch.setattr(quota, "_prepare_quota_result_context", fail_capture)
+            patch.setattr(quota_result_delivery, "_quota_result_context_activation", fail_capture)
         else:
             patch.setattr(quota, "build_live_quota_should_run_decision", fail_collection)
         code = main([*cli_prefix, "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
@@ -758,7 +847,10 @@ def test_inline_replan_failure_reports_the_actual_receipt(
     assert _heartbeat_receipt_count(runtime, turn) == 1
 
     # Use the captured settlement, without a replacement admission.
-    _settle_replan_from_captured_actions(project, registry, runtime, turn, actions, receipt["settlement_identity"])
+    _settle_replan_from_captured_actions(
+        project, registry, runtime, turn, actions, receipt["settlement_identity"],
+        stride_decision=json.loads(original)["replan_action_packet"]["stride_control"]["minimal_example"],
+    )
     assert _heartbeat_receipt_count(runtime, turn) == 1
 
 
@@ -781,7 +873,7 @@ def test_native_first_selection_publishes_only_final_bound_capture(tmp_path, mon
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn,
         "--todo-id", "todo_chain_000000000001", "--context-delivery", "on",
         "--codex-context-dir", str(native), "--decision-output-dir", str(capture),
-        "--max-page-output-bytes", "4096")
+        "--max-page-output-bytes", "4096", via_subprocess=True)
     assert rc == 0 and presented["ok"], presented
     assert len(json.dumps(presented, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 4096
     original = json.loads((capture / "decision.json").read_text())
@@ -819,13 +911,26 @@ def test_native_first_selection_publishes_only_final_bound_capture(tmp_path, mon
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_captured_direct_replan_command_composes_semantic_writeback_once(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize(("provider", "peer_goal"), [("file", False), ("sqlite", False), ("sqlite", True)])
+def test_captured_direct_replan_command_composes_semantic_writeback_once(tmp_path, monkeypatch, provider, peer_goal):
+    from loopx.control_plane.quota.settlement_workspace_causality import (
+        build_delivery_workspace_causality, delivery_workspace_causality_event_fields,
+    )
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
-    _configure_selected_todo_replan_fixture(project, registry, stride_strategy="off")
+    _configure_selected_todo_replan_fixture(project, registry)
+    if peer_goal:
+        config = json.loads(registry.read_text())
+        config["goals"][0]["coordination"]["registered_agents"].append("settlement-peer")
+        registry.write_text(json.dumps(config))
+        _initialize_git_checkout(project)
+        subprocess.run(["git", "-c", "user.name=LoopX Test", "-c", "user.email=test@example.invalid",
+            "commit", "--quiet", "--allow-empty", "-m", "fixture"], cwd=project, check=True)
+        producing_worktree = tmp_path / "producing worktree"
+        subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(producing_worktree)],
+            cwd=project, check=True)
     _initialize_fixture_authority(project, runtime, provider=provider)
     turn = "turn-captured-composed-replan"
     retained = "todo_chain_000000000001"
@@ -837,18 +942,41 @@ def test_captured_direct_replan_command_composes_semantic_writeback_once(tmp_pat
     codex_context_hook(str(native), dict(session_id="captured-composed-replan", cwd=str(project),
         hook_event_name="SessionStart", source="startup"))
     cli = str(Path(sys.executable).with_name("loopx"))
-    rc, shown = _run_cli(registry, runtime, "--cli-bin", cli, "quota", "should-run", "--codex-app", "--complete-turn",
+    guard = ("--cli-bin", cli, "quota", "should-run", "--codex-app",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn,
         "--todo-id", retained, "--context-delivery", "on", "--codex-context-dir", str(native),
-        "--decision-output-dir", str(capture), "--max-page-output-bytes", "64000", cwd=project)
+        "--max-page-output-bytes", "64000")
+    rc, shown = _run_cli(
+        registry, runtime, *guard, "--decision-output-dir", str(capture), cwd=project,
+        via_subprocess=not peer_goal,
+    )
     assert rc == 0 and shown["ok"], shown
+    if peer_goal:
+        # Emulate a historical guard that carried a selected Todo's workspace
+        # causality on the autonomous replan receipt. The current admission
+        # path above defers the Todo without attaching that causality.
+        log = runtime / "goals" / GOAL_ID / "rollout-event-log.jsonl"
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        [event] = [row for row in events if row["event_kind"] == "quota_should_run" and row["run_id"] == turn]
+        causality = build_delivery_workspace_causality({"todo_id": "todo_chain_000000000002"})
+        event["details"].update(delivery_workspace_causality_event_fields(causality))
+        log.write_text("".join(json.dumps(row) + "\n" for row in events))
+        capture = tmp_path / "captured-history"
+        rc, shown = _run_cli(
+        registry, runtime, *guard, "--decision-output-dir", str(capture), cwd=project,
+        via_subprocess=not peer_goal,
+    )
+        assert rc == 0 and shown["ok"], shown
     path = capture / "decision.json"
     raw = path.read_bytes()
     original = json.loads(raw)
     assert original["schema_version"] == "loopx_turn_envelope_v1"
     receipt = original["heartbeat_receipt"]
     identity = receipt["settlement_identity"]
-    assert receipt["status"] == "committed" and identity["binding_kind"] == "autonomous_replan"
+    assert receipt["status"] == ("replayed" if peer_goal else "committed")
+    assert identity["binding_kind"] == "autonomous_replan"
+    if peer_goal:
+        assert receipt["delivery_workspace_causality"]["requirement"] == "unknown"
     assert receipt["pending_action_selection"]["todo_id"] == retained
     assert _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
 
@@ -875,6 +1003,7 @@ def test_captured_direct_replan_command_composes_semantic_writeback_once(tmp_pat
         "path_delta": {"outcome": "replan", "prior_assumption": "The existing route was supported.",
             "observed_reality": "The validation found an independent alternate route.",
             "changed": ["Review before a fresh delivery."], "evidence_refs": ["evidence:independent-validation"]},
+        "stride_decision": writer["stride_control"]["minimal_example"],
     }))
     placeholder = "<path-to-evidence-linked-goal-vision-replan-contract-v0.json>"
     args = [str(vision) if token == placeholder else token for token in shlex.split(writer["settlement_command"])]
@@ -885,7 +1014,19 @@ def test_captured_direct_replan_command_composes_semantic_writeback_once(tmp_pat
     withheld = [token if token != str(vision) else str(vision.with_name("missing decision.json")) for token in args]
     refusal = run(withheld, expected=1)
     assert not refusal["ok"] and _spend_run_count(runtime) == 0
+    if peer_goal:
+        wrong_workspace = run(args, expected=1)
+        assert "independent git worktree" in json.dumps(wrong_workspace).lower()
+        assert _spend_run_count(runtime) == 0
+        usage = writer["settlement_usage"]
+        assert "independent Git worktree" in usage and "produced" in usage
+        assert "--delivery-workspace-path" in usage
+        args += ["--delivery-workspace-path", str(producing_worktree)]
     settled = run(args)
+    if peer_goal:
+        assert settled["delivery_workspace"]["workspace_kind"] == "independent_git_worktree"
+    else:
+        assert "--delivery-workspace-path" not in writer["settlement_usage"]
     assert settled["settlement_progress"]["state"] == "settled"
     assert settled["settlement_identity"] == identity and settled["quota_spend"]["appended"]
     assert settled["autonomous_replan_ack"]["semantic_delta"]["accepted"]

@@ -12,9 +12,8 @@ from test_goal_amendment_authority import _call as goal_call, _root as goal_root
 from loopx.control_plane.collaboration.peers import request as peer_request
 from loopx.control_plane.collaboration.request_control_source import execute_request_control
 from loopx.control_plane.collaboration.request_amendment import recover_request_amendment, control_request
-from loopx.control_plane.collaboration.inbox import _root, acknowledge
+from loopx.control_plane.collaboration.inbox import _read, _root, acknowledge
 from loopx.cli import main
-from loopx.capabilities.todo_replan_cadence.machine_defaults import resolve_todo_replan_cadence_goal
 from loopx.collaboration_mcp import register_collaboration_tools
 from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
 
@@ -44,6 +43,12 @@ def _inbox(f, capsys, action, *args, actor="agent-a"):
         "manager-inbox", action, "--goal-id", f["ref"]["goal_id"], "--agent-id", actor, *args]
     code = main(command)
     return code, json.loads(capsys.readouterr().out)
+
+
+def _unfinished_requests(f, capsys, actor):
+    code, inbox = _inbox(f, capsys, "read", actor=actor)
+    assert code == 0, inbox
+    return {row["request_id"]: row for row in inbox["unfinished_delegations"]["items"]}
 
 
 def _proposal(f, tmp_path, capsys):
@@ -119,10 +124,12 @@ def test_native_inbox_preserves_unconsumed_results_across_corrections(source_goa
     for update in ("independent-check", "review-complete"):
         newer.append(report(root, goal, "agent-a", rid, "conclusion", f"Corrected result: {update}",
             registry=registry, request_revision=2, update_id=update)["result_key"])
-    returned = read_inbox(root, registry, goal, "agent-b")["peer_returns"]["items"]
+    returned = read_inbox(root, registry, goal, "agent-b",
+        turn_instance_id="turn-corrected-results")["peer_returns"]["items"]
     assert {item.get("result_key", "conclusion") for item in returned} == {"conclusion", *newer}
     for key in newer:
-        consume_return(root, goal, "agent-b", rid, registry=registry, result_key=key)
+        consume_return(root, goal, "agent-b", rid, registry=registry, result_key=key,
+            turn_instance_id="turn-corrected-results", disposition="accepted")
     before = {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")}
     # Consecutive native Inbox reads must retain the same original result
     # obligation without executing, re-delivering or consuming anything.
@@ -145,7 +152,8 @@ def test_native_inbox_preserves_unconsumed_results_across_corrections(source_goa
         assert old["request_revision"] == 1 and old["consumed"] is False
         assert old in attention["items"][0]["returns"]
     assert {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")} == before
-    consume_return(root, goal, "agent-b", rid, registry=registry)
+    consume_return(root, goal, "agent-b", rid, registry=registry,
+        turn_instance_id="turn-corrected-results", disposition="accepted")
     for actor in ("agent-a", "agent-b"):
         agenda = read_delegation_turn_context(root, registry, goal, actor)["unfinished_delegations"]
         assert agenda["items"] == []
@@ -226,8 +234,8 @@ def test_real_request_reservation_goal_commit_and_terminal_linkage(source_goal, 
     f = source_goal
     rid, commit = _proposal(f, tmp_path, capsys)
     before = {p.relative_to(_root(f["runtime"])): p.read_bytes() for p in _root(f["runtime"]).rglob("*.json")}
-    # The current Goal configuration reader must pass through both the public
-    # request wrapper and its reserved-effect caller after integration.
+    # Live stride is unconditional, so governed amendment preview/commit/replay
+    # do not depend on machine todo_replan_cadence configuration reads.
     from loopx.capabilities.todo_replan_cadence import machine_defaults
 
     def unavailable(*_args, **_kwargs):
@@ -235,12 +243,9 @@ def test_real_request_reservation_goal_commit_and_terminal_linkage(source_goal, 
 
     with monkeypatch.context() as missing_config:
         missing_config.setattr(machine_defaults, "resolve_todo_replan_cadence_goal", unavailable)
-        code, refused = goal_call(f, tmp_path, capsys, "commit", commit, operation_id="commit-request", execute=False)
-        assert code == 1 and "configuration unavailable" in str(refused), refused
-    assert {p.relative_to(_root(f["runtime"])): p.read_bytes() for p in _root(f["runtime"]).rglob("*.json")} == before
-    code, preview = goal_call(f, tmp_path, capsys, "commit", commit, operation_id="commit-request", execute=False)
-    assert code == 0, preview
-    assert preview["goal_changed"] is False and preview["terminal_recorded"] is False
+        code, preview = goal_call(f, tmp_path, capsys, "commit", commit, operation_id="commit-request", execute=False)
+        assert code == 0, preview
+        assert preview["goal_changed"] is False and preview["terminal_recorded"] is False
     assert {p.relative_to(_root(f["runtime"])): p.read_bytes() for p in _root(f["runtime"]).rglob("*.json")} == before
     code, applied = goal_call(f, tmp_path, capsys, "commit", commit, operation_id="commit-request", execute=True)
     assert code == 0, applied
@@ -263,7 +268,6 @@ def test_real_request_reservation_goal_commit_and_terminal_linkage(source_goal, 
 
 def _recover(f, rid, *, execute=True):
     return recover_request_amendment(registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
-        replan_configuration_reader=resolve_todo_replan_cadence_goal,
         receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b", execute=execute)
 
 
@@ -286,7 +290,11 @@ def test_request_cancellation_competes_for_one_real_goal_terminal_record(source_
             return actual(registry, root, ref, receiver, operation, parameters, **kwargs)
         if winner == "commit":
             response = actual(registry, root, ref, receiver, operation, parameters, **kwargs)
-        assert _cancel(f, rid)["view"]["control_state"] == "cancellation_pending"
+        cancelled = _cancel(f, rid)["view"]
+        assert cancelled["control_state"] == "cancellation_pending"
+        assert cancelled["active_reservation"] is not None
+        for actor in ("agent-a", "agent-b"):
+            assert _unfinished_requests(f, capsys, actor)[rid]["step"] == "reconcile_reservation"
         observations.append(_recover(f, rid))
         if winner == "abort":
             response = actual(registry, root, ref, receiver, operation, parameters, **kwargs)
@@ -300,6 +308,8 @@ def test_request_cancellation_competes_for_one_real_goal_terminal_record(source_
     assert observations[0]["effect"] == result["effect"]
     assert result["request_linked"] is True
     assert result["request_control"]["control_state"] == "cancelled"
+    for actor in ("agent-a", "agent-b"):
+        assert rid not in _unfinished_requests(f, capsys, actor)
     _, goal = goal_call(f, tmp_path, capsys, "inspect", agent=None)
     assert goal["intent"]["goal_revision"] == (2 if winner == "commit" else 1)
     assert len(goal["intent"]["created_todo_ids"]) == (1 if winner == "commit" else 0)
@@ -323,10 +333,15 @@ def test_lost_request_linkage_keeps_known_goal_effect_and_recovers_without_reapp
     assert code == 1 and result["request_linked"] is False
     assert result["effect"]["outcome"] == "committed" and result["effect"]["goal_changed"] is True
     assert result["request_control"]["control_state"] == "effect_pending"
+    assert result["request_control"]["recovery_operation"] == "read_receipt"
+    for actor in ("agent-a", "agent-b"):
+        assert _unfinished_requests(f, capsys, actor)[rid]["step"] == "reconcile_reservation"
     _, goal = goal_call(f, tmp_path, capsys, "inspect", agent=None)
     recovered = _recover(f, rid)
     assert recovered["ok"] and recovered["effect"] == result["effect"]
     assert goal_call(f, tmp_path, capsys, "inspect", agent=None)[1]["provider_revision"] == goal["provider_revision"]
+    assert _unfinished_requests(f, capsys, "agent-a")[rid]["step"] == "review_request_work"
+    assert _unfinished_requests(f, capsys, "agent-b")[rid]["step"] == "await_peer_result"
 
 
 def test_unknown_goal_outcome_survives_new_process_and_late_commit_after_abort(source_goal, tmp_path, capsys, monkeypatch):
@@ -412,7 +427,7 @@ def test_receiver_cli_reads_assesses_and_returns_the_correct_revision(source_goa
     assert _inbox(f, capsys, "acknowledge", "--request-id", rid, "--decision", "adopt", "--reason", "Original assessment")[0] == 0
     assert _inbox(f, capsys, "report", "--request-id", rid, "--reply-text", "Original result")[0] == 0
     original_decision = (_root(f["runtime"]) / "decisions" / (rid + ".json")).read_bytes()
-    original_result = (_root(f["runtime"]) / "replies" / rid / "conclusion.json").read_bytes()
+    original_result = _read(_root(f["runtime"]) / "replies" / rid / "conclusion.json")
     view = _control(f, rid, "inspect")["view"]
     _control(f, rid, "revise", {"operation_id": "correction-2", **_basis(view),
         "brief": {**BRIEF, "context": "Use the corrected source"}, "reason": "Source correction"})
@@ -434,7 +449,7 @@ def test_receiver_cli_reads_assesses_and_returns_the_correct_revision(source_goa
     code, historical = _inbox(f, capsys, "report", "--request-id", rid, "--reply-text", "Original result")
     assert code == 0 and historical["request_revision"] == 1 and historical["current_request_revision"] == 2, historical
     assert (_root(f["runtime"]) / "decisions" / (rid + ".json")).read_bytes() == original_decision
-    assert (_root(f["runtime"]) / "replies" / rid / "conclusion.json").read_bytes() == original_result
+    assert _read(_root(f["runtime"]) / "replies" / rid / "conclusion.json") == original_result
     assert all(item["request_id"] != rid for item in _inbox(f, capsys, "read")[1]["items"])
     current = _control(f, rid, "inspect")["view"]
     _control(f, rid, "revise", {"operation_id": "correction-3", **_basis(current),
@@ -544,29 +559,63 @@ def test_source_can_settle_cancellation_without_reusing_lost_receiver_authority(
 
 
 def test_source_correction_aborts_unknown_effect_and_next_revision_can_continue(source_goal, tmp_path, capsys, monkeypatch):
+    from loopx.capabilities.manager_context.roundtrip import report
     from loopx.control_plane.collaboration import request_amendment as io
+    from loopx.control_plane.collaboration.peers import consume_return, read_inbox
 
     f = source_goal
     rid, commit = _proposal(f, tmp_path, capsys)
+    root, registry, goal_id = f["runtime"], f["registry"], f["ref"]["goal_id"]
+    report(root, goal_id, "agent-a", rid, "conclusion", "Result from the original revision", registry=registry)
     actual = io._goal
 
     def unknown(*args, **kwargs):
         if args[4] == "commit" and kwargs.get("execute"):
             raise OSError("unknown original effect")
+        if args[4] == "abort_request" and kwargs.get("execute"):
+            view = _control(f, rid, "inspect")["view"]
+            assert view["revision"] == 2 and view["recovery_operation"] == "abort_request"
+            for actor in ("agent-a", "agent-b"):
+                row = _unfinished_requests(f, capsys, actor)[rid]
+                assert row["step"] == "reconcile_reservation"
+                assert row["request_revision"] == 2
+            code, packet = _inbox(f, capsys, "read", actor="agent-b")
+            assert code == 0, packet
+            attention = packet["unfinished_delegations"]["return_attention"]
+            assert attention["count"] == 1
+            old_return, = attention["items"]
+            assert old_return["request_id"] == rid
+            assert old_return["request_revision"] == 2
+            assert old_return["step"] == "consume_peer_result"
+            assert old_return["returns"] == [{"result_key": "conclusion", "request_revision": 1,
+                "status": "delivered", "consumed": False}]
+            returned, = read_inbox(root, registry, goal_id, "agent-b",
+                turn_instance_id="turn-prior-revision-result")["peer_returns"]["items"]
+            assert returned["request_id"] == rid and returned["request_revision"] == 1
+            assert returned["text"] == "Result from the original revision"
+            consume_return(root, goal_id, "agent-b", rid, registry=registry,
+                turn_instance_id="turn-prior-revision-result", disposition="accepted")
+            assert _control(f, rid, "inspect")["view"]["active_reservation"] == view["active_reservation"]
+            code, packet = _inbox(f, capsys, "read", actor="agent-b")
+            assert code == 0, packet
+            agenda = packet["unfinished_delegations"]
+            assert agenda["items"][0]["step"] == "reconcile_reservation"
+            assert agenda["return_attention"] == {"count": 0, "items": [], "omitted_count": 0}
         return actual(*args, **kwargs)
 
     with monkeypatch.context() as stopped:
         stopped.setattr(io, "_goal", unknown)
         assert goal_call(f, tmp_path, capsys, "commit", commit, operation_id="old-effect", execute=True)[0] == 1
-    current = _control(f, rid, "inspect")["view"]
-    corrected = control_request(registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
-        replan_configuration_reader=resolve_todo_replan_cadence_goal,
-        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b", operation="revise", execute=True,
-        parameters={"operation_id": "correct-unknown", **_basis(current), "brief": {**BRIEF, "context": "Continue from corrected source"}, "reason": "Use the new input"})
+        current = _control(f, rid, "inspect")["view"]
+        corrected = control_request(registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+            receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b", operation="revise", execute=True,
+            parameters={"operation_id": "correct-unknown", **_basis(current), "brief": {**BRIEF, "context": "Continue from corrected source"}, "reason": "Use the new input"})
     assert corrected["ok"] and corrected["view"]["control_state"] == "open", corrected
     assert corrected["view"]["cancellation"] is None
     assert corrected["effect_recovery"]["effect"]["outcome"] == "aborted"
     revised = corrected["view"]
+    assert _unfinished_requests(f, capsys, "agent-a")[rid]["step"] == "assess_request"
+    assert _unfinished_requests(f, capsys, "agent-b")[rid]["step"] == "await_peer_result"
     assert _inbox(f, capsys, "acknowledge", "--request-id", rid, "--decision", "adopt", "--reason", "Use revision two",
         "--request-revision", "2", "--request-digest", revised["revision_digest"])[0] == 0
     _, current_goal = goal_call(f, tmp_path, capsys, "inspect", agent=None)
@@ -615,3 +664,140 @@ def test_turn_agenda_follows_current_request_revision_and_cancellation(source_go
     _control(f, rid, "cancel", {"operation_id": "agenda-cancel", **_basis(revised), "reason": "Stop current request"})
     assert agenda("agent-a")["items"] == []
     assert agenda("agent-b")["items"] == []
+
+
+def test_interrupted_receiver_projection_exports_and_replays(source_goal, tmp_path, monkeypatch):
+    from loopx.control_plane.collaboration import inbox
+    from scripts.convert_peer_mailbox import convert
+
+    f = source_goal
+    rid = _request(f)["request_id"]
+    owner = _root(f["runtime"])
+    path, = (owner / "entries").glob(f"*/{rid}.json")
+    view = _control(f, rid, "inspect")["view"]
+    _control(f, rid, "revise", {"operation_id": "previous-revision", **_basis(view),
+        "brief": {**BRIEF, "context": "Previous revision"}, "reason": "First revision"})
+    old = path.read_bytes()
+    view = _control(f, rid, "inspect")["view"]
+    write = inbox._write_file
+
+    def interrupt(target, value):
+        if target == path:
+            raise OSError("projection write interrupted")
+        write(target, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(inbox, "_write_file", interrupt)
+        with pytest.raises(OSError, match="projection write interrupted"):
+            _control(f, rid, "revise", {"operation_id": "revise-before-interrupt", **_basis(view),
+                "brief": {**BRIEF, "context": "New evidence"}, "reason": "Update request"})
+    latest = _read(path)
+    assert latest["request_control"]["revisions"][-1]["revision"] == 3 and path.read_bytes() == old
+    output = tmp_path / "file-export"
+    assert convert(owner, output, "file") == (1, 0)
+    assert json.loads((output / path.relative_to(owner)).read_bytes()) == latest
+    assert path.read_bytes() == old
+    assert _request(f)["replayed"] and json.loads(path.read_bytes()) == latest
+
+    conflicting = json.loads(old)
+    conflicting["agent_id"] = "another-agent"
+    path.write_text(json.dumps(conflicting))
+    blocked = tmp_path / "conflict-export"
+    with pytest.raises(ValueError, match="conflicting receiver projection"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()
+    conflicting = json.loads(old)
+    conflicting["request_control"]["revisions"][-1]["reason"] = "Different history"
+    path.write_text(json.dumps(conflicting))
+    with pytest.raises(ValueError, match="conflicting request control"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()
+
+
+def test_request_amendment_entrypoints_share_one_effect_runtime_scope(source_goal, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    f = source_goal
+    rid = _request(f)["request_id"]
+    before = _control(f, rid, "inspect")["view"]
+    fail_rid = _request(f)["request_id"]
+    fail_before = _control(f, fail_rid, "inspect")["view"]
+
+    real_fp = effect_runtime._runtime_fingerprint
+    real_req_fp = effect_runtime._runtime_fingerprint_for_request
+    counts = {"fp": 0, "rpc": 0}
+    fail_on_rpc = None
+
+    def spy_fp():
+        counts["fp"] += 1
+        return real_fp()
+
+    def spy_req_fp():
+        counts["rpc"] += 1
+        if fail_on_rpc is not None and counts["rpc"] == fail_on_rpc:
+            raise RuntimeError("injected rpc failure")
+        return real_req_fp()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", spy_req_fp)
+
+    revised = control_request(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b",
+        operation="revise",
+        parameters={
+            "operation_id": "scope-revise", **_basis(before),
+            "brief": {**BRIEF, "purpose": "Revised scope check"}, "reason": "Scoped check",
+        },
+        execute=True,
+    )
+    assert revised["ok"] is True
+    assert counts["rpc"] >= 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    cancelled = control_request(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b",
+        operation="cancel",
+        parameters={
+            "operation_id": "scope-cancel", **_basis(revised["view"]),
+            "reason": "Scoped cancel check",
+        },
+        execute=True,
+    )
+    assert cancelled["ok"] is True
+    assert counts["rpc"] >= 3
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    recovered = recover_request_amendment(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b", execute=False,
+    )
+    assert recovered["view"]["request_id"] == rid
+    assert counts["rpc"] >= 1
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    fail_on_rpc = 2
+    with pytest.raises(RuntimeError, match="injected rpc failure"):
+        control_request(
+            registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+            receiver_agent_id="agent-a", request_id=fail_rid, actor_agent_id="agent-b",
+            operation="revise",
+            parameters={
+                "operation_id": "scope-fail-revise", **_basis(fail_before),
+                "brief": {**BRIEF, "purpose": "Injected failure check"}, "reason": "Scoped fail",
+            },
+            execute=True,
+        )
+    assert counts["rpc"] == 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

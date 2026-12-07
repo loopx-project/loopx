@@ -255,7 +255,7 @@ workers, change quota gates, or create a new source of truth.
 The Effect transport's version probe and process readiness each have a bounded
 15-second budget; the version probe previously allowed only 2 seconds. This
 changes cold startup tolerance and the worst-case failed-probe wait, not work
-Turn deadlines or the Node.js 22.22.3 compatibility floor. Warm requests reuse
+Turn deadlines or the Node.js 24.21.0 compatibility floor. Warm requests reuse
 the serving runtime without a new version probe. `loopx doctor` still observes
 the current launcher independently, so replacing PATH is visible immediately.
 

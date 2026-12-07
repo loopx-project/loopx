@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from importlib.metadata import PackageNotFoundError, distribution
+from importlib.metadata import Distribution, PackageNotFoundError, distribution
 import hashlib
 import json
 import os
@@ -9,8 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .control_plane.content_digest import BARE_SHA256_PATTERN
 from .doctor_git import GitSourceState, git_source_metadata
-from .python_install_owner import installed_loopx_distribution
+from .python_install_owner import (
+    BENCHMARK_TOOLKIT_DISTRIBUTION,
+    RESEARCH_DISTRIBUTION,
+    WORKSPACE_DISTRIBUTION,
+    distribution_recorded_files,
+    installed_loopx_distribution,
+    is_distribution_artifact,
+    read_editable_direct_url,
+)
 
 
 RELEASE_MANIFEST_SCHEMA_VERSION = "loopx_release_manifest_v0"
@@ -263,7 +272,7 @@ def release_runtime_identity(release_root: Path | None = None) -> dict[str, str 
     Installed snapshots carry an immutable release id and source revision. A
     source checkout has neither. Non-editable Python distributions instead
     carry a digest of their owned package files. This fences local service
-    reuse; it does not certify a publisher, release or source revision.
+    reuse.
     """
 
     root = release_root
@@ -277,11 +286,49 @@ def release_runtime_identity(release_root: Path | None = None) -> dict[str, str 
     loaded = load_release_manifest(root)
     manifest = loaded.get("manifest") if loaded.get("available") else None
     manifest = manifest if isinstance(manifest, dict) else {}
+    identity = _manifest_runtime_identity(manifest)
+    if not identity["release_id"] and root.resolve() == Path(__file__).resolve().parents[1]:
+        fingerprint = _distribution_runtime_fingerprint()
+        if fingerprint is not None:
+            identity["package_fingerprint"] = fingerprint
+    return identity
+
+
+def installed_source_runtime_identity() -> dict[str, str | None] | None:
+    """Read source provenance from the installed snapshot containing this module."""
+    try:
+        root = Path(__file__).resolve().parents[1]
+        manifest = load_release_manifest(root).get("manifest")
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("schema_version") != RELEASE_MANIFEST_SCHEMA_VERSION
+            or manifest.get("release_id") != root.name
+            or (root / ".git").exists()
+        ):
+            return None
+    except (OSError, RuntimeError, UnicodeError):
+        return None
+    package, source = manifest.get("package"), manifest.get("source")
+    if not isinstance(package, dict) or package.get("version") != __version__ or not isinstance(source, dict):
+        return None
+    archive_digest = source.get("archive_sha256")
+    clean_archive = (
+        source.get("git_dirty") is None
+        and source.get("kind") == "github_archive"
+        and isinstance(archive_digest, str)
+        and BARE_SHA256_PATTERN.fullmatch(archive_digest) is not None
+    )
+    if source.get("git_dirty") is not False and not clean_archive:
+        return None
+    return _manifest_runtime_identity(manifest)
+
+
+def _manifest_runtime_identity(manifest: dict[str, Any]) -> dict[str, str | None]:
     package = manifest.get("package")
     package = package if isinstance(package, dict) else {}
     source = manifest.get("source")
     source = source if isinstance(source, dict) else {}
-    identity = {
+    return {
         "schema_version": RUNTIME_IDENTITY_SCHEMA_VERSION,
         "package_version": (
             package.get("version")
@@ -299,45 +346,63 @@ def release_runtime_identity(release_root: Path | None = None) -> dict[str, str 
             else None
         ),
     }
-    if not identity["release_id"] and root.resolve() == Path(__file__).resolve().parents[1]:
-        fingerprint = _distribution_runtime_fingerprint()
-        if fingerprint is not None:
-            identity["package_fingerprint"] = fingerprint
-    return identity
 
 
-def _distribution_artifact_file(path: Path) -> bool:
-    return "__pycache__" not in path.parts and path.suffix not in {".pyc", ".pyo"}
+_CORE_COMPANION_DISTRIBUTIONS = (
+    WORKSPACE_DISTRIBUTION,
+    BENCHMARK_TOOLKIT_DISTRIBUTION,
+    "loopx-capability-agent-turn-recall",
+    "loopx-capability-pull-request-review",
+    "loopx-capability-issue-fix",
+    RESEARCH_DISTRIBUTION,
+)
+
+
+def _owned_runtime_files(installed: Distribution) -> dict[str, Path]:
+    editable_flag = read_editable_direct_url(installed)
+    if editable_flag is None or editable_flag or installed.version != __version__:
+        return {}
+    entries = distribution_recorded_files(installed)
+    if entries is None:
+        return {}
+    return {
+        name: path
+        for name, path in entries
+        if name.startswith("loopx/") and is_distribution_artifact(Path(name))
+    }
 
 
 def _distribution_runtime_fingerprint() -> str | None:
     """Hash the actual imported, RECORD-owned wheel contents, not RECORD hashes.
 
+    Include verified, disjoint Core companion distributions when installed.
     Refuse editable, redirected, incomplete or ambiguous ownership. Bytecode
     caches are generated by Python and are not part of the installed artifact.
     """
     try:
         installed = installed_loopx_distribution(distribution)
-        direct_url = json.loads(installed.read_text("direct_url.json") or "{}")
-        if direct_url.get("dir_info", {}).get("editable") or installed.version != __version__:
-            return None
         package_root = Path(__file__).resolve().parent
-        files = {
-            item.as_posix(): Path(item.locate())
-            for item in installed.files or ()
-            if item.as_posix().startswith("loopx/")
-            and _distribution_artifact_file(Path(item.as_posix()))
-        }
+        files = _owned_runtime_files(installed)
         module = files.get("loopx/release_manifest.py")
         if module is None or module.resolve() != Path(__file__).resolve():
             return None
+        if getattr(installed, "name", None) == "loopx-core":
+            for name in _CORE_COMPANION_DISTRIBUTIONS:
+                try:
+                    companion = distribution(name)
+                except PackageNotFoundError:
+                    continue
+                owned = _owned_runtime_files(companion)
+                if not owned or files.keys() & owned.keys():
+                    return None
+                files.update(owned)
         entries = list(package_root.rglob("*"))
         if any(path.is_symlink() for path in entries):
             return None
         actual = {
             "loopx/" + path.relative_to(package_root).as_posix()
             for path in entries
-            if path.is_file() and _distribution_artifact_file(path.relative_to(package_root))
+            if path.is_file() and is_distribution_artifact(path.relative_to(package_root))
         }
         if actual != files.keys():
             return None

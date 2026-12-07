@@ -275,6 +275,22 @@ def _control(registry: Path) -> GoalModeMCPControlPlane:
     return control
 
 
+def _check_claude_quota(registry):
+    return _run_cli(
+        registry,
+        "quota",
+        "should-run",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--runtime-profile",
+        "claude_code",
+    )
+
+
 def test_real_mcp_settlement_rejects_missing_writeback_then_commits_same_identity(
     tmp_path: Path,
 ) -> None:
@@ -365,19 +381,7 @@ def test_real_mcp_settlement_rejects_missing_writeback_then_commits_same_identit
     assert settlement["quota_spend"]["appended"] is True
     assert settlement["quota_spend"]["source"] == "visible-goal"
 
-    status_rc, status = _run_cli(
-        registry,
-        "quota",
-        "should-run",
-        "--context-delivery",
-        "off",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--runtime-profile",
-        "claude_code",
-    )
+    status_rc, status = _check_claude_quota(registry)
     assert status_rc == 0, status
     assert status["quota"]["spent_slots"] == 1  # type: ignore[index]
     successor_id = status["selected_todo"]["todo_id"]  # type: ignore[index]
@@ -404,19 +408,7 @@ def test_real_mcp_settlement_rejects_missing_writeback_then_commits_same_identit
     assert replay["settlement"]["quota_spend"]["appended"] is False
     assert replay["settlement"]["quota_spend"]["idempotent_replay"] is True
 
-    replay_status_rc, replay_status = _run_cli(
-        registry,
-        "quota",
-        "should-run",
-        "--context-delivery",
-        "off",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--runtime-profile",
-        "claude_code",
-    )
+    replay_status_rc, replay_status = _check_claude_quota(registry)
     assert replay_status_rc == 0, replay_status
     assert replay_status["quota"]["spent_slots"] == 1  # type: ignore[index]
 
@@ -466,19 +458,7 @@ def test_real_mcp_terminal_completion_closes_out_after_spend(
         "terminal_closeout",
     ]
 
-    status_rc, status = _run_cli(
-        registry,
-        "quota",
-        "should-run",
-        "--context-delivery",
-        "off",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--runtime-profile",
-        "claude_code",
-    )
+    status_rc, status = _check_claude_quota(registry)
     assert status_rc == 0, status
     assert status["quota"]["spent_slots"] == 1  # type: ignore[index]
 

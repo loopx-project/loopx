@@ -1,5 +1,6 @@
 """Realtime transport isolation through the real routing, Inbox and reply owners."""
 
+from contextlib import closing
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -506,11 +507,9 @@ def test_idle_handler_failure_unblocks_reader_and_retains_active_answer_ownershi
         finally:
             release.set()
             consumer.terminate()
-        try:
+        with closing(consumer):
             with pytest.raises(OSError, match="synthetic handler failure"):
                 future.result(timeout=8)
-        finally:
-            consumer.close()
     assert consumer.waited
     assert answers == (["om_alpha_first"] if active_answer else [])
     assert _processed(tmp_path) == int(active_answer)
@@ -569,7 +568,7 @@ def test_idle_handler_failure_reconnects_through_the_existing_service_owner(
     monkeypatch.setattr(service, "_update_health", record_health)
     monkeypatch.setattr(runtime, "poll_lark_goal_topic_profile_once", failing_poll)
     monkeypatch.setattr(runtime, "stream_lark_goal_topic_profile", owned_stream)
-    try:
+    with closing(consumer):
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(service._poll_profile, "mew", stop)
             try:
@@ -578,8 +577,6 @@ def test_idle_handler_failure_reconnects_through_the_existing_service_owner(
                 stop.set()
                 service._closed.set()
                 consumer.terminate()
-    finally:
-        consumer.close()
     assert attempts == [1, 2]
     assert any(row["status"] == "failed" for row in health)
     assert any(
@@ -676,25 +673,28 @@ def test_poll_profile_direct_unmanaged_call_runs_and_close_sets_stop_under_lock(
         runtime_root=tmp_path / "runtime",
         runtime_controller=object(),
     )
-    direct_stop = threading.Event()
-    service._poll_profile("mew", direct_stop)
-    assert entered == ["mew"]
+    with closing(service):
+        direct_stop = threading.Event()
+        service._poll_profile("mew", direct_stop)
+        assert entered == ["mew"]
+        assert service.active_profiles() == []
 
-    entered.clear()
-    other_stop = threading.Event()
-    fingerprint = ProfileWorkerFingerprint(
-        transport=ProfileTransport(
-            cli_bin="fake-lark",
-            app_id="",
-            consumer_lease_key="mew",
-            callback_chats=(),
-            other_binding_id="",
+        entered.clear()
+        other_stop = threading.Event()
+        fingerprint = ProfileWorkerFingerprint(
+            transport=ProfileTransport(
+                cli_bin="fake-lark",
+                app_id="",
+                consumer_lease_key="mew",
+                callback_chats=(),
+                other_binding_id="",
+            )
         )
-    )
-    with service._lock:
-        service._workers["mew"] = (threading.Event(), threading.current_thread(), fingerprint)
-    service._poll_profile("mew", other_stop)
-    assert entered == []
+        with service._lock:
+            service._workers["mew"] = (threading.Event(), threading.current_thread(), fingerprint)
+        service._poll_profile("mew", other_stop)
+        assert entered == []
+        assert service.active_profiles() == []
 
     worker_started = threading.Event()
     seen_stop: list[threading.Event] = []
@@ -710,10 +710,15 @@ def test_poll_profile_direct_unmanaged_call_runs_and_close_sets_stop_under_lock(
         runtime_controller=object(),
         profile_poller=managed_poller,
     )
-    managed_service.refresh()
-    assert worker_started.wait(5)
-    worker_stop = seen_stop[0]
-    managed_service.close()
+    with closing(managed_service):
+        managed_service.refresh()
+        assert worker_started.wait(5)
+        worker_stop = seen_stop[0]
     assert worker_stop.is_set()
     with managed_service._lock:
         assert managed_service._workers == {}
+    assert [
+        thread.name
+        for thread in threading.enumerate()
+        if thread.name.startswith("loopx-lark-") and thread.is_alive()
+    ] == []

@@ -4,14 +4,10 @@ import json
 import os
 from pathlib import Path
 from ..agent_registry import registered_agent_ids_for_goal
-from ..capabilities.manager_context import (
-    acknowledge,
-    configure_delivery_target,
-    configure_delivery_scope,
-    configure_evidence_scope,
-)
+from ..control_plane.collaboration.inbox import acknowledge
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
+from ..file_lock import lock_timeout_error_fields
 from ..presentation.answer_instruction import collaboration_answer_instruction
 
 
@@ -54,13 +50,16 @@ def _confirms_foreign_peer_link(
     host_surface: str | None,
 ) -> bool:
     from ..thread_agent_binding import (
+        ANTIGRAVITY_THREAD_HOST_SURFACES,
         CODEX_THREAD_HOST_SURFACES,
         ThreadBindingRequestError,
         resolve_registry_thread_agent_binding,
     )
 
     # Route selection compares the raw surface. Binding lookup normalizes it.
-    if host_surface is not None and host_surface not in CODEX_THREAD_HOST_SURFACES:
+    if host_surface is not None and host_surface not in (
+        CODEX_THREAD_HOST_SURFACES | ANTIGRAVITY_THREAD_HOST_SURFACES
+    ):
         return False
     try:
         binding = resolve_registry_thread_agent_binding(
@@ -108,11 +107,37 @@ def _render_read_markdown(result: dict) -> str:
     return "\n\n".join(lines) + "\n\n```json\n" + body + "\n```"
 
 
+def _markdown_with_first_page(opening: dict, *, path: Path, reader: Path, reader_argv: list[str],
+                              limit: int) -> str:
+    """Budget the digest-bound page and its Markdown wrapper together."""
+    from ..control_plane.turn_driver.decision_capture import read_context_capture_file
+    from .quota_context_reader import _capture_page
+
+    candidate = {**opening, "first_page": {}, "instruction": (
+        "Start with first_page and follow its next_command. " + opening["instruction"])}
+    framing = len((_render_read_markdown(candidate) + os.linesep).encode("utf-8")) - len(b"{}")
+    if framing < limit:
+        try:
+            _, raw, _ = read_context_capture_file(str(path), opening["sha256"], private=True)
+            candidate["first_page"] = _capture_page(path, raw, opening["sha256"], offset=0, size=limit,
+                output_limit=limit - framing, instruction=False, next_page_bytes=limit,
+                next_page_output_bytes=limit, reference_file=reader, reader_argv=reader_argv, compact_reader=True)
+        except (OSError, ValueError):
+            pass
+        else:
+            return _render_read_markdown(candidate)
+    return _render_read_markdown(opening)
+
+
 def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
-    from ..control_plane.turn_driver.native_context_profile import NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
+    from ..control_plane.turn_driver.native_context_profile import (
+        NATIVE_CONTEXT_OUTPUT_ENV,
+        NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES,
+        native_context_page_budget,
+    )
 
-    limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
+    limit = NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES
     view = _share_item_guidance(result)
     body = _render_read_markdown(view)
     size = len((body + os.linesep).encode("utf-8"))
@@ -135,14 +160,20 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
             path = Path(reference["path"])
             digest = reference["sha256"]
             reader_argv = current_loopx_cli_argv()
+            page_bytes, output_bytes = native_context_page_budget()
+            # Use the generated host declaration only for the captured reader.
+            # The Markdown opening also has to fit when no tool budget is known.
+            if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
+                page_bytes = output_bytes = limit
             direct_command = context_capture_read_command(path, digest,
-                page_bytes=limit, max_page_output_bytes=limit, reader_argv=reader_argv)
+                page_bytes=page_bytes, max_page_output_bytes=output_bytes, reader_argv=reader_argv)
             opening = {"ok": True, "read_complete": False, "sha256": digest, "command": direct_command,
-                "instruction": "Run command to read this exact Inbox page; do not call manager-inbox read again for it. "
+                "instruction": "The command field reads this exact Inbox page from offset zero. Do not call manager-inbox read again for it. "
                     "Follow next_command through eof in UTF-8 byte-offset order. Compare each reported digest with "
                     "this opening's SHA-256. Check each "
                     "page's content length against its offsets, and complete coverage through total_bytes. "
-                    "If output is missing or truncated, reread that range of the same capture with a smaller page. "
+                    "If output is missing or truncated, reread that range of the same capture with smaller "
+                    "--page-bytes and --max-page-output-bytes. "
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
                     + "Apply any shared_item_guidance to the items on this page. After the page is complete, "
                       "follow its next_cursor, operation_handoff_next_cursor, or native_child_results.next_cursor with the original Inbox command. "
@@ -154,12 +185,14 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
                     reader = None
                 if reader is not None:
                     short_command = context_capture_read_command(path, digest, reference_file=reader,
-                        page_bytes=limit, max_page_output_bytes=limit, reader_argv=reader_argv)
-                    short_opening = _render_read_markdown({**opening, "command": short_command,
+                        page_bytes=page_bytes, max_page_output_bytes=output_bytes, reader_argv=reader_argv)
+                    short_view = {**opening, "command": short_command,
                         "recovery_command": direct_command,
                         "instruction": opening["instruction"] + " If the reader reference is unavailable or the "
                             "digest differs, restart this same capture "
-                            "with recovery_command."})
+                            "with recovery_command."}
+                    short_opening = (_markdown_with_first_page(short_view, path=path, reader=reader,
+                        reader_argv=reader_argv, limit=limit) if output_bytes == limit else _render_read_markdown(short_view))
                     if len((short_opening + os.linesep).encode("utf-8")) <= limit:
                         return short_opening, True
             direct_opening = _render_read_markdown(opening)
@@ -190,6 +223,7 @@ def register_manager_inbox(subparsers, add_format):
             "link",
             "report",
             "status",
+            "reconciliation",
             "control",
             "configure-read-scope",
             "configure-delivery-scope",
@@ -236,6 +270,8 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--sender-id", help="For configuring a new delivery source: its independently verified sender.")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--request-id", help="For read: inspect this exact current or concluded request instead of the pending inbox.")
+    parser.add_argument("--attention-only", action="store_true",
+                        help="For read: page through incoming briefs, summaries of partial conclusions and open sent requests.")
     parser.add_argument(
         "--phase", choices=("decision", "conclusion"), default="conclusion"
     )
@@ -246,11 +282,21 @@ def register_manager_inbox(subparsers, add_format):
                         help="For report: explicit relative file in the registered Goal workspace; bound-owner App only, at most four files.")
     parser.add_argument("--update-id", help="For report: stable identity for a later conclusion; retry the same id and text.")
     parser.add_argument("--result-key", help="For acknowledge-return: the exact peer result read; defaults to the initial conclusion.")
+    parser.add_argument("--read-token", help="For acknowledge-return: the read_token supplied with the peer result, if present.")
+    parser.add_argument("--turn-instance-id", help=(
+        "For read: restrict a verified native read to this Turn. For acknowledge-return: identify the "
+        "work Turn that already received the peer result."))
+    native_location = parser.add_mutually_exclusive_group()
+    native_location.add_argument("--codex-context-dir", help="For read: native session directory supplied by the guard.")
+    native_location.add_argument("--codex-context-root", help="For read: native session root supplied by the guard.")
+    parser.add_argument("--disposition", choices=("accepted", "deferred", "rejected"),
+                        help="For acknowledge-return: whether this Turn used, deferred, or rejected the peer result.")
     parser.add_argument("--related-todo-id", action="append", default=[])
     parser.add_argument("--evidence-id", action="append", default=[])
+    parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=8)
-    parser.add_argument("--cursor", help="For read: continue with the previous request or native child result cursor.")
+    parser.add_argument("--cursor", help="For read: continue with the previous request, bound peer result or native child result cursor.")
     parser.add_argument("--operation-cursor", help="For read: continue the independent original-operation page.")
     parser.add_argument("--decision", choices=("adopt", "defer", "reject", "no_change"))
     parser.add_argument("--reason")
@@ -258,8 +304,17 @@ def register_manager_inbox(subparsers, add_format):
 
 def handle_manager_inbox(args, registry_path, runtime_root):
     try:
+        context_directory = getattr(args, "codex_context_dir", None)
+        context_root = getattr(args, "codex_context_root", None)
+        if args.manager_inbox_action != "read" and (context_directory is not None or context_root is not None):
+            raise ValueError("Codex context location is only supported for read")
         remainder = getattr(args, "remaining_work", None)
         resume = getattr(args, "resume_when", None)
+        attention_only = getattr(args, "attention_only", False)
+        if getattr(args, "escalate_after_seconds", None) is not None and args.manager_inbox_action != "reconciliation":
+            raise ValueError("--escalate-after-seconds requires reconciliation")
+        if attention_only and (args.manager_inbox_action != "read" or getattr(args, "request_id", None) is not None):
+            raise ValueError("--attention-only requires read without --request-id")
         if remainder is not None or resume is not None:
             if args.manager_inbox_action != "report" or remainder is None or resume is None:
                 raise ValueError("--remaining-work and --resume-when require report and each other")
@@ -315,10 +370,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     raise ValueError("control parameters must be an object; use --operation-id for retry identity")
             if args.control_operation in {"revise", "cancel"}:
                 parameters["operation_id"] = args.operation_id
-            from ..capabilities.todo_replan_cadence.machine_defaults import resolve_todo_replan_cadence_goal
 
             result = control_request(registry_path=registry_path, runtime_root=runtime_root,
-                replan_configuration_reader=resolve_todo_replan_cadence_goal,
                 goal_ref=exact_goal_ref(args.goal_id, args.goal_instance_id), receiver_agent_id=receiver,
                 request_id=args.request_id, actor_agent_id=args.agent_id, operation=args.control_operation,
                 parameters=parameters, execute=args.execute)
@@ -329,6 +382,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         if args.manager_inbox_action != "configure-delivery-scope" and (local_delivery_scope is not None or sender_id is not None):
             raise ValueError("--local-delivery-scope and --sender-id are only supported for configure-delivery-scope")
         if args.manager_inbox_action == "configure-delivery-scope":
+            from ..capabilities.manager_context import configure_delivery_scope
+
             result = configure_delivery_scope(runtime_root, channel=args.channel_id or "",
                 local_delivery_scope=local_delivery_scope or "", sender_id=sender_id,
                 execute=args.execute)
@@ -340,6 +395,12 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             raise ValueError("--attachment-ref is only supported for report")
         if getattr(args, "result_key", None) is not None and args.manager_inbox_action != "acknowledge-return":
             raise ValueError("--result-key is only supported for acknowledge-return")
+        if getattr(args, "read_token", None) is not None and args.manager_inbox_action != "acknowledge-return":
+            raise ValueError("--read-token is only supported for acknowledge-return")
+        if getattr(args, "turn_instance_id", None) is not None and args.manager_inbox_action not in {"read", "acknowledge-return"}:
+            raise ValueError("--turn-instance-id is only supported for read/acknowledge-return")
+        if getattr(args, "disposition", None) is not None and args.manager_inbox_action != "acknowledge-return":
+            raise ValueError("--disposition is only supported for acknowledge-return")
         cursor = getattr(args, "cursor", None)
         operation_cursor = getattr(args, "operation_cursor", None)
         if cursor is not None and args.manager_inbox_action != "read":
@@ -353,6 +414,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.manager_inbox_action == "configure-read-scope":
+            from ..capabilities.manager_context import configure_evidence_scope
+
             result = configure_evidence_scope(
                 runtime_root,
                 registry_path,
@@ -364,6 +427,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.manager_inbox_action in {"grant-delivery-target", "revoke-delivery-target"}:
+            from ..capabilities.manager_context import configure_delivery_target
+
             result = configure_delivery_target(
                 runtime_root,
                 registry_path,
@@ -440,6 +505,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 }
         elif args.manager_inbox_action == "acknowledge-return":
             from ..control_plane.collaboration.peers import consume_return
+            if not args.turn_instance_id or not args.disposition:
+                raise ValueError("acknowledge-return requires --turn-instance-id and --disposition")
             result = consume_return(
                 runtime_root,
                 args.goal_id,
@@ -447,13 +514,35 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 args.request_id,
                 registry=registry_path,
                 result_key=getattr(args, "result_key", None) or "conclusion",
+                turn_instance_id=args.turn_instance_id,
+                disposition=args.disposition,
+                read_token=getattr(args, "read_token", None),
             )
         elif args.manager_inbox_action == "read":
             from ..control_plane.collaboration.peers import read_inbox
+            from ..control_plane.turn_driver.codex_context import native_inbox_read_turn
+
             request_id = getattr(args, "request_id", None)
+            turn_id = native_inbox_read_turn(
+                registry_path=registry_path, runtime_root=runtime_root,
+                goal_id=args.goal_id, agent_id=args.agent_id,
+                requested_turn_id=getattr(args, "turn_instance_id", None),
+                context_directory=context_directory, context_root=context_root,
+            )
+            if turn_id is None and context_directory is None:
+                from ..hosts.agy.thread_activity import antigravity_inbox_read_turn
+
+                turn_id = antigravity_inbox_read_turn(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    requested_turn_id=getattr(args, "turn_instance_id", None),
+                    context_root=context_root,
+                )
             result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
                                 workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
-                                request_id=request_id)
+                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id)
             result["instruction"] += " " + collaboration_answer_instruction()
             if request_id is None:
                 result["followthrough"] += (
@@ -495,6 +584,18 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 args.related_todo_id,
                 args.evidence_id,
             )
+        elif args.manager_inbox_action == "reconciliation":
+            from ..control_plane.collaboration.goal_instance_scope import (
+                collaboration_goal_scope,
+            )
+            from ..control_plane.collaboration.inbox import read_inbox_transaction
+
+            with collaboration_goal_scope(registry_path, goal_id=args.goal_id, agents=(args.agent_id,)) as scope:
+                result = read_inbox_transaction(runtime_root, {
+                    "operation": "reconciliation", "goal_id": args.goal_id, "agent_id": args.agent_id,
+                    "request_id": args.request_id, "offset": args.offset, "limit": args.limit,
+                    "escalate_after_seconds": args.escalate_after_seconds,
+                }, scope=scope)
         elif args.manager_inbox_action == "status":
             from ..capabilities.manager_context.tracking import query
 
@@ -533,7 +634,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             **exc.details,
         }
     except (OSError, ValueError) as exc:
-        result = {"ok": False, "error": str(exc)}
+        result = {"ok": False, "error": str(exc), **lock_timeout_error_fields(exc)}
     fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     if args.manager_inbox_action == "read" and fmt == "markdown" and result["ok"]:
         body, ok = _read_markdown(result, runtime_root=runtime_root)

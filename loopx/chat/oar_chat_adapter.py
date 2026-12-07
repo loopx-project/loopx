@@ -1,0 +1,366 @@
+"""Unified Chat adapter over LoopX's persistent ``OarSessionHost``.
+
+Exposes OAR built-in runtimes through ``OarSessionClient`` with streaming
+deltas, real handshake model confirmation, fail-closed permission-mode
+enforcement (rejecting ``read_only`` when the selected runtime has no verified
+native read-only boundary), fail-closed rejection on non-completed turn
+outcomes, native abort, and session cleanup.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import shutil
+import threading
+from typing import Any, Callable
+import uuid
+
+from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
+from ..chat_agent import CodexChatAgentError, _host_tool_gate
+from ..hosts.oar_client import (
+    OAR_TERMINAL_SESSION_REJECTIONS,
+    OarHostError,
+    OarSessionClient,
+    default_oar_client,
+    is_oar_root_event,
+    oar_session_is_live,
+)
+
+from .oar_turn import OarChatTurn, OarChatTurns
+
+EventSink = Callable[[str, dict[str, Any]], None]
+
+
+def _oar_chat_error(
+    label: str,
+    summary: str,
+    *,
+    error_code: str = "provider_error",
+    action: str | None = None,
+) -> CodexChatAgentError:
+    return CodexChatAgentError(
+        summary,
+        error_code=error_code,
+        gate=_host_tool_gate(
+            summary,
+            action or f"Check the local {label} installation and authentication, then retry.",
+        ),
+    )
+
+
+def grok_chat_model_options(work_dir: Path) -> dict[str, Any]:
+    """Read Grok's creation form choices without opening a Chat session."""
+    from ..capabilities.native_chat.model_settings import normalize_agent_model_id
+    from .acp import _compact_label
+
+    try:
+        probe = default_oar_client().probe_runtime("grok", cwd=str(work_dir), include_models=True)
+    except OarHostError as exc:
+        raise _oar_chat_error("Grok", "Could not read the local Grok model catalog.",
+                              error_code="provider_unavailable") from exc
+    if probe.get("available") is not True:
+        raise _oar_chat_error("Grok", "The Grok CLI is unavailable.", error_code="provider_unavailable")
+    listing = probe.get("models")
+    if isinstance(listing, dict) and listing.get("kind") == "unauthenticated":
+        raise _oar_chat_error("Grok", "Sign in to the local Grok CLI and retry.",
+                              error_code="authentication_required")
+    options = []
+    selected = None
+    if isinstance(listing, dict) and listing.get("kind") == "ok":
+        for item in listing["models"]:
+            if item.get("disabled"):
+                continue
+            value = normalize_agent_model_id(item["id"])
+            options.append({"value": value, "label": _compact_label(item.get("displayName"), fallback=value),
+                            "reasoning_efforts": [normalize_agent_model_id(level) for level in item.get("effortLevels", [])]})
+            if item.get("default") is True:
+                selected = value
+    return {"agent_id": "grok", "oar_runtime_id": "grok", "supported": bool(options),
+            "model": {"id": "model", "label": "Model", "selected": selected, "options": options}}
+
+
+@dataclass
+class OarChatAdapter:
+    """First-class LoopX Chat adapter backed directly by ``OarSessionClient``."""
+
+    runtime_id: str
+    display_name: str
+    work_dir: Path
+    session_id: str
+    executable: str | None = None
+    context_summary: str = ""
+    requested_model: str | None = None
+    requested_reasoning_effort: str | None = None
+    resolved_model: str | None = None
+    resolved_reasoning_effort: str | None = None
+    service_tier: str | None = None
+    resumed: bool = False
+    permission_mode: str = "read_only"
+    oar_client: OarSessionClient | None = None
+    oar_scripted_turns: list[dict[str, Any]] | None = None
+    _oar_session_key: str | None = field(default=None, init=False, repr=False)
+    _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
+    _unhealthy: bool = field(default=False, init=False, repr=False)
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    @property
+    def upstream_thread_id(self) -> str:
+        return self.session_id
+
+    @property
+    def current_model_id(self) -> str | None:
+        return self.resolved_model
+
+    @property
+    def model_settings(self) -> dict[str, str | None]:
+        return {
+            "agent_reasoning_effort": self.resolved_reasoning_effort,
+            "agent_service_tier": self.service_tier,
+        }
+
+    @classmethod
+    def start(
+        cls,
+        *,
+        runtime_id: str,
+        display_name: str,
+        work_dir: Path,
+        executable: str | None = None,
+        resume_thread_id: str | None = None,
+        context_summary: str = "",
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        permission_mode: str = "read_only",
+        oar_client: OarSessionClient | None = None,
+        oar_scripted_turns: list[dict[str, Any]] | None = None,
+    ) -> "OarChatAdapter":
+        resolved_bin: str | None = None
+        if executable:
+            candidate = (
+                executable
+                if Path(executable).is_absolute() and Path(executable).exists()
+                else shutil.which(executable)
+            )
+            if not candidate and oar_client is None:
+                raise _oar_chat_error(
+                    display_name,
+                    f"{display_name} CLI executable '{executable}' was not found.",
+                    error_code="executable_not_found",
+                )
+            resolved_bin = str(candidate) if candidate else executable
+        adapter = cls(
+            runtime_id=runtime_id,
+            display_name=display_name,
+            work_dir=work_dir.resolve(),
+            session_id=resume_thread_id or str(uuid.uuid4()),
+            executable=resolved_bin,
+            context_summary=context_summary,
+            requested_model=model,
+            requested_reasoning_effort=reasoning_effort,
+            resumed=bool(resume_thread_id),
+            permission_mode=permission_mode,
+            oar_client=oar_client,
+            oar_scripted_turns=oar_scripted_turns,
+        )
+        # Open session eagerly so handshake metadata (real model/effort/native_id)
+        # and availability errors surface cleanly at session start.
+        adapter._ensure_oar_session()
+        return adapter
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "adapter_kind": "oar_runtime",
+            "oar_runtime_id": self.runtime_id,
+            "streaming": True,
+            "resume": True,
+            "interrupt": True,
+            "tool_calls": True,
+        }
+
+    def _ensure_oar_session(self) -> tuple[OarSessionClient, str]:
+        client = self.oar_client or default_oar_client()
+        with self.lock:
+            if self._oar_session_key is not None:
+                return client, self._oar_session_key
+            open_params: dict[str, object] = {
+                "runtimeId": self.runtime_id,
+                "cwd": str(self.work_dir),
+                "permissionMode": self.permission_mode,
+            }
+            if self.executable and self.runtime_id != "scripted":
+                open_params["executablePath"] = self.executable
+            if self.requested_model:
+                open_params["model"] = self.requested_model
+            if self.requested_reasoning_effort:
+                open_params["effort"] = self.requested_reasoning_effort
+            if self.resumed and self.session_id:
+                open_params["resume"] = self.session_id
+            if self.oar_scripted_turns is not None:
+                open_params["scriptedTurns"] = self.oar_scripted_turns
+            try:
+                opened = client.open_session(open_params)
+            except OarHostError as exc:
+                self._unhealthy = True
+                raise _oar_chat_error(
+                    self.display_name,
+                    f"{self.display_name} OAR session could not start: {exc}",
+                    error_code=exc.failure_kind or exc.code,
+                ) from exc
+            self._oar_session_key = str(opened["session_key"])
+            self._unhealthy = False
+            native_id = str(opened.get("native_session_id") or "")
+            if native_id:
+                self.session_id = native_id
+            # Record ONLY confirmed values observed from the runtime handshake.
+            observed_model = opened.get("model")
+            if isinstance(observed_model, str) and observed_model.strip():
+                self.resolved_model = observed_model.strip()
+            observed_effort = opened.get("effort")
+            if isinstance(observed_effort, str) and observed_effort.strip():
+                self.resolved_reasoning_effort = observed_effort.strip()
+            observed_tier = opened.get("service_tier")
+            if isinstance(observed_tier, str) and observed_tier.strip():
+                self.service_tier = observed_tier.strip()
+            return client, self._oar_session_key
+
+    def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
+        with self._turns.start() as turn:
+            return self._run_turn(message, event_sink, turn)
+
+    def _run_turn(self, message: str, event_sink: EventSink, turn: OarChatTurn) -> dict[str, Any]:
+        client, session_key = self._ensure_oar_session()
+        event_sink("turn.started", {"upstream_turn_id": turn.id})
+        event_sink("agent.phase", {"label": f"正在连接 {self.display_name}"})
+        parts: list[str] = []
+        display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
+        visible_delta_count = 0
+
+        def on_stream_event(event: dict[str, object]) -> None:
+            nonlocal visible_delta_count
+            kind = str(event.get("kind") or "")
+            if kind == "tool_call_started":
+                event_sink("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
+            elif kind == "reasoning":
+                event_sink("agent.phase", {"label": f"{self.display_name} 正在思考"})
+            elif kind == "text_delta" and is_oar_root_event(event, self.session_id):
+                chunk = str(event.get("text") or "")
+                parts.append(chunk)
+                visible = display_filter.feed(chunk)
+                if visible:
+                    visible_delta_count += 1
+                    event_sink("answer.delta", {"text": visible})
+
+        prompt = _turn_prompt(message, context_summary=self.context_summary)
+        try:
+            prompt_result = turn.prompt(
+                client, session_key, lambda: {"sessionKey": session_key, "input": prompt},
+                on_event=on_stream_event, timeout=600.0,
+            )
+        except OarHostError as exc:
+            self._unhealthy = True
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} turn failed: {exc}",
+                error_code=exc.failure_kind or exc.code,
+            ) from exc
+
+        native_id = str(prompt_result.get("native_session_id") or "")
+        if native_id:
+            self.session_id = native_id
+
+        run_kind = str(prompt_result.get("kind") or "")
+        raw_outcome = prompt_result.get("outcome")
+        outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+        outcome_kind = str(outcome.get("kind") or "")
+        if run_kind == "rejected":
+            code = str(prompt_result.get("code") or "")
+            if code in OAR_TERMINAL_SESSION_REJECTIONS:
+                with self.lock:
+                    if self._oar_session_key == session_key:
+                        self._unhealthy = True
+            reason = str(prompt_result.get("reason") or code or "prompt rejected")
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} rejected prompt: {reason}",
+                error_code="protocol_error",
+            )
+        if run_kind == "interrupted" or outcome_kind in {"aborted", "interrupted"}:
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} turn was interrupted.",
+                error_code="interrupted",
+                action="Send a new message to continue in this session.",
+            )
+        if outcome_kind == "failed":
+            raw_failure = prompt_result.get("loopx_failure")
+            failure_kind = (
+                str(raw_failure.get("failure_kind") or "runtime_error")
+                if isinstance(raw_failure, dict)
+                else "runtime_error"
+            )
+            if outcome.get("failure") == "runtime_exited":
+                self._unhealthy = True
+            raise _oar_chat_error(
+                self.display_name,
+                str(outcome.get("reason") or f"{self.display_name} reported a terminal turn failure."),
+                error_code=failure_kind,
+            )
+        if run_kind != "ended" or outcome_kind != "completed":
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} turn did not complete.",
+                error_code="protocol_error",
+            )
+
+        result_text = str(prompt_result.get("text") or "")
+        streamed_response = "".join(parts)
+        raw_response = streamed_response if streamed_response.strip() else result_text
+        if not raw_response.strip():
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} completed without returning an answer.",
+                error_code="provider_empty_response",
+            )
+        if not parts and result_text:
+            visible = display_filter.feed(result_text)
+            if visible:
+                visible_delta_count += 1
+                event_sink("answer.delta", {"text": visible})
+        visible_tail = display_filter.finish()
+        if visible_tail:
+            visible_delta_count += 1
+            event_sink("answer.delta", {"text": visible_tail})
+        response = parse_agent_response(
+            raw_response,
+            protected_paths=[self.work_dir],
+            team_plan_context=getattr(self, "team_plan_context", None),
+        )
+        self.resumed = True
+        event_sink("agent.phase", {"label": "正在整理回答"})
+        if visible_delta_count == 0:
+            event_sink("answer.delta", {"text": str(response.get("message") or "")})
+        event_sink("answer.final", {"response": response})
+        return response
+
+    def interrupt_turn(self, turn_id: str | None = None) -> None:
+        self._turns.interrupt(turn_id)
+
+    def close_session(self) -> None:
+        with self.lock:
+            session_key = self._oar_session_key
+            self._oar_session_key = None
+        if session_key is not None:
+            try:
+                (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
+            except Exception:
+                pass
+
+    def healthcheck(self) -> bool:
+        with self.lock:
+            session_key = self._oar_session_key
+            if self._unhealthy or session_key is None:
+                return False
+            client = self.oar_client or default_oar_client()
+        live = oar_session_is_live(client, session_key)
+        with self.lock:
+            return live and not self._unhealthy and self._oar_session_key == session_key

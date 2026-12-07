@@ -226,7 +226,7 @@ For this scenario:
 - `repair-link-checker` remains runnable;
 - the Gate remains visible in the user channel.
 
-This is not a Gate bypass. The selected fallback never performs the protected action.
+The selected fallback never performs the protected action.
 
 ### Ordered policy, not scattered booleans
 

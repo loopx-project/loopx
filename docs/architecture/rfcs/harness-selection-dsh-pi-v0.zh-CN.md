@@ -186,7 +186,7 @@ DeepSeek-V4.1-Flash 世代的正式 ID `deepseek-flash`。该退役拼写仍被�
 LoopX 公开的 [Ark Managed Agent host contract](../../../loopx/ark_managed_agent_host.py)
 当前规定一次 Goal 激活、原生续跑、无外层 Turn driver。云端 governed-Turn adapter
 是**独立、尚未资格化、需显式选择的候选**，不能重新解释该 profile。DSH 的
-[有界 Turn adapter](../../../loopx/dsh_goal_mode/README.md)与
+[有界 Turn adapter](../../../loopx/hosts/dsh/README.md)与
 [同会话 plugin](../../../packages/dsh-loopx-plugin/README.md)也有不同续跑合同，资格
 不能互借。
 
@@ -393,7 +393,7 @@ adapter 已支持；管家通道还需要一个能持有交互会话的传输，
 turn 的 DSH 会话连续性。
 
 路线 A 已落地，因此本节现在记录传输本身，而不是一个计划。管家通道通过
-`loopx/chat_dsh.py` 持有托管宿主：每个 chat turn 在解析出的执行档位上启动**一次有界
+`loopx/chat/dsh.py` 持有托管宿主：每个 chat turn 在解析出的执行档位上启动**一次有界
 dsh 片段**，把通道可见的有界历史与当前消息交给它，并返回最终的 assistant 消息。片段
 看到的内容由 LoopX 组装，且片段的沙箱通过 `DSH_PERMISSION_MODE` 固定为只读，因此回答
 不可能来自通道从未授予的环境写入或 shell 权威。

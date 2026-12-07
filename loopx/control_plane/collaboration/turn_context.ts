@@ -5,6 +5,11 @@ import {requireJsonObject, requireStringLiteral} from "../runtime_decode.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {normalizeOriginalConversationRecipient} from "./semantic_request.ts";
 
+// An operation can need recovery while a saved peer return is already readable.
+function canSurfacePeerReturns(direction: unknown, step: unknown): boolean {
+  return direction === "outgoing" && (step === "consume_peer_result" || step === "reconcile_reservation");
+}
+
 export function projectDelegationTurnItem(value: unknown): JsonObject | null {
   const row = requireJsonObject(value, "delegation observation");
   const direction = requireStringLiteral(row.direction, ["incoming", "outgoing"], "delegation direction");
@@ -16,9 +21,11 @@ export function projectDelegationTurnItem(value: unknown): JsonObject | null {
   const kind = requireStringLiteral(receipt.kind,
     ["pending", "awaiting_conclusion", "settled", "receipt_unavailable"], "delegation receipt state");
   const control = receipt.request_control_view as JsonObject | null | undefined;
-  const cancelled = control?.control_state === "cancelled";
+  const cancellationRequested = control?.control_state === "cancelled"
+    || control?.control_state === "cancellation_pending";
+  const reservationPending = control?.active_reservation != null;
   // Cancellation of a request does not release an in-flight publication reservation.
-  if (cancelled && control?.active_reservation == null) return null;
+  if (cancellationRequested && !reservationPending) return null;
   if (!Array.isArray(row.results)) throw new EffectRuntimeRequestError("delegation results are required");
   // A correction changes the work brief, not an earlier result's delivery or
   // consumption receipt. Keep unresolved returns at their original revision;
@@ -29,22 +36,27 @@ export function projectDelegationTurnItem(value: unknown): JsonObject | null {
       || request.source_kind === "peer" && result.consumed !== true);
   const incomplete = results.filter(result => result.status !== "delivered" && result.status !== "superseded");
   // Peer returns require their requester acknowledgement. An original Chat
-  // return has a delivery receipt, not a synthetic peer-consumption receipt.
+  // return has a delivery receipt.
   const unconsumed = request.source_kind === "peer" ? results.filter(result => result.consumed !== true) : [];
+  const returnConflict = incomplete.find(result => result.error === "manager_return_payload_conflict");
   let step: string;
   if (kind === "receipt_unavailable" || row.evidence_unavailable === true) step = "recover_evidence";
-  else if (cancelled) step = "reconcile_reservation";
+  else if (reservationPending) step = "reconcile_reservation";
   else if (direction === "outgoing" && unconsumed.length) step = "consume_peer_result";
   else if (kind !== "settled") step = direction === "outgoing" ? "await_peer_result"
     : receipt.recorded_decision == null ? "assess_request"
     : receipt.recorded_decision === "adopt" ? "review_request_work" : "return_answer";
+  else if (returnConflict) step = "recover_evidence";
   else if (incomplete.length) step = "await_return_delivery";
   else if (request.source_kind === "peer" && unconsumed.length) step = "await_peer_consumption";
   else return null;
   const purpose = String(control?.brief && (control.brief as JsonObject).purpose
     || request.purpose || "").replace(/\s+/g, " ").trim();
   const todos = Array.isArray(row.todo_ids) ? row.todo_ids : [];
-  const visibleReturns = (step === "consume_peer_result" ? unconsumed : results).slice(-3);
+  const prioritizedReturns = canSurfacePeerReturns(direction, step) && unconsumed.length ? unconsumed : results;
+  const recentReturns = prioritizedReturns.slice(-3);
+  const visibleReturns = returnConflict && !recentReturns.includes(returnConflict)
+    ? [returnConflict, ...recentReturns.slice(-2)] : recentReturns;
   return {
     request_id: request.request_id, direction,
     ...(request.goal_ref ? {goal_ref: request.goal_ref} : {}),
@@ -59,7 +71,8 @@ export function projectDelegationTurnItem(value: unknown): JsonObject | null {
     ...(todos.length ? {todo_ids: todos.slice(0, 4), additional_todo_count: Math.max(0, todos.length - 4)} : {}),
     ...(results.length ? {pending_return_count: incomplete.length, unconsumed_return_count: unconsumed.length,
       returns: visibleReturns.map(result => ({result_key: result.result_key,
-        request_revision: result.request_revision, status: result.status, consumed: result.consumed})),
+        request_revision: result.request_revision, status: result.status, consumed: result.consumed,
+        ...(result === returnConflict ? {error: returnConflict.error} : {})})),
       additional_return_count: results.length - visibleReturns.length} : {}),
   };
 }
@@ -79,7 +92,7 @@ function visibleRows(rows: JsonObject[]): JsonObject[] {
 const RETURN_ATTENTION_LIMIT = 4;
 
 function peerReturnNeedsAttention(row: JsonObject): boolean {
-  return row.direction === "outgoing" && row.step === "consume_peer_result"
+  return canSurfacePeerReturns(row.direction, row.step)
     && typeof row.unconsumed_return_count === "number" && row.unconsumed_return_count > 0
     && Array.isArray(row.returns) && row.returns.some(value => {
       const result = value !== null && typeof value === "object" && !Array.isArray(value)
@@ -94,7 +107,7 @@ function peerReturnAttention(rows: JsonObject[]): JsonObject {
     const item: JsonObject = {
       request_id: row.request_id,
       request_revision: row.request_revision,
-      step: row.step,
+      step: "consume_peer_result",
       unconsumed_return_count: row.unconsumed_return_count,
       returns: row.returns,
     };
@@ -139,7 +152,16 @@ export function projectDelegationTurnItems(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("delegation observation batch must contain at most 128 requests");
   }
   const rows = params.observations.map(projectDelegationTurnItem).filter((value): value is JsonObject => value !== null);
-  return {items: visibleRows(rows), incoming_count: rows.filter(row => row.direction === "incoming").length,
+  // Pick from the full scoped source before either display limit is applied.
+  // A recorded remainder stays in the agenda, without prompting another intake decision.
+  const unlinked = rows.filter(row => row.direction === "incoming" && typeof row.agent_id === "string"
+    && row.todo_ids === undefined);
+  const pending = unlinked.find(row => row.step === "assess_request")
+    ?? unlinked.find(row => row.step === "review_request_work" && row.remaining_work === undefined);
+  const planning = pending && {request_id: pending.request_id, request_revision: pending.request_revision,
+    agent_id: pending.agent_id, step: pending.step};
+  return {...(planning ? {planning_request: planning} : {}), items: visibleRows(rows),
+    incoming_count: rows.filter(row => row.direction === "incoming").length,
     outgoing_count: rows.filter(row => row.direction === "outgoing").length,
     return_attention: peerReturnAttention(rows)};
 }
@@ -160,12 +182,30 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
     }
     return sum + count;
   }, 0);
+  let planning: JsonObject | undefined;
+  for (const batch of batches) {
+    if (batch.planning_request === undefined) continue;
+    const item = requireJsonObject(batch.planning_request, "delegation planning request");
+    const {agent_id, request_id, request_revision} = item;
+    const step = requireStringLiteral(item.step, ["assess_request", "review_request_work"],
+      "delegation planning step");
+    if (typeof agent_id !== "string" || !agent_id.trim()
+        || typeof request_id !== "string" || !BARE_SHA256_PATTERN.test(request_id)
+        || typeof request_revision !== "number" || !Number.isSafeInteger(request_revision) || request_revision < 1) {
+      throw new EffectRuntimeRequestError("invalid delegation planning request");
+    }
+    if (!planning || (planning.step === "review_request_work" && step === "assess_request")) {
+      planning = {agent_id, request_id, request_revision, step};
+    }
+  }
   const incoming = total("incoming_count"), outgoing = total("outgoing_count");
   const visible = visibleRows(rows);
   const attention = batches.map(batch => requirePeerReturnAttention(batch.return_attention));
   const attentionCount = attention.reduce((sum, batch) => sum + batch.count, 0);
   const attentionItems = attention.flatMap(batch => batch.items).slice(0, RETURN_ATTENTION_LIMIT);
   return {ok: true, read_complete: false, unfinished_delegations: {
+    ...(planning ? {planning_request: {agent_id: planning.agent_id,
+      request_id: planning.request_id, request_revision: planning.request_revision}} : {}),
     count_unit: "request", items: visible, incoming_count: incoming, outgoing_count: outgoing,
     omitted_count: incoming + outgoing - visible.length,
     return_attention: {count: attentionCount, items: attentionItems,

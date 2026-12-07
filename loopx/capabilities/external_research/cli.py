@@ -10,6 +10,7 @@ from ...control_plane.effect_runtime import effect_runtime_result
 from ..connector_registry.core import load_connector_registry
 from ...extensions.public_github_research import execute_public_github, inspect_provider
 from .projection import readback, render_readback, validate_receipt
+from .provider_probe import probe_local_evidence_providers
 
 
 PrintPayload = Callable[
@@ -39,7 +40,7 @@ def _load_object(path_text: str, *, label: str) -> dict[str, Any]:
     return value
 
 
-def _load_receipt(path_text: str) -> dict:
+def _load_receipt(path_text: str) -> dict[str, Any]:
     value = _load_object(path_text, label="external evidence receipt")
     receipt = value.get("receipt", value)
     if not isinstance(receipt, dict):
@@ -148,6 +149,13 @@ def register_external_evidence_commands(
         help="Path to a JSON object with a providers array; not inline JSON.",
     )
     discover.add_argument("--connector-registry", nargs="?", const="")
+    discover.add_argument(
+        "--no-auto-detect",
+        dest="auto_detect",
+        action="store_false",
+        default=True,
+        help="Disable default host evidence method and connector auto-detection.",
+    )
     add_subcommand_format(discover)
 
     plan = actions.add_parser(
@@ -167,6 +175,13 @@ def register_external_evidence_commands(
     plan.add_argument("--search-term", action="append", default=[])
     plan.add_argument("--connector-registry", nargs="?", const="")
     plan.add_argument("--preferred-provider-id")
+    plan.add_argument(
+        "--no-auto-detect",
+        dest="auto_detect",
+        action="store_false",
+        default=True,
+        help="Disable default host evidence provider auto-detection when --provider-inventory-json is omitted.",
+    )
     add_subcommand_format(plan)
 
     execute = actions.add_parser("execute", help="Execute the exact public GitHub plan without admitting evidence.")
@@ -179,7 +194,11 @@ def register_external_evidence_commands(
     project.add_argument("--receipt-json", required=True, metavar="FILE", help="Path to a receipt JSON object.")
     project.add_argument("--admission-json", metavar="FILE", help="Path to a saved admission JSON object.")
     project.add_argument("--project", help="Existing deepresearch project; no implicit run is created.")
-    project.add_argument("--execute", action="store_true", help="Write explicitly admitted sources to the existing ledger.")
+    project.add_argument("--goal-id", help="Optional target enabled Explore Goal id for sanitized bridge projection.")
+    project.add_argument("--explore-node", help="Target node id in the Explore Goal when projecting with --goal-id.")
+    project.add_argument("--agent-id", help="Optional registered agent id for Explore bridge projection.")
+    project.add_argument("--expected-goal-id", help="Optional expected source Goal id; fails closed on mismatch.")
+    project.add_argument("--execute", action="store_true", help="Write explicitly admitted sources to the existing ledger or sanitized Explore findings.")
     add_subcommand_format(project)
 
     receipt = actions.add_parser(
@@ -213,39 +232,81 @@ def handle_external_evidence_command(
     *,
     output_format: FormatSelector,
     print_payload: PrintPayload,
+    registry_path: Path | None = None,
 ) -> int | None:
     if args.command != "external-evidence":
         return None
     try:
         if args.external_evidence_action == "discover":
-            providers = _merge_providers(
-                _connector_inventory(args.connector_registry),
-                []
-                if args.provider_inventory_json is None
-                else _provider_inventory(
-                    _load_object(
-                        args.provider_inventory_json,
-                        label="external evidence provider inventory",
+            auto_detect = (
+                getattr(args, "auto_detect", True)
+                and args.provider_inventory_json is None
+                and args.connector_registry is None
+            )
+            connector_arg = "" if auto_detect else args.connector_registry
+            observed_providers = (
+                probe_local_evidence_providers(for_plan=False)
+                if auto_detect
+                else (
+                    []
+                    if args.provider_inventory_json is None
+                    else _provider_inventory(
+                        _load_object(
+                            args.provider_inventory_json,
+                            label="external evidence provider inventory",
+                        )
                     )
-                ),
+                )
+            )
+            providers = _merge_providers(
+                _connector_inventory(connector_arg),
+                observed_providers,
             )
             payload = effect_runtime_result(
                 "external_evidence.discover",
                 {"providers": providers},
             )
         elif args.external_evidence_action == "plan":
-            if not args.provider_inventory_json and not getattr(args, "public_github", False):
-                raise ValueError("plan requires provider inventory or explicit --public-github")
-            inventory = _load_object(args.provider_inventory_json,
-                label="external evidence provider inventory") if args.provider_inventory_json else {"providers": []}
-            if getattr(args, "public_github", False):
-                if len(getattr(args, "source", [])) > 8:
-                    raise ValueError("public GitHub plan allows at most eight sources")
-                inventory["providers"] = _merge_providers(_provider_inventory(inventory), [inspect_provider(getattr(args, "source", []))])
-            providers = _merge_providers(
-                _connector_inventory(args.connector_registry),
-                _provider_inventory(inventory),
+            sources = list(getattr(args, "source", []) or [])
+            explicit_public_github = bool(getattr(args, "public_github", False))
+            auto_detect = (
+                getattr(args, "auto_detect", True)
+                and not args.provider_inventory_json
+                and not explicit_public_github
             )
+            if not args.provider_inventory_json and not explicit_public_github and not auto_detect:
+                raise ValueError("plan requires provider inventory or explicit --public-github")
+            if explicit_public_github and len(sources) > 8:
+                raise ValueError("public GitHub plan allows at most eight sources")
+            if auto_detect:
+                if len(sources) > 8:
+                    raise ValueError("public GitHub plan allows at most eight sources")
+                connector_arg = "" if args.connector_registry is None else args.connector_registry
+                providers = _merge_providers(
+                    _connector_inventory(connector_arg),
+                    probe_local_evidence_providers(
+                        source_refs=sources,
+                        for_plan=True,
+                    ),
+                )
+            else:
+                inventory = (
+                    _load_object(
+                        args.provider_inventory_json,
+                        label="external evidence provider inventory",
+                    )
+                    if args.provider_inventory_json
+                    else {"providers": []}
+                )
+                if explicit_public_github:
+                    inventory["providers"] = _merge_providers(
+                        _provider_inventory(inventory),
+                        [inspect_provider(sources)],
+                    )
+                providers = _merge_providers(
+                    _connector_inventory(args.connector_registry),
+                    _provider_inventory(inventory),
+                )
             payload = effect_runtime_result(
                 "external_evidence.plan",
                 {
@@ -255,7 +316,7 @@ def handle_external_evidence_command(
                         "decision": args.decision,
                         "evidence_kinds": args.evidence_kind,
                         "constraints": args.constraint,
-                        **({"source_refs": getattr(args, "source", [])} if getattr(args, "source", []) else {}),
+                        **({"source_refs": sources} if sources else {}),
                         **({"search_terms": getattr(args, "search_term", [])} if getattr(args, "search_term", []) else {}),
                     },
                     "providers": providers,
@@ -279,10 +340,63 @@ def handle_external_evidence_command(
             payload = execute_public_github(plan)
             payload["observation"] = validate_receipt(plan, payload["receipt"])
         elif args.external_evidence_action == "readback":
-            payload = readback(_load_object(args.plan_json, label="external evidence plan"),
-                _load_receipt(args.receipt_json),
-                _load_object(args.admission_json, label="external evidence admission") if args.admission_json else None,
-                project=Path(args.project).expanduser() if args.project else None, execute=args.execute)
+            plan_obj = _load_object(args.plan_json, label="external evidence plan")
+            receipt_obj = _load_receipt(args.receipt_json)
+            admission_obj = (
+                _load_object(args.admission_json, label="external evidence admission")
+                if args.admission_json
+                else None
+            )
+            goal_target = getattr(args, "goal_id", None)
+            explore_node = getattr(args, "explore_node", None)
+            if goal_target or explore_node:
+                if not (goal_target and explore_node):
+                    raise ValueError("Explore readback projection requires both --goal-id and --explore-node")
+                if admission_obj is None:
+                    raise ValueError("Explore readback projection requires --admission-json")
+                from ...control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+                from ...paths import default_registry_path
+                from ..explore.research_bridge import project_external_evidence_to_explore
+
+                reg_arg = getattr(args, "registry", None)
+                reg_path = (
+                    registry_path
+                    if registry_path is not None
+                    else (Path(reg_arg).expanduser() if reg_arg else default_registry_path())
+                )
+                route = resolve_goal_source_runtime_route(
+                    registry_path=reg_path,
+                    goal_id=goal_target,
+                    runtime_root_override=getattr(args, "runtime_root", None),
+                )
+                explore_result = project_external_evidence_to_explore(
+                    registry_path=Path(str(route["source_registry"])),
+                    runtime_root=Path(str(route["source_runtime_root"])),
+                    goal_id=goal_target,
+                    node_id=explore_node,
+                    plan=plan_obj,
+                    receipt=receipt_obj,
+                    admission=admission_obj,
+                    agent_id=getattr(args, "agent_id", None),
+                    expected_goal_id=getattr(args, "expected_goal_id", None),
+                    execute=bool(args.execute),
+                )
+                payload = readback(
+                    plan_obj,
+                    receipt_obj,
+                    admission_obj,
+                    project=Path(args.project).expanduser() if args.project else None,
+                    execute=False,
+                )
+                payload["explore_projection"] = explore_result
+            else:
+                payload = readback(
+                    plan_obj,
+                    receipt_obj,
+                    admission_obj,
+                    project=Path(args.project).expanduser() if args.project else None,
+                    execute=args.execute,
+                )
         elif args.external_evidence_action == "receipt":
             payload = effect_runtime_result(
                 "external_evidence.receipt",

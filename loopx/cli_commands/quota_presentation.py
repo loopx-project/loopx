@@ -12,29 +12,67 @@ from ..control_plane.scheduler.execution_context import SchedulerExecutionContex
 def compose_quota_work_contract(payload: dict[str, object], args: argparse.Namespace, *,
                                    scheduler_context: Mapping[str, object] | SchedulerExecutionContextResolution | None,
                                    capture_directory: Path | None,
-                                   native_context: bool,
                                    record_capture: Callable[[dict[str, object], str], None] | None = None) -> dict[str, object]:
-    """Compose every decided should-run source once before capture and display."""
-    if args.quota_command != "should-run" or not isinstance(payload.get("interaction_contract"), Mapping):
+    """Compose Complete Turn sources before capture and display."""
+    if args.quota_command != "should-run":
         return payload
+    if payload.get("ok") is not True and not isinstance(payload.get("interaction_contract"), Mapping):
+        return payload
+    from ..command_invocation import current_loopx_cli_argv
     from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
     from ..control_plane.quota.error_codes import QuotaDecisionTransportError
     from ..control_plane.quota.turn_envelope import compose_turn_decision
+    from .quota_request import quota_detail_sections_from_args
 
+    detail_sections = quota_detail_sections_from_args(args)
+    capture_reference_file = (
+        str(capture_directory / "decision.reader.json")
+        if capture_directory is not None
+        else None
+    )
+
+    def _anchor_existing_path(value: object) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        candidate = Path(value).expanduser()
+        if candidate.is_absolute() or not candidate.exists():
+            return None
+        return str(candidate.resolve())
+
+    cli_registry = _anchor_existing_path(payload.get("registry"))
+    cli_runtime_root = _anchor_existing_path(payload.get("runtime_root"))
+    explicit_vision_detail = "vision" in detail_sections
     try:
-        return compose_turn_decision(payload, scheduler_execution_context=scheduler_context,
-            composed_settlement=True)
+        return compose_turn_decision(
+            payload,
+            scheduler_execution_context=scheduler_context,
+            composed_settlement=True,
+            include_vision_detail=(
+                explicit_vision_detail
+                or getattr(args, "context_delivery", None) == "off"
+            ),
+            explicit_vision_detail=explicit_vision_detail,
+            include_goal_acceptance_detail=(
+                "goal_acceptance" in detail_sections
+                or getattr(args, "context_delivery", None) == "off"
+            ),
+            cli_argv=current_loopx_cli_argv(),
+            capture_reference_file=capture_reference_file,
+            cli_registry=cli_registry,
+            cli_runtime_root=cli_runtime_root,
+        )
     except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         from .quota_capture import capture_decision
+        from .quota_failure_report import quota_decision_transport_diagnostic
 
-        # Admission already happened. Keep its source/receipt; never emit a
-        # false v1, discard the receipt or rerun the guard to recover context.
+        error = QuotaDecisionTransportError("Complete Turn context could not be composed.")
+        # Admission may be durable. Retain its receipts through the existing
+        # failure projection so saved-context readers cannot deliver the
+        # unsigned input or register it as a current native claim source.
         capture_decision(
-            capture_directory, payload, args=args, native_context=native_context, record_capture=record_capture,
+            capture_directory, quota_decision_transport_diagnostic(args, payload, error), record_capture=record_capture,
         )
-        raise QuotaDecisionTransportError(
-            "Complete Turn context could not be composed. Read the saved original decision and receipt; do not rerun admission."
-        ) from exc
+        raise error from exc
 
 
 def project_scheduler_observation(payload: Mapping[str, object]) -> dict[str, object]:
@@ -44,7 +82,8 @@ def project_scheduler_observation(payload: Mapping[str, object]) -> dict[str, ob
 
     view = select(
         payload, "ok", "goal_id", "goal_ref", "runtime_root", "state",
-        "error", "error_code", "reason", "status", "recommended_action", "effective_action", "should_run",
+        "decision", "error", "error_code", "reason", "reason_code", "status",
+        "recommended_action", "effective_action", "should_run",
     )
     if payload.get("ok") is not True:
         return view
@@ -65,6 +104,24 @@ def project_scheduler_observation(payload: Mapping[str, object]) -> dict[str, ob
         ("agent_identity", ("agent_id",)),
         ("autonomous_replan_obligation", ("required", "obligation_id", "agent_id", "resolution_mode")),
         ("heartbeat_receipt", ("settlement_identity",)),
+        (
+            "unsettled_host_turn_recovery",
+            (
+                "schema_version",
+                "state",
+                "reason_code",
+                "scope",
+                "prior_turn_instance_id",
+                "prior_event_id",
+                "binding_kind",
+                "binding_id",
+                "settlement_effect_id",
+                "repair",
+                "missing_receipts",
+                "admissions_without_progress",
+                "admission_limit",
+            ),
+        ),
     ):
         if key in payload:
             view[key] = select(payload[key], *fields)
@@ -79,6 +136,7 @@ def _quota_renderer(
     # Renderers and compaction load only when a route prints a quota view;
     # native context delivery owns its own presentation.
     from ..presentation.renderers.quota_event_markdown import (
+        render_quota_guard_diagnostic_markdown,
         render_quota_monitor_poll_markdown,
         render_quota_slot_preview_markdown,
     )
@@ -93,7 +151,15 @@ def _quota_renderer(
 
     command = args.quota_command
     if command == "should-run":
-        return render_turn_context_markdown
+        if not failure:
+            return render_turn_context_markdown
+
+        def render_failed_guard(payload: dict[str, object]) -> str:
+            if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION:
+                return render_turn_context_markdown(payload)
+            return render_quota_guard_diagnostic_markdown(payload)
+
+        return render_failed_guard
     return {
         "monitor-poll": render_quota_monitor_poll_markdown,
         "scheduler-ack": render_quota_scheduler_ack_markdown,
@@ -109,8 +175,6 @@ def _project_quota_cli_payload(
     args: argparse.Namespace,
     detail_sections: frozenset[str],
     scheduler_context: object,
-    *,
-    captured_decision_path: str | None = None,
 ) -> dict[str, object]:
     """Project decided contracts; failed collection retains its diagnostic.
 
@@ -118,14 +182,16 @@ def _project_quota_cli_payload(
     A rejected envelope likewise retains the already-decided facts (issue #3687).
     """
     from ..control_plane.effect_program import reject_retired_quota_format
+
+    reject_retired_quota_format(payload)
+    if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION or args.quota_command == "should-run":
+        return payload
+
     from ..control_plane.quota.cli_projection import (
         compact_quota_monitor_poll_cli_payload,
         compact_quota_plan_cli_payload,
     )
 
-    reject_retired_quota_format(payload)
-    if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION:
-        return payload
     if payload.get("ok") is False and not isinstance(payload.get("interaction_contract"), Mapping):
         if (getattr(args, "quota_command", None) == "monitor-poll"
                 and isinstance(payload.get("before"), Mapping)):
@@ -145,3 +211,25 @@ def _project_quota_cli_payload(
             payload, include_decision_detail="decisions" in detail_sections,
         )
     return payload
+
+
+def project_saved_quota_initial_view(
+    payload: dict[str, object],
+    detail_sections: frozenset[str],
+    *,
+    captured_decision_path: str,
+) -> dict[str, object]:
+    """Stage the initial view of a verified historical quota capture."""
+    from ..control_plane.effect_program import reject_retired_quota_format
+    from ..control_plane.quota.cli_projection import compact_quota_should_run_cli_payload
+    from ..control_plane.quota.turn_envelope import project_captured_replan_cli_view
+
+    staged = project_captured_replan_cli_view(payload, captured_decision_path=captured_decision_path)
+    reject_retired_quota_format(staged)
+    return compact_quota_should_run_cli_payload(
+        staged,
+        include_todo_summary_detail="agent-todos" in detail_sections,
+        include_user_todo_summary_detail="user-todos" in detail_sections,
+        include_goal_boundary_detail="goal-boundary" in detail_sections,
+        include_vision_detail="vision" in detail_sections,
+    )

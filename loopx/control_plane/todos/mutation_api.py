@@ -76,7 +76,17 @@ def add_goal_todo(
     dry_run: bool = False,
     operation_id: str | None = None,
     expected_provider_revision: str | None = None,
+    expected_registry_sha256: str | None = None,
+    routing_registry_witness: dict[str, str] | None = None,
+    expected_store_identity: str | None = None,
 ) -> dict[str, Any]:
+    from ..runtime.runtime_projection_route import resolve_goal_command_source
+
+    # A global registry is a read model. Canonical creates belong to the Goal's
+    # declared source, the same route Todo list already uses.
+    registry_path, runtime_root_arg = resolve_goal_command_source(
+        registry_path, runtime_root_arg, goal_id,
+    )
     shadow_runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
     if role not in TODO_SECTION_HEADINGS:
         raise ValueError("todo role must be one of: user, agent")
@@ -149,6 +159,9 @@ def add_goal_todo(
     return create_canonical_todo_if_promoted(
         operation_id=operation_id,
         expected_provider_revision=expected_provider_revision,
+        expected_registry_sha256=expected_registry_sha256,
+        routing_registry_witness=routing_registry_witness,
+        expected_store_identity=expected_store_identity,
         registry_path=registry_path,
         runtime_root=shadow_runtime_root,
         goal_id=goal_id,
@@ -301,17 +314,27 @@ def update_goal_todo(
     claim_only: bool = False,
     claim_operation_id: str | None = None,
     manage_execution: bool = False,
+    claim_expected_provider_revision: str | None = None,
+    claim_expected_registry_sha256: str | None = None,
     update_operation_id: str | None = None,
     update_expected_provider_revision: str | None = None,
     update_expected_registry_sha256: str | None = None,
+    routing_registry_witness: dict[str, str] | None = None,
     task_lease_idempotency_key: str | None = None,
     task_lease_expected_version: int | None = None,
+    ttl_seconds: int | None = None,
     project: Path | None = None,
     state_file: Path | None = None,
     dry_run: bool = False,
+    require_active_goal: bool = False,
 ) -> dict[str, Any]:
     if priority is not None and clear_priority:
         raise ValueError("provide either priority or clear_priority, not both")
+    from ..runtime.runtime_projection_route import resolve_goal_command_source
+
+    registry_path, runtime_root_arg = resolve_goal_command_source(
+        registry_path, runtime_root_arg, goal_id,
+    )
     shadow_runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
     validation_revision_declaration = _update_completion_validation_declaration(
         validation_command=validation_command, validation_command_json=validation_command_json,
@@ -323,6 +346,9 @@ def update_goal_todo(
         update_operation_id, update_expected_provider_revision, update_expected_registry_sha256,
     )):
         raise ValueError("Todo update identity and review basis cannot be used for todo claim")
+    if not (claim_only and manage_execution) and (
+            claim_expected_provider_revision is not None or claim_expected_registry_sha256 is not None):
+        raise ValueError("A Todo claim review basis requires a managed claim")
     if excluded_agents and clear_excluded_agents:
         raise ValueError(
             "todo update accepts either excluded_agents or clear_excluded_agents, not both"
@@ -331,15 +357,20 @@ def update_goal_todo(
         raise ValueError("todo update accepts either blocks_agent or clear_blocks_agent, not both")
     if bound_agent and goal_bound:
         raise ValueError("todo update accepts either bound_agent or goal_bound, not both")
-    if resume_when and clear_resume_when:
-        raise ValueError(
-            "todo update accepts either resume_when or clear_resume_when, not both"
-        )
     if task_lease_expected_version is not None and task_lease_idempotency_key is None:
         raise ValueError(
             "--task-lease-expected-version requires --task-lease-idempotency-key"
         )
+    if not claim_only and ttl_seconds is not None:
+        raise ValueError("ttl_seconds is supported only by todo claim")
     if claim_only:
+        if ttl_seconds is not None and (
+            isinstance(ttl_seconds, bool)
+            or not isinstance(ttl_seconds, int)
+            or ttl_seconds <= 0
+            or ttl_seconds > 86400
+        ):
+            raise ValueError("ttl seconds must be between 1 and 86400")
         unsupported_claim_values = (
             text, priority, clear_priority or None, status, note,
             validation_command, validation_command_json, validation_label,
@@ -375,8 +406,12 @@ def update_goal_todo(
             dry_run=dry_run,
             operation_id=claim_operation_id,
             manage_execution=manage_execution,
+            expected_provider_revision=claim_expected_provider_revision,
+            expected_registry_sha256=claim_expected_registry_sha256,
+            routing_registry_witness=routing_registry_witness,
             task_lease_idempotency_key=task_lease_idempotency_key,
             task_lease_expected_version=task_lease_expected_version,
+            ttl_seconds=ttl_seconds,
             project=project,
             state_file=state_file,
         )
@@ -423,10 +458,12 @@ def update_goal_todo(
             authority_reason=authority_reason,
             expected_provider_revision=update_expected_provider_revision,
             expected_registry_sha256=update_expected_registry_sha256,
+            routing_registry_witness=routing_registry_witness,
             task_lease_idempotency_key=task_lease_idempotency_key,
             task_lease_expected_version=task_lease_expected_version,
             monitor_observation=monitor_metadata if isinstance(monitor_metadata, todo_monitor_metadata.MonitorPollObservation) else None,
             completion_validation_revision=validation_revision_declaration,
+            require_active_goal=require_active_goal,
             planning_intent={**planning_intent, **(
                 {"monitor_metadata": monitor_intent["metadata"]} if monitor_intent["metadata"] else {}
             )},
@@ -446,6 +483,7 @@ def complete_goal_todo(
     completion_turn_key: str | None = None,
     completion_identity_source: str | None = None,
     terminal_review_basis: Mapping[str, Any] | None = None,
+    routing_registry_witness: dict[str, str] | None = None,
     expected_todo_text_sha256: str | None = None,
     require_captured_todo_text: bool = False,
     completion_delivery_workspace: Mapping[str, Any] | None = None,
@@ -515,6 +553,11 @@ def archive_completed_todos(
     runtime_root_arg: str | None = None,
     role: str = "agent",
     max_active_done: int = ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE,
+    todo_id: str | None = None,
+    operation_id: str | None = None,
+    expected_provider_revision: str | None = None,
+    expected_registry_sha256: str | None = None,
+    routing_registry_witness: dict[str, str] | None = None,
     project: Path | None = None,
     state_file: Path | None = None,
     dry_run: bool = True,

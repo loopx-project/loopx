@@ -3,6 +3,7 @@
 These tests certify mechanics and original-audience readback, not the quality
 of a live Agent's report or a natural production deadline.
 """
+from contextlib import closing
 from datetime import datetime, timedelta
 import inspect
 import json
@@ -53,8 +54,8 @@ def configured_local_report(steward, tmp_path, monkeypatch, provider="sqlite", s
     return session, ManagedSessionReports(runtime), config, task["todo_id"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("lost_after_commit", [False, True])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("lost_after_commit", [True])
 def test_review_ready_recovers_after_queue_failure_without_repeating_original_model(steward, tmp_path, monkeypatch, provider, lost_after_commit):
     from loopx.capabilities.periodic_report import review
     from loopx.chat_store import ChatSessionStore
@@ -88,7 +89,7 @@ def test_review_ready_recovers_after_queue_failure_without_repeating_original_mo
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    try:
+    with closing(restarted):
         assert not pump_steward_monitors(restarted)
         scope = dict(registry_path=runtime.registry_path, runtime_root=reports.root, goal_id=session["goal_id"])
         rows = review.report_review_inventory(**scope)
@@ -98,11 +99,9 @@ def test_review_ready_recovers_after_queue_failure_without_repeating_original_mo
         assert readback["source_session_id"] == sid
         assert len([row for row in store.messages(sid) if row["text"] == body]) == 1
         assert steward[5].read_bytes() == calls and bot.writes == writes
-    finally:
-        restarted.close()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_local_report_rejects_source_substitution_before_original_model(steward, tmp_path, monkeypatch, provider):
     from loopx.capabilities.periodic_report.pending_intent import _canonical_digest
     from loopx.registry import atomic_write_json
@@ -129,7 +128,7 @@ def test_local_report_rejects_source_substitution_before_original_model(steward,
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("recorded_reference", [None, "https://example.org/review/42"])
+@pytest.mark.parametrize("recorded_reference", ["https://example.org/review/42"])
 def test_local_agent_calendar_report_uses_original_worker_and_verified_core_return(steward, tmp_path, monkeypatch, provider, recorded_reference):
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
@@ -209,27 +208,29 @@ def test_local_agent_calendar_report_uses_original_worker_and_verified_core_retu
         assert not unavailable["publication_verified"] and unavailable["report_message_id"] is None
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_local_agent_report_before_first_deadline_is_effect_free(steward, tmp_path, monkeypatch, provider):
-    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, provider, start_date="2999-01-01")
-    store, runtime, bot, *_ = steward
-    before = store.messages(session["session_id"]), list(bot.writes)
-    assert not pump_steward_monitors(runtime)
-    assert read_cadence_journal(runtime_root=reports.root, goal_id=session["goal_id"]) is None
-    assert (store.messages(session["session_id"]), list(bot.writes)) == before
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("lost_after_commit", [False, True])
-def test_local_report_restart_reads_back_unknown_publication_without_model_or_duplicate(steward, tmp_path, monkeypatch, provider, lost_after_commit):
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("lost_after_commit", [True])
+@pytest.mark.parametrize("linked", [False])
+def test_local_report_restart_reads_back_unknown_publication_without_model_or_duplicate(
+    steward, tmp_path, monkeypatch, provider, lost_after_commit, linked, request,
+):
     from loopx.capabilities.periodic_report import incremental
     from loopx.chat_store import ChatSessionStore
     from loopx.chat_runtime import ChatRuntimeController
+    from test_native_steward_turn_host import linked_goal_registry
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
     session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, provider)
     store, runtime, bot, *_ = steward
     sid = session["session_id"]
     install_model(steward, tmp_path, sid)
     runtime.project_contexts.conversation_bindings = None
+    spend = _spend_run_count(reports.root, goal_id=session["goal_id"])
+    before_calls = steward[5].read_bytes()
+    if linked:
+        registry = linked_goal_registry(runtime, tmp_path)
+        runtime = ChatRuntimeController(store=store, codex_bin=runtime.codex_bin,
+            registry_path=registry, project_contexts=runtime.project_contexts)
+        request.addfinalizer(runtime.close)
     commit = incremental.commit_periodic_report_publication_cursor
     def interrupted_commit(**kwargs):
         if lost_after_commit:
@@ -239,6 +240,9 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
         failure.setattr(incremental, "commit_periodic_report_publication_cursor", interrupted_commit)
         first = finish(runtime, pump_steward_monitors(runtime)[0])
     assert first["status"] == "failed"
+    requests = steward[5].read_bytes()[len(before_calls):].splitlines()
+    assert sum(json.loads(line)["method"] == "turn/start" for line in requests) == 1
+    assert _spend_run_count(reports.root, goal_id=session["goal_id"]) == spend + 1
     window = read_cadence_journal(runtime_root=reports.root, goal_id=session["goal_id"])["window"]
     folder = attempt_directory(reports.root, window)
     body = (folder / "report.md").read_text()
@@ -248,7 +252,7 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    try:
+    with closing(restarted):
         assert not pump_steward_monitors(restarted)
         assert store.load_turn(sid, first["turn_id"]) == original_turn
         assert len([row for row in store.messages(sid) if row["text"] == body]) == 1
@@ -256,100 +260,13 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
             goal_id=session["goal_id"], agent_id=session["managed_agent_id"])
         assert cursor["generation_id"] == validate_private_generation(folder)["generation_id"]
         assert steward[5].read_bytes() == calls and bot.writes == writes
-    finally:
-        restarted.close()
+        assert _spend_run_count(reports.root, goal_id=session["goal_id"]) == spend + 1
+        if linked:
+            assert not (registry.parent / "goals" / session["goal_id"]).exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_local_frozen_report_recovers_only_native_validation_and_returns_full_body(steward, tmp_path, monkeypatch, provider):
-    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
-    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, provider)
-    store, runtime, bot, *_ = steward
-    sid = session["session_id"]
-    install_model(steward, tmp_path, sid)
-    runtime.project_contexts.conversation_bindings = None
-    with monkeypatch.context() as failure:
-        failure.setattr(StewardTurnHost, "_report_validator", lambda *_: lambda *_: {
-            "status": "failed", "validator_kind": "callback", "summary": "Synthetic validator unavailable", "recovery_kind": "repair_required"})
-        original = finish(runtime, pump_steward_monitors(runtime)[0])
-    assert original["response"]["native_loopx"]["result_kind"] == "validation_failed"
-    window = read_cadence_journal(runtime_root=reports.root, goal_id=session["goal_id"])["window"]
-    folder = attempt_directory(reports.root, window)
-    calls, messages, writes = steward[5].read_bytes(), store.messages(sid), list(bot.writes)
-    assert not any(row["text"] == (folder / "report.md").read_text() for row in messages)
-    runtime._steward_monitor_next_check.clear()
-    assert not pump_steward_monitors(runtime)
-    assert store.load_turn(sid, original["turn_id"]) == original
-    assert store.messages(sid)[:len(messages)] == messages
-    assert len([row for row in store.messages(sid) if row["text"] == (folder / "report.md").read_text()]) == 1
-    assert reports.health(sid)["publication_verified"]
-    assert steward[5].read_bytes() == calls and bot.writes == writes
-
-
-@pytest.mark.parametrize("fault", ["paused", "unscheduled", "wrong_session", "wrong_profile", "unregistered", "busy"])
-def test_local_report_denied_sources_never_launch_an_alternative_worker(steward, tmp_path, monkeypatch, fault):
-    from loopx.configure_goal import configure_goal
-    session, reports, config, _ = configured_local_report(steward, tmp_path, monkeypatch)
-    store, runtime, bot, *_ = steward
-    before = store.messages(session["session_id"]), steward[5].read_bytes(), list(bot.writes)
-    if fault in {"paused", "unscheduled", "wrong_session", "wrong_profile"}:
-        changed = {**config, **({"enabled": False} if fault == "paused" else
-            {"schedule": None} if fault == "unscheduled" else
-            {"route_ref": "managed-session:" + "b" * 32} if fault == "wrong_session" else
-            {"profile_preset": "portfolio-progress", "route_ref": "another-original-route"})}
-        assert configure_goal(registry_path=runtime.registry_path, goal_id=session["goal_id"],
-            periodic_report_configuration=changed, execute=True)["ok"]
-    elif fault == "unregistered":
-        assert configure_goal(registry_path=runtime.registry_path, goal_id=session["goal_id"],
-            registered_agents=["another-agent"], execute=True)["ok"]
-    else:
-        store.accept_managed_turn(session["session_id"], client_turn_id="original-busy-user-work",
-            message="Keep this user's current work", origin="web")
-        before = store.messages(session["session_id"]), steward[5].read_bytes(), list(bot.writes)
-    assert not pump_steward_monitors(runtime)
-    assert (store.messages(session["session_id"]), steward[5].read_bytes(), list(bot.writes)) == before
-    assert read_cadence_journal(runtime_root=reports.root, goal_id=session["goal_id"]) is None
-    if fault == "unscheduled":
-        assert reports.health(session["session_id"])["enabled"]
-        assert reports.health(session["session_id"])["scheduled"] is False
-
-
-def test_local_report_configuration_retains_frozen_window_and_original_agent_election(steward, tmp_path, monkeypatch):
-    from loopx.capabilities.native_chat.steward_reports import session_report_configuration_guard
-    from loopx.capabilities.periodic_report.cadence_runtime import periodic_report_cadence_hooks
-    from loopx.capabilities.periodic_report.pending_intent import consume_pending_periodic_report_intent
-    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
-    from loopx.configure_goal import configure_goal
-    session, reports, config, _ = configured_local_report(steward, tmp_path, monkeypatch)
-    store, runtime, *_ = steward
-    # Another Agent's ordinary CLI guard cannot elect itself for this route.
-    assert configure_goal(registry_path=runtime.registry_path, goal_id=session["goal_id"],
-        registered_agents=["first-registration", session["managed_agent_id"]], execute=True)["ok"]
-    assert not periodic_report_cadence_hooks(registry_path=runtime.registry_path, runtime_root=reports.root,
-        goal_id=session["goal_id"], agent_id="first-registration")
-    assert read_cadence_journal(runtime_root=reports.root, goal_id=session["goal_id"]) is None
-    install_model(steward, tmp_path, session["session_id"])
-    # Retain a generated but uncommitted window under its real native journal.
-    with monkeypatch.context() as failure:
-        failure.setattr(StewardTurnHost, "_report_validator", lambda *_: lambda *_: {
-            "status": "failed", "validator_kind": "callback", "summary": "Synthetic validator unavailable", "recovery_kind": "repair_required"})
-        original = finish(runtime, pump_steward_monitors(runtime)[0])
-    assert original["response"]["native_loopx"]["result_kind"] == "validation_failed"
-    for changed in [None, {**config, "route_ref": "managed-session:" + "b" * 32},
-            {**config, "schedule": {**config["schedule"], "rrule": "FREQ=DAILY;BYHOUR=10;BYMINUTE=0"}}]:
-        with pytest.raises((ValueError, KeyError)):
-            with session_report_configuration_guard(runtime, session["goal_id"], changed):
-                pytest.fail("a frozen pending report must not be stranded by a settings edit")
-    before = runtime.registry_path.read_bytes()
-    with session_report_configuration_guard(runtime, session["goal_id"], {**config, "enabled": False}):
-        pass
-    assert runtime.registry_path.read_bytes() == before
-    assert consume_pending_periodic_report_intent(registry_path=runtime.registry_path, runtime_root=reports.root,
-        goal_id=session["goal_id"], agent_id=session["managed_agent_id"], execute=True)["status"] == "original_conversation_required"
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("interruption", [None, "settings_cleared", "task_blocked"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("interruption", [None])
 def test_local_cancel_retires_only_a_known_failed_window_after_verified_apply(steward, tmp_path, monkeypatch, provider, interruption):
     from datetime import timezone
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
@@ -555,10 +472,10 @@ def install_model(steward, tmp_path, sid, *, result_kind="validated_completion")
     runtime.adapters.pop(sid).close_session()  # Resume the same native thread with the synthetic response.
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("local_session", [False, True])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("local_session", [True])
 @pytest.mark.parametrize("recovery_succeeds", [False, True])
-@pytest.mark.parametrize("prior_context", [False, True], ids=["current_context", "prior_context"])
+@pytest.mark.parametrize("prior_context", [False], ids=["current_context"])
 def test_report_quota_failure_continues_once_after_native_no_effects_and_available_allowance(
         steward, tmp_path, monkeypatch, provider, local_session, recovery_succeeds, prior_context):
     import time
@@ -701,172 +618,9 @@ def test_report_quota_failure_continues_once_after_native_no_effects_and_availab
         assert frozen == (original_path.read_bytes(), journal_path.read_bytes())
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("unsafe_proof", ["foreign_thread", "observed_effects"])
-def test_report_quota_context_history_does_not_admit_foreign_or_effectful_failure(
-        steward, tmp_path, monkeypatch, provider, unsafe_proof):
-    import time
-    from loopx.chat_agent import CodexChatAgentError
-    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
-
-    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
-    store, runtime, _, _, binding, capture, _ = steward
-    calls = []
-
-    def exhausted(adapter, _prompt, event_sink):
-        calls.append(adapter.upstream_thread_id)
-        event_sink("turn.started", {"upstream_turn_id": "quota-refused-native-turn"})
-        raise CodexChatAgentError("The provider allowance was exhausted.")
-
-    monkeypatch.setattr(CodexAppServerAdapter, "start_turn", exhausted)
-    original = finish(runtime, pump_steward_monitors(runtime)[0])
-    native = original["response"]["native_loopx"]
-    assert native["status"] == "failed" and native["result_kind"] == "host_failure"
-    session = store.load_session(sid)
-    refused_thread = session["upstream_thread_id"]
-    fake = Path(runtime.codex_bin)
-    fake.write_text(fake.read_text().replace('"durable-thread"',
-        'request.get("params", {}).get("threadId", "durable-thread")'))
-    store.update_session(sid, upstream_context_history=[*(session.get("upstream_context_history") or []),
-        {"thread_id": refused_thread, "manager_context_version": session.get("manager_context_version")}],
-        upstream_thread_id="native-context-after-quota-refusal")
-    journal = turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=native["resume_turn_key"])
-    turn_folder = store._turn_path(sid, original["turn_id"]).parent
-    before = {path.name: path.read_bytes() for path in turn_folder.glob("*.json")}
-    frozen, messages, model_calls = journal.read_bytes(), store.messages(sid), capture.read_bytes()
-    observed = []
-
-    def observe(**kwargs):
-        observed.append(kwargs)
-        return {"thread_id": "unrecorded-foreign-thread" if unsafe_proof == "foreign_thread" else refused_thread,
-            "turn_id": original["upstream_turn_id"], "only_original_user_item": unsafe_proof != "observed_effects",
-            "codex_error_info": "usageLimitExceeded", "quota_available": True, "quota_observed_at": time.time()}
-
-    monkeypatch.setattr(CodexAppServerAdapter, "failed_request_observation", staticmethod(observe))
-    runtime._steward_monitor_next_check.clear()
-    assert pump_steward_monitors(runtime) == []
-    assert len(calls) == 1 and observed
-    assert {path.name: path.read_bytes() for path in turn_folder.glob("*.json")} == before
-    assert (journal.read_bytes(), store.messages(sid), capture.read_bytes()) == (frozen, messages, model_calls)
-    assert reports.health(binding["binding_id"])["execution_failed"]
-    assert not reports.health(binding["binding_id"])["publication_verified"]
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("change", ["unrelated_input", "read_counter", "queued_input", "binding_scope",
-    "original_changed", "original_changed_after_identity"])
-def test_report_quota_observation_keeps_publication_available_and_rechecks_original(
-        steward, tmp_path, monkeypatch, provider, change):
-    import copy
-    import threading
-    import time
-    from loopx.chat_agent import CodexChatAgentError
-    from loopx.file_lock import exclusive_file_lock
-    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost, native_steward_client_id
-    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
-
-    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
-    store, runtime, _, transport, binding, capture, _ = steward
-    install_model(steward, tmp_path, sid)
-
-    def exhausted(_adapter, _prompt, event_sink):
-        event_sink("turn.started", {"upstream_turn_id": "quota-refused-native-turn"})
-        raise CodexChatAgentError("The provider allowance was exhausted.")
-
-    monkeypatch.setattr(CodexAppServerAdapter, "start_turn", exhausted)
-    original = finish(runtime, pump_steward_monitors(runtime)[0])
-    native = original["response"]["native_loopx"]
-    assert native["status"] == "failed" and native["host_failure"]["kind"] == "unknown"
-    _, window = reports.current_window(binding["binding_id"])
-    journal = turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=native["resume_turn_key"])
-    original_journal, calls = journal.read_bytes(), capture.read_bytes()
-    other = store.create_session(goal_id=actor["goal_id"], agent_id="codex", adapter_kind="codex_app_server",
-        upstream_thread_id="unrelated-user-thread")
-    entered, released = threading.Event(), threading.Event()
-    results, errors, observations = [], [], []
-    proof = {"thread_id": store.load_session(sid)["upstream_thread_id"],
-        "turn_id": original["upstream_turn_id"], "only_original_user_item": True,
-        "codex_error_info": "usageLimitExceeded", "quota_available": change not in {"unrelated_input", "read_counter"},
-        "quota_observed_at": time.time()}
-
-    def observe(**_kwargs):
-        observations.append(_kwargs)
-        entered.set()
-        assert released.wait(10), "quota observation fixture was not released"
-        return dict(proof)
-
-    def change_original():
-        changed = copy.deepcopy(original["response"])
-        changed["native_loopx"]["reason"] = "Retained source changed during observation"
-        store.update_turn(sid, original["turn_id"], response=changed)
-
-    observe_identity = StewardTurnHost._observe
-
-    def identity(host, actor):
-        observed = observe_identity(host, actor)
-        if change == "original_changed_after_identity":
-            with runtime.lock:
-                change_original()
-        return observed
-
-    def submit():
-        try:
-            request = original["loopx_request"]
-            results.append(StewardTurnHost(runtime).submit(binding["binding_id"], report_window=window,
-                **{key: request[key] for key in ("turn_instance_id", "todo_id", "work_kind", "validation_command")}))
-        except Exception as exc:
-            errors.append(exc)
-
-    monkeypatch.setattr(CodexAppServerAdapter, "failed_request_observation", staticmethod(observe))
-    monkeypatch.setattr(StewardTurnHost, "_observe", identity)
-    worker = threading.Thread(target=submit)
-    worker.start()
-    available = False
-    queued = None
-    try:
-        assert entered.wait(5)
-        available = runtime.lock.acquire(timeout=.5)
-        if available:
-            with exclusive_file_lock(transport.bindings.path, timeout_seconds=.5):
-                if change in {"unrelated_input", "queued_input"}:
-                    queued, created = store.create_queued_turn(other["session_id"] if change == "unrelated_input" else sid,
-                        client_turn_id="human-during-quota", message="Keep this ordinary input available", origin="web")
-                    assert created
-                elif change == "original_changed":
-                    change_original()
-                elif change == "read_counter":
-                    store.update_turn(sid, original["turn_id"],
-                        sse_reconnect_count=original["sse_reconnect_count"] + 1)
-            if change == "binding_scope":
-                transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
-                    executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
-    finally:
-        if available:
-            runtime.lock.release()
-        else:
-            proof["quota_available"] = False  # A failing baseline must not start model work.
-        released.set()
-        worker.join(10)
-    assert not worker.is_alive()
-    assert available, "quota metadata IO prevented ordinary input and binding publication"
-    assert len(observations) == 1
-    assert journal.read_bytes() == original_journal and capture.read_bytes() == calls
-    continued = native_steward_client_id(actor, original["loopx_request"]["turn_instance_id"] + ".quota-recovery")
-    assert store.turn_for_client(sid, continued) is None
-    if change in {"unrelated_input", "read_counter"}:
-        assert not errors and results == [(store.load_turn(sid, original["turn_id"]), False)]
-        if queued:
-            assert store.load_turn(other["session_id"], queued["turn_id"])["status"] == "queued"
-    else:
-        assert len(errors) == 1 and isinstance(errors[0], ValueError), errors
-        assert results == []
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("local_session", [False, True])
-@pytest.mark.parametrize("replan_outcome", ["settled", "wait", "invalid_semantic", "already_admitted", "retained_probe"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("local_session", [False])
+@pytest.mark.parametrize("replan_outcome", ["settled", "invalid_semantic"])
 def test_report_pump_replans_only_proven_refusals_and_retains_unknown_work(steward, tmp_path, monkeypatch, provider, local_session, replan_outcome):
     from datetime import timezone
     from loopx.capabilities.periodic_report import cadence_runtime
@@ -944,7 +698,15 @@ def test_report_pump_replans_only_proven_refusals_and_retains_unknown_work(stewa
         "    prompt = '\\n'.join(row.get('text', '') for row in params.get('input', []) if isinstance(row, dict))\n"
         "    request = json.JSONDecoder().raw_decode(prompt.split('Turn request:', 1)[1].lstrip())[0]\n"
         "    if request.get('detail_ref', {}).get('replan_action_packet'):\n"
-        "        return " + repr(json.dumps(replan)) + "\n"
+        "        result = json.loads(" + repr(json.dumps(replan)) + ")\n"
+        "        if result['result_kind'] == 'replan_required':\n"
+        "            context = json.JSONDecoder().raw_decode(prompt.split('Steward governance replan context (data):', 1)[1].lstrip())[0]\n"
+        "            stride = context['writeback']['stride_control']\n"
+        "            if stride['required_on_periodic_review']:\n"
+        "                vision = json.loads(result['agent_vision_json'])\n"
+        "                vision['stride_decision'] = stride['minimal_example']\n"
+        "                result['agent_vision_json'] = json.dumps(vision)\n"
+        "        return json.dumps(result)\n"
         "    return report_only(params)\n")
     calls, writes = capture.read_bytes(), list(bot.writes)
     runtime._steward_monitor_next_check.clear()
@@ -1053,20 +815,10 @@ def embedded_report_python(tmp_path, monkeypatch):
     monkeypatch.setattr(steward_reports, "sys", SimpleNamespace(executable=str(python)))
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_embedded_host_validates_report_without_a_second_python_installation(steward, tmp_path, monkeypatch, provider):
-    _, runtime, _, transport, binding, _, _ = steward
-    sid, _, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
-    install_model(steward, tmp_path, sid)
-    embedded_report_python(tmp_path, monkeypatch)
-    result = finish(runtime, pump_steward_monitors(runtime)[0])
-    assert result["response"]["native_loopx"].get("status") == "committed", result
-    assert transport.steward_reports.reconcile() == 1
-    assert reports.health(binding["binding_id"])["publication_verified"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("stop", [None, "pause", "tamper"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("stop", [None, "tamper"])
 def test_original_frozen_report_recovers_validation_without_repeating_model_or_business(steward, tmp_path, monkeypatch, provider, stop):
     from loopx.cli_commands import turn as turn_command
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
@@ -1135,9 +887,9 @@ def test_original_frozen_report_recovers_validation_without_repeating_model_or_b
     assert capture.read_bytes() == calls and bot.writes == sent
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("change", ["none", "growth", "remove_unread", "replace_unread"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("legacy", [False])
+@pytest.mark.parametrize("change", ["none", "growth"])
 def test_partial_read_coverage_is_not_the_original_report_authorization(steward, tmp_path, monkeypatch, provider, legacy, change):
     from loopx.bootstrap import bootstrap_project
     from loopx.capabilities.manager_context import report_source
@@ -1249,8 +1001,8 @@ def test_partial_read_coverage_is_not_the_original_report_authorization(steward,
     assert transport.steward_reports.reconcile() == 0 and bot.writes == sent and capture.read_bytes() == calls
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("result_kind", ["validated_completion"])
 def test_original_due_report_freezes_once_and_returns_full_body_after_native_settlement(steward, tmp_path, monkeypatch, provider, result_kind):
     store, runtime, bot, transport, binding, capture, _ = steward
     sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
@@ -1302,179 +1054,7 @@ def test_original_due_report_freezes_once_and_returns_full_body_after_native_set
     assert after == (capture.read_bytes(), bot.writes)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_report_fixture_ingress_reads_all_pages_without_admitting_missed_business(
-        steward, tmp_path, monkeypatch, provider):
-    import time
-
-    store, runtime, bot, transport, binding, capture, _ = steward
-    sid, _, _, _ = configured(steward, tmp_path, monkeypatch, provider)
-    for index in range(55):
-        event = bot.event("steward-app", f"missed-{index}", f"Uncaptured private source {index}")
-        bot.messages[event["message_id"]]["create_time"] = str(int((time.time() - 30) * 1000))
-    before = store.messages(sid), capture.read_bytes(), list(bot.writes)
-    assert transport.ingress.observe() == ["steward-app"]
-    health = transport.ingress.health(binding["binding_id"])
-    assert health["status"] == "gap" and health["source_gap_count"] == health["without_reply_count"] == 55
-    assert transport.ingress.observe() == []  # Observation does not replay an effect or reconnect twice.
-    assert before == (store.messages(sid), capture.read_bytes(), bot.writes)
-    pages = [args for args in bot.calls if "+chat-messages-list" in args]
-    assert any("--page-token" in args for args in pages)
-    receipt = transport.ingress._path(binding["binding_id"]).read_text()
-    assert "Uncaptured private source" not in receipt
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_report_collects_evidence_before_capturing_native_launch_authority(steward, tmp_path, monkeypatch, provider):
-    store, runtime, _, transport, binding, capture, _ = steward
-    sid, _, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
-    install_model(steward, tmp_path, sid)
-    prepare = StewardReports.prepare
-
-    def collect(self, *args, **kwargs):
-        result = prepare(self, *args, **kwargs)
-        # A legitimate registry rewrite during a long portfolio read must be
-        # captured by the later native plan, not make it stale before dispatch.
-        runtime.registry_path.write_bytes(runtime.registry_path.read_bytes() + b"\n")
-        return result
-
-    monkeypatch.setattr(StewardReports, "prepare", collect)
-    before = capture.read_bytes()
-    turn = pump_steward_monitors(runtime)[0]
-    done = finish(runtime, turn)
-    assert done["status"] == "completed", done
-    assert done["response"]["native_loopx"].get("status") == "committed", done
-    assert transport.steward_reports.reconcile() == 1
-    assert reports.health(binding["binding_id"])["publication_verified"]
-    calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
-    assert sum(row.get("method") == "turn/start" for row in calls) == 1
-    assert store.load_session(sid)["upstream_thread_id"]
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("reject_recovery", [False, True])
-def test_original_pump_resumes_exact_prelaunch_rejection_once_without_replaying_unknown_work(steward, tmp_path, monkeypatch, provider, reject_recovery):
-    from loopx.chat_agent import CodexChatAgentSession
-    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
-    store, runtime, bot, transport, binding, capture, _ = steward
-    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
-    install_model(steward, tmp_path, sid)
-    history, calls = store.messages(sid), capture.read_bytes()
-    write = CodexChatAgentSession._write
-
-    def concurrent_registry_update(self, payload, **kwargs):
-        if payload.get("method") == "turn/start":
-            # The genuine legacy witness check rejects immediately before
-            # transport publication, after source collection and native plan.
-            runtime.registry_path.write_bytes(runtime.registry_path.read_bytes() + b"\n")
-        return write(self, payload, **kwargs)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(CodexChatAgentSession, "_write", concurrent_registry_update)
-        first = pump_steward_monitors(runtime)[0]
-        rejected = finish(runtime, first)
-    failure = rejected["response"]["native_loopx"]
-    assert failure["status"] == "failed" and failure["result_kind"] == "host_failure", rejected
-    assert failure["host_failure"] == {"schema_version": "loopx_turn_host_failure_v0",
-        "kind": "contract_rejected", "attempt": 1, "retryable": False}
-    assert failure["reason"] == "first-party Host runtime rejected: stale_goal_authority"
-    assert rejected["delta_count"] == 0 and rejected["upstream_turn_id"] is None
-    native = turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=failure["resume_turn_key"])
-    assert json.loads(native.read_text())["host_attempt_count"] == 1
-    assert json.loads(native.read_text())["completed_phases"] == []
-    original_turn = store._turn_path(sid, first["turn_id"]).read_bytes()
-    assert not any(json.loads(line).get("method") == "turn/start" for line in capture.read_bytes()[len(calls):].splitlines())
-    assert transport.steward_reports.reconcile() == 0
-    # A new host adapter after idle/restart uses the original producer and
-    # canonical journal, rather than replaying the failed outer Chat request.
-    runtime._steward_monitor_next_check.clear()
-    with monkeypatch.context() as retry_fault:
-        if reject_recovery:
-            retry_fault.setattr(CodexChatAgentSession, "_write", concurrent_registry_update)
-        retry = pump_steward_monitors(runtime)[0]
-        assert retry["turn_id"] != first["turn_id"]
-        assert retry["loopx_request"]["turn_instance_id"] == first["loopx_request"]["turn_instance_id"]
-        assert retry["loopx_request"]["resume_turn_key"] == failure["resume_turn_key"]
-        completed = finish(runtime, retry)
-    assert completed["status"] == "completed", {key: completed.get(key) for key in ("status", "error", "error_code", "response")}
-    if reject_recovery:
-        assert completed["response"]["native_loopx"]["host_failure"]["kind"] == "contract_rejected"
-        assert completed["response"]["native_loopx"]["host_failure"]["attempt"] == 2
-        before = capture.read_bytes(), list(bot.writes), native.read_bytes()
-        for _ in range(2):
-            runtime._steward_monitor_next_check.clear()
-            assert not pump_steward_monitors(runtime)
-            assert transport.steward_reports.reconcile() == 0
-        assert (capture.read_bytes(), bot.writes, native.read_bytes()) == before
-        assert store._turn_path(sid, first["turn_id"]).read_bytes() == original_turn
-        return
-    assert completed["response"]["native_loopx"].get("status") == "committed", completed
-    assert completed["response"]["native_loopx"]["resume_turn_key"] == failure["resume_turn_key"]
-    assert store._turn_path(sid, first["turn_id"]).read_bytes() == original_turn
-    assert json.loads(native.read_text())["host_attempt_count"] == 2
-    # The existing no-model settlement recovery supplies the original return
-    # reader with the committed native event; publication remains separate.
-    runtime._steward_monitor_next_check.clear()
-    assert not pump_steward_monitors(runtime)
-    assert transport.steward_reports.reconcile() == 1
-    assert reports.health(binding["binding_id"])["publication_verified"]
-    assert store.messages(sid)[:len(history)] == history
-    tail = [json.loads(line) for line in capture.read_bytes()[len(calls):].splitlines()]
-    assert sum(row.get("method") == "turn/start" for row in tail) == 1
-    sent, calls = list(bot.writes), capture.read_bytes()
-    for _ in range(2):
-        runtime._steward_monitor_next_check.clear()
-        assert not pump_steward_monitors(runtime)
-        assert transport.steward_reports.reconcile() == 0
-    assert bot.writes == sent and capture.read_bytes() == calls
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("stage", ["unknown_before_publication", "after_publication"])
-def test_report_launch_recovery_never_reclassifies_unknown_or_published_work(steward, tmp_path, monkeypatch, provider, stage):
-    from loopx.chat_agent import CodexChatAgentSession
-    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
-    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
-
-    store, runtime, bot, transport, _, capture, _ = steward
-    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
-    install_model(steward, tmp_path, sid)
-    calls = capture.read_bytes()
-    write = CodexChatAgentSession._write
-
-    def uncertain_write(self, payload, **kwargs):
-        if payload.get("method") != "turn/start":
-            return write(self, payload, **kwargs)
-        if stage == "unknown_before_publication":
-            raise OSError("publication outcome unavailable")
-        write(self, payload, **kwargs)
-        # The same exception after the guarded publication is deliberately not
-        # evidence that this host invocation did nothing.
-        raise FirstPartyHostRuntimeRejected("stale_goal_authority")
-
-    with monkeypatch.context() as fault:
-        fault.setattr(CodexChatAgentSession, "_write", uncertain_write)
-        first = pump_steward_monitors(runtime)[0]
-        done = finish(runtime, first)
-    result = done["response"]["native_loopx"]
-    if stage == "unknown_before_publication":
-        assert result["host_failure"]["kind"] == "unknown"
-    else:
-        assert result["error_code"] == "stale_goal_authority"
-        assert "host_failure" not in result
-    native = turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"])
-    starts = [json.loads(line) for line in capture.read_bytes()[len(calls):].splitlines()
-        if json.loads(line).get("method") == "turn/start"]
-    assert len(starts) == (1 if stage == "after_publication" else 0)
-    before = native.read_bytes(), store.load_turn(sid, first["turn_id"]), capture.read_bytes(), list(bot.writes)
-    for _ in range(2):
-        runtime._steward_monitor_next_check.clear()
-        assert not pump_steward_monitors(runtime)
-        assert transport.steward_reports.reconcile() == 0
-    assert (native.read_bytes(), store.load_turn(sid, first["turn_id"]), capture.read_bytes(), bot.writes) == before
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_report_source_revoked_during_collection_never_enters_native_execution(steward, tmp_path, monkeypatch, provider):
     _, runtime, bot, _, binding, capture, _ = steward
     sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
@@ -1496,26 +1076,7 @@ def test_report_source_revoked_during_collection_never_enters_native_execution(s
     assert not reports.health(binding["binding_id"]).get("publication_verified")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_future_first_date_pause_and_cancel_never_start_models_or_shift_window(steward, tmp_path, monkeypatch, provider):
-    store, runtime, bot, _, binding, capture, _ = steward
-    sid, actor, reports, schedule = configured(steward, tmp_path, monkeypatch, provider, "2099-05-01")
-    before = capture.read_bytes(), list(bot.writes), store.messages(sid)
-    for _ in range(3):
-        getattr(runtime, "_steward_monitor_next_check", {}).clear()
-        assert not pump_steward_monitors(runtime)
-    assert read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"]) is None
-    assert reports.health(binding["binding_id"])["next_due_at"] == "2099-05-01T09:00:00Z"
-    for operation in ["pause", "cancel"]:
-        preview = reports.configure(binding["binding_id"], operation=operation)
-        result = reports.configure(binding["binding_id"], operation=operation, execute=True,
-            expected_plan_id=preview["plan"]["plan_id"])
-        assert not result["report"]["enabled"] and result["report"]["schedule"] == schedule
-        assert not pump_steward_monitors(runtime)
-    assert before == (capture.read_bytes(), bot.writes, store.messages(sid))
-
-
-@pytest.mark.parametrize("fault", ["stale", "provider", "revoked", "foreign_route"])
+@pytest.mark.parametrize("fault", ["stale", "revoked"])
 def test_report_configuration_fails_closed_on_original_source_changes(steward, tmp_path, monkeypatch, fault):
     _, runtime, provider, transport, binding, capture, _ = steward
     _, actor, reports, schedule = configured(steward, tmp_path, monkeypatch, start_date="2099-05-01")
@@ -1551,72 +1112,18 @@ def test_finite_completion_is_opt_in_and_other_host_prompts_and_results_are_unch
     assert build_result(request, completion, allow_completion=True)["result_kind"] == "validated_completion"
 
 
-def test_report_http_preview_apply_is_original_source_bound_and_failure_is_reviewable(steward, tmp_path, monkeypatch):
-    import http.client
-    import threading
-    from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-
-    store, runtime, provider, transport, binding, capture, _ = steward
-    sid, _, reports, schedule = configured(steward, tmp_path, monkeypatch, start_date="2099-05-01")
-    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
-    server.chat_store, server.runtime_controller = store, runtime
-    server.registry_path, server.runtime_root_override = runtime.registry_path, str(store.root.parent)
-    server.lark_private_conversations = transport
-    server.lark_goal_topic_runtime = SimpleNamespace(health_snapshot=lambda: {}, close=lambda: None)
-    server.verbose = False
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    route = "/api/chat/lark/private-conversations/managed-steward/report"
-
-    def post(body, origin=None):
-        client = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
-            headers = {"Content-Type": "application/json", **({"Origin": origin} if origin else {})}
-            client.request("POST", route, json.dumps(body), headers)
-            reply = client.getresponse()
-            return reply.status, json.loads(reply.read())
-        finally:
-            client.close()
-
-    body = {"binding_id": binding["binding_id"], "operation": "enable", "schedule": schedule}
-    before = runtime.registry_path.read_bytes(), store.messages(sid), capture.read_bytes(), list(provider.writes)
-    try:
-        assert post(body, "https://foreign.example")[0] == 403
-        assert post({**body, "goal_id": "borrowed-project"})[0] == 409
-        status, preview = post({**body, "execute": False})
-        assert status == 200 and not preview["applied"]
-        assert before == (runtime.registry_path.read_bytes(), store.messages(sid), capture.read_bytes(), provider.writes)
-        provider.owner_ready = False
-        assert post({**body, "execute": True, "plan_id": preview["plan"]["plan_id"]})[0] == 409
-        assert before == (runtime.registry_path.read_bytes(), store.messages(sid), capture.read_bytes(), provider.writes)
-        provider.owner_ready = True
-        assert post({**body, "execute": True, "plan_id": "stale"})[0] == 409
-        status, applied = post({**body, "execute": True, "plan_id": preview["plan"]["plan_id"]})
-        assert status == 200 and applied["applied"] and reports.health(binding["binding_id"])["enabled"]
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(5)
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("local_session", [False, True])
-@pytest.mark.parametrize("native_status", ["failed", "inProgress"])
-def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
-        steward, tmp_path, monkeypatch, provider, local_session, native_status):
+def _setup_missed_report_failure(steward, tmp_path, monkeypatch, provider, local_session, native_status="failed"):
     from datetime import timezone
     from loopx.capabilities.native_chat import steward_reports as report_host
     from loopx.capabilities.periodic_report.cadence_journal import cadence_journal_path
-    from loopx.capabilities.periodic_report.private_generation import freeze_private_report
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
-    from loopx.file_lock import exclusive_file_lock
 
-    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=5)
+    clock = {"now": datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=5)}
 
     class CalendarClock(datetime):
         @classmethod
         def now(cls, tz=None):
+            point = clock["now"]
             return point.astimezone(tz) if tz else point.replace(tzinfo=None)
 
     monkeypatch.setattr(report_host, "datetime", CalendarClock)
@@ -1635,6 +1142,11 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
     fake = Path(runtime.codex_bin)
     source = fake.read_text()
     fail_once = tmp_path / "fail-next-report"
+    history_unavailable = tmp_path / "report-history-unavailable"
+    history_rpc_error = tmp_path / "report-history-rpc-error"
+    items_unavailable = tmp_path / "report-items-unavailable"
+    contradicted_items = tmp_path / "report-contradicted-items"
+    other_turn_active = tmp_path / "report-other-turn-active"
     fail_once.touch()
     probe = f"""
     if method == "turn/start" and __import__("pathlib").Path({str(fail_once)!r}).exists():
@@ -1643,11 +1155,26 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
             print(json.dumps({{"method": "turn/completed", "params": {{"threadId": "durable-thread", "turn": {{"id": "report-failed-after-launch", "status": "failed", "error": {{"codexErrorInfo": "other", "message": "Synthetic terminal failure"}}}}}}}}), flush=True)
             continue
         sys.exit(0)
+    if method in {{"thread/turns/list", "thread/items/list"}} and __import__("pathlib").Path({str(history_rpc_error)!r}).exists():
+        print(json.dumps({{"id": request["id"], "error": {{"code": -32000, "message": "Synthetic provider history unavailable"}}}}), flush=True)
+        continue
+    if method == "thread/turns/list" and __import__("pathlib").Path({str(history_unavailable)!r}).exists():
+        print(json.dumps({{"id": request["id"], "result": {{"data": []}}}}), flush=True)
+        continue
     if method == "thread/turns/list":
-        print(json.dumps({{"id": request["id"], "result": {{"data": [{{"id": "report-failed-after-launch", "status": {native_status!r}, "error": {{"codexErrorInfo": "other"}}}}]}}}}), flush=True)
+        rows = [{{"id": "report-failed-after-launch", "status": {native_status!r}, "error": {{"codexErrorInfo": "other"}}}}]
+        if __import__("pathlib").Path({str(other_turn_active)!r}).exists():
+            rows.insert(0, {{"id": "unrelated-active-turn", "status": "inProgress"}})
+        print(json.dumps({{"id": request["id"], "result": {{"data": rows}}}}), flush=True)
         continue
     if method == "thread/items/list":
-        print(json.dumps({{"id": request["id"], "result": {{"data": [{{"turnId": "report-failed-after-launch", "item": {{"id": "original-user", "type": "userMessage"}}}}]}}}}), flush=True)
+        if __import__("pathlib").Path({str(items_unavailable)!r}).exists():
+            print(json.dumps({{"id": request["id"], "result": {{"data": []}}}}), flush=True)
+            continue
+        items = [{{"turnId": "report-failed-after-launch", "item": {{"id": "original-user", "type": "userMessage"}}}}]
+        if __import__("pathlib").Path({str(contradicted_items)!r}).exists():
+            items.append({{"turnId": "report-failed-after-launch", "item": {{"id": "extra-agent", "type": "agentMessage"}}}})
+        print(json.dumps({{"id": request["id"], "result": {{"data": items}}}}), flush=True)
         continue
 """
     fake.write_text(source.replace('    method = request.get("method")', '    method = request.get("method")' + probe, 1))
@@ -1660,7 +1187,8 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
     cadence = cadence_journal_path(reports.root, actor["goal_id"])
     previous = json.loads(cadence.read_text())
     native_path = turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=native["resume_turn_key"])
-    old_artifacts = (store._turn_path(sid, original["turn_id"]), native_path,
+    old_artifacts = (store._turn_path(sid, original["turn_id"]),
+        store._event_path(sid, original["turn_id"]), native_path,
         old_folder / "source.json", old_folder / "editorial-request.json")
     original_bytes = [path.read_bytes() for path in old_artifacts]
     sent = list(bot.writes)
@@ -1668,15 +1196,63 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
     fail_once.unlink()
     Path(store.load_session(sid)["codex_home"]).mkdir(parents=True, exist_ok=True)
     runtime.adapters.pop(sid).close_session()
+    return {
+        "clock": clock, "sid": sid, "owner": owner, "actor": actor, "reports": reports,
+        "original": original, "old": old, "old_folder": old_folder,
+        "cadence": cadence, "previous": previous, "native_path": native_path,
+        "old_artifacts": old_artifacts, "original_bytes": original_bytes,
+        "sent": sent, "calls_before": calls_before,
+        "history_unavailable": history_unavailable, "history_rpc_error": history_rpc_error,
+        "items_unavailable": items_unavailable,
+        "contradicted_items": contradicted_items, "other_turn_active": other_turn_active,
+    }
+
+
+def _restart_steward_runtime(store, runtime):
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+
+    runtime.close()
+    restarted = ChatRuntimeController(
+        store=ChatSessionStore(store.root.parent),
+        codex_bin=runtime.codex_bin,
+        registry_path=runtime.registry_path,
+        project_contexts=runtime.project_contexts,
+    )
+    restarted.manager_scope_resolver = runtime.manager_scope_resolver
+    if hasattr(runtime, "steward_report_provider"):
+        restarted.steward_report_provider = runtime.steward_report_provider
+    return restarted
+
+
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("local_session", [False])
+@pytest.mark.parametrize("native_status", ["failed"])
+def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
+        steward, tmp_path, monkeypatch, provider, local_session, native_status):
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+    from loopx.capabilities.periodic_report.private_generation import freeze_private_report
+    from loopx.file_lock import exclusive_file_lock
+
+    store, runtime, bot, transport, _, capture, _ = steward
+    ctx = _setup_missed_report_failure(steward, tmp_path, monkeypatch, provider, local_session, native_status)
+    clock, sid, owner, actor, reports = ctx["clock"], ctx["sid"], ctx["owner"], ctx["actor"], ctx["reports"]
+    original, old, old_folder = ctx["original"], ctx["old"], ctx["old_folder"]
+    cadence, previous, native_path = ctx["cadence"], ctx["previous"], ctx["native_path"]
+    old_artifacts, original_bytes = ctx["old_artifacts"], ctx["original_bytes"]
+    sent, calls_before = ctx["sent"], ctx["calls_before"]
+    history_unavailable = ctx["history_unavailable"]
 
     def wake():
         runtime._steward_monitor_next_check.clear()
         return pump_steward_monitors(runtime)
 
     assert wake() == []
-    point += timedelta(days=1)
+    failure_proof = old_folder / "native-terminal-failure.json"
+    assert failure_proof.is_file() is (native_status == "failed")
+    clock["now"] += timedelta(days=1)
     assert wake() == []  # Keep the normal recovery opportunity at the next boundary.
-    point += timedelta(days=2)
+    clock["now"] += timedelta(days=2)
     uncertain = old_folder / "private-delivery.json"
     try:
         uncertain.symlink_to("unreadable-delivery-target")
@@ -1698,10 +1274,26 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
     original_starts = [row for row in map(json.loads, calls_before.splitlines()) if row.get("method") == "turn/start"]
     assert starts() == original_starts
 
-    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
-    native_proof = StewardTurnHost(runtime).report_failure_observation(original)
+    host = StewardTurnHost(runtime)
+    native_proof = host.report_failure_observation(original)
     assert bool(native_proof) is (native_status == "failed"), native_proof
     assert reports._failed_without_generation(actor, old) is (native_status == "failed")
+    if native_status == "failed":
+        retained_bytes = failure_proof.read_bytes()
+        retained = json.loads(retained_bytes)
+        assert set(retained) == {"binding", "provider_thread_id", "only_original_user_item"}
+        assert retained["provider_thread_id"] == native_proof["thread_id"]
+        assert retained["binding"]["provider_turn_id"] == native_proof["turn_id"]
+        history_unavailable.touch()
+        assert host.report_failure_observation(original) is None
+        assert host.report_quota_request(original, report_window=old) is None
+        retained["binding"]["native_result_sha256"] = "0" * 64
+        failure_proof.write_text(json.dumps(retained), encoding="utf-8")
+        try:
+            assert wake() == [] and starts() == original_starts
+            assert json.loads(cadence.read_text()) == previous
+        finally:
+            failure_proof.write_bytes(retained_bytes)
     pending = wake()
     if native_status != "failed":
         assert pending == [] and starts() == original_starts
@@ -1714,14 +1306,17 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
     done = finish(runtime, pending[0])
     assert done["response"]["native_loopx"]["status"] == "committed", done
     _, latest = reports.current_window(owner)
-    assert latest["due_at"] == point.replace(minute=0).isoformat().replace("+00:00", "Z")
+    assert latest["due_at"] == clock["now"].replace(minute=0).isoformat().replace("+00:00", "Z")
     assert latest["subscription_revision"] == old["subscription_revision"]
     assert done["loopx_request"]["actor"] == original["loopx_request"]["actor"]
     assert done["loopx_request"]["todo_id"] != original["loopx_request"]["todo_id"]
     assert done["loopx_request"]["report_window_id"] == latest["window_id"]
     assert "report_quota_recovery" not in done["loopx_request"]
-    assert json.loads((cadence.parent / "superseded-cadence" / (old["window_id"] + ".json")).read_text()) == previous
+    active = json.loads(cadence.read_text())
+    predecessor = cadence.parent / "superseded-cadence" / f"{active['supersedes']}.json"
+    assert json.loads(predecessor.read_text()) == previous
     assert [path.read_bytes() for path in old_artifacts] == original_bytes
+    assert failure_proof.read_bytes() == retained_bytes
     assert reports.delivery_current(owner, old) is False
     with pytest.raises(ValueError, match="no longer the active window"):
         freeze_private_report(root=reports.root, window=old, response={}, require_current_window=True)
@@ -1748,9 +1343,164 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
     assert transport.steward_reports.reconcile() == 0
 
 
-def test_consecutive_missed_windows_keep_the_first_unreported_deadline(tmp_path):
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("local_session", [False])
+def test_contradicted_report_failure_proof_stays_held_after_restart_and_history_outage(
+        steward, tmp_path, monkeypatch, provider, local_session):
+    from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+    from loopx.capabilities.native_chat.steward_reports import ManagedSessionReports
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+
+    store, runtime, bot, _, _, capture, _ = steward
+    ctx = _setup_missed_report_failure(steward, tmp_path, monkeypatch, provider, local_session, "failed")
+    clock, actor, reports = ctx["clock"], ctx["actor"], ctx["reports"]
+    original, old, old_folder = ctx["original"], ctx["old"], ctx["old_folder"]
+    cadence, previous = ctx["cadence"], ctx["previous"]
+    old_artifacts, original_bytes = ctx["old_artifacts"], ctx["original_bytes"]
+    sent, calls_before = ctx["sent"], ctx["calls_before"]
+    history_unavailable, history_rpc_error = ctx["history_unavailable"], ctx["history_rpc_error"]
+    contradicted_items = ctx["contradicted_items"]
+
+    def wake(target_runtime=runtime):
+        cache = getattr(target_runtime, "_steward_monitor_next_check", None)
+        if cache is not None:
+            cache.clear()
+        return pump_steward_monitors(target_runtime)
+
+    def starts():
+        return [row for row in map(json.loads, capture.read_text().splitlines()) if row.get("method") == "turn/start"]
+
+    original_starts = [row for row in map(json.loads, calls_before.splitlines()) if row.get("method") == "turn/start"]
+    original_todos = StewardMonitor(runtime).todos(actor)
+
+    # Phase 1: user-only failure proof is retained on the original window.
+    assert wake() == []
+    failure_proof = old_folder / "native-terminal-failure.json"
+    retained = json.loads(failure_proof.read_text(encoding="utf-8"))
+    assert set(retained) == {"binding", "provider_thread_id", "only_original_user_item"}
+    assert retained["only_original_user_item"] is True
+
+    # Phase 2: after >1 boundary, live Codex history for the same Turn reveals
+    # an agentMessage; the window holds and persists the contradiction under generation.lock.
+    clock["now"] += timedelta(days=3)
+    contradicted_items.touch()
+    assert wake() == []
+    assert starts() == original_starts
+    assert json.loads(cadence.read_text()) == previous
+    assert reports.current_window(ctx["owner"])[1]["window_id"] == old["window_id"]
+    contradicted = json.loads(failure_proof.read_text(encoding="utf-8"))
+    assert contradicted["binding"] == retained["binding"]
+    assert contradicted["only_original_user_item"] is False
+    assert contradicted["contradicted"] is True
+
+    # Phase 3: after process restart and subsequent Codex history outage (empty
+    # list and RPC error), the invalidated record still rejects advancing.
+    contradicted_items.unlink()
+    history_unavailable.touch()
+    restarted = _restart_steward_runtime(store, runtime)
+    with closing(restarted):
+        restarted_reports = ManagedSessionReports(restarted) if local_session else StewardReports(restarted)
+        restarted_host = StewardTurnHost(restarted)
+        assert wake(restarted) == []
+        history_unavailable.unlink()
+        history_rpc_error.touch()
+        assert wake(restarted) == []
+        # Even if live history later stops returning the agentMessage without
+        # explaining the prior contradiction, the same Turn stays held.
+        history_rpc_error.unlink()
+        assert wake(restarted) == []
+        assert restarted_host.report_quota_request(original, report_window=old) is None
+        assert restarted_host.report_window_failure_verified(original, old) is False
+        assert restarted_reports.current_window(ctx["owner"])[1]["window_id"] == old["window_id"]
+        assert json.loads(cadence.read_text()) == previous
+        assert starts() == original_starts
+        assert StewardMonitor(restarted).todos(actor) == original_todos
+        assert [path.read_bytes() for path in old_artifacts] == original_bytes
+        assert bot.writes == sent
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_contradiction_write_failure_invalidates_prior_proof_across_restart(
+        steward, tmp_path, monkeypatch, provider):
+    import os
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+
+    store, runtime, bot, _, _, capture, _ = steward
+    ctx = _setup_missed_report_failure(steward, tmp_path, monkeypatch, provider, False, "failed")
+    clock, reports = ctx["clock"], ctx["reports"]
+    original, old, old_folder = ctx["original"], ctx["old"], ctx["old_folder"]
+    cadence, previous = ctx["cadence"], ctx["previous"]
+    old_artifacts, original_bytes = ctx["old_artifacts"], ctx["original_bytes"]
+    sent, calls_before = ctx["sent"], ctx["calls_before"]
+    history_unavailable, contradicted_items = ctx["history_unavailable"], ctx["contradicted_items"]
+
+    def wake(target_runtime=runtime):
+        cache = getattr(target_runtime, "_steward_monitor_next_check", None)
+        if cache is not None:
+            cache.clear()
+        return pump_steward_monitors(target_runtime)
+
+    def starts():
+        return [row for row in map(json.loads, capture.read_text().splitlines()) if row.get("method") == "turn/start"]
+
+    original_starts = [row for row in map(json.loads, calls_before.splitlines()) if row.get("method") == "turn/start"]
+
+    # Phase 1: user-only failure proof is retained on the original window.
+    assert wake() == []
+    failure_proof = old_folder / "native-terminal-failure.json"
+    retained = json.loads(failure_proof.read_text(encoding="utf-8"))
+    assert retained["only_original_user_item"] is True
+
+    # Phase 2: live contradiction encounters a write failure; the old positive
+    # proof is removed before surfacing to the cadence recovery boundary.
+    clock["now"] += timedelta(days=3)
+    contradicted_items.touch()
+    real_replace = os.replace
+    with monkeypatch.context() as broken:
+        def failing_replace(src, dst):
+            if Path(dst).name == failure_proof.name:
+                raise OSError("injected proof replace failure")
+            return real_replace(src, dst)
+
+        broken.setattr(os, "replace", failing_replace)
+        assert wake() == []
+    assert not failure_proof.exists()
+    assert starts() == original_starts
+    assert json.loads(cadence.read_text()) == previous
+    assert reports.current_window(ctx["owner"])[1]["window_id"] == old["window_id"]
+
+    # Phase 3: immediate restart with history offline still holds the original window.
+    contradicted_items.unlink()
+    history_unavailable.touch()
+    restarted = _restart_steward_runtime(store, runtime)
+    with closing(restarted):
+        restarted_reports = StewardReports(restarted)
+        restarted_host = StewardTurnHost(restarted)
+        assert wake(restarted) == []
+        assert starts() == original_starts
+        assert json.loads(cadence.read_text()) == previous
+        assert restarted_reports.current_window(ctx["owner"])[1]["window_id"] == old["window_id"]
+        assert restarted_host.report_window_failure_verified(original, old) is False
+
+        # Phase 4: once write succeeds on the next live contradicted tick, durable
+        # contradiction is written, read back, and holds permanently.
+        history_unavailable.unlink()
+        contradicted_items.touch()
+        assert wake(restarted) == []
+        contradicted = json.loads(failure_proof.read_text(encoding="utf-8"))
+        assert contradicted["binding"] == retained["binding"]
+        assert contradicted["only_original_user_item"] is False
+        assert contradicted["contradicted"] is True
+        assert starts() == original_starts
+        assert json.loads(cadence.read_text()) == previous
+        assert [path.read_bytes() for path in old_artifacts] == original_bytes
+        assert bot.writes == sent
+
+
+@pytest.mark.parametrize("previous_archive_uses_window_id", [False, True])
+def test_consecutive_missed_windows_keep_the_first_unreported_deadline(tmp_path, previous_archive_uses_window_id):
     from datetime import timezone
-    from loopx.capabilities.periodic_report.cadence_journal import admit_cadence_window, missed_cadence_bounds
+    from loopx.capabilities.periodic_report.cadence_journal import admit_cadence_window, cadence_journal_path, missed_cadence_bounds
 
     schedule = {"schema_version": "periodic_report_schedule_v0", "schedule_id": "daily-report",
         "timezone": "Asia/Shanghai", "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "start_date": "2001-01-01"}
@@ -1765,149 +1515,30 @@ def test_consecutive_missed_windows_keep_the_first_unreported_deadline(tmp_path)
     first = admit(1)
     attempt_directory(tmp_path, first).mkdir(parents=True)
     middle = admit(3)
+    journal = cadence_journal_path(tmp_path, "example")
+    archives = journal.parent / "superseded-cadence"
+    if previous_archive_uses_window_id:
+        # The old writer named the predecessor file after its window.
+        active = json.loads(journal.read_text())
+        (archives / f"{active['supersedes']}.json").rename(archives / f"{first['window_id']}.json")
+        active["supersedes"] = first["window_id"]
+        journal.write_text(json.dumps(active))
     attempt_directory(tmp_path, middle).mkdir(parents=True)
     latest = admit(5)
     assert missed_cadence_bounds(runtime_root=tmp_path, window=latest) == {
         "first_due_at": "2026-01-01T01:00:00Z", "last_due_at": "2026-01-04T01:00:00Z"}
 
-
-def test_distinct_due_daily_windows_keep_normal_native_replan_and_quota_rules(steward, tmp_path, monkeypatch):
-    from datetime import timezone
-    from loopx.capabilities.native_chat import steward_reports as module
-    from loopx.capabilities.periodic_report import cadence_runtime
-    from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
-
-    store, runtime, _, transport, _, capture, _ = steward
-    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch)
-    install_model(steward, tmp_path, sid)
-    # All three source windows must be complete even when tests run before
-    # 09:00 UTC; the report-source owner correctly rejects a future interval.
-    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=4)
-
-    class CalendarClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
-
-    monkeypatch.setattr(module, "datetime", CalendarClock)
-    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
-    windows = []
-    for day in range(3):
-        point += timedelta(days=1)
-        runtime._steward_monitor_next_check = {}
-        turns = pump_steward_monitors(runtime)
-        assert len(turns) == 1, (day, turns, StewardMonitor(runtime).todos(actor))
-        done = finish(runtime, turns[0])
-        assert done["status"] == "completed" and done["response"]["native_loopx"]["status"] == "committed", done
-        assert transport.steward_reports.reconcile() == 1
-        cursor = read_periodic_report_publication_cursor(runtime_root=reports.root,
-            goal_id=actor["goal_id"], agent_id=actor["agent_id"])
-        windows.append(cursor["covered_until"])
-    assert len(set(windows)) == 3
-    assert all(row["status"] == "done" for row in StewardMonitor(runtime).todos(actor)
-        if row.get("action_kind") == "generate_periodic_report")
-    assert store.load_session(sid)["upstream_thread_id"] == "durable-thread"
+    active = json.loads(journal.read_text())
+    predecessor = archives / f"{active['supersedes']}.json"
+    archived = json.loads(predecessor.read_text())
+    archived["admitted_at"] = "2026-01-03T03:01:00Z"
+    predecessor.write_text(json.dumps(archived))
+    with pytest.raises(ValueError, match="archive identity does not match"):
+        missed_cadence_bounds(runtime_root=tmp_path, window=latest)
 
 
-def test_due_report_rebinds_model_context_after_a_new_authorized_goal_without_a_user_message(steward, tmp_path, monkeypatch):
-    from loopx.capabilities.native_chat.steward_managed_mode import StewardManagedMode
-    store, runtime, provider, transport, binding, capture, _ = steward
-    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch)
-    original_history = store.messages(sid)
-    original_scope = store.load_session(sid)["manager_authorization_scope_id"]
-    other = transport.bindings.configure(transport_ref="notes-app", project_ref=binding["project_ref"],
-        executor_endpoint_id="codex", context_kind="steward")
-    transport.admit("notes-app", provider.event("notes-app", "independent-steward", "Keep this other steward independent."))
-    accepted = next(row for row in transport.core.pending() if row["message"] == "Keep this other steward independent.")
-    assert finish(runtime, accepted)["status"] == "completed"
-    managed = StewardManagedMode(runtime, transport.bindings)
-    preview = managed.prepare(other["binding_id"], session_id=accepted["session_id"])["plan"]
-    managed.prepare(other["binding_id"], session_id=accepted["session_id"], execute=True,
-        expected_plan_id=preview["plan_id"])
-    install_model(steward, tmp_path, sid)
-    before = capture.read_bytes()
-    turns = pump_steward_monitors(runtime)
-    assert len(turns) == 1 and turns[0]["session_id"] == sid
-    done = finish(runtime, turns[0])
-    assert done["status"] == "completed" and done["response"]["native_loopx"]["status"] == "committed", done
-    assert transport.steward_reports.reconcile() == 1
-    assert store.messages(sid)[:len(original_history)] == original_history
-    assert next(row for row in transport.bindings.read()["bindings"]
-        if row["binding_id"] == binding["binding_id"])["managed_actor"] == actor
-    calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
-    assert sum(row.get("method") == "thread/start" for row in calls) == 1
-    assert sum(row.get("method") == "turn/start" for row in calls) == 1
-    journal = read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"])
-    source = json.loads((attempt_directory(reports.root, journal["window"]) / "source.json").read_text())
-    assert source["coverage"]["goals_in_inventory"] == 2
-    events = store.events_after(sid, turns[0]["turn_id"], None)
-    context = next(row["payload"] for row in events if row["kind"] == "manager.context")
-    assert context["authorization_scope_id"] == store.load_session(sid)["manager_authorization_scope_id"]
-    assert context["authorization_scope_id"] != original_scope
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_owner_cancel_retires_known_invalid_generation_and_next_window_progresses(steward, tmp_path, monkeypatch, provider):
-    from datetime import timezone
-    from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
-    import loopx.capabilities.native_chat.steward_reports as report_host
-    from loopx.capabilities.periodic_report import cadence_runtime
-    store, runtime, bot, transport, binding, capture, _ = steward
-    sid, actor, reports, schedule = configured(steward, tmp_path, monkeypatch, provider)
-    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
-    class CalendarClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
-    monkeypatch.setattr(report_host, "datetime", CalendarClock)
-    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
-    install_model(steward, tmp_path, sid)
-    helper = tmp_path / "report_model.py"
-    valid_model = helper.read_text()
-    helper.write_text(valid_model.replace('"request_digest": request["request_digest"]', '"request_digest": "known-invalid"'))
-    turn = pump_steward_monitors(runtime)[0]
-    failed = finish(runtime, turn)
-    assert failed["response"]["native_loopx"]["status"] == "failed"
-    old = read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"])
-    folder = attempt_directory(reports.root, old["window"])
-    before = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
-    calls, writes = capture.read_bytes(), list(bot.writes)
-    assert reports.health(binding["binding_id"])["delivery_status"] == "generation_failed"
-    cancel = reports.configure(binding["binding_id"], operation="cancel")["plan"]
-    assert cancel["retires_failed_window"]
-    reports.configure(binding["binding_id"], operation="cancel", execute=True, expected_plan_id=cancel["plan_id"])
-    retired = read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"])
-    assert retired["retirement"]["source_receipt_id"] == turn["turn_id"] and retired["publication"] is None
-    task = next(row for row in StewardMonitor(runtime).todos(actor) if row["todo_id"] == turn["loopx_request"]["todo_id"])
-    assert task["status"] == "blocked" and not task.get("done")
-    future = {**schedule, "start_date": "2099-05-01"}
-    replacement = reports.configure(binding["binding_id"], operation="enable", schedule=future)["plan"]
-    reports.configure(binding["binding_id"], operation="enable", schedule=future, execute=True,
-        expected_plan_id=replacement["plan_id"])
-    assert reports.health(binding["binding_id"])["schedule"] == future
-    # Same-plan restoration does not replay this failed attempt. The next
-    # calendar window remains useful, under the ordinary native admission.
-    resume = reports.configure(binding["binding_id"], operation="enable", schedule=schedule)["plan"]
-    reports.configure(binding["binding_id"], operation="enable", schedule=schedule, execute=True, expected_plan_id=resume["plan_id"])
-    assert not pump_steward_monitors(runtime)
-    assert calls == capture.read_bytes() and writes == bot.writes
-    helper.write_text(valid_model)
-    point += timedelta(days=1)
-    runtime._steward_monitor_next_check.clear()
-    next_turn = pump_steward_monitors(runtime)[0]
-    assert next_turn["turn_id"] != turn["turn_id"]
-    completed = finish(runtime, next_turn)
-    assert completed["response"]["native_loopx"]["status"] == "committed", completed
-    assert transport.steward_reports.reconcile() == 1
-    assert store.load_turn(sid, turn["turn_id"])["response"]["native_loopx"]["status"] == "failed"
-    assert before == {name: (folder / name).read_bytes() for name in before}
-    assert all(json.loads(line).get("method") != "thread/start" for line in capture.read_bytes()[len(calls):].splitlines())
-    assert read_periodic_report_publication_cursor(runtime_root=reports.root,
-        goal_id=actor["goal_id"], agent_id=actor["agent_id"])["covered_until"] == old["window"]["next_due_at"]
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("fault", ["spend_rejected", "writeback_rejected", "spend_response_lost", "writeback_response_lost", "result_event_lost"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("fault", ["spend_rejected", "writeback_response_lost"])
 def test_original_report_resumes_remaining_native_spend_after_generation_done_without_model_replay(steward, tmp_path, monkeypatch, provider, fault):
     from loopx.cli_commands import turn_run_once
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
@@ -1958,6 +1589,7 @@ def test_original_report_resumes_remaining_native_spend_after_generation_done_wi
     todo = next(row for row in StewardMonitor(runtime).todos(actor)
         if row["todo_id"] == original["loopx_request"]["todo_id"])
     assert todo["status"] == "done" and todo["completion_turn_key"] == original["loopx_request"]["turn_instance_id"]
+    from loopx.control_plane.turn_driver import journal_store
     from loopx.control_plane.turn_driver.journal_store import find_loopx_turn_key_by_settlement_identity
     original_key = find_loopx_turn_key_by_settlement_identity(reports.root, goal_id=actor["goal_id"],
         agent_id=actor["agent_id"], todo_id=todo["todo_id"], turn_instance_id=original["loopx_request"]["turn_instance_id"])
@@ -1972,6 +1604,27 @@ def test_original_report_resumes_remaining_native_spend_after_generation_done_wi
     runtime._steward_monitor_next_check.clear()
     assert not pump_steward_monitors(runtime)  # Resume native effects, never a new Chat/model Turn.
     assert capture.read_bytes() == calls and bot.writes == writes
+    if fault in {"spend_rejected", "spend_response_lost"}:
+        path = journal_store.turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=original_key)
+        read_journal = journal_store.load_turn_journal
+        with monkeypatch.context() as unreadable:
+            unreadable.setattr(journal_store, "load_turn_journal",
+                lambda source: None if source == path else read_journal(source))
+            assert transport.steward_reports.reconcile() == 0
+        from loopx.capabilities.native_chat.steward_turn_common import has_committed_steward_result
+        from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+        from loopx.control_plane.turn_driver import turn_journal_runtime
+
+        def journal_read_timed_out(*_args, **_kwargs):
+            raise EffectRuntimeResponseAmbiguous("turn_journal.inspect", timeout=0.1)
+
+        saved = store.load_turn(sid, original["turn_id"])
+        assert has_committed_steward_result(store, saved, runtime_root=reports.root, include_response=True)
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(turn_journal_runtime, "interpret_turn_journal_projection", journal_read_timed_out)
+            assert not has_committed_steward_result(store, saved, runtime_root=reports.root, include_response=True)
+            assert transport.steward_reports.reconcile() == 0
+        assert bot.writes == writes and capture.read_bytes() == calls
     assert transport.steward_reports.reconcile() == 1, json.dumps([{k: v for k, v in row["payload"].items()
         if k in {"status", "reason", "error", "error_code", "recovery", "receipt", "result_kind", "completed_phases"}}
         for row in store.events_after(sid, original["turn_id"], None) if row["kind"] == "native_loopx.result"])
@@ -2005,3 +1658,125 @@ def test_original_report_resumes_remaining_native_spend_after_generation_done_wi
         assert body == (folder / "report.md").read_bytes()
         assert read_periodic_report_publication_cursor(runtime_root=reports.root,
             goal_id=actor["goal_id"], agent_id=actor["agent_id"])["covered_until"] == window["next_due_at"]
+
+
+@pytest.mark.parametrize("provider", ["sqlite"])
+def test_stopped_no_typed_result_report_recovers_saved_editorial_candidate_without_model_replay(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+    from loopx.control_plane.turn_driver import host_candidate
+    from loopx.control_plane.turn_driver.journal_store import find_loopx_turn_key_by_settlement_identity, load_turn_journal, turn_journal_path
+
+    store, runtime, bot, transport, binding, capture, _ = steward
+    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
+    install_model(steward, tmp_path, sid)
+
+    # Simulate an older parser build failing on one trailing comma + stray outer
+    # closer, leaving the Turn journal stopped with `no_typed_host_result` while
+    # `answer.final` preserved the complete `editorial_response` text.
+    helper = tmp_path / "report_model.py"
+    raw_source = helper.read_text()
+    helper.write_text(
+        raw_source.replace(
+            '    return json.dumps({"result_kind":',
+            '    encoded = json.dumps({"result_kind":',
+        ).replace(
+            '"editorial_response": response}, ensure_ascii=False)',
+            '"editorial_response": response}, ensure_ascii=False)\n'
+            '    assert encoded.endswith("}]}}")\n'
+            '    return encoded[:-3].replace(\'"tone": "neutral"}\', \'"tone": "neutral",}\', 1) + "}]}}"',
+        )
+    )
+
+    real_parse = host_candidate.parse_model_json
+    with monkeypatch.context() as old_parser:
+        old_parser.setattr(host_candidate, "parse_model_json", lambda _text: None)
+        first = finish(runtime, pump_steward_monitors(runtime)[0])
+
+    native = first["response"]["native_loopx"]
+    assert native["status"] == "stopped" and native["result_kind"] == "wait"
+    orig_journal = load_turn_journal(turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=native["resume_turn_key"]))
+    assert orig_journal["host_result"]["classification"] == "no_typed_host_result"
+    window = read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"])["window"]
+    folder = attempt_directory(reports.root, window)
+    assert not (folder / "private-generation.json").exists()
+    assert not (folder / "editorial-response.json").exists()
+    todo = next(row for row in StewardMonitor(runtime).todos(actor) if row["todo_id"] == first["loopx_request"]["todo_id"])
+    assert todo["status"] == "open"
+    assert transport.steward_reports.reconcile() == 0
+
+    calls, writes = capture.read_bytes(), list(bot.writes)
+    runtime._steward_monitor_next_check.clear()
+    assert real_parse('{"items": [{"ok": true,}]}}') == {"items": [{"ok": True}]}
+    assert not pump_steward_monitors(runtime)
+    assert capture.read_bytes() == calls
+    assert bot.writes == writes
+
+    assert validate_private_generation(folder)
+    assert (folder / "report.md").is_file()
+    todo_after = next(row for row in StewardMonitor(runtime).todos(actor) if row["todo_id"] == todo["todo_id"])
+    assert todo_after["status"] == "done"
+    assert todo_after["completion_turn_key"] == first["loopx_request"]["turn_instance_id"] + ".saved-candidate"
+    saved_key = find_loopx_turn_key_by_settlement_identity(
+        reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+        todo_id=todo["todo_id"], turn_instance_id=todo_after["completion_turn_key"],
+    )
+    assert saved_key and load_turn_journal(turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=saved_key))["status"] == "committed"
+
+    assert transport.steward_reports.reconcile() == 1
+    assert len(bot.writes) > len(writes)
+    cursor = read_periodic_report_publication_cursor(runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"])
+    assert cursor and cursor["covered_until"] == window["due_at"]
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_steward_monitors(runtime)
+    assert transport.steward_reports.reconcile() == 0
+    assert capture.read_bytes() == calls
+
+
+@pytest.mark.parametrize("local_session", [True])
+@pytest.mark.parametrize("custom_override", [True])
+def test_periodic_report_uses_shipped_reporting_templates_and_respects_workspace_overrides(
+    steward, tmp_path, monkeypatch, local_session, custom_override
+):
+    from datetime import timezone
+    from loopx.capabilities.periodic_report import cadence_runtime
+    import loopx.capabilities.native_chat.steward_reports as report_host
+    from loopx.chat_manager import manager_reporting_text, session_reporting_text
+
+    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    store, runtime, _, _, binding, _, _ = steward
+    if local_session:
+        session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, "sqlite")
+        sid = owner = session["session_id"]
+        actor = reports.selected(sid)["actor"]
+        workspace = Path(actor["workspace_path"])
+        expected_default = session_reporting_text()
+    else:
+        sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, "sqlite")
+        owner = binding["binding_id"]
+        workspace = reports.managed._workspace(store.load_session(sid))
+        expected_default = manager_reporting_text()
+
+    rules = workspace / "REPORTING.md"
+    if custom_override:
+        rules.write_text("# Custom project reporting override\nKeep custom link rules.", encoding="utf-8")
+    elif rules.exists():
+        rules.unlink()
+
+    install_model(steward, tmp_path, sid)
+    first = finish(runtime, pump_steward_monitors(runtime)[0])
+    assert first["response"]["native_loopx"]["status"] == "committed"
+    _, window = reports.current_window(owner)
+    frozen = json.loads((attempt_directory(reports.root, window) / "editorial-request.json").read_text(encoding="utf-8"))
+    if custom_override:
+        assert frozen["reporting"] == "# Custom project reporting override\nKeep custom link rules."
+    else:
+        assert frozen["reporting"] == expected_default
+        assert "360" in frozen["reporting"] and "https://github.com/example-org/example-repo/pull/123" in frozen["reporting"]

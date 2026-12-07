@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from decimal import Decimal
 from typing import Any
 
-from .session_recovery import require_host_recovery_kind
+from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
 
 
+PRE_DISPATCH_RE_RAISED_LAUNCH_CODES = frozenset(
+    {"goal_launch_not_allowed", "current_turn_selection_changed"}
+)
 HOST_FAILURE_SCHEMA_VERSION = "loopx_turn_host_failure_v0"
 HOST_FAILURE_KINDS = frozenset(
     {
@@ -24,20 +28,6 @@ HOST_FAILURE_KINDS = frozenset(
         "unknown",
     }
 )
-HOST_RETRY_STRATEGY = "same_configuration"
-
-# These are scheduling hints, not an in-process sleep policy. The Turn journal
-# remains the authority for the attempt count and the outer controller decides
-# when to wake the exact same Turn again.
-_RETRY_POLICIES = {
-    "executor_timeout": (2, 5),
-    "provider_capacity": (3, 30),
-    "provider_overloaded": (3, 30),
-    "rate_limited": (3, 60),
-    "transport_lost": (3, 10),
-}
-
-
 class BuiltInHostError(RuntimeError):
     """A public-safe built-in host failure classification."""
 
@@ -47,7 +37,10 @@ class BuiltInHostError(RuntimeError):
         *,
         failure_kind: str = "unknown",
         recovery_kind: str | None = None,
+        native_session_id: str | None = None,
     ) -> None:
+        if native_session_id is not None and recovery_kind is None:
+            recovery_kind = "resume_session"
         if recovery_kind is not None:
             require_host_recovery_kind(recovery_kind)
         require_host_failure_kind(failure_kind)
@@ -55,6 +48,17 @@ class BuiltInHostError(RuntimeError):
         self.reason = reason
         self.failure_kind = failure_kind
         self.recovery_kind = recovery_kind
+        self.native_session_sha256 = native_session_digest(native_session_id) if native_session_id is not None else None
+
+
+def bind_recovery_native_session(request: Mapping[str, Any], session_id: str | None) -> Mapping[str, Any]:
+    """Check a saved native witness at launch and keep it out of the prompt."""
+    session = request.get("session")
+    if not isinstance(session, Mapping) or "native_session_sha256" not in session:
+        return request
+    if session_id is None or native_session_digest(session_id) != session["native_session_sha256"]:
+        raise BuiltInHostError("failed_turn_native_session_binding_changed", failure_kind="contract_rejected")
+    return {**request, "session": {field: value for field, value in session.items() if field != "native_session_sha256"}}
 
 
 def require_host_failure_kind(value: str) -> str:
@@ -64,28 +68,23 @@ def require_host_failure_kind(value: str) -> str:
 
 
 def build_host_failure_record(kind: str, *, attempt: int) -> dict[str, Any]:
-    """Build one content-free failure record from an adapter classification."""
+    """Transport a native classification to the existing typed policy owner.
+
+    Native error construction and the Python integer API remain local. Retry
+    hints grant no launch authority; journals retain their original attempts.
+    """
+    from ..effect_runtime import effect_runtime_result
 
     normalized_kind = require_host_failure_kind(kind)
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
         raise ValueError("host failure attempt must be a positive integer")
-    record: dict[str, Any] = {
-        "schema_version": HOST_FAILURE_SCHEMA_VERSION,
-        "kind": normalized_kind,
-        "attempt": attempt,
-        "retryable": normalized_kind in _RETRY_POLICIES,
-    }
-    policy = _RETRY_POLICIES.get(normalized_kind)
-    if policy is not None:
-        max_attempts, base_backoff_seconds = policy
-        record["retry"] = {
-            "strategy": HOST_RETRY_STRATEGY,
-            "max_attempts": max_attempts,
-            "backoff_seconds": min(
-                base_backoff_seconds * (2 ** max(0, attempt - 1)),
-                300,
-            ),
-        }
+    record = effect_runtime_result("host_failure.record", {
+        "kind": normalized_kind, "attempt_text": format(Decimal(int(attempt)), "f"),
+    })
+    if not isinstance(record, dict):
+        raise RuntimeError("Host failure policy record is unavailable")
+    # Exact decimal transport avoids JSON rounding of historical Python ints.
+    record["attempt"] = attempt
     return record
 
 
@@ -104,10 +103,9 @@ def normalize_host_failure_record(value: Any) -> dict[str, Any]:
     retryable = record.get("retryable")
     if not isinstance(retryable, bool):
         raise ValueError("host failure record has an invalid retryable marker")
-    expected_retryable = kind in _RETRY_POLICIES
-    if retryable is not expected_retryable:
-        raise ValueError("host failure record retryability does not match its kind")
     expected = build_host_failure_record(kind, attempt=attempt)
+    if retryable is not expected["retryable"]:
+        raise ValueError("host failure record retryability does not match its kind")
     if retryable:
         retry = record.get("retry")
         if not isinstance(retry, Mapping) or dict(retry) != expected["retry"]:
@@ -120,11 +118,18 @@ def normalize_host_failure_record(value: Any) -> dict[str, Any]:
 
 
 def host_failure_retry_available(record: Mapping[str, Any]) -> bool:
+    """Automatic retry remains narrower than an explicit repaired retry."""
+    from ..effect_runtime import effect_runtime_result
+
     normalized = normalize_host_failure_record(record)
     if normalized["retryable"] is not True:
         return False
-    retry = dict(normalized["retry"])
-    return int(normalized["attempt"]) < int(retry["max_attempts"])
+    result = effect_runtime_result("host_failure.retry", {
+        "failure": normalized, "retry_failed": True, "automatic_only": True,
+    })
+    if not isinstance(result, dict) or type(result.get("allowed")) is not bool:
+        raise RuntimeError("Host retry decision is unavailable")
+    return bool(result["allowed"])
 
 
 def explicit_host_failure_retry_available(record: Mapping[str, Any], *, retry_failed: bool) -> bool:
@@ -138,7 +143,7 @@ def explicit_host_failure_retry_available(record: Mapping[str, Any], *, retry_fa
     })
     if not isinstance(result, dict) or type(result.get("allowed")) is not bool:
         raise RuntimeError("Host retry decision is unavailable")
-    return result["allowed"]
+    return bool(result["allowed"])
 
 
 def record_host_failure(
@@ -149,6 +154,69 @@ def record_host_failure(
     journal["host_failure"] = build_host_failure_record(
         kind,
         attempt=int(journal["host_attempt_count"]),
+    )
+
+
+def record_failed_host_stage_journal(
+    journal: dict[str, Any],
+    *,
+    reason: str,
+    receipt: Mapping[str, Any],
+    result_kind: str,
+    failure_kind: str = "unknown",
+    recovery_kind: str | None = None,
+    native_session_sha256: str | None = None,
+    persist_journal: Callable[[dict[str, Any]], None],
+) -> None:
+    """Settle and persist a failed host_execute Turn journal snapshot."""
+    journal.update(
+        status="failed",
+        reason=reason,
+        receipt=dict(receipt),
+        completed_phases=[],
+        result_kind=result_kind,
+    )
+    record_host_failure(journal, kind=failure_kind)
+    if recovery_kind is not None:
+        journal["host_recovery"] = build_host_recovery_record(
+            recovery_kind, native_session_sha256=native_session_sha256,
+        )
+    else:
+        journal.pop("host_recovery", None)
+    persist_journal(journal)
+
+
+def record_predispatch_launch_rejection(
+    exc: BaseException,
+    journal: dict[str, Any],
+    *,
+    reason: str,
+    receipt: Mapping[str, Any],
+    result_kind: str,
+    native_session_sha256: str | None = None,
+    persist_journal: Callable[[dict[str, Any]], None],
+) -> None:
+    """Settle journal for pre-dispatch launch rejection and stamp non-invoked effects."""
+    record_failed_host_stage_journal(
+        journal,
+        reason=reason,
+        receipt=receipt,
+        result_kind=result_kind,
+        failure_kind="contract_rejected",
+        recovery_kind="resume_session" if native_session_sha256 is not None else None,
+        native_session_sha256=native_session_sha256,
+        persist_journal=persist_journal,
+    )
+    existing = getattr(exc, "execution_effects", None)
+    setattr(
+        exc,
+        "execution_effects",
+        {
+            **(dict(existing) if isinstance(existing, Mapping) else {}),
+            "host_invoked": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
     )
 
 

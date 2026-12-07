@@ -38,6 +38,18 @@ class HostError(Exception):
         super().__init__(code)
 
 
+def policy_node() -> str:
+    # The provider also ships independently of LoopX Core.
+    configured = os.environ.get("LOOPX_NODE_BIN", "")
+    name = configured if configured.strip(" \t") else "node"
+    if name.startswith("-") or any(char in name for char in "\r\n\x00"):
+        raise HostError("node_unavailable")
+    executable = shutil.which(name)
+    if not executable:
+        raise HostError("node_unavailable")
+    return os.path.abspath(executable)
+
+
 # Kept only to read recovery intents written before dynamic service discovery.
 # New handoffs discover the actual same-home process tree, not service names.
 CHAT_AGENTS = ("com.loopx.chat", "com.loopx.personal-bots.chat")
@@ -455,7 +467,7 @@ class NativeHost:
             else:
                 if process_exited(pid):
                     continue
-                return False  # Unknown identity does not prove exit.
+                return False
         return True
 
     def _consumer_agents(self, owners: list[int]) -> list[tuple]:
@@ -554,8 +566,7 @@ class NativeHost:
                 instance = self._lima_instance(manager_pid, manager[1])
                 if instance:
                     provenance.update(instance)
-            # Neither an inherited App coalition name nor this relationship
-            # proves guest idleness, recoverability or authority over its jobs.
+
             result = {"manager": provenance, "restart_blocker": "external_workload_unverified"}
             if process_identity(manager_pid) != manager or responsible_pid(pid) != manager_pid:
                 raise HostError("client_changed")
@@ -722,7 +733,7 @@ class NativeHost:
                     return  # A concurrent status read must not undo a live handoff.
                 if current is None:
                     if not process_exited(owner["pid"]):
-                        return  # Unreadable identity does not prove worker exit.
+                        return
         failed = False
         for label, entry in list(recovery["agents"].items()):
             digest = entry if isinstance(entry, str) else entry["digest"]
@@ -945,7 +956,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise HostError("quota_unavailable")
 
 
-def quota_fields(value: dict) -> dict:
+def _safe_plan_type(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if not normalized or len(normalized) > 32:
+        return None
+    if not all(ch.isascii() and (ch.isalnum() or ch in ("_", "-")) for ch in normalized):
+        return None
+    return normalized
+
+
+def quota_fields(value: dict, *, plan_type: object = None) -> dict:
     """Allowlist transport fields before private persistence/TS invocation."""
     def limits(raw):
         if not isinstance(raw, dict):
@@ -965,6 +987,15 @@ def quota_fields(value: dict) -> dict:
         result["rateLimitsByLimitId"] = {"codex": limits(value["rateLimitsByLimitId"].get("codex"))}
     if isinstance(value.get("credits"), dict):
         result["credits"] = limits({"credits": value["credits"]})["credits"]
+    resolved_plan = _safe_plan_type(
+        value.get("plan_type")
+        or value.get("planType")
+        or (value.get("rateLimits") or {}).get("planType")
+        or ((value.get("rateLimitsByLimitId") or {}).get("codex") or {}).get("planType")
+        or plan_type
+    )
+    if resolved_plan is not None:
+        result["plan_type"] = resolved_plan
     return result
 
 
@@ -1069,8 +1100,13 @@ def app_server_usage(binary: str, env: dict) -> dict:
         call(1, "initialize", {"clientInfo": {"name": "loopx_native_accounts", "version": "1"}})
         process.stdin.write(b'{"method":"initialized"}\n')
         process.stdin.flush()
-        call(2, "account/read", {"refreshToken": True})
-        return quota_fields(call(3, "account/rateLimits/read", {}))
+        account_info = call(2, "account/read", {"refreshToken": True})
+        account_plan = (
+            account_info.get("account", {}).get("planType")
+            if isinstance(account_info, dict) and isinstance(account_info.get("account"), dict)
+            else None
+        )
+        return quota_fields(call(3, "account/rateLimits/read", {}), plan_type=account_plan)
     finally:
         selector.close()
         process.stdin.close()

@@ -124,12 +124,15 @@ export function monitorSuccessorIntent(value: unknown): MonitorSuccessorIntent {
     next_user_todo: userTodo, next_user_task_class: userClass};
 }
 
-export function monitorSuccessorRoute(intent: MonitorSuccessorIntent, todoId: string, resultHash: string): JsonObject {
+export function monitorSuccessorRoute(intent: MonitorSuccessorIntent, todoId: string, resultHash: string,
+  scopedEffectId: string | null = null): JsonObject {
   if (!intent.next_agent_todo) return {};
+  const targetKey = intent.next_target_key ?? `monitor-successor:${todoId}:${createHash("sha256")
+    .update(scopedEffectId ?? resultHash).digest("hex").slice(0, scopedEffectId === null ? 16 : 32)}`;
   return {action_kind: intent.next_action_kind, task_repository: intent.next_task_repository,
     required_capabilities: intent.next_required_capabilities,
     continuation_policy: intent.next_continuation_policy ?? "independent_handoff",
-    target_key: intent.next_target_key ?? `monitor-successor:${todoId}:${createHash("sha256").update(resultHash).digest("hex").slice(0, 16)}`,
+    target_key: targetKey,
     claimed_by: intent.next_claimed_by};
 }
 
@@ -143,9 +146,14 @@ export function planMonitorSuccessor(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("monitor successor plan requires a stable todo_id and result_hash");
   }
   const sourceRepository = text(request.source_task_repository, "source_task_repository");
-  if (intent.next_agent_todo && sourceRepository && !intent.next_task_repository) {
+  if (
+    intent.next_agent_todo &&
+    sourceRepository &&
+    !intent.next_task_repository &&
+    intent.next_continuation_policy !== "same_agent_non_delivery"
+  ) {
     throw new EffectRuntimeRequestError("repository-bound monitor successors require explicit --next-task-repository so same-repository and cross-repository routing cannot be confused");
   }
   return {schema_version: MONITOR_SUCCESSOR_RESULT_SCHEMA, intent,
-    agent_route: monitorSuccessorRoute(intent, todoId, resultHash)};
+    agent_route: monitorSuccessorRoute(intent, todoId, resultHash, text(request.scoped_effect_id, "scoped_effect_id"))};
 }

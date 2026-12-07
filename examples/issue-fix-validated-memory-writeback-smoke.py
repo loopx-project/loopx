@@ -32,6 +32,47 @@ from loopx.capabilities.issue_fix.repository_memory_provider import (  # noqa: E
 )
 
 
+def _resolve_recovery_ref(repo_root: Path) -> str | None:
+    symbolic = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", "HEAD"],
+        cwd=repo_root,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=False,
+    ).stdout.strip()
+    if symbolic:
+        return symbolic
+    candidates = subprocess.run(
+        [
+            "git",
+            "for-each-ref",
+            "--points-at",
+            "HEAD",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+        cwd=repo_root,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=False,
+    ).stdout.splitlines()
+    valid = [
+        ref.strip()
+        for ref in candidates
+        if ref.strip() and 4 <= len(ref.strip()) <= 80
+    ]
+    for preferred in ("refs/remotes/origin/main", "refs/heads/main"):
+        if preferred in valid:
+            return preferred
+    for prefix in ("refs/heads/", "refs/remotes/", "refs/tags/"):
+        for ref in valid:
+            if ref.startswith(prefix):
+                return ref
+    return None
+
+
 REVISION = subprocess.run(
     ["git", "rev-parse", "HEAD"],
     cwd=ROOT,
@@ -39,13 +80,7 @@ REVISION = subprocess.run(
     stdout=subprocess.PIPE,
     check=True,
 ).stdout.strip()
-RECOVERY_REF = subprocess.run(
-    ["git", "symbolic-ref", "--quiet", "HEAD"],
-    cwd=ROOT,
-    text=True,
-    stdout=subprocess.PIPE,
-    check=False,
-).stdout.strip() or "refs/remotes/origin/main"
+RECOVERY_REF = _resolve_recovery_ref(ROOT)
 OBSERVED_AT = "2026-07-11T08:40:00+08:00"
 
 
@@ -288,6 +323,16 @@ def assert_public_boundary(payload: dict[str, Any]) -> None:
         assert forbidden not in text, (forbidden, text)
 
 
+def _project_audited_delivery(feasibility, *, delivery_evidence_input):
+    return build_issue_fix_outcome_projection(
+        goal_id="public-issue-fix-goal",
+        feasibility_packet=feasibility,
+        delivery_evidence_input=delivery_evidence_input,
+        agent_id="public-issue-fix-agent",
+        generated_at=OBSERVED_AT,
+    )
+
+
 def main() -> int:
     feasibility, delivery, outcome = outcome_packet()
     provider = WritebackContractProvider()
@@ -393,13 +438,7 @@ def main() -> int:
 
     audit_delivery = dict(delivery)
     audit_delivery.pop("reusable_knowledge")
-    audit_outcome = build_issue_fix_outcome_projection(
-        goal_id="public-issue-fix-goal",
-        feasibility_packet=feasibility,
-        delivery_evidence_input=audit_delivery,
-        agent_id="public-issue-fix-agent",
-        generated_at=OBSERVED_AT,
-    )
+    audit_outcome = _project_audited_delivery(feasibility, delivery_evidence_input=audit_delivery)
     audit_provider = WritebackContractProvider()
     audit = write_issue_fix_validated_outcome_memory(
         config=provider_config(),
@@ -425,13 +464,7 @@ def main() -> int:
         "current_checkout_verification_required",
     ):
         legacy_knowledge.pop(key)
-    legacy_outcome = build_issue_fix_outcome_projection(
-        goal_id="public-issue-fix-goal",
-        feasibility_packet=feasibility,
-        delivery_evidence_input=legacy_delivery,
-        agent_id="public-issue-fix-agent",
-        generated_at=OBSERVED_AT,
-    )
+    legacy_outcome = _project_audited_delivery(feasibility, delivery_evidence_input=legacy_delivery)
     legacy_provider = WritebackContractProvider()
     legacy = write_issue_fix_validated_outcome_memory(
         config=provider_config(),
@@ -512,25 +545,13 @@ def main() -> int:
         "root_cause": "",
     }
     try:
-        build_issue_fix_outcome_projection(
-            goal_id="public-issue-fix-goal",
-            feasibility_packet=feasibility,
-            delivery_evidence_input=incomplete_delivery,
-            agent_id="public-issue-fix-agent",
-            generated_at=OBSERVED_AT,
-        )
+        _project_audited_delivery(feasibility, delivery_evidence_input=incomplete_delivery)
     except ValueError as exc:
         assert "root_cause" in str(exc), exc
     else:
         raise AssertionError("incomplete reusable knowledge must be rejected")
 
-    non_terminal = build_issue_fix_outcome_projection(
-        goal_id="public-issue-fix-goal",
-        feasibility_packet=feasibility,
-        delivery_evidence_input=delivery,
-        agent_id="public-issue-fix-agent",
-        generated_at=OBSERVED_AT,
-    )
+    non_terminal = _project_audited_delivery(feasibility, delivery_evidence_input=delivery)
     try:
         write_issue_fix_validated_outcome_memory(
             config=provider_config(),
@@ -550,13 +571,7 @@ def main() -> int:
     missing_reference_delivery["reusable_knowledge"]["verification_references"] = [
         "src/not-in-this-revision.py"
     ]
-    missing_reference_outcome = build_issue_fix_outcome_projection(
-        goal_id="public-issue-fix-goal",
-        feasibility_packet=feasibility,
-        delivery_evidence_input=missing_reference_delivery,
-        agent_id="public-issue-fix-agent",
-        generated_at=OBSERVED_AT,
-    )
+    missing_reference_outcome = _project_audited_delivery(feasibility, delivery_evidence_input=missing_reference_delivery)
     missing_reference = write_issue_fix_validated_outcome_memory(
         config=provider_config(),
         outcome_packet=missing_reference_outcome,
@@ -700,6 +715,34 @@ def main() -> int:
             ),
             encoding="utf-8",
         )
+        repo_path = ROOT
+        recovery_ref = RECOVERY_REF
+        if recovery_ref is None:
+            # Detached HEAD with no matching ref: bind an isolated local ref without mutating ROOT.
+            repo_path = tmp / "detached-recovery-repo"
+            subprocess.run(
+                ["git", "clone", "--quiet", "--shared", "--no-checkout", str(ROOT), str(repo_path)],
+                check=True,
+            )
+            remotes = subprocess.run(
+                ["git", "remote"],
+                cwd=ROOT,
+                text=True,
+                stdout=subprocess.PIPE,
+                check=True,
+            ).stdout.splitlines()
+            for name in [item.strip() for item in remotes if item.strip()]:
+                url = subprocess.run(
+                    ["git", "remote", "get-url", name],
+                    cwd=ROOT,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    check=True,
+                ).stdout.strip()
+                action = "set-url" if name == "origin" else "add"
+                subprocess.run(["git", "remote", action, name, url], cwd=repo_path, check=True)
+            recovery_ref = "refs/heads/smoke-recovery"
+            subprocess.run(["git", "update-ref", recovery_ref, REVISION], cwd=repo_path, check=True)
         command = [
             sys.executable,
             "-m",
@@ -724,9 +767,9 @@ def main() -> int:
             str(config_path),
             "--write-repository-memory",
             "--repo-path",
-            str(ROOT),
+            str(repo_path),
             "--repository-ref",
-            RECOVERY_REF,
+            recovery_ref,
             "--generated-at",
             OBSERVED_AT,
         ]

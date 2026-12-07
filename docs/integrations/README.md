@@ -21,6 +21,7 @@ and external systems while preserving one control-plane authority.
 - [Complex project read-only adapter](complex-project-readonly-adapter.md)
 - [Lark Kanban control-plane adapter](lark-kanban-control-plane-adapter.md)
 - [Botmux Goal Channel runtime](botmux-goal-channel-runtime.md)
+- [Feishu bridge to native LoopX conversations](feishu-native-bridge.md)
 - [Extensions and capabilities](../reference/extensions.md)
 - [Host integration surface v0](../reference/protocols/host-integration-surface-v0.md)
 - [Reliable SSH reverse egress proxy](ssh-reverse-egress-proxy.md)

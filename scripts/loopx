@@ -2,6 +2,12 @@
 set -euo pipefail
 
 script_path="${BASH_SOURCE[0]}"
+if [[ "$script_path" == /* ]]; then
+  invoked_cli_path="$script_path"
+else
+  invoked_cli_path="$PWD/$script_path"
+fi
+export LOOPX_CLI_SHIM="$invoked_cli_path"
 while [[ -L "$script_path" ]]; do
   script_dir="$(cd -P "$(dirname "$script_path")" && pwd)"
   script_path="$(readlink "$script_path")"
@@ -66,12 +72,34 @@ if [[ "$loopx_command" == "quota" \
   && ! ( "$loopx_subcommand" == "scheduler-ack-current" \
     && "$native_scheduler_host_match" == "1" && "$native_scheduler_non_codex_app" == "0" ) ]]; then
   native_scheduler_entry="$repo_root/loopx/control_plane/scheduler/heartbeat_followup_cli.ts"
-  if ! command -v node >/dev/null 2>&1; then
-    echo "loopx runtime error: native scheduler follow-up requires Node.js 22.22.3 or newer" >&2
+  if [[ -n "${LOOPX_NODE_BIN:-}" && -n "${LOOPX_NODE_BIN//[ $'\t']/}" ]]; then
+    node_bin="$LOOPX_NODE_BIN"
+    if [[ "$node_bin" == *$'\n'* || "$node_bin" == *$'\r'* ]]; then
+      echo "loopx runtime error: native scheduler follow-up requires Node.js 24.21.0 or newer" >&2
+      exit 2
+    elif [[ "$node_bin" == */* ]]; then
+      if [[ ! -f "$node_bin" || ! -x "$node_bin" ]]; then
+        echo "loopx runtime error: native scheduler follow-up requires Node.js 24.21.0 or newer" >&2
+        exit 2
+      fi
+    elif [[ "$node_bin" == -* ]] || ! node_bin="$(command -v -- "$node_bin" 2>/dev/null)" || [[ ! -f "$node_bin" || ! -x "$node_bin" ]]; then
+      echo "loopx runtime error: native scheduler follow-up requires Node.js 24.21.0 or newer" >&2
+      exit 2
+    fi
+  elif ! node_bin="$(command -v node 2>/dev/null)"; then
+    echo "loopx runtime error: native scheduler follow-up requires Node.js 24.21.0 or newer" >&2
     exit 2
   fi
   export LOOPX_RELEASE_ROOT="$repo_root"
-  exec node --no-warnings --experimental-strip-types "$native_scheduler_entry" "$@"
+  node_ts_flags=()
+  if [[ "$(uname -s 2>/dev/null || true)" == Linux* ]]; then
+    case "$(uname -m 2>/dev/null || true)" in
+      x86_64|amd64)
+        node_ts_flags=(--liftoff-only --no-wasm-tier-up --no-wasm-dynamic-tiering)
+        ;;
+    esac
+  fi
+  exec "$node_bin" --no-warnings --experimental-strip-types ${node_ts_flags[@]+"${node_ts_flags[@]}"} "$native_scheduler_entry" "$@"
 fi
 
 # Codex host-match ACKs need the entrypoint's fresh App read before TS commit.

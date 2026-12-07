@@ -33,5 +33,6 @@ assert.equal(
 );
 assert.equal(presentedAgentFamily("kiro-cli", "acp"), "kiro");
 assert.equal(presentedAgentFamily("custom-worker", "acp"), "custom-worker");
+assert.equal(presentedAgentFamily("custom-worker", "oar_runtime"), "custom-worker");
 
 console.log("Agent family presentation invariants passed");

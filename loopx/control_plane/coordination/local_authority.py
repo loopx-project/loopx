@@ -15,11 +15,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from ...agent_registry import registered_agent_ids_from_registry
+from ...command_invocation import loopx_cli_argv
 from ..agents.workspace_guard import _git_worktree_root
 from .authority_source_capture import authority_registry_source
-from ..runtime.time import now_local_iso as now_local
+from ..runtime.time import now_local_iso
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    EffectRuntimeResponseAmbiguous,
     effect_runtime_result,
 )
 from .coordination_state_contract import (
@@ -98,6 +100,33 @@ class CanonicalAuthorityRequired(LocalCoordinationAuthorityRejection):
         )
 
 
+def ambiguous_todo_write(
+    error: EffectRuntimeResponseAmbiguous,
+    *,
+    registry_path: Path,
+    runtime_root: str,
+    goal_id: str,
+    todo_id: str,
+    operation_id: str,
+) -> LocalCoordinationAuthorityUnavailable:
+    """Return an exact, read-only lookup for an unverifiable write response."""
+    return LocalCoordinationAuthorityUnavailable(
+        f"{error}. A missing receipt does not prove the original writer has stopped",
+        code=error.diagnostic_code,
+        payload={
+            "goal_id": goal_id,
+            "todo_id": todo_id,
+            "operation_id": operation_id,
+            "recovery_command": [
+                *loopx_cli_argv(), "--format", "json",
+                "--registry", str(registry_path.expanduser().resolve()),
+                "--runtime-root", runtime_root, "todo", "receipt",
+                "--goal-id", goal_id, "--operation-id", operation_id,
+            ],
+        },
+    )
+
+
 def raise_canonical_write_failure(
     payload: Mapping[str, Any],
     *,
@@ -162,12 +191,28 @@ def claim_canonical_todo_if_promoted(
     operation_id: str | None = None,
     task_lease_idempotency_key: str | None = None,
     task_lease_expected_version: int | None = None,
+    ttl_seconds: int | None = None,
     manage_execution: bool = False,
+    expected_provider_revision: str | None = None,
+    expected_registry_sha256: str | None = None,
+    routing_registry_witness: dict[str, str] | None = None,
     project: Path | None = None,
     state_file: Path | None = None,
 ) -> dict[str, Any]:
     """Route a claim to the canonical TypeScript transaction owner."""
-    with authority_registry_source(registry_path) as registry_source:
+    reviewed = expected_provider_revision is not None or expected_registry_sha256 is not None
+    if reviewed and not (manage_execution and expected_provider_revision and expected_registry_sha256):
+        raise ValueError("A reviewed managed claim requires both canonical revision and registry digest")
+    if ttl_seconds is not None and (
+        isinstance(ttl_seconds, bool)
+        or not isinstance(ttl_seconds, int)
+        or ttl_seconds <= 0
+        or ttl_seconds > 86400
+    ):
+        raise ValueError("ttl seconds must be between 1 and 86400")
+    if ttl_seconds is not None and task_lease_idempotency_key is None and not manage_execution:
+        raise ValueError("ttl_seconds requires managed execution or task_lease_idempotency_key")
+    with authority_registry_source(registry_path, routing_registry_witness=routing_registry_witness) as registry_source:
         registered = registered_agent_ids_from_registry(registry_path, goal_id)
     # This is only a candidate location. The lease owner observes physical
     # isolation and the current canonical scopes before granting execution.
@@ -175,8 +220,11 @@ def claim_canonical_todo_if_promoted(
     result = effect_runtime_result(
         LOCAL_COORDINATION_TODO_CLAIM_METHOD,
         {
-            "schema_version": ("loopx_local_coordination_todo_claim_request_v2" if manage_execution
-                               else LOCAL_COORDINATION_TODO_CLAIM_WITNESSED_REQUEST_SCHEMA),
+            "schema_version": (
+                "loopx_local_coordination_todo_claim_request_v3" if reviewed
+                else "loopx_local_coordination_todo_claim_request_v2" if manage_execution
+                else LOCAL_COORDINATION_TODO_CLAIM_WITNESSED_REQUEST_SCHEMA
+            ),
             "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
             "goal_id": goal_id,
             "todo_id": todo_id,
@@ -191,17 +239,27 @@ def claim_canonical_todo_if_promoted(
                 else f"todo-claim:{goal_id}:{todo_id}:{uuid4().hex}"
             ),
             **({"manage_execution": True} if manage_execution else {}),
+            **(
+                {"ttl_seconds": ttl_seconds}
+                if task_lease_idempotency_key is None and ttl_seconds is not None
+                else {}
+            ),
+            **(
+                {"expected_provider_revision": expected_provider_revision,
+                 "expected_registry_sha256": expected_registry_sha256}
+                if reviewed else {}
+            ),
             **({"write_worktree": str(worktree)} if worktree is not None else {}),
             "lease_request": (
                 {
                     "idempotency_key": task_lease_idempotency_key,
                     "expected_version": task_lease_expected_version,
-                    "ttl_seconds": None,
+                    "ttl_seconds": ttl_seconds,
                 }
                 if task_lease_idempotency_key is not None
                 else None
             ),
-            "observed_at": now_local(),
+            "observed_at": now_local_iso(timespec="milliseconds"),
             "dry_run": dry_run,
         },
         timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
@@ -283,7 +341,8 @@ def read_canonical_todos_if_promoted(
             raise ValueError("compact Todo contract rows require a read-only canonical summary")
         from ..todos.authoring_scope import TODO_CONTRACT_DIAGNOSTIC_FIELDS
 
-        contract_fields = TODO_CONTRACT_DIAGNOSTIC_FIELDS
+        # Status also needs the staged successor identity to decide whether it needs full rows.
+        contract_fields = (*TODO_CONTRACT_DIAGNOSTIC_FIELDS, "resume_when", "replan_obligation_id")
     projected = None
     if include_summary:
         from ..todos.goal_todo_projection import project_todo_read
@@ -336,7 +395,7 @@ class CanonicalTodoSnapshot:
             tuple[Path, str], dict[str, Any] | LocalCoordinationAuthorityUnavailable
         ] = {}
 
-    def read(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
+    def _read_cached(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
         if self._runtime_root_for_goal is not None:
             if goal_id not in self._routes:
                 try:
@@ -369,9 +428,23 @@ class CanonicalTodoSnapshot:
             raise LocalCoordinationAuthorityUnavailable(
                 str(result), code=result.code, payload=deepcopy(result.payload),
             )
+        return result
+
+    def read(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
+        result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
         # Summary enrichment mutates nested records. Never share those mutations
         # with contract checks, another role, or the retained snapshot itself.
         return deepcopy(result)
+
+    def read_contract_rows(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
+        result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
+        # Contract diagnostics only inspect diagnostic rows and never consume or
+        # mutate _todo_fields, avoiding a redundant full-field deep copy.
+        return {
+            key: deepcopy(value)
+            for key, value in result.items()
+            if key != "_todo_fields"
+        }
 
 
 def validate_canonical_todo_read(
@@ -482,6 +555,62 @@ def canonical_todo_summary_fields(
         available_capabilities=available_capabilities,
         goal_acceptance_contract=goal_acceptance_contract,
         goal_acceptance_work_guards=goal_acceptance_work_guards)
+
+
+LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA = (
+    "loopx_local_coordination_todo_commit_current_request_v0"
+)
+LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA = (
+    "loopx_local_coordination_todo_commit_current_result_v0"
+)
+
+
+def check_canonical_todo_commit_current(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    provider_revision: str,
+    cursor: str,
+    operation_id: str | None = None,
+) -> str:
+    """Return whether a committed Todo transaction is still latest for that Todo.
+
+    Returns ``"current"`` when no later canonical transaction in the Goal
+    touched ``todo_id`` (unrelated Goal Todos do not supersede it),
+    ``"superseded"`` when a later canonical transaction touched ``todo_id`` or
+    mutated its record, and ``"unavailable"`` when canonical verification fails.
+    """
+    request: dict[str, Any] = {
+        "schema_version": LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA,
+        "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
+        "goal_id": goal_id,
+        "todo_id": todo_id,
+        "provider_revision": provider_revision,
+        "cursor": cursor,
+    }
+    if isinstance(operation_id, str) and operation_id:
+        request["operation_id"] = operation_id
+    try:
+        result = effect_runtime_result(
+            "coordination.local_authority.todo_commit_current",
+            request,
+            timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return "unavailable"
+    if (
+        not isinstance(result, Mapping)
+        or result.get("schema_version") != LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA
+        or result.get("source_authority") not in LOCAL_AUTHORITY_SOURCES
+        or result.get("decision_read_from_provider") is not True
+        or result.get("legacy_fallback_used") is not False
+    ):
+        return "unavailable"
+    status = result.get("status")
+    if status in {"current", "superseded"}:
+        return str(status)
+    return "unavailable"
 
 
 def canonical_todo_items(todos: list[dict[str, Any]]) -> list[dict[str, Any]]:

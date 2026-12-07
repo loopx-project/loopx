@@ -1,20 +1,66 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
+import re
 import stat
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 
+
+# One alphabet for repository-relative file-name segments. Callers keep their
+# own fallback, truncation and digest policy.
+PATH_SEGMENT_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 DEFAULT_RUNTIME_ROOT = Path.home() / ".loopx"
 LEGACY_RUNTIME_ROOT = Path.home() / ".codex" / "loopx"
 DEFAULT_PROJECT_REGISTRY = Path(".loopx") / "registry.json"
 DEFAULT_PROJECT_GOALS = Path(".loopx") / "goals"
 LEGACY_PROJECT_GOALS = Path(".codex") / "goals"
+RESTORED_RUNTIME_MARKER = ".loopx-restored-inert"
 GLOBAL_REGISTRY_FILENAME = "registry.global.json"
 SHELL_DEFAULT_GLOBAL_REGISTRY = '"$HOME/.loopx/registry.global.json"'
 SHELL_LEGACY_GLOBAL_REGISTRY = '"$HOME/.codex/loopx/registry.global.json"'
+OPERATION_DELIVERY_JOURNAL_DIR_ENV = "LOOPX_OPERATION_DELIVERY_JOURNAL_DIR"
+
+
+def operation_delivery_journal_roots(
+    runtime_root: Path, *, configured_directory: str | None = None,
+) -> tuple[Path, ...]:
+    """Return the historical location and the selected journal, in that order."""
+    runtime = runtime_root.expanduser().resolve()
+    legacy = runtime.parent / f".{runtime.name}-operation-delivery"
+    configured = (
+        os.environ.get(OPERATION_DELIVERY_JOURNAL_DIR_ENV, "")
+        if configured_directory is None else configured_directory
+    )
+    if not configured:
+        return (legacy,)
+    directory = Path(configured).expanduser()
+    if not directory.is_absolute():
+        raise ValueError(f"{OPERATION_DELIVERY_JOURNAL_DIR_ENV} must be an absolute directory")
+    namespace = hashlib.sha256(os.fsencode(runtime)).hexdigest()
+    selected = directory.resolve() / f"operation-delivery-{namespace}"
+    if selected.resolve().is_relative_to(runtime):
+        raise ValueError(f"{OPERATION_DELIVERY_JOURNAL_DIR_ENV} must retain the journal outside the runtime snapshot")
+    return legacy, selected
+
+
+def operation_delivery_journal_root(runtime_root: Path) -> Path:
+    """Locate the dispatch journal that must survive recovery of a runtime."""
+    return operation_delivery_journal_roots(runtime_root)[-1]
+
+
+def operation_delivery_route_directory(runtime_root: Path) -> Path:
+    """Locate the account's journal binding independently of the restored runtime."""
+    runtime = runtime_root.expanduser().resolve()
+    namespace = hashlib.sha256(os.fsencode(runtime)).hexdigest()
+    directory = Path.home().resolve() / ".loopx-operation-delivery-routes" / namespace
+    if directory.is_relative_to(runtime):
+        return runtime.parent / f".{runtime.name}-operation-delivery-route"
+    return directory
 
 
 class RuntimeRouteStatus(StrEnum):
@@ -25,6 +71,15 @@ class RuntimeRouteStatus(StrEnum):
     CONFLICT = "conflict"
     INVALID = "invalid"
     CONFIGURED = "configured"
+
+
+def codex_automation_database(home: Path) -> Path:
+    """Use the current App store, retaining the legacy layout on older installs."""
+    current = home / "sqlite/codex.db"
+    legacy = home / "sqlite/codex-dev.db"
+    if not current.exists() and legacy.is_file():
+        return legacy
+    return current
 
 
 def default_goal_state_file(project: Path, goal_id: str) -> Path:
@@ -206,23 +261,31 @@ def default_runtime_route() -> dict[str, object]:
 
     current = global_registry_path(DEFAULT_RUNTIME_ROOT)
     legacy = global_registry_path(LEGACY_RUNTIME_ROOT)
-    current_exists = current.exists() or current.is_symlink()
-    legacy_exists = legacy.exists() or legacy.is_symlink()
-    invalid = any(
-        _is_redirected_path(path) or not path.is_file()
-        for path, present in ((current, current_exists), (legacy, legacy_exists))
-        if present
-    )
     roots = (DEFAULT_RUNTIME_ROOT, LEGACY_RUNTIME_ROOT)
-    invalid = invalid or any(
-        _is_redirected_path(root) or (root.exists() and not root.is_dir()) for root in roots
-    )
-    # Machine configuration and extension activation can predate the first
-    # Goal registry. Preserve any existing state in an owned default root;
-    # an empty directory alone does not establish a second authority.
-    current_state, legacy_state = (
-        _runtime_root_has_machine_state(root) for root in roots
-    ) if not invalid else (False, False)
+    unreadable: OSError | None = None
+    try:
+        current_exists = current.exists() or current.is_symlink()
+        legacy_exists = legacy.exists() or legacy.is_symlink()
+        invalid = any(
+            _is_redirected_path(path) or not path.is_file()
+            for path, present in ((current, current_exists), (legacy, legacy_exists))
+            if present
+        )
+        invalid = invalid or any(
+            _is_redirected_path(root) or (root.exists() and not root.is_dir()) for root in roots
+        )
+        # Machine configuration and extension activation can predate the first
+        # Goal registry. Preserve any existing state in an owned default root;
+
+        current_state, legacy_state = (
+            _runtime_root_has_machine_state(root) for root in roots
+        ) if not invalid else (False, False)
+    except OSError as error:
+        # A root that can be seen but not searched or listed (for example inside a host
+        # sandbox) cannot be classified; report it instead of failing with a traceback.
+        unreadable = error
+        current_exists = legacy_exists = current_state = legacy_state = False
+        invalid = True
     if invalid:
         status = RuntimeRouteStatus.INVALID
     elif current_state and legacy_state:
@@ -240,6 +303,12 @@ def default_runtime_route() -> dict[str, object]:
             "Use --registry alone with a concrete registry file that declares its runtime "
             "to follow the registered Goal sources. Use --runtime-root for an explicit "
             "single-runtime operation. Inspect both roots before migration."
+        )
+    elif status == "invalid" and unreadable is not None:
+        recommended_action = (
+            f"A default runtime root cannot be inspected ({unreadable.strerror}: "
+            f"{unreadable.filename}). Allow read access to it, or pass --runtime-root "
+            "or --registry explicitly."
         )
     elif status == "invalid":
         recommended_action = (
@@ -329,6 +398,35 @@ def registry_project_root(registry_path: Path) -> Path:
     expanded = registry_path.expanduser().resolve()
     parent = expanded.parent
     return parent.parent if parent.name == ".loopx" else parent
+
+
+def goal_state_file_from_record(
+    goal: Mapping[str, object],
+    *,
+    registry_path: Path,
+) -> Path | None:
+    """Resolve the state file a Goal record declares, for hook payloads.
+
+    Absolute values win. A project registry already owns its project, so a
+    relative value resolves there as it always has. A global registry lives in
+    the runtime root instead, which would point the hook at a file the project
+    never wrote; there the Goal's own repo decides, with the registry directory
+    as the last fallback, which is the rule the retired-goal route already uses.
+    """
+
+    value = goal.get("state_file")
+    if not value:
+        return None
+    path = Path(str(value)).expanduser()
+    if path.is_absolute():
+        return path
+    expanded = registry_path.expanduser()
+    if expanded.parent.name == ".loopx":
+        return registry_project_root(expanded) / path
+    repo = goal.get("repo")
+    if repo:
+        return Path(str(repo)).expanduser() / path
+    return expanded.parent / path
 
 
 def resolve_runtime_root(

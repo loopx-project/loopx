@@ -90,6 +90,41 @@ same operation ID is a conflict. No provider promotion or receipt rewrite occurs
 
 ## Write Contract
 
+Confirming a typed Chat Todo or Monitor prepares the provider revision and
+source registry digest and store identity before writing. The proposal's operation ID and the
+Monitor's first due time are reused on retry. After checking the current Goal
+source and caller authority, retry returns the original receipt for a committed
+create. Chat keeps the original card available after refresh and offers a retry
+through that card. A confirmed create with display delivery pending remains
+recoverable by its original proposal; it cannot be cancelled or regenerated.
+The Goal overview and conversation keep each pending confirmation separate.
+After upgrade, a create-only confirmation saved by an older version can
+recover its original receipt when the provider still proves the create and its
+reviewed predecessor revision. This recovery updates only the display. If the
+confirmation also requested assignment, retry checks that the Agent is still
+registered and the Todo still matches the original creation receipt before
+resuming assignment. If the source cannot be verified, the original card
+identifies the recorded Todo and shows how to recover. A stale preview that
+never started can still be regenerated. An uncommitted create requires the
+reviewed source and provider revision. Older control planes reject the source-bound
+v3 request before writing.
+
+After an upgrade, a retained Chat confirmation can read back its original
+assignment or completed Turn. A pending dispatch with a retained managed claim
+also checks the current Goal, claimant and lease. When no claim has committed,
+the original Todo and current write authority must still agree before launch.
+
+确认 Chat 的 Todo 或 Monitor 提案时，先记录源注册表摘要、权威存储身份和修订号，再执行写入。
+重试沿用原操作 ID 和 Monitor 的首次到期时间。已提交的操作返回原回执，未提交的操作仍校验
+确认时的来源和修订号。刷新后仍可用原确认卡重试。任务已提交但展示还未更新时，不能取消或重新生成原确认。
+Goal 概览和对话保留各自独立的恢复入口。升级后，若权威库仍能验证旧版仅创建确认的原操作和审阅时的前一修订，
+用户可以取回原回执。该恢复只更新展示。如果原确认还要求指派，重试会先确认 Agent 仍在注册表中，
+且 Todo 仍与原创建回执一致，再接续指派。如果无法核验来源，原卡会显示已记录的 Todo 和恢复方式。
+尚未执行的过期预览仍可重新生成。来源绑定请求采用 v3 协议，旧版控制面会在写入前拒绝。
+
+升级后可从保留的 Chat 确认读回原指派或已完成的 Turn。执行认领已提交、仍待启动时，
+须检查当前 Goal、认领者和租约。认领尚未提交时，须确认原 Todo 和当前写入权限后才能启动。
+
 For a caller-owned runtime that already registered its Goal/Agent, generate the
 model planning checkpoint before writing executable task Todos:
 
@@ -585,6 +620,21 @@ loopx register-agent \
   --execute
 ```
 
+`--agent-id` is repeatable, and each value may also be a comma-separated list.
+Registration is all-or-nothing: an id outside the public token shape (a lowercase
+first letter, then letters, digits, `.`, `_`, `:`, `@` or `-`) fails the preview
+or execute with `error_kind=agent_identity_invalid` and the raw
+`rejected_agents` before either the source or the global registry changes. A
+request that parses to no usable id (only empty or delimiter-only values) fails
+with `error_kind=agent_identity_empty` before any write, including on a Goal that
+has no existing roster. Clearing a roster remains `configure-goal`'s explicit
+replacement, not an empty registration. An execute that adds a new id reports
+`changed=true`, `written=true`, and `registration_readback.verified=true` after
+reading both rosters back. An id that is already registered is an idempotent
+success with `changed=false`, `written=false`, and the id in `registered_agents`.
+Error recovery uses the same condition, so correcting the input to an existing id
+can continue without a new write.
+
 Then claim through the dedicated command. `--claimed-by` records the durable
 owner, while `--agent-id` attributes the peer performing this mutation. For a
 self-claim they are both required and must name the same registered agent:
@@ -648,8 +698,12 @@ goal-level status route.
 
 `--next-action` records a step bound to the registered Agent's selected eligible
 Todo, in either personal or Goal report scope; it does not replace shared prose.
-`--next-action-basis` optionally rejects an edit planned from an older source
-read. If the basis is stale, read the current task/step and retry; if no eligible
+For a manual write, `--next-action-basis` optionally rejects an edit planned from
+an older source read. A Todo-bound managed Turn checks its original admission
+basis automatically, including the first step write. A stale admission returns
+`next_action_basis_conflict`. Settle the original Turn without `--next-action`
+and use a fresh guard for the next step. An older receipt without the admission
+basis can still use an explicit basis from a fresh read. If no eligible
 task is available, resolve its existing lifecycle or routing boundary first.
 A later explicit `--recommended-action` from that same Agent retires reuse of
 its older bound step. The selected Todo and its authority remain unchanged;
@@ -948,6 +1002,34 @@ that update runs the same completion validation gate as `todo complete` and
 fails closed with a typed `validation_blocked_completion` receipt instead of
 committing `done`. Todos without a declared command keep the unchanged fast
 path.
+
+Completion requests sharing a runtime root serialize validation for the same
+Todo, including requests from different completion entry points. If validation
+is still running, retry the original request once the first attempt finishes.
+If the terminal response is lost, use the reported `todo receipt` command or
+retry the same reviewed Chat proposal to recover the original operation. A
+committed completion replays its receipt without rerunning the validator. A
+missing receipt alone cannot determine whether the original writer has stopped.
+
+On POSIX, the supervisor retains the same execution lock until it stops the
+validator's process group, including when the caller exits or the validator
+leader exits with redirected descendants still running. The retry can then
+check the original completion receipt. This
+covers the caller's exit and descendants in the same process group. Windows
+continues to serialize while the caller is alive. Keep validation commands safe
+to retry. A command that already ran before a missing terminal commit may need
+to run again.
+
+共享运行时目录的完成请求按 Todo 串行执行校验，跨完成入口也使用同一把锁。校验进行
+中，可在首个请求结束后重试原操作。终态提交响应丢失时，使用返回的 `todo receipt`
+命令查询原操作，或重试同一已审核的 Chat 提案。已提交的操作直接重放回执，无需再次
+执行校验。未查到回执时，原写入仍可能在进行。
+
+在 POSIX 上，监督进程保留同一把执行锁，直到原校验进程组停止；调用方退出，或
+校验主进程退出而重定向输出的子进程仍运行时，也要完成清理。之后可重试原操作并
+检查完成回执。该机制覆盖调用方退出和同一
+进程组内的子进程。Windows 在调用方存活期间继续串行校验。校验命令应可安全
+重试。若命令已运行但终态尚未提交，重试时可能再次执行。
 
 ### Bind the first completion validator / 首次绑定完成验证
 
@@ -1362,6 +1444,33 @@ create/update/poll/terminal receipt is recovered before checking current source
 contents. Claim replay retains its current acceptance check and rejects a stale
 source while preserving `original_receipt`; this adds no new claim grant.
 
+Chat Task detail and reviewed actions resolve the Goal's source registry and
+runtime before reading or writing. The review basis carries the source identity,
+source registry digest and provider revision. A created Task checkpoint also
+retains the authority store identity and original operation.
+If an unrelated write advances the same store, assignment and managed claim can
+refresh their provider revision after the native owner rejects the previous one.
+The current Todo must match the record in the original native create receipt.
+Chat saves the new revision before dispatch so an interrupted response replays
+the same assignment.
+
+For an older Chat confirmation whose assignment evidence is missing, the card
+can show the verified creation and current assignee from the original store.
+A matching assignee and update reason do not establish that the original
+confirmation made the assignment. Open the existing Todo to review ownership
+when the card cannot verify that step.
+
+When a separate directory supplies the Goal route, Chat Task, Monitor and Gate
+mutations carry its byte witness as `registry_source.routing_registry`. The
+native transaction checks both registry files at admission and before commit.
+Restore the original source and inspect the retained Task when either source
+changes or the original Todo no longer matches.
+
+The local v3 Todo create and managed claim wires require both
+`expected_provider_revision` and `expected_registry_sha256`. The source check
+uses the existing registry witness. Earlier wire versions retain their original
+behavior.
+
 On `authority_source_changed`, inspect current registration and the Todo again
 before issuing new work. The rejected attempt writes no canonical head or receipt;
 an external validator already executed may have its own effects. This is an
@@ -1384,6 +1493,10 @@ registry 来源校验。Python 在采集注册/grant 事实前后比较来源摘
 该机制是乐观字节快照校验，不是跨资源原子事务或线性一致的撤权保证；provider CAS
 继续负责状态与回执的原子持久化，不改变默认 provider、promotion 或 PostgreSQL 的
 service-owned 认证边界。
+
+旧 Chat 确认缺少指派凭证时，原卡可以展示经核验的创建结果和原存储中的当前负责人。
+负责人和更新理由一致也无法证明指派来自原确认。原卡无法核验这一步时，可打开已有
+Todo 查看归属。
 
 ### Canonical nonterminal planning updates
 

@@ -102,7 +102,7 @@ def test_correction_and_late_draft_return_to_original_conversation(
     )
     monkeypatch.setattr(controller, "_start_adapter", lambda **_: ScriptedModel())
     monkeypatch.setattr(
-        "loopx.chat_manager_context.collect_manager_turn_context",
+        "loopx.chat.manager_context.collect_manager_turn_context",
         lambda *_, **__: {"coverage": {}, "goals": []},
     )
     try:

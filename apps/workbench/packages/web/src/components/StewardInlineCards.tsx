@@ -1,0 +1,1481 @@
+import React, { useEffect, useState } from 'react';
+import { formatDateTime, t } from '../i18n';
+import type {
+  Api,
+  StewardGovernanceTier,
+  StewardInlineCard,
+  StewardLedgerItem,
+  StewardLedgerSnapshot,
+  StewardOwnerStep,
+  StewardSurfaceSnapshot,
+} from '../api';
+import {
+  ActionError,
+  cancelCoreAction,
+  deferCoreAction,
+  deriveCoreActionActions,
+  executeCoreActionProposal,
+  regenerateCoreAction,
+  rejectCoreAction,
+  sanitizeProposalParameters,
+  type CoreActionCardAction,
+  type CoreActionKind,
+  type CoreActionProposal,
+} from '../loopx/actions';
+import type { ManagerMessage } from '../loopx/manager';
+import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, type Task } from '../loopx/tasks';
+import { cleanCardDisplayText } from '../loopx/supervision';
+import { IconChevron, IconChevronRight } from './icons';
+
+export interface StewardWaitingGoalItem {
+  goalId: string;
+  title: string;
+  summary: string | null;
+  threadId: string | null;
+}
+
+const BACKGROUND_ROUND_RE =
+  /^\s*(?:📋\s*\u7763\u529e|\[(?:background|supervision|steward\.background|continuous_monitor)\]|<persona-supervision-round\s*\/>)/i;
+
+export function isBackgroundStewardMessage(message: ManagerMessage): boolean {
+  return BACKGROUND_ROUND_RE.test(message.text);
+}
+
+export type StewardMessageGroup =
+  | { kind: 'message'; message: ManagerMessage }
+  | { kind: 'background_fold'; id: string; messages: ManagerMessage[] };
+
+/**
+ * Group consecutive background/supervision messages into muted collapsible folds while
+ * keeping every genuine user exchange open and immediately visible.
+ */
+export function groupStewardMessages(messages: ManagerMessage[]): StewardMessageGroup[] {
+  const out: StewardMessageGroup[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (isBackgroundStewardMessage(msg)) {
+      const grouped: ManagerMessage[] = [msg];
+      // Include the immediate agent follow-up belonging to that background trigger if present.
+      if (msg.role === 'user' && i + 1 < messages.length && messages[i + 1]!.role === 'agent') {
+        grouped.push(messages[++i]!);
+      }
+      const prev = out.at(-1);
+      if (prev && prev.kind === 'background_fold') {
+        prev.messages.push(...grouped);
+      } else {
+        out.push({ kind: 'background_fold', id: `bg-${msg.id}`, messages: grouped });
+      }
+    } else {
+      out.push({ kind: 'message', message: msg });
+    }
+  }
+  return out;
+}
+
+function ownerStepLabel(step: StewardOwnerStep): string {
+  switch (step) {
+    case 'money':
+      return t('loopx.stewardCard.ownerStep.money');
+    case 'outward':
+      return t('loopx.stewardCard.ownerStep.outward');
+    case 'irreversible':
+      return t('loopx.stewardCard.ownerStep.irreversible');
+  }
+}
+
+export type CoreActionBadgeTone = 'accent' | 'info' | 'warn' | 'danger';
+
+export function coreActionKindLabel(actionKind: CoreActionKind): string {
+  switch (actionKind) {
+    case 'goal.acceptance.check':
+      return t('loopx.coreAction.kind.goal.acceptance.check');
+    case 'goal.create':
+      return t('loopx.coreAction.kind.goal.create');
+    case 'goal.update':
+      return t('loopx.coreAction.kind.goal.update');
+    case 'goal.lifecycle':
+      return t('loopx.coreAction.kind.goal.lifecycle');
+    case 'todo.create':
+      return t('loopx.coreAction.kind.todo.create');
+    case 'todo.update':
+      return t('loopx.coreAction.kind.todo.update');
+    case 'agent.bind':
+      return t('loopx.coreAction.kind.agent.bind');
+    case 'heartbeat.bind':
+      return t('loopx.coreAction.kind.heartbeat.bind');
+    case 'monitor.create':
+      return t('loopx.coreAction.kind.monitor.create');
+    case 'monitor.update':
+      return t('loopx.coreAction.kind.monitor.update');
+    case 'gate.resolve':
+      return t('loopx.coreAction.kind.gate.resolve');
+    case 'run.correct':
+      return t('loopx.coreAction.kind.run.correct');
+    case 'operation.execute':
+      return t('loopx.coreAction.kind.operation.execute');
+    case 'pr.merge':
+      return t('loopx.coreAction.kind.pr.merge');
+    case 'team.plan':
+      return t('loopx.coreAction.kind.team.plan');
+  }
+}
+
+export function coreActionBadgeTone(actionKind: CoreActionKind): CoreActionBadgeTone {
+  switch (actionKind) {
+    case 'operation.execute':
+    case 'pr.merge':
+      return 'danger';
+    case 'goal.lifecycle':
+    case 'gate.resolve':
+    case 'run.correct':
+      return 'warn';
+    case 'goal.acceptance.check':
+    case 'agent.bind':
+    case 'heartbeat.bind':
+    case 'monitor.create':
+    case 'monitor.update':
+      return 'info';
+    case 'goal.create':
+    case 'goal.update':
+    case 'todo.create':
+    case 'todo.update':
+    case 'team.plan':
+      return 'accent';
+  }
+}
+
+function formatParamValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value.length > 80 ? `${value.slice(0, 79)}…` : value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) {
+    const joined = value.map((item) => formatParamValue(item)).filter(Boolean).join(', ');
+    return joined.length > 80 ? `${joined.slice(0, 79)}…` : joined;
+  }
+  try {
+    const s = JSON.stringify(value);
+    return s.length > 80 ? `${s.slice(0, 79)}…` : s;
+  } catch {
+    return '';
+  }
+}
+
+function summarizeProposalParams(parameters: Record<string, unknown>): Array<{ key: string; value: string }> {
+  const safe = sanitizeProposalParameters(parameters);
+  const out: Array<{ key: string; value: string }> = [];
+  for (const [key, rawVal] of Object.entries(safe)) {
+    if (key === 'goal_id') continue;
+    const formatted = formatParamValue(rawVal);
+    if (!formatted) continue;
+    out.push({ key, value: formatted });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+export interface CoreActionProposalCardProps {
+  proposal: CoreActionProposal;
+  token: string | undefined;
+  onChanged: () => void;
+  onOpenGoal?: (goalId: string) => void;
+  onProposalUpdated?: (next: CoreActionProposal) => void;
+  onDismiss?: (proposalId: string) => Promise<unknown> | void;
+}
+
+function coreActionLabel(
+  action: CoreActionCardAction,
+  state: { isStale: boolean; isGated: boolean; status: string },
+): string {
+  switch (action) {
+    case 'apply':
+      return t('loopx.coreAction.apply');
+    case 'reject':
+      return t('loopx.coreAction.reject');
+    case 'defer':
+      return t('loopx.coreAction.defer');
+    case 'cancel':
+      return t('loopx.coreAction.cancel');
+    case 'regenerate':
+      if (state.isGated) return t('loopx.coreAction.recheck');
+      if (state.status === 'failed') return t('loopx.coreAction.retryApply');
+      return t('loopx.coreAction.apply');
+    case 'dismiss':
+      return t('loopx.coreAction.dismiss');
+  }
+}
+
+const INTERNAL_DRY_RUN_EVIDENCE_RE = /^Canonical LoopX .*dry-run validated/i;
+
+function visibleCoreActionEvidence(evidence: string[]): string[] {
+  return evidence.filter((line) => !INTERNAL_DRY_RUN_EVIDENCE_RE.test(line.trim()));
+}
+
+/**
+ * Reusable approval card for all 15 Core TypedActions (`StewardInlineCards` + `GoalDetails`).
+ * Drives visible actions strictly from Core's real state machine & `availableTransitions`,
+ * completing reviewed stale/drifted actions in one click via refresh + safety check + apply,
+ * while stopping safely on gates or changed intent.
+ */
+/**
+ * Format an ISO timestamp compactly (`YYYY-MM-DD HH:mm` or `MM-DD HH:mm` within the same year)
+ * so owners can immediately spot whether a pending proposal is fresh or historical.
+ */
+export function formatProposalTimestamp(iso: string | null | undefined, now: Date = new Date()): string | null {
+  if (!iso || typeof iso !== 'string') return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const year = parsed.getFullYear();
+  const month = pad(parsed.getMonth() + 1);
+  const day = pad(parsed.getDate());
+  const hour = pad(parsed.getHours());
+  const min = pad(parsed.getMinutes());
+  return year === now.getFullYear()
+    ? `${month}-${day} ${hour}:${min}`
+    : `${year}-${month}-${day} ${hour}:${min}`;
+}
+
+/**
+ * Derive a concise provenance label for a Core action proposal from its typed `context.kind`.
+ */
+export function proposalSourceLabel(proposal: Pick<CoreActionProposal, 'context'>): string | null {
+  const kind = typeof proposal.context?.kind === 'string' ? proposal.context.kind.trim() : '';
+  if (!kind) return null;
+  if (kind === 'manager') return t('loopx.coreAction.sourceManager');
+  if (kind === 'goal') return t('loopx.coreAction.sourceGoal');
+  if (kind === 'todo') return t('loopx.coreAction.sourceTodo');
+  return kind;
+}
+
+/**
+ * Partition Steward surface cards so cross-Goal / historical Core proposals stay inside the
+ * interactive `Needs you` dock drawer instead of cluttering the bottom of the active chat stream.
+ * Core proposals explicitly bound to the active Steward session remain visible inline in-stream.
+ */
+export function partitionStewardSurfaceCards(
+  cards: StewardInlineCard[],
+  activeSessionId: string | null | undefined,
+): { streamCards: StewardInlineCard[]; dockCards: StewardInlineCard[] } {
+  const normalizedSession = typeof activeSessionId === 'string' && activeSessionId.trim()
+    ? activeSessionId.trim()
+    : null;
+  const streamCards: StewardInlineCard[] = [];
+  for (const card of cards) {
+    if (card.kind === 'core_action_proposal') {
+      if (normalizedSession && card.sourceSessionId === normalizedSession) {
+        streamCards.push(card);
+      }
+    } else {
+      streamCards.push(card);
+    }
+  }
+  return { streamCards, dockCards: cards };
+}
+
+export function CoreActionProposalCard({
+  proposal,
+  token,
+  onChanged,
+  onOpenGoal,
+  onProposalUpdated,
+  onDismiss,
+}: CoreActionProposalCardProps) {
+  const [current, setCurrent] = useState<CoreActionProposal>(proposal);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(proposal.error);
+  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
+  const [dismissed, setDismissed] = useState(false);
+
+  useEffect(() => {
+    setCurrent(proposal);
+    setError(proposal.error);
+    setReviewNotice(null);
+    setDismissed(false);
+  }, [
+    proposal.proposalId,
+    proposal.status,
+    proposal.stale,
+    proposal.updatedAt,
+    proposal.error,
+    proposal.gate?.kind,
+    proposal.gate?.summary,
+    proposal.gate?.nextAction,
+    proposal.availableTransitions.join(','),
+  ]);
+
+  if (dismissed) return null;
+
+  const isStale = current.stale || current.status === 'stale';
+  const isGated = !isStale && (current.status === 'gated' || current.gate !== null);
+  const isProtectedNoApply =
+    !isStale &&
+    (current.actionKind === 'operation.execute' ||
+      (current.availableTransitions.length > 0 && !current.availableTransitions.includes('apply')));
+  const allowedActions = deriveCoreActionActions(current);
+  const tone = coreActionBadgeTone(current.actionKind);
+  const paramEntries = summarizeProposalParams(current.parameters);
+  const evidenceLines = visibleCoreActionEvidence(current.evidence);
+  const sourceLabel = proposalSourceLabel(current);
+  const createdLabel = formatProposalTimestamp(current.createdAt);
+  const provenanceParts = [sourceLabel, createdLabel].filter((v): v is string => Boolean(v));
+
+  const run = async (action: CoreActionCardAction) => {
+    setBusy(action);
+    setError(null);
+    setReviewNotice(null);
+    try {
+      if (action === 'dismiss') {
+        await onDismiss?.(current.proposalId);
+        setDismissed(true);
+        onChanged();
+        return;
+      }
+      let next: CoreActionProposal;
+      if (action === 'apply' || (action === 'regenerate' && !isGated)) {
+        const result = await executeCoreActionProposal(token, current);
+        next = result.proposal;
+        if (result.outcome === 'needs_review') {
+          if (result.reason === 'changed') {
+            setReviewNotice(t('loopx.coreAction.changedReviewNotice'));
+          } else if (result.reason === 'failed' && result.proposal.error) {
+            setError(result.proposal.error);
+          }
+        }
+      } else if (action === 'reject') {
+        next = await rejectCoreAction(token, current.proposalId);
+      } else if (action === 'defer') {
+        next = await deferCoreAction(token, current.proposalId);
+      } else if (action === 'cancel') {
+        next = await cancelCoreAction(token, current.proposalId);
+      } else {
+        // Gated proposals only recheck readiness; never auto-apply across a gate.
+        next = await regenerateCoreAction(token, current.proposalId);
+      }
+      setCurrent(next);
+      onProposalUpdated?.(next);
+      onChanged();
+    } catch (err) {
+      if (err instanceof ActionError && err.isStale) {
+        const staleProposal: CoreActionProposal = err.proposal ?? {
+          ...current,
+          status: 'stale',
+          stale: true,
+        };
+        setCurrent(staleProposal);
+        onProposalUpdated?.(staleProposal);
+        setReviewNotice(t('loopx.coreAction.changedReviewNotice'));
+      } else if (err instanceof ActionError && err.isGated) {
+        const mergedGate = err.gate ?? err.proposal?.gate ?? current.gate;
+        const gatedProposal: CoreActionProposal = err.proposal
+          ? { ...err.proposal, gate: mergedGate }
+          : {
+              ...current,
+              status: 'gated',
+              gate: mergedGate,
+            };
+        setCurrent(gatedProposal);
+        onProposalUpdated?.(gatedProposal);
+        setError(mergedGate ? null : err.message);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section
+      className={`steward-card is-core-action${isStale ? ' is-stale' : ''}${isGated ? ' is-gated' : ''}`}
+      data-card-kind="core_action_proposal"
+      data-action-kind={current.actionKind}
+      data-proposal-id={current.proposalId}
+      data-status={current.status}
+      data-stale={isStale ? 'true' : 'false'}
+      data-gated={isGated ? 'true' : 'false'}
+    >
+      <div className="steward-card-head">
+        <span className={`steward-card-badge is-${tone}`}>{coreActionKindLabel(current.actionKind)}</span>
+        {current.riskLevel === 'high' && (
+          <span className="steward-card-badge is-danger">{t('loopx.coreAction.riskHigh')}</span>
+        )}
+        {current.goalId && (
+          onOpenGoal ? (
+            <button
+              type="button"
+              className="steward-card-chip is-link"
+              onClick={() => onOpenGoal(current.goalId!)}
+            >
+              {current.goalId}
+            </button>
+          ) : (
+            <span className="steward-card-chip">{current.goalId}</span>
+          )
+        )}
+        {provenanceParts.length > 0 && (
+          <span
+            className="steward-card-provenance"
+            data-proposal-source={sourceLabel ?? undefined}
+            data-proposal-created-at={current.createdAt ?? undefined}
+            title={current.createdAt ?? undefined}
+          >
+            {provenanceParts.join(' · ')}
+          </span>
+        )}
+      </div>
+
+      <div className="steward-card-title">{current.summary}</div>
+
+      {paramEntries.length > 0 && (
+        <dl className="steward-action-params">
+          {paramEntries.map((entry) => (
+            <div key={entry.key} className="steward-action-param">
+              <dt>{entry.key}</dt>
+              <dd>{entry.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+
+      {evidenceLines.length > 0 && (
+        <ul className="steward-card-list" aria-label={t('loopx.coreAction.evidenceTitle')}>
+          {evidenceLines.map((line, idx) => (
+            <li key={`${current.proposalId}-ev-${idx}`}>{line}</li>
+          ))}
+        </ul>
+      )}
+
+      {current.gate ? (
+        <p className="steward-card-gate-notice" role="status" data-gate-kind={current.gate.kind}>
+          {current.gate.summary}
+          {current.gate.nextAction ? ` · ${current.gate.nextAction}` : ''}
+        </p>
+      ) : isProtectedNoApply ? (
+        <p className="steward-card-gate-notice" role="status" data-gate-kind="protected_operation">
+          {t('loopx.coreAction.protectedOperationHint')}
+        </p>
+      ) : isGated ? (
+        <p className="steward-card-gate-notice" role="status" data-gate-kind="protected_action">
+          {t('loopx.coreAction.gatedNotice')}
+        </p>
+      ) : null}
+
+      {reviewNotice && (
+        <p className="steward-card-stale-notice" role="status">
+          {reviewNotice}
+        </p>
+      )}
+
+      {error && (
+        <p className="steward-card-err" role="alert">
+          {error}
+        </p>
+      )}
+
+      <div className="steward-card-actions">
+        {allowedActions.map((action) => (
+          <button
+            key={action}
+            type="button"
+            className={`steward-card-btn${action === 'apply' || action === 'regenerate' ? ' is-primary' : ''}`}
+            data-action={action}
+            disabled={busy !== null}
+            onClick={() => void run(action)}
+          >
+            {busy === action ? t('common.loading') : coreActionLabel(action, { isStale, isGated, status: current.status })}
+          </button>
+        ))}
+        {current.goalId && onOpenGoal && (
+          <button type="button" className="steward-card-link" onClick={() => onOpenGoal(current.goalId!)}>
+            {t('loopx.coreAction.openGoal')}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function cardToCoreProposal(card: Extract<StewardInlineCard, { kind: 'core_action_proposal' }>): CoreActionProposal {
+  const context: Record<string, unknown> = {};
+  if (card.goalId) context.goal_id = card.goalId;
+  if (card.contextKind) context.kind = card.contextKind;
+  if (card.sourceSessionId) context.session_id = card.sourceSessionId;
+  return {
+    proposalId: card.proposalId,
+    actionKind: card.actionKind,
+    summary: card.summary,
+    status: card.status,
+    goalId: card.goalId,
+    context,
+    parameters: card.parameters,
+    evidence: card.evidence,
+    availableTransitions: card.availableTransitions,
+    permissionClassification: card.permissionClassification,
+    riskLevel: card.riskLevel,
+    requiresConfirmation: card.requiresConfirmation,
+    stale: card.stale,
+    staleDetail: null,
+    gate: card.gate,
+    error: card.error,
+    regeneratedFrom: card.regeneratedFrom,
+    createdAt: card.createdAt,
+    updatedAt: card.updatedAt,
+    appliedAt: null,
+    rejectedAt: null,
+    deferredAt: null,
+    cancelledAt: null,
+  };
+}
+
+export function StewardInlineCards({
+  cards,
+  api,
+  token,
+  compact = false,
+  onChanged,
+  onOpenGoal,
+  onOpenThread,
+}: {
+  cards: StewardInlineCard[];
+  api?: Api;
+  token?: string;
+  compact?: boolean;
+  onChanged: () => void;
+  onOpenGoal?: (goalId: string) => void;
+  onOpenThread?: (threadId: string) => void;
+}) {
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [cardError, setCardError] = useState<Record<string, string>>({});
+  const [freeTextMap, setFreeTextMap] = useState<Record<string, string>>({});
+
+  if (!cards.length) return null;
+  if (!api && !cards.some((c) => c.kind === 'core_action_proposal')) return null;
+
+  const runAction = async (cardId: string, fn: () => Promise<unknown>) => {
+    setBusyId(cardId);
+    setCardError((prev) => {
+      const next = { ...prev };
+      delete next[cardId];
+      return next;
+    });
+    try {
+      await fn();
+      onChanged();
+    } catch (err) {
+      setCardError((prev) => ({
+        ...prev,
+        [cardId]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setBusyId((cur) => (cur === cardId ? null : cur));
+    }
+  };
+
+  return (
+    <div className={`steward-inline-cards${compact ? ' is-compact' : ''}`} aria-label={t('loopx.needsYou')}>
+      {cards.map((card) => {
+        if (card.kind === 'core_action_proposal') {
+          return (
+            <CoreActionProposalCard
+              key={card.id}
+              proposal={cardToCoreProposal(card)}
+              token={token}
+              onChanged={onChanged}
+              onOpenGoal={onOpenGoal}
+              onDismiss={api?.stewardDismissCoreAction ? (pid) => api.stewardDismissCoreAction!(pid) : undefined}
+            />
+          );
+        }
+        if (!api) return null;
+        const disabled = busyId === card.id;
+        const err = cardError[card.id];
+        if (card.kind === 'plan_approval') {
+          return (
+            <section key={card.id} className="steward-card is-plan" data-card-kind="plan_approval">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">{t('loopx.stewardCard.planGate')}</span>
+                {card.ownerSteps.map((s) => (
+                  <span key={s} className="steward-card-chip">{ownerStepLabel(s)}</span>
+                ))}
+              </div>
+              <div className="steward-card-title">{card.title}</div>
+              <ul className="steward-card-list">
+                {card.tasks.map((task) => (
+                  <li key={task.taskId}>
+                    <strong>{task.title}</strong>
+                    {task.doneWhen.length > 0 ? ` — ${task.doneWhen.join(' · ')}` : ''}
+                  </li>
+                ))}
+              </ul>
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                <button
+                  type="button"
+                  className="steward-card-btn is-primary"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardApprovePlan(card.planId))}
+                >
+                  {t('loopx.stewardCard.approve')}
+                </button>
+                <button
+                  type="button"
+                  className="steward-card-btn"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardRejectPlan(card.planId))}
+                >
+                  {t('loopx.stewardCard.reject')}
+                </button>
+              </div>
+            </section>
+          );
+        }
+
+        if (card.kind === 'thread_approval') {
+          return (
+            <section key={card.id} className="steward-card is-approval" data-card-kind="thread_approval">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">{t('loopx.stewardCard.approvalGate')}</span>
+                <span className="steward-card-source">{card.threadTitle}</span>
+              </div>
+              <div className="steward-card-title">{card.title}</div>
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                {card.options.map((opt) => (
+                  <button
+                    key={opt.optionId}
+                    type="button"
+                    className={`steward-card-btn${opt.kind.startsWith('allow') ? ' is-primary' : ''}`}
+                    disabled={disabled}
+                    onClick={() => void runAction(card.id, () => api.decide(card.approvalId, { optionId: opt.optionId }))}
+                  >
+                    {opt.name}
+                  </button>
+                ))}
+                {onOpenThread && (
+                  <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.threadId)}>
+                    {t('loopx.stewardCard.openSession')}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        }
+
+        if (card.kind === 'thread_input') {
+          const firstQuestion = card.questions[0];
+          const singleQuestion = card.questions.length === 1 && firstQuestion;
+          const draftKey = `${card.inputId}:${firstQuestion?.id ?? ''}`;
+          return (
+            <section key={card.id} className="steward-card is-question" data-card-kind="thread_input">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">{t('loopx.stewardCard.questionGate')}</span>
+                <span className="steward-card-source">{card.threadTitle}</span>
+              </div>
+              <div className="steward-card-title">{firstQuestion?.question ?? card.title}</div>
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                {singleQuestion && firstQuestion.options.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className="steward-card-btn"
+                    disabled={disabled}
+                    onClick={() =>
+                      void runAction(card.id, () =>
+                        api.answerInput(card.inputId, { answers: { [firstQuestion.id]: [opt.value] } }),
+                      )
+                    }
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+                {singleQuestion && firstQuestion.freeText && (
+                  <form
+                    className="steward-card-inline-reply"
+                    onSubmit={(ev) => {
+                      ev.preventDefault();
+                      const val = (freeTextMap[draftKey] ?? '').trim();
+                      if (!val) return;
+                      void runAction(card.id, async () => {
+                        await api.answerInput(card.inputId, { answers: { [firstQuestion.id]: [val] } });
+                        setFreeTextMap((prev) => ({ ...prev, [draftKey]: '' }));
+                      });
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={freeTextMap[draftKey] ?? ''}
+                      onChange={(ev) => setFreeTextMap((prev) => ({ ...prev, [draftKey]: ev.target.value }))}
+                      placeholder={t('loopx.stewardAskInput')}
+                      disabled={disabled}
+                    />
+                    <button type="submit" className="steward-card-btn is-primary" disabled={disabled}>
+                      {t('loopx.stewardCard.approve')}
+                    </button>
+                  </form>
+                )}
+                {onOpenThread && (
+                  <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.threadId)}>
+                    {t('loopx.stewardCard.openSession')}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        }
+
+        if (card.kind === 'concern_report') {
+          return (
+            <section key={card.id} className="steward-card is-receipt" data-card-kind="concern_report">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-ok">{t('loopx.stewardCard.concernReceipt')}</span>
+              </div>
+              <div className="steward-card-title">{card.title}</div>
+              <p className="steward-card-body">{card.reportText}</p>
+              {card.reportEvidence && <p className="steward-card-meta">{card.reportEvidence}</p>}
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                <button
+                  type="button"
+                  className="steward-card-btn is-primary"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardAckConcern(card.concernId))}
+                >
+                  {t('loopx.stewardCard.ack')}
+                </button>
+                {card.targetThreadId && onOpenThread && (
+                  <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.targetThreadId!)}>
+                    {t('loopx.stewardCard.openSession')}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        }
+
+        if (card.kind === 'followup_due') {
+          return (
+            <section key={card.id} className="steward-card is-followup" data-card-kind="followup_due">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">{t('loopx.stewardCard.followupDue')}</span>
+              </div>
+              <div className="steward-card-title">{card.prompt}</div>
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                <button
+                  type="button"
+                  className="steward-card-btn is-primary"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardAckFollowup(card.followupId, card.dueAt))}
+                >
+                  {t('loopx.stewardCard.ack')}
+                </button>
+                <button
+                  type="button"
+                  className="steward-card-btn"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardCancelFollowup(card.followupId))}
+                >
+                  {t('loopx.stewardCard.cancel')}
+                </button>
+              </div>
+            </section>
+          );
+        }
+
+        if (card.kind === 'free_text_question') {
+          const draftKey = `ftq:${card.threadId}`;
+          return (
+            <section key={card.id} className="steward-card is-question" data-card-kind="free_text_question">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">{t('loopx.stewardCard.verifiedQuestion')}</span>
+                <span className="steward-card-source">{card.threadTitle}</span>
+              </div>
+              <div className="steward-card-title">{cleanCardDisplayText(card.question)}</div>
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                {card.options.map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className="steward-card-btn"
+                    disabled={disabled}
+                    onClick={() => void runAction(card.id, () => api.stewardAnswerFreeTextQuestion(card.threadId, opt))}
+                  >
+                    {cleanCardDisplayText(opt)}
+                  </button>
+                ))}
+                <form
+                  className="steward-card-inline-reply"
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    const val = (freeTextMap[draftKey] ?? '').trim();
+                    if (!val) return;
+                    void runAction(card.id, async () => {
+                      await api.stewardAnswerFreeTextQuestion(card.threadId, val);
+                      setFreeTextMap((prev) => ({ ...prev, [draftKey]: '' }));
+                    });
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={freeTextMap[draftKey] ?? ''}
+                    onChange={(ev) => setFreeTextMap((prev) => ({ ...prev, [draftKey]: ev.target.value }))}
+                    placeholder={t('loopx.stewardAskInput')}
+                    disabled={disabled}
+                  />
+                  <button type="submit" className="steward-card-btn is-primary" disabled={disabled}>
+                    {t('loopx.stewardCard.reply')}
+                  </button>
+                </form>
+                <button
+                  type="button"
+                  className="steward-card-btn"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardDismissFreeTextQuestion(card.threadId))}
+                >
+                  {t('loopx.stewardCard.dismiss')}
+                </button>
+                {onOpenThread && (
+                  <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.threadId)}>
+                    {t('loopx.stewardCard.openSession')}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        }
+
+        if (card.kind === 'supervision_alert') {
+          return (
+            <section key={card.id} className="steward-card is-plan" data-card-kind="supervision_alert">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">
+                  {card.alertKind === 'no_progress'
+                    ? t('loopx.stewardCard.noProgress')
+                    : t('loopx.stewardCard.supervisionAlert')}
+                </span>
+                <span className="steward-card-source">{card.threadTitle}</span>
+              </div>
+              <div className="steward-card-title">{cleanCardDisplayText(card.summary)}</div>
+              {card.detail && <p className="steward-card-meta">{cleanCardDisplayText(card.detail)}</p>}
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                {card.alertKind === 'no_progress' && (
+                  <button
+                    type="button"
+                    className="steward-card-btn is-primary"
+                    disabled={disabled}
+                    onClick={() =>
+                      void runAction(card.id, async () => {
+                        await api.stewardInterruptAgent(card.threadId);
+                        await api.stewardDismissAlert(card.threadId);
+                      })
+                    }
+                  >
+                    {t('loopx.stewardCard.stop')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="steward-card-btn"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardDismissAlert(card.threadId))}
+                >
+                  {t('loopx.stewardCard.dismiss')}
+                </button>
+                {onOpenThread && (
+                  <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.threadId)}>
+                    {t('loopx.stewardCard.openSession')}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        }
+
+        return (
+          <section key={card.id} className="steward-card is-plan" data-card-kind="review_escalated">
+            <div className="steward-card-head">
+              <span className="steward-card-badge is-warn">{t('loopx.stewardCard.reviewEscalated')}</span>
+              <span className="steward-card-chip">
+                {card.reworkCount}/{card.maxReworkRounds}
+              </span>
+            </div>
+            <div className="steward-card-title">{cleanCardDisplayText(card.title)}</div>
+            <p className="steward-card-body">{cleanCardDisplayText(card.summary)}</p>
+            {card.findings.length > 0 && (
+              <ul className="steward-card-list">
+                {card.findings.map((f, idx) => (
+                  <li key={`${card.taskId}-f-${idx}`}>
+                    <strong>{f.criterion}</strong> — {f.detail}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {err && <p className="steward-card-err" role="alert">{err}</p>}
+            <div className="steward-card-actions">
+              <button
+                type="button"
+                className="steward-card-btn is-primary"
+                disabled={disabled}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'accept' }))}
+              >
+                {t('loopx.stewardCard.acceptReview')}
+              </button>
+              <button
+                type="button"
+                className="steward-card-btn"
+                disabled={disabled}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'rework' }))}
+              >
+                {t('loopx.stewardCard.reworkAgain')}
+              </button>
+              {card.threadId && onOpenThread && (
+                <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.threadId!)}>
+                  {t('loopx.stewardCard.openSession')}
+                </button>
+              )}
+            </div>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+type DockTab = 'needs_you' | 'in_progress' | 'reviewing' | 'concerns' | 'monitors' | 'ledger' | null;
+type DockTierFilter = 'all' | StewardGovernanceTier;
+
+function formatMonitorDueLabel(iso: string | null | undefined): string {
+  if (!iso || !Number.isFinite(Date.parse(iso))) return t('loopx.monitors.unscheduled');
+  if (Date.parse(iso) <= Date.now()) return `${t('loopx.monitors.dueNow')} · ${formatDateTime(iso)}`;
+  return formatDateTime(iso);
+}
+
+function ledgerItemTier(item: StewardLedgerItem): StewardGovernanceTier {
+  if (item.governanceTier) return item.governanceTier;
+  if (item.kind === 'core_goal' || item.goalId || item.promotedGoalId || item.linkedGoalId) return 'goal';
+  if (item.task || item.taskId) return 'supervised';
+  return 'observed';
+}
+
+function tierBadgeLabel(tier: StewardGovernanceTier): string {
+  switch (tier) {
+    case 'goal':
+      return t('loopx.ledger.tier.goal');
+    case 'supervised':
+      return t('loopx.ledger.tier.supervised');
+    case 'observed':
+      return t('loopx.ledger.tier.observed');
+  }
+}
+
+export function StewardStatusDock({
+  waitingGoals,
+  surface,
+  ledger,
+  api,
+  token,
+  stewardGoalId,
+  stewardMonitorCount,
+  onChanged,
+  onOpenGoal,
+  onOpenThread,
+  onPeekSession,
+  onOpenGoalsOverview,
+}: {
+  waitingGoals: StewardWaitingGoalItem[];
+  surface: StewardSurfaceSnapshot | null;
+  ledger?: StewardLedgerSnapshot | null;
+  api?: Api;
+  token?: string;
+  stewardGoalId?: string | null;
+  stewardMonitorCount?: number;
+  onChanged: () => void;
+  onOpenGoal?: (goalId: string) => void;
+  onOpenThread?: (threadId: string) => void;
+  onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
+  onOpenGoalsOverview?: () => void;
+}) {
+  const [openTab, setOpenTab] = useState<DockTab>(null);
+  const [dockTier, setDockTier] = useState<DockTierFilter>('all');
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [trayError, setTrayError] = useState<Record<string, string>>({});
+  const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
+  const [monitorsError, setMonitorsError] = useState<string | null>(null);
+  const [monitorsRev, setMonitorsRev] = useState(0);
+  const [triggeredMonitors, setTriggeredMonitors] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    setMonitorState((prev) => (prev && prev.goalId === stewardGoalId ? prev : null));
+    setMonitorsError(null);
+    setTriggeredMonitors({});
+    setTrayError({});
+  }, [token, stewardGoalId]);
+  useEffect(() => {
+    if (!stewardGoalId) {
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    const targetGoalId = stewardGoalId;
+    void fetchGoalTasks(token, targetGoalId, controller.signal).then(
+      (data) => {
+        if (!active) return;
+        setMonitorState({ goalId: targetGoalId, items: monitorTasks(data) });
+        setMonitorsError(null);
+      },
+      (err) => {
+        if (!active || controller.signal.aborted) return;
+        setMonitorState((prev) => (prev && prev.goalId === targetGoalId ? prev : { goalId: targetGoalId, items: [] }));
+        setMonitorsError(err instanceof Error ? err.message : String(err));
+      },
+    );
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token, stewardGoalId, monitorsRev]);
+  const loadedMonitors = monitorState && monitorState.goalId === stewardGoalId ? monitorState.items : null;
+  const loadedMonitorGoalId = monitorState && monitorState.goalId === stewardGoalId ? monitorState.goalId : null;
+  const monitorCount = loadedMonitors !== null ? loadedMonitors.length : (stewardMonitorCount ?? 0);
+  const showMonitorsPill = Boolean(stewardGoalId && (monitorCount > 0 || monitorsError || openTab === 'monitors'));
+  const needsYouCount = waitingGoals.length + (surface?.counts.needsYou ?? 0);
+  const inProgressItems = surface?.inProgress ?? [];
+  const reviewingItems = surface?.stewardReviewing ?? [];
+  const concernCount = (surface?.counts.openConcerns ?? 0) + (surface?.followups.length ?? 0);
+  const ledgerItems = ledger && ledger.ledgerCapture !== false ? ledger.items : [];
+  const filteredLedgerItems =
+    dockTier === 'all' ? ledgerItems : ledgerItems.filter((item) => ledgerItemTier(item) === dockTier);
+  const globalSupervisionOn = surface?.supervisionEnabled === true;
+
+  const runTrayAction = async (itemId: string, fn: () => Promise<unknown>) => {
+    setBusyKey(itemId);
+    setTrayError((prev) => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    try {
+      await fn();
+      onChanged();
+    } catch (err) {
+      setTrayError((prev) => ({
+        ...prev,
+        [itemId]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setBusyKey((cur) => (cur === itemId ? null : cur));
+    }
+  };
+
+  const renderTaskSupervisionControls = (item: StewardSurfaceSnapshot['inProgress'][number]) => {
+    if (!item.taskId || !api) return null;
+    const grant = item.supervisionGrant ?? null;
+    const activeGrant = grant && grant.revokedAt === null ? grant : null;
+    const isBusy = busyKey === item.id;
+    const err = trayError[item.id];
+    const scopeText = activeGrant
+      ? t('loopx.stewardSupervision.granted', activeGrant.actions.join(', '), activeGrant.scopeCwd)
+      : grant?.revokedAt
+        ? t('loopx.stewardSupervision.revoked', item.cwd)
+        : t('loopx.stewardSupervision.notGranted', item.cwd);
+    return (
+      <div className="steward-tray-supervision" data-task-supervision={item.taskId}>
+        <span className="steward-tray-sub">
+          {scopeText}
+          {!globalSupervisionOn ? ` · ${t('loopx.stewardSupervision.globalOff')}` : ''}
+        </span>
+        {activeGrant && api.stewardRevokeTaskSupervision && (
+          <button
+            type="button"
+            className="steward-tray-stop"
+            data-supervision-action="revoke"
+            disabled={isBusy}
+            onClick={() => void runTrayAction(item.id, () => api.stewardRevokeTaskSupervision(item.taskId!))}
+          >
+            {t('loopx.stewardSupervision.revoke')}
+          </button>
+        )}
+        {!activeGrant && api.stewardGrantTaskSupervision && (
+          <button
+            type="button"
+            className="steward-tray-stop"
+            data-supervision-action="grant"
+            disabled={isBusy}
+            onClick={() =>
+              void runTrayAction(item.id, () =>
+                api.stewardGrantTaskSupervision(item.taskId!, {
+                  actions: ['retry', 'review', 'rework'],
+                  scopeCwd: item.cwd,
+                }),
+              )
+            }
+          >
+            {t('loopx.stewardSupervision.grant')}
+          </button>
+        )}
+        {err && <p className="steward-card-err" role="alert">{err}</p>}
+      </div>
+    );
+  };
+
+  if (
+    needsYouCount === 0 &&
+    inProgressItems.length === 0 &&
+    reviewingItems.length === 0 &&
+    concernCount === 0 &&
+    ledgerItems.length === 0 &&
+    !showMonitorsPill
+  ) {
+    return null;
+  }
+
+  const toggle = (tab: Exclude<DockTab, null>) => {
+    setOpenTab((cur) => (cur === tab ? null : tab));
+  };
+
+  return (
+    <div className="steward-asks" aria-label={t('loopx.needsYou')}>
+      {openTab === 'needs_you' && needsYouCount > 0 && (
+        <section className="steward-tray">
+          <ul className="steward-tray-list">
+            {waitingGoals.slice(0, 5).map((item) => (
+              <li key={item.goalId} className="steward-tray-item">
+                <button
+                  type="button"
+                  className="steward-tray-row"
+                  onClick={() => {
+                    setOpenTab(null);
+                    if (item.threadId && onOpenThread) onOpenThread(item.threadId);
+                    else onOpenGoal?.(item.goalId);
+                  }}
+                >
+                  <span className="steward-tray-title">{item.title}</span>
+                  {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
+                </button>
+              </li>
+            ))}
+            {(surface?.inlineCards ?? []).length > 0 && (
+              <li className="steward-tray-item steward-tray-cards-item" data-tray-cards="needs_you">
+                <StewardInlineCards
+                  cards={surface?.inlineCards ?? []}
+                  api={api}
+                  token={token}
+                  compact
+                  onChanged={onChanged}
+                  onOpenGoal={(goalId) => {
+                    setOpenTab(null);
+                    onOpenGoal?.(goalId);
+                  }}
+                  onOpenThread={(threadId) => {
+                    setOpenTab(null);
+                    onOpenThread?.(threadId);
+                  }}
+                />
+              </li>
+            )}
+            {waitingGoals.length > 5 && onOpenGoalsOverview && (
+              <li className="steward-tray-item">
+                <button type="button" className="steward-tray-more" onClick={() => { setOpenTab(null); onOpenGoalsOverview(); }}>
+                  <span>{t('overview.viewAll')}</span>
+                  <IconChevronRight size={12} />
+                </button>
+              </li>
+            )}
+          </ul>
+        </section>
+      )}
+
+      {openTab === 'in_progress' && inProgressItems.length > 0 && (
+        <section className="steward-tray">
+          <ul className="steward-tray-list">
+            {inProgressItems.map((item) => (
+              <li key={item.id} className="steward-tray-item steward-tray-with-action">
+                <button
+                  type="button"
+                  className="steward-tray-row"
+                  onClick={() => {
+                    setOpenTab(null);
+                    if (item.threadId) onOpenThread?.(item.threadId);
+                  }}
+                >
+                  <span className="steward-tray-title">{item.title}</span>
+                  {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
+                </button>
+                {renderTaskSupervisionControls(item)}
+                {item.threadId && api?.stewardInterruptAgent && (
+                  <button
+                    type="button"
+                    className="steward-tray-stop"
+                    disabled={busyKey === item.id}
+                    onClick={() => void runTrayAction(item.id, () => api.stewardInterruptAgent(item.threadId!))}
+                  >
+                    {t('loopx.stewardCard.stop')}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {openTab === 'reviewing' && reviewingItems.length > 0 && (
+        <section className="steward-tray">
+          <ul className="steward-tray-list">
+            {reviewingItems.map((item) => (
+              <li key={item.id} className="steward-tray-item steward-tray-with-action">
+                <button
+                  type="button"
+                  className="steward-tray-row"
+                  onClick={() => {
+                    setOpenTab(null);
+                    if (item.threadId) onOpenThread?.(item.threadId);
+                  }}
+                >
+                  <span className="steward-tray-title">{item.title}</span>
+                  {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
+                </button>
+                {renderTaskSupervisionControls(item)}
+                {item.taskId && api?.stewardReviewTask && (
+                  <button
+                    type="button"
+                    className="steward-tray-stop"
+                    disabled={busyKey === item.id}
+                    onClick={() => void runTrayAction(item.id, () => api.stewardReviewTask(item.taskId!))}
+                  >
+                    {t('loopx.stewardCard.reviewNow')}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {openTab === 'concerns' && concernCount > 0 && (
+        <section className="steward-tray">
+          <ul className="steward-tray-list">
+            {(surface?.concerns ?? []).map((c) => (
+              <li key={c.id} className="steward-tray-item steward-tray-with-action">
+                <div className="steward-tray-row is-static">
+                  <span className="steward-tray-title">{c.title}</span>
+                  <span className="steward-tray-sub">{c.reportText || c.conditionSummary}</span>
+                </div>
+                {api?.stewardCancelConcern && c.status === 'open' && (
+                  <button
+                    type="button"
+                    className="steward-tray-stop"
+                    onClick={() => void api.stewardCancelConcern(c.id).then(onChanged)}
+                  >
+                    {t('loopx.stewardCard.cancel')}
+                  </button>
+                )}
+              </li>
+            ))}
+            {(surface?.followups ?? []).map((f) => (
+              <li key={f.id} className="steward-tray-item steward-tray-with-action">
+                <div className="steward-tray-row is-static">
+                  <span className="steward-tray-title">{f.prompt}</span>
+                  <span className="steward-tray-sub">{f.status === 'due' ? t('loopx.stewardCard.followupDue') : f.dueAt}</span>
+                </div>
+                {api?.stewardCancelFollowup && (
+                  <button
+                    type="button"
+                    className="steward-tray-stop"
+                    onClick={() => void api.stewardCancelFollowup(f.id).then(onChanged)}
+                  >
+                    {t('loopx.stewardCard.cancel')}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {openTab === 'monitors' && stewardGoalId && (
+        <section className="steward-tray" data-dock-tray="monitors">
+          {monitorsError && <p className="steward-card-err" role="alert">{monitorsError}</p>}
+          {loadedMonitors === null || !loadedMonitorGoalId ? (
+            <p className="steward-tray-sub" role="status">{t('common.loading')}</p>
+          ) : loadedMonitors.length === 0 ? (
+            <p className="steward-tray-sub">{t('loopx.monitors.empty')}</p>
+          ) : (
+            <ul className="steward-tray-list">
+              {loadedMonitors.map((task) => {
+                const actionKey = `monitor:${loadedMonitorGoalId}:${task.id}`;
+                const isBusy = busyKey === actionKey;
+                const err = trayError[actionKey];
+                const triggered = triggeredMonitors[task.id] === true;
+                const rowGoalId = loadedMonitorGoalId;
+                return (
+                  <li key={`${rowGoalId}:${task.id}`} className="steward-tray-item steward-tray-with-action" data-steward-monitor={task.id}>
+                    <div className="steward-tray-row is-static">
+                      <span className="steward-tray-title" title={task.text}>{task.text}</span>
+                      <span className="steward-tray-sub">
+                        {task.cadence ? `${task.cadence} · ` : ''}
+                        {formatMonitorDueLabel(task.nextDueAt)}
+                        {triggered ? ` · ${t('loopx.stewardMonitors.triggered')}` : ''}
+                      </span>
+                      {err && <p className="steward-card-err" role="alert">{err}</p>}
+                    </div>
+                    <button
+                      type="button"
+                      className="steward-tray-stop"
+                      data-monitor-run-now={task.id}
+                      disabled={isBusy || rowGoalId !== stewardGoalId}
+                      aria-busy={isBusy}
+                      onClick={() => {
+                        if (rowGoalId !== stewardGoalId) return;
+                        void runTrayAction(actionKey, async () => {
+                          const res = await executeTodoMutationOneClick(token, {
+                            goalId: rowGoalId,
+                            todoId: task.id,
+                            role: task.role,
+                            taskClass: task.taskClass,
+                            kind: 'run_now',
+                            summary: `${t('loopx.monitors.runNow')}: ${task.text}`,
+                            ...(task.owner ? { agentId: task.owner } : {}),
+                          });
+                          if (res.error || res.status === 'failed' || res.status === 'gated') {
+                            throw new Error(res.error ?? t('loopx.coreAction.gatedNotice'));
+                          }
+                          setTriggeredMonitors((prev) => ({ ...prev, [task.id]: true }));
+                          setMonitorsRev((v) => v + 1);
+                        });
+                      }}
+                    >
+                      {t('loopx.monitors.runNow')}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {onOpenGoal && (
+            <div className="steward-tray-item">
+              <button
+                type="button"
+                className="steward-tray-more"
+                onClick={() => {
+                  setOpenTab(null);
+                  onOpenGoal(stewardGoalId);
+                }}
+              >
+                <span>{t('loopx.stewardMonitors.openGoal')}</span>
+                <IconChevronRight size={12} />
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      {openTab === 'ledger' && ledgerItems.length > 0 && (
+        <section className="steward-tray" data-dock-tray="ledger">
+          <div className="steward-tier-filters is-compact" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
+            {(['all', 'goal', 'supervised', 'observed'] as const).map((tier) => (
+              <button
+                key={tier}
+                type="button"
+                className={`steward-tier-filter${dockTier === tier ? ' is-active' : ''}`}
+                data-dock-tier-filter={tier}
+                aria-pressed={dockTier === tier}
+                onClick={() => setDockTier(tier)}
+              >
+                {t(`loopx.ledger.filter.${tier}` as const)}
+              </button>
+            ))}
+          </div>
+          <ul className="steward-tray-list">
+            {filteredLedgerItems.slice(0, 8).map((item) => {
+              const tier = ledgerItemTier(item);
+              const target = item.jumpTarget;
+              return (
+                <li key={item.id} className="steward-tray-item">
+                  {target ? (
+                    <button
+                      type="button"
+                      className="steward-tray-row"
+                      onClick={() => {
+                        setOpenTab(null);
+                        if (target.kind === 'goal') {
+                          if (target.threadId && onOpenThread) onOpenThread(target.threadId);
+                          else onOpenGoal?.(target.goalId);
+                        } else if (onPeekSession) {
+                          onPeekSession(target, item.title);
+                        } else if (target.kind === 'thread') {
+                          onOpenThread?.(target.threadId);
+                        }
+                      }}
+                    >
+                      <span className="steward-tray-title">
+                        {item.title}
+                      </span>
+                      <span className="steward-tray-sub">
+                        {tierBadgeLabel(tier)}
+                        {item.summary ? ` · ${item.summary}` : ''}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="steward-tray-row is-static" data-jump-target="none">
+                      <span className="steward-tray-title">
+                        {item.title}
+                      </span>
+                      <span className="steward-tray-sub">
+                        {tierBadgeLabel(tier)}
+                        {item.summary ? ` · ${item.summary}` : ''}
+                      </span>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      <div className="steward-ask-orb-row">
+        {needsYouCount > 0 && (
+          <button type="button" className="steward-ask-orb" data-dock-pill="needs_you" aria-expanded={openTab === 'needs_you'} onClick={() => toggle('needs_you')}>
+            <span className="steward-ask-dot" aria-hidden="true" />
+            <span>{t('loopx.needsYouCount', needsYouCount)}</span>
+            <IconChevron size={13} open={openTab === 'needs_you'} />
+          </button>
+        )}
+        {inProgressItems.length > 0 && (
+          <button type="button" className="steward-ask-orb is-working" data-dock-pill="in_progress" aria-expanded={openTab === 'in_progress'} onClick={() => toggle('in_progress')}>
+            <span className="steward-dock-dot is-working" aria-hidden="true" />
+            <span>{t('loopx.stewardDock.inProgress', inProgressItems.length)}</span>
+            <IconChevron size={13} open={openTab === 'in_progress'} />
+          </button>
+        )}
+        {reviewingItems.length > 0 && (
+          <button type="button" className="steward-ask-orb is-neutral" data-dock-pill="reviewing" aria-expanded={openTab === 'reviewing'} onClick={() => toggle('reviewing')}>
+            <span className="steward-dock-dot is-neutral" aria-hidden="true" />
+            <span>{t('loopx.stewardDock.reviewing', reviewingItems.length)}</span>
+            <IconChevron size={13} open={openTab === 'reviewing'} />
+          </button>
+        )}
+        {concernCount > 0 && (
+          <button type="button" className="steward-ask-orb is-neutral" data-dock-pill="concerns" aria-expanded={openTab === 'concerns'} onClick={() => toggle('concerns')}>
+            <span>{t('loopx.stewardDock.concerns', concernCount)}</span>
+            <IconChevron size={13} open={openTab === 'concerns'} />
+          </button>
+        )}
+        {showMonitorsPill && (
+          <button type="button" className="steward-ask-orb is-neutral" data-dock-pill="monitors" aria-expanded={openTab === 'monitors'} onClick={() => toggle('monitors')}>
+            <span>{t('loopx.stewardDock.monitors', monitorCount)}</span>
+            <IconChevron size={13} open={openTab === 'monitors'} />
+          </button>
+        )}
+        {ledgerItems.length > 0 && (
+          <button type="button" className="steward-ask-orb is-neutral" data-dock-pill="ledger" aria-expanded={openTab === 'ledger'} onClick={() => toggle('ledger')}>
+            <span>{t('loopx.ledger.dockTitle', ledgerItems.length)}</span>
+            <IconChevron size={13} open={openTab === 'ledger'} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

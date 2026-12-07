@@ -680,14 +680,10 @@ def test_exact_replan_successor_uses_authoritative_todo_source() -> None:
     due = {"obligation_id": obligation_id, "triggers": [{"kind": "periodic_review_due"}]}
     assert replan_successor_transition_ack(
         None, agent_id="current-agent", replan_obligation=due,
-        agent_todo_items=[successor], stride_strategy="evidence_conditioned_v1",
+        agent_todo_items=[successor],
     ) is None
     assert not autonomous_replan_ack_satisfies_obligation(
         ack, replan_obligation=due, acceptance_gaps=None,
-        stride_strategy="evidence_conditioned_v1",
-    )
-    assert autonomous_replan_ack_satisfies_obligation(
-        ack, replan_obligation=due, acceptance_gaps=None, stride_strategy="off",
     )
 
 
@@ -924,20 +920,24 @@ def _vision_gap_with_generated_at(generated_at: str) -> list[dict[str, object]]:
     ]
 
 
+def _empty_agent_frontier():
+    return {
+        "open_count": 0,
+        "claimed_advancement_open_count": 0,
+        "current_agent_claimed_advancement_count": 0,
+        "unclaimed_priority_open_items": [],
+        "executable_backlog_items": [],
+        "claim_scope": {"other_agent_claimed_items": []},
+    }
+
+
 def test_fresh_replan_ack_settles_repeat_vision_gap_on_empty_frontier() -> None:
     gap_time = "2026-08-13T08:00:00+08:00"
     ack_time = "2026-08-13T09:00:00+08:00"
 
     obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary={"open_count": 1},
-        agent_todo_summary={
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        agent_todo_summary=_empty_agent_frontier(),
         work_lane_contract={"lane": "advancement_task", "must_attempt_work": True},
         agent_id="current-agent",
         existing_replan_obligation=None,
@@ -954,14 +954,7 @@ def test_stale_ack_does_not_settle_newer_vision_gap() -> None:
 
     obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary={"open_count": 0},
-        agent_todo_summary={
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        agent_todo_summary=_empty_agent_frontier(),
         work_lane_contract={"lane": "advancement_task", "must_attempt_work": True},
         agent_id="current-agent",
         existing_replan_obligation=None,
@@ -977,14 +970,7 @@ def test_rearmed_vision_obligation_rotates_acked_generation_identity() -> None:
 
     summaries = {
         "user_todo_summary": {"open_count": 0},
-        "agent_todo_summary": {
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        "agent_todo_summary": _empty_agent_frontier(),
         "work_lane_contract": {
             "lane": "advancement_task",
             "must_attempt_work": True,
@@ -1055,14 +1041,7 @@ def test_open_user_action_owns_empty_frontier_without_obligation() -> None:
             "open_count": 1,
             "gate_open_items": [],
         },
-        agent_todo_summary={
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        agent_todo_summary=_empty_agent_frontier(),
         work_lane_contract={"lane": "advancement_task", "must_attempt_work": True},
         agent_id="current-agent",
         existing_replan_obligation=None,
@@ -1077,14 +1056,7 @@ def test_old_vision_ack_does_not_cover_later_gap(delta_kind: str) -> None:
 
     obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary={"open_count": 0},
-        agent_todo_summary={
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        agent_todo_summary=_empty_agent_frontier(),
         work_lane_contract={"lane": "advancement_task", "must_attempt_work": True},
         agent_id="current-agent",
         existing_replan_obligation=None,
@@ -1095,11 +1067,16 @@ def test_old_vision_ack_does_not_cover_later_gap(delta_kind: str) -> None:
     assert obligation is not None, "later evidence must rearm even after a vision-patch ACK"
 
 
-def test_vision_ack_and_gap_from_same_durable_run_do_not_rearm() -> None:
+def test_same_run_ack_covers_ordinary_vision_evidence_but_not_stage_succession() -> None:
     from loopx.control_plane.goals.goal_frontier import _vision_gap_acknowledged
 
     timestamp = "2026-08-13T09:00:00+08:00"
-    assert _vision_gap_acknowledged(_vision_gap_with_generated_at(timestamp), _ack(timestamp))
+    successor, = _vision_gap_with_generated_at(timestamp)
+    ordinary = {**successor, "kind": "vision_acceptance_gap"}
+    ack = _ack(timestamp)
+    assert _vision_gap_acknowledged([ordinary], ack)
+    assert not _vision_gap_acknowledged([successor], ack)
+    assert not _vision_gap_acknowledged([ordinary, successor], ack)
 
 
 def test_lifecycle_review_identity_binds_todo_and_original_completion_not_display_text() -> None:

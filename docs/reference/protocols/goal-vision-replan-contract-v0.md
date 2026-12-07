@@ -546,62 +546,36 @@ fresh-path 决定仍受既有结构校验约束。这些是机器执行的字段
 重规划。关闭 Stride 时观察到的读取／结算改善不能归为 Stride 收益。权限、调度器与
 自动路线执行权不变；投递与隔离验证不证明实际决策采用、有用成果或可比完整成本。
 
-### Configure and roll back the stride strategy
+### Configure review cadence
 
 Use the existing **Goal review and stride** capability editor, selecting device
-defaults or an explicit Goal target. Preview, confirm and read back the effective
-configuration/source. A Goal can select only the strategy and keep inheriting
-the live device review interval (six settled work Turns by default). An explicit
-Goal review unit/count still pins that interval; an older cadence-only override
-without a strategy remains `off`, even when the device strategy is enabled.
-Clearing the interval alone retains the Goal strategy, while clearing both
-restores device defaults. There is no separate stride timer. Switching between
-JSON and the form preserves that choice: omitted interval fields keep inheritance,
-while explicit fields remain pinned even when they equal the current device value.
-A strategy-only Goal capability JSON object clears an existing interval override.
-The CLI's single-field strategy option retains a stored interval; use its explicit
-cadence-clear options to restore inheritance.
+defaults or an explicit Goal target to configure the review cadence (six settled
+work Turns by default). Evidence-conditioned stride (`evidence_conditioned_v1`)
+is unconditionally enabled as the live strategy; there is no live on/off toggle
+and no separate stride timer. An explicit Goal review unit/count still pins that
+interval, and clearing the cadence restores live device defaults via the editor
+or `--clear-execution-replan-after-turns --clear-execution-replan-after-todos --execute`.
+The runtime reads older Goal and device configuration. Device v2 saves retain
+`stride_strategy` for earlier runtimes to read after rollback. The current
+policy applies when resuming an unfinished review after upgrade. Its writeback
+needs a current stride decision when the review requires one.
+Activation cannot authorize experiments, spend
+quota, clone a checkpoint, relax acceptance or rewrite a frozen experiment.
 
-![Versioned stride strategy in the existing capability editor](assets/stride-strategy-editor.png)
-
-Isolated packaged editor with the real revision-checked configuration handler;
-workspace discovery is synthetic. This demonstrates configuration readback, not
-installed-App adoption or research utility.
-
-CLI preview/apply and readback (replace `GOAL`):
-
-```sh
-loopx configure-goal --goal-id GOAL --execution-stride-strategy evidence_conditioned_v1
-loopx configure-goal --goal-id GOAL --execution-stride-strategy evidence_conditioned_v1 --execute
-loopx --format json configure-goal --goal-id GOAL
-loopx configure-goal --goal-id GOAL --execution-stride-strategy off --execute
-```
-
-Turning the strategy off retains the review interval and ordinary review. To
-restore device defaults for the entire review configuration, clear the cadence
-and strategy through the editor or `--clear-execution-replan-after-turns
---clear-execution-replan-after-todos --clear-execution-stride-strategy --execute`.
-Historical evidence remains readable after disabling. Activation cannot authorize
-experiments, spend quota, clone a checkpoint, relax acceptance or rewrite a
-frozen experiment. Configuration is versioned; preregister the selected version
-and captured input scope for comparisons.
-
-在既有「Goal 复盘与步幅」能力中心中选择设备默认值或明确的 Goal，预览、确认并
-回读生效来源。Goal 可仅选择策略，继续沿用设备的实时复盘周期（默认每 6 个已结算
-工作 Turn）；显式设置 Goal 计数依据和数量仍会固定该周期。旧的仅含周期覆盖没有
-策略时仍为 off。单独清除周期会保留 Goal 策略；两者都清除才恢复设备默认值。
-步幅策略没有第二个独立计时器。JSON 与表单切换保留原选择：省略周期字段继续
-继承，显式字段即使等于当前设备值也保持固定。Goal 能力 JSON 仅含策略时清除
-已有周期覆盖；CLI 单字段策略选项仍保留已存周期，要恢复继承须显式使用周期
-清除选项。关闭策略保留复盘周期。
-历史引用仍可读取。启用不会授权实验、消耗配额、复制 checkpoint、放宽验收或
-改写冻结实验；比较时预先记录策略版本与输入覆盖范围。
+在既有「Goal 复盘与步幅」能力中心中选择设备默认值或明确的 Goal 来配置复盘周期
+（默认每 6 个已结算工作 Turn）。基于证据的步幅策略（`evidence_conditioned_v1`）
+现为无条件生效的在线策略，不再提供在线开关，也没有第二个独立计时器。显式设置 Goal
+计数依据和数量仍会固定该周期，可通过编辑器或 `--clear-execution-replan-after-turns
+--clear-execution-replan-after-todos --execute` 恢复设备默认值。旧配置文件中残留的
+`stride_strategy` 字段仍可读取。设备 v2 文件保存时保留该字段，供回退后的旧运行时
+读取。升级后续做未完成的复盘时，按当前策略写回，需要步幅决策的复盘须提供该决策。
+策略不会授权实验、消耗配额、复制 checkpoint、放宽验收或改写冻结实验。
 
 ### Structured stride control
 
-One opt-in strategy is selectable: `off | evidence_conditioned_v1`. The existing
-activation token remains stable; the initial implementation now replaces its
-fixed evidence-label mapping with **three independently justified coordinates**.
+The sole live strategy is `evidence_conditioned_v1` (historical `"off"` records
+remain readable for read-only audit/replay). The initial implementation replaces
+its fixed evidence-label mapping with **three independently justified coordinates**.
 Pin the exact source revision when comparing runs. Frozen workers retain their
 installed source; historical fixed-vector declarations remain readable without
 being reinterpreted as new decisions.
@@ -657,6 +631,9 @@ not establish adoption or benefit; subsequent evidence must still qualify both.
 With a staged reader, read `decision_value_review` in the review stage before
 choosing work. The writeback stage carries the authoring and settlement
 contract. Both stages use the same captured decision.
+In the Complete Turn review, when every indexed acceptance gap has the same
+resolution hint, `outcome_requirements_index.shared_resolution_hint` applies to
+all its `acceptance_gaps` rows. The captured rows retain the original hints.
 
 当证据削弱当前路线时，现有 `route_distance` 指引要求先提出少量真正不同的解释或
 方法，再选择实验；可考虑表征、问题分解、搜索机制或信息来源。比较各自预测和
@@ -667,6 +644,9 @@ contract. Both stages use the same captured decision.
 
 使用分阶段读取时，在选择工作前读取 review 阶段的 `decision_value_review`。
 writeback 阶段提供编写和结算契约。两个阶段都读取同一次已捕获决定。
+Complete Turn 的 review 阶段中，如果索引里的每条验收缺口都带有相同处理指引，
+`outcome_requirements_index.shared_resolution_hint` 适用于其中每条 `acceptance_gaps`。
+原始捕获中的缺口仍保留各自的指引。
 
 When a prior accepted decision is delivered, `previous_review` references its
 exact `replan-decision-*` id and separately records:
@@ -803,6 +783,188 @@ not improved model decisions or net efficiency.
 当前关联、归属和页面版本，原全局 basis 与 `explore_review.revision` 不替换。
 任务缺失、关闭、改由他人认领或关联改变时旧页失效。未携带任务 ID 的全局页面保持
 原契约；任务范围只改变证据相关性，不授予准入或强制选题。
+
+### Todo meta-goal / Todo 内的元目标
+
+An admitted Stride review can attach `agent_vision.stride_decision.meta_goal`
+to one open Agent Todo it retains in `todo_delta`. If the Turn is bound to a
+Todo, use that Todo's exact ID. The optional object contains `todo_id`,
+`objective`, `resolution_criterion`, and `evidence_refs`. Start a question
+with empty references. The enclosing Stride `action` and `next_probe` express
+the chosen response and the first work slice.
+
+An open meta-goal follows the Todo across ordinary Turns in
+`work_context.stride_meta_goal`. In the next applicable Stride review, submit
+`todo_id` and the exact `previous_decision_ref` from `todo_meta_goals`. Readback
+recovers the recorded objective and criterion. A continuation with the original
+text remains readable and writable.
+
+The review shows at most six saved questions. If the bound Todo has an open
+question, the review includes its exact previous decision reference even when
+newer questions fill the other slots.
+
+When the continuation omits `evidence_refs`, it reuses up to three distinct
+citations from the same writeback's `path_delta` and `previous_review`, in that
+order. Each must resolve to settled work on the same Todo and Agent within the
+current Goal lifetime. A typed progress citation can resolve to the exact
+settlement reference for the same observation. Explicit `evidence_refs` select
+different evidence under the same scope checks. An action change while the
+question remains open and a textual resolution require settled work since the
+last decision. A measured resolution can also cite a current passing
+verification from earlier in the same question. Omitting the whole `meta_goal`
+preserves the last question. A resolution ends the question and a later review
+can start another on the same Todo.
+
+The preview and both citation forms use the same settlement readback for the
+exact work record. A pending writeback stays readable in history. It qualifies
+after the spend receipt is committed or the settlement owner confirms a typed
+no-spend closeout. The accepted writeback retains its exact qualified references.
+If the settlement source becomes unavailable, Todo detail still displays the
+saved question and decision and marks the evidence gap.
+
+In a bound review, a subsequent settled evidence row can include a
+`measurement_preview` from its verified writeback's Explore attachment.
+The preview groups candidate observations by their exact profile (metric, unit,
+direction, input revision, comparison scope and evaluator) and retains their
+evidence refs. Omitted profiles and separately recorded findings remain
+available through Explore and exact history reads. Apply the original criterion
+to the delivered observations before changing course. Yardstick remains
+optional and can explain a ranking disagreement.
+
+在已绑定的复盘中，后续已结算证据可以提供经结算核实的原写回所附带的
+`measurement_preview`。预览按指标、单位、方向、输入版本、工况和评估器的
+精确组合归组候选数值，保留各自的证据引用。省略的测量组合和单独记录的发现
+仍可通过 Explore 和精确历史引用读取。调整路线前按原验收条件核对数值。
+Yardstick 可选，用于提示排序分歧。
+
+A question with a quantitative acceptance criterion can declare
+`meta_goal.measurement_basis.authoritative` using the six dimensions above.
+A bound review delivers a Yardstick reversal alongside the question only when
+all six match and its target cites the opening decision's `question_ref` or
+the same explicitly declared `measurement_basis.acceptance_ref`. The opening
+reference survives intermediate reviews. An ordinary Turn on that Todo uses
+the same question and profile when selecting a Yardstick cue for its opening.
+Other cues remain available in Explore. When a question is open, the initial
+read prioritizes general Yardstick guidance only alongside a matching cue.
+When the comparison points to a candidate whose current settled verification
+passes the original threshold, the opening prioritizes the proof. The
+comparison and its general guidance remain available from the original capture.
+A native Host with a digest-bound context reader uses that same selection.
+The original capture supplies deferred guidance, larger optional authoring
+templates and cross-Todo queries via `guidance_ref`, `template_ref` and
+`work_yardstick_command_ref` when present.
+Use `detail_ref.context_read --select` with that pointer when needed.
+Enable Yardstick on the Goal when a proxy could change candidate selection.
+
+When Explore is available, the Stride writeback contract supplies the
+`meta_goal_measurement` fields for opening a measured question. The same form
+works with Yardstick off.
+
+For a question that requires a passing candidate, also declare
+`measurement_basis.verification` with the evaluator's `evaluation_ref` and
+inclusive numeric `threshold`. Cite the question or shared acceptance ref and
+the result in the settled Explore attachment's `evidence_refs`. Its execution
+observation binds the result to the candidate digest. Its measurement names that
+candidate, result, evaluator and original comparison conditions. Reviews and Todo
+details return the measured value and the executed method. Ordinary work receives
+the newest settled verification since the question opened in
+`work_context.stride_meta_goal.latest_verification`, including a failing retest.
+For a matching Yardstick comparison, ordinary work carries the compared
+candidate's own latest passing verification under `current_passing_verification`
+when it differs from the newest verification. Without a matching comparison, a
+failing newest verification is accompanied by the most recent candidate whose
+own latest verification passes. The evidence reference opens the candidate's
+exact settlement.
+The Todo detail shows the same result even after a review that carries the question
+forward without citing it. Its evidence reference opens the exact work record.
+This read works with Yardstick off. Within the six-row preview, the review
+keeps the newest applicable verification since the question opened and, when
+available, the most recent candidate verification that still meets the
+threshold. The remaining slots show settled work since the last decision.
+To resolve the question, cite a candidate's latest settled verification under
+the original criterion that meets the threshold. A later settled verification
+of that candidate under the same criterion supersedes its earlier result across
+reviews. When every candidate fails, keep the question open. A question about
+*whether* any candidate qualifies may use a textual criterion that allows a
+negative conclusion.
+
+有量化验收条件的问题可在 `meta_goal.measurement_basis.authoritative` 声明上述六项。
+已绑定复盘只在六项均吻合且 Yardstick 目标引用原问题的 `question_ref` 或双方明确声明的
+`measurement_basis.acceptance_ref` 时，把排序分歧与问题一并交付。中途复盘沿用首次
+提问的引用。这个 Todo 的普通执行轮也按同一问题和测量条件选取首读的 Yardstick 提示。
+其他提示仍可从 Explore 读取。有未决问题时，首读仅在存在匹配提示时优先交付通用指南。
+当比较指向的候选已有符合原阈值的当前已结算核验时，首读优先交付这份证据。
+候选比较和通用指南可从原捕获按需回读。
+宿主支持按摘要读取原捕获时，内联内容使用同一选取规则。延后的通用指南、较长的可选
+写回模板和跨 Todo 查询可按需回读。看到 `guidance_ref`、`template_ref` 或
+`work_yardstick_command_ref` 时，可把该指针传给
+`detail_ref.context_read --select`。代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
+
+Explore 可用时，Stride 写回契约通过 `meta_goal_measurement` 提供首次提出量化问题所需的字段。
+关闭 Yardstick 时也可采用这套字段。
+
+如果收口条件要求至少一个候选达标，再用 `measurement_basis.verification` 声明验证评估器的
+`evaluation_ref` 和含边界的数值 `threshold`。后续已结算 Explore 写回的 `evidence_refs`
+同时引用原问题或共享验收来源以及结果。执行记录把结果绑定到候选摘要，测量记录使用同一候选、
+结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。普通工作轮通过
+`work_context.stride_meta_goal.latest_verification` 收到本次提问以来最近一次已结算核验，
+包括失败的复测。当 Yardstick 对照匹配当前问题时，若对照候选的最新核验达标且不同于最近一条
+核验，普通执行会在 `current_passing_verification` 提供它。没有匹配对照且最近核验失败时，
+仍会提供达标候选中最近的一份核验。证据引用可回读候选的确切结算。中间复盘沿用问题但未再次
+引用核验时，Todo 详情仍显示同一结果，
+可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。六条预览中保留本次提问以来最近
+一次适用核验，以及仍然达标的候选中最近的一次核验。其余位置展示上次决定后的已结算工作。
+收口须引用某个候选在原验收条件下最近一次已结算的达标核验。该候选在同一验收条件下
+后来结算的复测可跨复盘替代旧结果。所有候选都未达标时，问题保持未决。若问题允许以
+“没有候选达标”作结，可使用文字验收条件。
+
+Keep new questions brief. Put actions and probes in their existing Stride
+fields and give each axis its own decision-relevant reason. Use a citation
+once when it serves both the Vision path and the meta-goal. The same
+1,800-character Vision budget counts the authored text and references.
+
+Read the latest question, action, probe and cited evidence in the App's Task
+Request details or with `loopx --format json todo list --goal-id <goal> --todo-id
+<todo>`. Detail reads
+open the decision journal when a source is recorded for the Todo in the current
+Goal lifetime. The exact CLI read also provides recent eligible source refs under
+`subsequent_evidence` for an open question. Use `loopx --format json history --goal-id <goal> --agent-id <agent>
+--evidence-ref <ref>` to resolve the exact decision and each cited source row.
+The references document which evidence the Agent cites for its choice.
+Execution, Goal acceptance and gain follow their existing evidence contracts.
+
+在已准入的 Stride 复盘中，Agent 可用 `agent_vision.stride_decision.meta_goal`
+为 `todo_delta` 中保留的一项开放 Todo 声明元目标。如果 Turn 已绑定 Todo，使用该 Todo 的
+精确 ID。首次写入 `todo_id`、`objective`、`resolution_criterion` 和空的 `evidence_refs`。
+外层的 `action` 和 `next_probe` 表达所选元决策动作及首个工作切片。
+
+普通工作 Turn 通过 `work_context.stride_meta_goal` 接续未决目标。后续复盘提交
+`todo_id` 和从 `todo_meta_goals` 取得的精确 `previous_decision_ref`。读取时沿用
+已记录的目标和判据。仍可读写带原文的续写。
+
+复盘最多展示六个已记录的问题。当前绑定的 Todo 若有未决问题，即使其余展示位已被更新的
+问题占用，复盘仍会提供该 Todo 的原决策精确引用。
+
+续写省略 `evidence_refs` 时，按顺序从本次写回的 `path_delta` 和 `previous_review`
+复用至多三条不同引用。证据须来自当前 Goal 生命周期内同一 Agent、同一 Todo 的已结算工作。
+类型化进展引用可解析为同一观测的精确结算引用。需要选择其他证据时，可显式填写
+`evidence_refs`，沿用相同范围校验。保持问题未决而改变动作，或按文字条件收口，须引用
+上次决定后的已结算工作。量化收口也可引用同一问题中较早且仍然达标的核验结果。省略整个
+`meta_goal` 会沿用上次问题。收口后可在后续复盘中为同一 Todo 提出新问题。
+
+预览、显式引用和简写引用共用同一条工作记录的结算回读。待结算写回仍可从历史查看。
+扣额回执提交或结算归属方确认类型化免扣额收尾后，才可作为后续证据引用。已接受的写回
+保留核验通过的精确引用。结算来源不可读时，Todo 详情仍显示已保存的问题和决定，并提示
+证据暂不可核验。
+
+简洁提出新问题。动作和探针沿用现有 Stride 字段，各轴说明各自影响决策的依据。
+一条引用可同时支持 Vision 路径和元目标，只填写一次。实际写入的文字和引用计入原有
+1,800 字符 Vision 预算。
+
+在 App 的任务要求详情或用 `todo list --todo-id` 回读元目标、动作、探针及证据。
+详情仅在当前 Goal 实例下的该 Todo 有记录来源时读取决策日志。
+用 `history --evidence-ref` 回读原决策和原证据。引用记录的是 Agent 作出选择所用的证据，
+实际执行、Goal 验收和收益沿用各自的证据契约。
 
 ### Source-bound comparison selection
 

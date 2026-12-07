@@ -13,7 +13,7 @@ from loopx.control_plane.turn_driver.codex_sessions import (
     _store_codex_cli_session,
     load_codex_cli_session,
 )
-from loopx.control_plane.turn_driver.dsh_operation_connection import (
+from loopx.hosts.dsh.operation_connection import (
     DshOperationConnection,
 )
 
@@ -67,10 +67,13 @@ def exchange(connection, row):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(10)
         client.connect(str(connection.path))
-        client.sendall(json.dumps(row).encode() + b"\n")
+        if row is not None:
+            client.sendall(json.dumps(row).encode() + b"\n")
         data = bytearray()
         while b"\n" not in data:
-            data.extend(client.recv(8192))
+            chunk = client.recv(8192)
+            assert chunk, "operation connection closed before sending a complete response"
+            data.extend(chunk)
         return json.loads(data)
 
 
@@ -247,7 +250,8 @@ def test_native_connection_rejects_forgery_replay_and_closed_turn(mutation):
             event(connection, "turn/end", {"turn": 1})
         if mutation == "replay":
             assert exchange(connection, row)["ok"]
-        result = exchange(connection, row)
+        # Peer credentials are checked before the server reads a frame.
+        result = exchange(connection, None if mutation == "peer" else row)
         assert result == {
             "ok": False,
             "error": "operation_native_binding_rejected",

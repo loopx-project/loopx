@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { legacyDashboardRelpath } from "./legacy-dashboard-paths.mjs";
+const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (path) => readFileSync(fileURLToPath(new URL(`../${path}`, import.meta.url)), "utf8");
 const home = read("apps/presentation/site/src/App.tsx");
 const styles = read("apps/presentation/site/src/styles.css");
@@ -11,5 +13,5 @@ for (const destination of ["docs/guides/personal-workspace-user-guide/", "benchm
 }
 assert.ok(styles.includes("prefers-reduced-motion"));
 assert.ok(styles.includes(":focus-visible"));
-assert.doesNotMatch(read("apps/presentation/dashboard/src/styles.css"), /\.frontstage-(?:showcase|ops)-/, "retired presentation styles must not ship");
+assert.doesNotMatch(read(`${legacyDashboardRelpath(root)}/src/styles.css`), /\.frontstage-(?:showcase|ops)-/, "retired presentation styles must not ship");
 console.log("public presentation design boundary: ok");

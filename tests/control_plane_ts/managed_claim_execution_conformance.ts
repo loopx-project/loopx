@@ -25,9 +25,10 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
     assert.equal((await store.commitAuthority({operation_id: "seed", expected_provider_revision: null,
       next_projection: projection, events: [], receipts: []})).status, "applied");
     const now = new Date("2026-09-13T10:00:00Z");
+    // The expiry and renewal scenarios below use a fixed 45-minute lease.
     const request = {goal_id: "goal-a", todo_id: "todo_managed", claimed_by: "agent-a", actor_agent_id: "agent-a",
       expected_role: "agent", registered_agents: ["agent-a", "agent-b"], operation_id: "claim-a",
-      manage_execution: true, dry_run: false, now};
+      manage_execution: true, ttl_seconds: 45 * 60, dry_run: false, now};
     const progress = {goal_id: request.goal_id, todo_id: request.todo_id, actor_agent_id: "agent-a",
       expected_role: "agent", registered_agents: request.registered_agents, operation_id: "progress-a",
       patch: {note: "Validated progress"}, clear_fields: [], dry_run: false, now,
@@ -46,8 +47,8 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
       clear_claim: false, validation_declaration: null, validation_receipt: null,
       completion_policy_request: null, dry_run: false, now: request.now};
   }
-  test(`${provider} managed execution: worktree observation uses canonical code scopes only for new execution`, async t => {
-    const {store, request} = await setup(t);
+  test(`${provider} managed execution: current claims require the original checkout`, async t => {
+    const {store, request, progress} = await setup(t);
     const before = await loaded(store);
     const todo = (before.head.todos as JsonObject[])[0]!;
     const repository = "git:github.com/example/project";
@@ -55,20 +56,39 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
       operation_id: "declare-code", expected_provider_revision: before.provider_revision, projection: before.head,
       mutations: [{kind: "todo_upsert", todo: {...todo, task_domain: "code", task_repository: repository}}]}))).status, "applied");
     const workspace = {host: "1".repeat(64), common_directory: "2".repeat(64), worktree: "3".repeat(64), repository};
-    const observed: string[][] = [];
-    const accepted = await claim(store, request, undefined, async scopes => {
-      observed.push([...scopes]); return workspace;
-    });
+    const observed: (readonly string[] | undefined)[] = [];
+    const observe = async (scopes?: readonly string[]) => {
+      observed.push(scopes);
+      return workspace;
+    };
+    const accepted = await claim(store, request, undefined, observe);
     assert.equal(accepted.status, "applied", JSON.stringify(accepted));
     assert.deepEqual(observed, [["src/**"]]);
     assert.deepEqual((accepted.lease as JsonObject).write_workspace, workspace);
     const current = await loaded(store);
-    const unexpected = async () => {throw new Error("Recovery must retain the accepted execution, not acquire another workspace");};
-    assert.equal((await claim(store, request, undefined, unexpected)).status, "replayed");
+    const other = async () => ({...workspace, worktree: "4".repeat(64)});
+    const next = {...request, operation_id: "continue-current-execution",
+      now: new Date(request.now.valueOf() + 31 * 60_000)};
+    const blockedReplay = await claim(store, request, undefined, other);
+    assert.equal(blockedReplay.reason_code, "lease_workspace_divergence");
+    assert.ok(blockedReplay.original_receipt);
+    assert.equal((await claim(store, request)).reason_code, "lease_workspace_divergence");
+    assert.equal((await claim(store, next, undefined, other)).reason_code, "lease_workspace_divergence");
+    assert.equal((await update(store, progress, undefined, other)).reason_code,
+      "lease_workspace_divergence");
+    assert.equal((await complete(store, completion(request), undefined, undefined, undefined, other)).reason_code,
+      "lease_workspace_divergence");
     assert.deepEqual(await loaded(store), current);
-    const continuation = await claim(store, {...request, operation_id: "continue-current-execution"}, undefined, unexpected);
-    assert.equal(continuation.status, "no_change");
-    assert.deepEqual((continuation.lease as JsonObject).write_workspace, workspace);
+    assert.equal((await store.readReceipt(next.operation_id)).status, "missing");
+    assert.equal((await claim(store, request, undefined, observe)).status, "replayed");
+    assert.deepEqual(await loaded(store), current);
+    const renewed = await claim(store, next, undefined, observe);
+    assert.equal(renewed.status, "applied");
+    assert.equal((renewed.lease as JsonObject).version, Number((accepted.lease as JsonObject).version) + 1);
+    assert.deepEqual((renewed.lease as JsonObject).write_workspace, workspace);
+    assert.equal((await update(store, progress, undefined, observe)).status, "applied");
+    assert.equal((await complete(store, completion(request), undefined, undefined, undefined, observe)).status, "applied");
+    assert.deepEqual(observed, [["src/**"], undefined, undefined, undefined, undefined]);
   });
   test(`${provider} managed execution: a failed worktree observation cannot grant or assign work`, async t => {
     const {store, request} = await setup(t);
@@ -116,27 +136,31 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
     }
   });
   test(`${provider} managed execution: terminal advice does not replace explicit proof or bypass task blockers`, async t => {
-    for (const scenario of ["explicit-proof", "foreign-holder", "excluded", "blocked", "overlapping-work"]) {
+    for (const scenario of ["explicit-proof", "foreign-holder", "excluded", "blocked", "independent-todo"]) {
       const {store, request} = await setup(t);
       let original = {...completion(request), claim_operation_id: undefined} as Parameters<typeof complete>[1];
       if (scenario === "explicit-proof") original = {...original, lease_idempotency_key: "unproven-key"};
       if (scenario === "foreign-holder") {
         assert.equal((await claim(store, {...request, actor_agent_id: "agent-b", claimed_by: "agent-b"})).status, "applied");
       }
-      if (["excluded", "blocked", "overlapping-work"].includes(scenario)) {
+      if (["excluded", "blocked", "independent-todo"].includes(scenario)) {
         const head = await loaded(store); const todo = (head.head.todos as JsonObject[])[0]!;
         const change = scenario === "excluded" ? {...todo, excluded_agents: ["agent-a"]}
           : scenario === "blocked" ? {...todo, status: "blocked"}
-          : {...todo, todo_id: "todo_other", text: "Independent work occupying the same scope"};
+          : {...todo, todo_id: "todo_other", text: "Independent work without hard write_scope conflict"};
         assert.equal((await store.commitAuthority(prepareCoordinationProjectionCommit({goal_id: request.goal_id,
           operation_id: "prepare-blocker", expected_provider_revision: head.provider_revision, projection: head.head,
           mutations: [{kind: "todo_upsert", todo: change}]}))).status, "applied");
-        if (scenario === "overlapping-work") assert.equal((await claim(store, {...request, todo_id: "todo_other",
+        if (scenario === "independent-todo") assert.equal((await claim(store, {...request, todo_id: "todo_other",
           actor_agent_id: "agent-b", claimed_by: "agent-b", operation_id: "occupy-scope"})).status, "applied");
       }
       const before = await loaded(store); const result = await complete(store, original);
       assert.equal(result.status, "failed", scenario);
-      assert.notEqual((result.recovery as JsonObject | undefined)?.action, "claim_task", scenario);
+      if (scenario === "independent-todo") {
+        assert.equal((result.recovery as JsonObject | undefined)?.action, "claim_task", scenario);
+      } else {
+        assert.notEqual((result.recovery as JsonObject | undefined)?.action, "claim_task", scenario);
+      }
       if (scenario === "explicit-proof") assert.equal(result.recovery, undefined);
       assert.deepEqual(await loaded(store), before, scenario);
     }
@@ -175,7 +199,7 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
     const accepted = await claim(store, request);
     assert.equal(accepted.status, "applied", JSON.stringify(accepted));
     const original = accepted.lease as JsonObject;
-    assert.deepEqual(original.write_scopes, ["src/**"]);
+    assert.deepEqual(original.write_scopes, []);
     assert.equal(original.expires_at, "2026-09-13T10:45:00Z");
     assert.equal(accepted.claim_operation_id, "claim-a");
     assert.equal((await update(store, progress)).status, "applied");
@@ -248,6 +272,45 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
         "a fresh grant never makes the expired reference valid");
       assert.equal((await execute({...original, claim_operation_id: String(prepared.claim_operation_id)})).status, "applied");
     }
+  });
+  test(`${provider} managed execution: explicit ttl_seconds controls expiry, final-third renewal, bounds and replay identity`, async t => {
+    const {store, request, progress} = await setup(t);
+    const before = await loaded(store);
+    for (const invalid of [0, 86401]) {
+      const rejected = await claim(store, {...request, operation_id: `bad-ttl-${invalid}`, ttl_seconds: invalid});
+      assert.equal(rejected.status, "failed");
+      assert.equal(rejected.reason_code, "invalid_coordination_todo_claim");
+      assert.match(String(rejected.reason), /ttl seconds must be between 1 and 86400/);
+      assert.deepEqual(await loaded(store), before);
+    }
+    const longClaim = await claim(store, {...request, operation_id: "claim-long-ttl", ttl_seconds: 7200});
+    assert.equal(longClaim.status, "applied", JSON.stringify(longClaim));
+    const lease = longClaim.lease as JsonObject;
+    assert.equal(lease.acquire_ttl_seconds, 7200);
+    assert.equal(lease.expires_at, "2026-09-13T12:00:00Z");
+    const unchangedReplay = await claim(store, {
+      ...request, operation_id: "claim-long-ttl", ttl_seconds: 7200, now: new Date("2026-09-13T10:30:00Z"),
+    });
+    assert.equal(unchangedReplay.status, "replayed");
+    assert.equal((unchangedReplay.lease as JsonObject).acquire_ttl_seconds, 7200);
+    const mismatchedReplay = await claim(store, {
+      ...request, operation_id: "claim-long-ttl", ttl_seconds: 3600, now: new Date("2026-09-13T10:30:00Z"),
+    });
+    assert.equal(mismatchedReplay.status, "failed");
+    assert.equal(mismatchedReplay.reason_code, "coordination_operation_identity_mismatch");
+    // 10:31 is outside the final third of a 7200s lease (only 4440s left, > 2400s), so early update never renews;
+    // 11:25 (only 2100s <= 2400s left) renews with the same 7200s TTL.
+    assert.equal((await update(store, {...progress, claim_operation_id: "claim-long-ttl",
+      operation_id: "early-long-progress", now: new Date("2026-09-13T10:31:00Z")})).status, "applied");
+    let current = await loaded(store);
+    assert.equal((current.head.leases as JsonObject[])[0]!.version, 1);
+    assert.equal((await update(store, {...progress, claim_operation_id: "claim-long-ttl",
+      operation_id: "late-long-progress", now: new Date("2026-09-13T11:25:00Z")})).status, "applied");
+    current = await loaded(store);
+    const renewed = (current.head.leases as JsonObject[])[0]!;
+    assert.equal(renewed.version, 2);
+    assert.equal(renewed.acquire_ttl_seconds, 7200);
+    assert.equal(renewed.expires_at, "2026-09-13T13:25:00Z");
   });
   test(`${provider} managed execution: changed identity requires reconciliation instead of claim adoption`, async t => {
     for (const change of [{owner: "agent-b"}, {lease_epoch: 2, version: 2},
@@ -346,7 +409,8 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
     assert.equal((await claim(store, {...target,
       now: new Date("2026-09-13T10:44:59Z")})).reason_code, "claim_owner_mismatch");
     assert.equal((await claim(store, {...target, registered_agents: ["agent-a"]})).status, "failed");
-    assert.equal((await claim(store, {...target, manage_execution: false})).reason_code, "claim_owner_mismatch");
+    assert.equal((await claim(store, {...target, manage_execution: false, ttl_seconds: undefined})).reason_code,
+      "claim_owner_mismatch");
     assert.deepEqual(await loaded(store), before);
     const recovery = todoUpdateLeaseRecovery(before.head,
       {...progress, claim_operation_id: undefined, actor_agent_id: "agent-b", now: target.now}, "hard_lease");
@@ -426,7 +490,7 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
   test(`${provider} managed execution: pre-upgrade plain claim recovery never changes its intent`, async t => {
     const {store, request} = await setup(t);
     assert.equal((await claim(store, request)).status, "applied");
-    const legacy = {...request, operation_id: "pre-upgrade-claim", manage_execution: false};
+    const legacy = {...request, operation_id: "pre-upgrade-claim", manage_execution: false, ttl_seconds: undefined};
     assert.equal((await claim(store, legacy)).status, "no_change");
     const before = await loaded(store);
     const recovered = await claim(store, {...legacy, manage_execution: true});
@@ -436,6 +500,22 @@ export function registerManagedClaimExecutionConformance(provider: string, facto
     assert.equal((await claim(store, {...legacy, manage_execution: true, expected_role: null})).reason_code,
       "coordination_operation_identity_mismatch", "other changed intent remains rejected");
     assert.deepEqual(await loaded(store), before);
+  });
+  test(`${provider} managed execution: reviewed replay preserves the original unreviewed claim`, async t => {
+    const {store, request} = await setup(t);
+    const reviewed = {...request, expected_provider_revision: (await loaded(store)).provider_revision};
+    const accepted = await claim(store, request);
+    assert.equal(accepted.status, "applied");
+    const before = await loaded(store);
+    const replay = await claim(store, reviewed);
+    assert.equal(replay.status, "replayed");
+    assert.deepEqual(replay.lease, accepted.lease);
+    assert.deepEqual(replay.original_receipt, accepted.original_receipt);
+    assert.equal((await claim(store, {...reviewed, claimed_by: "agent-b", actor_agent_id: "agent-b"})).reason_code,
+      "coordination_operation_identity_mismatch");
+    assert.equal((await claim(store, reviewed, async () => false)).reason_code, "authority_source_changed");
+    assert.equal((await claim(store, {...reviewed, now: new Date("2026-09-13T12:00:00Z")})).status, "failed");
+    assert.deepEqual(await loaded(store), before, "historical replay never renews the lease or writes a new claim");
   });
   test(`${provider} managed execution: completion releases once and the original Turn closes without new execution`, async t => {
     const {store, request} = await setup(t);

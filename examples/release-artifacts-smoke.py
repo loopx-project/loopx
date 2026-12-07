@@ -69,6 +69,7 @@ def workflow_run(workflow: str, step: str) -> str:
 def fixture_recovery_contract(workflow: str, identity: release_artifacts.ReleaseIdentity) -> None:
     paths = (
         "examples/personal-workspace-browser/fixture.mjs",
+        "examples/personal-workspace-browser/chat-recovery.mjs",
         "examples/personal-workspace-browser/typed-actions.mjs",
         "examples/personal-workspace-browser/goal-work-map.mjs",
         "examples/personal-workspace-browser/goal-workspace-m2.mjs",
@@ -119,9 +120,12 @@ def fixture_recovery_contract(workflow: str, identity: release_artifacts.Release
         (root / "scripts").mkdir()
         shutil.copyfile(SCRIPT, root / "scripts/release_artifacts.py")
         shutil.copyfile(ROOT / "pyproject.toml", root / "pyproject.toml")
-        (root / "loopx").mkdir()
+        (root / "loopx/control_plane/testing").mkdir(parents=True)
         shutil.copyfile(ROOT / "loopx/__init__.py", root / "loopx/__init__.py")
-        shutil.copyfile(ROOT / "loopx/release_metadata.py", root / "loopx/release_metadata.py")
+        shutil.copyfile(
+            ROOT / "loopx/control_plane/testing/release_metadata.py",
+            root / "loopx/control_plane/testing/release_metadata.py",
+        )
         with (root / "loopx/__init__.py").open("a") as initializer:
             initializer.write('\nraise RuntimeError("artifact inspection executed the candidate")\n')
         artifacts = [*packages.iterdir(), root / "dist/SHA256SUMS"]

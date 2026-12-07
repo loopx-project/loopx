@@ -83,18 +83,21 @@ def api(tmp_path, monkeypatch, request):
 
     def restart(selected_registry=registry, selected_runtime=runtime):
         nonlocal server, thread
-        previous_port = server.server_port
-        server.shutdown()
+        previous_server = server
+        previous_server.shutdown()
         thread.join(5)
-        server.server_close()
-        server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+        # Keep the old origin reserved until the replacement binds.
+        try:
+            server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+        finally:
+            previous_server.server_close()
         server.runtime_root = selected_runtime
         server.registry_path = selected_registry
         server.runtime_root_override = str(selected_runtime)
         server.verbose = False
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        assert server.server_port != previous_port
+        assert server.server_port != previous_server.server_port
 
     call.restart = restart
     yield call, runtime, registry

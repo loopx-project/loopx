@@ -4,7 +4,7 @@
 
 - **RFC 状态：** 已接受，适用于既有契约。Router、绑定单元及会话发现/共享环境扩展待评审。
 - **替代 / 关闭：** 无
-- **交付成熟度：** 单 Worker 的 EdgeBench 入口已合入。#8484 在 C1 上验收通用双角色 Turn；跨准入延续、多题效果与成本、对话产品接入待验证。
+- **交付成熟度：** 单 Worker 的 EdgeBench 入口已合入。[已关闭的双角色原型](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928)在旧 C1 分支上运行。[产品 CLI（`6760bd90c3`）](https://github.com/loopx-project/loopx/blob/6760bd90c3037ae0ff6fa4407d404789be7f1dac/loopx/cli_commands/turn_registration.py)尚无 Controller/Worker 拓扑选择参数。跨准入延续、多题效果与成本、对话产品接入待验证。
 - **作者 / 负责人：** LoopX 维护者、控制面与运行时 owner
 - **创建日期：** 2026-10-27
 - **最近规范性修订：** 2026-11-17
@@ -183,15 +183,29 @@ Router 只汇总获授权的结果，不能因此读取所有单元的私有会�
 
 | 角色 / owner | 负责的判断与行为 | 不承担的职责 |
 | --- | --- | --- |
-| Router（管家） | 理解用户意图，发现有上下文和能力的单元，选择复用/创建的提议，传递修订，汇总结果及跨任务取舍 | 不逐工具指挥 worker，不替接收方认领/验收，不复制各 Goal 的任务库与预算 |
-| Controller（单元内） | 结合 Goal、planning horizon 与证据选择工作，维护任务连续性，发现并检查 worker 会话，在共享工作环境中读写、核验，与用户/router 交互，判断纠偏与验收并调用 Core | 不成为第二权威，不用自己的聊天笔记代替工作状态；不必为每个工具步骤审批 |
-| Worker（单元内） | 在已准入范围内自主使用工具、实验、产出及报告证据/问题 | 不消费 Core packet，不编造结算，不直接持有 Core 写权限 |
-| Core + 受管执行 + Host adapter | 既有 typed 规则、持久化、身份、派发、观察、停止和恢复 | 不从自然语言猜权限/完成，不替模型决定领域方案 |
+| Router（管家） | 理解用户意图，发现有上下文和能力的单元，选择复用/创建的提议，传递作用域受限的 `collaboration_brief_v0` 契约，持久化有界 `remaining_work` 与类型化 `resume_when` 接续谓词，汇总结果并无轮询地闭合原路异步 inbox | 不逐工具指挥 worker，不执行轮询循环，不替接收方认领/验收，不复制各 Goal 的任务库与预算 |
+| Controller（单元内） | 结合 Goal、planning horizon 与证据选择工作，提出或消费向上自适应步幅与受回执门控上下文策略建议（`{KeepRaw, FoldToReceipt, EpochReset} × {grow, switch, verify}`），维护任务连续性，发现并检查 worker 会话，在共享工作环境中读写、核验，与用户/router 交互，判断纠偏与验收并调用 Core | 不成为第二个 `AuthorityStore` 写入方，不绕过 CAS/租约围栏，不用自己的聊天笔记代替工作状态，不必为每个工具步骤审批 |
+| Worker（单元内） | 在已准入范围内，于隔离的**沙盒执行器 worktree（sandboxed executor worktree）**中自主使用工具、实验、产出补丁/产物及报告证据/问题 | 不消费 Core packet，不编造结算，不接触隐藏 verifier 或凭据，不直接持有 Core 写权限 |
+| Core（`AuthorityStore` + CAS + 单写者租约）+ Host adapter | `AuthorityStore` 事务、条件版本 `CAS`、单写者 `claim/lease` 围栏、仅一次回执、默认拒绝 ACL、沙盒隔离、观察、停止和恢复的唯一确定性权威 | 不从自然语言猜权限/完成，不在缺少回执时改写在线 KV-cache 前缀，不替模型决定领域方案 |
 
 Router 可以直接回答已有证据足够的简单问题，不必每次创建单元。分配工作优先复用
 当前上下文与授权匹配的 Agent；创建新 Agent 仍沿既有生命周期和资源准入。多个候选
 绑定不明时先消歧，不能按标题相似或“最近在线”抢占。Router 给出的优先级是请求；
 controller 结合本地承诺与依赖评估并返回接受、延后或拒绝及理由，Core 执行合法变更。
+
+每个单元严格分离三个架构平面：
+
+1. **确定性内核（`AuthorityStore` + CAS + 单写者租约归属）：** 在默认拒绝 ACL 与树外确定性
+   验证门禁保护下，唯一持有权威 Goal、Todo、`claim/lease`、代际围栏、`remaining_work` /
+   `resume_when` 与仅一次结算回执。
+2. **沙盒执行器 worktree：** 宿主强制隔离的执行沙盒（带归一化补丁交付与凭据排除的 `linked
+   worktree` / 容器），worker 可在其中自由实验而无 Core 凭据或写权限；沙盒重置或丢失不破坏
+   `AuthorityStore` 持久状态。
+3. **向上自适应步幅与上下文策略决策：** 位于 controller 与 `control_plane/work_items` /
+   `progressive_context.ts` 一侧，用于选择 `{KeepRaw, FoldToReceipt, EpochReset} × {grow, switch, verify}`
+   建议（见[历史工作集策略 §5.1](history-working-set-context-policy-v0.zh-CN.md#51-单一投影-owner)、
+   [联合决策 §5.9](target-yardstick-stride-decisions-v0.zh-CN.md#policy-evolution)）；这些建议在
+   Core 验证确定性回执、CAS 前置条件与预算边界前始终仅为建议态。
 
 <a id="agent-binding-unit"></a>
 
@@ -310,10 +324,13 @@ flowchart TB
 完成，都不等于整个 Goal 结束。真实依赖、用户操作、预算、停止或终态条件仍然有效；
 除此之外，有用且已获授权的工作不应停等用户说“继续”。
 
-这个逻辑循环由事件驱动，不是占住 controller 会话的阻塞等待。派发、观察、待评估结果与
-接续仍由各自既有 owner 持久化；结果或已记录唤醒到达后，由 host/runtime 恢复合格处理，
-不让模型空轮询。恢复时先核对原 attempt 以及未完成决策/effect，再继续，不能为了
-“重启循环”另派一个 worker。
+这个逻辑循环由事件驱动，不是占住 controller 会话的阻塞等待。派发、观察、待评估结果、
+有界 `remaining_work`、类型化 `resume_when` 接续谓词（`todo_done`、`pr_merged`、
+`capacity_available`、`monitor_changed`、`resume_at`）与接续状态均由 Core `AuthorityStore`
+owner 持久化；仅当已验证结果、`collaboration_brief_v0` 回传或满足的 `resume_when`
+触发器到达时，才由 host/runtime 唤醒合格处理，**绝不让管家或 controller 模型保持空轮询循环**，
+并在完成或遇可操作阻塞时将管家异步 inbox 原路闭合回请求方。恢复时先核对原 attempt 以及
+未完成决策/effect，再继续，不能为了“重启循环”另派一个 worker。
 
 处理完用户/router 输入后，**从当前主循环待办重新选择**：可能先评估未读结果、补上反馈、
 派发已合格工作或结算，而不是无条件恢复旧汇报。汇报根据已有证据，在执行并行期间或
@@ -583,9 +600,11 @@ digest 保护传输，canonical hash 保护语义内容，既有 effect 身份�
 | Executor 必须知道什么 | 交付任务完整约束、相关反证、原始材料和未完成必读，用任务语言解释判断 | 摘要不是另一份契约，也不证明读过来源；相关性未知时，依赖工作前须补足材料 |
 | 结果改变什么 | 区分发现、已验证产物、受阻尝试与已接受成果，判断继续、调查或 replan | 独立验证与当前 Core 回执决定验收和结算，不能由任一会话的叙述替代 |
 
-区分三种操作：确定性的 composition owner 组合 domain 事实，不另造 policy；既有
-codec 编码可精确恢复的 full/delta 输入；controller 按任务进行语义选择和推理。自然
-语言任务可以省去无关控制语法，不能承诺逐字节等价。其充分性要由约束保留、executor
+区分三种操作：确定性的 composition 与 `AuthorityStore` owner 组合 domain 事实、强制 CAS/单写者
+租约围栏，并以确定性回执门控 `FoldToReceipt` / `EpochReset` 迁移，不另造 policy；既有
+codec 编码可精确恢复的 full/delta 输入，并在 epoch 间维持单调 `KeepRaw` KV-cache 前缀；
+controller 围绕沙盒执行器 worktree 返回的证据按任务进行语义选择、推理及向上的
+`{grow, switch, verify}` 步幅提议。自然语言任务可以省去无关控制语法，不能承诺逐字节等价。其充分性要由约束保留、executor
 实际决策与验收成果检验，同时原始获授权材料仍可到达。不能用第二套 schema、模型编写的
 状态库或按关键词判断相关性的分类器替代这些操作。Controller 笔记是工作上下文，不是
 新的持久权威。
@@ -791,22 +810,36 @@ C1 的主要对照是**同一单会话产品路径中的原 quota packet 与融�
 传输复用掩盖语义退步。Controller/executor 分离是之后独立的对照，不能用来解释或
 抵消 C1 回归。
 
+[机制 RFC 的共用验收记录](mechanism-convergence-and-learning-loop-v0.zh-CN.md#9-组合验证与验收)
+记录了 File、SQLite 上的实装检查，覆盖卸载和重装同版 Research wheel 前后的新旧
+Turn 补读。
+本轮交付采用机制 RFC 的[工程工作流本地配对验收](mechanism-convergence-and-learning-loop-v0.zh-CN.md#工程工作流的本地配对验收)，
+结论限于实测用例和已观测成本。飞书覆盖本地适配器校验回执，以及响应丢失后从原事件恢复；
+真实飞书投递与服务端恢复尚未验证。默认启用仍需通过下节验收。
+
+File、SQLite 的本地检查覆盖 Worker 采用请求、独立校验和恢复结算后回到原会话。
+候选实现等 Todo 完成持久化后续接原校验通过的 Turn，Host 调用一次。精确来源检查
+可在 `source_session_v1` 下准备和重放原请求，该 profile 拒绝原生启动。Router 仍需
+第一方 Host 激活，并验证执行期间直接投递和转发只采用同一修订一次，重启后回到原受众。
+[Worker 恢复](https://github.com/loopx-project/loopx/pull/9970) ·
+[精确来源检查](../../../tests/control_plane/test_delegation_request_subject.py#L107) ·
+[Host 激活](https://github.com/loopx-project/loopx/issues/5206)
+
 ### 默认采用与退役资格
 
 [上下文交付指南](../../guides/context-delivery.zh-CN.md#默认化与退役的验收) 把此比较落实为
-操作方案。文档可先交付；未来扩大默认采用范围需要明确版本的 DeepSeek 与强模型分别支持
-所声明的效果和完整成本范围。reference 已有的 Codex 范围默认仍是当前行为，不证明
-这些模型对照已通过。记录精确 model/provider/version/effort，固定 task、source、host、
+操作方案。C1 源码默认使用统一 writer，旧格式选择器已退役。公开制品仍走现有发布门。
+确认受支持 profile 的采用资格时，须用明确版本的 DeepSeek 与强模型验证所声明的
+效果和完整成本范围。记录精确 model/provider/version/effort，固定 task、source、host、
 tools、反馈、evaluator、预算与停止条件。除原生任务成果、约束遗漏、错误动作和
 一次性恢复外，计入实际最终 input/output、cached/uncached tokens、请求、详情／恢复
 补读、墙钟／IO／搭建成本与人工注意力。未知成本不记零，保留重复波动、失败与负例。
 历史最佳优化保持原生排名，终态保留事实另列。仅 Codex adapter 不资格化 DeepSeek 宿主。
 
-顺序留在 C1/C2/C9：解释 → 双模型比较 → 受支持 profile 的可回退采用／发布 → 范围化
-默认 → 点名旧路径退役。结果混合或退步时保留 opt-in 或明确限制。退役须核实际 caller
-替换、历史解码／readback、支持版本与回退覆盖；完整快照、摘要校验、权限／身份／停止
-和恢复继续保留。不长期保留两个同义决策 owner，也不因新路径存在就删除仍受支持的
-reader。这是资格方案，不授予新实验权限，不宣称已交付收益，也不阻塞其他独立获授权工作。
+C1/C2/C9 的受支持 profile 资格记录解释、双模型对照及可回退的安装和采用结果。
+结果混合或退步时记明限制。退役 writer 须核验实际 caller 替换、历史解码与读回、
+支持版本和回退覆盖。保留完整快照、摘要校验、权限、身份、停止、恢复及现有历史
+reader。模型对照遵循现有实验授权。
 
 [打包来源对照](ledger/controller-executor-unified-contract-v0/2026-10-29-packaged-source-comparison.zh-CN.md)
 固定 mainline quota 与 C1 候选版本，经真实 File/SQLite CLI 验证交付、文件差分、
@@ -829,6 +862,73 @@ capture 拒绝/恢复及一次结算。本负载来源保真改善，冷态和�
 受支持的 managed 与 attached App heartbeat 旅程分别验证，不支持的 host 明示；
 安装行为与打包 fixture 分开验收。保留原 quota 单会话门，随后在可选双会话组中测量
 新增交互和展现成本。
+
+在源码构建的 Workbench 上，通过现有 Goal 发起与加入入口，用 SQLite、Codex
+app-server 0.172.0 和本地固定模型响应验证。两条 Goal 对话各有独立的原生 ID 和历史。
+一条运行原生命令时，另一条正常回复。Workbench 只中断前者，daemon 重启后两条对话都
+恢复了原 ID 和历史。加入时提升权限也被拒绝。这组用例覆盖对话传输，同一 Turn 内的角色
+准入、世代防护和产物验收仍归 C3/C4。
+
+冷启动时，Workbench 在记录原生 ID 前持久化新 Goal 对话的标题。
+在首次原生 Turn 派发之前退出 provider，原路径会留下找不到原生会话的 ID。修复后重启
+daemon 能重接原 ID，并返回一次首轮结果。缺少命名 RPC 的 provider 沿用原启动行为。
+恢复时原生 ID 缺失或不匹配，会在下一条原生请求前停止启动。随后可重试打开原 ID。
+[Codex 适配器](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
+
+File 和 SQLite 演练中，将 C1 Controller 会话导入 Workbench 后可读到真实原生历史。
+Workbench 的普通回复会推进该历史。C1 随后拒绝过期前驱，原日志与一次扣额得以保留。
+Workbench 接入受管角色时，操作者输入须通过 C1 的原工作绑定，再推进角色会话。
+
+C1 在每次角色调用启动前写入原日志，在另一角色继续前记录上一次调用的返回。
+执行期间，CLI 查看和监听可读最近一次提交的检查点，展示各角色的调用序号和结果是否
+已观测，省略原生 ID 和输入。Workbench daemon 重启后，可从导入的 Controller 对话
+指向并读取同一个原 Turn。Core 对照同一日志快照校验 Goal 创建身份、Agent、Turn key
+和原生 Controller 会话。读取沿用原尝试和额度状态。
+
+本地双角色预览可显式开启操作者补充。daemon 提交 Worker 调用序号、原
+Controller 绑定和输入操作 ID。Core 持久化保留后，以既有只读工作区权限恢复原
+Controller。同一对话读回可以取到回应。File 和 SQLite 演练均保持原 Worker
+等待，直到操作者读到实质回应。后续 Controller 决策采用补充要求，独立校验器
+验收了改动后的产物。daemon 重启和提交重试沿用原保留记录。
+
+打开已导入的 Workbench 对话时，Core 从观测到的原生 Controller 会话定位 Turn，
+并校验 Goal 创建身份。Core 从原生账户配置目录读取会话索引，仅对已绑定的
+Controller 沿已登记的 Goal 来源读回原 Turn 和回执。原来源不可用时，该 Controller
+进入待恢复状态并提供重试。Workbench 在自动读回及普通 Turn 排队或启动前检查原生
+账户目录中的 Controller 索引。没有索引的对话在 Core 不可用时仍可打开和发送。
+已绑定的 Controller 若无法读回原 Turn，则等待 Core 恢复。
+使用对话原输入框可向这个 Turn 提交补充。对话展示操作者
+的消息、实际回应及 Worker 检查点，原生历史按需展开。重新打开对话可读回同一状态。
+输入框发送前随草稿保存原 Turn、Worker 序号和输入操作 ID。重新加载后，匹配的 Core
+回执会清理该草稿。若请求尚未送达，且原 Turn 和 Worker 调用仍接受输入，重试沿用原操作 ID。
+首次读回失败时，输入框保留草稿并提供重试。观测到执行进程失联后，结果标为待核对，Core 拒绝新输入。
+凭同一操作 ID 和相同内容仍可读回已接受输入的原回执。
+对话内「停止 Goal」复用既有操作者生命周期操作，
+确认时绑定原 Turn 读到的 Goal 来源。该操作停止整个 Goal 的推进，并请求中断正在运行的工作。
+Core 在入队前使用与停止操作相同的写锁核对原来源。停止先提交时拒绝新输入，已接受的回执仍可补读。
+对话分别显示停止请求已接受、执行进程退出以及待核对的回应。File 和 SQLite 本地演练安装
+同版 Core 与 Workspace wheel，在两侧模型响应都保持等待时从浏览器操作。取消确认时无状态变更，
+确认后两个原生进程退出。daemon 重启并重开对话后仍可读回停止请求和待核对的原回应，
+恢复零重派、零新增扣额。
+
+同优先级的操作者补充在原 Turn 按接收顺序保留。本地预览允许同时有五条未回应的补充，
+每个 Turn 最多保留二十条用于读回和重试。已接收的操作 ID 重试时沿用原回执。
+Worker 返回记录落盘后，该次调用关闭接收。原 Controller 先处理已接收的补充，
+再评估 Worker 的结果。Stop 可以中断任一角色，无需等待回应。对话分别显示已经派送、
+回应仍待核对的补充和仍在队列中的补充。历史单条记录仍可补读。Router 转达、跨来源
+因果顺序与持续输入的公平性仍待单独验收。
+
+同版 wheel 的 File 和 SQLite Workbench 演练均接收五条补充并明确拒收第六条。
+daemon 重启后重试已接收的操作，返回原回执。Worker 返回时还有三条补充待处理。
+原 Controller 依次回应全部五条，评估时采用修订要求。独立校验通过，原 Turn 结算一次。
+两种后端的满队列 Stop 均中断了两个原生进程。重启后，已派送的一条回应待核对，
+其余四条仍保存在队列中。恢复零重派、零新增扣额。
+
+Controller 回应补充期间，原 Worker 继续由自己的进程监督路径读回。Worker 返回落盘后，
+该次调用关闭接收。同一个 Controller 先完成已接收的回应，再评估 Worker 结果。
+File 和 SQLite 的 Core wheel 实装演练中，首条回应仍等待时就读到了原 Worker 返回。
+该次调用拒收新的补充，已接收的输入重试返回原回执，其余四条先完成回应，再由独立校验器验收，
+原 Turn 只结算一次。
 
 ### C1 基线边界与复用盘点
 
@@ -870,10 +970,7 @@ flowchart TB
 ```
 
 **首个调用方与对照。** 先用 EdgeBench 调用公开 Turn provider，保留标准
-`heartbeat-resume` 及其常规 quota 决策作对照。在同一 benchmark 入口的新准入上用
-`--turn-topology single-worker` 或 `controller-worker` 选择拓扑。独立产品入口为
-`loopx turn run-once --host codex-cli --execution-mode isolated-headless --topology controller-worker`。
-默认使用单 Worker。Turn 提供执行与恢复能力，benchmark 适配器传入拓扑、任务验证器和 judge 设置。
+`heartbeat-resume` 及其常规 quota 决策作对照。旧原型在准入时选择拓扑，当时的 benchmark 与产品 CLI 参数属于该次实验。可用 `loopx turn run-once --help` 核对产品支持的选项。默认使用单 Worker。Turn 提供执行与恢复能力，benchmark 适配器传入拓扑、任务验证器和 judge 设置。
 [单 Worker 接入](https://github.com/loopx-project/loopx/pull/8480) ·
 [产品 provider 与实验对照](https://github.com/loopx-project/loopx/pull/8484)
 
@@ -1084,10 +1181,26 @@ owner。列明后续切换消费者；不能添加无人使用的基础设施或
 也不豁免第 9 节相对原 quota 基线的验证。
 
 公开分发隔离现在复用 runtime 制品元数据 owner：runtime 资格检查观察已安装的普通
-writer，桌面打包观察归档 writer，发布要求声明的支持契约与观察一致。现有 quota
-packet 默认保持支持；未资格化的完整契约默认不能只凭安装检查通过。此改动不证明
-第 9 节的成果/成本，不替换已安装 writer、不增加当前 producer，也不退役历史 reader。
-扩大支持 profile 仍须原采用证据，详见[发布边界](../../product/release-readiness.md)。
+writer，桌面打包观察归档 writer，发布要求声明的支持契约与观察一致。已发布的
+`v2.4.0` 标签仍为未声明宿主的 JSON 调用方写 quota packet。该版的 File 用例显式走
+Codex App guard 时已发出 Complete Turn。发布器和桌面更新器都支持观测到的契约后，
+C1 制品才具备发布条件。通过工程资格检查的 main 制品可从不可变预发布版本取得，供按版本
+验证。v2.4.1 切换后，Runtime 和 Desktop 的 main 与 stable 更新渠道都要求同一
+Complete Turn 契约。回退使用本机已安装的上一版本或 App 备份。记录真实安装和采用证据，
+并按第 9 节验证成果和完整成本。
+详见[发布边界](../../product/release-readiness.md)。
+
+<a id="runtime-release-roundtrip"></a>
+
+按发布清单校验两份 Runtime 归档后，在隔离的 File 和 SQLite Goal 上安装并验证。
+普通 JSON `quota should-run` 使用内联投递时，v2.4.0 写 quota packet，v2.4.1 写
+Complete Turn。升级后，两个后端都读回了旧捕获和原结算回执。执行
+`loopx update --rollback previous` 后，v2.4.0 读回两种捕获，也从当前 provider 读到
+v2.4.1 新增的 Todo。重试两种格式的原 Turn 扣额均未新增扣额。随后每个后端都准入并结算一个
+新 Turn。切回已安装的 v2.4.1 后，两份新结算仍可读回。本轮 CLI 验证覆盖发行版切换，
+复用了既有权威数据与恢复检查。宿主采用与配对完整成本继续按第 9 节验收。
+[v2.4.0 发行版](https://github.com/loopx-project/loopx/releases/tag/v2.4.0) ·
+[v2.4.1 发行版](https://github.com/loopx-project/loopx/releases/tag/v2.4.1)。
 
 原生启动重查只从原 `SettlementIdentity` 取得 Todo/obligation 绑定。
 `codex-cli` 和 `codex-app-server` 都调用既有
@@ -1205,27 +1318,26 @@ C1/C2 组合/capture/最终输入工作与这些精简同属一个候选前沿�
 
 所有 C1–C9 及相关收敛 PR 均执行以下门禁（与[小内核减法门禁](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)联动）：
 
-1. **退役 Turn 前置 pilot CLI 子命令与顶层模块。** 删除已被 `loopx turn`（`turn_driver/codex_cli.py`）、
-   `start-goal` 与 `codex_app` heartbeat 替代的 `codex-cli-*` pilot/证明子命令（共 `15` 个
-   pilot/证明子命令，其中 `14` 个在非 pilot 生产路径中零调用方，另有 `codex-cli-session-probe`
-   仅在 `loopx/project_prompt.py` 中作为提示字符串引用），连同 `4` 个顶层 `loopx/codex_cli_*.py`
-   模块（`3,767` 行）与 `6` 个 `loopx/cli_commands/starter_*.py` 包装（`859` 行）；保留正在使用的
-   `codex-cli-bootstrap-message` 与 `turn_driver/codex_cli.py`。
-2. **归并剩余顶层目录并严格单向下调棘轮。** 将剩余 `20` 个顶层 `loopx/chat_*.py`（`20,562` 行）
-   迁入 `loopx/chat/`，将 `9` 个 `loopx/*_goal_mode/` 目录（`59` 文件 / `17,655` 行；其中
-   `33` 个 `.py` / `7,062` 行）迁入 `loopx/hosts/`，并在删除或迁出顶层模块同一 PR 内同步下调
-   [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json) 中的
-   `max_top_level_modules`（当前 `127`）（见[小内核 RFC 减法门禁](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)）。
-3. **清理无引用 `examples/` 与源码文本绑定式 smoke。** 清理 `examples/` 中无引用脚本（`main@f15ebdd16b`
-   测得 `200` 个无引用 `.py` / `45,504` 行；按 `.py/.sh/.mjs/.js/.ts` 计为 `209` 个 / `47,325` 行），
-   并按 [good-smokes](../../development/good-smokes.md) 退役 `14` 个绑定内部 Python 符号而非已交付
-   CLI 行为的 `examples/cli-*-command-modularization-smoke.py`。
+1. **Turn 前置 Codex pilot 已退役。** [#8884](https://github.com/loopx-project/loopx/pull/8884)
+   已删除 pilot 子命令、顶层 `loopx/codex_cli_*.py` 模块及对应包装。`codex-cli-bootstrap-message`、
+   其命令注册和 `turn_driver/codex_cli.py` 继续服务接入与普通 Turn。
+2. **归并剩余顶层模块。** `main@dc0505ea3a` 还有 8 个 `loopx/chat_*.py` 模块和 5 个
+   `loopx/*_goal_mode/` 目录。Antigravity 与 DSH 的普通执行已迁入 `loopx/hosts/`，顶层包
+   仍提供旧导入和入口兼容。[#9495](https://github.com/loopx-project/loopx/pull/9495) ·
+   [#9510](https://github.com/loopx-project/loopx/pull/9510)。
+   删除或迁出顶层 Python 模块时，在同一 PR 同步下调
+   [`max_top_level_modules`](../../../tests/architecture/top_level_module_budget.json)，核对时上限为 `111`。
+3. **按调用方和断言核对剩余示例。** [#9073](https://github.com/loopx-project/loopx/pull/9073)
+   已移除 version、control-plane 和 worker-bridge smoke 里对源码名称的断言。删除脚本前保留
+   其剩余的 CLI 行为验证或等价覆盖。其他候选按 [good-smokes](../../development/good-smokes.md)
+   核对当前引用和所需的失败反例。
 4. **约束 RFC 与台账体量。** 规范文档与 `ledger/` 条目仅保留紧凑的边界、不变量、退役清单与
    实证表，不再追加数千行时间流水账。
-5. **所有兼容视图必须自带退出门禁（C1/C9 完成硬门槛）。** 任何过渡性 `v0` 投影
-   （`loopx_turn_envelope_v0`、`raw_quota_turn_view`）、`legacy_fallback` 路径或关闭模式开关
-   （`--context-delivery off`）都必须具名活跃消费者、运行时可观测计数与确切删除里程碑。
-   在被替代的重复 producer 与组合开关真正删除前，C1/C9 收敛均未完成。
+5. **每条兼容路径都要有退出条件。** 已保存的 Turn 日志仍通过 `turn_driver/driver.py` 和
+   `turn_driver/settlement.py` 使用历史 envelope 解码。普通 quota 调用方仍可通过
+   `--context-delivery off` 选择完整的内联展示。只要已保存的执行尝试或受支持的回滚依赖
+   这些入口，就继续保留。每次退役须明确调用方、可观测使用量和通过历史重放及回滚验证的
+   删除里程碑。C1/C9 收敛要求退役重复的常规写入方和组合开关。
 
 ## 12. 待决事项
 

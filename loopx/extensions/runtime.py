@@ -1,1165 +1,76 @@
+"""Lifecycle-gated extension execution and stable runtime facade."""
+
 from __future__ import annotations
 
-import hashlib
+from collections.abc import Mapping
 import json
 import math
-import os
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import nullcontext
-from copy import deepcopy
-from dataclasses import dataclass
 from pathlib import Path
 
-from ..file_lock import exclusive_file_lock
-from ..paths import select_default_runtime_root
-from .manifest import load_extension_manifest, loopx_api_incompatibility
-from .process_runtime import run_capped_process
-from .runtime_location import located_runtime, probe_runtime_location, record_runtime_location
-from .readiness import (
-    EXTENSION_DOCTOR_SCHEMA_VERSION,
-    ResolvedRuntimeEntrypoint,
-    declared_view_validators,
-    extension_runtime,
-    resolve_runtime_entrypoint,
-    runtime_process_environment,
+from .process_runtime import run_capped_process as run_capped_process
+from .readiness import runtime_process_environment
+from .runtime_bindings import (
+    _capability_binding_from_entry as _capability_binding_from_entry,
+    _matching_capability_implementations as _matching_capability_implementations,
+    _optional_binding_for_entry as _optional_binding_for_entry,
+    _optional_binding_resolution as _optional_binding_resolution,
+    resolve_capability_binding as resolve_capability_binding,
+    resolve_capability_extension_id as resolve_capability_extension_id,
+    resolve_extension_activation as resolve_extension_activation,
+    resolve_extension_binding as resolve_extension_binding,
+    resolve_extension_runtime_binding as resolve_extension_runtime_binding,
+    resolve_optional_capability_binding as resolve_optional_capability_binding,
 )
-
-Payload = dict[str, object]
-PayloadView = Mapping[str, object]
-
-EXTENSION_STATE_SCHEMA_VERSION = "loopx_extension_state_v0"
-EXTENSION_OPERATION_SCHEMA_VERSION = "loopx_extension_operation_v0"
-EXTENSION_BINDING_SCHEMA_VERSION = "loopx_extension_runtime_binding_v0"
-EXTENSION_PROVIDER_READINESS_SCHEMA_VERSION = "loopx_extension_provider_readiness_v0"
-EXTENSION_ACTIVATION_SCHEMA_VERSION = "loopx_extension_activation_v0"
-EXTENSION_RUN_SCHEMA_VERSION = "loopx_extension_run_receipt_v0"
-EXTENSION_DOCTOR_BATCH_SCHEMA_VERSION = "loopx_extension_doctor_batch_v0"
-# Content-free lifecycle non-admission codes. Optional capability resolution
-# reports them as `ExtensionCapabilityResolution.status`; hook-adapter discovery
-# reuses them for declared adapters whose extension it does not activate.
-EXTENSION_DISABLED_STATUS = "extension_disabled"
-EXTENSION_DOCTOR_NOT_READY_STATUS = "extension_doctor_not_ready"
-MAX_REVISIONS = 5
-# Requalification is required on eviction; unprobed artifacts never activate.
-MAX_VERIFIED_ENTRYPOINTS = 32
-MAX_EXTENSION_REQUEST_BYTES = 1_000_000
-MAX_EXTENSION_RESPONSE_BYTES = 1_000_000
-
-
-@dataclass(frozen=True)
-class ExtensionCapabilityResolution:
-    """One atomic lifecycle/readiness snapshot for an optional provider."""
-
-    status: str
-    extension_id: str | None
-    installed: bool | None
-    enabled: bool | None
-    doctor_verified: bool | None
-    next_action: str | None
-    binding: PayloadView | None = None
-
-    def __post_init__(self) -> None:
-        if (self.status == "ready") != (self.binding is not None):
-            raise ValueError(
-                "a ready extension capability resolution requires exactly one binding"
-            )
-
-    def public_readiness(self) -> Payload:
-        return {
-            "schema_version": EXTENSION_PROVIDER_READINESS_SCHEMA_VERSION,
-            "status": self.status,
-            "extension_id": self.extension_id,
-            "installed": self.installed,
-            "enabled": self.enabled,
-            "doctor_verified": self.doctor_verified,
-            "next_action": self.next_action,
-        }
-
-
-def default_extension_state_file(runtime_root: str | Path | None = None) -> Path:
-    root = (
-        Path(runtime_root).expanduser()
-        if runtime_root is not None
-        else select_default_runtime_root()
-    )
-    return root / "extensions" / "state.json"
-
-
-def _empty_state() -> Payload:
-    return {
-        "schema_version": EXTENSION_STATE_SCHEMA_VERSION,
-        "extensions": {},
-    }
-
-
-def _read_state(path: Path) -> Payload:
-    if not path.exists():
-        return _empty_state()
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError("extension runtime state is unreadable") from exc
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != EXTENSION_STATE_SCHEMA_VERSION
-        or not isinstance(payload.get("extensions"), dict)
-    ):
-        raise ValueError(
-            f"extension runtime state must use {EXTENSION_STATE_SCHEMA_VERSION}"
-        )
-    return payload
-
-
-def _state_extensions(state: Payload) -> Payload:
-    extensions = state.get("extensions")
-    if not isinstance(extensions, dict):
-        raise ValueError(
-            f"extension runtime state must use {EXTENSION_STATE_SCHEMA_VERSION}"
-        )
-    return extensions
-
-
-def _installed_entry(state: Payload, extension_id: str) -> Payload:
-    entry = _state_extensions(state).get(extension_id)
-    if not isinstance(entry, dict):
-        raise ValueError(f"extension `{extension_id}` is not installed")
-    return entry
-
-
-def _list_items(value: object) -> list[object]:
-    return list(value) if isinstance(value, (list, tuple)) else []
-
-
-def _int_value(value: object, error: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise ValueError(error)
-    return int(value)
-
-
-def _write_state(path: Path, payload: PayloadView) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.chmod(0o600)
-    os.replace(temporary, path)
-
-
-def _revision(manifest: PayloadView) -> str:
-    serialized = json.dumps(
-        manifest,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
-
-
-def _entry_for_revision(entry: PayloadView, revision: str) -> Payload:
-    revisions = entry.get("revisions")
-    if not isinstance(revisions, list):
-        raise ValueError("extension revision history is invalid")
-    for item in revisions:
-        if isinstance(item, dict) and item.get("revision") == revision:
-            return item
-    raise ValueError("extension active revision is missing")
-
-
-def _retain_revisions(
-    revisions: list[Payload],
-    new_revision: Payload,
-    *,
-    required_revision: str | None,
-) -> list[Payload]:
-    deduplicated = [
-        item
-        for item in revisions
-        if item.get("revision") != new_revision.get("revision")
-    ]
-    required = next(
-        (
-            item
-            for item in deduplicated
-            if required_revision and item.get("revision") == required_revision
-        ),
-        None,
-    )
-    retained = [*deduplicated, new_revision][-MAX_REVISIONS:]
-    if required is not None and required not in retained:
-        retained = [required, *retained[-(MAX_REVISIONS - 1) :]]
-    return retained
-
-
-def _verified_identities(entry: PayloadView, revision: str) -> list[str]:
-    if entry.get("doctor_verified_revision") != revision:
-        return []
-    identities = entry.get("doctor_verified_entrypoint_identities")
-    if identities is None:
-        # Read legacy state without rewriting it during status/activation.
-        identities = [entry.get("doctor_verified_entrypoint_identity")]
-    if not isinstance(identities, list):
-        return []
-    return list(dict.fromkeys(
-        identity for identity in identities if isinstance(identity, str) and identity
-    ))[-MAX_VERIFIED_ENTRYPOINTS:]
-
-
-def _record_doctor(entry: Payload, revision: str, doctor: PayloadView) -> None:
-    identities = _verified_identities(entry, revision)
-    identity = doctor.get("probed_entrypoint_identity")
-    if doctor.get("verified") is True:
-        identity = doctor.get("entrypoint_identity")
-    if isinstance(identity, str) and identity:
-        identities = [value for value in identities if value != identity]
-        if doctor.get("verified") is True:
-            identities.append(identity)
-    entry.pop("doctor_verified_entrypoint_identity", None)
-    if identities:
-        entry["doctor_verified_revision"] = revision
-        entry["doctor_verified_entrypoint_identities"] = identities[-MAX_VERIFIED_ENTRYPOINTS:]
-    else:
-        entry.pop("doctor_verified_revision", None)
-        entry.pop("doctor_verified_entrypoint_identities", None)
-
-
-def install_extension(
-    manifest_path: str | Path,
-    *,
-    state_file: str | Path,
-    operation: str = "install",
-    execute: bool = False,
-) -> Payload:
-    if operation not in {"install", "upgrade"}:
-        raise ValueError("extension operation must be install or upgrade")
-    manifest: Payload = load_extension_manifest(manifest_path)
-    extension_runtime(manifest)
-    provider = manifest.get("provider")
-    if not isinstance(provider, Mapping):
-        raise ValueError("extension active manifest is incomplete")
-    extension_id = str(provider["id"])
-    revision = _revision(manifest)
-    doctor, location = probe_runtime_location(manifest, execute=execute)
-    if execute and not doctor["verified"]:
-        raise ValueError(
-            f"extension `{extension_id}` doctor is not ready: {doctor['status']}"
-        )
-    path = Path(state_file).expanduser()
-    changed = False
-    lock = exclusive_file_lock(path) if execute else nullcontext()
-    with lock:
-        state = _read_state(path)
-        extensions = _state_extensions(state)
-        existing = extensions.get(extension_id)
-        if operation == "install" and existing is not None:
-            raise ValueError(f"extension `{extension_id}` is already installed")
-        if operation == "upgrade" and not isinstance(existing, dict):
-            raise ValueError(f"extension `{extension_id}` is not installed")
-        if isinstance(existing, dict) and existing.get("active_revision") == revision:
-            raise ValueError(f"extension `{extension_id}` revision is already active")
-        previous_revision = (
-            str(existing.get("active_revision")) if isinstance(existing, dict) else None
-        )
-        # A fresh install activates the provider. An upgrade changes only the
-        # active revision; the operator's enable/disable decision is separate
-        # state and survives the revision change.
-        enabled = bool(existing.get("enabled")) if isinstance(existing, dict) else True
-        if execute:
-            revisions = (
-                [item for item in _list_items(existing.get("revisions")) if isinstance(item, dict)]
-                if isinstance(existing, dict)
-                else []
-            )
-            revisions = _retain_revisions(
-                revisions,
-                {
-                    "revision": revision,
-                    "version": provider["version"],
-                    "manifest": deepcopy(dict(manifest)),
-                    **({"entrypoint_path": location} if location is not None else {}),
-                },
-                required_revision=previous_revision,
-            )
-            entry_payload: Payload = {
-                "id": extension_id,
-                "enabled": enabled,
-                "active_revision": revision,
-                "rollback_revision": previous_revision,
-                "revisions": revisions,
-            }
-            _record_doctor(entry_payload, revision, doctor)
-            extensions[extension_id] = entry_payload
-            _write_state(path, state)
-            changed = True
-    return {
-        "ok": True,
-        "schema_version": EXTENSION_OPERATION_SCHEMA_VERSION,
-        "operation": operation,
-        "dry_run": not execute,
-        "changed": changed,
-        "extension_id": extension_id,
-        "version": provider["version"],
-        "revision": revision,
-        "previous_revision": previous_revision,
-        "enabled": enabled if execute else None,
-        "doctor": doctor,
-        "rollback_available": previous_revision is not None,
-    }
-
-
-def enable_extension(
-    extension_id: str,
-    *,
-    state_file: str | Path,
-    execute: bool = False,
-) -> Payload:
-    path = Path(state_file).expanduser()
-    entry = _installed_entry(_read_state(path), extension_id)
-    active_revision, snapshot, manifest = _active_snapshot_and_manifest(entry)
-    already_enabled = bool(entry.get("enabled"))
-    incompatibility = _active_manifest_incompatibility(entry)
-    if incompatibility is not None:
-        raise ValueError(
-            f"{incompatibility}; upgrade to a compatible manifest or roll back"
-        )
-    doctor, location = probe_runtime_location(
-        manifest, location=snapshot.get("entrypoint_path"), execute=execute,
-    )
-    changed = False
-    if execute:
-        with exclusive_file_lock(path):
-            current_state = _read_state(path)
-            current_entry = _state_extensions(current_state).get(extension_id)
-            if (
-                not isinstance(current_entry, dict)
-                or current_entry.get("active_revision") != active_revision
-                or bool(current_entry.get("enabled")) != already_enabled
-            ):
-                raise ValueError("extension state changed during enable; retry")
-            if doctor["verified"]:
-                record_runtime_location(
-                    _entry_for_revision(current_entry, active_revision),
-                    location=location, expected=snapshot.get("entrypoint_path"),
-                )
-                current_entry["enabled"] = True
-                changed = not already_enabled
-            _record_doctor(current_entry, active_revision, doctor)
-            _write_state(path, current_state)
-        if not doctor["verified"]:
-            raise ValueError(
-                f"extension `{extension_id}` enable doctor is not ready: {doctor['status']}"
-            )
-    return {
-        "ok": True,
-        "schema_version": EXTENSION_OPERATION_SCHEMA_VERSION,
-        "operation": "enable",
-        "dry_run": not execute,
-        "changed": changed,
-        "would_change": not already_enabled,
-        "extension_id": extension_id,
-        "enabled": True if execute else already_enabled,
-        "active_revision": active_revision,
-        "doctor": doctor,
-    }
-
-
-def disable_extension(
-    extension_id: str,
-    *,
-    state_file: str | Path,
-    execute: bool = False,
-) -> Payload:
-    path = Path(state_file).expanduser()
-    lock = exclusive_file_lock(path) if execute else nullcontext()
-    with lock:
-        state = _read_state(path)
-        entry = _installed_entry(state, extension_id)
-        changed = bool(entry.get("enabled"))
-        if execute and changed:
-            entry["enabled"] = False
-            _write_state(path, state)
-    return {
-        "ok": True,
-        "schema_version": EXTENSION_OPERATION_SCHEMA_VERSION,
-        "operation": "disable",
-        "dry_run": not execute,
-        "changed": changed if execute else False,
-        "would_change": changed,
-        "extension_id": extension_id,
-        "enabled": False if execute else bool(entry.get("enabled")),
-        "active_revision": entry.get("active_revision"),
-    }
-
-
-def rollback_extension(
-    extension_id: str,
-    *,
-    state_file: str | Path,
-    execute: bool = False,
-) -> Payload:
-    path = Path(state_file).expanduser()
-    entry = _installed_entry(_read_state(path), extension_id)
-    target_revision = str(entry.get("rollback_revision") or "")
-    if not target_revision:
-        raise ValueError(f"extension `{extension_id}` has no rollback revision")
-    target = _entry_for_revision(entry, target_revision)
-    manifest = target.get("manifest")
-    if not isinstance(manifest, dict):
-        raise ValueError("extension rollback manifest is invalid")
-    target_provider = manifest.get("provider")
-    incompatibility = loopx_api_incompatibility(
-        target_provider.get("requires_loopx_api") if isinstance(target_provider, Mapping) else None,
-        context=f"extension `{extension_id}` rollback revision `{target_revision}`",
-    )
-    if incompatibility is not None:
-        # Probing the entrypoint cannot admit a snapshot this runtime rejects;
-        # refuse before switching rather than leaving an active revision that
-        # every reader then fails closed on.
-        raise ValueError(f"{incompatibility}; roll forward with a compatible manifest instead")
-    doctor, location = probe_runtime_location(
-        manifest, location=target.get("entrypoint_path"), execute=execute,
-    )
-    if execute and not doctor["verified"]:
-        raise ValueError(
-            f"extension `{extension_id}` rollback doctor is not ready: {doctor['status']}"
-        )
-    previous_revision = str(entry.get("active_revision") or "")
-    # Dry-run previews the enablement read before the probe; the execute path
-    # replaces it with the value committed under the lock below.
-    enabled = bool(entry.get("enabled"))
-    if execute:
-        with exclusive_file_lock(path):
-            current_state = _read_state(path)
-            current_entry = _installed_entry(current_state, extension_id)
-            if (
-                current_entry.get("active_revision") != previous_revision
-                or current_entry.get("rollback_revision") != target_revision
-            ):
-                raise ValueError("extension state changed during rollback; retry")
-            record_runtime_location(
-                _entry_for_revision(current_entry, target_revision),
-                location=location, expected=target.get("entrypoint_path"),
-            )
-            current_entry["active_revision"] = target_revision
-            current_entry["rollback_revision"] = previous_revision
-            _record_doctor(current_entry, target_revision, doctor)
-            # Rollback switches the active revision only; it does not undo an
-            # operator's enable/disable decision, including one that completed
-            # while the probe ran. The result must report what was committed
-            # here, not the pre-probe snapshot.
-            enabled = bool(current_entry.get("enabled"))
-            _write_state(path, current_state)
-    return {
-        "ok": True,
-        "schema_version": EXTENSION_OPERATION_SCHEMA_VERSION,
-        "operation": "rollback",
-        "dry_run": not execute,
-        "changed": execute,
-        "extension_id": extension_id,
-        "version": target.get("version"),
-        "revision": target_revision,
-        "previous_revision": previous_revision,
-        "enabled": enabled,
-        "doctor": doctor,
-    }
-
-
-def extension_status(
-    *,
-    state_file: str | Path,
-    extension_id: str | None = None,
-) -> Payload:
-    state = _read_state(Path(state_file).expanduser())
-    entries = _state_extensions(state)
-    if extension_id is not None:
-        entry = entries.get(extension_id)
-        if not isinstance(entry, dict):
-            raise ValueError(f"extension `{extension_id}` is not installed")
-        visible: list[Payload] = [entry]
-    else:
-        visible = [entry for entry in entries.values() if isinstance(entry, dict)]
-    return {
-        "ok": True,
-        "schema_version": EXTENSION_STATE_SCHEMA_VERSION,
-        "extensions": [
-            {
-                "id": entry.get("id"),
-                "enabled": bool(entry.get("enabled")),
-                "active_revision": entry.get("active_revision"),
-                "rollback_available": bool(entry.get("rollback_revision")),
-                # Missing legacy metadata is readable but unverified. Resolve
-                # its proof before parsing the active manifest; a valid proof
-                # must still match this runtime's extension API.
-                "doctor_verified": bool(entry.get("enabled"))
-                and _verified_entrypoint(entry) is not None
-                and _active_manifest_incompatibility(entry) is None,
-                "revision_count": len(_list_items(entry.get("revisions"))),
-            }
-            for entry in visible
-        ],
-    }
-
-
-def doctor_installed_extension(
-    extension_id: str,
-    *,
-    state_file: str | Path,
-    execute: bool = False,
-) -> Payload:
-    path = Path(state_file).expanduser()
-    entry = _installed_entry(_read_state(path), extension_id)
-    if not entry.get("enabled"):
-        return {
-            "ok": True,
-            "schema_version": EXTENSION_DOCTOR_SCHEMA_VERSION,
-            "extension_id": extension_id,
-            "status": "disabled",
-            "available": False,
-            "verified": False,
-            "entrypoint_identity": None,
-            "failure_kind": None,
-            "external_writes_performed": False,
-        }
-    active_revision, snapshot, manifest = _active_snapshot_and_manifest(entry)
-    incompatibility = _active_manifest_incompatibility(entry)
-    if incompatibility is not None:
-        # The snapshot was valid for the runtime that installed it; this
-        # runtime's extension API moved. No probe can repair that, so the
-        # doctor fails closed and, when executed, revokes the stale proof.
-        provider = manifest.get("provider")
-        doctor: Payload = {
-            "ok": True,
-            "schema_version": EXTENSION_DOCTOR_SCHEMA_VERSION,
-            "extension_id": extension_id,
-            "version": provider.get("version") if isinstance(provider, Mapping) else None,
-            "status": "api_incompatible",
-            "available": False,
-            "verified": False,
-            "entrypoint_identity": None,
-            "probed_entrypoint_identity": None,
-            "failure_kind": "api_incompatible",
-            "reason": incompatibility,
-            "external_writes_performed": False,
-        }
-        location: str | None = None
-    else:
-        doctor, location = probe_runtime_location(
-            manifest, location=snapshot.get("entrypoint_path"), execute=execute,
-        )
-    if execute:
-        with exclusive_file_lock(path):
-            current_state = _read_state(path)
-            current_entry = _state_extensions(current_state).get(extension_id)
-            if (
-                not isinstance(current_entry, dict)
-                or current_entry.get("active_revision") != active_revision
-                or not current_entry.get("enabled")
-            ):
-                raise ValueError("extension state changed during doctor; retry")
-            if incompatibility is not None:
-                current_entry.pop("doctor_verified_revision", None)
-                current_entry.pop("doctor_verified_entrypoint_identities", None)
-                current_entry.pop("doctor_verified_entrypoint_identity", None)
-            if doctor["verified"]:
-                record_runtime_location(
-                    _entry_for_revision(current_entry, active_revision),
-                    location=location, expected=snapshot.get("entrypoint_path"),
-                )
-            _record_doctor(current_entry, active_revision, doctor)
-            _write_state(path, current_state)
-    return doctor
-
-
-def doctor_enabled_extensions(
-    *,
-    state_file: str | Path,
-    execute: bool = False,
-) -> Payload:
-    """Revalidate every enabled extension after a runtime release transition.
-
-    Extension doctors are declared read-only provider probes. Running them as
-    one bounded batch lets installers and rollback paths refresh the runtime
-    identity without weakening the fail-closed activation fence.
-    """
-
-    path = Path(state_file).expanduser()
-    state = _read_state(path)
-    extension_ids = sorted(
-        str(extension_id)
-        for extension_id, entry in _state_extensions(state).items()
-        if isinstance(entry, Mapping) and entry.get("enabled")
-    )
-    doctors = [
-        doctor_installed_extension(
-            extension_id,
-            state_file=path,
-            execute=execute,
-        )
-        for extension_id in extension_ids
-    ]
-    verified_count = sum(bool(doctor.get("verified")) for doctor in doctors)
-    blocked_count = len(doctors) - verified_count if execute else 0
-    return {
-        "ok": blocked_count == 0,
-        "schema_version": EXTENSION_DOCTOR_BATCH_SCHEMA_VERSION,
-        "status": (
-            "ready"
-            if execute and blocked_count == 0
-            else "blocked"
-            if execute
-            else "probe_required"
-            if doctors
-            else "ready"
-        ),
-        "execute": execute,
-        "enabled_count": len(doctors),
-        "verified_count": verified_count,
-        "blocked_count": blocked_count,
-        "extensions": doctors,
-        "local_state_write_performed": execute and bool(doctors),
-        "external_writes_performed": False,
-    }
-
-
-def _verified_entrypoint(
-    entry: PayloadView,
-) -> ResolvedRuntimeEntrypoint | None:
-    active_revision = str(entry.get("active_revision") or "")
-    if entry.get("doctor_verified_revision") != active_revision:
-        return None
-    try:
-        snapshot = _entry_for_revision(entry, active_revision)
-    except ValueError:
-        return None
-    manifest = snapshot.get("manifest")
-    if not isinstance(manifest, Mapping):
-        return None
-    runtime = located_runtime(manifest, snapshot.get("entrypoint_path"))
-    identity = resolve_runtime_entrypoint(
-        runtime,
-        view_validators=declared_view_validators(manifest),
-    )
-    if identity is None or identity.identity not in _verified_identities(
-        entry, active_revision
-    ):
-        return None
-    return identity
-
-
-def _active_snapshot_and_manifest(entry: PayloadView) -> tuple[str, Payload, PayloadView]:
-    active_revision = str(entry.get("active_revision") or "")
-    snapshot = _entry_for_revision(entry, active_revision)
-    manifest = snapshot.get("manifest")
-    if not isinstance(manifest, Mapping):
-        raise ValueError("extension active manifest is invalid")
-    return active_revision, snapshot, manifest
-
-
-def _active_manifest(entry: PayloadView) -> PayloadView:
-    return _active_snapshot_and_manifest(entry)[2]
-
-
-def _active_manifest_incompatibility(entry: PayloadView) -> str | None:
-    """Re-check the installed snapshot against the runtime reading it.
-
-    `install`/`upgrade` validate `requires_loopx_api` when they load the
-    manifest, but the saved copy outlives that runtime. A later LoopX whose
-    extension API moved must treat the snapshot as incompatible, not ready.
-    """
-    manifest = _active_manifest(entry)
-    provider = manifest.get("provider")
-    if not isinstance(provider, Mapping):
-        return "extension active manifest is incomplete"
-    extension_id = str(provider.get("id") or entry.get("id") or "")
-    return loopx_api_incompatibility(
-        provider.get("requires_loopx_api"),
-        context=f"extension `{extension_id}` active manifest",
-    )
-
-
-def extension_catalog_entries(
-    extension_manifest_paths: Iterable[str | Path] = (),
-    *,
-    state_file: str | Path | None = None,
-) -> list[Payload]:
-    """Compose declared manifests with installed runtime lifecycle state."""
-
-    manifests: dict[str, PayloadView] = {}
-    lifecycle: dict[str, Payload] = {}
-    manifest: PayloadView
-    for manifest_path in extension_manifest_paths:
-        manifest = load_extension_manifest(manifest_path)
-        provider = manifest.get("provider")
-        if not isinstance(provider, Mapping):
-            raise ValueError("extension active manifest is invalid")
-        extension_id = str(provider["id"])
-        if extension_id in manifests:
-            raise ValueError(f"duplicate capability provider `{extension_id}`")
-        manifests[extension_id] = manifest
-        lifecycle[extension_id] = {
-            "declared": True,
-            "installed": False,
-            "enabled": False,
-            "ready": False,
-        }
-
-    if state_file is not None:
-        state = _read_state(Path(state_file).expanduser())
-        for extension_id, entry in _state_extensions(state).items():
-            if not isinstance(entry, Mapping):
-                raise ValueError(f"extension `{extension_id}` runtime entry is invalid")
-            manifest = _active_manifest(entry)
-            provider = manifest.get("provider")
-            if not isinstance(provider, Mapping) or provider.get("id") != extension_id:
-                raise ValueError(
-                    f"extension `{extension_id}` active manifest is invalid"
-                )
-            active_revision = str(entry.get("active_revision") or "")
-            declared = manifests.get(extension_id)
-            if declared is not None and _revision(declared) != active_revision:
-                # Two different manifests for one id: the installed state is
-                # the lifecycle source, so a declaration may only repeat it.
-                raise ValueError(
-                    f"duplicate capability provider `{extension_id}`: declared "
-                    f"manifest revision `{_revision(declared)}` differs from the "
-                    f"installed active revision `{active_revision}`"
-                )
-            manifests[extension_id] = manifest
-            enabled = bool(entry.get("enabled"))
-            compatible = _active_manifest_incompatibility(entry) is None
-            lifecycle[extension_id] = {
-                "declared": True,
-                "installed": True,
-                "enabled": enabled,
-                "ready": enabled and compatible and _verified_entrypoint(entry) is not None,
-                "active_revision": active_revision,
-            }
-
-    entries: list[Payload] = []
-    for extension_id, manifest in manifests.items():
-        provider = manifest.get("provider")
-        if not isinstance(provider, Mapping):
-            raise ValueError("extension active manifest is invalid")
-        normalized: Payload = deepcopy(dict(manifest))
-        normalized["provider"] = deepcopy(dict(provider)) | lifecycle[extension_id]
-        entries.append(normalized)
-    return entries
-
-
-def resolve_capability_extension_id(
-    *,
-    state_file: str | Path,
-    capability_id: str,
-    protocol: str,
-) -> str:
-    """Resolve one ready extension implementation without caller aliases."""
-
-    matching: list[str] = []
-    for entry in extension_catalog_entries(state_file=state_file):
-        provider = entry.get("provider")
-        if not isinstance(provider, Mapping) or not provider.get("ready"):
-            continue
-        if _matching_capability_implementations(
-            entry, capability_id=capability_id, protocol=protocol
-        ):
-            matching.append(str(provider["id"]))
-    if not matching:
-        raise ValueError(
-            f"no enabled, doctor-ready extension implements `{capability_id}` "
-            f"with protocol `{protocol}`"
-        )
-    if len(matching) != 1:
-        raise ValueError(
-            f"multiple enabled, doctor-ready extensions implement `{capability_id}` "
-            f"with protocol `{protocol}`: {matching}"
-        )
-    return matching[0]
-
-
-def _active_entry_resolution(
-    extension_id: str,
-    entry: PayloadView,
-    *,
-    verified_entrypoint: ResolvedRuntimeEntrypoint | None = None,
-) -> tuple[str, ResolvedRuntimeEntrypoint, PayloadView]:
-    if not entry.get("enabled"):
-        raise ValueError(f"extension `{extension_id}` is disabled")
-    incompatibility = _active_manifest_incompatibility(entry)
-    if incompatibility is not None:
-        raise ValueError(
-            f"{incompatibility}; upgrade to a compatible manifest or roll back"
-        )
-    active_revision = str(entry.get("active_revision") or "")
-    entrypoint = verified_entrypoint or _verified_entrypoint(entry)
-    if entrypoint is None:
-        raise ValueError(
-            f"extension `{extension_id}` doctor readiness is stale; run "
-            f"`loopx extension doctor {extension_id} --execute`"
-        )
-    return active_revision, entrypoint, _active_manifest(entry)
-
-
-def _resolved_active_extension(
-    extension_id: str,
-    *,
-    state_file: str | Path,
-) -> tuple[str, ResolvedRuntimeEntrypoint, PayloadView]:
-    entry = _installed_entry(_read_state(Path(state_file).expanduser()), extension_id)
-    return _active_entry_resolution(extension_id, entry)
-
-
-def resolve_extension_activation(
-    extension_id: str,
-    *,
-    state_file: str | Path,
-    required_permissions: Sequence[str] = (),
-) -> Payload:
-    """Resolve one enabled, revision-bound extension compatibility delegate."""
-
-    active_revision, _, manifest = _resolved_active_extension(
-        extension_id,
-        state_file=state_file,
-    )
-    provider = manifest.get("provider")
-    if not isinstance(provider, Mapping):
-        raise ValueError("extension active manifest is incomplete")
-    declared_permissions = {
-        str(permission)
-        for permission in _list_items(provider.get("permissions"))
-        if str(permission).strip()
-    }
-    required = {
-        str(permission).strip()
-        for permission in required_permissions
-        if str(permission).strip()
-    }
-    missing = sorted(required - declared_permissions)
-    if missing:
-        raise ValueError(
-            f"extension `{extension_id}` does not declare permissions {missing}"
-        )
-    return {
-        "schema_version": EXTENSION_ACTIVATION_SCHEMA_VERSION,
-        "extension_id": extension_id,
-        "provider_version": provider.get("version"),
-        "revision": active_revision,
-        "enabled": True,
-        "doctor_verified": True,
-        "required_permissions": sorted(required),
-    }
-
-
-def _build_runtime_binding(
-    extension_id: str,
-    *,
-    active_revision: str,
-    verified_entrypoint: ResolvedRuntimeEntrypoint,
-    manifest: PayloadView,
-    protocol: str,
-    permission: str,
-    capability_id: str | None = None,
-) -> Payload:
-    provider = manifest.get("provider")
-    runtime = extension_runtime(manifest)
-    if not isinstance(provider, Mapping) or (
-        capability_id is not None and not isinstance(manifest.get("implementations"), list)
-    ):
-        raise ValueError("extension active manifest is incomplete")
-    if permission not in _list_items(provider.get("permissions")):
-        raise ValueError(
-            f"extension `{extension_id}` does not declare permission `{permission}`"
-        )
-    if permission not in _list_items(runtime.get("required_permissions")):
-        raise ValueError(
-            f"extension `{extension_id}` runtime does not require permission "
-            f"`{permission}`"
-        )
-    if capability_id is not None:
-        matching = _matching_capability_implementations(
-            manifest, capability_id=capability_id, protocol=protocol
-        )
-        if len(matching) != 1 or runtime.get("protocol") != protocol:
-            raise ValueError(
-                f"extension `{extension_id}` does not implement `{capability_id}` "
-                f"with protocol `{protocol}`"
-            )
-    elif runtime.get("protocol") != protocol:
-        raise ValueError(
-            f"extension `{extension_id}` does not expose runtime protocol `{protocol}`"
-        )
-    args = _list_items(runtime.get("args"))
-    return {
-        "schema_version": EXTENSION_BINDING_SCHEMA_VERSION,
-        "extension_id": extension_id,
-        "provider_version": provider.get("version"),
-        "revision": active_revision,
-        "protocol": protocol,
-        "argv": [*verified_entrypoint.argv_prefix, *args],
-        "environment_path_prefix": verified_entrypoint.path_prefix,
-        "doctor_argv": [
-            *verified_entrypoint.argv_prefix,
-            *args,
-            *_list_items(runtime.get("doctor_args")),
-        ],
-        "timeout_seconds": runtime["timeout_seconds"],
-    }
-
-
-def resolve_extension_binding(
-    extension_id: str,
-    *,
-    state_file: str | Path,
-    capability_id: str,
-    protocol: str,
-    permission: str,
-) -> Payload:
-    entry = _installed_entry(_read_state(Path(state_file).expanduser()), extension_id)
-    return _capability_binding_from_entry(
-        extension_id,
-        entry=entry,
-        capability_id=capability_id,
-        protocol=protocol,
-        permission=permission,
-    )
-
-
-def _capability_binding_from_entry(
-    extension_id: str,
-    *,
-    entry: PayloadView,
-    capability_id: str,
-    protocol: str,
-    permission: str,
-    verified_entrypoint: ResolvedRuntimeEntrypoint | None = None,
-) -> Payload:
-    active_revision, entrypoint, manifest = _active_entry_resolution(
-        extension_id,
-        entry,
-        verified_entrypoint=verified_entrypoint,
-    )
-    return _build_runtime_binding(
-        extension_id,
-        active_revision=active_revision,
-        verified_entrypoint=entrypoint,
-        manifest=manifest,
-        protocol=protocol,
-        permission=permission,
-        capability_id=capability_id,
-    )
-
-
-def _matching_capability_implementations(
-    manifest: PayloadView,
-    *,
-    capability_id: str,
-    protocol: str,
-) -> list[PayloadView]:
-    implementations = manifest.get("implementations")
-    if not isinstance(implementations, list):
-        return []
-    return [
-        item
-        for item in implementations
-        if isinstance(item, Mapping)
-        and item.get("capability_id") == capability_id
-        and item.get("protocol") == protocol
-    ]
-
-
-def _optional_binding_for_entry(
-    extension_id: str,
-    *,
-    entry: PayloadView,
-    capability_id: str,
-    protocol: str,
-    permission: str,
-) -> ExtensionCapabilityResolution:
-    manifest = _active_manifest(entry)
-    provider = manifest.get("provider")
-    verified_entrypoint = _verified_entrypoint(entry)
-    if (
-        not isinstance(provider, Mapping)
-        or _active_manifest_incompatibility(entry) is not None
-        or not _matching_capability_implementations(
-            manifest, capability_id=capability_id, protocol=protocol
-        )
-    ):
-        return ExtensionCapabilityResolution(
-            status="extension_incompatible",
-            extension_id=extension_id,
-            installed=True,
-            enabled=bool(entry.get("enabled")),
-            doctor_verified=verified_entrypoint is not None,
-            next_action="install_compatible_extension",
-        )
-    if not entry.get("enabled"):
-        return ExtensionCapabilityResolution(
-            status=EXTENSION_DISABLED_STATUS,
-            extension_id=extension_id,
-            installed=True,
-            enabled=False,
-            doctor_verified=False,
-            next_action="enable_extension",
-        )
-    if verified_entrypoint is None:
-        return ExtensionCapabilityResolution(
-            status=EXTENSION_DOCTOR_NOT_READY_STATUS,
-            extension_id=extension_id,
-            installed=True,
-            enabled=True,
-            doctor_verified=False,
-            next_action="run_extension_doctor",
-        )
-    try:
-        binding = _capability_binding_from_entry(
-            extension_id,
-            entry=entry,
-            capability_id=capability_id,
-            protocol=protocol,
-            permission=permission,
-            verified_entrypoint=verified_entrypoint,
-        )
-    except ValueError:
-        return ExtensionCapabilityResolution(
-            status="extension_incompatible",
-            extension_id=extension_id,
-            installed=True,
-            enabled=True,
-            doctor_verified=True,
-            next_action="install_compatible_extension",
-        )
-    return ExtensionCapabilityResolution(
-        status="ready",
-        extension_id=extension_id,
-        installed=True,
-        enabled=True,
-        doctor_verified=True,
-        next_action=None,
-        binding=binding,
-    )
-
-
-def resolve_optional_capability_binding(
-    *,
-    state_file: str | Path,
-    capability_id: str,
-    protocol: str,
-    permission: str,
-    extension_id: str | None = None,
-) -> ExtensionCapabilityResolution:
-    """Resolve selection, lifecycle readiness, and binding from one state read."""
-
-    try:
-        state = _read_state(Path(state_file).expanduser())
-        entries = _state_extensions(state)
-        if extension_id is not None:
-            entry = entries.get(extension_id)
-            if not isinstance(entry, Mapping):
-                return ExtensionCapabilityResolution(
-                    status="extension_not_installed",
-                    extension_id=extension_id,
-                    installed=False,
-                    enabled=False,
-                    doctor_verified=False,
-                    next_action="install_extension",
-                )
-            return _optional_binding_for_entry(
-                extension_id,
-                entry=entry,
-                capability_id=capability_id,
-                protocol=protocol,
-                permission=permission,
-            )
-
-        candidates: list[tuple[str, PayloadView]] = []
-        for candidate_id, candidate_entry in entries.items():
-            if not isinstance(candidate_entry, Mapping):
-                raise ValueError(
-                    f"extension `{candidate_id}` runtime entry is invalid"
-                )
-            manifest = _active_manifest(candidate_entry)
-            if _matching_capability_implementations(
-                manifest, capability_id=capability_id, protocol=protocol
-            ):
-                candidates.append((str(candidate_id), candidate_entry))
-        resolutions = [
-            _optional_binding_for_entry(
-                candidate_id,
-                entry=candidate_entry,
-                capability_id=capability_id,
-                protocol=protocol,
-                permission=permission,
-            )
-            for candidate_id, candidate_entry in candidates
-        ]
-    except (OSError, ValueError):
-        return ExtensionCapabilityResolution(
-            status="extension_state_unavailable",
-            extension_id=extension_id,
-            installed=None,
-            enabled=None,
-            doctor_verified=None,
-            next_action="repair_extension_state",
-        )
-
-    ready = [item for item in resolutions if item.status == "ready"]
-    if len(ready) == 1:
-        return ready[0]
-    if len(ready) > 1:
-        return ExtensionCapabilityResolution(
-            status="extension_provider_ambiguous",
-            extension_id=None,
-            installed=True,
-            enabled=True,
-            doctor_verified=True,
-            next_action="select_extension_id",
-        )
-    if len(resolutions) == 1:
-        return resolutions[0]
-    return ExtensionCapabilityResolution(
-        status=(
-            "extension_provider_not_installed"
-            if not resolutions
-            else "extension_provider_not_ready"
-        ),
-        extension_id=None,
-        installed=bool(resolutions),
-        enabled=any(item.enabled is True for item in resolutions),
-        doctor_verified=False,
-        next_action=(
-            "install_or_select_extension"
-            if not resolutions
-            else "select_or_repair_extension"
-        ),
-    )
-
-
-def resolve_extension_runtime_binding(
-    extension_id: str,
-    *,
-    state_file: str | Path,
-    protocol: str,
-    permission: str,
-) -> Payload:
-    """Resolve an extension runtime without coupling dispatch to capability metadata."""
-
-    active_revision, verified_entrypoint, manifest = _resolved_active_extension(
-        extension_id,
-        state_file=state_file,
-    )
-    return _build_runtime_binding(
-        extension_id,
-        active_revision=active_revision,
-        verified_entrypoint=verified_entrypoint,
-        manifest=manifest,
-        protocol=protocol,
-        permission=permission,
-    )
+from .runtime_lifecycle import (
+    disable_extension as disable_extension,
+    doctor_enabled_extensions as doctor_enabled_extensions,
+    doctor_installed_extension as doctor_installed_extension,
+    enable_extension as enable_extension,
+    extension_catalog_entries as extension_catalog_entries,
+    extension_status as extension_status,
+    install_extension as install_extension,
+    rollback_extension as rollback_extension,
+)
+from .runtime_state import (
+    EXTENSION_ACTIVATION_SCHEMA_VERSION as EXTENSION_ACTIVATION_SCHEMA_VERSION,
+    EXTENSION_BINDING_SCHEMA_VERSION as EXTENSION_BINDING_SCHEMA_VERSION,
+    EXTENSION_DISABLED_STATUS as EXTENSION_DISABLED_STATUS,
+    EXTENSION_DOCTOR_BATCH_SCHEMA_VERSION as EXTENSION_DOCTOR_BATCH_SCHEMA_VERSION,
+    EXTENSION_DOCTOR_NOT_READY_STATUS as EXTENSION_DOCTOR_NOT_READY_STATUS,
+    EXTENSION_OPERATION_SCHEMA_VERSION as EXTENSION_OPERATION_SCHEMA_VERSION,
+    EXTENSION_PROVIDER_READINESS_SCHEMA_VERSION as EXTENSION_PROVIDER_READINESS_SCHEMA_VERSION,
+    EXTENSION_RUN_SCHEMA_VERSION as EXTENSION_RUN_SCHEMA_VERSION,
+    EXTENSION_STATE_SCHEMA_VERSION as EXTENSION_STATE_SCHEMA_VERSION,
+    MAX_EXTENSION_REQUEST_BYTES as MAX_EXTENSION_REQUEST_BYTES,
+    MAX_EXTENSION_RESPONSE_BYTES as MAX_EXTENSION_RESPONSE_BYTES,
+    MAX_REVISIONS as MAX_REVISIONS,
+    MAX_VERIFIED_ENTRYPOINTS as MAX_VERIFIED_ENTRYPOINTS,
+    ExtensionCapabilityResolution as ExtensionCapabilityResolution,
+    ExtensionCatalogEntry as ExtensionCatalogEntry,
+    ExtensionDoctorNotReadyError as ExtensionDoctorNotReadyError,
+    ExtensionHookAdapterEntry as ExtensionHookAdapterEntry,
+    ExtensionRuntimeBinding as ExtensionRuntimeBinding,
+    _active_manifest as _active_manifest,
+    _active_manifest_incompatibility as _active_manifest_incompatibility,
+    _coerce_object_dict,
+    _empty_state as _empty_state,
+    _entry_for_revision as _entry_for_revision,
+    _manifest_snapshot as _manifest_snapshot,
+    _read_state as _read_state,
+    _record_doctor as _record_doctor,
+    _resolved_active_extension as _resolved_active_extension,
+    _retain_revisions as _retain_revisions,
+    _revision as _revision,
+    _runtime as _runtime,
+    _verified_entrypoint as _verified_entrypoint,
+    _verified_identities as _verified_identities,
+    _write_state as _write_state,
+    default_extension_state_file as default_extension_state_file,
+)
 
 
 def _serialize_extension_request(
-    request: PayloadView,
+    request: Mapping[str, object],
     *,
     operation: str,
 ) -> bytes:
@@ -1187,21 +98,14 @@ def _parse_extension_response(response: bytes) -> tuple[bool, object]:
         return False, None
 
 
-def run_standalone_extension(
+def _validate_standalone_run(
     extension_id: str,
     *,
-    state_file: str | Path,
-    request: PayloadView,
-    execute: bool = False,
-) -> Payload:
-    """Run one lifecycle-gated standalone extension over bounded JSON stdin/stdout."""
-
-    active_revision, verified_entrypoint, manifest = _resolved_active_extension(
-        extension_id,
-        state_file=state_file,
-    )
+    manifest: Mapping[str, object],
+    request: Mapping[str, object],
+) -> tuple[Mapping[str, object], Mapping[str, object], list[str], bytes]:
     provider = manifest.get("provider")
-    runtime = extension_runtime(manifest)
+    runtime = _runtime(manifest)
     if not isinstance(provider, Mapping):
         raise ValueError("extension active manifest is incomplete")
     if manifest.get("capabilities") or manifest.get("implementations"):
@@ -1212,11 +116,15 @@ def run_standalone_extension(
     if not isinstance(request, Mapping):
         raise ValueError("extension run request must be a JSON object")
 
+    raw_required = runtime.get("required_permissions")
     required_permissions = [
-        str(value) for value in _list_items(runtime.get("required_permissions"))
+        str(value)
+        for value in (raw_required if isinstance(raw_required, list) else [])
     ]
+    raw_declared = provider.get("permissions")
     declared_permissions = {
-        str(value) for value in _list_items(provider.get("permissions"))
+        str(value)
+        for value in (raw_declared if isinstance(raw_declared, list) else [])
     }
     missing_permissions = sorted(set(required_permissions) - declared_permissions)
     if missing_permissions:
@@ -1231,34 +139,25 @@ def run_standalone_extension(
             "effect dispatch, so use a capability or domain command that owns "
             "policy checks and a request-bound execution envelope"
         )
-
     request_bytes = _serialize_extension_request(request, operation="run")
+    return provider, runtime, required_permissions, request_bytes
 
-    receipt: Payload = {
-        "ok": True,
-        "schema_version": EXTENSION_RUN_SCHEMA_VERSION,
-        "operation": "run",
-        "extension_id": extension_id,
-        "provider_version": provider.get("version"),
-        "revision": active_revision,
-        "protocol": runtime["protocol"],
-        "required_permissions": required_permissions,
-        "dry_run": not execute,
-        "executed": False,
-        "status": "ready" if not execute else "running",
-        "input_schema_version": request.get("schema_version"),
-    }
-    if not execute:
-        return receipt
 
-    argv = [*verified_entrypoint.argv_prefix, *(str(v) for v in _list_items(runtime.get("args")))]
+def _execute_standalone_process(
+    receipt: dict[str, object],
+    *,
+    argv: list[str],
+    request_bytes: bytes,
+    timeout_seconds: int,
+    env: Mapping[str, str] | None,
+) -> dict[str, object]:
     try:
         completed = run_capped_process(
             argv,
             stdin=request_bytes,
-            timeout_seconds=_int_value(runtime.get("timeout_seconds"), "extension active manifest is incomplete"),
+            timeout_seconds=timeout_seconds,
             output_limit_bytes=MAX_EXTENSION_RESPONSE_BYTES,
-            env=runtime_process_environment(verified_entrypoint.path_prefix),
+            env=env,
         )
     except OSError:
         return {
@@ -1305,29 +204,57 @@ def run_standalone_extension(
     }
 
 
-def resolve_capability_binding(
+def run_standalone_extension(
+    extension_id: str,
     *,
     state_file: str | Path,
-    capability_id: str,
-    protocol: str,
-    permission: str,
-) -> Payload:
-    extension_id = resolve_capability_extension_id(
-        state_file=state_file,
-        capability_id=capability_id,
-        protocol=protocol,
-    )
-    return resolve_extension_binding(
+    request: Mapping[str, object],
+    execute: bool = False,
+) -> dict[str, object]:
+    """Run one lifecycle-gated standalone extension over bounded JSON stdin/stdout."""
+    active_revision, verified_entrypoint, manifest = _resolved_active_extension(
         extension_id,
         state_file=state_file,
-        capability_id=capability_id,
-        protocol=protocol,
-        permission=permission,
+    )
+    provider, runtime, required_permissions, request_bytes = _validate_standalone_run(
+        extension_id,
+        manifest=manifest,
+        request=request,
+    )
+    receipt: dict[str, object] = {
+        "ok": True,
+        "schema_version": EXTENSION_RUN_SCHEMA_VERSION,
+        "operation": "run",
+        "extension_id": extension_id,
+        "provider_version": provider.get("version"),
+        "revision": active_revision,
+        "protocol": runtime["protocol"],
+        "required_permissions": required_permissions,
+        "dry_run": not execute,
+        "executed": False,
+        "status": "ready" if not execute else "running",
+        "input_schema_version": request.get("schema_version"),
+    }
+    if not execute:
+        return receipt
+
+    raw_args = runtime.get("args")
+    args = [str(value) for value in raw_args] if isinstance(raw_args, list) else []
+    argv = [*verified_entrypoint.argv_prefix, *args]
+    raw_timeout = runtime["timeout_seconds"]
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        raise ValueError("extension runtime timeout is invalid")
+    return _execute_standalone_process(
+        receipt,
+        argv=argv,
+        request_bytes=request_bytes,
+        timeout_seconds=int(raw_timeout),
+        env=runtime_process_environment(verified_entrypoint.path_prefix),
     )
 
 
 def _runtime_binding_invocation(
-    binding: PayloadView,
+    binding: Mapping[str, object],
 ) -> tuple[list[str], float]:
     if binding.get("schema_version") != EXTENSION_BINDING_SCHEMA_VERSION:
         raise ValueError(
@@ -1346,22 +273,36 @@ def _runtime_binding_invocation(
     timeout_seconds = float(raw_timeout)
     if not math.isfinite(timeout_seconds) or not 1 <= timeout_seconds <= 120:
         raise ValueError("extension runtime binding timeout is invalid")
-    return argv, timeout_seconds
+    return [str(value) for value in argv], timeout_seconds
 
 
 def execute_extension_runtime_binding(
-    binding: PayloadView,
+    binding: Mapping[str, object],
     *,
-    request: PayloadView,
+    request: Mapping[str, object],
     environment: Mapping[str, str] | None = None,
-) -> Payload:
-    """Execute a resolved binding after its capability authorizes the request."""
+) -> dict[str, object]:
+    """Dispatch a protocol-specific binding. Profiled operations need their admission owner."""
+    provider = request.get("provider")
+    if ("integration_profile_digest" in binding or "operation" in binding
+            or (isinstance(provider, Mapping) and "profile_digest" in provider)):
+        raise ValueError("profiled external operations require capability admission")
+    return _execute_extension_runtime_binding(binding, request=request, environment=environment)
 
+
+def _execute_extension_runtime_binding(
+    binding: Mapping[str, object],
+    *,
+    request: Mapping[str, object],
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Run the transport after the protocol owner admits this operation."""
     argv, timeout_seconds = _runtime_binding_invocation(binding)
     request_bytes = _serialize_extension_request(request, operation="runtime")
-    path_prefix = binding.get("environment_path_prefix")
-    if path_prefix is not None and not isinstance(path_prefix, str):
+    raw_prefix = binding.get("environment_path_prefix")
+    if raw_prefix is not None and not isinstance(raw_prefix, str):
         raise ValueError("extension runtime search directory must be absolute")
+    path_prefix = raw_prefix
     try:
         completed = run_capped_process(
             argv,
@@ -1383,4 +324,4 @@ def execute_extension_runtime_binding(
         raise RuntimeError("extension provider returned a non-object")
     if completed.returncode != 0 or provider_result.get("ok") is False:
         raise RuntimeError("extension provider reported failure")
-    return provider_result
+    return _coerce_object_dict(provider_result)

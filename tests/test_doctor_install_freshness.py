@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -335,6 +336,15 @@ def test_duplicate_skill_routes_fail_closed(tmp_path: Path) -> None:
     assert freshness["externally_managed_skills"] is False
 
 
+def _installed_distribution(*, installer):
+    return {
+        "available": True,
+        "kind": "python_distribution",
+        "version": "0.4.8",
+        "installer": installer,
+    }
+
+
 def test_python_distribution_uses_pip_native_upgrade_path(tmp_path: Path) -> None:
     freshness = build_install_freshness(
         command_path=tmp_path / "loopx",
@@ -346,12 +356,7 @@ def test_python_distribution_uses_pip_native_upgrade_path(tmp_path: Path) -> Non
                 "required_phrases": True,
             }
         },
-        python_distribution={
-            "available": True,
-            "kind": "python_distribution",
-            "version": "0.4.8",
-            "installer": "pip",
-        },
+        python_distribution=_installed_distribution(installer="pip"),
     )
 
     assert freshness["status"] == "python_distribution"
@@ -398,12 +403,7 @@ def test_unknown_distribution_installer_has_no_guessed_upgrade_command(tmp_path:
         release_root=None,
         repo_root=tmp_path,
         skills={"loopx-project": {"exists": True, "required_phrases": True}},
-        python_distribution={
-            "available": True,
-            "kind": "python_distribution",
-            "version": "0.4.8",
-            "installer": "custom-manager",
-        },
+        python_distribution=_installed_distribution(installer="custom-manager"),
     )
 
     assert freshness["python_distribution_installer"] == "custom-manager"
@@ -453,12 +453,7 @@ def test_python_distribution_ignores_archive_manifest_version(tmp_path: Path) ->
             "git_commit": "b" * 40,
             "revision_relation": "installed_behind",
         },
-        python_distribution={
-            "available": True,
-            "kind": "python_distribution",
-            "version": "0.4.8",
-            "installer": "pip",
-        },
+        python_distribution=_installed_distribution(installer="pip"),
         now=datetime(2026, 7, 13, 4, tzinfo=timezone.utc),
     )
 
@@ -481,6 +476,23 @@ def test_current_python_console_script_is_recognized(
     assert current_script_invocation_path() == console_script.resolve()
 
 
+@pytest.mark.parametrize("matching_path", [True, False])
+def test_windows_console_script_uses_the_original_executable_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching_path: bool,
+) -> None:
+    console_script = tmp_path / "loopx.exe"
+    console_script.touch()
+    other_script = tmp_path / "other" / console_script.name
+    other_script.parent.mkdir()
+    other_script.touch()
+    original = console_script if matching_path else other_script
+    monkeypatch.setattr("loopx.doctor.os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr("loopx.doctor.sys.argv", [str(console_script.with_suffix("")), "doctor"])
+    monkeypatch.setattr("loopx.doctor.sys.orig_argv", ["python.exe", str(original), "doctor"])
+
+    assert current_script_invocation_path() == (console_script.resolve() if matching_path else None)
+
+
 def test_python_distribution_missing_skills_recommends_repair(tmp_path: Path) -> None:
     freshness = build_install_freshness(
         command_path=tmp_path / "loopx",
@@ -492,12 +504,7 @@ def test_python_distribution_missing_skills_recommends_repair(tmp_path: Path) ->
                 "required_phrases": False,
             }
         },
-        python_distribution={
-            "available": True,
-            "kind": "python_distribution",
-            "version": "0.4.8",
-            "installer": "pip",
-        },
+        python_distribution=_installed_distribution(installer="pip"),
     )
 
     assert freshness["status"] == "repair_recommended"

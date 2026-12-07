@@ -33,7 +33,7 @@ flowchart LR
     READ["Bounded scan + exact read<br/>freshness · revision · conflicts"]
     EVIDENCE["Evidence packet<br/>accepted · rejected · stale · conflicting"]
     PROPOSAL["Decision proposal<br/>recommendation · alternatives · stop list"]
-    REVIEW["Review settlement<br/>approve · reject · defer · no change"]
+    REVIEW["Review settlement<br/>approve · reject · defer · observed · no change"]
     CORE["LoopX lifecycle<br/>todo · user gate · event"]
     OUTCOME["Outcome receipt<br/>later observed result"]
     MEMORY["Reward Memory<br/>reviewed reusable experience"]
@@ -106,13 +106,14 @@ change touches.
 | `assembler.py` | Deterministic authority rebase, advisory recall assembly, `decision_source_coverage_v0` |
 | `freshness.py` | Per-source freshness reports and capture host health projection |
 | `packets.py` | Public-safe evidence, proposal, review and outcome packets |
-| `review_settlement.py` | Owner-gated or quiet settlement of one assembly |
+| `review_settlement.py` | Owner-gated or evidence-only settlement of one assembly |
 | `cursor_commit.py` | Validated private cursor commit after settlement |
 | `private_state.py` | Private cursor and pending-settlement file IO |
 | `outcome_feedback.py` | Audited feedback from outcomes into Reward Memory |
 | `capture.py` | Opt-in source-reference capture and `capture-status` |
 | `capture_recovery.py` | Reference-preserving capture diagnosis and recovery |
 | `extension_provider.py` | Advisory context provider delivered by an extension (`decision_context_advisory_provider_v0`) |
+| `turn_start_hook.py` | Opt-in host-local Agent turn-start hook binding and public-safe freshness/change view |
 | `architecture.py` | `architecture` readback of the capability contract |
 | `catalog_entry.py` | Capability catalog record |
 | `cli.py` | Every `loopx decision-context` subcommand and its rendering |
@@ -137,12 +138,12 @@ To add an observable field:
 |---|---|---|
 | `decision_evidence_packet_v0` | What should the decision trust now? | Changed facts, accepted recall, stale/rejected claims, conflicts, revisions, provider health |
 | `decision_proposal_v0` | What should happen next? | Objective scores, recommendation, alternatives, actions, stop list |
-| `decision_review_receipt_v0` | What did the owner decide about the proposal? | Approve/reject/defer gate evidence, or an explicit quiet no-change settlement |
+| `decision_review_receipt_v0` | How was the evidence or proposal reviewed? | Approve/reject/defer gate evidence, observed facts without action authority, or explicit quiet no-change |
 | `decision_outcome_receipt_v0` | What happened after the decision? | Accepted decision, transitions, outcomes, invalidated assumptions, review time |
 
 The evidence packet is intended to be deterministic and auditable. The
 proposal is explicitly advisory. The review receipt settles whether the source
-material has been consumed; it is not proof of a future outcome. The outcome
+material has been consumed. The outcome
 receipt is append-only evidence; only a verified outcome may later become a
 Reward Memory candidate, and that candidate still follows Reward Memory review
 and activation.
@@ -234,8 +235,7 @@ invalid or mismatched profiles cannot call a provider. A failed recall clears
 old hits and shows the native status; restore the provider or corpus and retry.
 Use the optional retrieval controls for a one-off scope or result limit. Native
 scores apply only within that provider, not across providers or as confidence.
-The page does not enable automatic capture, host hooks, Reward Memory bindings,
-evidence settlement or execution authority. Switching between memory purposes
+Switching between memory purposes
 preserves the temporary profile, question and completed hits; an in-flight recall
 is cancelled when its pane is deactivated. Its recalled text remains private
 and untrusted; it is not a public artifact or a validated decision.
@@ -333,7 +333,11 @@ loopx decision-context settle-review \
 ```
 
 For an explicit semantic `no_change`, omit `--proposal-json` and
-`--source-event-id`; no user gate is created. Preview by omitting `--execute`.
+`--source-event-id`; no user gate is created. For reviewed new facts that do not
+propose an action, also pass `--disposition observed`. This requires a material
+semantic rebase; an empty rebase cannot settle, and collection alone is not
+review. An observed receipt is not a quiet no-op and does not confirm authority
+or approve any proposal. Preview by omitting `--execute`.
 These commands write only the caller-selected private pending/cursor state and
 the existing local rollout event log. They grant no trading, external action,
 or other irreversible authority. Removing the private profile disables the
@@ -435,7 +439,7 @@ history, pagination, late edits, deletion visibility and deadlines remain provid
 contracts. Providers must support deterministic bounded replay; an unavailable
 captured revision raises a hold rather than reviewing substituted content. Use
 an explicit current-source rebase and ordinary reviewed settlement when historical
-replay is impossible. Capture health is not proof of complete decision coverage.
+replay is impossible.
 
 To stop collection, set `automatic_capture=false` and unload the host scheduler.
 Existing reviewable batches remain private and can still be prepared. To roll
@@ -491,8 +495,7 @@ The existing `max_pending_batches=N` still bounds active batches. Held history
 has a separate cap of N; new hold/restart operations stop after 2N audit records
 (at most one rollback per applicable receipt). No automatic eviction, compaction
 or repeated capacity increase is performed. At that bound, preserve/export the
-private spool and make an explicit retention decision; increasing the limit is
-not evidence consumption. A hold is explicit, not an automatic fairness policy.
+private spool and make an explicit retention decision. A hold is explicit, not an automatic fairness policy.
 It can isolate a noisy source; reserved source windows additionally prevent a
 busy source from borrowing other sources' future capacity. Neither mechanism
 replaces semantic review: a full source needs oldest-batch review or explicit
@@ -544,6 +547,41 @@ ticked within `max(2 × interval, interval + 600s)` (for example a scheduler sti
 pointing at a deleted checkout), when the last tick failed, when the spool is
 gone, or when a recorded source is stale or failing. Remove the record of a
 deliberately retired host.
+
+### Opt-in Host-Local Turn-Start Hook Binding
+
+Decision Context remains **default off** on `quota should-run` and `turn run-once`.
+Untouched runtimes and unbound Agents make zero provider or RPC calls. An operator
+can explicitly bind a registered `(goal_id, agent_id)` lane to an existing private
+profile through the transactional host-local binding store under
+`<runtime-root>/decision-context/agent-bindings/`:
+
+```bash
+loopx decision-context hook read \
+  --goal-id <goal-id> --agent-id <agent-id> --format json
+
+loopx decision-context hook bind \
+  --goal-id <goal-id> --agent-id <agent-id> \
+  --profile <private-profile.json> \
+  [--cursor-state <reviewed-cursors.json>] \
+  [--spool <private-capture.sqlite>] \
+  [--mode prepare_evidence|source_manifest|capture_status] \
+  --expected-revision none --operation-id bind-ops-v1 \
+  --execute --format json
+```
+
+Once bound, `quota should-run` and `turn run-once` invoke the read-only
+`decision_context.turn_context` hook (`capability_id=decision-context`) and deliver
+a public-safe `decision_context_hook_view_v1` summary (`changed_source_ids`,
+`alerted_source_ids`, `uncovered_p0_source_ids`, `freshness_counts`, advisory
+recall health, and bounded follow-up commands) into `work_context.sources`.
+Private file paths, cursors, and source bodies never enter the hook receipt or
+turn packet, and turn-start observations never commit cursors. While bound,
+read-only CLI commands (`inspect-profile`, `source-manifest`, `prepare-evidence`,
+`recall-context`, `capture-status`) can omit `--profile` (and `--cursor-state` /
+`--spool`) to resolve the bound private locators in-process. Use `hook unbind`
+with the current `--expected-revision` to retire the binding and invalidate
+cached turn assumptions.
 
 ## Relationship To Other Capabilities
 

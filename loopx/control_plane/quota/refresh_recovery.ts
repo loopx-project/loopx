@@ -5,6 +5,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject, requireJsonObject } from "../runtime_decode.ts";
 import { normalizeDeliveryWorkspaceSnapshot } from "../agents/delivery_workspace.ts";
 
+import {needsCheckpointSupplement} from "./settlement_phase.ts";
 import { decodeExternalDelivery, type ExternalDeliveryRequest } from "./refresh_external_delivery.ts";
 
 export interface RefreshRetryRequest {
@@ -108,9 +109,9 @@ export function refreshRecovery(
     ? normalizeDeliveryWorkspaceSnapshot(prior.delivery_workspace) : null;
   const missingWorkspace = request.workspace_requested && workspaceRequirement !== "not_required" &&
     workspace === null;
-  // A material poll is not a completed refresh: its receipt-bound first
-  // workspace supplement may author next-action/vision through normal refresh
-  // validation. Once appended, the recovery digests restore strict replay.
+  // The receipt-bound first workspace supplement of a material poll may author
+  // next-action/vision through normal refresh validation. Once appended, the
+  // recovery digests restore strict replay.
   const firstMonitorCloseout = missingWorkspace && isMaterialMonitorPoll(prior) &&
     prior.refresh_recovery == null && checkpoint === null;
   if (firstMonitorCloseout) {
@@ -145,7 +146,7 @@ export function refreshRecovery(
     }
   }
   if (wantsVision && digest !== priorDigest) {
-    if (checkpoint?.decision !== "missing_required" || checkpoint.satisfied !== false) {
+    if (!needsCheckpointSupplement(checkpoint)) {
       return result("reject", "committed_vision_decision_conflict");
     }
     if (laterAgentVision) return result("reject", "checkpoint_superseded_by_later_vision");

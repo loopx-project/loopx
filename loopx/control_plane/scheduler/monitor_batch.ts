@@ -3,6 +3,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthoritySha256, requireAuthorityStoreId} from "../coordination/authority_store_codec.ts";
 import {normalizeRegisteredTodoAgents, normalizeTodoAgent, stripPythonWhitespace} from "../coordination/todo_agents.ts";
+import type {CoordinationProjectionMutation} from "../coordination/coordination_projection.ts";
 import {TODO_DOMAIN_ITEM_SCHEMA, TODO_DOMAIN_READ_RECORD_SCHEMA} from "../coordination/coordination_state_contract.ts";
 import {planCoordinationTodoCreate} from "../coordination/todo_create.ts";
 import {projectTodoGateScopes} from "../todos/decision_scope.ts";
@@ -69,15 +70,17 @@ function planWriteback(input: MonitorBatchInput) {
     }
   }
   input.admit_monitor?.(monitor);
-  const successorPlan = planMonitorSuccessor({schema_version: MONITOR_SUCCESSOR_REQUEST_SCHEMA,
-    todo_id: monitor.todo_id, result_hash: observation.result_hash, source_task_repository: monitor.task_repository ?? null,
-    intent: {...input.intent, material_change: observation.material_change}});
-  const intent = canonicalAuthorityObject(successorPlan.intent, "Monitor successor intent");
-  const route = canonicalAuthorityObject(successorPlan.agent_route, "Monitor successor route");
   const monitorPlan = planMonitorMetadata({schema_version: TODO_MONITOR_METADATA_REQUEST_SCHEMA,
     existing: monitor, role: "agent", task_class: "continuous_monitor", enforce_boundedness: false,
     observation: {...observation, monitor_effect_id: input.operation_id}});
   const transition = canonicalAuthorityObject(monitorPlan.transition, "Monitor transition");
+  const scopedEffectId = transition.material_change_scope == null ? null : input.operation_id;
+  const successorPlan = planMonitorSuccessor({schema_version: MONITOR_SUCCESSOR_REQUEST_SCHEMA,
+    todo_id: monitor.todo_id, result_hash: observation.result_hash, source_task_repository: monitor.task_repository ?? null,
+    scoped_effect_id: scopedEffectId,
+    intent: {...input.intent, material_change: observation.material_change}});
+  const intent = canonicalAuthorityObject(successorPlan.intent, "Monitor successor intent");
+  const route = canonicalAuthorityObject(successorPlan.agent_route, "Monitor successor route");
   if ((intent.next_agent_todo || intent.next_user_todo) && transition.material_change_applied !== true) {
     throw new EffectRuntimeRequestError("successor authoring requires a new material-change generation; poll without successor options for unchanged evidence");
   }
@@ -87,14 +90,23 @@ function planWriteback(input: MonitorBatchInput) {
   // their existing wire types so permanent Markdown projection is lossless.
   if (metadata.material_change_generation != null) metadata.material_change_generation = Number(metadata.material_change_generation);
   const updated: JsonObject = {...monitor, last_actor_agent_id: actor, updated_at: observation.generated_at};
+  const clearFields: string[] = [];
   for (const [key, value] of Object.entries(metadata)) {
-    if (value === null) delete updated[key]; else updated[key] = value;
+    if (value === null) {
+      // Complete-replacement projection validation requires explicit clear_fields when removing an existing key.
+      if (Object.hasOwn(updated, key)) clearFields.push(key);
+      delete updated[key];
+    } else updated[key] = value;
   }
   const reason = optionalNonEmptyString(observation.reason_summary, "reason_summary");
   if (reason) updated.reason = reason;
   const nextTodos: JsonObject[] = [];
   const plannedTodos = new Map(todos.map(todo => [String(todo.todo_id), todo]));
-  const mutations: {kind: "todo_upsert"; todo: JsonObject}[] = [{kind: "todo_upsert", todo: updated}];
+  const mutations: CoordinationProjectionMutation[] = [{
+    kind: "todo_upsert",
+    todo: updated,
+    ...(clearFields.length > 0 ? {clear_fields: clearFields} : {}),
+  }];
   for (const role of ["agent", "user"] as const) {
     const text = intent[role === "agent" ? "next_agent_todo" : "next_user_todo"];
     if (!text) continue;
@@ -119,11 +131,12 @@ function planWriteback(input: MonitorBatchInput) {
       }
       if (todo.task_class === "user_gate") Object.assign(todo, {action_kind: "gate", unblocks_todo_id: monitor.todo_id});
     }
+    const observedAt = String(observation.generated_at);
     const created = planCoordinationTodoCreate({goal_id: input.goal_id, operation_id: input.operation_id,
       actor_agent_id: actor, registered_agents: input.registered_agents, dry_run: input.dry_run,
-      now: new Date(String(observation.generated_at)), todo}, plannedTodos,
+      now: new Date(observedAt), observed_at: observedAt, todo}, plannedTodos,
       input.read_model_schema ?? TODO_DOMAIN_READ_RECORD_SCHEMA,
-      role === "agent" && intent.next_target_key ? "role_target" : "role_text", "actor_owned");
+      role === "agent" && (intent.next_target_key || scopedEffectId) ? "role_target" : "role_text", "actor_owned");
     if (created.status !== "planned" && created.status !== "no_change") throw new EffectRuntimeRequestError(String(created.reason));
     const record = canonicalAuthorityObject(created.todo, "successor Todo");
     nextTodos.push({...record, todo: record.text, ok: true, dry_run: input.dry_run});

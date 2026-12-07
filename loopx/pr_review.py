@@ -33,6 +33,9 @@ from .capabilities.pr_review_queue.github_source import (
 )
 from .capabilities.pr_review_queue.check_attempts import latest_check_attempts
 from .capabilities.pr_review_queue.scheduling import is_owner_authored
+from .capabilities.pr_review_queue.visual_assessment import (
+    assess_pr_body_visual_evidence,
+)
 from .capabilities.pr_review_queue.review_body import (
     author_owned_review_title_matches,
     check_review_body,
@@ -102,6 +105,8 @@ CODE_EXTENSIONS = (
 
 UI_PREFIXES = (
     "apps/presentation/dashboard/",
+    "deprecated/dashboard/",
+    "apps/workbench/packages/web/",
     "apps/web/",
     "apps/frontend/",
     "apps/site/",
@@ -221,6 +226,7 @@ def scan_github_pull_requests(
     state_filter: str = "open",
     since: str | None = None,
     wait_for_ci: bool = True,
+    model_review_coverage: bool = False,
 ) -> dict[str, Any]:
     repo_args = ["--repo", repo] if repo else []
     api_repository = repo or resolve_current_github_repository(cwd=cwd)
@@ -285,6 +291,7 @@ def scan_github_pull_requests(
             cwd=cwd,
             attach=_attach_pr_review_details,
             **({"wait_for_ci": False} if not wait_for_ci else {}),
+            **({"model_review_coverage": True} if model_review_coverage else {}),
             run_gh_json=_run_gh_json,
         )
         detail_read_failures = sum(not result for result in detail_results)
@@ -674,7 +681,15 @@ def _checks(pr: dict[str, Any]) -> dict[str, Any]:
         for item in _as_list(pr.get("statusCheckRollup"))
         if isinstance(item, dict)
     ]
-    items, superseded = latest_check_attempts(raw_items)
+    replaced_urls = {
+        url for url in _as_list(pr.get("superseded_cancelled_check_urls")) if isinstance(url, str)
+    }
+    current_items = [item for item in raw_items if not (
+        item.get("__typename") == "CheckRun" and item.get("conclusion") == "CANCELLED"
+        and isinstance(url := item.get("detailsUrl"), str) and url in replaced_urls
+    )]
+    items, _ = latest_check_attempts(current_items)
+    superseded = len(raw_items) - len(items)
     counts: dict[str, int] = {}
     failures: list[str] = []
     pending: list[str] = []
@@ -785,6 +800,7 @@ def _review_conclusion(
     *,
     reviewer_login: str | None,
     behavior_bearing: bool = True,
+    reviewer_model_family: str | None = None,
 ) -> dict[str, Any]:
     head_oid = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
     pr_author = str(
@@ -812,7 +828,7 @@ def _review_conclusion(
             "invalid_reasons": ["no_review_conclusion_available"],
         }
 
-    def evaluate(review: Mapping[str, Any]) -> dict[str, Any]:
+    def evaluate(review: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         state = str(review.get("state") or "").strip().upper()
         body = str(review.get("body") or "")
         english_verdict = _english_review_verdict(body)
@@ -853,15 +869,15 @@ def _review_conclusion(
             "reviewer": review_author or reviewer_login,
             "submitted_at": review.get("submittedAt"),
             "invalid_reasons": reasons,
-        }
+        }, body_check["valid"] is True
 
-    conclusions = [evaluate(review) for review in reviews]
+    evaluations = [evaluate(review) for review in reviews]
     if len(reviews) == 1 and pr.get("reviews_complete") is not True:
-        return conclusions[0]
+        return evaluations[0][0]
     from .capabilities.pr_review_queue.approval_closeout import select_review_history
-    selection = select_review_history({"head": head_oid, "author": pr_author,
-        "reviews_complete": pr.get("reviews_complete") is True,
-        "reviews": [{"state": conclusion["state"],
+    include_model_coverage = bool(reviewer_model_family and pr.get("reviews_complete") is True)
+    review_rows: list[dict[str, object]] = [
+        {"state": conclusion["state"],
             "login": str(_as_dict(review.get("author")).get("login") or ""),
             "head": str(_as_dict(review.get("commit")).get("oid") or ""),
             "time": _parse_updated_epoch(review.get("submittedAt")),
@@ -869,11 +885,54 @@ def _review_conclusion(
             "association": review.get("authorAssociation"),
             "is_bot": _as_dict(review.get("author")).get("is_bot"),
             "submitted_at": review.get("submittedAt"),
-            "conclusion": conclusion}
-            for review, conclusion in zip(reviews, conclusions)]})
+            "conclusion": conclusion,
+            **({"comment_provenance": review["comment_provenance"]}
+               if isinstance(review.get("comment_provenance"), str) else {}),
+            **({"thread_reply_only": True} if review.get("thread_reply_only") is True else {}),
+            **({"review_body_valid": body_valid} if include_model_coverage else {})}
+            for review, (conclusion, body_valid) in zip(reviews, evaluations, strict=True)
+    ]
+    history = {"head": head_oid, "author": pr_author,
+        "reviews_complete": pr.get("reviews_complete") is True, "reviews": review_rows}
+    head_committed_at = next((
+        commit["committedDate"] for commit in _as_list(pr.get("commits"))
+        if isinstance(commit, Mapping)
+        and str(commit.get("oid") or "").casefold() == head_oid.casefold()
+        and isinstance(commit.get("committedDate"), str)
+    ), None)
+    if head_committed_at is not None:
+        history["head_committed_at"] = head_committed_at
+    model_reports: list[tuple[str, str] | None] = []
+    if include_model_coverage:
+        from .capabilities.pr_review_queue.model_coverage import published_review_model
+
+        model_reports = [published_review_model(review.get("body")) for review in reviews]
+        history["include_independent_coverage"] = True
+        for row, report in zip(review_rows, model_reports, strict=True):
+            row["review_model_family"] = report[0] if report else None
+    selection = select_review_history(history)
     index = cast(int, selection["index"])
-    return conclusions[index] | ({"independent_review": selection["independent_review"]}
-        if "independent_review" in selection else {})
+    independent = selection.get("independent_review")
+    conclusion = evaluations[index][0]
+    coverage_ids = selection.get("independent_coverage_review_ids")
+    activity_ids = selection.get("independent_review_activity_ids")
+    if (
+        reviewer_model_family
+        and isinstance(coverage_ids, list)
+        and isinstance(activity_ids, list)
+        and (conclusion["valid"] or independent)
+    ):
+        from .capabilities.pr_review_queue.model_coverage import needs_cross_model_review
+
+        if needs_cross_model_review(
+            family=reviewer_model_family,
+            history=history,
+            independent_coverage_ids=coverage_ids,
+            independent_activity_ids=activity_ids,
+            model_reports=model_reports,
+        ):
+            conclusion["cross_model_review_needed"] = True
+    return conclusion | ({"independent_review": independent} if independent else {})
 
 
 def _review_sequence_entry(item: dict[str, Any], *, rank: int) -> dict[str, Any]:
@@ -914,6 +973,7 @@ def _normalize_pr(
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     repository: str | None = None,
     owner_authored: bool | None = None,
+    reviewer_model_family: str | None = None,
 ) -> dict[str, Any]:
     files = _files(pr)
     checks = _checks(pr)
@@ -937,8 +997,10 @@ def _normalize_pr(
         else 0.0
     )
     conclusion = _review_conclusion(pr, reviewer_login=reviewer_login,
-        behavior_bearing=bool({item["area"] for item in files} & (CODE_AREAS | BEHAVIORAL_POLICY_AREAS)))
+        behavior_bearing=bool({item["area"] for item in files} & (CODE_AREAS | BEHAVIORAL_POLICY_AREAS)),
+        reviewer_model_family=reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None)
     independent = conclusion.pop("independent_review", None)
+    cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
     item: dict[str, Any] = {
         "number": number,
         "title": _redact_text(pr.get("title"), limit=180),
@@ -982,6 +1044,11 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        "pr_body_visual_evidence": assess_pr_body_visual_evidence(
+            pr.get("body"),
+            [str(entry.get("path") or "") for entry in files],
+            body_present=("body" in pr),
+        ),
         "commit_headlines": _commit_headlines(pr),
         "checks": checks,
         "wait_for_ci": wait_for_ci,
@@ -997,6 +1064,7 @@ def _normalize_pr(
             readiness_observations=readiness_observations or {},
             repository=repository,
             review_threads=_as_dict(pr.get("review_thread_summary")),
+            cross_model_review_needed=cross_model_review_needed,
         )
     )
     if owner_authored is not None:
@@ -1030,6 +1098,7 @@ def build_pr_review_packet(
     owner_logins: Sequence[str] = (),
     wait_for_ci: bool = True,
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
+    reviewer_model_family: str | None = None,
 ) -> dict[str, Any]:
     normalized_state_filter = normalize_pr_state_filter(state_filter)
     normalized_priority = normalize_review_priority(review_priority)
@@ -1054,6 +1123,7 @@ def build_pr_review_packet(
             readiness_observations=readiness_observations,
             repository=repository,
             owner_authored=owner_identity["owner_authored"][index] if owner_identity else None,
+            reviewer_model_family=reviewer_model_family,
         )
         for index, item in enumerate(pull_requests)
     ]

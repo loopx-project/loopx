@@ -7,568 +7,752 @@ read-only native control client. Chat retains its own execution fence.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from contextlib import contextmanager, ExitStack, nullcontext
-import hashlib
-import json
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from ...chat_runtime import ChatRuntimeAdapter
+    from ...chat_store import ChatSessionStore
 
 from ...control_plane.goals.activation import goal_is_stopped
-from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from ...file_lock import exclusive_file_lock
-from .steward_managed_mode import ManagedSessionTurn, ManagedTaskValidationUnavailable, StewardManagedMode
+from .report_failure_proof import (
+    build_report_quota_request,
+    build_report_timeout_request,
+    is_report_failure_contradicted,
+    observe_report_failure,
+    verify_report_window_failure,
+)
+from .steward_managed_mode import ManagedSessionTurn, StewardManagedMode
+from .steward_monitor import (
+    STEWARD_BACKGROUND_CHANNEL_PREFIX as STEWARD_BACKGROUND_CHANNEL_PREFIX,
+    STEWARD_BACKGROUND_SESSION_PREFIX as STEWARD_BACKGROUND_SESSION_PREFIX,
+    ensure_steward_background_session,
+    lookup_steward_monitor_turn,
+    steward_background_channel_id,
+    steward_background_session_id,
+)
+from .steward_turn_common import (
+    MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS as MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS,
+    MonitorRestartCarrier,
+    StewardBindingsProtocol,
+    StewardControllerProtocol,
+    StewardManagedProtocol,
+    StewardStoreProtocol,
+    _FILE_LOCK_TIMEOUT_ERROR_RE as _FILE_LOCK_TIMEOUT_ERROR_RE,
+    _POST_CONTEXT_WATCH_ERRORS as _POST_CONTEXT_WATCH_ERRORS,
+    _REPORT_VALIDATOR_PREFIX as _REPORT_VALIDATOR_PREFIX,
+    _USER_ACTION_DEDUPE_KEY as _USER_ACTION_DEDUPE_KEY,
+    _WORKER_EXITED_ERROR as _WORKER_EXITED_ERROR,
+    append_bounded_ellipsis,
+    as_dict,
+    as_dict_list,
+    as_mapping,
+    as_optional_dict,
+    as_optional_str,
+    is_zero_effect_replan_selection_deferral as _is_zero_effect_replan_selection_deferral,
+    monitor_store_for,
+    native_steward_client_id as native_steward_client_id,
+    normalize_report_kernel_candidate as _normalize_report_kernel_candidate,
+    normalize_steward_advancement_kernel_candidate as _normalize_steward_advancement_kernel_candidate,
+    report_turn as report_turn,
+    steward_monitor_for,
+    same_report_validator_command as _same_report_validator_command,
+    split_bounded_evidence_items,
+    split_evidence_text_chunks,
+)
 
+from .steward_turn_context import (
+    apply_steward_user_actions,
+    governance_replan_context,
+    normalize_steward_actions,
+    steward_followup_context,
+)
+from .steward_turn_execution import execute_steward_turn
+from .steward_turn_recovery import (
+    build_replay_runner,
+    cleared_replan_guard,
+    frozen_report_contract_recovery,
+    has_recoverable_stopped_report,
+    monitor_restart_basis,
+    monitor_restart_carrier,
+    monitor_restart_request,
+    monitor_selection_failed_before_poll,
+    recover_report_settlement,
+    report_continuation_basis,
+    report_launch_recovery,
+    report_selection_recovery,
+    settle_stopped_report_candidate,
+    stopped_report_candidate_recovery,
+)
 
-def native_steward_client_id(actor: Mapping[str, Any], turn_instance_id: str) -> str:
-    """The original native request identity, shared by dispatch and readback."""
-    if actor.get("schema_version") == "loopx_managed_session_actor_v0":
-        return "managed." + turn_instance_id
-    return "native." + hashlib.sha256(json.dumps([actor, turn_instance_id], sort_keys=True).encode()).hexdigest()[:40]
-
-
-def report_turn(store: Any, actor: Mapping[str, Any], window: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Read the one bounded continuation, retaining the original failed Turn."""
-    operation = "report." + window["window_id"]
-    original = store.turn_for_client(actor["session_id"], native_steward_client_id(actor, operation))
-    continued = store.turn_for_client(actor["session_id"], native_steward_client_id(actor, operation + ".quota-recovery"))
-    if continued is not None:
-        request = continued.get("loopx_request") or {}
-        if (not original or (request.get("report_quota_recovery") or {}).get("original_turn_id") != original["turn_id"]
-                or request.get("turn_instance_id") != original["loopx_request"]["turn_instance_id"] + ".quota-recovery"):
-            raise ValueError("the report quota continuation changed its original identity")
-        return continued
-    return original
+_append_bounded_ellipsis = append_bounded_ellipsis
+_split_bounded_evidence_items = split_bounded_evidence_items
+_split_evidence_text_chunks = split_evidence_text_chunks
 
 
 class StewardTurnHost:
-    def __init__(self, controller: Any) -> None:
-        self.controller = controller
-        self.store = controller.store
-        self.bindings = controller.project_contexts.conversation_bindings
-        self.managed = StewardManagedMode(controller, self.bindings)
+    """Host bridge preserving original-Session identity across admission, recovery, and execution."""
 
-    def _monitor_selection_failed_before_poll(self, turn: dict[str, Any]) -> bool:
-        # The earlier adapter lost the command's structured rejection at the
-        # Chat boundary. Recognize only this exact pre-poll failure, never an
-        # unknown execution/commit failure or a report/business Turn.
-        expected = ("the native steward operation was not committed: quota_action_selection_rejected: "
-            "explicit action selection is not currently eligible: auxiliary_monitor_not_selectable_in_advancement_lane")
-        return (turn.get("status") == "failed" and turn.get("error_code") == "runtime_error"
-            and turn.get("error") == expected and turn.get("delta_count") == 0
-            and turn.get("upstream_turn_id") is None and turn.get("response") is None
-            and not any(row["kind"] == "native_loopx.monitor_poll"
-                for row in self.store.events_after(turn["session_id"], turn["turn_id"], None)))
+    def __init__(self, controller: StewardControllerProtocol) -> None:
+        self.controller: StewardControllerProtocol = controller
+        self.store: StewardStoreProtocol = controller.store
+        self.bindings: StewardBindingsProtocol | None = controller.project_contexts.conversation_bindings
+        self.managed: StewardManagedProtocol = cast(StewardManagedProtocol, StewardManagedMode(controller, self.bindings))
 
-    def _observe(self, actor: Mapping[str, Any]) -> dict[str, Any] | None:
+    @staticmethod
+    def background_session_id(binding_id: str) -> str:
+        return str(steward_background_session_id(binding_id))
+
+    @staticmethod
+    def background_channel_id(binding_id: str) -> str:
+        return str(steward_background_channel_id(binding_id))
+
+    def _lookup_monitor_turn(
+        self, binding_id: str, actor: Mapping[str, object], client_id: str
+    ) -> dict[str, object] | None:
+        return as_optional_dict(
+            lookup_steward_monitor_turn(monitor_store_for(self.store), binding_id, str(actor["session_id"]), client_id)
+        )
+
+    def _ensure_background_session(
+        self, binding_id: str, parent_session: Mapping[str, object]
+    ) -> dict[str, object]:
+        return as_dict(ensure_steward_background_session(monitor_store_for(self.store), binding_id, parent_session))
+
+    def _monitor_selection_failed_before_poll(self, turn: Mapping[str, object]) -> bool:
+        return monitor_selection_failed_before_poll(self.store, turn)
+
+    def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None:
         """Verify provider identity before entering publication/effect fences."""
         if actor.get("schema_version") == "loopx_managed_session_actor_v0":
             return None
         if self.bindings is None:
             raise ValueError("the original steward binding is unavailable")
-        session = self.store.load_session(actor["session_id"])
+        session = self.store.load_session(str(actor["session_id"]))
         if not session or not session.get("steward_context"):
             raise ValueError("the original steward Session is unavailable")
-        saved = session["steward_context"]
-        return self.bindings.resolve(binding_id=saved["binding_id"], session=session,
-            include_observation=True, origin="web", source_ref=saved["source_ref"],
-            sender_ref=saved["operator_ref"], private_human_message=False, session_context=saved)
+        saved = as_mapping(session["steward_context"])
+        return self.bindings.resolve(
+            binding_id=str(saved["binding_id"]),
+            session=session,
+            include_observation=True,
+            origin="web",
+            source_ref=str(saved["source_ref"]),
+            sender_ref=str(saved["operator_ref"]),
+            private_human_message=False,
+            session_context=dict(saved),
+        )
 
-    def _admit(self, request: dict[str, Any], *, turn: dict[str, Any] | None = None,
-               observed: dict[str, Any] | None = None,
-               prepare_context: bool = False, settlement_recovery: dict[str, Any] | None = None,
-               launch_recovery: dict[str, Any] | None = None,
-               selection_recovery: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _admit(
+        self,
+        request: dict[str, object],
+        *,
+        turn: dict[str, object] | None = None,
+        observed: dict[str, object] | None = None,
+        carrier_session: dict[str, object] | None = None,
+        prepare_context: bool = False,
+        settlement_recovery: dict[str, object] | None = None,
+        frozen_contract_recovery: dict[str, object] | None = None,
+        launch_recovery: dict[str, object] | None = None,
+        selection_recovery: dict[str, object] | None = None,
+    ) -> dict[str, object]:
         if self.controller.closed.is_set():
             raise ValueError("the original Chat host is stopped")
-        actor = request["actor"]
+        actor = as_mapping(request["actor"])
         if actor.get("schema_version") == "loopx_managed_session_actor_v0":
-            return ManagedSessionTurn(self.controller).admit(request, turn=turn,
-                settlement_recovery=settlement_recovery, selection_recovery=selection_recovery)
+            return as_dict(
+                ManagedSessionTurn(self.controller).admit(
+                    request,
+                    turn=turn,
+                    settlement_recovery=settlement_recovery,
+                    frozen_contract_recovery=frozen_contract_recovery,
+                    selection_recovery=selection_recovery,
+                )
+            )
         if self.bindings is None:
             raise ValueError("the original steward binding is unavailable")
         observed = observed if observed is not None else self._observe(actor)
-        session = self.store.load_session(actor["session_id"])
+        if observed is None:
+            raise ValueError("the original steward observation is unavailable")
+        session = self.store.load_session(str(actor["session_id"]))
         if not session or not session.get("steward_context"):
             raise ValueError("the original steward Session is unavailable")
-        saved = session["steward_context"]
+        saved = as_mapping(session["steward_context"])
         current = self.bindings.read()
-        binding = next((row for row in current["bindings"] if row["binding_id"] == saved["binding_id"]), None)
-        if binding != observed["binding"]:
+        binding = next(
+            (row for row in as_dict_list(current.get("bindings")) if row.get("binding_id") == saved.get("binding_id")),
+            None,
+        )
+        if binding != observed.get("binding"):
             raise ValueError("the original steward authorization changed during identity verification")
-        # Identity IO may have waited. Its result is not a cached grant: the
-        # existing typed owner checks the current binding and Session again.
-        selected = {**self.bindings._resolve_observed(current, binding, observed["observation"], {
-            "source_ref": saved["source_ref"], "sender_ref": saved["operator_ref"],
-            "private_human_message": False, "origin": "web", "session_context": saved,
-            "session": self.bindings._session_observation(session)}), "observation": observed["observation"]}
+        # Identity IO may have waited.
+        selected: dict[str, object] = {
+            **self.bindings._resolve_observed(
+                current,
+                binding or {},
+                as_dict(observed.get("observation")),
+                {
+                    "source_ref": saved["source_ref"],
+                    "sender_ref": saved["operator_ref"],
+                    "private_human_message": False,
+                    "origin": "web",
+                    "session_context": saved,
+                    "session": self.bindings._session_observation(session),
+                },
+            ),
+            "observation": observed.get("observation"),
+        }
         from ...agent_registry import load_goal_from_registry
-        goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
-        from .steward_monitor import StewardMonitor
-        canonical_actor = selected["binding"].get("managed_actor")
-        monitor = StewardMonitor(self.controller).current(canonical_actor) if canonical_actor else None
-        monitor = monitor if monitor and monitor["todo_id"] == request.get("todo_id") else None
-        report = {}
+
+        goal_id = str(actor["goal_id"])
+        goal = as_optional_dict(load_goal_from_registry(cast(Path, self.controller.registry_path), goal_id))
+        if goal is None and goal_id.startswith("steward-agent-") and binding is not None:
+            if self.managed.heal_disconnected_goal(str(saved["binding_id"]), binding=binding):
+                goal = as_optional_dict(load_goal_from_registry(cast(Path, self.controller.registry_path), goal_id))
+        canonical_actor = as_optional_dict(as_mapping(selected.get("binding")).get("managed_actor"))
+        monitor = (
+            next(
+                (
+                    row
+                    for row in as_dict_list(steward_monitor_for(self.controller).todos(dict(canonical_actor)))
+                    if row.get("todo_id") == request.get("todo_id") and row.get("task_class") == "continuous_monitor"
+                ),
+                None,
+            )
+            if canonical_actor is not None and request.get("work_kind") == "monitor" and request.get("todo_id")
+            else None
+        )
+        if request.get("work_kind") == "monitor" and carrier_session is None:
+            bg_sid = self.background_session_id(str(saved["binding_id"]))
+            if turn is not None and turn.get("session_id") == bg_sid:
+                carrier_session = self.store.load_session(bg_sid)
+                if carrier_session is None:
+                    raise ValueError("the steward background watch Session is unavailable")
+            elif turn is None:
+                existing_bg = self.store.load_session(bg_sid)
+                if existing_bg is not None and isinstance(existing_bg.get("steward_background_context"), Mapping):
+                    carrier_session = existing_bg
+        report: dict[str, object] = {}
         if request.get("work_kind") == "report":
             from .steward_reports import StewardReports
-            subscription, window = StewardReports(self.controller).current_window(saved["binding_id"])
-            todos = StewardMonitor(self.controller).todos(canonical_actor) if canonical_actor else []
-            report = {"report_window": window, "report_subscription": subscription,
-                "report_todo": next((row for row in todos if row["todo_id"] == request.get("todo_id")), None)}
-        scope = None
+
+            subscription, window = StewardReports(self.controller).current_window(str(saved["binding_id"]))
+            todos = (
+                as_dict_list(steward_monitor_for(self.controller).todos(dict(canonical_actor)))
+                if canonical_actor
+                else []
+            )
+            report = {
+                "report_window": window,
+                "report_subscription": subscription,
+                "report_todo": next((row for row in todos if row.get("todo_id") == request.get("todo_id")), None),
+            }
+        scope: dict[str, str] | None = None
+        observed_scope_id: str | None = None
         if turn is not None:
-            from ...chat_manager_context import manager_authorization_scope_id_for_registry
+            from ...chat.manager_context import manager_authorization_scope_id_for_registry
+
             goal_ids = self.bindings.steward_scope(session)
             if goal_ids is None:
                 raise ValueError("the original portfolio scope is unavailable")
-            def scope_id(ids):
-                return manager_authorization_scope_id_for_registry(self.controller.registry_path, ids,
-                    runtime_root=self.controller.coordination_runtime_root, channel_id=session["channel_id"])
-            scope = {"current": scope_id(goal_ids),
-                "without_actor": scope_id([value for value in goal_ids if value != actor["goal_id"]])}
-        admitted = self.bindings._core("collaboration.steward.managed_turn.admit", {
-            "binding": selected["binding"], "session": session, "observation": selected["observation"],
-            "workspace_path": str(self.managed._workspace(session)),
-            "queued_turn_count": len(self.store.queued_turns(session["session_id"])),
-            "goal": self.managed._goal(actor["goal_id"]), "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
-            "request": request, "turn": turn, "scope": scope, "monitor_todo": monitor,
-            **({"report_settlement_recovery": settlement_recovery} if settlement_recovery is not None else {}),
-            **({"report_launch_recovery": launch_recovery} if launch_recovery is not None else {}),
-            **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
-            **self.report_quota_basis(request),
-            **self.monitor_restart_basis(request),
-            **({"preparing_model_context": True} if prepare_context else {}), **report})
-        if admitted["refresh_original_scope"]:
-            self.store.update_session(session["session_id"], manager_authorization_scope_id=scope["current"])
-        return {**admitted, "observed_scope_id": scope["current"] if scope else None}
 
-    def monitor_restart_basis(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """Read original worker/journals without dispatching or repairing effects.
+            default_channel_id = session["channel_id"]
 
-        Any pending, committed, unreadable or legacy poll evidence withholds a
-        new carrier. The shared typed admission owner interprets these facts.
-        """
-        recovery = request.get("monitor_restart_recovery")
-        if recovery is None:
-            return {}
-        from ...chat_store import _read_jsonl
-        from ...control_plane.quota.monitor_poll import _monitor_poll_effect_id, _monitor_poll_receipt_path
-        from .steward_commands import native_command
-        actor = request["actor"]
-        original = self.store.load_turn(actor["session_id"], recovery["original_turn_id"])
-        if original is None:
-            raise ValueError("the original stopped watch is unavailable")
-        root = self.controller.coordination_runtime_root
-        with exclusive_file_lock(self.store.turn_execution_lock_path(actor["session_id"], original["turn_id"]),
-                timeout_seconds=0, operation="observe_stopped_native_watch"):
-            # Strict reads are essential: an unreadable/compacted journal is
-            # unknown, never an empty observation or proof that work did not run.
-            events = _read_jsonl(self.store._event_path(actor["session_id"], original["turn_id"]),
-                raise_on_error=True, strict=True)
-            rows = _read_jsonl(root / "goals" / actor["goal_id"] / "runs" / "index.jsonl",
-                raise_on_error=True, strict=True)
-            present = any(row.get("classification") == "quota_monitor_poll"
-                and row.get("turn_instance_id") == request["turn_instance_id"] for row in rows)
-            from .steward_monitor import TARGET
-            target = ("managed-session-watch." + actor["session_id"]
-                if actor.get("schema_version") == "loopx_managed_session_actor_v0" else TARGET)
-            for todo, key in [(request["todo_id"], target), (None, target), (None, None)]:
-                effect = _monitor_poll_effect_id(runtime_root=root, goal_id=actor["goal_id"],
-                    agent_id=actor["agent_id"], turn_instance_id=request["turn_instance_id"],
-                    todo_id=todo, target_key=key, goal_ref=None)
-                present = present or _monitor_poll_receipt_path(root, actor["goal_id"], effect).exists()
-            lease = native_command(self.controller, ["task-lease", "inspect", "--goal-id", actor["goal_id"],
-                "--todo-id", request["todo_id"]])
-            held = lease.get("lease") or {}
-            available = lease.get("active") is False or (held.get("owner") == actor["agent_id"]
-                and held.get("idempotency_key") == "monitor-recovery." + original["turn_id"])
-            return {"monitor_restart_basis": {"original": original,
-                "event_kinds": [row["kind"] for row in events], "poll_absent": not present,
-                "contexts": [row["payload"] for row in events if row["kind"] == "manager.context"],
-                "phases": [row["payload"] for row in events if row["kind"] == "agent.phase"],
-                "old_worker_excluded": True, "lease_available": available}}
+            def scope_id(ids: list[str], *, channel_id: object = default_channel_id) -> str:
+                return str(
+                    manager_authorization_scope_id_for_registry(
+                        cast(Path, self.controller.registry_path),
+                        ids,
+                        runtime_root=self.controller.coordination_runtime_root,
+                        channel_id=channel_id,
+                    )
+                )
+
+            scope = {
+                "current": scope_id(goal_ids),
+                "without_actor": scope_id([value for value in goal_ids if value != actor["goal_id"]]),
+            }
+            observed_scope_id = (
+                scope_id(goal_ids, channel_id=carrier_session["channel_id"])
+                if carrier_session is not None
+                else scope["current"]
+            )
+        admitted = self.bindings._core(
+            "collaboration.steward.managed_turn.admit",
+            {
+                "binding": selected["binding"],
+                "session": session,
+                "observation": selected["observation"],
+                "workspace_path": str(self.managed._workspace(session)),
+                "queued_turn_count": len(self.store.queued_turns(str(session["session_id"]))),
+                "goal": self.managed._goal(goal_id),
+                "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
+                "request": request,
+                "turn": turn,
+                "scope": scope,
+                "monitor_todo": monitor,
+                **(
+                    {
+                        "carrier_session": carrier_session,
+                        "carrier_queued_turn_count": len(self.store.queued_turns(str(carrier_session["session_id"]))),
+                    }
+                    if carrier_session is not None
+                    else {}
+                ),
+                **({"report_settlement_recovery": settlement_recovery} if settlement_recovery is not None else {}),
+                **({"report_frozen_contract_recovery": frozen_contract_recovery} if frozen_contract_recovery is not None else {}),
+                **({"report_launch_recovery": launch_recovery} if launch_recovery is not None else {}),
+                **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
+                **self.report_quota_basis(request),
+                **self.report_timeout_basis(request),
+                **self.monitor_restart_basis(request),
+                **({"preparing_model_context": True} if prepare_context else {}),
+                **report,
+            },
+        )
+        if admitted.get("refresh_original_scope") and scope is not None:
+            self.store.update_session(str(session["session_id"]), manager_authorization_scope_id=scope["current"])
+            if carrier_session is not None and observed_scope_id:
+                self.store.update_session(str(carrier_session["session_id"]), manager_authorization_scope_id=observed_scope_id)
+        return {**admitted, "observed_scope_id": observed_scope_id if scope else None}
+
+    def monitor_restart_basis(self, request: Mapping[str, object]) -> dict[str, object]:
+        """Read original worker/journals without dispatching or repairing effects."""
+        return monitor_restart_basis(self, request)
 
     @staticmethod
-    def monitor_restart_request(original: Mapping[str, Any]) -> dict[str, Any] | None:
+    def monitor_restart_request(
+        original: Mapping[str, object], *, now: float | None = None
+    ) -> dict[str, object] | None:
         """Prepare correlation only; current typed admission decides recovery."""
-        prior = original.get("loopx_request") or {}
-        error = original.get("error_code")
-        if (original.get("status") != "failed" or error not in {"server_restarted", "runtime_error"}
-                or prior.get("work_kind") != "monitor"
-                or (prior.get("monitor_restart_recovery") is not None and error != "server_restarted")):
-            return None
-        return {**prior, "monitor_restart_recovery": {"original_turn_id": original["turn_id"]}}
+        return monitor_restart_request(original, now=now)
 
-    def monitor_restart_carrier(self, original: dict[str, Any], client_id: str) -> dict[str, Any] | None:
+    def monitor_restart_carrier(
+        self, original: Mapping[str, object], client_id: str
+    ) -> MonitorRestartCarrier | None:
         """Find the latest carrier for the same observation; typed admission proves a safe restart."""
-        request = self.monitor_restart_request(original)
-        if request is None:
-            return None
-        base = client_id + ".restart-recovery"
-        next_client_id = base
-        while (carrier := self.store.turn_for_client(original["session_id"], next_client_id)) is not None:
-            if ((carrier.get("loopx_request") or {}).get("monitor_restart_recovery")
-                    != request["monitor_restart_recovery"]):
-                raise ValueError("native watch continuation identity conflict")
-            request = self.monitor_restart_request(carrier)
-            if request is None:
-                return {"turn": carrier}
-            next_client_id = base + "." + carrier["turn_id"]
-        return {"request": request, "client_id": next_client_id}
+        return monitor_restart_carrier(self, original, client_id)
 
-    def report_quota_basis(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """Transport original journal observations; the typed owner admits work."""
-        recovery = request.get("report_quota_recovery")
-        if recovery is None:
-            return {}
-        from ...control_plane.turn_driver import inspect_loopx_turn_journal
-        from ..periodic_report.private_generation import attempt_directory
-        from .steward_reports import report_service
-        import time
-        actor = request["actor"]
-        original = self.store.load_turn(actor["session_id"], recovery["original_turn_id"])
-        result = ((original or {}).get("response") or {}).get("native_loopx") or {}
-        reports, owner = report_service(self.controller, actor)
-        _, window = reports.current_window(owner)
-        folder = attempt_directory(reports.root, window) if window else None
-        return {"report_quota_basis": {"original": original,
-            "inspection": inspect_loopx_turn_journal(reports.root, goal_id=actor["goal_id"],
-                agent_id=actor["agent_id"], turn_key=result["resume_turn_key"]),
-            "generation_present": folder is None or any((folder / name).exists() for name in
-                ("editorial-response.json", "private-generation.json", "private-delivery.json")),
-            "observed_at": time.time()}}
+    def _report_continuation_basis(
+        self, request: Mapping[str, object], *, recovery_key: str, basis_key: str
+    ) -> dict[str, object]:
+        return report_continuation_basis(self, request, recovery_key=recovery_key, basis_key=basis_key)
 
-    def report_failure_observation(self, original: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Read the original native failure without starting or resuming work."""
-        result = (original.get("response") or {}).get("native_loopx") or {}
-        request = original.get("loopx_request") or {}
-        if (original.get("status") != "completed" or request.get("work_kind") != "report"
-                or result.get("result_kind") != "host_failure" or not original.get("upstream_turn_id")):
-            return None
-        from .codex_adapter import CodexAppServerAdapter
-        from .codex_context import checked_session_home
-        session = self.store.load_session(original["session_id"])
-        if not session or not session.get("codex_home") or not session.get("upstream_thread_id"):
-            return None
-        history = session.get("upstream_context_history") or []
-        if not isinstance(history, list) or any(not isinstance(item, dict)
-                or not isinstance(item.get("thread_id"), str) or not item["thread_id"]
-                for item in history):
-            return None
-        # Context replacement retains native provenance on this same Session.
-        # Read the original refusal there; never resume a historical thread.
-        threads = [session["upstream_thread_id"], *(item["thread_id"] for item in reversed(history))]
-        proof = CodexAppServerAdapter.failed_request_observation(codex_bin=self.controller.codex_bin,
-            codex_home=Path(session["codex_home"]),
-            model_auth_home=checked_session_home(self.controller.codex_home, session),
-            thread_ids=list(dict.fromkeys(threads)), turn_id=original["upstream_turn_id"])
-        if (not proof or proof.get("turn_id") != original["upstream_turn_id"]
-                or proof.get("thread_id") not in threads or proof.get("only_original_user_item") is not True
-                or not proof.get("codex_error_info")):
-            return None
-        return proof
-
-    def report_quota_request(self, original: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Observe quota recovery, never resume or rewrite the failed native Turn."""
-        request = original.get("loopx_request") or {}
-        if request.get("report_quota_recovery") is not None:
-            return None
-        proof = self.report_failure_observation(original)
-        if (not proof or proof.get("only_original_user_item") is not True
-                or proof.get("codex_error_info") != "usageLimitExceeded" or proof.get("quota_available") is not True):
-            return None
-        return {**request, "turn_instance_id": request["turn_instance_id"] + ".quota-recovery",
-            "report_quota_recovery": {"original_turn_id": original["turn_id"], "native_observation": proof}}
-
-    def report_selection_recovery(self, original: dict[str, Any], *,
-                                  probe_turn: dict[str, Any] | None = None) -> dict[str, Any] | None:
-        """The typed owner qualifies this observation before any new worker."""
-        result = (original.get("response") or {}).get("native_loopx") or {}
-        refusal = result.get("selection_rejection")
-        if (result.get("error_code") != "turn_todo_selection_deferred" or not isinstance(refusal, Mapping)
-                or refusal.get("reason_code") != "autonomous_replan"
-                or refusal.get("recovery_action") != "reenter_guard_without_selection"):
-            return None
-        from ..periodic_report.private_generation import attempt_directory
-        from .steward_reports import report_service
-        request = original["loopx_request"]
-        reports, owner = report_service(self.controller, request["actor"])
-        _, window = reports.current_window(owner)
-        proof = {"original": original, "generation_present": window is None
-            or window["window_id"] != request["report_window_id"]
-            or (attempt_directory(reports.root, window) / "private-generation.json").exists()}
-        if probe_turn is not None:
-            from ...control_plane.turn_driver.executor import inspect_loopx_turn_journal
-            from ...control_plane.turn_driver.journal_store import (
-                load_turn_journal, turn_journal_path,
-            )
-            actor = request["actor"]
-            keys = {row["payload"].get("resume_turn_key")
-                for row in self.store.events_after(actor["session_id"], probe_turn["turn_id"], None)
-                if row.get("kind") == "native_loopx.replan_result"}
-            if len(keys) != 1 or not isinstance(next(iter(keys)), str):
-                return None
-            key = keys.pop()
-            from ...control_plane.effect_runtime import source_number_tokens
-
-            journal = load_turn_journal(turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=key))
-            # Transport canonical observations to the shared typed admission
-            # owner. Neither a missing model event nor Python prose decides.
-            proof["probe"] = {"turn": probe_turn,
-                "inspection": inspect_loopx_turn_journal(reports.root, goal_id=actor["goal_id"],
-                    agent_id=actor["agent_id"], turn_key=key),
-                "journal": journal,
-                "source_number_tokens": source_number_tokens((journal.get("plan") or {}).get("work_contract"))}
-        return proof
-
-    def _report_launch_recovery(self, original: dict[str, Any]) -> dict[str, Any] | None:
-        """Read the original typed launch refusal and its canonical transaction.
-
-        Missing model events alone prove nothing. Only the native launch
-        owner's specific pre-publication rejection can qualify this path;
-        the typed conversation owner checks it with the current journal.
-        """
-        result = (original.get("response") or {}).get("native_loopx") or {}
-        if (result.get("host_failure") or {}).get("kind") != "contract_rejected":
-            return None
-        from ...control_plane.turn_driver import inspect_loopx_turn_journal
-        from ...control_plane.turn_driver.journal_store import (
-            find_loopx_turn_key_by_settlement_identity, load_turn_journal, turn_journal_path,
+    def report_quota_basis(self, request: Mapping[str, object]) -> dict[str, object]:
+        return self._report_continuation_basis(
+            request, recovery_key="report_quota_recovery", basis_key="report_quota_basis"
         )
-        from ..periodic_report.private_generation import attempt_directory
-        from .steward_reports import StewardReports
-        request = original["loopx_request"]
-        actor = request["actor"]
-        root = self.controller.coordination_runtime_root
-        key = find_loopx_turn_key_by_settlement_identity(root, goal_id=actor["goal_id"],
-            agent_id=actor["agent_id"], todo_id=request["todo_id"], turn_instance_id=request["turn_instance_id"])
-        if key is None:
-            raise ValueError("the original launch rejection has no canonical Turn")
-        inspection = inspect_loopx_turn_journal(root, goal_id=actor["goal_id"],
-            agent_id=actor["agent_id"], turn_key=key, retry_failed=True)
-        journal = load_turn_journal(turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key))
-        _, window = StewardReports(self.controller).current_window(actor["goal_id"].removeprefix("steward-agent-"))
-        return {"original": original, "inspection": inspection, "journal": journal, "turn_key": key,
-            "host_attempt_count": (journal or {}).get("host_attempt_count"),
-            "generation_present": window is None or (attempt_directory(root, window) / "private-generation.json").exists()}
 
-    def _report_validator(self, request: Mapping[str, Any]):
-        """Validate with the owning installed package, outside model execution.
+    def report_timeout_basis(self, request: Mapping[str, object]) -> dict[str, object]:
+        return self._report_continuation_basis(
+            request, recovery_key="report_timeout_recovery", basis_key="report_timeout_basis"
+        )
 
-        An embedded host may import LoopX through its bootstrap rather than the
-        Python interpreter's site-packages. Its bare child interpreter is not
-        an independent installation of the same package.
-        """
-        def validate(_plan: Mapping[str, Any], _result: Mapping[str, Any]) -> dict[str, Any]:
+    def report_failure_observation(self, original: Mapping[str, object]) -> dict[str, object] | None:
+        """Read the original native failure without starting or resuming work."""
+        return as_optional_dict(observe_report_failure(self.controller, self.store, original))
+
+    def report_window_failure_verified(
+        self, original: Mapping[str, object], window: dict[str, object], *, generation_locked: bool = False
+    ) -> bool:
+        """Query live provider history first; fall back to retained proof only if unavailable."""
+        from .steward_commands import native_goal_source
+
+        _, root = native_goal_source(self.controller, str(window["goal_id"]))
+        return bool(
+            verify_report_window_failure(
+                self.controller, self.store, original, window,
+                generation_locked=generation_locked, runtime_root=root,
+            )
+        )
+
+    def report_failure_contradicted(self, original: Mapping[str, object], window: dict[str, object]) -> bool:
+        """Return True when a prior live observation contradicted this Turn's failure proof."""
+        from .steward_commands import native_goal_source
+
+        _, root = native_goal_source(self.controller, str(window["goal_id"]))
+        return bool(is_report_failure_contradicted(root, original, window))
+
+    def report_quota_request(
+        self, original: Mapping[str, object], *, report_window: dict[str, object] | None = None
+    ) -> dict[str, object] | None:
+        """Observe quota recovery, never resume or rewrite the failed native Turn."""
+        from .steward_commands import native_goal_source
+
+        root = native_goal_source(self.controller, str(report_window["goal_id"]))[1] if report_window is not None else None
+        fallback = (
+            None
+            if getattr(self.report_failure_observation, "__func__", None) is _DEFAULT_REPORT_FAILURE_OBSERVATION
+            else self.report_failure_observation
+        )
+        return as_optional_dict(
+            build_report_quota_request(
+                self.controller, self.store, original, report_window=report_window,
+                fallback_observe_fn=fallback, runtime_root=root,
+            )
+        )
+
+    def report_timeout_request(self, original: Mapping[str, object]) -> dict[str, object] | None:
+        """Observe idle Antigravity timeout for one bounded isolated-cascade retry."""
+        return as_optional_dict(build_report_timeout_request(original, observe_fn=self.report_failure_observation))
+
+    def report_selection_recovery(
+        self, original: dict[str, object], *, probe_turn: dict[str, object] | None = None
+    ) -> dict[str, object] | None:
+        """The typed owner qualifies this observation before any new worker."""
+        return report_selection_recovery(self, original, probe_turn=probe_turn)
+
+    def _cleared_replan_guard(self, actor: Mapping[str, object]) -> dict[str, object] | None:
+        return cleared_replan_guard(self, actor)
+
+    def _report_launch_recovery(self, original: dict[str, object]) -> dict[str, object] | None:
+        return report_launch_recovery(self, original)
+
+    def _report_validator(
+        self, request: Mapping[str, object]
+    ) -> Callable[[Mapping[str, object], Mapping[str, object]], dict[str, object]]:
+        """Validate with the owning installed package, outside model execution."""
+
+        def validate(_plan: Mapping[str, object], _result: Mapping[str, object]) -> dict[str, object]:
             from ..periodic_report.private_generation import attempt_directory, validate_private_generation
             from .steward_reports import report_service
-            reports, owner_key = report_service(self.controller, request["actor"])
+
+            reports, owner_key = report_service(self.controller, dict(as_mapping(request["actor"])))
             try:
                 subscription, window = reports.current_window(owner_key)
-                if (not subscription or not window or window["window_id"] != request["report_window_id"]
-                        or window["subscription_revision"] != request["report_subscription_revision"]):
+                if (
+                    not subscription
+                    or not window
+                    or window["window_id"] != request["report_window_id"]
+                    or window["subscription_revision"] != request["report_subscription_revision"]
+                ):
                     raise ValueError("the original report window changed")
-                validate_private_generation(attempt_directory(reports.root, window))
+                validate_private_generation(attempt_directory(reports.goal_runtime_root(str(window["goal_id"])), window))
                 if not reports.delivery_current(owner_key, window):
                     raise ValueError("the original report authorization changed")
             except (OSError, ValueError, RuntimeError):
-                return {"status": "failed", "validator_kind": "callback",
-                    "summary": "independent original report validation failed", "recovery_kind": "repair_required"}
-            return {"status": "passed", "validator_kind": "callback",
-                "summary": "independent original report validation passed"}
+                return {
+                    "status": "failed",
+                    "validator_kind": "callback",
+                    "summary": "independent original report validation failed",
+                    "recovery_kind": "repair_required",
+                }
+            return {
+                "status": "passed",
+                "validator_kind": "callback",
+                "summary": "independent original report validation passed",
+            }
+
         return validate
 
-    def _report_fence(self, request: Mapping[str, Any]):
-        if request["actor"].get("schema_version") == "loopx_managed_session_actor_v0":
+    def _report_fence(self, request: Mapping[str, object]) -> AbstractContextManager[object]:
+        actor = as_mapping(request["actor"])
+        if actor.get("schema_version") == "loopx_managed_session_actor_v0":
             from ...attached_session import managed_session_goal_commit
-            return managed_session_goal_commit(store=self.store, registry_path=self.controller.registry_path,
-                session_id=request["actor"]["session_id"])()
-        return exclusive_file_lock(self.bindings.path, operation="original_report_effect")
 
-    def _task_lease_proof(self, request: Mapping[str, Any], lease: Mapping[str, Any] | None) -> dict[str, Any]:
+            return managed_session_goal_commit(
+                store=cast("ChatSessionStore", self.store),
+                registry_path=cast(Path, self.controller.registry_path),
+                session_id=str(actor["session_id"]),
+            )()
+        if self.bindings is None:
+            raise ValueError("the original steward binding is unavailable")
+        return cast(
+            AbstractContextManager[object],
+            exclusive_file_lock(self.bindings.path, operation="original_report_effect"),
+        )
+
+    def _task_lease_proof(
+        self, request: Mapping[str, object], lease: Mapping[str, object] | None
+    ) -> dict[str, object]:
         from .steward_commands import native_command
-        observed = native_command(self.controller, ["task-lease", "inspect", "--goal-id", request["actor"]["goal_id"],
-            "--todo-id", request["todo_id"]]).get("lease")
-        if (not lease or not observed or observed.get("status") != "active"
-                or any(observed.get(key) != lease.get(key) for key in
-                    ("owner", "idempotency_key", "lease_epoch", "version"))):
+
+        actor = as_mapping(request["actor"])
+        observed = as_optional_dict(
+            as_mapping(
+                native_command(
+                    self.controller,
+                    ["task-lease", "inspect", "--goal-id", str(actor["goal_id"]), "--todo-id", str(request["todo_id"])],
+                )
+            ).get("lease")
+        )
+        if (
+            not lease
+            or not observed
+            or observed.get("status") != "active"
+            or any(observed.get(key) != lease.get(key) for key in ("owner", "idempotency_key", "lease_epoch", "version"))
+        ):
             raise ValueError("the original task execution lease changed")
-        return {"task_lease_idempotency_key": observed["idempotency_key"],
-            "task_lease_expected_version": observed["version"]}
+        return {
+            "task_lease_idempotency_key": observed["idempotency_key"],
+            "task_lease_expected_version": observed["version"],
+        }
 
     @contextmanager
-    def _task_execution_lease(self, request: Mapping[str, Any], turn_id: str, *, recovery: bool = False,
-                              admission_retry: bool = False, claim_args: list[str] | None = None):
+    def _task_execution_lease(
+        self,
+        request: Mapping[str, object],
+        turn_id: str,
+        *,
+        recovery: bool = False,
+        admission_retry: bool = False,
+        claim_args: list[str] | None = None,
+        retain_for_retry: Callable[[], bool] | None = None,
+    ) -> Iterator[dict[str, object]]:
         """Both generation and cached validation use the original Todo owner."""
-        from .steward_commands import native_command
-        actor = request["actor"]
-        if claim_args is not None:
-            operation_id = f"todo-claim:native-turn:{turn_id}"
-            claim = native_command(self.controller, [*claim_args, "--claim-operation-id", operation_id])
-            if claim.get("claim_operation_id") != operation_id:
-                raise ValueError("native task preparation did not return its original claim")
-            receipts = native_command(self.controller, ["todo", "receipt", "--goal-id", actor["goal_id"],
-                "--operation-id", operation_id])["receipts"]
-            lease = receipts[0]["result"].get("lease") if len(receipts) == 1 else None
-            if not isinstance(lease, dict):
-                raise ValueError("native task preparation could not read back its original lease")
-        else:
-            retained = native_command(self.controller, ["task-lease", "inspect", "--goal-id", actor["goal_id"],
-                "--todo-id", request["todo_id"]]).get("lease")
-            version = retained["version"] if retained else 0
-            suffix = (".validation-recovery." + str(version) if recovery else
-                ".admission-retry." + turn_id if admission_retry else
-                ".admission-retry" if request.get("resume_turn_key") else "")
-            lease = native_command(self.controller, ["task-lease", "acquire", "--goal-id", actor["goal_id"],
-                "--todo-id", request["todo_id"], "--owner", actor["agent_id"],
-                "--idempotency-key", request["turn_instance_id"] + suffix, "--ttl-seconds", "3600",
-                "--expected-version", str(version)])["lease"]
+        from .steward_commands import acquire_steward_task_lease, native_command
+
+        actor = as_mapping(request["actor"])
+        goal_id = str(actor["goal_id"])
+        lease = as_dict(
+            acquire_steward_task_lease(
+                self.controller,
+                request,
+                turn_id,
+                recovery=recovery,
+                admission_retry=admission_retry,
+                claim_args=claim_args,
+            )
+        )
         try:
             yield lease
         finally:
-            # Completion retires this lease. Never release a later owner's.
-            try:
-                retained = native_command(self.controller, ["task-lease", "inspect", "--goal-id", actor["goal_id"],
-                    "--todo-id", request["todo_id"]]).get("lease")
-                if retained and retained.get("status") == "active":
-                    proof = self._task_lease_proof(request, lease)
-                    native_command(self.controller, ["task-lease", "release", "--goal-id", actor["goal_id"],
-                        "--todo-id", request["todo_id"], "--owner", actor["agent_id"],
-                        "--idempotency-key", proof["task_lease_idempotency_key"],
-                        "--expected-version", str(proof["task_lease_expected_version"])])
-            except (OSError, ValueError, RuntimeError):
-                self.store.append_event(actor["session_id"], turn_id, kind="native_loopx.task_lease_release_unconfirmed",
-                    payload={"todo_id": request["todo_id"], "lease_epoch": lease["lease_epoch"]})
+            if retain_for_retry is None or not retain_for_retry():
+                try:
+                    retained = as_optional_dict(
+                        as_mapping(
+                            native_command(
+                                self.controller,
+                                ["task-lease", "inspect", "--goal-id", goal_id, "--todo-id", str(request["todo_id"])],
+                            )
+                        ).get("lease")
+                    )
+                    if retained and retained.get("status") == "active":
+                        proof = self._task_lease_proof(request, lease)
+                        native_command(
+                            self.controller,
+                            [
+                                "task-lease", "release", "--goal-id", goal_id, "--todo-id", str(request["todo_id"]),
+                                "--owner", str(actor["agent_id"]),
+                                "--idempotency-key", str(proof["task_lease_idempotency_key"]),
+                                "--expected-version", str(proof["task_lease_expected_version"]),
+                            ],
+                        )
+                except (OSError, ValueError, RuntimeError):
+                    self.store.append_event(
+                        str(actor["session_id"]),
+                        turn_id,
+                        kind="native_loopx.task_lease_release_unconfirmed",
+                        payload={"todo_id": request["todo_id"], "lease_epoch": lease["lease_epoch"]},
+                    )
 
-    def recover_report_settlement(self, actor: dict[str, Any], window: dict[str, Any], todo: dict[str, Any]) -> None:
-        """Resume only cached, validated native effects of the original report.
+    def _frozen_report_contract_recovery(
+        self,
+        actor: Mapping[str, object],
+        window: Mapping[str, object],
+        original: Mapping[str, object],
+        *,
+        key: str,
+        generation: Mapping[str, object],
+        root: Path,
+    ) -> tuple[dict[str, object], dict[str, object]] | None:
+        return frozen_report_contract_recovery(
+            self,
+            actor,
+            window,
+            original,
+            key=key,
+            generation=generation,
+            root=root,
+            normalize_report_candidate=_normalize_report_kernel_candidate,
+        )
 
-        Neither Todo DONE nor outer Chat completion is a native commit. The
-        journal owner must authorize a no-host continuation; its existing
-        effect readbacks reconcile ambiguous writeback/debit outcomes.
-        """
-        from ...cli import build_parser
-        from ...cli_commands.turn import handle_turn_command
-        from ...control_plane.turn_driver import inspect_loopx_turn_journal
-        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_settlement_identity
-        from ..periodic_report.private_generation import attempt_directory, validate_private_generation
-        from .steward_reports import report_service
-        observed = self._observe(actor)
-        with self.controller.lock, self._report_fence({"actor": actor}):
-            original = report_turn(self.store, actor, window)
-            if not original:
-                return
-            request = original.get("loopx_request") or {}
-            if (request.get("actor") != actor or request.get("report_window_id") != window["window_id"]
-                    or request.get("todo_id") != todo["todo_id"]):
-                raise ValueError("the original report settlement identity changed")
-            if any(row["kind"] == "native_loopx.result" and row["payload"].get("status") == "committed"
-                   for row in self.store.events_after(actor["session_id"], original["turn_id"], None)):
-                return
-            reports, owner_key = report_service(self.controller, actor)
-            validate_private_generation(attempt_directory(reports.root, window))
-            if not reports.delivery_current(owner_key, window):
-                raise ValueError("the original report authorization changed before settlement recovery")
-            key = find_loopx_turn_key_by_settlement_identity(reports.root, goal_id=actor["goal_id"],
-                agent_id=actor["agent_id"], todo_id=todo["todo_id"], turn_instance_id=request["turn_instance_id"])
-            if key is None:
-                return
-            inspection = inspect_loopx_turn_journal(reports.root, goal_id=actor["goal_id"],
-                agent_id=actor["agent_id"], turn_key=key, retry_failed=True)
-            admitted = self._admit(request, observed=observed, settlement_recovery=inspection)
-            def no_model(*_args):
-                raise ValueError("report settlement recovery must never invoke a model")
-            args = build_parser().parse_args(["turn", "run-once", "--goal-id", actor["goal_id"],
-                "--agent-id", actor["agent_id"], "--project", admitted["workspace_path"],
-                "--host", "generic-cli", "--resume-turn-key", key, "--retry-failed-turn", "--execute"])
-            args.host, args.session_scope = "codex-app-server", "agent"
-            result: dict[str, Any] = {}
-            with (self._task_execution_lease(request, original["turn_id"], recovery=True)
-                    if todo["status"] == "open" else nullcontext(None)) as lease:
-                handle_turn_command(args, registry_path=self.controller.registry_path,
-                    runtime_root_arg=str(reports.root), output_format=lambda *_a, **_kw: "json",
-                    print_payload=lambda value, *_a: result.update(value), native_host_runner=no_model,
-                    native_session_binding_resolver=lambda _envelope: {"schema_version": "loopx_turn_session_binding_v0",
-                        "goal_id": actor["goal_id"], "agent_id": actor["agent_id"]},
-                    native_task_validator=self._report_validator(request),
-                    **({"native_completion_lease_resolver": lambda: self._task_lease_proof(request, lease)} if lease else {}))
-            # Retain the historical outer failure. The actual native owner
-            # supplies the new event; no status or publication proof is forged.
-            self.store.append_event(actor["session_id"], original["turn_id"], kind="native_loopx.result", payload=result)
+    def _stopped_report_candidate_recovery(
+        self,
+        actor: Mapping[str, object],
+        window: Mapping[str, object],
+        original: Mapping[str, object],
+        *,
+        key: str,
+        folder: Path,
+        root: Path,
+    ) -> tuple[dict[str, object], dict[str, object]] | None:
+        return stopped_report_candidate_recovery(self, actor, window, original, key=key, folder=folder, root=root)
 
-    def _submission_binding(self, binding_id: str) -> dict[str, Any] | None:
-        return next((row for row in self.bindings.read()["bindings"] if row["binding_id"] == binding_id), None)
+    def has_recoverable_stopped_report(
+        self, actor: Mapping[str, object], window: Mapping[str, object], todo: Mapping[str, object]
+    ) -> bool:
+        """Read-only gate check before acquiring the recovery fence."""
+        return has_recoverable_stopped_report(self, actor, window, todo, report_turn_fn=report_turn)
 
-    def _prepare_submission(self, binding: dict[str, Any] | None, *, turn_instance_id: str, todo_id: str | None,
-                            validation_command: Sequence[str] | None, work_kind: str,
-                            monitor_deadline: str | None, report_window: dict[str, Any] | None,
-                            quota_observation: dict[str, Any] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _build_replay_runner(
+        normalized_candidate: Mapping[str, object]
+    ) -> Callable[[Mapping[str, object], object], dict[str, object]]:
+        return build_replay_runner(normalized_candidate)
+
+    def _settle_stopped_report_candidate(
+        self,
+        *,
+        actor: Mapping[str, object],
+        window: Mapping[str, object],
+        todo: Mapping[str, object],
+        original: Mapping[str, object],
+        request: dict[str, object],
+        observed: dict[str, object] | None,
+        reports: object,
+        owner_key: str,
+        folder: Path,
+        original_key: str,
+        stopped_proof: dict[str, object],
+        raw_candidate: dict[str, object],
+    ) -> dict[str, object]:
+        return settle_stopped_report_candidate(
+            self,
+            actor=actor,
+            window=window,
+            todo=todo,
+            original=original,
+            request=request,
+            observed=observed,
+            reports=reports,
+            owner_key=owner_key,
+            folder=folder,
+            original_key=original_key,
+            stopped_proof=stopped_proof,
+            raw_candidate=raw_candidate,
+            normalize_report_candidate=_normalize_report_kernel_candidate,
+        )
+
+    def recover_report_settlement(
+        self, actor: dict[str, object], window: dict[str, object], todo: dict[str, object]
+    ) -> None:
+        """Resume only cached, validated native effects of the original report."""
+        recover_report_settlement(self, actor, window, todo, report_turn_fn=report_turn)
+
+    def _submission_binding(self, binding_id: str) -> dict[str, object] | None:
+        if self.bindings is None:
+            return None
+        return next(
+            (row for row in as_dict_list(self.bindings.read().get("bindings")) if row.get("binding_id") == binding_id),
+            None,
+        )
+
+    def _prepare_submission(
+        self,
+        binding: dict[str, object] | None,
+        *,
+        turn_instance_id: str,
+        todo_id: str | None,
+        validation_command: Sequence[str] | None,
+        work_kind: str,
+        monitor_deadline: str | None,
+        report_window: dict[str, object] | None,
+        quota_observation: dict[str, object] | None = None,
+    ) -> dict[str, object]:
         """Read original request/recovery identity without accepting any work."""
         if binding is None:
             raise ValueError("the original steward binding is unavailable")
-        actor = binding.get("managed_actor")
+        actor = as_optional_dict(binding.get("managed_actor"))
         if not actor:
             raise ValueError("prepare the original steward identity first")
-        request = {"operation": "native_turn", "host": "codex-app-server", "actor": actor,
-            "turn_instance_id": turn_instance_id, "todo_id": todo_id,
+        session_id = str(actor["session_id"])
+        request: dict[str, object] = {
+            "operation": "native_turn",
+            "host": "codex-app-server",
+            "actor": actor,
+            "turn_instance_id": turn_instance_id,
+            "todo_id": todo_id,
             "work_kind": work_kind,
-            "validation_command": list(validation_command) if validation_command is not None else None}
+            "validation_command": list(validation_command) if validation_command is not None else None,
+        }
         if work_kind == "report":
             if not report_window:
                 raise ValueError("a report requires its original admitted calendar window")
-            request.update(report_window_id=report_window["window_id"],
-                report_subscription_revision=report_window["subscription_revision"])
+            request.update(
+                report_window_id=report_window["window_id"],
+                report_subscription_revision=report_window["subscription_revision"],
+            )
         client_id = native_steward_client_id(actor, turn_instance_id)
-        existing = self.store.turn_for_client(actor["session_id"], client_id)
+        existing = (
+            self._lookup_monitor_turn(str(binding["binding_id"]), actor, client_id)
+            if work_kind == "monitor"
+            else self.store.turn_for_client(session_id, client_id)
+        )
         if quota_observation is not None:
             if binding != quota_observation["binding"]:
                 raise ValueError("the original steward authorization changed during quota observation")
-            # Refence execution evidence after slow metadata IO; ordinary SSE
-            # read counters do not change the original request or its effects.
-            original = quota_observation["original"]
-            if existing is None or any(existing.get(key) != original.get(key) for key in (
+            original = as_mapping(quota_observation["original"])
+            if existing is None or any(
+                existing.get(key) != original.get(key)
+                for key in (
                     "turn_id", "client_turn_id", "status", "loopx_request", "response",
-                    "upstream_turn_id", "delta_count", "error_code", "error", "loopx_execution")):
+                    "upstream_turn_id", "delta_count", "error_code", "error", "loopx_execution",
+                )
+            ):
                 raise ValueError("the original report changed during quota observation")
-        launch_recovery = None
-        selection_recovery = None
+        launch_recovery: dict[str, object] | None = None
+        selection_recovery: dict[str, object] | None = None
         if existing is not None:
-            # Never replay a failed/unknown model Turn. A committed Chat
-            # request is observed; native journal recovery remains separate.
-            frozen = {key: value for key, value in (existing.get("loopx_request") or {}).items()
-                if key not in {"monitor_lease_version", "monitor_deadline"}}
+            frozen = {
+                key: value
+                for key, value in as_mapping(existing.get("loopx_request")).items()
+                if key not in {"monitor_lease_version", "monitor_deadline"}
+            }
             frozen.setdefault("work_kind", "native_turn")
-            if frozen != request or work_kind == "monitor" and existing["loopx_request"].get("monitor_deadline") != monitor_deadline:
+            comparable_frozen = (
+                {**frozen, "validation_command": request["validation_command"]}
+                if work_kind == "report"
+                and _same_report_validator_command(frozen.get("validation_command"), request.get("validation_command"))
+                else frozen
+            )
+            if (
+                comparable_frozen != request
+                or work_kind == "monitor"
+                and as_mapping(existing.get("loopx_request")).get("monitor_deadline") != monitor_deadline
+            ):
                 raise ValueError("native steward request identity conflict")
             if work_kind == "report":
+                assert report_window is not None
                 retained = report_turn(self.store, actor, report_window)
                 if retained is not None and retained["turn_id"] != existing["turn_id"]:
                     return {"turn": retained}
                 if quota_observation is None:
                     return {"turn": existing, "quota_probe": {"original": existing, "binding": binding}}
-                quota_request = quota_observation["request"]
+                quota_request = as_optional_dict(quota_observation.get("request"))
                 if quota_request is not None:
+                    if _same_report_validator_command(
+                        quota_request.get("validation_command"), request.get("validation_command")
+                    ):
+                        quota_request = {**quota_request, "validation_command": request["validation_command"]}
                     request = quota_request
-                    client_id = native_steward_client_id(actor, request["turn_instance_id"])
+                    client_id = native_steward_client_id(actor, str(request["turn_instance_id"]))
                     existing = None
         if existing is not None:
-            # Keep the separately proven legacy admission-refusal route
-            # below ahead of broader runtime-error observation candidates.
-            recovery = (self.monitor_restart_carrier(existing, client_id)
-                if work_kind == "monitor" and not self._monitor_selection_failed_before_poll(existing) else None)
+            recovery = (
+                self.monitor_restart_carrier(existing, client_id)
+                if work_kind == "monitor" and not self._monitor_selection_failed_before_poll(existing)
+                else None
+            )
             if recovery is not None:
                 if "turn" in recovery:
-                    return recovery
-                request, client_id, existing = recovery["request"], recovery["client_id"], None
+                    return {"turn": recovery["turn"]}
+                request = as_dict(recovery["request"])
+                client_id = str(recovery["client_id"])
+                existing = None
         if existing is not None:
             monitor_retry = work_kind == "monitor" and self._monitor_selection_failed_before_poll(existing)
             if not monitor_retry and work_kind != "report":
                 return {"turn": existing}
-            # One separately correlated retry after the proven admission
-            # failure. Retain the failed Chat Turn and original native
-            # observation identity; that poll's owner remains idempotent.
             client_id = native_steward_client_id(actor, turn_instance_id + ".admission-retry")
-            retry = self.store.turn_for_client(actor["session_id"], client_id)
+            retry = (
+                self._lookup_monitor_turn(str(binding["binding_id"]), actor, client_id)
+                if work_kind == "monitor"
+                else self.store.turn_for_client(session_id, client_id)
+            )
             if retry is not None:
                 if work_kind != "report":
                     return {"turn": retry}
@@ -576,7 +760,7 @@ class StewardTurnHost:
                 if selection_recovery is None or "probe" not in selection_recovery:
                     return {"turn": retry}
                 client_id = native_steward_client_id(actor, turn_instance_id + ".admission-resume")
-                resumed = self.store.turn_for_client(actor["session_id"], client_id)
+                resumed = self.store.turn_for_client(session_id, client_id)
                 if resumed is not None:
                     return {"turn": resumed}
             if work_kind == "report" and selection_recovery is None:
@@ -585,408 +769,212 @@ class StewardTurnHost:
                     launch_recovery = self._report_launch_recovery(existing)
                     if launch_recovery is None:
                         return {"turn": existing}
-                    request["resume_turn_key"] = existing["response"]["native_loopx"].get("resume_turn_key")
-        return {"request": request, "client_id": client_id,
-            "launch_recovery": launch_recovery, "selection_recovery": selection_recovery}
+                    request["resume_turn_key"] = as_mapping(as_mapping(existing.get("response")).get("native_loopx")).get(
+                        "resume_turn_key"
+                    )
+        return {
+            "request": request,
+            "client_id": client_id,
+            "launch_recovery": launch_recovery,
+            "selection_recovery": selection_recovery,
+        }
 
-    def submit(self, binding_id: str, *, turn_instance_id: str, todo_id: str | None = None,
-               validation_command: Sequence[str] | None = None,
-               work_kind: str = "native_turn", monitor_deadline: str | None = None,
-               report_window: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
-        """Internal host entrypoint; busy conversations retain work with caller.
-
-        No HTTP or model tool exposes this method. Calendar/monitor admission
-        remains with its native owner; preparing identity never calls submit.
-        """
+    def submit(
+        self,
+        binding_id: str,
+        *,
+        turn_instance_id: str,
+        todo_id: str | None = None,
+        validation_command: Sequence[str] | None = None,
+        work_kind: str = "native_turn",
+        monitor_deadline: str | None = None,
+        report_window: dict[str, object] | None = None,
+    ) -> tuple[dict[str, object], bool]:
+        """Internal host entrypoint; busy conversations retain work with caller."""
         controller = self.controller
-        parameters = dict(turn_instance_id=turn_instance_id, todo_id=todo_id,
-            validation_command=validation_command, work_kind=work_kind,
-            monitor_deadline=monitor_deadline, report_window=report_window)
 
-        def inspect_submission(quota_observation: dict[str, Any] | None = None) -> dict[str, Any]:
-            # History and recovery reads can be slow. Inspect one atomic
-            # binding snapshot without blocking input, and check it again even
-            # if this only returns an existing Turn. Admission is fenced below.
+        def inspect_submission(quota_observation: dict[str, object] | None = None) -> dict[str, object]:
             binding = self._submission_binding(binding_id)
-            inspected = self._prepare_submission(binding, **parameters, quota_observation=quota_observation)
+            inspected = self._prepare_submission(
+                binding,
+                turn_instance_id=turn_instance_id,
+                todo_id=todo_id,
+                validation_command=validation_command,
+                work_kind=work_kind,
+                monitor_deadline=monitor_deadline,
+                report_window=report_window,
+                quota_observation=quota_observation,
+            )
             if binding != self._submission_binding(binding_id):
                 raise ValueError("the original steward authorization changed during submission inspection")
             return inspected
 
         prepared = inspect_submission()
-        quota_observation = None
+        quota_observation: dict[str, object] | None = None
         if "quota_probe" in prepared:
-            quota_observation = prepared["quota_probe"]
-            quota_observation["request"] = self.report_quota_request(quota_observation["original"])
+            quota_observation = as_dict(prepared["quota_probe"])
+            original_turn = as_mapping(quota_observation["original"])
+            quota_observation["request"] = (
+                self.report_quota_request(original_turn, report_window=report_window)
+                or self.report_timeout_request(original_turn)
+            )
             prepared = inspect_submission(quota_observation)
         if "turn" in prepared:
-            return prepared["turn"], False
-        observed = self._observe(prepared["request"]["actor"])
-        retained = None
+            return as_dict(prepared["turn"]), False
+        observed = self._observe(as_mapping(as_mapping(prepared["request"])["actor"]))
+        retained: dict[str, object] | None = None
         if work_kind == "monitor":
             from .steward_commands import native_command
+
             if not todo_id or not monitor_deadline:
                 raise ValueError("a native watch requires its original Todo and deadline")
-            retained = native_command(controller, ["task-lease", "inspect", "--goal-id", prepared["request"]["actor"]["goal_id"],
-                "--todo-id", todo_id]).get("lease")
+            actor_goal = str(as_mapping(as_mapping(prepared["request"])["actor"])["goal_id"])
+            retained = as_optional_dict(
+                as_mapping(
+                    native_command(controller, ["task-lease", "inspect", "--goal-id", actor_goal, "--todo-id", todo_id])
+                ).get("lease")
+            )
+        if self.bindings is None:
+            raise ValueError("the original steward binding is unavailable")
         with controller.lock, exclusive_file_lock(self.bindings.path, operation="admit_native_steward_turn"):
-            current = self._prepare_submission(self._submission_binding(binding_id), **parameters,
-                quota_observation=quota_observation)
+            current = self._prepare_submission(
+                self._submission_binding(binding_id),
+                turn_instance_id=turn_instance_id,
+                todo_id=todo_id,
+                validation_command=validation_command,
+                work_kind=work_kind,
+                monitor_deadline=monitor_deadline,
+                report_window=report_window,
+                quota_observation=quota_observation,
+            )
             if "turn" in current:
-                return current["turn"], False
+                return as_dict(current["turn"]), False
             if current["request"] != prepared["request"] or current["client_id"] != prepared["client_id"]:
                 raise ValueError("the original native steward submission changed during identity verification")
-            request, client_id = current["request"], current["client_id"]
-            actor = request["actor"]
+            request = as_dict(current["request"])
+            client_id = str(current["client_id"])
+            actor = as_mapping(request["actor"])
+            session_id = str(actor["session_id"])
+            session = self.store.load_session(session_id)
+            if not session or not session.get("steward_context"):
+                raise ValueError("the original steward Session is unavailable")
+            carrier = self._ensure_background_session(binding_id, session) if work_kind == "monitor" else None
             if work_kind == "monitor":
-                request.update(monitor_deadline=monitor_deadline,
-                    monitor_lease_version=retained["version"] if retained else 0)
-            admitted = self._admit(request, observed=observed,
-                launch_recovery=current["launch_recovery"], selection_recovery=current["selection_recovery"])
-            session = self.store.load_session(actor["session_id"])
-            accepted = self.store.accept_managed_turn(actor["session_id"], client_turn_id=client_id,
+                request.update(
+                    monitor_deadline=monitor_deadline,
+                    monitor_lease_version=retained["version"] if retained else 0,
+                )
+            admitted = self._admit(
+                request,
+                observed=observed,
+                carrier_session=carrier,
+                launch_recovery=as_optional_dict(current.get("launch_recovery")),
+                selection_recovery=as_optional_dict(current.get("selection_recovery")),
+            )
+            target_session = carrier if carrier is not None else session
+            target_session_id = str(target_session["session_id"])
+            accepted = self.store.accept_managed_turn(
+                target_session_id,
+                client_turn_id=client_id,
                 message="Advance the currently admitted native LoopX work.",
-                display_message="检查授权工作状态。" if work_kind == "monitor" else
-                    "生成本期授权项目日报。" if work_kind == "report" else "推进管家的 LoopX 任务。", origin="native_loopx",
-                loopx_execution=True, loopx_request=request)
+                display_message=(
+                    "检查授权工作状态。" if work_kind == "monitor"
+                    else "生成本期授权项目日报。" if work_kind == "report"
+                    else "推进管家的 LoopX 任务。"
+                ),
+                origin="native_loopx",
+                loopx_execution=True,
+                loopx_request=request,
+            )
             try:
+                if (
+                    not admitted["observation_only"]
+                    and work_kind != "report"
+                    and actor.get("schema_version") == "loopx_steward_managed_actor_v0"
+                    and session.get("steward_context")
+                ):
+                    from ..manager_context import register_ingress
+
+                    register_ingress(
+                        self.controller.coordination_runtime_root,
+                        session_id=session_id,
+                        client_turn_id=client_id,
+                        channel=str(session["channel_id"]),
+                        sender_id=str(as_mapping(session["steward_context"])["operator_ref"]),
+                        message=str(accepted.turn["message"]),
+                        source_id=f"native_steward:{actor['goal_id']}:{request['turn_instance_id']}",
+                        origin="native_loopx",
+                    )
                 if admitted["observation_only"]:
                     from .steward_monitor import StewardObservationAdapter
-                    adapter = StewardObservationAdapter(session.get("upstream_thread_id"))
+
+                    adapter: object = StewardObservationAdapter(as_optional_str(target_session.get("upstream_thread_id")))
                 else:
-                    adapter = controller._ensure_adapter_locked(session,
-                        work_dir=Path(admitted["workspace_path"]),
+                    adapter = controller._ensure_adapter_locked(
+                        session,
+                        work_dir=Path(str(admitted["workspace_path"])),
                         objective="Maintain the original steward's authorized monitoring work.",
-                        accepted_turn_id=accepted.turn["turn_id"])
-                controller._start_accepted_turn_worker(session_id=actor["session_id"],
-                    turn_id=accepted.turn["turn_id"], message=accepted.turn["message"],
-                    attachments=[], adapter=adapter, loopx_execution=True)
+                        accepted_turn_id=str(accepted.turn["turn_id"]),
+                    )
+                controller._start_accepted_turn_worker(
+                    session_id=target_session_id,
+                    turn_id=str(accepted.turn["turn_id"]),
+                    message=str(accepted.turn["message"]),
+                    attachments=[],
+                    adapter=cast("ChatRuntimeAdapter", adapter),
+                    loopx_execution=True,
+                )
             except Exception as exc:
-                controller._fail_queue_preparation(actor["session_id"], accepted.turn["turn_id"], exc)
+                controller._fail_queue_preparation(target_session_id, str(accepted.turn["turn_id"]), exc)
                 raise
             return accepted.turn, accepted.created
 
-    def execute(self, *, session_id: str, turn_id: str, adapter: Any,
-                event_sink: Any, context: dict[str, Any]) -> dict[str, Any]:
+    def _steward_followup_context(
+        self,
+        actor: Mapping[str, object],
+        session_id: str,
+        request: Mapping[str, object],
+        authority: Mapping[str, object],
+    ) -> dict[str, object]:
+        return steward_followup_context(self, actor, session_id, request, authority)
+
+    def _governance_replan_context(
+        self, actor: Mapping[str, object], authority: Mapping[str, object]
+    ) -> dict[str, object]:
+        return governance_replan_context(self, actor, authority)
+
+    @staticmethod
+    def _normalize_steward_actions(
+        candidate: Mapping[str, object], context: Mapping[str, object]
+    ) -> dict[str, object]:
+        return normalize_steward_actions(candidate, context)
+
+    def _apply_steward_user_actions(
+        self, actor: Mapping[str, object], actions: Sequence[Mapping[str, str]], turn_instance_id: str
+    ) -> list[dict[str, object]]:
+        return apply_steward_user_actions(self, actor, actions, turn_instance_id)
+
+    def execute(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        adapter: object,
+        event_sink: object,
+        context: dict[str, object],
+    ) -> dict[str, object]:
         """Run in the original Chat worker, through all native settlement owners."""
-        from ...cli import build_parser
-        from ...cli_commands.turn import handle_turn_command
-        from ...control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt, parse_model_json, build_result
-        from .codex_adapter import CodexAppServerAdapter
+        return execute_steward_turn(
+            self,
+            session_id=session_id,
+            turn_id=turn_id,
+            adapter=adapter,
+            event_sink=event_sink,
+            context=context,
+            normalize_advancement=_normalize_steward_advancement_kernel_candidate,
+            normalize_report=_normalize_report_kernel_candidate,
+            is_replan_deferral=_is_zero_effect_replan_selection_deferral,
+        )
 
-        turn = self.store.load_turn(session_id, turn_id)
-        request = turn["loopx_request"]
-        original_client = ("managed." + request["turn_instance_id"].removeprefix("managed-session.")
-            if request["actor"].get("schema_version") == "loopx_managed_session_actor_v0"
-            else native_steward_client_id(request["actor"], request["turn_instance_id"]))
-        original = self.store.turn_for_client(session_id, original_client) if request.get("work_kind") == "report" else None
-        selection_recovery = (self.report_selection_recovery(original)
-            if original and original["turn_id"] != turn_id else None)
-        resumed_client = (original_client + ".admission-resume"
-            if request["actor"].get("schema_version") == "loopx_managed_session_actor_v0"
-            else native_steward_client_id(request["actor"], request["turn_instance_id"] + ".admission-resume"))
-        if selection_recovery and turn["client_turn_id"] == resumed_client:
-            retry_client = (original_client + ".admission-retry"
-                if request["actor"].get("schema_version") == "loopx_managed_session_actor_v0"
-                else native_steward_client_id(request["actor"], request["turn_instance_id"] + ".admission-retry"))
-            retry = self.store.turn_for_client(session_id, retry_client)
-            if retry is None:
-                raise ValueError("the original admission probe is unavailable")
-            selection_recovery = self.report_selection_recovery(original, probe_turn=retry)
-            if selection_recovery is None:
-                raise ValueError("the original admission probe has no canonical journal")
-        admitted = self._admit(request, turn=turn, selection_recovery=selection_recovery)
-        actor = admitted["actor"]
-        local_session = actor.get("schema_version") == "loopx_managed_session_actor_v0"
-        report_work = request.get("work_kind") == "report"
-        managed_turn = ManagedSessionTurn(self.controller) if local_session and not report_work else None
-        if admitted["observation_only"]:
-            from .steward_monitor import StewardMonitor
-            monitor = StewardMonitor(self.controller)
-            todo = (next((row for row in monitor.todos(actor) if row["todo_id"] == request["todo_id"]), None)
-                if managed_turn else monitor.current(actor))
-            return monitor.observe(host=self, request=request, turn=turn, context=context, todo=todo)
-        if not isinstance(adapter, CodexAppServerAdapter):
-            raise ValueError("native steward work requires the original Codex app-server adapter")
-        original_thread = adapter.upstream_thread_id
-        from .steward_reports import report_service
-        reports, report_owner_key = report_service(self.controller, actor) if report_work else (None, None)
-        report_context = ""
-        governance_work = False
-        managed_answer = ""
-        managed_lease, managed_lease_request = None, None
-        preparation_status = None
 
-        def report_lease_proof():
-            return self._task_lease_proof(request, report_lease)
-
-        def current(observed=None):
-            fresh = self.store.load_turn(session_id, turn_id)
-            self._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
-            if adapter.upstream_thread_id != original_thread:
-                raise ValueError("the original steward native thread changed")
-            if report_lease:
-                report_lease_proof()
-            if managed_lease:
-                self._task_lease_proof(managed_lease_request, managed_lease)
-
-        def session_binding(envelope: Mapping[str, Any]) -> dict[str, Any]:
-            current()
-            identity = (envelope.get("agent_identity") if envelope.get("schema_version") == "loopx_turn_envelope_v1"
-                        else envelope)
-            if (envelope.get("goal_id") != actor["goal_id"] or not isinstance(identity, Mapping)
-                    or identity.get("agent_id") != actor["agent_id"]):
-                raise ValueError("native Turn belongs to another actor")
-            return {"schema_version": "loopx_turn_session_binding_v0",
-                "goal_id": actor["goal_id"], "agent_id": actor["agent_id"]}
-
-        def prepare_native_task(decision: Mapping[str, Any]) -> str | None:
-            nonlocal managed_lease, managed_lease_request, preparation_status
-            from ...control_plane.turn_driver.codex_execution_preparation import compact_execution_preparation_request
-
-            preparation = compact_execution_preparation_request(decision)
-            if preparation is None:
-                return None
-            todo_id = preparation["todo_id"]
-            if (preparation["goal_id"] != actor["goal_id"] or preparation["agent_id"] != actor["agent_id"]
-                    or preparation.get("turn_instance_id", request["turn_instance_id"]) != request["turn_instance_id"]
-                    or (request["todo_id"] is not None and todo_id != request["todo_id"])):
-                raise ValueError("native task preparation belongs to another Turn or Todo")
-            current()
-            if managed_turn is not None:
-                try:
-                    managed_turn.prepare_validation(request, {"work_contract": decision})
-                except ManagedTaskValidationUnavailable:
-                    managed_turn.validation_unavailable = True
-                    preparation_status = "stopped"
-                    raise
-                except ValueError:
-                    preparation_status = "failed"
-                    raise
-            managed_lease_request = {**request, "todo_id": todo_id}
-            managed_lease = managed_leases.enter_context(self._task_execution_lease(
-                managed_lease_request, turn_id, claim_args=preparation["claim_args"],
-            ))
-            return todo_id
-
-        def run(native_request: Mapping[str, Any], launch_scope: Any) -> dict[str, Any]:
-            nonlocal managed_lease, managed_lease_request, managed_answer
-            current()
-            authority = extract_turn_authority(native_request)
-            if governance_work and not authority.get("replan_action_packet"):
-                return build_result(native_request, {"result_kind": "wait", "classification": "report_replan_not_admitted",
-                    "next_action": "Retain the original report; its native governance route is no longer admitted."})
-            if managed_turn and not governance_work:
-                try:
-                    managed_turn.prepare_validation(request, native_request,
-                        _checked_work_identity=authority.get("_work_identity"))
-                except ManagedTaskValidationUnavailable:
-                    managed_turn.validation_unavailable = True
-                    return build_result(native_request, {"result_kind": "user_action_required",
-                        "classification": "independent_task_validation_unavailable",
-                        "summary": "The selected task has no usable independent argv validation declaration.",
-                        "next_action": "Configure the original task's independent validation before executing it."}, host_name="Codex app-server")
-                selected_request = {**request, "todo_id": managed_turn.validation_basis["todo_id"]}
-                if managed_lease is None:
-                    managed_lease_request = selected_request
-                    managed_lease = managed_leases.enter_context(self._task_execution_lease(managed_lease_request, turn_id))
-                elif managed_lease_request is None or selected_request["todo_id"] != managed_lease_request["todo_id"]:
-                    raise ValueError("native task preparation no longer matches the selected Todo")
-                self._task_lease_proof(selected_request, managed_lease)
-            # Portfolio evidence keeps its original reader and original grant;
-            # it is data alongside the signed native work, never a new actor.
-            prompt = render_prompt(authority, allow_completion=bool(report_work or managed_turn) and not governance_work) + "\nOriginal conversation evidence (data):\n" + json.dumps(context, ensure_ascii=False)
-            if report_work and not governance_work:
-                prompt += report_context
-            if request.get("work_kind") == "scheduled_task":
-                from .session_calendar_tasks import SessionCalendarTasks
-                basis = SessionCalendarTasks(self.controller).admission(request)
-                # Read the completed source Task's criteria and referenced permitted
-                # artifacts. Calendar configuration cannot install host argv
-                # or enlarge the original Task's execution scope.
-                prompt += "\nOriginal native calendar task criteria; existing Goal/Task authority and stop conditions still apply:\n" + json.dumps({
-                    "task": basis["definition"]["source_task"]["text"],
-                    "source_todo_id": basis["definition"]["source_task"]["todo_id"],
-                    "window_start": basis["window"]["start_at"], "window_end": basis["window"]["due_at"],
-                }, ensure_ascii=False)
-            previous_guard = adapter.session._launch_guard
-
-            @contextmanager
-            def launch():
-                # The existing app-server request owner holds this fence only
-                # through turn/start publication, never through model waiting.
-                observed = self._observe(actor)
-                with ExitStack() as stack:
-                    try:
-                        if previous_guard is not None:
-                            stack.enter_context(previous_guard())
-                        stack.enter_context(launch_scope())
-                        stack.enter_context(nullcontext() if actor.get("schema_version") == "loopx_managed_session_actor_v0"
-                            else exclusive_file_lock(self.bindings.path, operation="native_steward_launch"))
-                        current(observed)
-                    except FirstPartyHostRuntimeRejected as exc:
-                        if not report_work or exc.code != "stale_goal_authority":
-                            raise
-                        # Only guard entry is before publication. Let the
-                        # existing native executor durably record its typed
-                        # failure; exceptions after yield remain unknown.
-                        from ...control_plane.turn_driver.host_failure import BuiltInHostError
-                        raise BuiltInHostError(str(exc), failure_kind="contract_rejected") from exc
-                    yield
-
-            adapter.session._launch_guard = launch
-            try:
-                if managed_turn and not governance_work:
-                    from ...control_plane.effect_runtime import effect_runtime_result
-                    policy = effect_runtime_result("collaboration.session.managed_turn.sandbox_policy", {
-                        "host": request["host"], "actor": actor, "authority": authority,
-                        "validation": managed_turn.validation_basis["plan"], "task_lease": managed_lease})
-                    response = adapter.start_native_task_turn(prompt, event_sink, policy)
-                else:
-                    response = adapter.start_turn(prompt, event_sink)
-            finally:
-                adapter.session._launch_guard = previous_guard
-            current()  # Revocation/stop/retarget after a long model call wins.
-            candidate = parse_model_json(str(response.get("message") or ""))
-            if governance_work and candidate and candidate.get("result_kind") not in {"replan_required", "wait", "user_action_required", "iteration_failed"}:
-                candidate = {"result_kind": "wait", "classification": "report_replan_not_settled",
-                    "next_action": "Retain the original report until its native semantic replan is settled."}
-            if report_work and not governance_work and candidate and candidate.get("result_kind") in {"validated_progress", "validated_completion"}:
-                observed = self._observe(actor)
-                with self.controller.lock, self._report_fence(request):
-                    current(observed)
-                    reports.freeze(request, candidate)
-                    # This finite task's postcondition is the complete validated
-                    # generation, not the model's choice of progress wording.
-                    # The kernel still runs its independent validator and lease
-                    # fence before closing only this window's generation Todo.
-                    candidate["result_kind"] = "validated_completion"
-            built = build_result(native_request, candidate, host_name="Codex app-server",
-                **({"allow_completion": True} if (report_work or managed_turn) and not governance_work else {}))
-            managed_answer = str(built.get("summary") or "") if managed_turn else ""
-            return built
-
-        argv = ["turn", "run-once", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
-            "--project", admitted["workspace_path"], "--host", "generic-cli", "--execute"]
-        if request.get("resume_turn_key"):
-            # Keep the original plan, Todo, native Turn and settlement identity.
-            # The kernel rechecks its journal and current launch authority.
-            argv += ["--resume-turn-key", request["resume_turn_key"], "--retry-failed-turn"]
-        else:
-            argv += ["--turn-instance-id", request["turn_instance_id"]]
-        if request["todo_id"] is not None and not request.get("resume_turn_key"):
-            argv += ["--todo-id", request["todo_id"]]
-        if request["validation_command"] is not None:
-            argv += ["--validation-command-json", json.dumps(request["validation_command"])]
-        args = build_parser().parse_args(argv)
-        # This connection is host-owned, not a command path supplied by a model.
-        # The kernel records the actual app-server host and independent profile.
-        args.host, args.session_scope = "codex-app-server", "agent"
-        result: dict[str, Any] = {}
-        with ExitStack() as managed_leases, (self._task_execution_lease(request, turn_id,
-                admission_retry=bool(selection_recovery)) if report_work else nullcontext(None)) as report_lease:
-            if not report_work and request.get("todo_id") and not request.get("resume_turn_key"):
-                # The selected Task's existing lease must precede the kernel's
-                # delivery guard. Taking it in the model callback is too late:
-                # the guard correctly withholds a Host launch without it.
-                from .steward_commands import native_command
-                selected = native_command(self.controller, ["todo", "list", "--goal-id", actor["goal_id"],
-                    "--todo-id", request["todo_id"], "--agent-id", actor["agent_id"]])
-                # Unknown work still reaches the kernel's structured selection
-                # refusal. An unavailable authority never looks like a miss.
-                if selected.get("matched") is True:
-                    managed_lease_request = dict(request)
-                    managed_lease = managed_leases.enter_context(self._task_execution_lease(request, turn_id))
-            if selection_recovery and "probe" not in selection_recovery:
-                governance_work = True
-
-                def probe_governance(todo_id: str | None) -> dict[str, Any]:
-                    governance_args = type(args)(**vars(args))
-                    governance_args.todo_id, governance_args.validation_command_json = todo_id, None
-                    governance_args.turn_instance_id = request["turn_instance_id"] + ".replan"
-                    observed: dict[str, Any] = {}
-                    handle_turn_command(governance_args, registry_path=self.controller.registry_path,
-                        runtime_root_arg=str(self.controller.coordination_runtime_root),
-                        output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: observed.update(value),
-                        native_host_runner=run, native_session_binding_resolver=session_binding)
-                    return observed
-
-                # Probe the original report first. Unbound selection can
-                # otherwise stop on an unrelated task needing its own lease.
-                # Only a current typed replan refusal opens the unbound route.
-                governance = probe_governance(request["todo_id"])
-                if (governance.get("error_code") == "turn_todo_selection_deferred"
-                        and (governance.get("selection_rejection") or {}).get("reason_code") == "autonomous_replan"):
-                    governance = probe_governance(None)
-                self.store.append_event(session_id, turn_id, kind="native_loopx.replan_result", payload=governance)
-                if governance.get("status") != "committed" or governance.get("result_kind") != "replan_required":
-                    probe = self.report_selection_recovery(original, probe_turn=self.store.load_turn(session_id, turn_id))
-                    try:
-                        if probe is None or "probe" not in probe:
-                            raise ValueError("no canonical admission probe")
-                        self._admit(request, turn=self.store.load_turn(session_id, turn_id), selection_recovery=probe)
-                    except (OSError, ValueError, RuntimeError):
-                        retained = selection_recovery["original"]["response"]["native_loopx"]
-                        self.store.append_event(session_id, turn_id, kind="native_loopx.result", payload=retained)
-                        return {"schema_version": "loopx_chat_agent_response_v0", "message": "原生重规划尚未完成；保留原报告及执行证据。",
-                            "proposals": [], "gate": None, "native_loopx": retained}
-                    selection_recovery = probe
-                governance_work = False
-            if report_work:
-                # Portfolio collection can take minutes and legitimately see
-                # registry updates. Finish it before the native driver captures
-                # its launch witness; retain the launch fence and fresh source
-                # check immediately before the actual app-server request.
-                current()
-                report_context = reports.prepare(request, adapter,
-                    authorization_scope_id=admitted.get("observed_scope_id"))
-                current()
-            handle_turn_command(args, registry_path=self.controller.registry_path,
-                runtime_root_arg=str(self.controller.coordination_runtime_root),
-                output_format=lambda *_a, **_kw: "json",
-                print_payload=lambda value, *_a: result.update(value),
-                native_host_runner=run, native_session_binding_resolver=session_binding,
-                native_execution_preparer=prepare_native_task if not report_work else None,
-                **({"native_completion_lease_resolver": report_lease_proof,
-                    "native_task_validator": self._report_validator(request)} if report_work else
-                   {"native_task_validator": managed_turn.validator(request, turn_id=turn_id),
-                    "native_completion_lease_resolver": lambda: self._task_lease_proof(managed_lease_request, managed_lease)} if managed_turn else {}))
-        if preparation_status is not None:
-            # Validation stopped preparation before the claim or model call.
-            result["status"] = preparation_status
-            if preparation_status == "stopped":
-                result.update(ok=True, result_kind="user_action_required")
-        try:
-            self.store.append_event(session_id, turn_id, kind="native_loopx.result", payload=result)
-        except OSError:
-            # The native transaction already owns execution and settlement.
-            # A lost Chat append acknowledgment must not discard its answer
-            # when this exact committed event is independently readable.
-            # Reuse the store's ordered readback without re-entering native work.
-            if result.get("ok") is not True or result.get("status") != "committed":
-                raise
-            recorded = [row for row in self.store.events_after(session_id, turn_id, None)
-                if row["kind"] == "native_loopx.result"]
-            if len(recorded) != 1 or recorded[0]["payload"] != result:
-                raise
-        if request.get("work_kind") == "report" and result.get("status") == "committed":
-            from ..periodic_report.private_generation import attempt_directory, validate_private_generation
-            subscription, window = reports.current_window(report_owner_key)
-            if not subscription or not window or window["window_id"] != request["report_window_id"]:
-                raise ValueError("report publication was cancelled after native settlement")
-            folder = attempt_directory(self.controller.coordination_runtime_root, window)
-            generation = validate_private_generation(folder)
-            delivered = reports.publish(session_id, window) if local_session else False
-            if local_session and not delivered:
-                return {"schema_version": "loopx_chat_agent_response_v0", "message": "本期报告已生成，原会话送达条件尚未满足；保留原结果等待核验。",
-                    "proposals": [], "gate": None, "native_loopx": result}
-            return {"schema_version": "loopx_chat_agent_response_v0", "message": (folder / "report.md").read_text(encoding="utf-8"),
-                "proposals": [], "gate": None, "native_loopx": result,
-                "periodic_report": {"window_id": window["window_id"], "generation_id": generation["generation_id"],
-                    "delivery_verified": delivered}}
-        return {"schema_version": "loopx_chat_agent_response_v0", "message":
-            "当前没有可执行且已配置独立验收的原生任务，尚未启动模型；请检查原任务的验收配置。" if managed_turn and managed_turn.validation_unavailable else
-            (managed_answer or "本轮任务已完成结果回写。") if result.get("status") == "committed" else
-            "本轮等待后续执行条件。" if result.get("status") == "stopped" and result.get("result_kind") == "wait" else
-            "本轮任务尚未完成；执行状态已保留。",
-            "proposals": [], "gate": None, "native_loopx": result}
+_DEFAULT_REPORT_FAILURE_OBSERVATION = StewardTurnHost.report_failure_observation

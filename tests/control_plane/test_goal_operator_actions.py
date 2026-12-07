@@ -156,6 +156,17 @@ def _run_cli(registry_path: Path, *args: str) -> subprocess.CompletedProcess[str
     )
 
 
+def _source_registry_binding():
+    return {
+        "binding_owner": "source_registry",
+        "authority": {
+            "kind": "present",
+            "goal": {"goal_id": GOAL_ID},
+        },
+        "binding": {"goal_id": GOAL_ID},
+    }
+
+
 def test_typescript_projection_owns_legal_lifecycle_action() -> None:
     active = effect_runtime_result(
         "goal.operator_actions.project",
@@ -166,14 +177,7 @@ def test_typescript_projection_owns_legal_lifecycle_action() -> None:
             "runtime_root_locator": "/tmp/runtime",
             "activation_state": "active",
             "state_fingerprint": "a" * 64,
-            "identity_observation": {
-                "binding_owner": "source_registry",
-                "authority": {
-                    "kind": "present",
-                    "goal": {"goal_id": GOAL_ID},
-                },
-                "binding": {"goal_id": GOAL_ID},
-            },
+            "identity_observation": _source_registry_binding(),
         },
     )
     stopped = effect_runtime_result(
@@ -185,14 +189,7 @@ def test_typescript_projection_owns_legal_lifecycle_action() -> None:
             "runtime_root_locator": "/tmp/runtime",
             "activation_state": "stopped",
             "state_fingerprint": "b" * 64,
-            "identity_observation": {
-                "binding_owner": "source_registry",
-                "authority": {
-                    "kind": "present",
-                    "goal": {"goal_id": GOAL_ID},
-                },
-                "binding": {"goal_id": GOAL_ID},
-            },
+            "identity_observation": _source_registry_binding(),
         },
     )
     mismatched = effect_runtime_result(
@@ -294,14 +291,7 @@ def test_typescript_projection_rejects_invalid_state_and_fingerprint() -> None:
                 "runtime_root_locator": "/tmp/runtime",
                 "activation_state": "watching",
                 "state_fingerprint": "not-a-digest",
-                "identity_observation": {
-                    "binding_owner": "source_registry",
-                    "authority": {
-                        "kind": "present",
-                        "goal": {"goal_id": GOAL_ID},
-                    },
-                    "binding": {"goal_id": GOAL_ID},
-                },
+                "identity_observation": _source_registry_binding(),
             },
         )
 

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 import loopx.collaboration_mcp as collaboration_mcp
-from loopx.chat_loopx_mode import pump_delegation_wakes
+from loopx.chat.loopx_mode import pump_delegation_wakes
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.collaboration_mcp import execution_row_path
 from test_chat_loopx_mode import apply, mode  # noqa: F401

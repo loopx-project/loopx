@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,24 @@ from .control_plane.projects.registry_codec import mutate_project_registry
 from .control_plane.todos.contract import normalize_todo_claimed_by
 from .history import load_registry
 from .registry import find_registry_goal, registry_goals
+
+HOST_THREAD_ID_ENV: dict[str, str] = {
+    "codex-app": "CODEX_THREAD_ID",
+    "codex-app-ssh": "CODEX_THREAD_ID",
+    "codex-ide-plugin": "CODEX_THREAD_ID",
+    "codex-cli-tui": "CODEX_THREAD_ID",
+    "trae_app": "TRAECLI_THREAD_ID",
+    "traex-cli": "TRAECLI_THREAD_ID",
+    "antigravity-app": "ANTIGRAVITY_CONVERSATION_ID",
+    "agy": "ANTIGRAVITY_CONVERSATION_ID",
+    "kiro-cli": "KIRO_SESSION_ID",
+}
+
+
+def ambient_host_thread_id(host_surface: str) -> str | None:
+    """Read the host-provided local context, never a caller's route override."""
+    variable = HOST_THREAD_ID_ENV.get(host_surface)
+    return (os.environ.get(variable) or None) if variable else None
 
 THREAD_ID_MAX_LENGTH = 128
 THREAD_BINDING_SCHEMA_VERSION = "loopx_thread_agent_binding_v0"
@@ -25,6 +44,7 @@ CODEX_THREAD_HOST_SURFACES = frozenset(
         "codex-cli-tui",
     }
 )
+ANTIGRAVITY_THREAD_HOST_SURFACES = frozenset({"agy", "antigravity-app"})
 _CODEX_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 AGENT_BINDING_ROUTE_SCHEMA_VERSION = "loopx_agent_binding_route_v0"
@@ -99,6 +119,51 @@ def codex_thread_deep_link_locator(value: Any) -> dict[str, str]:
     }
 
 
+def antigravity_conversation_deep_link_locator(value: Any) -> dict[str, str]:
+    """Parse one canonical Antigravity conversation deep link without treating it as authority."""
+
+    raw_link = str(value or "").strip()
+    try:
+        parsed = urlsplit(raw_link)
+    except ValueError as exc:
+        raise ValueError(
+            "thread_link must be a canonical Antigravity conversation deep link"
+        ) from exc
+    if (
+        parsed.scheme.lower() != "conversation"
+        or not parsed.netloc
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or "%" in parsed.netloc
+    ):
+        raise ValueError("thread_link must use conversation://<conversation-id>")
+    if parsed.netloc.lower() == "new":
+        raise ValueError("thread_link must address an existing Antigravity conversation")
+    thread_id = normalize_thread_id(parsed.netloc)
+    if thread_id is None or _CODEX_THREAD_ID_RE.fullmatch(thread_id) is None:
+        raise ValueError("thread_link must include an Antigravity conversation id")
+    return {
+        "schema_version": HOST_SESSION_LOCATOR_SCHEMA_VERSION,
+        "kind": "antigravity_deep_link",
+        "status": "parsed",
+        "host_family": "antigravity",
+        "thread_id": thread_id,
+        "deep_link": f"conversation://{thread_id}",
+        "context_scope_ref": f"host-session:antigravity:{thread_id}",
+        "authority": "locator_only",
+    }
+
+
+def host_thread_deep_link_locator(value: Any) -> dict[str, str]:
+    """Parse one canonical Codex or Antigravity task deep link without granting authority."""
+
+    raw_link = str(value or "").strip()
+    if raw_link.lower().startswith("conversation://"):
+        return antigravity_conversation_deep_link_locator(raw_link)
+    return codex_thread_deep_link_locator(raw_link)
+
+
 def _normalized_host_surface(value: Any) -> str:
     surface = str(value or "").strip()
     if not surface:
@@ -136,11 +201,44 @@ def _bindings_for_goal(goal: dict[str, Any]) -> list[dict[str, str]]:
     return result
 
 
+def goal_thread_bindings(goal: dict[str, Any]) -> list[dict[str, str]]:
+    """Every thread binding the owner accepts on one Goal, in registry order."""
+
+    return _bindings_for_goal(goal)
+
+
+def list_attached_session_bindings(goals: Iterable[Any]) -> list[dict[str, Any]]:
+    """Read-only listing of every external-session binding, one row per binding.
+
+    Each row names the host surface, the host's session id, the Goal (id and
+    title) and the registered Agent. Nothing here selects a route, opens a
+    session or changes the registry.
+    """
+
+    rows: list[dict[str, Any]] = []
+    for goal in goals:
+        if not isinstance(goal, dict) or not goal.get("id"):
+            continue
+        title = goal.get("display_name") or goal.get("title") or goal.get("name")
+        for binding in _bindings_for_goal(goal):
+            rows.append(
+                {
+                    "host_surface": binding["host_surface"],
+                    "session_id": binding["thread_id"],
+                    "goal_id": str(goal["id"]),
+                    "goal_title": str(title) if title else None,
+                    "agent_id": binding["agent_id"],
+                }
+            )
+    return rows
+
+
 def resolve_thread_agent_binding(
     goal: dict[str, Any] | None,
     *,
     host_surface: str,
     thread_id: str | None,
+    exact_surface: bool = False,
 ) -> dict[str, Any]:
     """Resolve a thread binding without guessing from registry order."""
 
@@ -156,10 +254,15 @@ def resolve_thread_agent_binding(
     }
     if not normalized_thread_id:
         return base
+    allowed_surfaces = (
+        ANTIGRAVITY_THREAD_HOST_SURFACES
+        if not exact_surface and normalized_surface in ANTIGRAVITY_THREAD_HOST_SURFACES
+        else frozenset({normalized_surface})
+    )
     matches = [
         item
         for item in _bindings_for_goal(goal or {})
-        if item["host_surface"] == normalized_surface
+        if item["host_surface"] in allowed_surfaces
         and item["thread_id"] == normalized_thread_id
     ]
     base["matches"] = matches
@@ -265,13 +368,20 @@ def _registry_thread_binding_request(
         else None
     )
     session_locator = None
+    normalized_thread_id: str | None
     if thread_link:
-        if (
-            normalized_surface is not None
-            and normalized_surface not in CODEX_THREAD_HOST_SURFACES
-        ):
+        session_locator = host_thread_deep_link_locator(thread_link)
+        link_surfaces = (
+            ANTIGRAVITY_THREAD_HOST_SURFACES
+            if session_locator["host_family"] == "antigravity"
+            else CODEX_THREAD_HOST_SURFACES
+        )
+        if normalized_surface is not None and normalized_surface not in link_surfaces:
+            if session_locator["host_family"] == "antigravity":
+                raise ValueError(
+                    "Antigravity conversation deep links require an Antigravity host surface"
+                )
             raise ValueError("Codex task deep links require a Codex host surface")
-        session_locator = codex_thread_deep_link_locator(thread_link)
         normalized_thread_id = session_locator["thread_id"]
     else:
         if normalized_surface is None:
@@ -280,9 +390,18 @@ def _registry_thread_binding_request(
     if normalized_thread_id is None:
         raise ValueError("thread_id is required")
     candidate_surfaces = (
-        (normalized_surface,)
+        tuple(sorted(ANTIGRAVITY_THREAD_HOST_SURFACES))
+        if normalized_surface in ANTIGRAVITY_THREAD_HOST_SURFACES
+        else (normalized_surface,)
         if normalized_surface is not None
-        else tuple(sorted(CODEX_THREAD_HOST_SURFACES))
+        else tuple(
+            sorted(
+                ANTIGRAVITY_THREAD_HOST_SURFACES
+                if session_locator is not None
+                and session_locator["host_family"] == "antigravity"
+                else CODEX_THREAD_HOST_SURFACES
+            )
+        )
     )
     return _RegistryThreadBindingRequest(
         host_surface=normalized_surface,
@@ -311,6 +430,7 @@ def _goal_registry_binding_matches(
             goal,
             host_surface=candidate_surface,
             thread_id=thread_id,
+            exact_surface=True,
         )
         if binding["status"] == "conflict":
             agent_ids = [item["agent_id"] for item in binding["matches"]]
@@ -364,7 +484,7 @@ def _registry_binding_resolution(
     }
     if request.session_locator is not None:
         result["session_locator"] = request.session_locator
-        result["host_family"] = "codex"
+        result["host_family"] = request.session_locator["host_family"]
     if len(identities) == 1:
         goal_id, agent_id = identities[0]
         result.update(
@@ -448,6 +568,7 @@ def _binding_context(
     host_surface: str,
     thread_id: str,
     agent_id: str,
+    exact_surface: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]], dict[str, Any]]:
     goal = find_registry_goal(payload, goal_id)
     if goal is None:
@@ -468,6 +589,7 @@ def _binding_context(
         goal,
         host_surface=host_surface,
         thread_id=thread_id,
+        exact_surface=exact_surface,
     )
     return goal, current, existing
 
@@ -551,6 +673,7 @@ def _prepare_unbinding(
         host_surface=host_surface,
         thread_id=thread_id,
         agent_id=agent_id,
+        exact_surface=True,
     )
     result: dict[str, Any] = {
         "ok": True,

@@ -11,12 +11,14 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from ..command_invocation import loopx_cli_argv
 from ..control_plane.effect_program import (
     SETTLEMENT_RECEIPT_SCHEMA_VERSION, SettlementStepKind, decode_settlement_receipt_payload,
 )
+from ..control_plane.quota.error_codes import QuotaRunIndexConflict
 from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
     settlement_result_payload,
@@ -98,6 +100,24 @@ def _has_verified_fresh_spend(
     )
 
 
+def _run_owed_spend(argv: list[str], workspace: Path | None, timeout: float) -> tuple[int, dict[str, Any]]:
+    result = subprocess.run(argv, cwd=workspace, capture_output=True, text=True,
+        encoding="utf-8", timeout=timeout, check=False)
+    value = json.loads(result.stdout)
+    if not isinstance(value, dict):
+        raise ValueError("quota settlement CLI returned a non-object result")
+    return result.returncode, value
+
+
+def _definitive_index_conflict(returncode: int, result: Mapping[str, Any], goal_id: str) -> bool:
+    conflict = QuotaRunIndexConflict.reason_code
+    return (
+        returncode == 1 and result.get("ok") is False and result.get("appended") is False
+        and result.get("error_code") == conflict and result.get("status") == conflict
+        and result.get("mode") == "spend-slot" and result.get("goal_id") == goal_id
+    )
+
+
 def settle_refreshed_turn(
     payload: dict[str, Any], *, registry_path: Path, runtime_root: Path,
     goal_id: str, agent_id: str, todo_id: str | None,
@@ -107,8 +127,8 @@ def settle_refreshed_turn(
 ) -> None:
     """Follow one owed step, then verify its exact receipts; never collect a guard.
 
-    A failed/ambiguous child is not retried here. The original refresh or owed
-    command remains replayable under the shared exactly-once settlement owner.
+    A definitive run-index rejection allows one retry of the same owed command.
+    Ambiguous outcomes go through authoritative receipt readback.
     """
     if payload.get("ok") is not True or payload.get("dry_run"):
         return
@@ -128,6 +148,7 @@ def settle_refreshed_turn(
         return
     error = None
     spent: dict[str, Any] = {}
+    index_conflict = False
     # A settled refresh replay still needs all three receipts below, but no child.
     if not settled_replay:
         try:
@@ -165,23 +186,27 @@ def settle_refreshed_turn(
             # Keep the validated producing cwd for accounting, but pin imports to
             # this CLI's package: the delivered worktree may contain another LoopX.
             # -P excludes the child cwd from Python's initial module search path.
-            # Retain the complete CLI guards, hooks and rollout receipts; neither
-            # ambient PATH nor a lower-level debit may replace that adapter.
+            # Retain the complete CLI guards, hooks and rollout receipts.
+
             entry = (
                 "import sys; sys.path.insert(0, sys.argv.pop(1)); "
                 "import runpy; runpy.run_module('loopx.entrypoint', run_name='__main__')"
             )
-            result = subprocess.run(
-                [sys.executable, "-P", "-c", entry, str(Path(__file__).resolve().parents[2]),
-                 "--format", "json", *command_args],
-                cwd=workspace,
-                capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
-            )
-            value = json.loads(result.stdout)
-            if not isinstance(value, dict):
-                raise ValueError("quota settlement CLI returned a non-object result")
-            spent = value
-            if result.returncode or spent.get("ok") is not True:
+            argv = [sys.executable, "-P", "-c", entry, str(Path(__file__).resolve().parents[2]),
+                    "--format", "json", *command_args]
+            timeout = 60
+            deadline = monotonic() + timeout
+            returncode, spent = _run_owed_spend(argv, workspace, timeout)
+            index_conflict = _definitive_index_conflict(returncode, spent, goal_id)
+            if index_conflict and (remaining := deadline - monotonic()) > 0:
+                # The CAS rejection proves the first invocation made no debit.
+                # A new invocation rereads the same Turn and can replay its receipt
+                # if another process has already settled it.
+                spent = {}
+                index_conflict = False
+                returncode, spent = _run_owed_spend(argv, workspace, remaining)
+                index_conflict = _definitive_index_conflict(returncode, spent, goal_id)
+            if returncode or spent.get("ok") is not True:
                 error = str(spent.get("error") or spent.get("reason") or "quota settlement CLI failed")
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired, SystemExit) as exc:
             error = str(exc)
@@ -216,6 +241,14 @@ def settle_refreshed_turn(
     payload["settlement_result"] = settlement_result_payload(readback.settlement)
     if payload["settlement_progress"]["state"] == "spend_required":
         payload.update(ok=False, error=error or "exact quota receipt is uncommitted; recover the returned original settlement_owed")
+    elif (index_conflict and readback.settlement.failure is None
+            and readback.spend.failure is None and readback.spend.receipts):
+        # Another writer paid this exact Turn before readback. Both rejected
+        # attempts made no debit, so return the verified settlement as a replay.
+        payload["quota_spend"] = {
+            "ok": True, "appended": False, "idempotent_replay": True,
+            "transport_warning": error,
+        }
     elif readback.settlement.failure is not None or spent and spent.get("ok") is not True:
         payload["ok"] = False
         payload["error"] = error or readback.settlement.failure.reason
@@ -238,6 +271,26 @@ def present_settled_refresh(payload: dict[str, Any], *, runtime_root: Path) -> d
             or not isinstance(progress, dict) or progress.get("state") != "settled"
             or payload.get("settlement_owed") is not None):
         return payload
+    from ..control_plane.turn_driver.decision_capture import private_capture_supported
+
+    if not private_capture_supported():
+        # This plan-composed command carries no output option to remove: the
+        # budget is implicit here. A host without a qualified private capture
+        # reader therefore keeps the already evaluated result inline instead of
+        # failing a committed settlement. The evaluated outcome still decides
+        # the exit code; this note only explains the skipped capture.
+        return {**payload, "result_delivery_error": {
+            "error_code": "quota_decision_capture_unsupported",
+            "reason": (
+                "This platform cannot validate a private context capture, so bounded result "
+                "delivery was skipped and the complete result is returned inline. "
+                + ("The exact Turn is settled; read the original Turn receipts to confirm commitment."
+                   if payload.get("ok") is True else
+                   "Use the inline failure controls and the returned recovery step.")
+            ),
+            "recommended_action": "Keep the original Turn and effect identity. Do not repeat "
+                "admission or spend for this result.",
+        }}
     from .quota_capture import budgeted_settlement_result
     from ..command_invocation import current_loopx_cli_argv
     from ..control_plane.turn_driver.native_context_profile import NATIVE_CONTEXT_PAGE_OUTPUT_BYTES

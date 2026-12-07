@@ -7,9 +7,11 @@ from pathlib import Path
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
+from tempfile import TemporaryDirectory
 import zipimport
 from typing import Any
 from urllib.parse import quote
@@ -20,8 +22,10 @@ from .activation_qualification import (
     runtime_activation_qualification,
 )
 from .doctor import collect_doctor
+from .control_plane.content_digest import ENVELOPED_SHA256_PATTERN
 from .install_contract import NO_CLONE_INSTALL_URL
-from .python_install_owner import interpreter_invocation
+from .python_install_owner import SPLIT_UPDATE_GUIDANCE, interpreter_invocation
+from .release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION, release_runtime_identity
 from .runtime_activation import restart_services_for_runtime_activation
 from .self_update_download import run_archive_installer
 
@@ -40,16 +44,35 @@ PERSISTED_PYTHON_FILENAME = ".loopx-python"
 _PACKAGE_VERSION_PATTERN = re.compile(r'^__version__\s*=\s*"([^"]+)"$', re.MULTILINE)
 
 
-def _installed_readback(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+def _installed_readback(
+    result: subprocess.CompletedProcess[str], *, installation_only: bool = False,
+) -> dict[str, Any]:
     try:
         doctor = json.loads(result.stdout)
         if isinstance(doctor, dict):
+            if installation_only and (
+                doctor.get("scope") != "installation_only" or doctor.get("ok") is not True
+            ):
+                return {}
             identity = doctor.get("service_runtime_identity")
             if isinstance(identity, dict):
                 return identity
     except (ValueError, TypeError):
         pass
     return {}
+
+
+def _python_package_key(identity: dict[str, Any]) -> tuple[str, str] | None:
+    version = identity.get("package_version")
+    fingerprint = identity.get("package_fingerprint")
+    if (
+        identity.get("schema_version") == RUNTIME_IDENTITY_SCHEMA_VERSION
+        and isinstance(version, str) and version
+        and isinstance(fingerprint, str)
+        and ENVELOPED_SHA256_PATTERN.fullmatch(fingerprint)
+    ):
+        return version, fingerprint
+    return None
 
 
 class UpdateAction(StrEnum):
@@ -333,10 +356,14 @@ def _release_root_from_doctor(doctor_payload: dict[str, Any]) -> str | None:
 
 
 def _user_loopx_bin(home: Path | None = None) -> Path:
+    if home is None and (bin_dir := os.environ.get("LOOPX_BIN_DIR")):
+        return Path(bin_dir) / "loopx"
     return (home or Path.home()) / ".local" / "bin" / "loopx"
 
 
 def _user_releases_dir(home: Path | None = None) -> Path:
+    if home is None and (releases_dir := os.environ.get("LOOPX_RELEASES_DIR")):
+        return Path(releases_dir)
     return (home or Path.home()) / ".local" / "share" / "loopx" / "releases"
 
 
@@ -392,6 +419,11 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(doctor_payload.get("install_freshness"), dict)
         else {}
     )
+    distribution = (
+        package.get("python_distribution")
+        if isinstance(package.get("python_distribution"), dict)
+        else {}
+    )
     install_kind = package.get("install_kind")
     if not isinstance(install_kind, str) or not install_kind:
         if freshness.get("install_kind") == "python_distribution":
@@ -403,6 +435,7 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
 
     installer = None
     installer_environment = None
+    split_install = False
     if install_kind == "release_snapshot":
         owner = "loopx_release_snapshot"
         apply_supported = os.name != "nt"
@@ -420,11 +453,6 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
             "python_distribution_installer_environment"
         )
         if not isinstance(installer, str) or not installer:
-            distribution = (
-                package.get("python_distribution")
-                if isinstance(package.get("python_distribution"), dict)
-                else {}
-            )
             installer = distribution.get("installer")
             installer_environment = distribution.get("installer_environment")
         apply_supported = installer in {"pip", "pipx"}
@@ -446,6 +474,12 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
             )
         )
         owner_command = freshness.get("upgrade_command")
+        if distribution.get("distribution_name") == "loopx-core":
+            split_install = True
+            apply_supported = False
+            execution_driver = None
+            reason = SPLIT_UPDATE_GUIDANCE
+            owner_command = None
     else:
         owner = "source_checkout"
         apply_supported = False
@@ -458,6 +492,7 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "install_kind": install_kind,
+        **({"distribution_name": "loopx-core"} if split_install else {}),
         "owner": owner,
         "loopx_apply_supported": apply_supported,
         "execution_driver": execution_driver,
@@ -690,6 +725,7 @@ def build_update_plan(
         else {}
     )
     lifecycle = _install_lifecycle(doctor)
+    split_install = lifecycle.get("distribution_name") == "loopx-core"
     source = _source_config(repo=repo, ref=ref, archive_url=archive_url,
         installed=install_freshness if lifecycle["owner"] == "loopx_release_snapshot" else None,
         build_from_source=build_from_source)
@@ -779,7 +815,9 @@ def build_update_plan(
         if lifecycle["execution_driver"] in {"python_pip", "python_pipx"}
         else _rollback_plan(doctor)
     )
-    if execute and not apply_supported:
+    if split_install:
+        recommended_action = lifecycle["reason"]
+    elif execute and not apply_supported:
         recommended_action = (
             f"use the active {lifecycle['owner']} upgrade path:\n{owner_upgrade_command}"
             if owner_upgrade_command
@@ -878,8 +916,8 @@ def build_update_plan(
         else None
     )
     commands = {
-        "check": _update_action_command(UpdateAction.CHECK, source),
-        "plan": _update_action_command(UpdateAction.PLAN, source),
+        "check": "loopx update check" if split_install else _update_action_command(UpdateAction.CHECK, source),
+        "plan": "loopx update plan" if split_install else _update_action_command(UpdateAction.PLAN, source),
         "apply": apply_command,
         "owner_upgrade": owner_upgrade_command,
     }
@@ -919,7 +957,7 @@ def build_update_plan(
         "install_lifecycle": lifecycle,
         "commands": commands,
         "next_action": next_action,
-        "source": source,
+        "source": {"distribution": lifecycle["distribution_name"]} if split_install else source,
         "source_version_check": source_version_check,
         "source_commit_check": source_commit_check,
         "runtime_activation_qualification": runtime_activation,
@@ -956,7 +994,7 @@ def build_update_plan(
             if execute and not apply_supported
             else None,
             "install_command": install_command,
-            "post_update_validation": "loopx doctor",
+            "post_update_validation": "loopx doctor --installation-only --deep" if split_install else "loopx doctor",
             "mutates_loopx_runtime_state": False,
             "mutates_release_install": execute and apply_supported,
             "backup": backup,
@@ -1017,45 +1055,44 @@ def _execute_python_distribution_update(
     )
     driver = lifecycle.get("execution_driver")
     package_manager_environment = lifecycle.get("package_manager_environment")
+    # Keep the owning interpreter and its user site, while ignoring a caller's
+    # checkout and PYTHONPATH. The worker itself is already pinned at startup.
+    python_module = [sys.executable, "-E", "-P", "-m"]
+    runtime_cli = [*python_module, "loopx.cli", *route_arguments]
+    runtime_env = os.environ.copy()
+    runtime_env.pop("LOOPX_RELEASE_ROOT", None)
     install_command = (
         ["pipx", "upgrade", str(package_manager_environment or "loopx")]
         if driver == "python_pipx"
-        else [sys.executable, "-m", "pip", "install", "--upgrade", "loopx"]
+        else [*python_module, "pip", "install", "--upgrade", "loopx"]
     )
     commands = {
         "install": install_command,
-        "authority_upgrade": [sys.executable, "-m", "loopx.cli", "--format", "json",
+        "installation_readback": [*runtime_cli, "--format", "json", "doctor", "--installation-only"],
+        "authority_upgrade": [*runtime_cli, "--format", "json",
                               "authority-archive", "upgrade", "--all-known", "--execute"],
         "workflow_skills": [
-            sys.executable,
-            "-m",
-            "loopx.cli",
+            *runtime_cli,
             "workflow-skills",
             "--install",
             "--format",
             "json",
         ],
         "slash_commands": [
-            sys.executable,
-            "-m",
-            "loopx.cli",
+            *runtime_cli,
             "slash-commands",
             "--install",
             "--format",
             "json",
         ],
         "doctor": [
-            sys.executable,
-            "-m",
-            "loopx.cli",
+            *runtime_cli,
             "doctor",
             "--format",
             "json",
         ],
         "extension_doctor": [
-            sys.executable,
-            "-m",
-            "loopx.cli",
+            *runtime_cli,
             "extension",
             "doctor",
             "--all-enabled",
@@ -1064,47 +1101,88 @@ def _execute_python_distribution_update(
             "json",
         ],
     }
-    for step, command in commands.items():
-        if step != "install":
-            command[3:3] = route_arguments
+    host_steps = ("authority_upgrade", "workflow_skills", "slash_commands", "doctor")
+    previous_identity = release_runtime_identity(Path(__file__).resolve().parents[1])
+    installed_identity: dict[str, Any] = {}
     results: dict[str, subprocess.CompletedProcess[str]] = {}
-    progress("Updating CLI through its Python package manager")
-    results["install"] = subprocess.run(
-        commands["install"],
-        text=True, encoding="utf-8", errors="replace",
-        capture_output=True,
-        timeout=timeout_seconds,
+    from .cli_commands.update_source import install_python_package
+    installation = install_python_package(
+        payload, commands["install"], installed_version=previous_identity.get("package_version")
+        or payload.get("current", {}).get("current_version"), timeout_seconds=timeout_seconds, progress=progress,
     )
+    if isinstance(installation, dict):
+        return installation
+    results["install"] = installation
     if results["install"].returncode == 0:
-        for step in ("authority_upgrade", "workflow_skills", "slash_commands", "doctor"):
+        for step in ("installation_readback", *host_steps):
             progress(f"Validating updated runtime: {step}")
             results[step] = subprocess.run(
                 commands[step],
                 text=True, encoding="utf-8", errors="replace",
-                capture_output=True,
+                capture_output=True, env=runtime_env,
                 timeout=timeout_seconds,
             )
             if results[step].returncode != 0:
                 break
+            if step == "installation_readback":
+                installed_identity = _installed_readback(results[step], installation_only=True)
+                if _python_package_key(installed_identity) is None:
+                    break
         if all(
             step in results and results[step].returncode == 0
-            for step in ("authority_upgrade", "workflow_skills", "slash_commands", "doctor")
+            for step in host_steps
         ):
             results["extension_doctor"] = subprocess.run(
                 commands["extension_doctor"],
                 text=True, encoding="utf-8", errors="replace",
-                capture_output=True,
+                capture_output=True, env=runtime_env,
+                timeout=timeout_seconds,
+            )
+            progress("Rechecking package identity after extension validation")
+            results["activation_readback"] = subprocess.run(
+                commands["installation_readback"],
+                text=True, encoding="utf-8", errors="replace",
+                capture_output=True, env=runtime_env,
                 timeout=timeout_seconds,
             )
 
+    previous_key = _python_package_key(previous_identity)
+    installed_key = _python_package_key(installed_identity)
+    # Host-material checks can overlap another installer. Never certify the
+    # earlier package, or align services to it, after Doctor observes new bytes.
+    final_doctor = results.get("doctor")
+    final_identity = _installed_readback(final_doctor) if final_doctor is not None else {}
+    final_key = _python_package_key(final_identity)
+    activation_doctor = results.get("activation_readback")
+    activation_identity = (
+        _installed_readback(activation_doctor, installation_only=True)
+        if activation_doctor is not None and activation_doctor.returncode == 0 else {}
+    )
+    identity_verified = (
+        previous_key is not None and installed_key is not None
+        and (final_doctor is None or final_key == installed_key)
+        and (activation_doctor is None or _python_package_key(activation_identity) == installed_key)
+    )
+    installed_launcher = None
+    launcher_readback = activation_doctor or final_doctor
+    if launcher_readback is not None and launcher_readback.returncode == 0:
+        try:
+            launcher = json.loads(launcher_readback.stdout).get("path", {}).get("loopx")
+            if isinstance(launcher, str) and Path(launcher).is_absolute():
+                installed_launcher = Path(launcher)
+        except (ValueError, AttributeError):
+            pass
     execution: dict[str, Any] = {
         "driver": driver,
         "python_executable": sys.executable,
         "install_returncode": results["install"].returncode,
         "install_stdout_tail": results["install"].stdout[-2000:],
         "install_stderr_tail": results["install"].stderr[-2000:],
+        "previous_runtime_identity": previous_identity,
+        "installed_runtime_identity": installed_identity,
+        "package_identity_verified": identity_verified,
     }
-    for step in ("authority_upgrade", "workflow_skills", "slash_commands", "doctor", "extension_doctor"):
+    for step in ("installation_readback", *host_steps, "extension_doctor", "activation_readback"):
         result = results.get(step)
         if result is None:
             execution[f"{step}_status"] = "skipped_prior_step_failed"
@@ -1112,40 +1190,37 @@ def _execute_python_distribution_update(
         execution[f"{step}_returncode"] = result.returncode
         execution[f"{step}_stdout_tail"] = result.stdout[-2000:]
         execution[f"{step}_stderr_tail"] = result.stderr[-2000:]
-        if step == "doctor" and result.returncode == 0:
-            execution["installed_runtime_identity"] = _installed_readback(result)
-
-    runtime_steps = (
-        "install",
-        "authority_upgrade",
-        "workflow_skills",
-        "slash_commands",
-        "doctor",
-    )
-    runtime_ready = all(
-        step in results and results[step].returncode == 0 for step in runtime_steps
+    runtime_ready = identity_verified and all(
+        step in results and results[step].returncode == 0 for step in host_steps
     )
     extension_ready = (
         "extension_doctor" in results and results["extension_doctor"].returncode == 0
     )
     updated = dict(payload)
     updated["execution"] = execution
-    updated["ok"] = runtime_ready and extension_ready
-    updated["changes_applied"] = results["install"].returncode == 0
+    changes_applied = identity_verified and previous_key != installed_key
     execution.update(
         restart_services_for_runtime_activation(
-            changes_applied=updated["changes_applied"],
+            changes_applied=changes_applied,
             runtime_ready=runtime_ready,
+            installed_python_identity=activation_identity if runtime_ready else None,
+            installed_bin=installed_launcher,
         )
     )
-    if _retain_pending_service_activation(updated):
+    identity_verified = execution["package_identity_verified"]
+    runtime_ready = runtime_ready and identity_verified
+    updated["changes_applied"] = changes_applied and identity_verified
+    updated["ok"] = runtime_ready and extension_ready
+    if identity_verified and _retain_pending_service_activation(updated):
         return updated
     if updated["ok"]:
         updated["recommended_action"] = (
-            "PyPI update and host-material readback passed; use the new LoopX process"
+            "Python package update and host-material readback passed; use the new LoopX process"
+            if updated["changes_applied"]
+            else "The installed Python package is unchanged; host-material readback passed"
         )
         updated["next_action"] = {
-            "kind": "use_updated_runtime",
+            "kind": "use_updated_runtime" if updated["changes_applied"] else "review_execution",
             "command": "loopx doctor",
             "mutating": False,
             "requires_explicit_approval": False,
@@ -1153,13 +1228,25 @@ def _execute_python_distribution_update(
         }
     elif runtime_ready:
         updated["recommended_action"] = (
-            "the updated runtime is installed and serving; repair the blocked "
+            "the installed runtime passed its core checks; repair the blocked "
             "enabled extension providers, then rerun "
             "`loopx extension doctor --all-enabled --execute`"
         )
         updated["next_action"] = {
             "kind": "repair_blocked_extensions",
             "command": "loopx extension doctor --all-enabled --execute",
+            "mutating": False,
+            "requires_explicit_approval": False,
+            "reason": updated["recommended_action"],
+        }
+    elif results["install"].returncode == 0 and not identity_verified:
+        updated["recommended_action"] = (
+            "the package manager succeeded, but the installed package change could not be "
+            "verified; inspect the installation with `loopx doctor --installation-only`"
+        )
+        updated["next_action"] = {
+            "kind": "review_update_failure",
+            "command": "loopx doctor --installation-only",
             "mutating": False,
             "requires_explicit_approval": False,
             "reason": updated["recommended_action"],
@@ -1450,6 +1537,44 @@ def _verify_rollback_todos(
                 raise RuntimeError(refusal)
 
 
+def _rollback_launcher_stat(launcher: Path) -> os.stat_result | None:
+    try:
+        return launcher.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _verify_rollback_launcher(launcher: Path, original: os.stat_result | None) -> None:
+    current = _rollback_launcher_stat(launcher)
+    if original is None:
+        unchanged = current is None
+    else:
+        unchanged = current is not None and os.path.samestat(original, current)
+    if not unchanged:
+        raise RuntimeError(
+            f"LoopX launcher changed during rollback checks ({launcher.name}). "
+            "Read it back before retrying."
+        )
+
+
+def _managed_rollback_helper_target(
+    helper: Path, releases_dir: Path, original: os.stat_result | None,
+) -> str | None:
+    if original is None or not stat.S_ISLNK(original.st_mode):
+        return None
+    previous = os.readlink(helper)
+    # Allow a prior partial rollback: either release can own this sibling.
+    # Check the archive launcher path even if that release was pruned.
+    script = helper.parent / previous
+    if (
+        script.name == helper.name
+        and script.parent.name == "scripts"
+        and script.parent.parent.parent.resolve() == releases_dir.resolve()
+    ):
+        return previous
+    return None
+
+
 def execute_rollback_plan(
     payload: dict[str, Any],
     *,
@@ -1478,7 +1603,15 @@ def execute_rollback_plan(
     target_script = _release_script(release_root)
     route_arguments = _runtime_route_arguments(registry_path, runtime_root)
     loopx_bin = _user_loopx_bin(home)
-    previous_link_target = os.readlink(loopx_bin) if loopx_bin.is_symlink() else None
+    primary_stat = _rollback_launcher_stat(loopx_bin)
+    previous_link_target = (
+        os.readlink(loopx_bin) if primary_stat is not None and stat.S_ISLNK(primary_stat.st_mode) else None
+    )
+    primary_was_absent = primary_stat is None
+    original_launchers = {loopx_bin: primary_stat}
+    previous_targets = {loopx_bin: previous_link_target}
+    target_scripts = {loopx_bin: target_script}
+    helper = loopx_bin.with_name("loopx-apply-rrule")
     execution: dict[str, Any] = {
         "target_script": str(target_script),
         "loopx_command": str(loopx_bin),
@@ -1486,9 +1619,16 @@ def execute_rollback_plan(
         "restored_previous_on_failure": False,
     }
     updated = dict(payload)
-    switched = False
+    staged_launchers: dict[Path, os.stat_result] = {}
+    temporary: TemporaryDirectory[str] | None = None
     promotion_guard = None
     try:
+        helper_stat = _rollback_launcher_stat(helper)
+        previous_helper = _managed_rollback_helper_target(helper, release_root.parent, helper_stat)
+        if previous_helper is not None:
+            original_launchers[helper] = helper_stat
+            previous_targets[helper] = previous_helper
+            target_scripts[helper] = target_script.with_name(helper.name)
         compatible = subprocess.run(
             [str(target_script), *route_arguments, "--format", "json", "authority-archive", "upgrade",
              "--all-known", "--require-current"],
@@ -1508,7 +1648,7 @@ def execute_rollback_plan(
         # Share the archive installer's exact guard through checks and recovery.
         guard_path = release_root.parent / ".install-guard"
         guard_path.parent.mkdir(parents=True, exist_ok=True)
-        promotion_guard = os.fdopen(_open_lock_descriptor(guard_path, flags=os.O_CREAT | os.O_RDWR), "r+")
+        promotion_guard = os.fdopen(_open_lock_descriptor(guard_path, flags=os.O_CREAT | os.O_RDWR), "r+", encoding="utf-8")
         deadline = time.monotonic() + timeout_seconds
         while not _try_acquire_kernel_lock(promotion_guard):
             remaining = deadline - time.monotonic()
@@ -1517,17 +1657,29 @@ def execute_rollback_plan(
             time.sleep(min(0.1, remaining))
         if registry_path is not None:
             _verify_rollback_todos(target_script, registry_path, runtime_root, timeout_seconds=timeout_seconds)
-        observed_link = os.readlink(loopx_bin) if loopx_bin.is_symlink() else None
-        if observed_link != previous_link_target:
-            raise RuntimeError("LoopX launcher changed during rollback checks. Read it back before retrying.")
+        if previous_helper is not None:
+            helper_script = target_scripts[helper]
+            if not helper_script.is_file() or not os.access(helper_script, os.X_OK):
+                raise RuntimeError(
+                    "Rollback target lacks an executable loopx-apply-rrule. "
+                    "Choose a release containing both managed launchers."
+                )
+            if previous_link_target is None and not primary_was_absent:
+                raise RuntimeError(
+                    "Cannot roll back the managed launcher pair over a regular loopx command."
+                )
         loopx_bin.parent.mkdir(parents=True, exist_ok=True)
-        temp_link = loopx_bin.with_name(f".{loopx_bin.name}.rollback.{os.getpid()}")
-        if temp_link.exists() or temp_link.is_symlink():
-            temp_link.unlink()
-        temp_link.symlink_to(target_script)
-        promoted_link_stat = temp_link.lstat()
-        os.replace(temp_link, loopx_bin)
-        switched = True
+        temporary = TemporaryDirectory(prefix=".loopx-rollback-", dir=loopx_bin.parent)
+        staging = Path(temporary.name)
+        for launcher, script in target_scripts.items():
+            _verify_rollback_launcher(launcher, original_launchers[launcher])
+            staged = staging / launcher.name
+            staged.symlink_to(script)
+            staged_launchers[launcher] = staged.lstat()
+        # A signal can arrive immediately after the rename. Record ownership first.
+        for launcher in staged_launchers:
+            _verify_rollback_launcher(launcher, original_launchers[launcher])
+            os.replace(staging / launcher.name, launcher)
         doctor_result = subprocess.run(
             [str(loopx_bin), *route_arguments, "--format", "json", "doctor"],
             text=True, encoding="utf-8", errors="replace",
@@ -1574,37 +1726,58 @@ def execute_rollback_plan(
             updated["ok"] = False
         if doctor_result.returncode != 0:
             raise RuntimeError("Rollback target failed runtime checks; inspect the Doctor output.")
-    except Exception as exc:
+        for launcher, staged_stat in staged_launchers.items():
+            if not os.path.samestat(staged_stat, launcher.lstat()):
+                raise RuntimeError(f"LoopX launcher changed during rollback validation ({launcher.name}).")
+    except BaseException as exc:
         execution["error"] = str(exc)
         updated["ok"] = False
-        if switched and previous_link_target:
-            restore_link = loopx_bin.with_name(
-                f".{loopx_bin.name}.rollback.restore.{os.getpid()}"
-            )
-            try:
-                if os.path.samestat(promoted_link_stat, loopx_bin.lstat()):
-                    if restore_link.exists() or restore_link.is_symlink():
-                        restore_link.unlink()
-                    restore_link.symlink_to(previous_link_target)
-                    os.replace(restore_link, loopx_bin)
-                    execution["restored_previous_on_failure"] = True
-            except Exception as restore_exc:
-                execution["restore_error"] = str(restore_exc)
+        restore_errors = []
+        if temporary is not None:
+            for launcher, staged_stat in reversed(staged_launchers.items()):
+                try:
+                    try:
+                        current_stat = launcher.lstat()
+                    except FileNotFoundError:
+                        if launcher == loopx_bin and primary_was_absent:
+                            continue
+                        raise
+                    if not os.path.samestat(staged_stat, current_stat):
+                        continue
+                    previous = previous_targets[launcher]
+                    if previous is not None:
+                        staged = Path(temporary.name) / launcher.name
+                        staged.symlink_to(previous)
+                        # Preparing the restore link can overlap another publisher.
+                        current_stat = _rollback_launcher_stat(launcher)
+                        if current_stat is None or not os.path.samestat(staged_stat, current_stat):
+                            continue
+                        os.replace(staged, launcher)
+                        if launcher == loopx_bin:
+                            execution["restored_previous_on_failure"] = True
+                    elif primary_was_absent:
+                        launcher.unlink()
+                except OSError as restore_exc:
+                    restore_errors.append(f"{launcher.name}: {restore_exc}")
+        if restore_errors:
+            execution["restore_error"] = "\n".join(restore_errors)
+        if not isinstance(exc, Exception):
+            raise
     finally:
-        if "temp_link" in locals() and (temp_link.exists() or temp_link.is_symlink()):
-            temp_link.unlink()
-        if "restore_link" in locals() and (
-            restore_link.exists() or restore_link.is_symlink()
-        ):
-            restore_link.unlink()
-        if promotion_guard is not None:
-            promotion_guard.close()
+        try:
+            if temporary is not None:
+                temporary.cleanup()
+        finally:
+            if promotion_guard is not None:
+                promotion_guard.close()
     updated["execution"] = execution
     if updated["ok"]:
         updated["recommended_action"] = "rollback complete; review doctor output"
-    elif execution.get("doctor_returncode") == 0 and execution.get(
-        "extension_doctor_returncode"
-    ) not in {None, 0}:
+    elif (
+        "error" not in execution
+        and execution.get("doctor_returncode") == 0
+        and execution.get("extension_doctor_returncode") not in {None, 0}
+    ):
         updated["recommended_action"] = (
             "rollback activated, but one or more enabled extensions remain fail "
             "closed; repair the provider and run `loopx extension doctor "
@@ -1660,6 +1833,8 @@ def render_update_plan_markdown(payload: dict[str, Any]) -> str:
                             lines.extend(["", f"### {label} {stream}", "", "```text", str(output), "```"])
             if execution.get("error"):
                 lines.extend(["", f"Error: {execution['error']}"])
+            if execution.get("restore_error"):
+                lines.extend(["", f"Recovery error: {execution['restore_error']}"])
         return "\n".join(lines) + "\n"
 
     source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
@@ -1685,6 +1860,12 @@ def render_update_plan_markdown(payload: dict[str, Any]) -> str:
         payload.get("next_action")
         if isinstance(payload.get("next_action"), dict)
         else {}
+    )
+    lifecycle = payload.get("install_lifecycle") if isinstance(payload.get("install_lifecycle"), dict) else {}
+    source_label = (
+        f"`{lifecycle['distribution_name']}` via `{lifecycle.get('package_manager')}`"
+        if lifecycle.get("distribution_name") == "loopx-core"
+        else f"`{source.get('repo')}` @ `{source.get('ref')}`"
     )
     notice = (
         "> **No update was applied.** This is a read-only check/plan."
@@ -1740,7 +1921,7 @@ def render_update_plan_markdown(payload: dict[str, Any]) -> str:
             f"- Changes applied: `{payload.get('changes_applied')}`",
             f"- Mode: `{plan.get('action')}`",
             f"- Dry run: `{payload.get('dry_run')}`",
-            f"- Source: `{source.get('repo')}` @ `{source.get('ref')}`",
+            f"- Source: {source_label}",
             f"- Source version check: `{source_version_check.get('status')}`",
             f"- Source version: `{source_version_check.get('version')}`",
             f"- Source version tag: `{source_version_check.get('version_tag')}`",

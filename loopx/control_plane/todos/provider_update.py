@@ -16,6 +16,7 @@ from ..coordination.local_authority import (
     LOCAL_AUTHORITY_SOURCES,
     LocalCoordinationAuthorityRejection,
     LocalCoordinationAuthorityUnavailable,
+    ambiguous_todo_write,
     claim_worktree_candidate,
     raise_canonical_write_failure,
     read_canonical_todos_if_promoted,
@@ -23,6 +24,7 @@ from ..coordination.local_authority import (
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from .contract import compact_todo_text
@@ -31,6 +33,7 @@ from .text import normalize_new_todo
 from .mutation_authority import todo_lifecycle_facts
 from ..coordination.authority_source_capture import authority_registry_source
 from .completion_validation import (
+    completion_validation_execution,
     completion_validation_failure,
     execute_completion_validation_effects,
     resolve_private_completion_validation_declaration,
@@ -44,6 +47,10 @@ from .completion_validation_projection import (
     completion_validation_declaration_sha256,
 )
 from .external_wait_contract import TodoExternalWaitAuthoringError
+from ..goals.activation import goal_is_stopped
+from ..goals.state_resolution import resolve_goal_state
+from ..projects.registry_codec import load_registry
+from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from .path_resolution import resolve_todo_state_path
 from .monitor_metadata import MonitorPollObservation
 from .resume_condition import normalize_supported_todo_resume_when
@@ -58,23 +65,10 @@ def _dispatch_canonical_todo_update(
             timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
         )
     except EffectRuntimeResponseAmbiguous as error:
-        # The request owns the identity even when no response can be verified.
-        # Expose only a read: a missing receipt cannot establish writer liveness
-        # or authorize another operation, and a found receipt is not a lease.
-        raise LocalCoordinationAuthorityUnavailable(
-            f"{error}. A missing receipt does not prove the original writer has stopped",
-            code=error.diagnostic_code,
-            payload={
-                "goal_id": request["goal_id"], "todo_id": request["todo_id"],
-                "operation_id": request["operation_id"],
-                "recovery_command": [
-                    "loopx", "--format", "json", "--registry",
-                    str(registry_path.expanduser().resolve()),
-                    "--runtime-root", request["runtime_root"],
-                    "todo", "receipt", "--goal-id", request["goal_id"],
-                    "--operation-id", request["operation_id"],
-                ],
-            },
+        raise ambiguous_todo_write(
+            error, registry_path=registry_path, runtime_root=request["runtime_root"],
+            goal_id=request["goal_id"], todo_id=request["todo_id"],
+            operation_id=request["operation_id"],
         ) from error
 
 
@@ -265,6 +259,30 @@ def _raise_public_update_rejection(
         )
 
 
+def _optional_active_goal_request_fields(
+    *, require_active_goal: bool, registry_path: Path, goal_id: str,
+) -> dict[str, str]:
+    if not require_active_goal:
+        return {}
+    route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id)
+    source_registry = Path(str(route["source_registry"])).expanduser().resolve(strict=False)
+    source_doc = load_registry(source_registry)
+    goal, _, _ = resolve_goal_state(
+        registry=source_doc,
+        goal_id=goal_id,
+        project_override=None,
+        state_file_override=None,
+    )
+    if goal is None or goal_is_stopped(goal):
+        raise LocalCoordinationAuthorityRejection(
+            "Goal is stopped; cannot update Todo",
+            code="goal_stopped",
+            payload={"status": "failed", "changed": False, "reason_code": "goal_stopped"},
+        )
+    return {"active_goal_registry_path": str(source_registry)}
+
+
+@effect_runtime_request_scope()
 def update_canonical_todo_if_promoted(
     *, registry_path: Path, runtime_root: Path, goal_id: str, todo_id: str,
     actor_agent_id: str | None, role: str | None, text: str | None,
@@ -277,13 +295,20 @@ def update_canonical_todo_if_promoted(
     authority_reason: str | None = None,
     expected_provider_revision: str | None = None,
     expected_registry_sha256: str | None = None,
+    routing_registry_witness: dict[str, str] | None = None,
     monitor_observation: MonitorPollObservation | None = None,
     completion_validation_revision: dict[str, Any] | None = None,
+    require_active_goal: bool = False,
 ) -> dict[str, Any]:
     # The witness brackets fact projection and is rechecked by the native
     # transaction. Reviewed edits additionally bind the preview's registry hash.
-    with authority_registry_source(registry_path) as registry_source:
+    with authority_registry_source(registry_path, routing_registry_witness=routing_registry_witness) as registry_source:
         registered, grants = todo_lifecycle_facts(registry_path, goal_id)
+        active_goal_fields = _optional_active_goal_request_fields(
+            require_active_goal=require_active_goal,
+            registry_path=registry_path,
+            goal_id=goal_id,
+        )
     patch: dict[str, Any] = {}
     if text is not None:
         patch["text"] = normalize_new_todo(text)
@@ -335,6 +360,7 @@ def update_canonical_todo_if_promoted(
         "registry_source": registry_source,
         "expected_provider_revision": expected_provider_revision,
         "expected_registry_sha256": expected_registry_sha256,
+        **active_goal_fields,
         "operation_id": (operation_id if operation_id is not None else
                          (monitor_observation.monitor_effect_id if monitor_observation else None)
                          or f"todo-update:{uuid4().hex}"),
@@ -360,11 +386,15 @@ def update_canonical_todo_if_promoted(
         if completion is None:
             raise RuntimeError("Ordinary Todo update cannot issue completion validation")
         completion["source_provider_revision"] = result["provider_revision"]
-        completion.update(execute_completion_validation_effects(
-            result, registry_path=registry_path, goal_id=goal_id))
-        completion_validation_executed = True
-        request["observed_at"] = now_local()
-        result = _dispatch_canonical_todo_update(request, registry_path=registry_path)
+        with completion_validation_execution(runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id):
+            request["observed_at"] = now_local()
+            result = _dispatch_canonical_todo_update(request, registry_path=registry_path)
+            if isinstance(result, dict) and result.get("status") == "execute_validation":
+                completion.update(execute_completion_validation_effects(
+                    result, registry_path=registry_path, goal_id=goal_id))
+                completion_validation_executed = True
+                request["observed_at"] = now_local()
+                result = _dispatch_canonical_todo_update(request, registry_path=registry_path)
     if isinstance(result, dict):
         # Preserve native recovery decisions and arguments, adding only the
         # caller's exact transport route. A default-registry command could read

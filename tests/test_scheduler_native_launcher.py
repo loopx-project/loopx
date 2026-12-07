@@ -14,6 +14,7 @@ from examples.control_plane.quota_plan_fixtures import (
     write_cli_fixture,
     write_codex_heartbeat_fixture,
 )
+from loopx.control_plane.runtime.node_probe import node_typescript_flags
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from tests.control_plane.canonical_authority_fixture import (
     isolate_sqlite_runtime,
@@ -23,21 +24,7 @@ from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="the POSIX source launcher runs only on POSIX hosts",
-)
-def test_unix_launcher_process_replaces_python_for_exact_native_followup(
-    tmp_path: Path,
-) -> None:
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_node = fake_bin / "node"
-    fake_node.write_text(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
-        encoding="utf-8",
-    )
-    fake_node.chmod(0o755)
+def _native_launcher_command(fake_bin, tmp_path):
     env = {
         **os.environ,
         "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
@@ -60,6 +47,25 @@ def test_unix_launcher_process_replaces_python_for_exact_native_followup(
         "turn-native-launcher",
         "--execute",
     ]
+    return env, args
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="the POSIX source launcher runs only on POSIX hosts",
+)
+def test_unix_launcher_process_replaces_python_for_exact_native_followup(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_node = fake_bin / "node"
+    fake_node.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_node.chmod(0o755)
+    env, args = _native_launcher_command(fake_bin, tmp_path)
 
     completed = subprocess.run(
         [str(REPO_ROOT / "scripts" / "loopx"), *args],
@@ -71,9 +77,12 @@ def test_unix_launcher_process_replaces_python_for_exact_native_followup(
 
     assert completed.returncode == 0, completed.stderr
     lines = completed.stdout.splitlines()
-    assert lines[:3] == [
+    expected_flags = list(node_typescript_flags())
+    script_index = 2 + len(expected_flags)
+    assert lines[: script_index + 1] == [
         "--no-warnings",
         "--experimental-strip-types",
+        *expected_flags,
         str(
             REPO_ROOT
             / "loopx"
@@ -81,6 +90,54 @@ def test_unix_launcher_process_replaces_python_for_exact_native_followup(
             / "scheduler"
             / "heartbeat_followup_cli.ts"
         ),
+    ]
+    assert lines[-len(args) :] == args
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="the POSIX source launcher runs only on POSIX hosts",
+)
+@pytest.mark.parametrize(
+    ("uname_s", "uname_m", "expected_v8_flags"),
+    [
+        ("Linux", "x86_64", ["--liftoff-only", "--no-wasm-tier-up", "--no-wasm-dynamic-tiering"]),
+        ("Linux", "amd64", ["--liftoff-only", "--no-wasm-tier-up", "--no-wasm-dynamic-tiering"]),
+        ("Linux", "aarch64", []),
+        ("Darwin", "arm64", []),
+    ],
+)
+def test_unix_launcher_native_followup_passes_linux_x86_wasm_flags(
+    tmp_path: Path,
+    uname_s: str,
+    uname_m: str,
+    expected_v8_flags: list[str],
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "node").write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    (fake_bin / "node").chmod(0o755)
+    (fake_bin / "uname").write_text(
+        f"#!/bin/sh\ncase \"$1\" in -s) echo {uname_s};; -m) echo {uname_m};; *) /usr/bin/uname \"$@\";; esac\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "uname").chmod(0o755)
+    env, args = _native_launcher_command(fake_bin, tmp_path)
+    completed = subprocess.run(
+        [str(REPO_ROOT / "scripts" / "loopx"), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.splitlines()
+    script_index = 2 + len(expected_v8_flags)
+    assert lines[: script_index + 1] == [
+        "--no-warnings",
+        "--experimental-strip-types",
+        *expected_v8_flags,
+        str(REPO_ROOT / "loopx" / "control_plane" / "scheduler" / "heartbeat_followup_cli.ts"),
     ]
     assert lines[-len(args) :] == args
 
@@ -208,7 +265,7 @@ def test_receipt_bound_failure_hint_executes_native_without_python(
     )
     assert returncode == 0, guard
     guard = read_cli_policy_payload(json.dumps(guard), returncode=returncode)
-    hint = guard["scheduler_hint"]["codex_app"]["failure_hint"]
+    hint = guard["scheduler_hint"]["app_automation"]["failure_hint"]
     assert "--scheduler-host-facts-chunk" in hint["cli_args"]
 
     entry, env = _launcher(tmp_path, launcher, python=str(tmp_path / "python-must-not-run"))

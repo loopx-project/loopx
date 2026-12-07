@@ -23,8 +23,9 @@ from ...control_plane.work_items.task_lease import scope_root, write_scopes_over
 from .harness_gate import (
     GATE_STATE_ANALYSIS_ONLY,
     GATE_STATE_DISABLED,
+    MAX_BRANCH_WIDTH as MAX_BRANCH_WIDTH,
     explore_harness_required_contract,
-    resolve_explore_harness_gate as _resolve_explore_harness_gate,
+    resolve_todo_branch_plan_gate as resolve_todo_branch_plan_gate,
 )
 from .speculative_scheduler import (
     build_branch_plan_ab_result,
@@ -42,7 +43,6 @@ from .todo_evidence import build_todo_typed_evidence_audit
 
 TODO_BRANCH_PLAN_SCHEMA_VERSION = "loopx_explore_todo_branch_plan_v0"
 DEFAULT_BRANCH_WIDTH = 3
-MAX_BRANCH_WIDTH = 8
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_:\-]{3,}")
 SHARED_DEPENDENCY_CAPABILITY_PREFIXES = (
     "shared_artifact:",
@@ -249,21 +249,6 @@ def _claim_command(*, goal_id: str, todo_id: str, agent_id: str | None) -> str |
     )
 
 
-def resolve_todo_branch_plan_gate(
-    orchestration: Mapping[str, Any] | None,
-    *,
-    requested_width: int,
-) -> dict[str, Any]:
-    """Resolve the shared explore-harness gate with this planner's lane ceiling."""
-
-    return _resolve_explore_harness_gate(
-        orchestration,
-        requested_width=requested_width,
-        max_lanes=MAX_BRANCH_WIDTH,
-        max_lanes_label="max_branch_width",
-    )
-
-
 def _disabled_todo_branch_plan(
     *,
     goal_id: str,
@@ -435,7 +420,6 @@ def build_explore_todo_branch_plan(
     while True:
         selected: list[dict[str, Any]] = []
         selection_rejections: list[dict[str, Any]] = []
-        selected_scopes: list[tuple[str, list[str]]] = []
         selected_by_resource_lane: dict[str, int] = {}
         for candidate in ordered_candidates:
             todo_id = str(candidate.get("todo_id") or "")
@@ -445,13 +429,7 @@ def build_explore_todo_branch_plan(
             scopes = _required_write_scopes(candidate)
             resource_lane = str(candidate.get("resource_lane") or "")
             conflict_with = ""
-            if scopes:
-                for selected_todo_id, existing_scopes in selected_scopes:
-                    if _scopes_overlap(scopes, existing_scopes):
-                        conflict_with = selected_todo_id
-                        hazards.append(f"write_scope_conflict:{selected_todo_id}")
-                        break
-            elif not allow_unscoped_parallel and selected:
+            if not scopes and not allow_unscoped_parallel and selected:
                 conflict_with = selected[0]["todo_id"]
                 hazards.append("unscoped_parallel_disabled")
 
@@ -522,7 +500,6 @@ def build_explore_todo_branch_plan(
             if assignment is not None:
                 selected_candidate["resource_assignment"] = assignment
             selected.append(selected_candidate)
-            selected_scopes.append((todo_id, scopes))
             if resource_lane:
                 selected_by_resource_lane[resource_lane] = selected_in_lane
 
@@ -586,7 +563,7 @@ def build_explore_todo_branch_plan(
         "rejected_candidates": rejected[: max(0, normalized_width * 3)],
         "resource_portfolio": resource_portfolio_with_selection(resource_portfolio, selected),
         "hazard_model": {
-            "write_scope_conflicts": "skip speculative branch when declared write scopes overlap",
+            "write_scope_conflicts": "retired from hard scheduling exclusion; leases isolate by Todo ownership and workspace checkout",
             "shared_dependencies": (
                 "shared_artifact:* and shared_implementation:* capabilities are read-only "
                 "dependency labels, not write mutexes; mutable shared builds must remain in "
