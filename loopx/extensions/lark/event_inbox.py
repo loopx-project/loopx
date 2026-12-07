@@ -1024,7 +1024,7 @@ def mark_lark_event_inbox_bot_loop_admitted(
 
 
 def inspect_lark_event_inbox(
-    *, project: str | Path, config_path: str | Path, limit: int = 20
+    *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
     if not config["enabled"]:
@@ -1043,6 +1043,16 @@ def inspect_lark_event_inbox(
     inbox = config["inbox_path"]
     processed = _load_processed(inbox / "processed.json")
     pending, captured_count, invalid_count = _pending_events(config)
+    pending_count = len(pending)
+    if material_only:
+        pending = [
+            event for event in pending
+            if config["material_review"]["enabled"] and _event_attention_kind(
+                event,
+                bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+                capture_scope=config["capture_scope"],
+            ) is None
+        ]
     requested_limit = int(limit)
     # Internal retention/retry callers use zero to read the complete pending
     # projection. Public callers retain the historical 1..100 bound.
@@ -1067,7 +1077,7 @@ def inspect_lark_event_inbox(
             if config["thread_complete"]
             else "addressed_only capture does not include unaddressed thread replies"
         ),
-        "pending_count": len(pending),
+        "pending_count": pending_count,
         "captured_count": captured_count,
         "returned_count": len(bounded),
         "processed_count": len(processed),

@@ -680,6 +680,28 @@ def test_cli_drain_accepts_routed_collector_config(
     ]
     assert rendered[0]["extension_activation"] == {"enabled": True}
 
+    # Only one route delegates its material queue. An ordinary drain still sees both.
+    config = project / ".loopx/config/lark/requirements-beta.json"
+    enabled = json.loads(config.read_text())
+    enabled["material_review"] = {"enabled": True, "drain_limit": 1}
+    config.write_text(json.dumps(enabled))
+    urgency = project_routed_lark_event_inbox_urgency(project=project, config_path=collector)
+    args.limit = 1
+    args.expect_material_page = urgency["material_review_page_ref"]
+
+    def bound_read() -> int:
+        return lark_inbox.handle_lark_inbox_command(
+            args, registry_path=tmp_path / "registry.json", runtime_root_arg=None,
+            output_format=lambda _args: "json", print_payload=lambda payload, *_args: rendered.append(payload),
+        )
+
+    assert bound_read() == 0
+    assert [row["message_id"] for row in rendered[-1]["items"]] == ["om_public_beta"]
+    args.expect_material_page = "sha256:" + "0" * 64
+    assert bound_read() != 0
+    assert "page changed" in rendered[-1]["error"]
+    assert "items" not in rendered[-1]
+
 
 def test_cli_send_resolves_route_and_forwards_safe_delivery_flags(
     tmp_path: Path,

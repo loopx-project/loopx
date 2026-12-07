@@ -725,3 +725,42 @@ def test_read_material_disposition_keeps_not_material_review_after_ordinary_ack(
     config.write_text(json.dumps(cfg_payload), encoding="utf-8")
     assert lookup("om_material_attachment")["status"] == "committed"
     assert lookup("om_material_text")["status"] == "not_material_review"
+
+
+def test_quota_material_drain_binds_the_exact_reviewable_page(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import (
+        inspect_routed_lark_event_inbox,
+        material_review_page,
+        project_routed_lark_event_inbox_urgency,
+    )
+
+    config = _config(tmp_path)
+    raw = json.loads(config.read_text())
+    raw["material_review"]["drain_limit"] = 1
+    config.write_text(json.dumps(raw))
+    _ingest(tmp_path, config)
+    args = {"project": tmp_path, "config_path": config}
+    # An older addressed item can legitimately remain pending under a separate reply owner.
+    inbox = tmp_path / raw["inbox_dir"]
+    direct = inbox / "om_direct.json"
+    direct_payload = json.loads(direct.read_text())
+    direct_payload["create_time"] = "2026-08-25T00:00:00Z"
+    direct.write_text(json.dumps(direct_payload))
+    assert inspect_routed_lark_event_inbox(**args, limit=1)["items"][0]["message_id"] == "om_direct"
+    urgency = project_routed_lark_event_inbox_urgency(**args)
+    lane = operator_inbox_material_review_due_work_lane_contract(_boundary(urgency), current_contract=None)
+    ref = lane["material_review_page_ref"]
+    assert f"--expect-material-page {ref} --limit 1" in lane["drain_command"]
+    page = material_review_page(**args, limit=1, expected=ref)
+    assert [item["message_id"] for item in page["items"]] == ["om_material_text"]
+    assert material_review_page(**args, limit=1, expected=ref) == page
+    assert not (inbox / "processed.json").exists()
+    event = inbox / "om_material_text.json"
+    edited = json.loads(event.read_text())
+    edited["content"] = "A revised requirement."
+    event.write_text(json.dumps(edited))
+    with pytest.raises(ValueError, match="page changed"):
+        material_review_page(**args, limit=1, expected=ref)
+    updated = project_routed_lark_event_inbox_urgency(**args)
+    assert updated["material_review_count"] == urgency["material_review_count"]
+    assert updated["material_review_page_ref"] != ref

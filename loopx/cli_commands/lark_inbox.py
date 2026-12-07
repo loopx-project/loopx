@@ -52,6 +52,7 @@ _LAZY_HOST_EXPORTS = {
     "acknowledge_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "ingest_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "read_routed_material_review": "loopx.extensions.lark.routed_inbox",
+    "material_review_page": "loopx.extensions.lark.routed_inbox",
     "inspect_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "project_routed_lark_event_inbox_urgency": "loopx.extensions.lark.routed_inbox",
     "resolve_routed_lark_inbox_config": "loopx.extensions.lark.routed_inbox",
@@ -135,6 +136,8 @@ def register_lark_inbox_commands(
     drain.add_argument("--goal-id")
     drain.add_argument("--agent-id")
     drain.add_argument("--limit", type=int, default=20)
+    drain.add_argument("--expect-material-page", metavar="REF",
+                       help="Read only the material review page bound by the current quota decision.")
     lookup = sub.add_parser("material-read", help="Read the disposition of one captured message.")
     add_subcommand_format(lookup)
     lookup.add_argument("--project")
@@ -672,11 +675,15 @@ def handle_lark_inbox_command(
             ),
         )
         if args.lark_inbox_command == "drain":
-            payload = _host_export("inspect_routed_lark_event_inbox")(
-                project=project,
-                config_path=config_path,
-                limit=args.limit,
-            )
+            expected = getattr(args, "expect_material_page", None)
+            if expected is None:
+                payload = _host_export("inspect_routed_lark_event_inbox")(
+                    project=project, config_path=config_path, limit=args.limit,
+                )
+            else:
+                payload = _host_export("material_review_page")(
+                    project=project, config_path=config_path, limit=args.limit, expected=expected,
+                )
             if (
                 payload.get("enabled") is True
                 and payload.get("items")

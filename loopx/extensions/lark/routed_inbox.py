@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -71,7 +72,7 @@ def _collector_routes(
 
 
 def inspect_routed_lark_event_inbox(
-    *, project: str | Path, config_path: str | Path, limit: int = 20
+    *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
     """Drain one inbox or a collector's isolated route inboxes as one lane."""
 
@@ -81,6 +82,7 @@ def inspect_routed_lark_event_inbox(
             project=project,
             config_path=config_path,
             limit=limit,
+            material_only=material_only,
         )
     root, routes = _collector_routes(project=project, config_path=config_path)
     items: list[dict[str, Any]] = []
@@ -91,6 +93,7 @@ def inspect_routed_lark_event_inbox(
             project=root,
             config_path=route["event_inbox_config_ref"],
             limit=100,
+            material_only=material_only,
         )
         statuses.append(status)
         guidance = status.get("reply_guidance")
@@ -151,11 +154,42 @@ def inspect_routed_lark_event_inbox(
     }
 
 
+def material_review_page(
+    *, project: str | Path, config_path: str | Path, limit: int, expected: str | None = None,
+) -> dict[str, Any]:
+    """Bind the bounded, ordered material read to its local inbox configuration."""
+    if not 1 <= limit <= 100:
+        raise ValueError("material review limit must be between 1 and 100")
+    page = inspect_routed_lark_event_inbox(
+        project=project, config_path=config_path, limit=limit, material_only=True,
+    )
+    config = (Path(project).expanduser() / Path(config_path).expanduser()).resolve()
+    scope = [str(config), page["items"], page.get("reply_guidance")]
+    encoded = json.dumps(scope, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    ref = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    if expected is not None and ref != expected:
+        raise ValueError("material review page changed; read a fresh quota decision")
+    return {**page, "material_review_page_ref": ref}
+
+
 def project_routed_lark_event_inbox_urgency(
     *, project: str | Path, config_path: str | Path
 ) -> dict[str, Any]:
     """Aggregate route urgency without returning messages or route identities."""
 
+    result = _routed_urgency(project=project, config_path=config_path)
+    if result.get("material_review_due"):
+        page = material_review_page(
+            project=project, config_path=config_path, limit=result["material_review_drain_limit"],
+        )
+        if page["items"]:
+            result["material_review_page_ref"] = page["material_review_page_ref"]
+        else:
+            result["material_review_due"] = False
+    return result
+
+
+def _routed_urgency(*, project: str | Path, config_path: str | Path) -> dict[str, Any]:
     kind = lark_inbox_config_kind(project=project, config_path=config_path)
     if kind == "inbox":
         return project_lark_event_inbox_urgency(

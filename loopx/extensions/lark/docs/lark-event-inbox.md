@@ -251,6 +251,12 @@ attachments that do not require a Bot reply produce `material_review_due`.
 mentions, and verified Bot replies continue to use `reply_due` and take
 precedence, so material review never grants outbound reply authority.
 
+The material-review lane supplies a drain command with `--expect-material-page`
+and a limit. Run that command to read the same ordered page of reviewable
+events observed by the guard. A changed page requires a fresh decision. Reading
+a matching page leaves every event pending until its individual disposition is
+recorded. Ordinary inbox drains continue to include addressed messages.
+
 Optional source-thread replies are a separate, default-off boundary. Bind an
 explicit non-default bot profile to the same local-private chat. An
 `addressed_only` inbox may reply to the exact captured source message, but it
