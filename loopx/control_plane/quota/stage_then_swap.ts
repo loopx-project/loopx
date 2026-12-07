@@ -22,6 +22,7 @@ import {
   validateReadOnlyObsCommand,
 } from "../turn_driver/semantic_unit_fold_core.ts";
 import {resolveSemanticUnitSupportedCapabilities} from "../turn_driver/semantic_unit_fold_settlement.ts";
+import {evaluateSemanticUnitVerifierGate} from "../turn_driver/verifier_hook_contract.ts";
 
 export const STAGE_THEN_SWAP_POLICY_SCHEMA_VERSION = "loopx_stage_then_swap_policy_v0";
 export const EPOCH_PREFETCH_RECEIPT_SCHEMA_VERSION = "loopx_epoch_prefetch_receipt_v0";
@@ -1254,6 +1255,20 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
         forcedSessionMode,
       })
     : null;
+  const verifierGateEnabled =
+    rawRequest.verifier_gate === true
+    || jsonObject(rawRequest.verifier_gate)?.enabled === true;
+  const resolvedGoalId = verifierGateEnabled
+    ? (anchor && typeof anchor.goal_id === "string" && anchor.goal_id.trim().length > 0
+        ? anchor.goal_id.trim()
+        : optionalNonEmptyString(rawRequest.goal_id, "goal_id"))
+    : null;
+  const verifierGate = evaluateSemanticUnitVerifierGate(rawRequest.verifier_gate, {
+    todo_id,
+    context_epoch,
+    goal_id: resolvedGoalId,
+    has_open_obligations: receiptOpenObligations.length > 0,
+  });
 
   let fallbackReason: string | null = null;
   if (!quiescentBoundary) fallbackReason = "non_quiescent_boundary";
@@ -1286,6 +1301,8 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     fallbackReason = "failure_facts_budget_exceeded";
   } else if (exceedsSemanticUnitFactBudget(receiptOpenObligations, MAX_TODO_FOLD_OPEN_OBLIGATIONS)) {
     fallbackReason = "open_obligations_budget_exceeded";
+  } else if (verifierGate.enabled && !verifierGate.passed) {
+    fallbackReason = verifierGate.fallback_reason ?? "verifier_gate_keep_raw";
   } else if (obsCheck !== null && !obsCheck.ok) fallbackReason = obsCheck.reason;
 
   const anchorStep = anchor ? (anchor.anchor_step_index as number) : 0;
@@ -1316,10 +1333,21 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
           failure_facts: receiptFailureFacts,
           open_obligations: receiptOpenObligations,
           source_ref: sourceRef,
+          ...(verifierGate.enabled && verifierGate.outcome !== null
+            ? { verifier_gate: verifierGate.outcome }
+            : {}),
         }
       : null;
 
   const obsOutputText = obsCheck && obsCheck.ok && obsCheck.output ? obsCheck.output : null;
+  const verifierOutcomeReceiptRef =
+    verifierGate.enabled && verifierGate.outcome !== null && typeof verifierGate.outcome.receipt_ref === "string"
+      ? verifierGate.outcome.receipt_ref
+      : null;
+  const verifierOutcomeSummaryRef =
+    verifierGate.enabled && verifierGate.outcome !== null && typeof verifierGate.outcome.summary_ref === "string"
+      ? verifierGate.outcome.summary_ref
+      : null;
   const replacementText =
     receiptMu !== null && reclaimRange !== null && sourceRef !== null && receiptSha !== null && receiptId !== null && prefixDigest !== null && receiptExitCode !== null
       ? formatSemanticUnitReceiptText({
@@ -1335,6 +1363,8 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
           sourceRefSha256: sourceRef.sha256,
           failureFacts: receiptFailureFacts,
           openObligations: receiptOpenObligations,
+          verifierReceiptRef: verifierOutcomeReceiptRef,
+          verifierSummaryRef: verifierOutcomeSummaryRef,
           obsOutput: obsOutputText,
         })
       : null;
@@ -1411,6 +1441,9 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
       round_trips_saved: 0,
       bytes_saved: 0,
       ...tokenReceiptFields,
+      ...(verifierGate.enabled && verifierGate.outcome !== null
+        ? { verifier_gate: verifierGate.outcome }
+        : {}),
       error_observation: `Semantic-unit fold rolled back atomically to KeepRaw (${fallbackReason}).`,
     };
     return {
@@ -1456,6 +1489,9 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     round_trips_saved: obsCheck ? 1 : 0,
     bytes_saved: bytesSaved,
     ...tokenReceiptFields,
+    ...(verifierGate.enabled && verifierGate.outcome !== null
+      ? { verifier_gate: verifierGate.outcome }
+      : {}),
     error_observation: null,
   };
   return {

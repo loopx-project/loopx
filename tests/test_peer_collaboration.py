@@ -38,6 +38,62 @@ from loopx.capabilities.manager_context.tracking import query
 from loopx.chat_store import ChatSessionStore
 
 
+@pytest.mark.parametrize("raw_path", [
+    r"\\?\D:\Peer inbox #1%\messages.sqlite3",
+    r"\\?\UNC\server\share\Peer inbox #1%\messages.sqlite3",
+    r"\\server\share\Peer inbox #1%\messages.sqlite3",
+])
+def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
+    import sqlite3
+    from pathlib import PureWindowsPath
+    from types import SimpleNamespace
+    from urllib.parse import unquote_to_bytes, urlsplit
+
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    path = PureWindowsPath(raw_path)
+    native_database = SimpleNamespace(absolute=lambda: path)
+    connect = sqlite3.connect
+    addresses = []
+
+    def open_local(address, *, uri):
+        assert uri
+        addresses.append(address)
+        return connect(":memory:")
+
+    monkeypatch.setattr(peer_mailbox.sqlite3, "connect", open_local)
+    with peer_mailbox._connection(native_database, write=True):
+        pass
+
+    address, = addresses
+    uri = urlsplit(address)
+    assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
+    assert unquote_to_bytes(uri.path) == os.fsencode(path)
+
+
+def test_peer_mailbox_reopen_preserves_mode_and_address(tmp_path):
+    import sqlite3
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    root = windows_extended_path(tmp_path / ("a" * 108) / ("b" * 108) / "peer #1%")
+    database = root / peer_mailbox.DATABASE
+    database.parent.mkdir(parents=True)
+    with pytest.raises(OSError, match="peer mailbox transaction failed"):
+        with peer_mailbox._connection(database, write=True):
+            pytest.fail("reopening a missing mailbox must fail")
+    assert not database.exists()
+    database.parent.rmdir()
+    assert peer_mailbox._database(root, create=True) == database
+    with peer_mailbox._connection(database, write=True) as connection:
+        connection.execute("CREATE TABLE example (value TEXT)")
+        connection.execute("INSERT INTO example VALUES ('original')")
+    with peer_mailbox._connection(database) as connection:
+        assert connection.execute("SELECT value FROM example").fetchone() == ("original",)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            connection.execute("DELETE FROM example")
+
+
 @pytest.fixture
 def scenario(tmp_path):
     registry = tmp_path / "registry.json"

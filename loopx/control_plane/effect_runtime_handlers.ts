@@ -900,6 +900,10 @@ export function createEffectRuntimeHandlers(
       "work_item.replan_settlement.reentry",
       lazyHandler(() => import("./work_items/replan_settlement.ts"), ({projectTodoLifecycleSettlementReentry}) => projectTodoLifecycleSettlementReentry),
     ],
+    [
+      "verify_tree.frontier.project",
+      lazyHandler(() => import("./verify_tree/frontier.ts"), ({projectVerifyTreeFrontierFromRuntime}) => projectVerifyTreeFrontierFromRuntime),
+    ],
   ]);
 }
 
