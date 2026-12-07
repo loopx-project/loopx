@@ -262,6 +262,17 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
     }
     assert all("read_token" not in row and "acknowledge_command" not in row for row in unbound_returns)
 
+    adopted = incoming[0]
+    original_message = first["items"][0]["message"]
+    acknowledge(root, GOAL_ID, AGENT_ID, adopted, "adopt", "Check the reserve.", registry=registry)
+    bound = read()
+    assert adopted not in ids(bound)
+    summary = next(row for row in bound["open_request_summaries"] if row["request_id"] == adopted)
+    assert summary["step"] == "review_request_work" and "message" not in summary
+    exact = cli(root, registry, "read", "--request-id", adopted, "--turn-instance-id", turn,
+                agent=AGENT_ID, goal=GOAL_ID)
+    assert ids(exact) == [adopted] and exact["items"][0]["message"] == original_message
+
 
 def test_cli_recovers_later_context_without_concluding_deferred_requests(inbox):
     root, registry, seed, brief = inbox
