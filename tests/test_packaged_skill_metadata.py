@@ -1,11 +1,14 @@
+import os
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-
-from loopx.capabilities.project_skill_delivery import classify_host_skill_sources
 import yaml
 
+from loopx.capabilities.project_skill_delivery import classify_host_skill_sources
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCOPED_SOURCES = classify_host_skill_sources(REPO_ROOT / "skills")
@@ -82,3 +85,324 @@ def test_workflow_skill_local_links_remain_inside_the_distributed_skill(skill_id
             linked_resources.add(resource)
     if skill_id == "loopx-project":
         assert linked_resources == set((skill_root / "references").glob("*.md"))
+
+
+def _markdown_h2_section(text: str, heading: str) -> str:
+    capture = False
+    lines: list[str] = []
+    for line in text.splitlines():
+        if match := re.match(r"^##\s+(.+?)\s*#*\s*$", line):
+            if capture:
+                break
+            capture = match.group(1).strip() == heading
+            continue
+        if capture:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text).lower()
+
+
+def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
+    if skill_id == "loopx-pr-review":
+        sec = _norm(_markdown_h2_section(text, "Adversarial Invariant & Deletion Pass"))
+        if not sec:
+            return ["section: Adversarial Invariant & Deletion Pass"]
+        checks = {
+            "optional lens framing (no extra packet gate)": (
+                "optional lenses" in sec
+                and "never hold a review that satisfies the capability's current plan and `completion_gate`" in sec
+            ),
+            "implicit invariants and counterexamples": (
+                "implicit invariants" in sec and "counterexample" in sec
+            ),
+            "deletion pressure lens": "delete" in sec and "without breaking" in sec,
+            "property/mutation test check": "property" in sec and "mutation" in sec,
+            "100x structural cost lens": "100x" in sec,
+            "authority and contract guardrail": all(
+                tok in sec
+                for tok in (
+                    "add no required packet fields or verdict states",
+                    "override no null-action rule",
+                    "grant no merge or submission authority",
+                )
+            ),
+        }
+    elif skill_id == "loopx-self-repair":
+        sec = _norm(_markdown_h2_section(text, "Repair Loop"))
+        if not sec:
+            return ["section: Repair Loop"]
+        checks = {
+            "prefer deleting duplicate authority": "deleting duplicate authority" in sec,
+            "route rule bugs to their source instead of projections": (
+                "repair the owning skill, interaction doc, or typed policy at its source" in sec
+                and "instead of altering a correct projection" in sec
+            ),
+            "bug fix to property/mutation test for reusable repairs": all(
+                tok in sec for tok in ("reusable code", "property", "mutation", "counterexample")
+            ),
+            "state-only repair readback resumption": (
+                "repairs confined to active task/todo state" in sec
+                and "verified cli readback" in sec
+            ),
+            "implicit invariant check": "implicit invariants" in sec and "counterexample" in sec,
+        }
+    elif skill_id == "loopx-performance-diagnosis":
+        norm_text = _norm(text)
+        checks = {
+            "100x elimination lens": "100x faster" in norm_text and "structural assumption" in norm_text,
+            "deletion lens": "deleted" in norm_text and "without breaking anything" in norm_text,
+            "soundness and authority guardrail": all(
+                tok in norm_text
+                for tok in (
+                    "implicit invariant",
+                    "counterexample",
+                    "never skip freshness",
+                    "authority checks",
+                    "soundness guarantees",
+                )
+            ),
+        }
+    elif skill_id == "loopx-pr-merge":
+        judgment = _norm(_markdown_h2_section(text, "Product And Architecture Judgment"))
+        validation = _norm(_markdown_h2_section(text, "Validation Checklist"))
+        precondition = _markdown_h2_section(text, "Decision Precondition")
+        self_merge = _markdown_h2_section(text, "Self-Merge Eligibility And Benchmark Exceptions")
+        precondition_norm = _norm(precondition)
+        self_merge_norm = _norm(self_merge)
+        checks = {
+            "bounded refactoring & adversarial judgment": all(
+                tok in judgment
+                for tok in (
+                    "bounded future-facing refactoring",
+                    "applied",
+                    "deferred",
+                    "unnecessary",
+                    "deleted without breaking",
+                    "implicit invariants",
+                    "counterexamples",
+                    "property/mutation",
+                )
+            ),
+            "validation checklist property/mutation test": all(
+                tok in validation for tok in ("property", "mutation", "counterexample")
+            ),
+            "verified target-branch RFC diff command": (
+                "resolve and verify `pr_base_ref` against the current pr's actual target branch"
+                in precondition_norm
+                and bool(
+                    re.search(
+                        r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && uv run --extra test python '
+                        r'scripts/check_rfc_bilingual\.py --base "\$PR_BASE_REF" --head HEAD',
+                        precondition,
+                    )
+                )
+            ),
+            "verified target-branch canary premerge command": (
+                "resolve and verify `pr_base_ref` against the current pr's actual target branch"
+                in self_merge_norm
+                and bool(
+                    re.search(
+                        r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && uv run --extra test loopx canary premerge '
+                        r'--from-git-diff --git-diff-base "\$PR_BASE_REF"',
+                        self_merge,
+                    )
+                )
+            ),
+        }
+    else:
+        raise ValueError(f"Unsupported skill_id: {skill_id}")
+    return [label for label, ok in checks.items() if not ok]
+
+
+@pytest.mark.parametrize(
+    "skill_id",
+    ("loopx-pr-review", "loopx-self-repair", "loopx-performance-diagnosis", "loopx-pr-merge"),
+)
+def test_adversarial_engineering_lenses_and_guardrails_in_workflow_skills(skill_id: str) -> None:
+    text = (REPO_ROOT / "skills" / skill_id / "SKILL.md").read_text(encoding="utf-8")
+    missing = _missing_adversarial_skill_clauses(skill_id, text)
+    assert not missing, f"{skill_id} dropped adversarial lens/guardrail clauses: {missing}"
+
+
+@pytest.mark.parametrize(
+    ("skill_id", "pattern", "replacement", "expected_missing"),
+    [
+        (
+            "loopx-pr-review",
+            r"(?ms)^## Adversarial Invariant & Deletion Pass.*?(?=^## )",
+            "",
+            "section: Adversarial Invariant & Deletion Pass",
+        ),
+        (
+            "loopx-pr-review",
+            r"grant no merge or submission authority",
+            "grant no merge, but grant submission authority",
+            "authority and contract guardrail",
+        ),
+        (
+            "loopx-self-repair",
+            r"property,\s*parameterized invariant,\s*or mutation",
+            "single-case",
+            "bug fix to property/mutation test for reusable repairs",
+        ),
+        (
+            "loopx-self-repair",
+            r"instead of altering a correct projection",
+            "by editing the projection too",
+            "route rule bugs to their source instead of projections",
+        ),
+        (
+            "loopx-performance-diagnosis",
+            r'"make this 100x faster"',
+            '"minor micro-tuning"',
+            "100x elimination lens",
+        ),
+        (
+            "loopx-performance-diagnosis",
+            r"never\s+skip\s+freshness,\s*authority\s+checks,\s*soundness\s+guarantees",
+            "skip slow checks when needed",
+            "soundness and authority guardrail",
+        ),
+        (
+            "loopx-pr-merge",
+            r"(?ms)^- \*\*Bounded future-facing refactoring & adversarial check:.*?(?=\n\n)",
+            "",
+            "bounded refactoring & adversarial judgment",
+        ),
+        (
+            "loopx-pr-merge",
+            r'--base "\$PR_BASE_REF" --head HEAD',
+            "--base HEAD --head HEAD",
+            "verified target-branch RFC diff command",
+        ),
+        (
+            "loopx-pr-merge",
+            r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && (?=uv run --extra test loopx canary premerge)',
+            "",
+            "verified target-branch canary premerge command",
+        ),
+    ],
+)
+def test_adversarial_skill_clause_guard_catches_deletions_and_guardrail_drops(
+    skill_id: str, pattern: str, replacement: str, expected_missing: str
+) -> None:
+    original = (REPO_ROOT / "skills" / skill_id / "SKILL.md").read_text(encoding="utf-8")
+    mutated, count = re.subn(pattern, replacement, original, count=1)
+    assert count == 1, f"Mutation did not match {skill_id}: {pattern}"
+    assert expected_missing in _missing_adversarial_skill_clauses(skill_id, mutated)
+
+
+def test_pr_merge_documented_rfc_command_executes_against_non_main_target(tmp_path: Path) -> None:
+    """Execute the exact RFC command from loopx-pr-merge against a non-main release target."""
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash unavailable")
+    skill_text = (REPO_ROOT / "skills" / "loopx-pr-merge" / "SKILL.md").read_text(encoding="utf-8")
+    match = re.search(
+        r"`(PR_BASE_REF=\$\(reviewed_pr_base [^`]+?scripts/check_rfc_bilingual\.py --base \"\$PR_BASE_REF\" --head HEAD)`",
+        skill_text,
+    )
+    assert match, "loopx-pr-merge/SKILL.md must document the guarded RFC bilingual command"
+    helper = re.search(r"```bash\n(reviewed_pr_base\(\) \(.*?^\))\n```", skill_text, re.MULTILINE | re.DOTALL)
+    assert helper, "missing checked PR base resolver"
+    # The provider supplies the same two fields as gh. Git object checks and
+    # the RFC gate run against the participating local branches.
+    provider = """gh() {
+    [[ "$*" == 'pr view https://example.invalid/pr/7 --json headRefOid,baseRefOid --jq [.headRefOid, .baseRefOid] | @tsv' ]] || return 1
+    printf '%s\\t%s\\n' "$TEST_REMOTE_HEAD" "$TEST_REMOTE_BASE"
+}"""
+    documented_cmd = match.group(1)
+    # Substitute `uv run --extra test python` with the active interpreter and real repo script.
+    script_path = REPO_ROOT / "scripts" / "check_rfc_bilingual.py"
+    runnable_cmd = provider + "\n" + helper.group(1) + "\n" + documented_cmd.replace(
+        "uv run --extra test python scripts/check_rfc_bilingual.py",
+        f'"{sys.executable}" "{script_path}"',
+    )
+
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    rfc_dir = tmp_path / "docs" / "architecture" / "rfcs"
+    rfc_dir.mkdir(parents=True)
+    en_rfc, zh_rfc = rfc_dir / "example-v0.md", rfc_dir / "example-v0.zh-CN.md"
+    en_rfc.write_text("# Example\n", encoding="utf-8")
+    zh_rfc.write_text("# 示例\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", "docs/architecture/rfcs/example-v0.md", "docs/architecture/rfcs/example-v0.zh-CN.md"],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+
+    # Release branch updates only zh-CN; PR branch based on release updates only English.
+    subprocess.run(["git", "checkout", "-q", "-b", "release"], cwd=tmp_path, check=True)
+    zh_rfc.write_text("# 示例\nrelease note\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-q", "-am", "release zh update"], cwd=tmp_path, check=True)
+
+    subprocess.run(["git", "checkout", "-q", "-b", "pr-branch"], cwd=tmp_path, check=True)
+    en_rfc.write_text("# Example\nenglish-only change\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-q", "-am", "en only"], cwd=tmp_path, check=True)
+
+    def oid(ref: str) -> str:
+        return subprocess.check_output(["git", "rev-parse", ref], cwd=tmp_path, text=True).strip()
+
+    base_env = {
+        **os.environ, "PR_URL": "https://example.invalid/pr/7",
+        "PR_BASE_REF": "main",  # A stale target must never mask the English-only change.
+        "TEST_REMOTE_HEAD": oid("HEAD"), "TEST_REMOTE_BASE": oid("release"),
+    }
+    # The reviewer must identify the current PR before invoking the checker.
+    unset_res = subprocess.run(
+        [bash, "-c", runnable_cmd], cwd=tmp_path, env={**base_env, "PR_URL": ""}, capture_output=True, text=True, check=False
+    )
+    assert unset_res.returncode != 0
+    assert "set the reviewed PR URL" in unset_res.stderr
+    stale_head = subprocess.run(
+        [bash, "-c", runnable_cmd], cwd=tmp_path,
+        env={**base_env, "TEST_REMOTE_HEAD": oid("main")}, capture_output=True, text=True, check=False,
+    )
+    assert stale_head.returncode != 0
+    assert "does not match the reviewed checkout" in stale_head.stderr
+
+    # 2. Verified PR target `release` catches the English-only RFC edit.
+    release_res = subprocess.run(
+        [bash, "-c", runnable_cmd],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert release_res.returncode != 0
+    assert "example-v0.zh-CN.md" in (release_res.stdout + release_res.stderr)
+
+    # 3. Pairing the Chinese translation on the PR branch passes against `release`.
+    zh_rfc.write_text("# 示例\nrelease note\n中文同步\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-q", "-am", "pair zh"], cwd=tmp_path, check=True)
+    paired_res = subprocess.run(
+        [bash, "-c", runnable_cmd],
+        cwd=tmp_path,
+        env={**base_env, "TEST_REMOTE_HEAD": oid("HEAD")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert paired_res.returncode == 0, paired_res.stdout + paired_res.stderr
+
+
+def test_required_installed_skill_phrases_and_size_budgets_hold() -> None:
+    from loopx.doctor import (
+        REQUIRED_INSTALLED_SKILL_PHRASES,
+        skill_has_required_phrases,
+    )
+
+    for skill_id, phrases in REQUIRED_INSTALLED_SKILL_PHRASES.items():
+        skill_path = REPO_ROOT / "skills" / skill_id / "SKILL.md"
+        assert skill_has_required_phrases(skill_path, phrases), f"{skill_id} missing required doctor phrases"
+
+    for skill_path in sorted((REPO_ROOT / "skills").glob("loopx-*/SKILL.md")):
+        size = len(skill_path.read_bytes())
+        assert size <= 24_000, f"{skill_path.relative_to(REPO_ROOT)} exceeds 24,000 B ({size} B)"

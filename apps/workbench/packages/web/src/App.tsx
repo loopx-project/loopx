@@ -115,7 +115,8 @@ import { StewardPage } from './components/StewardPage';
 import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { useLoopxStatus } from './loopx/use-status';
-import { needsYouGoalIds, sortGoalTree } from './loopx/status';
+import { needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree } from './loopx/status';
+import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
 import { ControllerConversation, ControllerTurnNotice, resolveMainConversationGoalId, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
@@ -3257,6 +3258,31 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const overviewTeam = teamShown && coordination?.rootId === selected?.id ? coordination : null;
   const teamNeeds = overviewTeam?.members.filter((member) => memberProgress(member) === 'need').length ?? 0;
   const [stewardLedger, setStewardLedger] = useState<StewardLedgerSnapshot | null>(null);
+  const [stewardBridge, setStewardBridge] = useState<{ token: string | null; settled: boolean; snap: LarkBridgeSnapshot | null }>({
+    token: null,
+    settled: false,
+    snap: null,
+  });
+  const canReadStewardBridge = Boolean(onSteward && !api.demo && token && !loopxRead.failure);
+  useEffect(() => {
+    if (!canReadStewardBridge || !token) {
+      setStewardBridge({ token: null, settled: false, snap: null });
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    setStewardBridge((prev) => (prev.token === token ? prev : { token, settled: false, snap: null }));
+    void fetchLarkBridgeSnapshot(token, controller.signal).then(
+      (snap) => { if (active) setStewardBridge({ token, settled: true, snap }); },
+      () => { if (active) setStewardBridge({ token, settled: true, snap: null }); },
+    );
+    return () => { active = false; controller.abort(); };
+  }, [canReadStewardBridge, token, loopxStatus?.goals.length]);
+  const stewardBridgePending = canReadStewardBridge && (stewardBridge.token !== token || !stewardBridge.settled);
+  const boundStewardGoalId = stewardBridgePending ? null : resolveBoundStewardGoalId(stewardBridge.snap);
+  const stewardMonitorGoal = stewardBridgePending
+    ? null
+    : resolveStewardMonitorGoal(loopxStatus?.goals ?? [], boundStewardGoalId);
   const reloadStewardLedger = useCallback(() => {
     if (api.demo || !token) {
       setStewardLedger(null);
@@ -3595,6 +3621,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       failure={loopxRead.failure} loading={loopxRead.loading} onChanged={goalsChanged} onRetry={() => { loopxRead.reload(); reloadStewardLedger(); }}
       threads={threads} defaultAgent={goalCaps.length ? offeredAgent(agents, draftAgent, goalAgent) : ''} pickDirectory={pickGoalDir}
       ledger={stewardLedger}
+      bridgeSnap={stewardBridge.snap}
+      stewardMonitorGoal={stewardMonitorGoal}
       onPeekSession={(target, title) => { if (!persistent) close(); peekStewardSession(target, title); }}
       onOpenLarkBridge={() => openSettings('loopx-lark-bridge')}
       onOpenThread={id => { if (!persistent) close(); openThreadById(id); }}
@@ -4159,6 +4187,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     threadId: goalConversation(goal.goalId, threads)?.id ?? null,
                   };
                 })}
+              stewardGoalId={stewardMonitorGoal?.goalId ?? null}
+              stewardMonitorCount={
+                stewardMonitorGoal
+                  ? loopxStatus?.attention.find(item => item.goalId === stewardMonitorGoal.goalId)?.monitorSummary?.count
+                  : undefined
+              }
               onOpenGoal={(goalId) => openGoal(goalId)}
               onOpenThread={openThreadById}
               entities={activeEntities}

@@ -7,7 +7,6 @@ from pathlib import Path
 import yaml
 
 from loopx.control_plane.effect_runtime import MINIMUM_NODE_VERSION_TEXT
-from loopx.control_plane.runtime.node_probe import EFFECT_MIN_NODE_TEXT, OAR_MIN_NODE_TEXT
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -15,22 +14,18 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
 
 # Every surface a user or contributor reads before the runtime check can fire.
-EFFECT_ONLY_NODE_SURFACES = (
-    "docs/reference/protocols/host-integration-surface-v0.md",
-    "docs/development/frontend-delivery.md",
-    "packages/loopx-core/README.md",
-    "loopx/entrypoint.py",
-)
-OAR_ONLY_NODE_SURFACES = (
-    "apps/desktop/loopx-control-plane/README.md",
-)
-DUAL_FLOOR_NODE_SURFACES = (
+NODE_REQUIREMENT_SURFACES = (
     "README.md",
     "README.zh-CN.md",
     "README.ja.md",
     "CONTRIBUTING.md",
     "pyproject.toml",
     "docs/guides/installing-loopx.md",
+    "docs/reference/protocols/host-integration-surface-v0.md",
+    "docs/development/frontend-delivery.md",
+    "apps/desktop/loopx-control-plane/README.md",
+    "packages/loopx-core/README.md",
+    "loopx/entrypoint.py",
 )
 
 
@@ -42,47 +37,29 @@ def _section(text: str, heading: str) -> str:
 
 
 def test_node_minimum_is_stated_once_everywhere() -> None:
-    assert MINIMUM_NODE_VERSION_TEXT == EFFECT_MIN_NODE_TEXT
-    for relative in EFFECT_ONLY_NODE_SURFACES:
+    for relative in NODE_REQUIREMENT_SURFACES:
         text = (REPO_ROOT / relative).read_text(encoding="utf-8")
         versions = set(re.findall(r"Node\.js (\d+\.\d+\.\d+)", text))
-        assert versions == {EFFECT_MIN_NODE_TEXT}, (
+        assert versions == {MINIMUM_NODE_VERSION_TEXT}, (
             f"{relative} states Node.js {sorted(versions)}; "
-            f"the Core Effect minimum is {EFFECT_MIN_NODE_TEXT}"
-        )
-
-    for relative in OAR_ONLY_NODE_SURFACES:
-        text = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        versions = set(re.findall(r"Node\.js (\d+\.\d+\.\d+)", text))
-        assert versions == {OAR_MIN_NODE_TEXT}, (
-            f"{relative} states Node.js {sorted(versions)}; "
-            f"the OAR/Desktop minimum is {OAR_MIN_NODE_TEXT}"
-        )
-
-    for relative in DUAL_FLOOR_NODE_SURFACES:
-        text = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        versions = set(re.findall(r"Node\.js (\d+\.\d+\.\d+)", text))
-        assert versions == {EFFECT_MIN_NODE_TEXT, OAR_MIN_NODE_TEXT}, (
-            f"{relative} states Node.js {sorted(versions)}; expected both "
-            f"Effect ({EFFECT_MIN_NODE_TEXT}) and OAR ({OAR_MIN_NODE_TEXT}) floors"
+            f"the runtime minimum is {MINIMUM_NODE_VERSION_TEXT}"
         )
 
     package = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
-    assert package["engines"]["node"] == f">={OAR_MIN_NODE_TEXT}"
+    assert package["engines"]["node"] == f">={MINIMUM_NODE_VERSION_TEXT}"
 
     for workflow in sorted(WORKFLOWS.glob("*.yml")):
         pinned = set(
             re.findall(r'node-version: "(\d+\.\d+\.\d+)"', workflow.read_text(encoding="utf-8"))
         )
-        assert pinned <= {EFFECT_MIN_NODE_TEXT, OAR_MIN_NODE_TEXT}, (
-            f"{workflow.name} pins Node.js {sorted(pinned)}; exact pins qualify "
-            f"Effect ({EFFECT_MIN_NODE_TEXT}) or OAR ({OAR_MIN_NODE_TEXT}), "
-            "other lanes use a major version"
+        assert pinned <= {MINIMUM_NODE_VERSION_TEXT}, (
+            f"{workflow.name} pins Node.js {sorted(pinned)}; exact pins qualify the "
+            f"minimum {MINIMUM_NODE_VERSION_TEXT}, other lanes use a major version"
         )
         if workflow.name == "python-tests.yml":
-            assert pinned == {EFFECT_MIN_NODE_TEXT, OAR_MIN_NODE_TEXT}, (
-                f"{workflow.name} must qualify both Effect ({EFFECT_MIN_NODE_TEXT}) "
-                f"and OAR ({OAR_MIN_NODE_TEXT}) floors, got {sorted(pinned)}"
+            assert pinned == {MINIMUM_NODE_VERSION_TEXT}, (
+                f"{workflow.name} must qualify the unified {MINIMUM_NODE_VERSION_TEXT} "
+                f"floor, got {sorted(pinned)}"
             )
 
 

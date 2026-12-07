@@ -1372,9 +1372,18 @@ test("buildLoopxSessionOptions enforces fail-closed writeDirectory, toolScope, C
   const dshInheritYolo = buildLoopxSessionOptions(dsh, {
     cwd: "/tmp/ws", permissionMode: "inherit", env: { DSH_PERMISSION_MODE: "danger-full-access" },
   });
-  assert.equal(dshInheritYolo.securityBoundary.dsh_permission_mode, "danger-full-access");
+  assert.equal(dshInheritYolo.securityBoundary.dsh_permission_mode, null);
+  assert.equal("DSH_PERMISSION_MODE" in (dshInheritYolo.sessionOptions.env ?? {}), false);
   assert.equal(dshInheritYolo.securityBoundary.yolo_overridden, false);
   assert.equal(dshInheritYolo.securityBoundary.permission_enforced, false);
+
+  const dshInheritReadOnly = buildLoopxSessionOptions(dsh, {
+    cwd: "/tmp/ws", permissionMode: "inherit", env: { DSH_PERMISSION_MODE: "read-only" },
+  });
+  assert.equal(dshInheritReadOnly.securityBoundary.dsh_permission_mode, "read-only");
+  assert.equal(dshInheritReadOnly.sessionOptions.env?.DSH_PERMISSION_MODE, "read-only");
+  assert.equal(dshInheritReadOnly.securityBoundary.yolo_overridden, true);
+  assert.equal(dshInheritReadOnly.securityBoundary.permission_enforced, true);
 });
 
 test("token isolation strips LoopX/Workbench/legacy secrets in oarProcessEnvironment and direct OarSessionHub opens", async t => {
@@ -1746,12 +1755,21 @@ test("scripted runtime is dynamically imported only when LOOPX_OAR_ALLOW_SCRIPTE
 
 test("session_host_server enforces timing-safe token auth, scrubs host token env, and guards post-response stream frames", async t => {
   const dir = await mkdtemp(path.join(tmpdir(), "oar-host-server-"));
+  const openSockets: ReturnType<typeof createConnection>[] = [];
   let child: ChildProcess | undefined;
   t.after(async () => {
-    if (child && child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, "exit");
-      child.kill("SIGKILL");
-      await exited;
+    for (const socket of openSockets) socket.destroy();
+    const server = child;
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, "exit");
+      server.kill("SIGTERM");
+      const killTimer = setTimeout(() => server.kill("SIGKILL"), 3_000);
+      killTimer.unref();
+      try {
+        await exited;
+      } finally {
+        clearTimeout(killTimer);
+      }
     }
     await rm(dir, { recursive: true, force: true });
   });
@@ -1825,7 +1843,7 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
 
   // 2) Keep-alive socket running oar.prompt_stream receives no stray stream frames after terminal frame.
   const keepAliveSock = createConnection({ host: info.host, port: info.port });
-  t.after(() => keepAliveSock.destroy());
+  openSockets.push(keepAliveSock);
   keepAliveSock.setEncoding("utf8");
   const frames: Record<string, unknown>[] = [];
   let lineBuf = "";
@@ -1914,7 +1932,82 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
     assert.equal(childEnv.val, null);
   }
 
-  // 4) Verify closeOnDisconnect on oar.prompt_stream closes only the disconnected session promptly.
+  // 4) Verify closeOnDisconnect on oar.prompt_stream:
+  //    (a) clean terminal-frame read + socket close MUST NOT close the session;
+  //    (b) mid-turn disconnect closes ONLY that session (with MCP grant cleanup)
+  //        and leaves sibling sessions untouched;
+  //    (c) a second socket sending closeOnDisconnect for a busy session does NOT
+  //        close the busy session owned by another live caller.
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "open-clean-close-1",
+    token,
+    keep_alive: true,
+    method: "oar.open_session",
+    params: {
+      session_key: "clean-terminal-sess",
+      runtime_id: "scripted",
+      cwd: dir,
+      permission_mode: "read_only",
+      scripted_turns: [{ chunks: ["done-1"] }, { delayMs: 5_000, text: "busy-turn" }],
+    },
+  })}\n`);
+  const openedClean = await waitForFrame((f) => f.request_id === "open-clean-close-1" && "ok" in f);
+  assert.equal(openedClean.ok, true);
+
+  // (a) Cleanly read terminal frame of a closeOnDisconnect:true prompt_stream, then close socket.
+  const cleanRes = await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const cleanSock = createConnection({ host: info!.host, port: info!.port }, () => {
+      cleanSock.write(`${JSON.stringify({
+        request_id: "prompt-clean-1",
+        token,
+        keep_alive: false,
+        method: "oar.prompt_stream",
+        params: {
+          session_key: "clean-terminal-sess",
+          input: "quick bounded turn",
+          closeOnDisconnect: true,
+        },
+      })}\n`);
+    });
+    openSockets.push(cleanSock);
+    cleanSock.setEncoding("utf8");
+    let buf = "";
+    cleanSock.on("data", (chunk: string) => {
+      buf += chunk;
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed.request_id === "prompt-clean-1" && "ok" in parsed) {
+          cleanSock.destroy();
+          resolve(parsed);
+          return;
+        }
+      }
+    });
+    cleanSock.on("error", reject);
+  });
+  assert.equal(cleanRes.ok, true);
+  await sleep(75);
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "list-after-clean-close",
+    token,
+    keep_alive: true,
+    method: "oar.list_sessions",
+    params: {},
+  })}\n`);
+  const listedClean = await waitForFrame((f) => f.request_id === "list-after-clean-close" && "ok" in f);
+  assert.equal(listedClean.ok, true);
+  const keysAfterClean = (((listedClean.result as { sessions?: Array<{ session_key: string }> })?.sessions ?? []))
+    .map((s) => s.session_key);
+  assert.ok(
+    keysAfterClean.includes("clean-terminal-sess"),
+    "cleanly reading terminal frame before socket close must NOT close the session",
+  );
+
+  // (b) Mid-turn disconnect on a closeOnDisconnect:true prompt_stream with MCP attached
+  //     and a write grant closes ONLY that session (revoking its MCP bridge) and leaves siblings open.
   keepAliveSock.write(`${JSON.stringify({
     request_id: "open-disconnect-1",
     token,
@@ -1925,14 +2018,16 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       runtime_id: "scripted",
       cwd: dir,
       permission_mode: "read_only",
+      attach_control_plane_mcp: true,
       scripted_turns: [{ delayMs: 5_000, text: "should-not-finish" }],
     },
   })}\n`);
   const openedDisconnect = await waitForFrame((f) => f.request_id === "open-disconnect-1" && "ok" in f);
   assert.equal(openedDisconnect.ok, true);
+  assert.equal((openedDisconnect.result as { mcp_attached?: boolean }).mcp_attached, true);
 
   const orphanSock = createConnection({ host: info.host, port: info.port });
-  t.after(() => orphanSock.destroy());
+  openSockets.push(orphanSock);
   await new Promise<void>((resolve, reject) => {
     orphanSock.once("connect", resolve);
     orphanSock.once("error", reject);
@@ -1946,9 +2041,46 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       session_key: "disconnect-guard-sess",
       input: "slow bounded turn",
       closeOnDisconnect: true,
+      grant: {
+        goal_id: "goal-disconnect",
+        turn_id: "turn-disconnect",
+        actor_id: "agent-1",
+        allow_write: true,
+      },
     },
   })}\n`);
   await sleep(100);
+
+  // (c) Concurrent competing socket with closeOnDisconnect:true targeting the busy session
+  //     gets oar_session_busy and disconnecting it does NOT close a sibling busy session.
+  const competingBusy = await sendOnce({
+    request_id: "prompt-busy-compete",
+    token,
+    keep_alive: false,
+    method: "oar.prompt_stream",
+    params: {
+      session_key: "disconnect-guard-sess",
+      input: "competing prompt",
+      closeOnDisconnect: true,
+    },
+  });
+  assert.equal(competingBusy.ok, false);
+  assert.equal((competingBusy.error as { code?: string }).code, "oar_session_busy");
+
+  // Confirm disconnect-guard-sess is STILL open after competing busy socket closed.
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "list-after-busy-compete",
+    token,
+    keep_alive: true,
+    method: "oar.list_sessions",
+    params: {},
+  })}\n`);
+  const listedAfterCompete = await waitForFrame((f) => f.request_id === "list-after-busy-compete" && "ok" in f);
+  const keysAfterCompete = (((listedAfterCompete.result as { sessions?: Array<{ session_key: string }> })?.sessions ?? []))
+    .map((s) => s.session_key);
+  assert.ok(keysAfterCompete.includes("disconnect-guard-sess"), "rejected busy caller must not close active session");
+
+  // Now disconnect the actual owning orphanSock and verify ONLY disconnect-guard-sess closes.
   orphanSock.destroy();
 
   let remainingKeys: string[] = [];
@@ -1970,8 +2102,9 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   }
   assert.ok(!remainingKeys.includes("disconnect-guard-sess"), `expected disconnected session closed, got ${JSON.stringify(remainingKeys)}`);
   assert.ok(remainingKeys.includes("stream-guard-sess"), "unrelated session must remain open");
+  assert.ok(remainingKeys.includes("clean-terminal-sess"), "clean-terminal sibling session must remain open");
 
-  // Follow-up RPC on the same keep-alive socket parses cleanly.
+  // Follow-up RPC on the same keep-alive socket parses cleanly and daemon exits cleanly before rm(dir).
   keepAliveSock.write(`${JSON.stringify({
     request_id: "shutdown-1",
     token,
@@ -1981,8 +2114,10 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   })}\n`);
   const shutdownFrame = await waitForFrame((f) => f.request_id === "shutdown-1" && "ok" in f);
   assert.equal(shutdownFrame.ok, true);
-  // The host retires its locator after acknowledging shutdown. Keep its directory alive until exit.
+  keepAliveSock.destroy();
+  // Keep the locator directory until the host has finished its shutdown cleanup.
   if (child.exitCode === null && child.signalCode === null) {
     await once(child, "exit", { signal: AbortSignal.timeout(10_000) });
   }
+  assert.equal(child.exitCode, 0, "session_host_server must exit cleanly after oar.shutdown");
 });

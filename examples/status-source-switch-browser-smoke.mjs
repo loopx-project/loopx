@@ -14,10 +14,11 @@ import {
   waitForHttp,
 } from "./dashboard-browser-smoke-support.mjs";
 import { resolveTestPython } from "../scripts/test-python.mjs";
+import { legacyDashboardDir } from "./legacy-dashboard-paths.mjs";
 
 const require = createRequire(import.meta.url);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const dashboardDir = resolve(repoRoot, "apps/presentation/dashboard");
+const dashboardDir = legacyDashboardDir(repoRoot);
 const outputDir = resolve(repoRoot, "output/playwright/status-source-switch");
 const port = Number(process.env.LOOPX_STATUS_SOURCE_SWITCH_PORT ?? "5197");
 const packaged = process.env.LOOPX_STATUS_SOURCE_SWITCH_PACKAGED === "1";

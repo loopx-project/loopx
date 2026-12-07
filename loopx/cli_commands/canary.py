@@ -39,9 +39,6 @@ from ..canary.smoke_health import (
     build_smoke_fleet_health,
     render_smoke_fleet_health_markdown,
 )
-from ..control_plane.testing.release_commit_qualification import (
-    render_exact_release_commit_qualification_markdown,
-)
 from ..control_plane.projects.registry_codec import load_registry
 from ..paths import resolve_runtime_root
 from .canary_release_qualification import (
@@ -675,6 +672,10 @@ def handle_canary_command(
         )
         renderer = render_smoke_fleet_health_markdown
     elif args.canary_command == "release-qualification":
+        from ..control_plane.testing.release_commit_qualification import (
+            render_exact_release_commit_qualification_markdown,
+        )
+
         payload = build_canary_release_qualification_payload(args)
         renderer = render_exact_release_commit_qualification_markdown
     elif args.canary_command == "plan":

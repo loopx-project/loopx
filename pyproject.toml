@@ -5,16 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "loopx"
 version = "2.4.2"
-description = "A Loop Engineering control plane for long-running agent goals (requires Node.js 22.22.3+; Node.js 24.21.0+ for OAR)."
+description = "A Loop Engineering control plane for long-running agent goals (requires Node.js 24.21.0+)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "LICENSE-MIT"]
 authors = [{ name = "LoopX contributors" }]
 # Windows does not supply the IANA database used by zoneinfo for schedules.
-# The TypeScript control plane needs system Node.js >= 22.22.3
-# (EFFECT_MIN_NODE / MINIMUM_NODE_VERSION), and OAR needs Node.js >= 24.21.0
-# (OAR_MIN_NODE); pip cannot install Node.js.
+# The TypeScript control plane and OAR runtime require system Node.js >= 24.21.0
+# (MINIMUM_NODE_VERSION); pip cannot install Node.js.
 dependencies = ["tzdata; sys_platform == 'win32'"]
 
 [project.urls]
@@ -48,6 +47,7 @@ test-core = [
   "pytest>=9.0.3,<10",
 ]
 test = [
+  "markdown-it-py>=3,<5",
   "hypothesis==6.142.4",
   "tiktoken==0.12.0",
   "distlib>=0.3.9,<1; sys_platform == 'win32'",
@@ -176,6 +176,9 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 ]
 "share/loopx/skills/loopx-pr-review/agents" = [
   "skills/loopx-pr-review/agents/openai.yaml",
+]
+"share/loopx/skills/loopx-pr-review/references" = [
+  "skills/loopx-pr-review/references/adversarial-review-lenses.md",
 ]
 "share/loopx/skills/loopx-doc-registry" = [
   "skills/loopx-doc-registry/SKILL.md",

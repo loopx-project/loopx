@@ -92,7 +92,7 @@ def test_minimum_node_lane_exercises_sqlite_without_a_skip_list() -> None:
         "  node-forward-compatibility:\n", 1,
     )[0]
 
-    assert 'node-version: "22.22.3"' in minimum
+    assert 'node-version: "24.21.0"' in minimum
     assert 'LOOPX_TEST_REQUIRE_SQLITE_QUALIFIED: "1"' in minimum
     assert "tests/control_plane_ts/sqlite_runtime_admission.test.ts" in minimum
     assert "tests/control_plane_ts/deferred_hard_lease_lifecycle.test.ts" in minimum

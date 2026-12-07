@@ -6,7 +6,8 @@ import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
-import {matchesQuestionYardstick} from "../work_items/meta_goal_measurements.ts";
+import {hasPassingVerificationForCandidate, matchesQuestionYardstick,
+  selectOrdinaryWorkYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
@@ -1345,6 +1346,24 @@ function openQuestion(scope: NonNullable<ReturnType<typeof boundReplanReview>>) 
     path: [...REPLAN_CONTEXT_PATH, "todo_meta_goals", index]};
 }
 
+/** The ordinary opening and model input share the same selected Explore cue. */
+export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
+  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || decision.normal_delivery_allowed !== true) return;
+  const todoId = jsonObject(decision.selected_todo)?.todo_id;
+  const identityAgent = jsonObject(decision.agent_identity)?.agent_id;
+  const agentId = decision.agent_id ?? identityAgent;
+  if (typeof todoId !== "string" || typeof decision.goal_id !== "string" || typeof agentId !== "string" ||
+      (identityAgent !== undefined && identityAgent !== agentId)) return;
+  const agent = jsonObject(jsonObject(decision.interaction_contract)?.agent_channel);
+  const work = jsonObject(agent?.work_context);
+  const question = jsonObject(work?.stride_meta_goal);
+  const selected = selectOrdinaryWorkYardstick(work?.sources, {goalId: decision.goal_id, agentId, todoId}, question);
+  if (!selected) return;
+  const {comparisonCandidateRef, ...projection} = selected;
+  const redundantCue = question && hasPassingVerificationForCandidate(question, comparisonCandidateRef);
+  return {...projection, cueIndex: redundantCue ? -1 : projection.cueIndex, hasQuestion: !!question};
+}
+
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
   const scope = boundReplanReview(decision);
   if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return undefined;
@@ -1465,6 +1484,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const details = object(context.context_details);
   const supportingSource = supportingIndexSource(details);
   for (const field of decisionFields) include(field);
+  include("peer_coordination_digest");
   // A staged replan has already replaced inline acceptance with a pinned
   // review reader. Deliver its first action and ordering without writeback.
   const replan = object(context.replan_action_packet);
@@ -1574,9 +1594,6 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     }
   }
   if (normalWork && measuredQuestion) include(...work, "stride_meta_goal");
-  const selectedTodo = object(context.selected_todo);
-  const identityAgent = object(context.agent_identity)?.agent_id;
-  const agentId = context.agent_id ?? identityAgent;
   // Deliver the opted-in decision cue before work, while the candidate or
   // test can still change. The template and evidence stay on their owner read.
   const metaGoal = inlineReplan ? scopedReplanMetaGoalMeasurements(context) : undefined;
@@ -1600,33 +1617,13 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       if (jsonObject(row.measurement_preview)) include(...metaGoal.path, "evidence", index);
     });
   }
-  if (context.effective_action === EffectiveAction.NORMAL_RUN && context.normal_delivery_allowed === true
-      && typeof selectedTodo?.todo_id === "string" && typeof context.goal_id === "string" && typeof agentId === "string"
-      && (identityAgent === undefined || identityAgent === agentId)) {
-    for (const {source, index} of sourceRows) {
-      const row = object(source), view = object(row?.content), graph = object(view?.graph);
-      if (row?.kind !== "explore_turn_context" || row.capability_id !== "explore"
-          || view?.ok !== true || view.graph_enabled !== true || view.goal_id !== context.goal_id
-          || view.agent_id !== agentId || (view.todo_id !== undefined && view.todo_id !== selectedTodo.todo_id)
-          || typeof object(graph?.work_yardstick_capture)?.guidance !== "string") continue;
-      const graphPath = [...work, "sources", index, "content", "graph"];
-      const measurements = graph?.work_measurements;
-      if (Array.isArray(measurements)) {
-        const current = measurements.findIndex(card => object(card)?.todo_id === selectedTodo.todo_id);
-        if (current >= 0) include(...graphPath, "work_measurements", current);
-      }
-      const cues = graph?.work_yardsticks;
-      if (Array.isArray(cues)) {
-        const current = cues.findIndex(value => {
-          const cue = object(value);
-          return cue && cue.todo_id === selectedTodo.todo_id && (!workQuestion || workQuestion.agent_id === agentId
-            && object(workQuestion.meta_goal)?.todo_id === selectedTodo.todo_id && matchesQuestionYardstick(workQuestion, cue));
-        });
-        if (current >= 0) include(...graphPath, "work_yardsticks", current);
-      }
-      // Read existing comparisons before instructions for recording another one.
+  const yardstick = scopedOrdinaryWorkYardstick(context);
+  if (yardstick) {
+    const graphPath = [...work, "sources", yardstick.sourceIndex, "content", "graph"];
+    if (yardstick.measurementIndex >= 0) include(...graphPath, "work_measurements", yardstick.measurementIndex);
+    if (yardstick.cueIndex >= 0) include(...graphPath, "work_yardsticks", yardstick.cueIndex);
+    if (!yardstick.hasQuestion || yardstick.cueIndex >= 0) {
       include(...graphPath, "work_yardstick_capture", "guidance");
-      break;
     }
   }
   // Place the cue after the run decision, before variable-size Goal and work

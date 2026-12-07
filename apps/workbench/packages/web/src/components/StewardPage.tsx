@@ -16,6 +16,8 @@ export function StewardPage({
   waitingGoals,
   entities,
   onOpenEntity,
+  stewardGoalId,
+  stewardMonitorCount,
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
@@ -30,6 +32,8 @@ export function StewardPage({
   waitingGoals?: StewardWaitingItem[];
   entities?: readonly EntityLinkItem[];
   onOpenEntity?: (target: EntityTarget) => void;
+  stewardGoalId?: string | null;
+  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
@@ -46,6 +50,8 @@ export function StewardPage({
       waitingGoals={waitingGoals}
       entities={entities}
       onOpenEntity={onOpenEntity}
+      stewardGoalId={stewardGoalId}
+      stewardMonitorCount={stewardMonitorCount}
       onOpenGoal={onOpenGoal}
       onOpenThread={onOpenThread}
       onOpenGoalsOverview={onOpenGoalsOverview}

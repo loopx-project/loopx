@@ -321,6 +321,8 @@ export type StewardInlineCard =
       summary: string;
       status: string;
       goalId: string | null;
+      contextKind?: string | null;
+      sourceSessionId?: string | null;
       parameters: Record<string, unknown>;
       evidence: string[];
       availableTransitions: string[];

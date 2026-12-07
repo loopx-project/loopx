@@ -211,7 +211,7 @@ export interface StewardLedgerReadOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_CORE_GOALS_TIMEOUT_MS = 2000;
+const DEFAULT_CORE_GOALS_TIMEOUT_MS = 10_000;
 
 interface CoreGoalEntry {
   goalId: string;

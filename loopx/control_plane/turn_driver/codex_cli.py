@@ -58,7 +58,11 @@ from .host_candidate import (
     assert_turn_host_request_version,
     execution_profile_present,
 )
-from .host_failure import BuiltInHostError, bind_recovery_native_session
+from .host_failure import (
+    HOST_FAILURE_KINDS,
+    BuiltInHostError,
+    bind_recovery_native_session,
+)
 from .host_process_transport import (
     HostOutputLines as HostOutputLines,
     HostProcessInterruptionUnconfirmed as HostProcessInterruptionUnconfirmed,
@@ -973,7 +977,11 @@ _OAR_CODEX_BINARY_CACHE_LOCK = threading.Lock()
 
 
 def _require_codex_oar_binary(
-    resolved: str, *, client_environment: Mapping[str, str] | None = None, deadline: OarTurnDeadline | None = None,
+    resolved: str,
+    *,
+    client_environment: Mapping[str, str] | None = None,
+    deadline: OarTurnDeadline | None = None,
+    oar_client: OarSessionClient | None = None,
 ) -> None:
     """Require a supported binary while preserving probe failures for the Turn journal."""
     if deadline is not None:
@@ -987,12 +995,15 @@ def _require_codex_oar_binary(
     with _OAR_CODEX_BINARY_CACHE_LOCK:
         if _OAR_CODEX_BINARY_CACHE.get(cache_key) is True:
             return
-    probe = default_oar_client().probe_runtime(
+    client = oar_client or default_oar_client()
+    probe = client.probe_runtime(
         "codex", executable_path=resolved, client_environment=client_environment,
         timeout=deadline.remaining() if deadline is not None else None,
     )
     if deadline is not None:
         deadline.remaining()
+    if not isinstance(probe, Mapping):
+        raise OarHostError("oar_probe_failed", "Invalid Codex probe result", failure_kind="transport_lost")
     if probe.get("available") is False:
         if probe.get("unavailable_reason") == "version_unsupported":
             raise OarHostError("oar_upgrade_required", "Unsupported Codex version", failure_kind="contract_rejected")
@@ -1148,6 +1159,12 @@ def _run_codex_via_oar(
     mcp_env = collaboration_mcp_turn_environment(
         mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
     )
+    if "LOOPX_TURN_KEY" in mcp_env:
+        # @botiverse/oar's sessionCredentialRedactor treats any *_KEY MCP env
+        # var as a secret and would replace the public turn_key in Codex output
+        # with "[redacted]". collaboration_mcp reads LOOPX_TURN_KEY_ID first.
+        mcp_env = {**mcp_env, "LOOPX_TURN_KEY_ID": mcp_env["LOOPX_TURN_KEY"]}
+        mcp_env.pop("LOOPX_TURN_KEY", None)
     capture = _mapping(_mapping(request.get("detail_ref")).get("captured_decision"))
     open_params = build_oar_codex_session_params(
         project=project,
@@ -1175,22 +1192,27 @@ def _run_codex_via_oar(
             with launch_guard():
                 if verify_oar_binary:
                     try:
-                        _require_codex_oar_binary(resolved, deadline=deadline)
+                        _require_codex_oar_binary(resolved, deadline=deadline, oar_client=oar_client)
                     except TimeoutError as exc:
                         raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
                     except (OSError, ValueError) as exc:
                         raise BuiltInHostError("codex_cli_oar_probe_failed", failure_kind="transport_lost") from exc
                 opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
         except OarHostError as exc:
-            if exc.failure_kind == "executor_timeout":
+            if exc.failure_kind == "executor_timeout" or exc.code in {
+                "oar_prompt_timeout",
+                "oar_request_timeout",
+                "oar_host_startup_timeout",
+            }:
                 raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
             if exc.code == "oar_session_not_found":
                 if session_scope == "todo":
                     discard_session()
                 raise BuiltInHostError("codex_cli_session_missing", failure_kind="session_missing") from exc
+            normalized_kind = exc.failure_kind if exc.failure_kind in HOST_FAILURE_KINDS else "unknown"
             raise BuiltInHostError(
                 f"codex_cli_{exc.code}",
-                failure_kind=exc.failure_kind or "unknown",
+                failure_kind=normalized_kind,
             ) from exc
 
         session_key = str(opened["session_key"])

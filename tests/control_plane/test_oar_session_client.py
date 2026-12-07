@@ -500,7 +500,7 @@ def test_run_codex_cli_host_executes_and_maps_failures_via_oar(tmp_path: Path) -
 
 @pytest.mark.parametrize("outcome", ["accept", "timeout", "fallback"])
 def test_codex_oar_only_adopts_a_fresh_epoch_session_after_settlement(tmp_path: Path, outcome: str) -> None:
-    from loopx.control_plane.turn_driver.codex_sessions import adopt_codex_session_candidate
+    from loopx.control_plane.turn_driver.codex_sessions import adopt_native_session_candidate
     from loopx.control_plane.turn_driver.host_binding import HostResultWithSessionCandidate
     from test_loopx_turn_codex_cli import _request, _session_files
 
@@ -537,7 +537,7 @@ def test_codex_oar_only_adopts_a_fresh_epoch_session_after_settlement(tmp_path: 
         assert binding.read_bytes() == previous
         assert result.candidate["previous_binding"] == json.loads(previous)
         assert result.candidate["session_id"] != json.loads(previous)["session_id"]
-        assert adopt_codex_session_candidate(root, result.candidate, None)
+        assert adopt_native_session_candidate(root, result.candidate, None)
         assert json.loads(binding.read_bytes())["session_id"] == result.candidate["session_id"]
     finally:
         client.shutdown()
@@ -921,7 +921,7 @@ def test_ensure_daemon_uses_temp_cwd_unlinked_stderr_and_sanitized_env(
     monkeypatch.setenv("LOOCHAT_OAR_CORE_SECRET", "leaked-core-secret")
     monkeypatch.setattr(
         oar_client,
-        "probe_oar_node",
+        "probe_node",
         lambda **_kwargs: NodeProbe(NodeProbeOutcome.READY, "/fake/node", "24.21.0"),
     )
     monkeypatch.setattr(oar_client.subprocess, "Popen", _fake_popen)

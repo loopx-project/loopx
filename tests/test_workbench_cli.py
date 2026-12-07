@@ -83,7 +83,7 @@ def test_start_tolerates_dual_default_registry_conflict_without_runtime_root(tmp
         captured.append(json.loads(input))
         return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "state": "running"}))
 
-    monkeypatch.setattr(wb_cmd, "probe_oar_node", lambda: SimpleNamespace(ready=True, executable="node", version="24.21.0"))
+    monkeypatch.setattr(wb_cmd, "probe_node", lambda: SimpleNamespace(ready=True, executable="node", version="24.21.0"))
     monkeypatch.setattr(wb_cmd, "global_registry_path", fake_global_registry)
     monkeypatch.setattr(wb_cmd.subprocess, "run", fake_run)
     printed: list[dict] = []

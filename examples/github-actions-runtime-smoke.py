@@ -20,7 +20,7 @@ NODE24_ACTION_MAJORS = {
 
 PRIMARY_NODE_VERSION = "24"
 MINIMUM_NODE_VERSION = "24.21.0"
-MINIMUM_NODE_ACTION_VERSION = "22.22.3"
+MINIMUM_NODE_ACTION_VERSION = MINIMUM_NODE_VERSION
 FORWARD_NODE_VERSION = "26"
 # SQLite and OAR runtime qualification align on Node 24.21.0.
 SQLITE_NODE_VERSION = "24.21.0"
@@ -99,7 +99,7 @@ def main() -> int:
 
     print(
         "github-actions-runtime-smoke ok: Node 24 primary, "
-        "24.21.0 package/SQLite/OAR floor, 22.22.3 minimum-compat action, 26 forward"
+        "24.21.0 minimum and SQLite/OAR authority reference, 26 forward"
     )
     return 0
 

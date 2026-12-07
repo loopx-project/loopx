@@ -746,13 +746,15 @@ export function createGoalQuotaProbe(options: {
   if (options.bridge) {
     return createLoopbackQuotaProbe(options.bridge, { timeoutMs: options.timeoutMs });
   }
-  if (options.bridge !== null && options.bin === undefined && process.env.LOOPX_BIN === undefined) {
+  const explicitBin = options.bin?.trim() || undefined;
+  const envBin = process.env.LOOPX_BIN?.trim() || undefined;
+  if (options.bridge !== null && explicitBin === undefined && envBin === undefined) {
     const envBridge = consumeGoalQuotaBridgeFromEnv();
     if (envBridge) {
       return createLoopbackQuotaProbe(envBridge, { timeoutMs: options.timeoutMs });
     }
   }
-  const bin = options.bin ?? process.env.LOOPX_BIN ?? "loopx";
+  const bin = explicitBin ?? envBin ?? "loopx";
   return async (state, { directory, signal }) => {
     signal?.throwIfAborted();
     const execution = execFile(bin, buildGoalQuotaArgs(state), {

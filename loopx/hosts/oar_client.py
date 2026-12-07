@@ -37,11 +37,11 @@ from typing import IO, TYPE_CHECKING, Protocol, TypedDict
 import weakref
 
 from ..control_plane.runtime.node_probe import (
+    MINIMUM_NODE_VERSION_TEXT,
     NodeProbe,
-    OAR_MIN_NODE_TEXT,
     STARTUP_READY_TIMEOUT_SECONDS,
     node_typescript_flags,
-    probe_oar_node,
+    probe_node,
 )
 from ..control_plane.runtime.private_permissions import (
     protect_private_path,
@@ -255,7 +255,8 @@ def legacy_execution_engine_env_error(
 ) -> str | None:
     """Return a clear migration error if ``LOOPX_EXECUTION_ENGINE`` selects a retired/unsupported engine."""
     env = os.environ if environ is None else environ
-    raw = env.get(OAR_EXECUTION_ENGINE_ENV, "").strip()
+    raw_value = env.get(OAR_EXECUTION_ENGINE_ENV)
+    raw = raw_value.strip() if isinstance(raw_value, str) else ("" if raw_value is None else str(raw_value).strip())
     if not raw or raw.lower() == "oar":
         return None
     if raw.lower() == "legacy":
@@ -343,7 +344,8 @@ def _client_environment(environ: Mapping[str, str] | None = None) -> dict[str, s
     return {
         key: value
         for key, value in source.items()
-        if key not in _PRIVATE_HOST_ENV_KEYS and not key.startswith(_PRIVATE_HOST_ENV_PREFIXES)
+        if (upper := key.upper()) not in _PRIVATE_HOST_ENV_KEYS
+        and not upper.startswith(_PRIVATE_HOST_ENV_PREFIXES)
     }
 
 
@@ -525,10 +527,17 @@ def _decode_error(decoded: dict[str, object]) -> OarHostError:
     failure_kind: str | None = None
     if code in {"oar_session_not_found", "oar_resume_cwd_mismatch"}:
         failure_kind = "session_missing"
-    elif code in {"oar_unsupported_session_option", "oar_model_confirmation_failed", "invalid_request"}:
+    elif code in {
+        "oar_unsupported_session_option",
+        "oar_model_confirmation_failed",
+        "invalid_request",
+        "oar_unknown_runtime",
+        "oar_runtime_unavailable",
+        "oar_dsh_output_token_limit_unsupported",
+    }:
         failure_kind = "contract_rejected"
-    elif code in {"oar_runtime_unavailable", "oar_dsh_output_token_limit_unsupported"}:
-        failure_kind = "contract_rejected"
+    elif code == "transport_lost":
+        failure_kind = "transport_lost"
     return OarHostError(code, message, failure_kind=failure_kind)
 
 
@@ -846,7 +855,7 @@ class OarSessionClient:
                 except OSError:
                     _reap_exited_daemon_pid(existing.pid)
 
-            probe: NodeProbe = probe_oar_node(timeout=_rpc_timeout(STARTUP_READY_TIMEOUT_SECONDS, deadline))
+            probe: NodeProbe = probe_node(timeout=_rpc_timeout(STARTUP_READY_TIMEOUT_SECONDS, deadline))
             if deadline is not None:
                 _rpc_timeout(STARTUP_WAIT_SECONDS, deadline)
             if not probe.ready or not probe.executable:
@@ -1402,6 +1411,8 @@ class OarSessionClient:
         client_environment: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
         ensure_oar_execution_engine()
+        if client_environment is not None:
+            ensure_oar_execution_engine(client_environment)
         if not params.get("workbenchEnvironment") and not params.get("workbench_environment"):
             params = {**params, "clientEnvironment": _client_environment(client_environment)}
         return self.call("oar.open_session", params, timeout=timeout)
@@ -1833,7 +1844,7 @@ def default_oar_client() -> OarSessionClient:
 
 def collect_oar_runtime_readiness() -> dict[str, object]:
     """Non-throwing readiness summary for ``loopx doctor`` and diagnostics."""
-    probe = probe_oar_node()
+    probe = probe_node()
     pkg_path = oar_package_manifest_path()
     oar_version: str | None = None
     if pkg_path.is_file():
@@ -1849,7 +1860,7 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
         "engine_selected": True,
         "node_status": probe.status,
         "detected_node_version": probe.version,
-        "minimum_node_version": OAR_MIN_NODE_TEXT,
+        "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
         "process_containment": (

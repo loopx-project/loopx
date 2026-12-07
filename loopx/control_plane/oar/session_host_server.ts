@@ -319,19 +319,27 @@ async function handleMethod(
       if (!closeOnDisconnect) {
         return hub.sendPrompt(promptParams, streamSink);
       }
-      let disconnected = false;
+      if (socket.destroyed || socket.readableEnded) {
+        if (!hub.hasActiveTurn(promptParams.sessionKey)) {
+          detachWorkbenchSession(promptParams.sessionKey);
+          await hub.closeSession(promptParams.sessionKey).catch(() => {});
+        }
+        throw new EffectRuntimeRequestError("OAR stream client disconnected", "transport_lost");
+      }
+      let closePromise: Promise<unknown> | null = null;
       const onDisconnect = (): void => {
-        if (disconnected) return;
-        disconnected = true;
-        void hub.closeSession(promptParams.sessionKey).catch(() => {});
+        if (closePromise !== null) return;
+        detachWorkbenchSession(promptParams.sessionKey);
+        closePromise = hub.closeSession(promptParams.sessionKey).catch(() => {});
       };
       socket.once("end", onDisconnect).once("close", onDisconnect);
-      if (socket.destroyed || socket.readableEnded) onDisconnect();
-      else socket.resume();
       try {
         return await hub.sendPrompt(promptParams, streamSink);
       } finally {
         socket.off("end", onDisconnect).off("close", onDisconnect);
+        if (closePromise !== null) {
+          await closePromise;
+        }
       }
     }
     case "oar.deliver":
@@ -462,17 +470,21 @@ async function processLine(
         keepAlive: false,
       };
     }
+    keepAlive = req.keep_alive === true;
     const method = requireNonEmptyString(req.method, "method");
+    if (method === "oar.shutdown") {
+      keepAlive = false;
+    }
     const params = req.params && typeof req.params === "object" && !Array.isArray(req.params)
       ? (req.params as JsonObject)
       : ({} as JsonObject);
-    keepAlive = req.keep_alive === true && method !== "oar.shutdown";
     // Keep reading at saturation so an abort behind another prompt can run.
     // Excess work gets a correlated error without entering the hub.
     const limit = MAX_INFLIGHT_PER_SOCKET + (CONTROL_METHODS.has(method) ? RESERVED_CONTROL_SLOTS : 0);
-    // Each owner can release its own sessions even during a burst of closes.
-    // handleMethod synchronously detaches the key before awaiting disposal, so
-    // a given owned session can bypass this budget only once.
+    // Each owner can release its own sessions even during a burst of closes
+    // without consuming reserved control slots. handleMethod synchronously
+    // detaches the key before awaiting disposal, so a given owned session can
+    // bypass this budget only once.
     const sessionKey = params.session_key ?? params.sessionKey;
     const releasingOwnedSession = method === "oar.close_session" && typeof sessionKey === "string" &&
       workbenchSessionSockets.get(sessionKey) === socket;
@@ -491,11 +503,11 @@ async function processLine(
           }
         : undefined;
     let result: Record<string, unknown>;
-    budget.active += 1;
+    if (!releasingOwnedSession) budget.active += 1;
     try {
       result = await handleMethod(method, params, socket, keepAlive, streamSink);
     } finally {
-      budget.active -= 1;
+      if (!releasingOwnedSession) budget.active -= 1;
       streamEnded = true;
     }
     return {
@@ -557,53 +569,63 @@ const server = createServer((socket) => {
   resetIdleTimer(server);
   socket.setEncoding("utf8");
   let raw = "";
-  let receivedBytes = 0;
+  let rawBytes = 0;
   let inFlightCount = 0;
   let closedByPeer = false;
   let closingAfterDrain = false;
   const budget = { active: 0 };
 
-  const drainLines = (): void => {
-    while (!socket.destroyed && !shutdownRequested && !closingAfterDrain) {
-      const nl = raw.indexOf("\n");
-      if (nl < 0) break;
-      const line = raw.slice(0, nl);
-      raw = raw.slice(nl + 1);
-      receivedBytes = Buffer.byteLength(raw, "utf8");
-      inFlightCount += 1;
-      socket.setTimeout(0);
-      void dispatch(server, socket, line, budget, (keepAlive, frame) => {
-        if (!keepAlive || shutdownRequested) {
-          closingAfterDrain = true;
-          socket.removeAllListeners("data");
-          raw = "";
-          receivedBytes = 0;
-        }
-        inFlightCount -= 1;
-        if (inFlightCount === 0) {
-          activeSockets.delete(socket);
-        }
-        const shouldCloseNow = (closingAfterDrain || closedByPeer || shutdownRequested) && inFlightCount === 0;
-        if (frame !== null && !socket.destroyed && socket.writable) {
-          if (shouldCloseNow) {
-            try {
-              socket.end(frame);
-            } catch {
-              socket.destroy();
-            }
-          } else {
-            writeSocketFrame(socket, frame);
+  const dispatchLine = (line: string): void => {
+    inFlightCount += 1;
+    socket.setTimeout(0);
+    void dispatch(server, socket, line, budget, (keepAlive, frame) => {
+      if (!keepAlive || shutdownRequested) {
+        closingAfterDrain = true;
+        socket.removeAllListeners("data");
+        raw = "";
+        rawBytes = 0;
+      }
+      inFlightCount -= 1;
+      if (inFlightCount === 0) {
+        activeSockets.delete(socket);
+      }
+      const shouldCloseNow = (closingAfterDrain || closedByPeer || shutdownRequested) && inFlightCount === 0;
+      if (frame !== null && !socket.destroyed && socket.writable) {
+        if (shouldCloseNow) {
+          try {
+            socket.end(frame);
+          } catch {
+            socket.destroy();
           }
-        } else if (shouldCloseNow && !socket.destroyed) {
-          socket.end();
+        } else {
+          writeSocketFrame(socket, frame);
         }
-        if (closingAfterDrain || closedByPeer || shutdownRequested || socket.destroyed || !socket.writable) {
-          return;
-        }
-        if (inFlightCount === 0) {
-          socket.setTimeout(hasActiveWorkbenchOwnership(socket) ? 0 : idleMs);
-        }
-      });
+      } else if (shouldCloseNow && !socket.destroyed) {
+        socket.end();
+      }
+      if (closingAfterDrain || closedByPeer || shutdownRequested || socket.destroyed || !socket.writable) {
+        return;
+      }
+      if (inFlightCount === 0) {
+        socket.setTimeout(hasActiveWorkbenchOwnership(socket) ? 0 : idleMs);
+      }
+    });
+  };
+
+  const failTooLarge = (): void => {
+    closingAfterDrain = true;
+    raw = "";
+    rawBytes = 0;
+    socket.removeAllListeners("data");
+    const tooLarge = `${JSON.stringify({ ok: false, request_id: null, error: { code: "request_too_large", message: "request exceeded byte limit" } })}\n`;
+    if (inFlightCount === 0) {
+      try {
+        socket.end(tooLarge);
+      } catch {
+        socket.destroy();
+      }
+    } else {
+      writeSocketFrame(socket, tooLarge);
     }
   };
 
@@ -625,22 +647,32 @@ const server = createServer((socket) => {
   });
   socket.on("data", (chunk: string) => {
     if (closingAfterDrain || shutdownRequested) return;
-    receivedBytes += Buffer.byteLength(chunk, "utf8");
-    if (receivedBytes > MAX_REQUEST_BYTES) {
-      closingAfterDrain = true;
-      raw = "";
-      receivedBytes = 0;
-      socket.removeAllListeners("data");
-      const tooLarge = `${JSON.stringify({ ok: false, request_id: null, error: { code: "request_too_large", message: "request exceeded byte limit" } })}\n`;
-      if (inFlightCount === 0) {
-        socket.end(tooLarge);
-      } else {
-        writeSocketFrame(socket, tooLarge);
+    let offset = 0;
+    while (offset < chunk.length && !socket.destroyed && !shutdownRequested && !closingAfterDrain) {
+      const nl = chunk.indexOf("\n", offset);
+      if (nl < 0) {
+        const tail = offset === 0 ? chunk : chunk.slice(offset);
+        const tailBytes = Buffer.byteLength(tail, "utf8");
+        if (rawBytes + tailBytes > MAX_REQUEST_BYTES) {
+          failTooLarge();
+          return;
+        }
+        raw += tail;
+        rawBytes += tailBytes;
+        break;
       }
-      return;
+      const part = chunk.slice(offset, nl);
+      const partBytes = Buffer.byteLength(part, "utf8");
+      offset = nl + 1;
+      if (rawBytes + partBytes > MAX_REQUEST_BYTES) {
+        failTooLarge();
+        return;
+      }
+      const line = raw ? raw + part : part;
+      raw = "";
+      rawBytes = 0;
+      dispatchLine(line);
     }
-    raw += chunk;
-    if (chunk.includes("\n")) drainLines();
   });
 });
 

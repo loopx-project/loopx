@@ -535,7 +535,7 @@
   gap: 12px;
 }
 
-/* 2-segment segmented control: Chat | loop */
+/* 2- or 3-segment segmented control: Chat | loop [| Steward] */
 .sidebar-segment {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -543,6 +543,10 @@
   padding: 3px;
   border-radius: 9px;
   background: color-mix(in srgb, var(--active) 68%, transparent);
+}
+
+.sidebar-segment.sidebar-segment-3 {
+  grid-template-columns: repeat(3, 1fr);
 }
 
 .sidebar-seg-btn {
