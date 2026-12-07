@@ -1231,7 +1231,7 @@ def _process_lark_goal_topic_event(
         )
     if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
         promote_lark_event_inbox_co_addressed_item(
-            project=root, config_path=config_path, message_id=source_message_id,
+            project=root, config_path=config_path, message_id=source_message_id, observed_event=canonical,
         )
         _record_source_assignment(
             root, chat_id=chat_id, message_id=source_message_id,

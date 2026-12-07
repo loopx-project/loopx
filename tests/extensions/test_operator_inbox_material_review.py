@@ -764,3 +764,81 @@ def test_quota_material_drain_binds_the_exact_reviewable_page(tmp_path: Path) ->
     updated = project_routed_lark_event_inbox_urgency(**args)
     assert updated["material_review_count"] == urgency["material_review_count"]
     assert updated["material_review_page_ref"] != ref
+
+
+@pytest.mark.parametrize("disposition", ["no_follow_up", "todo_update"])
+def test_promoted_mention_stays_pending_if_material_settlement_races(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disposition: str,
+) -> None:
+    from contextlib import contextmanager
+    from loopx.extensions.lark import event_inbox
+
+    config = _config(tmp_path)
+    message = "om_shared_mention"
+    event_id = "evt_shared_mention"
+    captured = ingest_lark_event_inbox(
+        project=tmp_path, config_path=config, execute=True,
+        events=[{"schema_version": "lark_event_inbox_event_v0", "create_time": "2026-08-26T01:00:00Z",
+                 "event_id": event_id, "message_id": message,
+                 "content": "Please confirm.", "worker_co_addressed": True,
+                 "mentions": [{"name": "Context Bot"}]}],
+    )
+    assert captured["accepted_count"] == 1
+    original_lock = event_inbox.exclusive_file_lock
+    promotion_locks = []
+
+    @contextmanager
+    def promote_before_settlement(path, *, operation):
+        if operation == "settle_lark_event_inbox_material_review":
+            assert event_inbox.promote_lark_event_inbox_co_addressed_item(
+                project=tmp_path, config_path=config, message_id=message,
+                observed_event={"message_id": message, "mentions": [{"name": "Context Bot"}]},
+            )
+        else:
+            promotion_locks.append(path)
+        with original_lock(path, operation=operation):
+            yield
+
+    monkeypatch.setattr(event_inbox, "exclusive_file_lock", promote_before_settlement)
+    args = {"no_follow_up_reason": "Already recorded."} if disposition == "no_follow_up" else {
+        "effect_receipt": {"schema_version": EFFECT_RECEIPT_SCHEMA_VERSION, "event_id": event_id,
+                           "effect_id": "fixture-todo", "effect_kind": disposition, "status": "committed"}
+    }
+    with pytest.raises(ValueError, match="source changed|reply_due"):
+        settle_lark_event_inbox_material_review(
+            project=tmp_path, config_path=config, message_id=message, execute=True, **args,
+        )
+    inbox = tmp_path / ".loopx/inbox/lark/material-review"
+    assert promotion_locks == [inbox / ".state/settlement"]
+    assert not (inbox / "processed.json").exists()
+    assert not (inbox / "material-review/receipts.json").exists()
+    urgency = project_lark_event_inbox_urgency(project=tmp_path, config_path=config)
+    assert urgency["reply_due"] and urgency["pending_count"] == 1
+
+
+@pytest.mark.parametrize(("observed_id", "mention", "promoted"), [
+    ("om_other", "Context Bot", False),
+    ("om_context", "Other Bot", True),
+    ("om_context", None, True),
+])
+def test_promotion_cannot_borrow_another_messages_or_bots_mention(
+    tmp_path: Path, observed_id: str, mention: str | None, promoted: bool,
+) -> None:
+    from loopx.extensions.lark.event_inbox import promote_lark_event_inbox_co_addressed_item
+
+    config = _config(tmp_path)
+    args = {"project": tmp_path, "config_path": config}
+    message = "om_context"
+    recorded = ingest_lark_event_inbox(
+        **args, execute=True,
+        events=[{"schema_version": "lark_event_inbox_event_v0", "event_id": "evt_context",
+                 "message_id": message, "content": "@Context Bot", "worker_co_addressed": True,
+                 "mentions": [{"name": "Context Bot"}]}],
+    )
+    assert recorded["accepted_count"] == 1
+    observed = {"message_id": observed_id, "mentions": [{"name": mention}] if mention else []}
+    assert promote_lark_event_inbox_co_addressed_item(
+        **args, message_id=message, observed_event=observed,
+    ) is promoted
+    urgency = project_lark_event_inbox_urgency(**args)
+    assert urgency["material_review_count"] == 1 and not urgency["reply_due"]

@@ -864,7 +864,8 @@ def ingest_lark_event_inbox(
 
 
 def promote_lark_event_inbox_co_addressed_item(
-    *, project: str | Path, config_path: str | Path, message_id: str
+    *, project: str | Path, config_path: str | Path, message_id: str,
+    observed_event: Mapping[str, object] | None = None,
 ) -> bool:
     """Restore direct manager addressing when a deferred item recovers uncompleted."""
 
@@ -874,28 +875,37 @@ def promote_lark_event_inbox_co_addressed_item(
     if not config["enabled"]:
         return False
     path = Path(config["inbox_path"]) / f"{message_id}.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    if not path.is_file() or (observed_event is not None and observed_event.get("message_id") != message_id):
         return False
-    if not isinstance(payload, dict) or payload.get("worker_co_addressed") is not True:
-        return False
-    updated = dict(payload)
-    updated.pop("worker_co_addressed", None)
-    updated.pop("addressed_to_bot", None)
-    normalized = _event_from_payload(
-        updated,
-        bot_display_name=str(config["reply"].get("bot_display_name") or ""),
-        bot_app_id=str(config["reply"].get("bot_app_id") or ""),
-        bot_open_id=str(config["reply"].get("bot_open_id") or ""),
-        allow_text_addressing=config["capture_scope"] == "addressed_only",
-    )
-    if normalized is None:
-        return False
-    write_private_json_atomic(
-        path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
-    )
-    return True
+    with exclusive_file_lock(
+        path.parent / ".state" / "settlement", operation="promote_lark_event_inbox_co_addressed_item",
+    ):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict) or payload.get("worker_co_addressed") is not True:
+            return False
+        updated = dict(payload)
+        # Stored events keep mention counts only. Re-evaluate the provider's
+        # audience evidence from this delivery against the current bot.
+        if observed_event is not None and isinstance(observed_event.get("mentions"), list):
+            updated["mentions"] = observed_event["mentions"]
+        updated.pop("worker_co_addressed", None)
+        updated.pop("addressed_to_bot", None)
+        normalized = _event_from_payload(
+            updated,
+            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
+            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
+            allow_text_addressing=config["capture_scope"] == "addressed_only",
+        )
+        if normalized is None:
+            return False
+        write_private_json_atomic(
+            path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
+        )
+        return True
 
 
 def mark_lark_event_inbox_bot_loop_guarded(
@@ -1363,6 +1373,10 @@ def settle_lark_event_inbox_material_review(
         else nullcontext()
     )
     with lock:
+        # A concurrent delivery can promote material to reply_due while the
+        # effect is being checked. Commit only against the event we reviewed.
+        if execute and _event_from_file(inbox / f"{message}.json") != event:
+            raise ValueError("material review source changed; read a fresh quota decision")
         ledger_path, ledger = _material_review_ledger(inbox)
         receipts = dict(ledger["receipts"])
         existing_receipt = receipts.get(message)
