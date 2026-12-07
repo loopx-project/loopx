@@ -63,9 +63,13 @@ PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
 )
 
 HOST_RESULT_VISION_DELTA_GUIDANCE = (
-    "For a nonempty agent_vision_json, path_delta must contain outcome, "
+    "If the Goal path is unchanged and no Vision update is needed, use vision_unchanged_reason "
+    "and leave agent_vision_json empty. For a nonempty agent_vision_json, include a supported, "
+    "nonempty Vision field such as vision_patch.last_patch_summary. Put path_delta beside "
+    "vision_patch. path_delta must contain outcome, "
     "nonempty prior_assumption and observed_reality, and at least one nonempty item "
-    "in retained, changed or stopped."
+    "in retained, changed or stopped. When path_delta_mode is unchanged, "
+    "path_delta.outcome must be continue or no_change."
 )
 
 GOAL_ACCEPTANCE_READ_RULE = (
