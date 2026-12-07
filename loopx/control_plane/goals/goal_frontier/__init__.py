@@ -793,16 +793,13 @@ def _build_vision_acceptance_gap_obligation(
 ) -> Payload:
     acceptance_held = any(gap.get("kind") in GOAL_ACCEPTANCE_HOLD_TRIGGERS for gap in compact_acceptance_gaps)
     trigger_gaps = compact_acceptance_gaps[:3]
-    # Three independent holds may fill the detail slots. Preserve the
-    # canonical outcome owner's complete agent-set checkpoint as one more
-    # bounded trigger, so the same ACK can cover both sources without
-    # dropping a held Todo or acknowledging an unseen outcome revision.
-    outcome_gap = next(
-        (g for g in compact_acceptance_gaps if g.get("kind") == "goal_outcome_uncovered" and g.get("agent_id") == agent_id),
-        None,
-    )
-    if outcome_gap is not None and outcome_gap not in trigger_gaps:
-        trigger_gaps.append(outcome_gap)
+    # Preserve the exact outcome and delegation revisions when the bounded
+    # detail slots are already filled by other acceptance gaps.
+    for kind in ("goal_outcome_uncovered", "unlinked_incoming_delegation"):
+        checkpoint = next((gap for gap in compact_acceptance_gaps
+                           if gap.get("kind") == kind and gap.get("agent_id") == agent_id), None)
+        if checkpoint is not None and checkpoint not in trigger_gaps:
+            trigger_gaps.append(checkpoint)
     triggers: list[Payload] = [
         {
             "kind": gap.get("kind") or VISION_ACCEPTANCE_GAP_TRIGGER,
