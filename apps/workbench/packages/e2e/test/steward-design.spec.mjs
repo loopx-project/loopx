@@ -95,6 +95,24 @@ async function arrange(page, { empty = false, unavailable = false, historyRounds
     return json(route, Array.isArray(value) ? value.map(bind) : bind(value));
   });
   await page.route('**/api/steward/tasks/*/supervision/grant', (route) => { requests.push({ path: new URL(route.request().url()).pathname, method: route.request().method() }); return json(route, { error: 'Synthetic grant failure; authorization unchanged.' }, 503); });
+  await page.route('**/api/steward/tasks/*/review', (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const taskId = decodeURIComponent(pathname.split('/').at(-2) || '');
+    const body = JSON.parse(route.request().postData() || '{}');
+    requests.push({ path: pathname, method: route.request().method(), body });
+    if (body.verdict === 'accepted' || body.action === 'accept') {
+      data.surface.stewardReviewing = data.surface.stewardReviewing.filter((item) => item.taskId !== taskId);
+      data.surface.counts.stewardReviewing = data.surface.stewardReviewing.length;
+      return json(route, { id: `rev-accept-${taskId}`, taskId, verdict: 'accepted', summary: '验收通过' });
+    }
+    const target = data.surface.stewardReviewing.find((item) => item.taskId === taskId);
+    const summary = '已保留 Worker 自述（agent_reported）：缺少逐项独立验收证据，保持待核';
+    if (target) {
+      target.reviewStatus = 'pending_verification';
+      target.reviewSummary = summary;
+    }
+    return json(route, { id: `rev-pending-${taskId}`, taskId, verdict: 'pending_verification', summary });
+  });
   await page.route('**/api/steward/supervision/questions/*/answer', (route) => {
     requests.push({ path: new URL(route.request().url()).pathname, body: JSON.parse(route.request().postData()) });
     return json(route, { error: 'Synthetic answer failure; question remains unresolved.' }, 503);
@@ -198,6 +216,31 @@ test('populated steward keeps work reachable in one row, readers close in contex
               assert.equal(await tray.locator('.steward-tray-list > li').count(), tier === 'all' ? 45 : 15);
               assert.equal(await tray.locator(`[data-dock-tier-filter="${tier}"]`).getAttribute('aria-selected'), 'true');
             }
+            const ledgerBox = await tray.locator('.steward-tray-body').boundingBox();
+            await page.mouse.move(ledgerBox.x + ledgerBox.width / 2, ledgerBox.y + ledgerBox.height / 2);
+            await page.mouse.wheel(0, 180);
+            await page.waitForFunction(() => (document.querySelector('.steward-tray-body')?.scrollTop ?? 0) > 0);
+          }
+          if (key === 'reviewing') {
+            const revBody = tray.locator('.steward-tray-body');
+            const revBox = await revBody.boundingBox();
+            await page.mouse.move(revBox.x + revBox.width / 2, revBox.y + revBox.height / 2);
+            await page.mouse.wheel(0, 200);
+            await page.waitForFunction(() => (document.querySelector('.steward-tray-body')?.scrollTop ?? 0) > 0);
+            await revBody.evaluate((el) => { el.scrollTop = 0; });
+            const firstReviewBtn = tray.locator('[data-review-action="review"]').first();
+            const btnBox = await firstReviewBtn.boundingBox();
+            const topHitIsButton = await page.evaluate(({ x, y }) => {
+              const hit = document.elementsFromPoint(x, y)[0];
+              return Boolean(hit && hit.closest('[data-review-action="review"]'));
+            }, { x: btnBox.x + btnBox.width / 2, y: btnBox.y + btnBox.height / 2 });
+            assert.equal(topHitIsButton, true, 'review button center must not be occluded');
+            const countBefore = await tray.locator('.steward-tray-list > li').count();
+            await firstReviewBtn.click();
+            await tray.locator('[data-review-status="pending_verification"]').first().waitFor();
+            await tray.locator('[data-review-action="accept"]').first().click();
+            await page.waitForFunction((expected) => document.querySelectorAll('.steward-tray .steward-tray-list > li').length === expected, countBefore - 1);
+            assert.ok(requests.some((r) => r.path.endsWith('/review') && r.body.verdict === 'accepted'));
           }
           if (key === 'needs_you') {
             const question = tray.locator('[data-card-kind="free_text_question"]');

@@ -985,48 +985,11 @@ class CodexChatAgentSession:
             ):
                 raise session._runtime_error(f"Codex did not apply the requested conversation service tier (reported {session.service_tier}).")
             session.thread_id = _extract_id(thread_result, "thread", "threadId")
-            if permissions_profile:
-                active = thread_result.get("activePermissionProfile")
-                if not isinstance(active, dict) or active.get("id") != permissions_profile:
-                    raise session._runtime_error("Codex did not apply the project filesystem permissions.")
-                roots = thread_result.get("runtimeWorkspaceRoots")
-                if not isinstance(roots, list) or roots != [str(root)]:
-                    raise session._runtime_error("Codex did not apply the exact project workspace root.")
-            if owner_git_write:
-                applied = thread_result.get("sandbox")
-                applied_roots = applied.get("writableRoots") if isinstance(applied, dict) else None
-                if (not isinstance(applied, dict) or applied.get("type") != "workspaceWrite"
-                        or not isinstance(applied_roots, list)
-                        or any(path not in applied_roots for path in owner_git_write_roots)):
-                    raise session._runtime_error("Codex did not apply the project Git write roots.")
-            if not session.thread_id:
-                raise session._runtime_error(
-                    "Codex app-server did not return a thread id."
-                )
-            if resume_thread_id and session.thread_id != resume_thread_id:
-                raise session._runtime_error(
-                    "Codex app-server resumed an unexpected thread."
-                )
-            if thread_method == "thread/start":
-                native_thread = thread_result.get("thread")
-                if isinstance(native_thread, dict) and native_thread.get("id") == session.thread_id:
-                    rollout = native_thread.get("path")
-                    if isinstance(rollout, str) and rollout:
-                        session._first_rollout = Path(rollout)
-            if fork_thread_id:
-                native_thread = thread_result.get("thread")
-                sandbox_type = {
-                    "read-only": "readOnly",
-                    "workspace-write": "workspaceWrite",
-                    "danger-full-access": "dangerFullAccess",
-                }.get(selected_sandbox)
-                applied_sandbox = thread_result.get("sandbox")
-                if (session.thread_id == fork_thread_id or not isinstance(native_thread, dict)
-                        or native_thread.get("forkedFromId") != fork_thread_id
-                        or thread_result.get("cwd") != str(root) or thread_result.get("approvalPolicy") != "never"
-                        or sandbox_type is None or not isinstance(applied_sandbox, dict)
-                        or applied_sandbox.get("type") != sandbox_type):
-                    raise session._runtime_error("Codex did not verify the original thread and policy of its history fork.")
+            session._first_rollout = codex_context.verify_thread_open(
+                session, thread_result, method=thread_method, root=root, sandbox=selected_sandbox,
+                permissions_profile=permissions_profile, resume_thread_id=resume_thread_id,
+                fork_thread_id=fork_thread_id, write_roots=owner_git_write_roots if owner_git_write else None,
+            )
             if permissions_profile:
                 session._public_source_read_context = codex_context.public_source_read_context(host_config or {})
             if read_only_review and session._background_terminals(time.monotonic() + response_timeout_sec):
