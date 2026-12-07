@@ -76,7 +76,7 @@ repo, ref = sys.argv[1:]
 owner, name = repo.split("/", 1)
 owner, name, ref = (quote(part, safe="") for part in (owner, name, ref))
 print(f"https://api.github.com/repos/{owner}/{name}/commits/{ref}")
-' "$repo" "$ref"
+' "$repo" "$ref" </dev/null
 )"
     if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-max-time 45 \
     -H 'Accept: application/vnd.github+json' \
@@ -106,7 +106,7 @@ if gh:
         pass
 raise SystemExit("Commit lookup failed. Retry with LOOPX_REF=<verified full commit SHA>; "
                  "no runtime was installed and no alternate ref was selected.")
-' "$commit_api_url" "$tmp_dir/commit.json"
+' "$commit_api_url" "$tmp_dir/commit.json" </dev/null
     fi
     resolved_commit="$("$python_bin" -c '
 import json
@@ -119,7 +119,7 @@ sha = payload.get("sha")
 if not isinstance(sha, str) or re.fullmatch(r"[0-9a-fA-F]{40}", sha) is None:
     raise SystemExit("GitHub commit response did not include a full SHA")
 print(sha.lower())
-' "$tmp_dir/commit.json"
+' "$tmp_dir/commit.json" </dev/null
 )"
   fi
   export LOOPX_RESOLVED_SOURCE_GIT_COMMIT="$resolved_commit"
@@ -247,7 +247,7 @@ with Path(sys.argv[1]).open("rb") as handle:
     for chunk in iter(lambda: handle.read(1024 * 1024), b""):
         digest.update(chunk)
 print(digest.hexdigest())
-' "$archive_path"
+' "$archive_path" </dev/null
 )"
 export LOOPX_ARCHIVE_SHA256="$archive_sha256"
 # Validate the complete compressed archive before extracting any members.

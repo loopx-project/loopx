@@ -112,7 +112,7 @@ if sys.version_info < (3, 11):
     )
     raise SystemExit(2)
 print(sys.executable)
-'
+' </dev/null
 )"; then
     echo "Set LOOPX_PYTHON to a Python 3.11+ executable." >&2
     exit 2
@@ -191,7 +191,7 @@ with guard_path.open("a+", encoding="utf-8") as guard:
     env = dict(os.environ)
     env["LOOPX_INSTALL_GUARD_HELD"] = "1"
     os.execve(script, [script, *sys.argv[1:]], env)
-' "$@"
+' "$@" </dev/null
 }
 
 reserve_release_id() {
@@ -279,7 +279,7 @@ else:
     if payload.get("should_warn"):
         message = payload.get("warning_message") or "promotion-readiness evidence requires a canary readiness run before promotion."
         print(f"loopx install warning: {message}", file=sys.stderr)
-' || true
+' </dev/null || true
 }
 
 copy_platform="$(uname -s)"
@@ -328,7 +328,7 @@ def ignore(directory, names):
     ]
 
 shutil.copytree(sys.argv[1], sys.argv[2], symlinks=True, ignore=ignore)
-' "$src" "$dst"
+' "$src" "$dst" </dev/null
 }
 
 append_legacy_line() {
@@ -382,7 +382,7 @@ install_symlink() {
 import os
 
 os.replace(os.environ["LOOPX_LINK_TMP"], os.environ["LOOPX_LINK_TARGET"])
-'
+' </dev/null
 }
 
 install_workflow_skills() {
@@ -418,7 +418,7 @@ for skill_id, scope in (
     + [(skill_id, "repo_only") for skill_id in projection["repo_only_skill_ids"]]
 ):
     print(f"{skill_id}\t{scope}")
-' >"$skill_plan"
+' >"$skill_plan" </dev/null
   then
     rm -f "$skill_plan"
     echo "loopx installer error: cannot classify workflow skill sources under $skills_source" >&2
@@ -472,7 +472,7 @@ from pathlib import Path
 from loopx.workflow_skill_install import _install_one_skill
 
 _install_one_skill(Path(sys.argv[1]), Path(sys.argv[2]))
-' "$skill_source" "$skill_tmp"
+' "$skill_source" "$skill_tmp" </dev/null
     then
       rm -rf "$skill_tmp"
       return 1
@@ -554,7 +554,7 @@ if os.environ.get("LOOPX_SKILL_DEDUPE_OTHER_ROOT") != "0":
     )
     print("skill dedupe: {}".format(dedupe["reason"]), file=sys.stderr)
 print(status)
-'
+' </dev/null
     )"; then
       return 1
     fi
@@ -615,7 +615,7 @@ if os.environ.get("LOOPX_SKILL_ENTRY_HOST_SURFACE") and result["status"] in {
         file=sys.stderr,
     )
     raise SystemExit(1)
-'
+' </dev/null
 }
 
 read_source_git_commit() {
@@ -627,7 +627,7 @@ import sys
 from loopx.doctor_git import git_metadata_for_root
 
 print(git_metadata_for_root(Path(sys.argv[1]))["git_commit"] or "")
-' "$repo_root"
+' "$repo_root" </dev/null
 }
 
 verify_default_promotion() {
@@ -670,7 +670,7 @@ source = manifest.get("source") if isinstance(manifest.get("source"), dict) else
 if expected_commit and source.get("git_commit") != expected_commit:
     print("loopx installer error: release manifest does not match the intended source commit", file=sys.stderr)
     raise SystemExit(1)
-'
+' </dev/null
 }
 
 validate_release_candidate() {
@@ -726,7 +726,7 @@ if payload.get("mode") != "deep" or not payload.get("ok") or missing or failed:
         file=sys.stderr,
     )
     raise SystemExit(1)
-'
+' </dev/null
 }
 
 resolve_default_promotion() {
@@ -821,7 +821,7 @@ if [[ -L "$bin_dir/loopx" ]]; then
 from pathlib import Path
 import sys
 print(Path(sys.argv[1]).resolve().parents[1])
-' "$bin_dir/loopx"
+' "$bin_dir/loopx" </dev/null
 )"
   previous_chat_assets="$previous_release/loopx/web/chat"
   if [[ -f "$previous_chat_assets/index.html" ]]; then
@@ -985,7 +985,7 @@ target = Path(os.environ["MAN_TARGET"])
 target.parent.mkdir(parents=True, exist_ok=True)
 with source.open("rb") as raw, gzip.open(target, "wb", compresslevel=9) as zipped:
     shutil.copyfileobj(raw, zipped)
-'
+' </dev/null
   chmod 0644 "$man_target"
   man_line="- manpage: $man_target"
 fi
@@ -1034,7 +1034,7 @@ if summary.get("claude_skill_dir"):
 if not parts:
     parts.append("no supported surfaces selected")
 print("- slash commands: {} ({})".format("; ".join(parts), count_text))
-'
+' </dev/null
 )"
   else
     slash_line="- slash commands: install attempted; run manually: loopx slash-commands --install"
@@ -1120,7 +1120,7 @@ print(
         d.get("app_path"), state, d.get("default_surface", "workbench")
     )
 )
-'
+' </dev/null
 )"
     else
       desktop_app_line="- desktop app: install attempted; run manually: python3 \"$desktop_installer\" \"$desktop_src\""
