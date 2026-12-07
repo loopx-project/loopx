@@ -153,10 +153,14 @@ def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, 
     payload.pop("common_runtime_root", None)
     registry.write_text(json.dumps(payload))
 
-    def unavailable_machine_default():
-        raise ValueError("Conflicting machine runtime roots")
-
-    monkeypatch.setattr(paths, "select_default_runtime_root", unavailable_machine_default)
+    default_registries = tuple(paths.global_registry_path(root) for root in (
+        paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT,
+    ))
+    for default in default_registries:
+        assert default.is_relative_to(Path.home())
+        default.parent.mkdir(parents=True, exist_ok=True)
+        default.write_text('{"goals": []}\n', encoding="utf-8")
+    assert paths.default_runtime_route()["status"] == "conflict"
     mode_args = (
         ("--scheduler-observation",) if mode == "observation" else
         ("--context-delivery", "off", "--turn-instance-id", "explicit-runtime-wake")
@@ -168,3 +172,4 @@ def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, 
     )
     assert status == 0 and decision["should_run"], decision
     assert decision["selected_todo"]["todo_id"] == TODO_ID
+    assert all(default.read_text(encoding="utf-8") == '{"goals": []}\n' for default in default_registries)
