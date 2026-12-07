@@ -1223,13 +1223,15 @@ def probe_pending_inbox_attention(
                 digest = row.get("request_digest") or ""
                 signals.append(f"in:{row['request_id']}:{rev}:{digest}")
 
-    for ret in inbox.get("peer_returns", {}).get("items", []):
+    peer_returns = inbox.get("peer_returns", {})
+    for ret in peer_returns.get("items", []):
         if isinstance(ret, dict) and isinstance(ret.get("request_id"), str):
             signals.append(
                 f"ret:{ret['request_id']}:{ret.get('result_key', 'conclusion')}:{ret.get('request_revision', 1)}"
             )
 
-    for child in inbox.get("native_child_results", {}).get("items", []):
+    native_results = inbox.get("native_child_results", {})
+    for child in native_results.get("items", []):
         if isinstance(child, dict) and isinstance(child.get("turn_instance_id"), str):
             signals.append(f"child:{child['turn_instance_id']}")
 
@@ -1238,7 +1240,15 @@ def probe_pending_inbox_attention(
             signals.append(f"op:{op['operation_id']}")
 
     if not signals:
-        return PendingInboxAttentionProbe(status="empty", digest=None)
+        complete = (
+            isinstance(agenda, dict)
+            and agenda.get("scan_complete") is True
+            and not inbox.get("unavailable_count")
+            and not peer_returns.get("unavailable_count")
+            and native_results.get("scan_complete") is not False
+            and not native_results.get("unavailable_count")
+        )
+        return PendingInboxAttentionProbe(status="empty" if complete else "unavailable")
     digest_hex = hashlib.sha256(
         json.dumps(sorted(set(signals)), separators=(",", ":")).encode("utf-8")
     ).hexdigest()
