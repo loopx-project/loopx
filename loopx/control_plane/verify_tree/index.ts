@@ -10,8 +10,10 @@ export type {
   ExternalPackBinding,
   ExternalPackBindingResult,
   ExternalPackBindingStatus,
+  ExternalPackFrontierHealth,
   ExternalPullRequestSummary,
   ExternalVerifyTreeTier,
+  IncidentVerifyTreeObligation,
   JourneyNode,
   LeafBindingLifecycle,
   LeafRunnerKind,
@@ -23,8 +25,19 @@ export type {
   SubsystemBranchNode,
   SystemInvariantNode,
   VerifierLeafBinding,
+  VerifyTreeAuthorityMode,
+  VerifyTreeFrontierItem,
+  VerifyTreeFrontierSnapshot,
+  VerifyTreeGuidanceTrigger,
   VerifyTreeMaturity,
   VerifyVerdict,
+} from "./types.ts";
+
+export {
+  INCIDENT_VERIFY_TREE_OBLIGATION_SCHEMA_VERSION,
+  VERIFY_TREE_AUTHORITY_MODES,
+  VERIFY_TREE_FRONTIER_SCHEMA_VERSION,
+  VERIFY_TREE_GUIDANCE_TRIGGERS,
 } from "./types.ts";
 
 export {
@@ -36,3 +49,12 @@ export {
   evaluateVerifyTreeDrift,
   type EvaluateVerifyTreeDriftOptions,
 } from "./drift_guard.ts";
+
+export {
+  DEFAULT_FRONTIER_MAX_ITEMS,
+  MAX_FRONTIER_ITEMS,
+  projectVerifyTreeFrontier,
+  projectVerifyTreeFrontierFromRuntime,
+  type ProjectVerifyTreeFrontierOptions,
+  type VerifyTreeIncidentContext,
+} from "./frontier.ts";

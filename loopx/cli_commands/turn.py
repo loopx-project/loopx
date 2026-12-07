@@ -394,10 +394,20 @@ def _handle_turn_command_scoped(
             from ..capabilities.decision_context.turn_start_hook import (
                 extend_turn_start_dispatch as extend_decision_context,
             )
+            from ..capabilities.machine_configuration.verify_tree_packs import (
+                extend_turn_start_dispatch as extend_verify_tree_packs,
+            )
             from ..capabilities.semantic_preference.agent_preferences import extend_turn_start_dispatch as extend_preferences
             turn_start_hook_dispatch = extend_preferences(turn_start_hook_dispatch, runtime_root=runtime_root,
                 registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id)
             turn_start_hook_dispatch = extend_decision_context(
+                turn_start_hook_dispatch,
+                runtime_root=runtime_root,
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+            )
+            turn_start_hook_dispatch = extend_verify_tree_packs(
                 turn_start_hook_dispatch,
                 runtime_root=runtime_root,
                 registry_path=registry_path,

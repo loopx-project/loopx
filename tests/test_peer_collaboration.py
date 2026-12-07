@@ -38,6 +38,41 @@ from loopx.capabilities.manager_context.tracking import query
 from loopx.chat_store import ChatSessionStore
 
 
+@pytest.mark.parametrize("raw_path", [
+    r"\\?\D:\Peer inbox #1%\messages.sqlite3",
+    r"\\?\UNC\server\share\Peer inbox #1%\messages.sqlite3",
+    r"\\server\share\Peer inbox #1%\messages.sqlite3",
+])
+def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch, tmp_path):
+    import sqlite3
+    from pathlib import PureWindowsPath
+    from types import SimpleNamespace
+    from urllib.parse import unquote_to_bytes, urlsplit
+
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    path = PureWindowsPath(raw_path)
+    database = tmp_path / peer_mailbox.DATABASE
+    native_database = SimpleNamespace(absolute=lambda: path, parents=database.parents)
+    connect = sqlite3.connect
+    addresses = []
+
+    def open_local(address, *, uri):
+        assert uri
+        addresses.append(address)
+        return connect(":memory:")
+
+    monkeypatch.setattr(peer_mailbox.sqlite3, "connect", open_local)
+    with peer_mailbox._connection(native_database, write=True):
+        pass
+
+    address, = addresses
+    uri = urlsplit(address)
+    assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
+    assert unquote_to_bytes(uri.path) == os.fsencode(path)
+    assert (tmp_path / peer_mailbox.PROVISIONED).is_file()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Verbatim path literals are synthetic POSIX filenames")
 @pytest.mark.parametrize("raw_path", [
     r"\\?\D:\Peer inbox #1%\messages.sqlite3",
@@ -1617,6 +1652,9 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert not (owner / DATABASE).exists()
     assert json.loads(route_projection.read_text())["source_agent_id"] == "builder"
     assert (original / PROVISIONED).is_file() and not (owner / PROVISIONED).exists()
+    replayed = request(root, registry, "delivery", "builder", "reviewer", "inspect", brief)
+    assert replayed["replayed"] and replayed["request_id"] == rid
+    assert not (owner / DATABASE).exists()
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)

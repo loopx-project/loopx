@@ -1,11 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { LoopCycleIcon } from './LoopCycleIcon';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { mentionAt } from '../mentions';
-import { IconSend, IconStop } from './icons';
+import { IconClose, IconSend, IconStop } from './icons';
 import {
   groupStewardMessages,
   partitionStewardSurfaceCards,
@@ -109,6 +109,8 @@ export function StewardConversation({
   const [mentionFailed, setMentionFailed] = useState(false);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const mentionId = useId();
+  const mentionListRef = useRef<HTMLDivElement>(null);
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
   const [surface, setSurface] = useState<StewardSurfaceSnapshot | null>(null);
   const [sessionOpening, setSessionOpening] = useState(false);
@@ -152,6 +154,8 @@ export function StewardConversation({
   const sendAbort = useRef<AbortController | null>(null);
   const streamAbort = useRef<AbortController | null>(null);
   const scrollAnchor = useRef<HTMLDivElement | null>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
+  const composerSlotRef = useRef<HTMLDivElement>(null);
 
   turnRef.current = turn;
   /** Sets the live turn and its ref together, so code that runs before the next render sees it. */
@@ -218,9 +222,34 @@ export function StewardConversation({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, coreDown, deferSessionOpen]);
 
+  const composerUnavailable = coreDown || Boolean(error && !sessionId);
+  const measureComposerClearance = () => {
+    if (typeof document === 'undefined' || !messagesRef.current || !composerSlotRef.current) return;
+    const top = composerSlotRef.current.getBoundingClientRect().top;
+    // Keep readable content above the entire 40px fade, with an 8px gap.
+    const clearance = messagesRef.current.getBoundingClientRect().bottom - top + 48;
+    messagesRef.current.style.setProperty('--steward-composer-clearance', `${Math.max(0, clearance)}px`);
+  };
   useEffect(() => {
+    measureComposerClearance();
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [messages?.length, turn?.steps.length, turn?.answer]);
+  }, [messages?.length, turn?.steps.length, turn?.answer, composerUnavailable]);
+  useEffect(() => {
+    if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
+    const observer = new ResizeObserver(() => {
+      const messages = messagesRef.current;
+      if (!messages) return;
+      const clearance = parseFloat(messages.style.getPropertyValue('--steward-composer-clearance')) || 0;
+      const atEnd = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 4;
+      const answerBottom = scrollAnchor.current?.getBoundingClientRect().bottom;
+      const followingAnswer = answerBottom !== undefined && Math.abs(answerBottom - (messages.getBoundingClientRect().bottom - clearance)) <= 4;
+      measureComposerClearance();
+      if (atEnd) messages.scrollTop = messages.scrollHeight;
+      else if (followingAnswer) scrollAnchor.current?.scrollIntoView({ block: 'end' });
+    });
+    observer.observe(composerSlotRef.current, { box: 'border-box' });
+    return () => observer.disconnect();
+  }, [composerUnavailable]);
 
   useEffect(() => () => {
     attemptRef.current++;
@@ -231,6 +260,16 @@ export function StewardConversation({
   const canLookupSessions = Boolean(api && ledgerCapture !== false);
   const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
   const activeMentionQuery = mentionRange ? mentionRange.query : pickerQuery;
+  const activeMentionId = mentionActive && mentionHits[mentionIndex] ? `${mentionId}-${mentionIndex}` : undefined;
+  const closeMention = () => {
+    setMentionRange(null);
+    setPickerOpen(false);
+    textareaRef.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    mentionListRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [mentionIndex, mentionHits, mentionActive]);
 
   useEffect(() => {
     if (!canLookupSessions) {
@@ -249,6 +288,7 @@ export function StewardConversation({
     }
     const controller = new AbortController();
     setMentionLoading(true);
+    setMentionHits([]);
     api
       .stewardFindSessions(activeMentionQuery, { limit: 8 }, controller.signal)
       .then(res => {
@@ -540,7 +580,7 @@ export function StewardConversation({
   return <div className="steward-chat">
     {empty ? <div className="steward-greeting">
       <span className="steward-greeting-mark" aria-hidden="true">
-        <LoopCycleIcon state="running" size={44} />
+        <LoopCycleIcon state="idle" size={44} />
       </span>
       <h2>{t('loopx.stewardHelloTitle')}</h2>
       <div className="steward-greeting-asks" aria-label={t('loopx.stewardAskLabel')}>
@@ -549,7 +589,7 @@ export function StewardConversation({
         ))}
       </div>
     </div> : null}
-    <div className="steward-messages" hidden={empty}>
+    <div className="steward-messages" ref={messagesRef} hidden={empty}>
       {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
         : groupedMessages.map(entry => entry.kind === 'background_fold'
           ? (
@@ -597,6 +637,8 @@ export function StewardConversation({
         </div> : null}
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
+      {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
+      <div ref={scrollAnchor} />
       <StewardInlineCards
         cards={streamCards}
         api={api}
@@ -605,11 +647,9 @@ export function StewardConversation({
         onOpenGoal={onOpenGoal}
         onOpenThread={onOpenThread}
       />
-      {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
-      <div ref={scrollAnchor} />
     </div>
     {/* Floating composer shell with separated Needs-you / In-progress / Steward-reviewing / Concerns / Ledger pills. */}
-    <div className="steward-composer-slot">
+    <div className="steward-composer-slot" ref={composerSlotRef}>
       <div className="steward-composer-inner">
         <StewardStatusDock
           waitingGoals={waitingGoals}
@@ -628,7 +668,7 @@ export function StewardConversation({
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
           <div className="composer-anchor" ref={composerAnchorRef}>
             {mentionActive ? (
-              <div className="pop-panel steward-mention-popover" role="listbox" aria-label={t('loopx.stewardMentionTitle')}>
+              <div className="pop-panel steward-mention-popover" role="region" aria-label={t('loopx.stewardMentionTitle')}>
                 <div className="steward-mention-head">
                   <span className="steward-mention-caption">{t('loopx.stewardMentionTitle')}</span>
                   {pickerOpen && !mentionRange ? (
@@ -638,13 +678,17 @@ export function StewardConversation({
                       value={pickerQuery}
                       placeholder={t('loopx.stewardMentionPlaceholder')}
                       aria-label={t('loopx.stewardMentionTitle')}
+                      role="combobox"
+                      aria-expanded={mentionActive}
+                      aria-controls={mentionId}
+                      aria-activedescendant={activeMentionId}
+                      aria-autocomplete="list"
                       autoFocus
                       onChange={ev => setPickerQuery(ev.target.value)}
                       onKeyDown={ev => {
                         if (ev.key === 'Escape') {
                           ev.preventDefault();
-                          setPickerOpen(false);
-                          textareaRef.current?.focus();
+                          closeMention();
                         } else if (ev.key === 'ArrowDown' && mentionHits.length > 0) {
                           ev.preventDefault();
                           setMentionIndex(idx => (idx + 1) % mentionHits.length);
@@ -658,8 +702,9 @@ export function StewardConversation({
                       }}
                     />
                   ) : null}
+                  <button type="button" className="main-dock-close" aria-label={t('mainConv.dock.close')} onClick={closeMention}><IconClose size={16} /></button>
                 </div>
-                <div className="steward-mention-list">
+                <div className="steward-mention-list" ref={mentionListRef} id={mentionId} role="listbox" aria-label={t('loopx.stewardMentionTitle')}>
                   {!mentionLoading && mentionIncomplete && mentionHits.length > 0 ? (
                     <p className="steward-mention-notice" role="status">
                       {t('loopx.stewardMentionIncompleteNotice')}
@@ -669,11 +714,12 @@ export function StewardConversation({
                     mentionHits.map((hit, idx) => (
                       <button
                         key={hit.id}
+                        id={`${mentionId}-${idx}`}
                         type="button"
                         role="option"
                         aria-selected={idx === mentionIndex}
                         className={`steward-mention-row${idx === mentionIndex ? ' active' : ''}`}
-                        onMouseEnter={() => setMentionIndex(idx)}
+                        onMouseMove={event => { if (event.movementX || event.movementY) setMentionIndex(idx); }}
                         onClick={() => selectMentionHit(hit)}
                       >
                         <span className="steward-mention-row-top">
@@ -716,6 +762,8 @@ export function StewardConversation({
                 placeholder={t('loopx.stewardAskInput')}
                 disabled={busy || messages === null}
                 aria-label={t('composer.message')}
+                aria-controls={mentionActive ? mentionId : undefined}
+                aria-activedescendant={activeMentionId}
                 onChange={event => {
                   const nextValue = event.target.value;
                   unconfirmedPost.current = null;
@@ -732,8 +780,7 @@ export function StewardConversation({
                   if (mentionActive) {
                     if (event.key === 'Escape') {
                       event.preventDefault();
-                      setMentionRange(null);
-                      setPickerOpen(false);
+                      closeMention();
                       return;
                     }
                     if (event.key === 'ArrowDown' && mentionHits.length > 0) {
@@ -746,9 +793,9 @@ export function StewardConversation({
                       setMentionIndex(idx => (idx - 1 + mentionHits.length) % mentionHits.length);
                       return;
                     }
-                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && mentionHits[mentionIndex]) {
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                       event.preventDefault();
-                      selectMentionHit(mentionHits[mentionIndex]);
+                      if (mentionHits[mentionIndex]) selectMentionHit(mentionHits[mentionIndex]);
                       return;
                     }
                   }
@@ -759,7 +806,7 @@ export function StewardConversation({
                 {canLookupSessions ? (
                   <button
                     type="button"
-                    className="steward-mention-btn"
+                    className="steward-mention-btn tool-btn"
                     disabled={busy || messages === null}
                     aria-expanded={mentionActive}
                     aria-label={t('loopx.stewardMentionTitle')}
