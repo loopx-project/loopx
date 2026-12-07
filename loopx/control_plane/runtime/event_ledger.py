@@ -65,6 +65,9 @@ def event_ledger_event_class(
         return "decision"
     if classification in evidence_classifications:
         return "evidence"
+    monitor_event = run.get("monitor_event")
+    if isinstance(monitor_event, dict) and monitor_event.get("event_type") == "quota_monitor_poll":
+        return "evidence"
     if run_has_external_evidence_watch_signal(run):
         return "evidence"
     if any(hint in classification for hint in evidence_hints):
