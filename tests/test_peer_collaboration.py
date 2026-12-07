@@ -2308,8 +2308,11 @@ def test_cold_sqlite_copy_reindexes_the_archived_decision_without_a_file(scenari
         ).fetchone() == (1, archived)
 
 
-@pytest.mark.parametrize("invalid_text", ["", "x" * 20_001], ids=["blank", "over-limit"])
-def test_cold_reverse_export_rejects_unreadable_result_body(scenario, invalid_text):
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
+@pytest.mark.parametrize("field, invalid_value", [
+    ("text", ""), ("text", "x" * 20_001), ("previous_result_key", "conclusion-00000099"),
+], ids=["blank", "over-limit", "missing-predecessor"])
+def test_cold_conversion_rejects_unreadable_results(scenario, field, invalid_value, backend):
     import sqlite3
     from contextlib import closing
 
@@ -2322,23 +2325,30 @@ def test_cold_reverse_export_rejects_unreadable_result_body(scenario, invalid_te
     rid = request(root, registry, "delivery", "builder", "reviewer", "export-result-body", brief)["request_id"]
     acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review the artifact")
     return_result(root, "delivery", "reviewer", rid, "The finding is ready", registry=registry)
+    updated = return_result(root, "delivery", "reviewer", rid, "The revised finding is ready", registry=registry,
+                            update_id="revised-finding")
+    key = updated["result_key"]
     owner = _root(root)
     exported_root = root / "valid-export"
     exported = _root(exported_root)
     exported.parent.mkdir(parents=True)
-    assert convert(owner, exported, "file") == (1, 1)
-    [result] = returns(exported_root, "delivery", "builder")["items"]
-    assert (result["request_id"], result["text"]) == (rid, "The finding is ready")
+    assert convert(owner, exported, backend) == ((1, 2) if backend == "file" else (0, 0))
+    assert [(row["request_id"], row["text"]) for row in returns(exported_root, "delivery", "builder")["items"]] == [
+        (rid, "The finding is ready"), (rid, "The revised finding is ready"),
+    ]
 
     database = owner / DATABASE
     with closing(sqlite3.connect(database)) as db, db:
-        db.execute("UPDATE results SET body=json_set(body, '$.text', ?) WHERE request_id=?", (invalid_text, rid))
+        db.execute("UPDATE results SET body=json_set(body, ?, ?) WHERE request_id=? AND result_key=?",
+                   ("$." + field, invalid_value, rid, key))
+        assert db.execute("SELECT consumed, delivery FROM results WHERE request_id=? AND result_key=?",
+                          (rid, key)).fetchone() == (None, None)
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert not db.execute("PRAGMA foreign_key_check").fetchone()
     before = database.read_bytes()
     rejected = root / "rejected-result-export"
     with pytest.raises(ValueError, match="unverified peer result in source snapshot"):
-        convert(owner, rejected, "file")
+        convert(owner, rejected, backend)
     assert not rejected.exists()
     assert database.read_bytes() == before
 

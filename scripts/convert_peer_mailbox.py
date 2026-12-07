@@ -86,31 +86,35 @@ def _effective_consumption(path: Path, stored: dict | None) -> dict | None:
     return retained
 
 
-def _validate_sqlite_result_receipts(owner: Path, db: sqlite3.Connection) -> None:
+@effect_runtime_request_scope()
+def _validate_sqlite_results(owner: Path, db: sqlite3.Connection) -> None:
     delivery_column = "result.delivery" if db.execute("PRAGMA user_version").fetchone()[0] >= 3 else "NULL"
-    for rid, key, consumed, delivery, request_body in db.execute(f"""
-        SELECT result.request_id, result.result_key, result.consumed, {delivery_column}, request.body
+    for rid, key, result_body, consumed, delivery, request_body, receiver_override in db.execute(f"""
+        SELECT result.request_id, result.result_key, result.body, result.consumed, {delivery_column},
+               request.body, request.receiver_override
         FROM results AS result JOIN requests AS request USING (request_id)
     """):
         if not isinstance(rid, str) or not BARE_SHA256_PATTERN.fullmatch(rid):
             raise ValueError("invalid mailbox address")
         key = peer_mailbox._validated_result_key(key)
         replies = owner / "replies" / rid
+        request = peer_mailbox._decode(request_body)
+        if request.get("request_id") != rid:
+            raise ValueError("peer request identity conflict")
+        entry = request if receiver_override is None else peer_mailbox._decode(receiver_override)
+        _require_entry_identity(entry, request)
+        result = peer_mailbox._decode(result_body)
+        _validate_peer_result(result, request, entry, replies / (key + ".json"))
+
         # Restoring an older database can leave the only terminal receipt in File.
         terminal = _effective_consumption(replies / (key + ".consumed.json"),
                                           peer_mailbox._decode(consumed) if consumed is not None else None)
         delivery_path = replies / (key + ".delivery.json")
         receipt = (peer_mailbox._decode(delivery) if delivery is not None else
                    _record(delivery_path) if delivery_path.exists() else None)
-        if terminal is None and receipt is None:
-            continue
-        request = peer_mailbox._decode(request_body)
-        if request.get("request_id") != rid:
-            raise ValueError("peer request identity conflict")
         if receipt is not None:
             if delivery is None:
-                result_body, = db.execute(peer_mailbox._QUERIES["result"], (rid, key)).fetchone()
-                _validate_file_delivery(receipt, request, key, result=peer_mailbox._decode(result_body))
+                _validate_file_delivery(receipt, request, key, result=result)
             else:
                 _validate_sqlite_delivery(receipt, request, key)
         if terminal is not None:
@@ -139,16 +143,20 @@ def _require_entry_identity(entry: dict, request: dict) -> None:
         raise ValueError("peer receiver entry identity conflict")
 
 
-def _require_result_identity(value: dict, request: dict, key: str) -> None:
-    if (value.get("phase") != "conclusion" or value.get("result_key", "conclusion") != key or any(
+def _validate_peer_result(value: dict, request: dict, entry: dict, path: Path) -> None:
+    from loopx.control_plane.collaboration.inbox import result_identity_matches
+
+    if (value.get("phase") != "conclusion" or value.get("result_key", "conclusion") != path.stem or any(
             value.get(field) != request.get(field)
             for field in ("request_id", "source_id", "agent_id", "goal_id", "goal_ref")
     )):
         raise ValueError("peer result identity conflict")
+    if not result_identity_matches(value, entry, path):
+        raise ValueError("unverified peer result in source snapshot")
 
 
 def _import(owner: Path) -> tuple[int, int]:
-    from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
+    from loopx.control_plane.collaboration.inbox import result_paths
 
     peer_mailbox._database(owner)  # Reject an incomplete snapshot before importing File records.
     count = results = 0
@@ -178,9 +186,7 @@ def _import(owner: Path) -> tuple[int, int]:
                 if result_path.stem.startswith("decision"):
                     continue
                 value = _record(result_path)
-                _require_result_identity(value, row, result_path.stem)
-                if not result_identity_matches(value, entry, result_path):
-                    raise ValueError("unverified peer result in source snapshot")
+                _validate_peer_result(value, row, entry, result_path)
                 publications.append((result_path, value))
             if db is None:
                 database = peer_mailbox._database(owner, create=True)
@@ -321,8 +327,6 @@ def _export_delivery(path: Path, request: dict, key: str, consumed: dict | None,
 
 @effect_runtime_request_scope()
 def _export(owner: Path) -> tuple[int, int]:
-    from loopx.control_plane.collaboration.inbox import result_identity_matches
-
     database = peer_mailbox._database(owner)
     if database is None:
         return 0, 0
@@ -348,9 +352,7 @@ def _export(owner: Path) -> tuple[int, int]:
                 value = peer_mailbox.result(result_path)
                 if value is None:
                     raise ValueError("SQLite peer result is unavailable")
-                _require_result_identity(value, row, result_key)
-                if not result_identity_matches(value, entry, result_path):
-                    raise ValueError("unverified peer result in source snapshot")
+                _validate_peer_result(value, row, entry, result_path)
                 _store(result_path, value)
                 consumed = result_path.with_name(result_key + ".consumed.json")
                 receipt = _effective_consumption(consumed, peer_mailbox.consumption(consumed))
@@ -434,7 +436,7 @@ def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
             if database is not None:
                 with peer_mailbox._connection(database) as db:
                     _validate_result_routes(db)
-                    _validate_sqlite_result_receipts(stage, db)
+                    _validate_sqlite_results(stage, db)
                 peer_mailbox.prepare_agenda_history(stage)
                 _index_receiver_history(stage, database)
                 with peer_mailbox._connection(database) as db:

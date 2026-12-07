@@ -189,7 +189,7 @@ An offline macOS rehearsal of the composed local mailbox converted 10,140 synthe
 
 Both directions verify that each SQLite result's indexed sender, recipient and operation match the original request. Those columns determine who can discover the result before any message body is opened. A routing mismatch blocks publication of the staged directory and preserves the input snapshot.
 
-Reverse export uses ordinary Inbox checks to validate SQLite-only receiver decisions and each result's body and history. An invalid identity, decision, or result body blocks publication and preserves the source snapshot, including when SQLite's structural checks pass.
+SQLite cold copy and File export use ordinary Inbox checks to validate result identity, body and history, including results that have no delivery or consumption receipt. File export also validates SQLite-only receiver decisions. A validation failure blocks publication and preserves the source snapshot even when SQLite's structural checks pass.
 
 SQLite cold copy and File export verify each SQLite delivery receipt's request, result and Goal identity, along with any recorded Turn and read token. This check also covers results awaiting consumption. When the snapshot records both Turn identities for a result, both paths check that delivery and terminal consumption refer to the same Turn. An older SQLite backup may lack a consumption receipt retained in File. Both paths validate that receipt against the original requester and result, and replay after a valid copy can reuse the original read token. A conflict blocks publication of the destination and preserves the input snapshot for recovery.
 
