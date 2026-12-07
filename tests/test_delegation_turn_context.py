@@ -112,9 +112,19 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
         "host_surface": "codex-app", "thread_id": session, "agent_id": AGENT_ID,
     }]
     registry.write_text(json.dumps(configured))
+    repository_bound = location == "root"
+    origin = "https://github.com/example/inbox-fixture.git"
+    if repository_bound:
+        state = project / configured["goals"][0]["state_file"]
+        state.write_text(state.read_text().replace(
+            "action_kind=validate -->",
+            "action_kind=validate task_domain=code task_repository=git:github.com/example/inbox-fixture -->",
+        ))
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
 
     subprocess.run(["git", "init", "-q", str(project)], check=True)
+    if repository_bound:
+        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", origin], check=True)
     subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture",
         "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-qm", "Fixture"], check=True)
     workspace = tmp_path / "work"
@@ -215,6 +225,8 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
     assert opening["/interaction_contract/agent_channel/delivery_allowed"] is True
     if "remaining_read_command" in decision:
         read_capture(decision["remaining_read_command"])
+    journal = json.loads((Path(context) / "session.json").read_text())
+    assert "inbox_workspace" not in journal["recovery"]
 
     # Simulate the native transport's platform in the real CLI subprocess.
     # The File and SQLite backends retain their actual host environment.
@@ -267,6 +279,9 @@ raise SystemExit(main())
         return next(row for row in inbox_items(*extra, cwd=cwd) if row["request_id"] == request_id)
 
     assert "acknowledge_command" not in inbox(cwd=project)
+    child = workspace / "subdirectory"
+    child.mkdir()
+    assert "acknowledge_command" not in inbox(cwd=child)
     assert "acknowledge_command" not in inbox("--turn-instance-id", "another-turn")
     different_location = tmp_path / "unregistered native location"
     different_location.mkdir(mode=0o700)
@@ -284,10 +299,19 @@ raise SystemExit(main())
     registry.write_text(json.dumps(configured))
     assert "acknowledge_command" not in inbox()
     registry.write_bytes(original_registry)
+    current = lease("inspect")
+    assert bool(current.get("write_workspace")) is repository_bound
+    if repository_bound:
+        # The same physical directory can now describe a different repo.
+        remote = ["git", "-C", str(workspace), "remote", "set-url", "origin"]
+        subprocess.run([*remote, "https://github.com/example/other-fixture.git"], check=True)
+        try:
+            assert "acknowledge_command" not in inbox()
+        finally:
+            subprocess.run([*remote, origin], check=True)
     item = inbox()
     assert item["text"] == "The candidate passed."
     assert "acknowledge_command" in item
-    current = lease("inspect")
     owner = ("--owner", AGENT_ID, "--idempotency-key", current["idempotency_key"])
     renewed = lease("renew", *owner, "--expected-version", str(current["version"]))
     assert renewed["version"] > current["version"]
@@ -523,9 +547,13 @@ def test_separate_agent_has_no_access_to_another_receivers_agenda(flow):
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("reader_output_bytes", [5_000, 64_000])
+@pytest.mark.parametrize(("reader_output_bytes", "max_inline_output_bytes"), [
+    (5_000, None),
+    (64_000, None),
+    (64_000, 64_000),
+])
 def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
-    tmp_path, monkeypatch, provider, reader_output_bytes,
+    tmp_path, monkeypatch, provider, reader_output_bytes, max_inline_output_bytes,
 ):
     from loopx.control_plane.turn_driver.decision_capture import (
         read_context_read_reference,
@@ -597,6 +625,9 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     command = shlex.split(read["command"])
     assert command[0] == str(console)
     assert "--attention-only" in command
+    if max_inline_output_bytes is not None:
+        command.extend(["--max-inline-output-bytes", str(max_inline_output_bytes)])
+
     def invoke(argv, output_limit=12_000):
         result = subprocess.run(argv, cwd=project, capture_output=True, timeout=40)
         assert result.returncode == 0, result.stderr
@@ -609,11 +640,14 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
 
     cursor, seen, captured_pages, logical_pages = None, set(), 0, 0
     largest_reader_output = 0
+    captured_inbox_pages = 0
     while True:
-        stdout = invoke([*command, *(["--cursor", cursor] if cursor else [])])
+        stdout = invoke([*command, *(["--cursor", cursor] if cursor else [])], reader_output_bytes)
         page = json.loads(stdout.split("\n```json\n", 1)[1].removesuffix("\n```\n"))
         logical_pages += 1
         if "command" in page:
+            captured_inbox_pages += 1
+            assert len(stdout.encode("utf-8")) <= 5_000
             assert page["ok"] and not page["read_complete"] and "items" not in page
             reader = shlex.split(page["command"])
             assert reader[:3] == [str(console), "--cli-bin", str(console)] and "context-read" in reader
@@ -674,6 +708,7 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         if cursor is None:
             break
     assert seen == request_ids and logical_pages == 2 and captured_pages > 1
+    assert captured_inbox_pages == (1 if max_inline_output_bytes is not None else 2)
     if reader_output_bytes == 64_000:
         # The 23-request fixture fits in a handful of declared large pages.
         assert captured_pages <= 8

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -285,6 +286,38 @@ def test_install_is_default_off_preserves_prior_hook_and_is_linked_worktree_shar
         prior_hooks
     )
     assert prior_hook.is_file()
+
+
+def test_delivery_projection_does_not_load_the_pending_change_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repository(tmp_path, monkeypatch)
+    read_delivery_status = """
+import json
+from pathlib import Path
+import sys
+from loopx.capabilities.repository_change_window import (
+    repository_delivery_interaction_hook,
+)
+
+projection = repository_delivery_interaction_hook(repo_path=Path(sys.argv[1])).producer()
+ledger_module = "loopx.capabilities.repository_change_window.ledger"
+print(json.dumps({
+    "status": projection["payload"]["status"],
+    "ledger_loaded": ledger_module in sys.modules,
+}))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", read_delivery_status, str(repo)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(result.stdout) == {
+        "status": "provider_not_installed",
+        "ledger_loaded": False,
+    }
 
 
 def test_status_reports_external_and_recognized_legacy_global_guards_path_free(

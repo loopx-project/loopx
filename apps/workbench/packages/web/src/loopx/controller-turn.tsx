@@ -223,7 +223,13 @@ export function ControllerConversation({ turn, children }: { turn: ControllerTur
   return <section className="loopx-controller-exchange">
     <details className="loopx-controller-history" onToggle={event => setShowHistory(event.currentTarget.open)}>
       <summary>{t('loopx.controller.history')}</summary>
-      {showHistory && children}
+      {showHistory && <>
+        {turn.configuration && <p className="loopx-controller-input-state">
+          {t(turn.configuration.iterationContext === 'fresh' ? 'loopx.controller.freshRoles' : 'loopx.controller.resumedRoles')}{' '}
+          {t(turn.configuration.operatorInput ? 'loopx.controller.inputConfigured' : 'loopx.controller.inputDisabled')}
+        </p>}
+        {children}
+      </>}
     </details>
     {(turn.inputs ?? (turn.input ? [turn.input] : [])).map(input => {
       const closed = turn.executionLost || turn.status !== 'in_progress';

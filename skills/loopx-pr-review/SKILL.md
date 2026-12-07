@@ -21,7 +21,7 @@ For named PRs, resolve heads and run repeatable `--target-exact-head NUMBER@HEAD
 
 Translate only explicit filters:
 
-- `--repo owner/repo`
+- `--repo owner/repo` (only for single-repository filtering, standalone non-Goal runs, or disambiguating `--target-exact-head` / `--check-merge-readiness`; omit on Goal-managed scans when the Goal configures `pull_request_review.repositories`)
 - `--since ISO`
 - `--state open|merged|all`
 - `--limit N`; `--target-exact-head NUMBER@HEAD_OID` (repeatable direct read)
@@ -168,10 +168,7 @@ Do not approve from a passing smoke or a public-safe artifact alone.
 
 ## Autonomous Queue
 
-For recurring observation, keep one ignored checkpoint and use `loopx --format
-json pr-review --repo owner/repo --state open --autonomous-observation
---observation-state-file .local/pr-review-monitor.json` with the projected or handled
-exact-head flags when those durable receipts exist.
+For Goal-managed recurring observation (`--goal-id GOAL`), keep one ignored scope-bound checkpoint and omit `--repo` when the Goal configures `pull_request_review.repositories` so multi-repository priority tiers (e.g., private VerifyTree pack repo ahead of public core repo) are scanned and ordered automatically: `loopx --format json pr-review --goal-id GOAL --state open --autonomous-observation --observation-state-file .local/pr-review-monitor.json` with the projected or handled exact-head flags when those durable receipts exist. Pass `--repo owner/repo` only for single-repository filtering, standalone (non-Goal) runs, or disambiguating `--target-exact-head` / `--check-merge-readiness`. Reordering the same configured repository set reuses that checkpoint; changing repository membership (such as migrating a single-repository monitor to a multi-repository Goal queue) is rejected on the old checkpoint by design—start a new scope-bound `--observation-state-file` path, preserve the prior checkpoint file as audit evidence instead of deleting it, omit `--projected-exact-head` and `--handled-exact-head` on the initial run in the new scope (the CLI rejects both until that scope already knows the exact head as its prior candidate or persisted cursor), and submit those flags only for candidates subsequently observed in that new scope after durable Todo/review readback.
 
 Treat `candidate` as a preview, not a durable projection. Follow this order: durable
 Todo target-key readback -> `--projected-exact-head` -> exact-head review/comment
