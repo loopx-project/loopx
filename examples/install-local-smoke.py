@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+import errno
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -23,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 from loopx import __version__  # noqa: E402
 from loopx.canary.runner import smoke_runtime_fixture  # noqa: E402
 from loopx.doctor import add_promotion_readiness_freshness, build_install_freshness  # noqa: E402
+from loopx.extensions.process_runtime import remove_owned_tree  # noqa: E402
 from loopx.release_manifest import release_version_tag  # noqa: E402
 from loopx.release_manifest import build_release_manifest, load_release_manifest  # noqa: E402
 from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS  # noqa: E402
@@ -205,8 +210,59 @@ def assert_release_snapshot_source_fallback(root: Path) -> None:
     assert nested_manifest["source"]["archive_sha256"] == source_manifest["source"]["archive_sha256"], nested_manifest
 
 
+def _remove_install_fixture(root: Path) -> None:
+    """Delete the independent npm trees after the fixture's runtimes have stopped."""
+    if sys.platform != "darwin" or not shutil.rmtree.avoids_symlink_attacks:
+        remove_owned_tree(root)
+        return
+
+    with ExitStack() as directories:
+        # Open each component under its parent descriptor. A link in the fixture
+        # stays for the final rmtree, which removes the link itself.
+        def open_directory(parent: int | None, *parts: str | Path) -> int | None:
+            for part in parts:
+                try:
+                    parent = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent,
+                    )
+                except OSError as error:
+                    if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        raise
+                    return None
+                directories.callback(os.close, parent)
+            return parent
+
+        def directory_names(parent: int) -> list[str]:
+            with os.scandir(parent) as entries:
+                return [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+        releases = open_directory(None, root, "home", ".local", "share", "loopx", "releases")
+        packages: list[tuple[int, str]] = []
+        if releases is not None:
+            locations = (("apps", "workbench"), ("loopx", "control_plane", "oar"))
+            for release in directory_names(releases):
+                for location in locations:
+                    modules = open_directory(releases, release, *location, "node_modules")
+                    if modules is None:
+                        continue
+                    for package in directory_names(modules):
+                        if not package.startswith("@"):
+                            packages.append((modules, package))
+                            continue
+                        scope = open_directory(modules, package)
+                        if scope is not None:
+                            packages.extend((scope, name) for name in directory_names(scope))
+
+        if packages:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                removals = [pool.submit(shutil.rmtree, name, dir_fd=parent) for parent, name in packages]
+                for removal in removals:
+                    removal.result()
+    remove_owned_tree(root)
+
+
 def main() -> int:
-    with smoke_runtime_fixture() as root:
+    with smoke_runtime_fixture(remove_tree=_remove_install_fixture) as root:
         home = root / "home"
         home.mkdir()
         bin_dir = home / ".local" / "bin"

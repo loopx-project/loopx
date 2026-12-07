@@ -415,7 +415,9 @@ def _retire_fixture_runtimes(root: Path, *, timeout: float = 15) -> None:
         raise RuntimeError("\n".join(failures))
 
 
-def _remove_fixture_root(root: Path) -> None:
+def _remove_fixture_root(
+    root: Path, *, remove_tree: Callable[[Path], None] | None = None,
+) -> None:
     """Stop every managed runtime in an owned smoke root, then remove the root.
 
     The root belongs to one check and holds host fixtures, git object stores
@@ -423,17 +425,19 @@ def _remove_fixture_root(root: Path) -> None:
     A failure still raises, and the caller retains the tree for diagnosis.
     """
     _retire_fixture_runtimes(root)
-    remove_owned_tree(root)
+    (remove_owned_tree if remove_tree is None else remove_tree)(root)
 
 
 @contextmanager
-def smoke_runtime_fixture() -> Iterator[Path]:
+def smoke_runtime_fixture(
+    *, remove_tree: Callable[[Path], None] | None = None,
+) -> Iterator[Path]:
     """Own a subprocess runtime scope and retire it before removing its files."""
     root = Path(tempfile.mkdtemp(prefix=_SMOKE_RUNTIME_SCOPE_PREFIX)).resolve()
     try:
         yield root
     finally:
-        _remove_fixture_root(root)
+        _remove_fixture_root(root, remove_tree=remove_tree)
 
 
 def check_output_tail(output: str | bytes | None) -> str:
