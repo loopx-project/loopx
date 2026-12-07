@@ -1447,11 +1447,15 @@ for raw in sys.stdin:
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("decision", ["accept", "reject", "concurrent", "profile_changed_before_backup"])
+@pytest.mark.parametrize("decision", [
+    "accept", "reject", "concurrent", "profile_changed_before_backup",
+    "legacy_ledger_only", "legacy_codex_usage",
+])
 def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, decision: str,
 ) -> None:
     import contextlib
+    import hashlib
     import io
 
     from loopx.capabilities.context_strategy import turn_hooks
@@ -1559,6 +1563,33 @@ def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
     )
     assert staged["core_adoption"]["status"] == "staged_for_next_turn", staged
 
+    if decision in {"legacy_ledger_only", "legacy_codex_usage"}:
+        state = read_context_strategy_state(
+            runtime, goal_id=goal, agent_id=agent, todo_id=todo, session_scope="todo",
+        )
+        pending = state["pending_handoff"]
+        provenance = pending["staged_provenance"]
+        provenance.pop("native_binding_sha256")
+        if decision == "legacy_codex_usage":
+            # Older builds could stage this valid Codex rollout for a DSH binding
+            # with the same session ID even when both hosts used their own files.
+            rollout = tmp_path / "rollout-native-session-1.jsonl"
+            data = b'{"type":"session_meta","payload":{"id":"native-session-1"}}\n'
+            rollout.write_bytes(data)
+            source = {"path": str(rollout), "sha256": hashlib.sha256(data).hexdigest()}
+            pending["source_ref"] = source
+            provenance.update(source_ref=source, native_rollout_ref=source, native_rollout_present=True)
+        turn_hooks._save_context_strategy_state(
+            runtime, goal_id=goal, scope_key=state["scope_key"], state=state,
+        )
+        if decision == "legacy_codex_usage":
+            rc, resumed = run("dsh-epoch-legacy-codex-usage", "auto", 0, "native-session-1")
+            assert rc == 0 and resumed["status"] == "committed", resumed
+            assert len(opens) == 2 and opens[1].get("resume") == "native-session-1", resumed
+            assert "retain the original epoch finding" not in prompts[1]
+            assert read_binding()["session_id"] == "native-session-1"
+            return
+
     if decision == "profile_changed_before_backup":
         original_binding = read_binding()
         original_lock = turn_hooks.exclusive_file_lock
@@ -1592,7 +1623,7 @@ def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
     rc, candidate = run("dsh-epoch-candidate", "auto", int(decision == "reject"), previous)
     assert len(opens) == 2 and "resume" not in opens[1], candidate
     assert "retain the original epoch finding" in prompts[1]
-    expected = "native-session-2" if decision == "accept" else previous
+    expected = "native-session-2" if decision in {"accept", "legacy_ledger_only"} else previous
     assert read_binding()["session_id"] == expected, candidate
     if decision == "reject":
         assert candidate["effects"]["state_written"] is False, candidate

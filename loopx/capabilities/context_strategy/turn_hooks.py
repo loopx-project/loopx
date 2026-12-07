@@ -432,11 +432,16 @@ def verify_staged_handoff_provenance(
     ):
         return False, "epoch_goal_mismatch"
 
+    rollout_ref = _as_dict(prov.get("native_rollout_ref")) or None
+    # Older DSH handoffs could carry a same-ID Codex rollout. Only Codex
+    # owns that evidence, including when it was saved by an older version.
+    if host_id != "codex-cli" and (rollout_ref is not None or prov.get("native_rollout_present") is True):
+        return False, "native_rollout_host_mismatch"
+
     source_ref = _as_dict(pending.get("source_ref")) or _as_dict(prov.get("source_ref"))
     if not _verify_source_file_digest(source_ref):
         return False, "source_ref_digest_mismatch"
 
-    rollout_ref = _as_dict(prov.get("native_rollout_ref")) or None
     if rollout_ref is not None and not _verify_source_file_digest(rollout_ref):
         return False, "native_rollout_digest_mismatch"
 
