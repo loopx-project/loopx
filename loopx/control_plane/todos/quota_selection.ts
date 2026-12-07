@@ -20,6 +20,7 @@ import {claimedAdvancementCountFromIndex} from "./frontier_revision.ts";
 import {authorityUnicodeCompare} from "../coordination/authority_store_codec.ts";
 import type {HandoffState} from "./succession.ts";
 import {validateTodoClosureSource} from "./succession.ts";
+import {projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
 
 interface Row {
   payload: JsonObject; display: JsonObject; claim: string | null;
@@ -520,6 +521,52 @@ export function projectTodoQuotaPlanning(value: unknown): JsonObject {
         current_agent_blocker_items: terminal.map(row => Object.fromEntries(["todo_id", "task_class", "status", "priority", "claimed_by", "excluded_agents", "reason"].filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]]))),
         lineage_source_items: terminal.map(row => Object.fromEntries(["todo_id", "successor_todo_ids", "resume_condition"].filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]]))),
       };
+    }
+    if (summary.consume_backlog_hygiene === true) {
+      if (summary.consume_display_views !== true) {
+        throw new EffectRuntimeRequestError("backlog hygiene requires explicitly consumed terminal source rows");
+      }
+      if (typeof request.current_time !== "string" || !request.current_time.trim()) {
+        throw new EffectRuntimeRequestError("backlog hygiene requires quota planning current_time");
+      }
+      const terminal = requireJsonObject(wire.display_views, "display views").terminal as JsonObject[];
+      // Preserve complete Goal Todo view retaining `done` anchors: merge any
+      // done anchor rows from supplementary completed lanes when absent from `terminal`.
+      const fullTodos: JsonObject[] = [...terminal];
+      const seenIds = new Set<string>();
+      for (const row of terminal) {
+        if (typeof row.todo_id === "string" && row.todo_id.trim()) {
+          seenIds.add(row.todo_id.trim().toLowerCase());
+        }
+      }
+      const decodedSource = summaryObject(summary.source)
+        ? decodeTodoReadSource(summary.source)
+        : null;
+      if (decodedSource) {
+        for (const lane of ["completed_without_successor_items", "recent_completed_advancement_items", "done_items"]) {
+          const rowsInLane = decodedSource[lane];
+          if (!Array.isArray(rowsInLane)) continue;
+          for (const rawRow of rowsInLane) {
+            if (!summaryObject(rawRow)) continue;
+            const rawId = typeof rawRow.todo_id === "string" ? rawRow.todo_id.trim().toLowerCase() : "";
+            if (!rawId || seenIds.has(rawId)) continue;
+            seenIds.add(rawId);
+            fullTodos.push({...rawRow, status: rawRow.status ?? "done", done: true});
+          }
+        }
+      }
+      const priorDigests = Array.isArray(summary.triaged_backlog_hygiene_digests)
+        ? summary.triaged_backlog_hygiene_digests.filter((entry): entry is string => typeof entry === "string")
+        : [];
+      wire.todo_backlog_hygiene = projectTodoBacklogHygieneTriage({
+        todos: fullTodos,
+        options: {
+          observed_at: request.current_time,
+          agent_id: agent,
+          max_findings: 16,
+        },
+        prior_triaged_digests: priorDigests,
+      }) as unknown as JsonObject;
     }
     if (summary.consume_source_summary === true) wire.source_summary = projectTodoSummaryDisplay({source: summary.source,
       handoff_gates: (request.handoff_items as JsonObject[]).map(row => row.display)});

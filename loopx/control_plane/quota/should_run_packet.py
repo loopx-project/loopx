@@ -1300,6 +1300,7 @@ def _build_active_quota_payload(
         agent_scope_frontier=route.agent_scope_frontier,
         workspace_guard=prepared.workspace_guard,
         workspace_guard_stall=prepared.workspace_guard_stall,
+        todo_backlog_hygiene=prepared.todo_backlog_hygiene,
         automation_prompt_upgrade=prepared.automation_prompt_upgrade,
     )
     if prepared.agent_scoped_user_todo_override:

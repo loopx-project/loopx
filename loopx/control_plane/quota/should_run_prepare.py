@@ -191,6 +191,9 @@ class _QuotaDecisionPreparation:
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
     workspace_guard_stall: dict[str, Any] | None = None
+    agent_todo_terminal_source_items: list[dict[str, Any]] | None = None
+    todo_backlog_hygiene: dict[str, Any] | None = None
+    triaged_backlog_hygiene_digests: list[str] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:
@@ -264,6 +267,8 @@ def _prepare_quota_replan_context(
     replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None,
     preferred_todo_id: str | None,
     goal_ref: Mapping[str, object] | None,
+    todo_backlog_hygiene: dict[str, Any] | None = None,
+    triaged_backlog_hygiene_digests: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Project the current frontier and contextualize its receipt-bound review."""
     # Once the settlement owner verifies writeback, an old review's sources
@@ -295,7 +300,10 @@ def _prepare_quota_replan_context(
         receipt_bound_replan_review=(
             receipt_bound_replan_review if reconstruct_review and receipt_bound_replan_guard_scoped else None
         ),
-        preferred_todo_id=preferred_todo_id, goal_ref=goal_ref,
+        preferred_todo_id=preferred_todo_id,
+        goal_ref=goal_ref,
+        todo_backlog_hygiene=todo_backlog_hygiene,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     )
     replan_obligation = (
         None
@@ -323,8 +331,86 @@ def _prepare_quota_replan_context(
             goal_acceptance_contract=(agent_todo_summary or {}).get("goal_acceptance_contract"),
             todo_items=agent_todo_terminal_source_items,
             preferred_todo_id=preferred_todo_id,
+            triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
         )
     return goal_frontier_context, replan_obligation
+
+
+def _extract_hygiene_digest_token(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    token = value.strip().lower()
+    for prefix in ("backlog-hygiene:", "todo-backlog-hygiene:"):
+        if token.startswith(prefix):
+            token = token[len(prefix):].strip()
+            break
+    if len(token) == 64 and all(ch in "0123456789abcdef" for ch in token):
+        return token
+    return None
+
+
+def _triaged_backlog_hygiene_digests_from_status(
+    status_payload: dict[str, Any],
+    *,
+    goal_id: str,
+    agent_id: str | None,
+    item: Mapping[str, Any],
+    project_asset: Mapping[str, Any] | None,
+) -> list[str]:
+    """Collect already-recorded hygiene summary digests from accepted replan ACKs."""
+    digests: set[str] = set()
+
+    def collect_ack(ack: object, vision: object = None) -> None:
+        if not isinstance(ack, Mapping) or ack.get("recorded") is not True:
+            return
+        ack_agent = normalize_todo_claimed_by(ack.get("agent_id"))
+        if agent_id and ack_agent and ack_agent != agent_id:
+            return
+        delta = ack.get("semantic_delta")
+        if not isinstance(delta, Mapping) or delta.get("accepted") is not True:
+            return
+        for raw in (
+            ack.get("todo_backlog_hygiene_digest"),
+            ack.get("backlog_hygiene_summary_digest"),
+            delta.get("todo_backlog_hygiene_digest"),
+            delta.get("backlog_hygiene_summary_digest"),
+        ):
+            if token := _extract_hygiene_digest_token(raw):
+                digests.add(token)
+        checkpoints = delta.get("trigger_checkpoints")
+        if isinstance(checkpoints, list):
+            for checkpoint in checkpoints:
+                if not isinstance(checkpoint, Mapping):
+                    continue
+                for raw in (
+                    checkpoint.get("todo_backlog_hygiene_digest"),
+                    checkpoint.get("backlog_hygiene_summary_digest"),
+                    checkpoint.get("summary_digest")
+                    if checkpoint.get("kind") == "todo_backlog_hygiene"
+                    else None,
+                ):
+                    if token := _extract_hygiene_digest_token(raw):
+                        digests.add(token)
+        if isinstance(vision, Mapping):
+            path_delta = vision.get("path_delta")
+            refs = path_delta.get("evidence_refs") if isinstance(path_delta, Mapping) else None
+            if isinstance(refs, list):
+                for ref in refs:
+                    if isinstance(ref, str) and ref.strip().lower().startswith(("backlog-hygiene:", "todo-backlog-hygiene:")):
+                        if token := _extract_hygiene_digest_token(ref):
+                            digests.add(token)
+
+    for run in _goal_latest_runs(status_payload, goal_id=goal_id):
+        if not isinstance(run, Mapping):
+            continue
+        run_agent = normalize_todo_claimed_by(run.get("agent_id"))
+        if agent_id and run_agent and run_agent != agent_id:
+            continue
+        collect_ack(run.get("autonomous_replan_ack"), run.get("agent_vision"))
+    for container in (item, project_asset):
+        if isinstance(container, Mapping):
+            collect_ack(container.get("autonomous_replan_ack"))
+    return sorted(digests)
 
 
 def _same_todo_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -800,6 +886,14 @@ def _prepare_quota_should_run_item(
     latest_vision = latest_agent_vision_from_status_payload(
         status_payload, goal_id=safe_goal_id, agent_id=agent_frontier_id,
     )
+    triaged_backlog_hygiene_digests = _triaged_backlog_hygiene_digests_from_status(
+        status_payload,
+        goal_id=safe_goal_id,
+        agent_id=agent_frontier_id,
+        item=item,
+        project_asset=project_asset,
+    )
+    backlog_hygiene_out: dict[str, object] = {}
     user_todo_summary, agent_todo_summary, agent_todo_display_views, user_todo_source_items = select_quota_todo_contexts(
         item.get("user_todos"),
         project_asset.get("user_todos") if project_asset else None,
@@ -809,6 +903,14 @@ def _prepare_quota_should_run_item(
         available_capabilities=effective_available_capabilities,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
         consume_vision_wait_basis=latest_vision is not None,
+        consume_backlog_hygiene=True,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
+        backlog_hygiene_out=backlog_hygiene_out,
+    )
+    todo_backlog_hygiene = (
+        cast(dict[str, Any], backlog_hygiene_out)
+        if backlog_hygiene_out
+        else None
     )
     # Only this Agent source is consumed as summary, planning and retained
     # terminal rows below. User-source and general display calls stay single-view.
@@ -1080,7 +1182,10 @@ def _prepare_quota_should_run_item(
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         replan_explore_reader=replan_explore_reader,
-        preferred_todo_id=receipt_bound_todo_id, goal_ref=goal_ref,
+        preferred_todo_id=receipt_bound_todo_id,
+        goal_ref=goal_ref,
+        todo_backlog_hygiene=todo_backlog_hygiene,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     )
     initial_choice = (
         requested_action_todo_id or retained_action_selection_todo_id
@@ -1103,8 +1208,9 @@ def _prepare_quota_should_run_item(
         return attach_receipt_replan_context(
             obligation, None, goal_id=safe_goal_id, agent_id=agent_frontier_id,
             source_status=status_payload, explore_reader=replan_explore_reader,
-            goal_acceptance_contract=(agent_todo_summary or {}).get("goal_acceptance_contract"),
+            goal_acceptance_contract=cast(Mapping[str, Any] | None, (agent_todo_summary or {}).get("goal_acceptance_contract")),
             todo_items=agent_todo_display_views["terminal"], preferred_todo_id=selected_todo_id,
+            triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
         ) or obligation
     replan_scope = goal_frontier_context.get("replan_scope") or {}
     goal_frontier_projection = (
@@ -1196,4 +1302,7 @@ def _prepare_quota_should_run_item(
         delivery_continuity_anchor=delivery_continuity_anchor,
         delivery_continuity_todo=delivery_continuity_todo,
         prioritize_initial_replan_todo=prioritize_initial_replan_todo,
+        agent_todo_terminal_source_items=agent_todo_display_views["terminal"],
+        todo_backlog_hygiene=todo_backlog_hygiene,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     )

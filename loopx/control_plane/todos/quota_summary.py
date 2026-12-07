@@ -543,38 +543,34 @@ def select_quota_todo_summaries_with_terminal(
 def select_quota_todo_contexts(
     user_canonical: object, user_asset: object, agent_canonical: object, agent_asset: object,
     *, agent_identity: PayloadView | None, available_capabilities: object,
-    reuse_fresh_canonical_snapshot: bool = False,
-    consume_vision_wait_basis: bool = True,
+    reuse_fresh_canonical_snapshot: bool = False, consume_vision_wait_basis: bool = True,
+    consume_backlog_hygiene: bool = False, triaged_backlog_hygiene_digests: Sequence[str] | None = None,
+    backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, dict[str, list[Payload]], list[Payload]]:
-    """The quota caller explicitly consumes both summaries and Agent displays.
-
-    One native read transaction materializes each complete source. A supplied
-    compatibility source retains its full codec and cannot acquire authority.
-    """
+    """The quota caller explicitly consumes both summaries and Agent displays."""
     from .summary_item import _QuotaProjectedSummary
 
     selected = [
         (role, *pair) for role, c, a in (("user", user_canonical, user_asset), ("agent", agent_canonical, agent_asset))
         if (pair := _select_todo_source(c, a)) is not None
     ]
-    values = [source for _, _, source in selected]
-    roles = [role for role, _, _ in selected]
-    authority_checks = (
-        collect_quota_authority_checks(values)
-        if reuse_fresh_canonical_snapshot and selected else []
-    )
+    values, roles = [source for _, _, source in selected], [role for role, _, _ in selected]
+    authority_checks = collect_quota_authority_checks(values) if reuse_fresh_canonical_snapshot and selected else []
     requests: list[Payload] = []
     for role, kind, source in selected:
         request = _quota_projection_request(
             source, agent_identity=agent_identity, filter_user_gate_blocks_agent=role == "user",
             available_capabilities=available_capabilities, resolve_capacity=True,
-            summary_kind=kind, consume_display_views=role == "agent",
-            include_source_reference=not authority_checks,
+            summary_kind=kind, consume_display_views=role == "agent", include_source_reference=not authority_checks,
         )
         summary_req = _as_dict(request.get("summary_request"))
         if summary_req is not None:
             summary_req["consume_source_summary"] = role == "user"
             summary_req["consume_vision_wait_basis"] = role == "agent" and consume_vision_wait_basis
+            if role == "agent" and consume_backlog_hygiene:
+                summary_req["consume_backlog_hygiene"] = True
+                if triaged_backlog_hygiene_digests:
+                    summary_req["triaged_backlog_hygiene_digests"] = list(triaged_backlog_hygiene_digests)
         requests.append(request)
     summaries: dict[str, Payload] = {}
     views: dict[str, list[Payload]] = {"summary": [], "planning": [], "terminal": []}
@@ -593,24 +589,24 @@ def select_quota_todo_contexts(
                     wire_dict.get("source_summary") if wire_dict is not None else None,
                     error="invalid User quota source display",
                 )
-            if role == "agent":
+            elif role == "agent":
                 raw = _as_dict(wire_dict.get("display_views")) if wire_dict is not None else None
                 if raw is None or set(raw) != set(views):
                     raise RuntimeError("invalid explicit Agent quota display views")
-                views = {
-                    name: _require_dict_list(
-                        rows, error="invalid explicit Agent quota display views"
-                    )
-                    for name, rows in raw.items()
-                }
+                views = {n: _require_dict_list(r, error="invalid explicit Agent quota display views") for n, r in raw.items()}
                 if consume_vision_wait_basis:
                     basis = _as_dict(wire_dict.get("vision_wait_basis")) if wire_dict is not None else None
                     if basis is None:
                         raise RuntimeError("invalid prepared quota vision wait basis")
                     summaries[role] = cast(Payload, _QuotaProjectedSummary(
-                        summaries[role], basis, views["terminal"],
-                        (agent_identity or {}).get("agent_id"),
+                        summaries[role], basis, views["terminal"], (agent_identity or {}).get("agent_id"),
                     ))
+                if consume_backlog_hygiene and backlog_hygiene_out is not None:
+                    hygiene = _as_dict(wire_dict.get("todo_backlog_hygiene")) if wire_dict is not None else None
+                    if hygiene is None:
+                        raise RuntimeError("invalid prepared quota todo backlog hygiene report")
+                    backlog_hygiene_out.clear()
+                    backlog_hygiene_out.update(hygiene)
     return summaries.get("user"), summaries.get("agent"), views, user_rows
 
 
