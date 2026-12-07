@@ -13,6 +13,7 @@ from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.quota.error_codes import (
     CloseoutQueryUnavailableError,
     HeartbeatReceiptIdentityConflictError,
+    QuotaActionSelectionConflictError,
     QuotaCommandValidationError,
 )
 from ..usage_goal import observe_quota_result as observe_quota_result  # noqa: PLC0414
@@ -676,9 +677,9 @@ def _execute_quota_command(
         )
     except Exception as exc:  # noqa: BLE001 - CLI fail-safe boundary; error_code is typed below.
         closeout_query_unavailable = isinstance(exc, CloseoutQueryUnavailableError)
-        # A rejected rebind performed no receipt write. Preserve the committed
-        # guard and the identity diagnostic instead of calling it failed IO.
-        if isinstance(exc, HeartbeatReceiptIdentityConflictError):
+        # Selection refusals perform no receipt write. Keep any committed
+        # guard and the preparation diagnostic available for exact recovery.
+        if isinstance(exc, (HeartbeatReceiptIdentityConflictError, QuotaActionSelectionConflictError)):
             action_selection_preflight_failed = True
         payload = _export("quota_failure_payload")(
             args,
