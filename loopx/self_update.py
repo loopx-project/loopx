@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import json
 from pathlib import Path
 import os
@@ -196,7 +196,12 @@ def _installer_env_for_source(
     return env
 
 
-def _source_version_check(source: dict[str, Any]) -> dict[str, Any]:
+def _github_repository_parts(repo: str) -> tuple[str, str] | None:
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", repo)
+    return (match[1], match[2]) if match else None
+
+
+def _source_version_check(source: Mapping[str, object]) -> dict[str, object]:
     base = {
         "schema_version": SOURCE_VERSION_CHECK_SCHEMA_VERSION,
         "attempted": False,
@@ -213,17 +218,14 @@ def _source_version_check(source: dict[str, Any]) -> dict[str, Any]:
             "reason": "custom archive URL is not assumed to match the configured GitHub repo/ref",
         }
 
-    repo = str(source.get("repo") or "")
+    repository = _github_repository_parts(str(source.get("repo") or ""))
     ref = str(source.get("ref") or "")
-    repo_parts = repo.split("/")
-    if len(repo_parts) != 2 or not all(
-        re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in repo_parts
-    ):
+    if repository is None:
         return {**base, "reason": "GitHub repo must use owner/name syntax"}
     if not ref:
         return {**base, "reason": "GitHub ref is missing"}
 
-    owner, name = repo_parts
+    owner, name = repository
     source_url = (
         "https://raw.githubusercontent.com/"
         f"{quote(owner, safe='')}/{quote(name, safe='')}/{quote(ref, safe='')}/loopx/__init__.py"
@@ -268,8 +270,8 @@ def _source_version_check(source: dict[str, Any]) -> dict[str, Any]:
 
 
 def _source_commit_check(
-    source: dict[str, Any], *, installed_commit: Any, allow_remote: bool
-) -> dict[str, Any]:
+    source: Mapping[str, object], *, installed_commit: object, allow_remote: bool
+) -> dict[str, object]:
     """Resolve the selected archive ref, not merely its package version.
 
     A moving branch can change while ``__version__`` and the local install-age
@@ -289,10 +291,9 @@ def _source_commit_check(
     }
     if source.get("channel") == "github_archive_url_override":
         return {**base, "reason": "custom archive URL has no trusted GitHub ref identity"}
-    repo = str(source.get("repo") or "")
+    repository = _github_repository_parts(str(source.get("repo") or ""))
     ref = str(source.get("ref") or "")
-    parts = repo.split("/")
-    if len(parts) != 2 or not all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in parts) or not ref:
+    if repository is None or not ref:
         return {**base, "reason": "GitHub owner/name and ref are required"}
     if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
         target = ref.lower()
@@ -304,7 +305,7 @@ def _source_commit_check(
         return {**base, "status": "not_requested",
                 "reason": "source comparison omitted for an injected doctor snapshot"}
 
-    owner, name = parts
+    owner, name = repository
     source_url = (
         "https://api.github.com/repos/"
         f"{quote(owner, safe='')}/{quote(name, safe='')}/commits/{quote(ref, safe='')}"
@@ -778,15 +779,14 @@ def build_update_plan(
               "target_commit": None, "matches_current": None, "source_url": None,
               "reason": "source commit comparison applies to snapshot check/plan"}
     )
+    target_commit = (
+        source_commit_check.get("target_commit") if source_commit_check.get("status") == "available" else None
+    )
     runtime_activation = (
         runtime_activation_qualification(
             install_freshness=install_freshness,
             source=source,
-            resolved_source_commit=(
-                source_commit_check.get("target_commit")
-                if source_commit_check.get("status") == "available"
-                else None
-            ),
+            resolved_source_commit=target_commit if isinstance(target_commit, str) else None,
             selected_source_unresolved=(
                 not execute
                 and source_commit_check.get("status") in {"unavailable", "not_requested"}
