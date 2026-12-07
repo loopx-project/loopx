@@ -313,6 +313,7 @@ copy_apps() {
   # Exclude them before copying so staging does not pay to copy and delete them.
   "${LOOPX_PYTHON:-python3}" - "$src" "$dst" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -337,7 +338,7 @@ if sys.platform != "darwin":
 def copy_app(entry):
     target = destination / entry.name
     if entry.is_symlink():
-        target.symlink_to(entry.readlink())
+        target.symlink_to(os.readlink(entry))
         shutil.copystat(entry, target, follow_symlinks=False)
     elif entry.is_dir():
         shutil.copytree(entry, target, symlinks=True, ignore=ignore)
