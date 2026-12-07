@@ -773,6 +773,157 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
     assert request(path + "?" + urlencode(query))[1]["message_page"]["total"] == 204
 
 
+def test_report_feedback_checks_current_app_steward_scope(steward):  # noqa: F811
+    from loopx.capabilities.periodic_report.review import resolve_report_feedback_route
+
+    store, runtime, provider, transport, binding, capture, workspace = steward
+    registry = json.loads(runtime.registry_path.read_text())
+    registry["goals"] = [{"id": "review", "repo": str(workspace), "status": "active",
+                         "coordination": {"registered_agents": ["writer"]}}]
+    runtime.registry_path.write_text(json.dumps(registry))
+    bindings = transport.bindings
+    bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
+                       executor_endpoint_id="codex", context_kind="steward", goal_scope="all_registered")
+    event = provider.event("steward-app", "report-feedback-scope", "Read the reports")
+    transport.admit("steward-app", event)
+    request = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
+    sid = request["session_id"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
+    bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
+    before = capture.read_bytes(), store.messages(sid)
+    args = {"registry_path": runtime.registry_path, "goal_id": "review", "agent_id": "writer",
+            "source_session_id": None, "session_store": store, "bindings": bindings}
+    assert resolve_report_feedback_route(**args) == {"kind": "bound", "session_id": sid,
+                                                     "binding_id": binding["binding_id"]}
+    assert resolve_report_feedback_route(**{**args, "goal_id": "outside"}) is None
+    assert resolve_report_feedback_route(**{**args, "source_session_id": "a" * 32}) is None
+
+    registry["goals"][0]["control_plane"] = {"periodic_report": {"route_ref": "another-channel"}}
+    runtime.registry_path.write_text(json.dumps(registry))
+    assert resolve_report_feedback_route(**args) is None
+    registry["goals"][0].pop("control_plane")
+    runtime.registry_path.write_text(json.dumps(registry))
+
+    bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
+                       executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
+    assert resolve_report_feedback_route(**args) is None
+    assert capture.read_bytes() == before[0] and store.messages(sid) == before[1]
+
+
+def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_path, monkeypatch):  # noqa: F811
+    import argparse
+    import threading
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from loopx.capabilities.periodic_report.cli import handle_periodic_report_command
+    from loopx.capabilities.periodic_report.review import read_report_review, request_report_review
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.control_plane.collaboration.peers import request_local_chat_collaboration
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from tests.capabilities.test_periodic_report_review import review_bundle
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    store, runtime, provider, transport, binding, capture, workspace = steward
+    root = runtime.coordination_runtime_root
+    state = workspace / "state.md"
+    state.write_text("# Research\n\n## User Todo\n\n## Agent Todo\n")
+    goal_ref = {"goal_id": "research"}
+    registry = {
+        "common_runtime_root": str(root),
+        "goals": [{"id": "research", "status": "active",
+                   "repo": str(workspace), "state_file": state.name,
+                   "coordination": {"registered_agents": ["writer", "another-writer"]}}],
+    }
+    runtime.registry_path.write_text(json.dumps(registry))
+    initialize_canonical_authority(root, "research", build_todo_runtime_shadow_projection(
+        goal_id="research", handoff_mode="soft_claim", todos=[]), state_path=state, provider="sqlite")
+    scope = {"registry_path": runtime.registry_path, "runtime_root": root, "goal_id": "research"}
+    first = request_report_review(**scope, agent_id="writer", bundle=review_bundle("One exact edition"), execute=True)
+
+    bindings = transport.bindings
+    bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
+                       executor_endpoint_id="codex", context_kind="steward", goal_scope="all_registered")
+    event = provider.event("steward-app", "report-publication", "Read the reports")
+    transport.admit("steward-app", event)
+    request = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
+    sid = request["session_id"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
+    bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
+    before = capture.read_bytes(), store.messages(sid)
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path = runtime.registry_path
+    server.runtime_controller = runtime
+    server.runtime_root_override = str(root)
+    server.verbose = False
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def deliver(*, agent_id="writer", digest=first["bundle_sha256"], caller_goal_ref=goal_ref):
+        return request_local_chat_collaboration(root,
+            operation="deliver_report_review", parameters={"todo_id": first["todo_id"], "bundle_sha256": digest},
+            chat_url=f"http://127.0.0.1:{server.server_port}",
+            requester={"agent_id": agent_id, "goal_ref": caller_goal_ref})
+
+    def feedback(*, digest=first["bundle_sha256"], text="Check the report's assumptions"):
+        url = f"http://127.0.0.1:{server.server_port}/api/chat/report-reviews/{first['todo_id']}/feedback?goal_id=research"
+        request = Request(url, data=json.dumps({"bundle_sha256": digest, "session_id": sid,
+            "binding_id": binding["binding_id"], "feedback": text}).encode(),
+            method="POST", headers={"Content-Type": "application/json"})
+        with urlopen(request) as response:
+            assert response.status == 202
+            return json.load(response)
+
+    try:
+        with pytest.raises(ValueError, match="edition or its producer changed"):
+            deliver(agent_id="another-writer")
+        with pytest.raises(ValueError, match="edition or its producer changed"):
+            deliver(digest="b" * 64)
+        with pytest.raises(ValueError, match="Goal lifetime changed"):
+            deliver(caller_goal_ref={**goal_ref, "goal_instance_id": "ginst_" + "b" * 32})
+        assert store.messages(sid) == before[1]
+        bundle_path = tmp_path / "report-bundle.json"
+        bundle_path.write_text(json.dumps(review_bundle("One exact edition")))
+        result = {}
+        assert handle_periodic_report_command(argparse.Namespace(command="periodic-report",
+            periodic_report_command="request-review", goal_id="research", agent_id="writer",
+            bundle_json=str(bundle_path), max_input_bytes=1024 * 1024, session_id=None, execute=True,
+            chat_url=f"http://127.0.0.1:{server.server_port}"), runtime_root_arg=str(root),
+            registry_path=runtime.registry_path, output_format=lambda _: "json",
+            print_payload=lambda payload, *_: result.update(payload)) == 0
+        receipt = result["delivery"]
+        assert receipt["status"] == "delivered_to_steward" and receipt["delivered"] is True
+        assert deliver() == receipt
+        messages = store.messages(sid)
+        assert len(messages) == len(before[1]) + 1
+        assert messages[-1]["message_id"] == receipt["message_id"] and "One exact edition" in messages[-1]["text"]
+        assert messages[-1]["role"] == "agent" and messages[-1]["origin"] == "periodic_report"
+        assert read_report_review(**scope, todo_id=first["todo_id"])["review"]["status"] == "open"
+        assert capture.read_bytes() == before[0]
+        with pytest.raises(HTTPError) as changed:
+            feedback(digest="b" * 64)
+        assert changed.value.code == 409
+        accepted = feedback()
+        assert feedback() == accepted
+        assert runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=10)["status"] == "completed"
+        messages = store.messages(sid)
+        feedback_rows = [row for row in messages if row["role"] == "user" and "Report feedback" in row["text"]]
+        assert len(feedback_rows) == 1 and first["bundle_sha256"] in feedback_rows[0]["text"]
+        bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
+                           executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
+        with pytest.raises(ValueError, match="authorized report conversation is unavailable"):
+            deliver()
+        with pytest.raises(HTTPError) as revoked:
+            feedback(text="A new message after the grant changes")
+        assert revoked.value.code == 409 and store.messages(sid) == messages
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_app_steward_snapshot_lock_fences_and_nonblocking_discovery(steward):  # noqa: F811
     import threading
     from concurrent.futures import ThreadPoolExecutor

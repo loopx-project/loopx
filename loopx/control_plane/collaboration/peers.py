@@ -115,7 +115,17 @@ def require_operation_id(value: str) -> str:
 
 def original_conversation_request(root, registry, goal_id, agent_id, *, operation,
                                   parameters, chat_url="http://127.0.0.1:8767", caller_goal_ref=None):
-    """Use the current Chat host; loopback IO never substitutes a requester identity."""
+    """Capture the exact registered source before the receiving host revalidates it."""
+    with collaboration_goal_scope(registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref) as scope:
+        if not scope.exact:
+            raise ValueError("original conversation requests require an exact Goal instance")
+        requester = {"goal_ref": scope.caller_goal_ref, "agent_id": agent_id}
+    return request_local_chat_collaboration(root, operation=operation, parameters=parameters,
+                                            requester=requester, chat_url=chat_url)
+
+
+def request_local_chat_collaboration(root, *, operation, parameters, requester, chat_url):
+    """Transport to the local Chat service. The operation owns requester admission."""
     import ipaddress
     import json
     from urllib.error import HTTPError
@@ -131,13 +141,8 @@ def original_conversation_request(root, registry, goal_id, agent_id, *, operatio
         loopback = False
     if not loopback or address.scheme != "http" or address.path not in ("", "/") or address.username is not None or address.password is not None or address.query or address.fragment:
         raise ValueError("original conversation requests require the intended local Chat service URL")
-    # Capture the exact registered source before IO, then let the receiving
-    # host independently reread its source, grants and original Session.
-    with collaboration_goal_scope(registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref) as scope:
-        if not scope.exact:
-            raise ValueError("original conversation requests require an exact Goal instance")
-        payload = {**parameters, "operation": operation, "coordination_runtime_root": str(Path(root).resolve()),
-            "requester": {"goal_ref": scope.caller_goal_ref, "agent_id": agent_id}}
+    payload = {**parameters, "operation": operation, "coordination_runtime_root": str(Path(root).resolve()),
+               "requester": requester}
     request = Request(chat_url.rstrip("/") + "/api/chat/collaboration",
         data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
     class OriginalHostOnly(HTTPRedirectHandler):
