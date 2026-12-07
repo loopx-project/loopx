@@ -465,9 +465,17 @@ export async function evaluateSettledTodoUnitMetaDecision(params: {
 
     const trigger = typeof decision.ratchet_trigger === 'string' ? decision.ratchet_trigger : 'none'
     const disposition = typeof decision.ratchet_disposition === 'string' ? decision.ratchet_disposition : 'continue_probing'
-    const workspaceRestored = report.workspace_restored === true
+    const requiresRestore = decision.should_restore_incumbent === true
+    const workspaceRestored = report.workspace_restored === true && report.restored_tree_verified === true
+    if (requiresRestore && !workspaceRestored) {
+      throw new LoopXCliError(
+        'invalid_schema',
+        'checkpoint-ratchet requested incumbent restoration without verified workspace restoration',
+        false,
+      )
+    }
     const restoredTreeOid = typeof report.restored_tree_oid === 'string' ? report.restored_tree_oid : null
-    const shouldFork = decision.should_fork_session === true && !isTerminal
+    const shouldFork = decision.should_fork_session === true && !isTerminal && (!requiresRestore || workspaceRestored)
     const brief = decodeCounterfactualForkBrief(decision.counterfactual_fork_brief)
 
     let forkedNewSession = false

@@ -514,4 +514,179 @@ describe('TodoUnitMetaDecision (5-stage H2 checkpoint ratchet & counterfactual s
       await rm(cwd, { recursive: true, force: true })
     }
   })
+
+  it('refuses to fork a counterfactual session when workspace restoration is blocked or unverified', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'dsh-meta-conflict-'))
+    const harness = await createActivatedDriverHarness(cwd, 'sess-h2-conflict')
+    try {
+      let settled = false
+      const forkCleanSession = vi.fn(async () => ({ forked: true, newSessionId: 'sess-should-not-fork' }))
+      const outcomes: TodoUnitMetaDecisionOutcome[] = []
+
+      const runner: FileRunner = async (_file, args) => {
+        if (args.includes('resolve-agent-thread')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              schema_version: 'loopx_thread_agent_binding_resolution_v0',
+              ok: true,
+              status: 'bound',
+              host_surface: 'deepseek-harness-native',
+              thread_id: String(harness.agent.id),
+              goal_id: 'goal-opt',
+              agent_id: 'solver',
+              matches: [{ goal_id: 'goal-opt', agent_id: 'solver' }],
+            }),
+            stderr: '',
+          }
+        }
+        if (args.includes('quota') && args.includes('should-run')) {
+          const turnIdIdx = args.indexOf('--turn-instance-id')
+          const turnId = turnIdIdx >= 0 ? args[turnIdIdx + 1] : 'turn-c'
+          const todoId = settled ? 'todo_2' : 'todo_1'
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              mode: 'should-run',
+              goal_id: 'goal-opt',
+              should_run: true,
+              agent_identity: { agent_id: 'solver', registered: true },
+              heartbeat_receipt: {
+                schema_version: 'heartbeat_receipt_v0',
+                status: 'committed',
+                turn_instance_id: turnId,
+                settlement_identity: { goal_id: 'goal-opt', agent_id: 'solver', turn_instance_id: turnId, todo_id: todoId },
+              },
+              selected_todo: { todo_id: todoId },
+            }),
+            stderr: '',
+          }
+        }
+        if (args.includes('heartbeat-prompt')) {
+          const turnIdIdx = args.indexOf('--turn-instance-id')
+          const turnId = turnIdIdx >= 0 ? args[turnIdIdx + 1] : 'turn-c'
+          const todoId = settled ? 'todo_2' : 'todo_1'
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              schema_version: 'heartbeat_agent_input_v1',
+              ok: true,
+              goal_id: 'goal-opt',
+              agent_id: 'solver',
+              turn_instance_id: turnId,
+              selected_todo_id: todoId,
+              task_body: `LOOPX_TURN=${turnId} Work on ${todoId}`,
+            }),
+            stderr: '',
+          }
+        }
+        if (args.includes('receipt') && args.includes('--include-settlement')) {
+          const turnIdIdx = args.indexOf('--turn-instance-id')
+          const turnId = turnIdIdx >= 0 ? args[turnIdIdx + 1] : 'turn-c1'
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              schema_version: 'quota_receipt_readback_v0',
+              ok: true,
+              goal_id: 'goal-opt',
+              agent_id: 'solver',
+              turn_instance_id: turnId,
+              heartbeat_receipt: {
+                status: 'committed',
+                turn_instance_id: turnId,
+                settlement_identity: {
+                  goal_id: 'goal-opt',
+                  agent_id: 'solver',
+                  todo_id: 'todo_1',
+                  turn_instance_id: turnId,
+                },
+              },
+              settlement_verified: true,
+              completion_receipt: {
+                todo_id: 'todo_1',
+                completion_receipt_id: 'rcpt-todo-1',
+                exit_code: 0,
+                sha256: '5'.repeat(64),
+                source_ref: { path: '.loopx/receipts/todo_1.json', sha256: '6'.repeat(64) },
+              },
+            }),
+            stderr: '',
+          }
+        }
+        if (args.includes('checkpoint-ratchet')) {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              schema_version: 'loopx_explore_checkpoint_ratchet_report_v0',
+              error: 'workspace_restore_conflict',
+              restore_conflict: {
+                reason: 'ignored_or_excluded_path_collision',
+                target_tree_oid: '1'.repeat(40),
+                conflicting_paths: ['config/generated.log'],
+              },
+              workspace_restored: false,
+              restored_tree_oid: null,
+              restored_tree_verified: false,
+              decision: {
+                schema_version: 'checkpoint_ratchet_decision_v0',
+                ratchet_trigger: 'verification_gate_failed',
+                ratchet_disposition: 'restore_incumbent_and_fork_session',
+                should_capture_incumbent: false,
+                should_restore_incumbent: true,
+                should_fork_session: true,
+                counterfactual_fork_brief: SAMPLE_FORK_BRIEF,
+              },
+            }),
+            stderr: '',
+          }
+        }
+        throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+      }
+
+      const driver = new LoopXContinuationDriver({
+        isLiveAgent: () => true,
+        runner,
+        resolveCommand: async () => ({ file: 'loopx', prefix: [], skillCommand: 'loopx', version: 'loopx 2.4.0' }),
+        todoUnitMetaDecision: {
+          enabled: true,
+          profilesPath: 'profiles.json',
+          forkCleanSession,
+          onOutcome: outcome => { outcomes.push(outcome) },
+        },
+      })
+
+      driver.observeAgent(harness.agent)
+      await vi.waitFor(() => {
+        expect(harness.queued.length).toBe(1)
+      })
+
+      const queuedMsg = harness.queued.shift()!
+      driver.onInboxClaimed(harness.agent, queuedMsg)
+      harness.setStatus('running')
+      driver.onSessionEvent(harness.agent, harness.session.append('user/message', queuedMsg, { surfaceOp: 'append' }))
+      driver.onSessionEvent(harness.agent, harness.session.append('turn/start', { turn: 2 }))
+      driver.onSessionEvent(harness.agent, harness.session.append('step/start', { turn: 2, step: 1 }))
+      driver.onSessionEvent(harness.agent, harness.session.append('turn/end', { turn: 2, reason: { kind: 'completed' } }))
+
+      settled = true
+      harness.setStatus('idle')
+      driver.onAgentStatus(harness.agent, 'idle')
+
+      await vi.waitFor(() => {
+        expect(outcomes.length).toBe(1)
+      })
+
+      expect(forkCleanSession).not.toHaveBeenCalled()
+      expect(outcomes[0]!.status).toBe('error_kept_raw')
+      expect(outcomes[0]!.workspaceRestored).toBe(false)
+      expect(outcomes[0]!.forkedNewSession).toBe(false)
+
+      await driver.dispose('removal')
+    } finally {
+      await harness.dispose()
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
 })

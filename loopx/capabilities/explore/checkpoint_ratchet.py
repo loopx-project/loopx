@@ -135,13 +135,108 @@ def capture_workspace_git_tree(
     return tree_oid, state_sha, pinned
 
 
+class WorkspaceRestoreConflictError(ValueError):
+    """Raised before workspace mutation when restoring a Git tree would overwrite or unlink excluded content."""
+
+    def __init__(self, *, target_tree_oid: str, conflicting_paths: list[str]) -> None:
+        unique = tuple(sorted(dict.fromkeys(conflicting_paths)))
+        self.target_tree_oid = target_tree_oid
+        self.conflicting_paths = unique
+        joined = ", ".join(unique[:8])
+        super().__init__(
+            f"workspace restore to {target_tree_oid} blocked by snapshot-excluded path collision: {joined}"
+        )
+
+
+def _parent_within_root_no_symlink(root: Path, rel_posix: str) -> bool:
+    parts = [part for part in rel_posix.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        return False
+    cur = root
+    for seg in parts[:-1]:
+        cur = cur / seg
+        if cur.is_symlink():
+            return False
+    try:
+        return cur.resolve().is_relative_to(root)
+    except OSError:
+        return False
+
+
+def _detect_restore_workspace_conflicts(
+    root: Path,
+    *,
+    target_paths: set[str],
+    managed_current_paths: set[str],
+) -> list[str]:
+    conflicts: set[str] = set()
+    for tp in target_paths:
+        if _is_protected_relpath(tp):
+            conflicts.add(tp)
+
+    ignored_files_proc = _git_run(["ls-files", "-z", "-o", "-i", "--exclude-standard"], cwd=root)
+    ignored_files = {
+        entry.decode("utf-8").rstrip("/")
+        for entry in ignored_files_proc.stdout.split(b"\x00")
+        if entry and not _is_protected_relpath(entry.decode("utf-8").rstrip("/"))
+    }
+    ignored_dirs_proc = _git_run(["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"], cwd=root)
+    ignored_entries = ignored_files | {
+        entry.decode("utf-8").rstrip("/")
+        for entry in ignored_dirs_proc.stdout.split(b"\x00")
+        if entry and not _is_protected_relpath(entry.decode("utf-8").rstrip("/"))
+    }
+
+    target_ancestors: set[str] = set()
+    for tp in target_paths:
+        parts = tp.split("/")
+        for idx in range(1, len(parts)):
+            target_ancestors.add("/".join(parts[:idx]))
+
+    for tp in target_paths:
+        prefix = f"{tp}/"
+        for ig in ignored_entries:
+            if ig == tp or ig.startswith(prefix):
+                conflicts.add(ig)
+        cand = root / tp
+        if not os.path.lexists(cand):
+            continue
+        if not cand.is_symlink() and cand.is_dir():
+            for dirpath, dirnames, filenames in os.walk(cand, followlinks=False):
+                dir_base = Path(dirpath)
+                for dname in list(dirnames):
+                    sub_dir = dir_base / dname
+                    rel_dir = sub_dir.relative_to(root).as_posix()
+                    if sub_dir.is_symlink() and rel_dir not in managed_current_paths:
+                        conflicts.add(rel_dir)
+                    elif rel_dir in ignored_entries:
+                        conflicts.add(rel_dir)
+                for fname in filenames:
+                    sub_file = dir_base / fname
+                    rel_file = sub_file.relative_to(root).as_posix()
+                    if _is_protected_relpath(rel_file) or rel_file not in managed_current_paths:
+                        conflicts.add(rel_file)
+        elif tp not in managed_current_paths:
+            conflicts.add(tp)
+
+    for anc in target_ancestors:
+        anc_path = root / anc
+        if not os.path.lexists(anc_path):
+            continue
+        if anc_path.is_symlink() or not anc_path.is_dir():
+            if _is_protected_relpath(anc) or anc not in managed_current_paths or anc in ignored_entries:
+                conflicts.add(anc)
+
+    return sorted(conflicts)
+
+
 def restore_workspace_git_tree(
     workspace_dir: Path,
     *,
     tree_oid: str,
 ) -> bool:
     """Atomically restore tracked and non-ignored workspace files to `tree_oid`
-    without touching HEAD, real `.git/index`, `.loopx/`, or `.local/`."""
+    without touching HEAD, real `.git/index`, `.loopx/`, `.local/`, or Git-ignored paths."""
     root = verify_git_worktree_root(workspace_dir)
     normalized_oid = tree_oid.strip().lower()
     if not _GIT_OID_RE.match(normalized_oid):
@@ -163,21 +258,43 @@ def restore_workspace_git_tree(
         for entry in current_proc.stdout.split(b"\x00")
         if entry
     ]
+    managed_current_paths = {
+        rel_posix for rel_posix in current_paths if not _is_protected_relpath(rel_posix)
+    }
+
+    conflicts = _detect_restore_workspace_conflicts(
+        root,
+        target_paths=target_paths,
+        managed_current_paths=managed_current_paths,
+    )
+    if conflicts:
+        raise WorkspaceRestoreConflictError(
+            target_tree_oid=normalized_oid,
+            conflicting_paths=conflicts,
+        )
+
     for rel_posix in current_paths:
         if _is_protected_relpath(rel_posix) or rel_posix in target_paths:
             continue
-        candidate = (root / rel_posix).resolve()
-        if not candidate.is_relative_to(root):
+        if not _parent_within_root_no_symlink(root, rel_posix):
             continue
-        if candidate.is_file() or candidate.is_symlink():
+        candidate = root / rel_posix
+        if candidate.is_symlink() or candidate.is_file():
             candidate.unlink(missing_ok=True)
             parent = candidate.parent
-            while parent != root and parent.is_dir():
+            while parent != root and parent.is_dir() and not parent.is_symlink():
                 try:
                     parent.rmdir()
                 except OSError:
                     break
                 parent = parent.parent
+
+    # Prune any remaining empty non-ignored directories blocking a target leaf file.
+    for tp in sorted(target_paths):
+        cand = root / tp
+        if os.path.lexists(cand) and not cand.is_symlink() and cand.is_dir():
+            for dirpath, _dirnames, _filenames in os.walk(cand, topdown=False, followlinks=False):
+                Path(dirpath).rmdir()
 
     with tempfile.TemporaryDirectory(prefix="loopx-cp-restore-") as tmpdir:
         temp_index = Path(tmpdir) / "index"
@@ -445,7 +562,29 @@ def run_goal_checkpoint_ratchet(
         inc_cp = _as_dict(decision.get("incumbent_checkpoint"))
         target_tree = inc_cp.get("tree_oid")
         if decision.get("should_restore_incumbent") is True and isinstance(target_tree, str) and target_tree:
-            restored_tree_verified = restore_workspace_git_tree(root, tree_oid=target_tree)
+            try:
+                restored_tree_verified = restore_workspace_git_tree(root, tree_oid=target_tree)
+            except WorkspaceRestoreConflictError as conflict_exc:
+                return {
+                    "ok": False,
+                    "schema_version": CHECKPOINT_RATCHET_REPORT_SCHEMA,
+                    "error": "workspace_restore_conflict",
+                    "restore_conflict": {
+                        "reason": "ignored_or_excluded_path_collision",
+                        "target_tree_oid": conflict_exc.target_tree_oid,
+                        "conflicting_paths": list(conflict_exc.conflicting_paths),
+                    },
+                    "goal_id": goal_id,
+                    "node_id": node_id,
+                    "executed": False,
+                    "captured_tree_oid": tree_oid,
+                    "captured_source_state_sha256": state_sha,
+                    "incumbent_ref_pinned": ref_pinned,
+                    "workspace_restored": False,
+                    "restored_tree_oid": None,
+                    "restored_tree_verified": False,
+                    "decision": decision,
+                }
             if not restored_tree_verified:
                 raise ValueError(f"restored workspace tree did not match incumbent tree {target_tree}")
             workspace_restored = True

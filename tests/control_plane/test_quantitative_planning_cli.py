@@ -1196,3 +1196,99 @@ def test_checkpoint_ratchet_git_tree_multi_file_rollback_and_dead_end_ledger_cli
     assert cp3["decision"]["should_fork_session"] is False
     assert (src_dir / "helper.py").read_text(encoding="utf-8") == "FACTOR = 3\n"
     assert not (src_dir / "dead_end_extra.py").exists()
+
+    # Step 4: File-to-directory transition with Git-ignored content inside the replacement directory
+    (project / ".gitignore").write_text("__pycache__/\n*.log\n", encoding="utf-8")
+    (project / "config").write_text("mode=incumbent_fast\n", encoding="utf-8")
+    (src_dir / "kernel.py").write_text("VALUE = 30\n", encoding="utf-8")
+    rc, cp4 = _run_cli(
+        registry_path, runtime,
+        "explore", "checkpoint-ratchet",
+        "--goal-id", GOAL_ID,
+        "--profiles-json", str(profiles_file),
+        "--checkpoint-id", "cp:todo_4_incumbent_file",
+        "--workspace-dir", str(project),
+        "--eval-cmd-json", probe_argv_json,
+        "--open-todos-remaining", "2",
+        "--execute",
+        cwd=project,
+    )
+    assert rc == 0, cp4
+    assert cp4["decision"]["should_capture_incumbent"] is True
+    file_incumbent_tree = cp4["captured_tree_oid"]
+
+    # Candidate replaces regular file `config` with directory `config/` containing untracked + ignored `.log`
+    (project / "config").unlink()
+    (project / "config").mkdir()
+    (project / "config" / "settings.json").write_text('{"mode": "candidate_dir"}\n', encoding="utf-8")
+    (project / "config" / "generated.log").write_text("keep-ignored-diagnostic-log\n", encoding="utf-8")
+    (src_dir / "kernel.py").write_text("VALUE = 5\n", encoding="utf-8")
+    (src_dir / "dead_end_extra.py").write_text("FAIL_PROBE = True\n", encoding="utf-8")
+
+    # Preview mode preserves all edits and ignored files
+    rc_prev, cp5_prev = _run_cli(
+        registry_path, runtime,
+        "explore", "checkpoint-ratchet",
+        "--goal-id", GOAL_ID,
+        "--profiles-json", str(profiles_file),
+        "--checkpoint-id", "cp:todo_5_dir_conflict",
+        "--workspace-dir", str(project),
+        "--eval-cmd-json", probe_argv_json,
+        "--open-todos-remaining", "2",
+        cwd=project,
+    )
+    assert rc_prev == 0, cp5_prev
+    assert cp5_prev["executed"] is False
+    assert cp5_prev["workspace_restored"] is False
+    assert (project / "config" / "generated.log").read_text(encoding="utf-8") == "keep-ignored-diagnostic-log\n"
+    assert (project / "config" / "settings.json").read_text(encoding="utf-8") == '{"mode": "candidate_dir"}\n'
+
+    # Execute mode MUST fail closed before deleting ANY untracked/edited/ignored content!
+    rc_conf, cp5_conf = _run_cli(
+        registry_path, runtime,
+        "explore", "checkpoint-ratchet",
+        "--goal-id", GOAL_ID,
+        "--profiles-json", str(profiles_file),
+        "--checkpoint-id", "cp:todo_5_dir_conflict",
+        "--workspace-dir", str(project),
+        "--eval-cmd-json", probe_argv_json,
+        "--open-todos-remaining", "2",
+        "--execute",
+        cwd=project,
+    )
+    assert rc_conf == 1, cp5_conf
+    assert cp5_conf["ok"] is False
+    assert cp5_conf["error"] == "workspace_restore_conflict"
+    assert cp5_conf["workspace_restored"] is False
+    assert cp5_conf["restored_tree_verified"] is False
+    assert "config/generated.log" in cp5_conf["restore_conflict"]["conflicting_paths"]
+    assert (project / "config" / "generated.log").read_text(encoding="utf-8") == "keep-ignored-diagnostic-log\n"
+    assert (project / "config" / "settings.json").read_text(encoding="utf-8") == '{"mode": "candidate_dir"}\n'
+    assert (src_dir / "kernel.py").read_text(encoding="utf-8") == "VALUE = 5\n"
+    assert (src_dir / "dead_end_extra.py").is_file()
+
+    # Contrast: once ignored `config/generated.log` is relocated outside `config/`, file-to-dir transition restores cleanly!
+    (project / "config" / "empty_sub").mkdir()
+    (project / "config" / "generated.log").rename(project / "preserved_root.log")
+    rc_ok, cp5_ok = _run_cli(
+        registry_path, runtime,
+        "explore", "checkpoint-ratchet",
+        "--goal-id", GOAL_ID,
+        "--profiles-json", str(profiles_file),
+        "--checkpoint-id", "cp:todo_5_dir_clean",
+        "--workspace-dir", str(project),
+        "--eval-cmd-json", probe_argv_json,
+        "--open-todos-remaining", "2",
+        "--execute",
+        cwd=project,
+    )
+    assert rc_ok == 0, cp5_ok
+    assert cp5_ok["ok"] is True
+    assert cp5_ok["workspace_restored"] is True
+    assert cp5_ok["restored_tree_oid"] == file_incumbent_tree
+    assert cp5_ok["restored_tree_verified"] is True
+    assert (project / "config").is_file()
+    assert (project / "config").read_text(encoding="utf-8") == "mode=incumbent_fast\n"
+    assert (project / "preserved_root.log").read_text(encoding="utf-8") == "keep-ignored-diagnostic-log\n"
+    assert (src_dir / "kernel.py").read_text(encoding="utf-8") == "VALUE = 30\n"
+    assert not (src_dir / "dead_end_extra.py").exists()
