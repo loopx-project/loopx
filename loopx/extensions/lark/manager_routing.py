@@ -499,14 +499,17 @@ def decide_manager_event(
         _is_provider_mention_for_identity(event, worker_identity)
         for worker_identity in worker_identities
     )
+    from .bot_loop_guard import classify_lark_event_sender
+
     profile = str(identity.get("sender_profile") or "default")
+    sender_kind = classify_lark_event_sender(event)
     raw_trigger = routing.get("turn_trigger")
     try:
         trigger = conversation_trigger(
             raw_trigger if raw_trigger is None or isinstance(raw_trigger, str) else str(raw_trigger),
             addressed=is_event_addressed_to_bot(event, identity),
-            bot_message=event.get("sender_type") == "app",
-            human=event.get("sender_type") == "user" and bool(event.get("sender_id")),
+            bot_message=sender_kind == "bot",
+            human=sender_kind == "human",
             historical=event.get("historical_context_only") is True,
             co_addressed_worker=co_addressed_worker,
         )
