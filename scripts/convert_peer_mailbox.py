@@ -66,6 +66,34 @@ def _validate_result_routes(db: sqlite3.Connection) -> None:
         raise ValueError("peer result routing index disagrees with its request")
 
 
+def _validate_terminal_turn(consumed: dict, delivery: dict) -> None:
+    # Some older snapshots have no bound Turn evidence. Compare the two
+    # authorities only when the snapshot carries both sides of the replay.
+    consumed_turn = consumed.get("turn_instance_id")
+    if consumed_turn is None or "model_turn" not in delivery:
+        return
+    observed = delivery["model_turn"]
+    if not isinstance(observed, dict) or observed.get("turn_instance_id") != consumed_turn:
+        raise ValueError("peer delivery and consumption Turn mismatch")
+
+
+def _validate_sqlite_terminal_turns(owner: Path, db: sqlite3.Connection) -> None:
+    delivery_column = "delivery" if db.execute("PRAGMA user_version").fetchone()[0] >= 3 else "NULL"
+    for rid, key, consumed, delivery in db.execute(
+        f"SELECT request_id, result_key, consumed, {delivery_column} FROM results WHERE consumed IS NOT NULL"
+    ):
+        terminal = peer_mailbox._decode(consumed)
+        if delivery is not None:
+            _validate_terminal_turn(terminal, peer_mailbox._decode(delivery))
+        elif terminal.get("turn_instance_id") is not None:
+            if not isinstance(rid, str) or not BARE_SHA256_PATTERN.fullmatch(rid):
+                raise ValueError("invalid mailbox address")
+            key = peer_mailbox._validated_result_key(key)
+            retained = owner / "replies" / rid / (key + ".delivery.json")
+            if retained.exists():
+                _validate_terminal_turn(terminal, _record(retained))
+
+
 def _addresses(owner: Path, sender: str, operation: str, row: dict):
     rid = row["request_id"]
     if not all(isinstance(key, str) and BARE_SHA256_PATTERN.fullmatch(key) for key in (sender, operation, rid)):
@@ -141,6 +169,9 @@ def _import(owner: Path) -> tuple[int, int]:
                 receipt = _record(consumed) if consumed.exists() else None
                 if receipt is not None:
                     peer_mailbox.validate_consumption_identity(receipt, row, result_path.stem)
+                    delivery = result_path.with_suffix(".delivery.json")
+                    if delivery.exists():
+                        _validate_terminal_turn(receipt, _record(delivery))
                 if not peer_mailbox._insert_result(db, result_path, value, consumed=receipt):
                     raise ValueError("peer result import failed")
                 stored = db.execute("SELECT body, consumed FROM results WHERE request_id=? AND result_key=?",
@@ -206,9 +237,11 @@ def _import(owner: Path) -> tuple[int, int]:
     return count, results
 
 
-def _export_delivery(path: Path, request: dict, key: str) -> None:
+def _export_delivery(path: Path, request: dict, key: str, consumed: dict | None) -> None:
     receipt = peer_mailbox.delivery_receipt(path)
     if receipt is None:
+        if consumed is not None and path.exists():
+            _validate_terminal_turn(consumed, _record(path))
         return
     scope = {"status": "delivered", "kind": "requester_cli_read", "goal_ref": request.get("goal_ref")}
     identity = {**scope, "request_id": request["request_id"], "result_key": key}
@@ -221,6 +254,8 @@ def _export_delivery(path: Path, request: dict, key: str) -> None:
                 or "read_token" in turn and (not isinstance(turn["read_token"], str)
                 or not BARE_SHA256_PATTERN.fullmatch(turn["read_token"]))):
             raise ValueError("peer delivery receipt has invalid Turn evidence")
+    if consumed is not None:
+        _validate_terminal_turn(consumed, receipt)
     if path.exists():
         prior = _record(path)
         # A validated File fallback can be older than the canonical SQLite receipt.
@@ -266,7 +301,6 @@ def _export(owner: Path) -> tuple[int, int]:
                 if not result_identity_matches(value, entry, result_path):
                     raise ValueError("unverified peer result in source snapshot")
                 _store(result_path, value)
-                _export_delivery(result_path.with_name(result_key + ".delivery.json"), row, result_key)
                 consumed = result_path.with_name(result_key + ".consumed.json")
                 receipt = peer_mailbox.consumption(consumed)
                 if receipt is None and consumed.exists():
@@ -274,6 +308,7 @@ def _export(owner: Path) -> tuple[int, int]:
                 if receipt is not None:
                     peer_mailbox.validate_consumption_identity(receipt, row, result_key)
                     _store(consumed, receipt)
+                _export_delivery(result_path.with_name(result_key + ".delivery.json"), row, result_key, receipt)
                 results += 1
             decision_path = owner / "decisions" / (rid + ".json")
             decision = peer_mailbox.receiver_decision(decision_path)
@@ -348,6 +383,7 @@ def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
             if database is not None:
                 with peer_mailbox._connection(database) as db:
                     _validate_result_routes(db)
+                    _validate_sqlite_terminal_turns(stage, db)
                 peer_mailbox.prepare_agenda_history(stage)
                 _index_receiver_history(stage, database)
                 with peer_mailbox._connection(database) as db:

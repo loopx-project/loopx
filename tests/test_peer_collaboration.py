@@ -2323,6 +2323,72 @@ def test_cold_reverse_export_validates_sqlite_only_receiver_decision(scenario, d
     assert not decision_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("source_format", "backend"),
+    [("sqlite", "file"), ("file", "sqlite"), ("sqlite", "sqlite"), ("mixed", "file"), ("mixed", "sqlite")],
+    ids=["reverse-export", "file-import", "sqlite-copy", "legacy-export", "legacy-copy"],
+)
+def test_cold_conversion_requires_matching_delivery_and_consumption_turn(scenario, source_format, backend):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns, return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "cold-turn-replay", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review the artifact", registry=registry)
+    return_result(root, "delivery", "reviewer", rid, "Verified the artifact", registry=registry)
+    original_turn = "sha256:" + "b" * 64
+    page = read_turn_peer_returns(root, registry, "delivery", "builder",
+                                  turn_instance_id=original_turn, caller_goal_ref=None, cursor=None)
+    offered, = page["items"]
+    token = offered["read_token"]
+    assert consume_return(root, "delivery", "builder", rid, registry=registry, turn_instance_id=original_turn,
+                          disposition="accepted", read_token=token)["status"] == "consumed"
+
+    file_root = root / "known-good-file"
+    file_owner = _root(file_root)
+    file_owner.parent.mkdir(parents=True)
+    sqlite_owner = _root(root)
+    assert convert(sqlite_owner, file_owner, "file") == (1, 1)
+    assert consume_return(file_root, "delivery", "builder", rid, registry=registry,
+                          turn_instance_id=original_turn, disposition="accepted", read_token=token)["replay"]
+
+    different_turn = "sha256:" + "c" * 64
+    retained = f"replies/{rid}/conclusion.consumed.json"
+    if source_format == "file":
+        source, observed = file_owner, file_owner / retained
+        consumed = json.loads(observed.read_text(encoding="utf-8"))
+        observed.write_text(json.dumps({**consumed, "turn_instance_id": different_turn}), encoding="utf-8")
+    else:
+        source, observed = sqlite_owner, sqlite_owner / DATABASE
+        (sqlite_owner / retained).unlink()
+        with closing(sqlite3.connect(observed)) as db, db:
+            db.execute("UPDATE results SET consumed=json_set(consumed, '$.turn_instance_id', ?) WHERE request_id=?",
+                       (different_turn, rid))
+            if source_format == "mixed":
+                delivery = f"replies/{rid}/conclusion.delivery.json"
+                (sqlite_owner / delivery).write_bytes((file_owner / delivery).read_bytes())
+                db.execute("UPDATE results SET delivery=NULL WHERE request_id=?", (rid,))
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+    original_bytes = observed.read_bytes()
+    rejected = root / "rejected-conflicting-turn"
+    with pytest.raises(ValueError, match="peer delivery and consumption Turn mismatch"):
+        convert(source, rejected, backend)
+    assert not rejected.exists()
+    assert observed.read_bytes() == original_bytes
+
+
 def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):
     from contextlib import closing
     import sqlite3

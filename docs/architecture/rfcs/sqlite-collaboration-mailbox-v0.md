@@ -170,6 +170,8 @@ Both directions verify that each SQLite result's indexed sender, recipient and o
 
 Reverse export uses ordinary Inbox checks to validate SQLite-only receiver decisions and each result's body and history. An invalid identity, decision, or result body blocks publication and preserves the source snapshot, including when SQLite's structural checks pass.
 
+When the snapshot records both Turn identities for a result, cold conversion checks that the readback and terminal consumption refer to the same Turn. A conflict blocks publication of the destination and preserves the input snapshot for recovery.
+
 The cold File import writes requests, results and terminal receipts in one FULL-synchronous transaction with foreign keys enabled on the private staging database. Each record is read back before commit. The staged directory is published after index rebuilding, route checks and database validation.
 
 For an existing SQLite snapshot, validation of retained receiver entries reuses one connection on the staged copy. The backfill loads decision presence with each bounded request batch. It keeps the archived SQLite decision authoritative when present and reads legacy decision files for the remaining rows.
