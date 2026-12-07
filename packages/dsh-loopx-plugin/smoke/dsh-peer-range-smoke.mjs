@@ -18,8 +18,10 @@ const guard = installer.match(/node -e '([\s\S]*?)'\s*\|\|/)
 assert(guard, 'the source installer must check Node before installing dependencies')
 for (const [version, expected] of [
   ['22.19.0', false], ['22.22.2', false], ['22.22.3-rc.1', false],
-  ['22.22.3', true], ['22.23.0', true], ['22.23.0-rc.1', false],
-  ['23.0.0', false], ['24.0.0-rc.1', false], ['24.0.0', true], ['24.20.0', true],
+  ['22.22.3', false], ['22.23.0', false], ['23.0.0', false],
+  ['24.0.0-rc.1', false], ['24.0.0', false], ['24.20.9', false],
+  ['24.21.0-rc.1', false], ['24.21.0', true], ['24.23.0', true],
+  ['25.0.0-rc.1', false], ['25.0.0', true],
 ]) {
   assert.equal(satisfies(version, manifest.engines.node), expected, `package Node range: ${version}`)
   const rejected = Symbol('unsupported Node')
