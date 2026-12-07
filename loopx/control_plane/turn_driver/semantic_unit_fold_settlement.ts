@@ -17,7 +17,6 @@ import {
   computeTurnParentPrefixDigest,
   evaluateHostHistoryErasureSafety,
   indexSourceNumberTokens,
-  mergeSemanticUnitFactLists,
   partitionExploratoryContextForFold,
   partitionForCoveredFoldSpan,
   sha256Hex,
@@ -25,6 +24,7 @@ import {
   stripInternalSemanticUnitFoldAuditFields,
   type SemanticUnitSourceNumbers,
 } from "./semantic_unit_fold_core.ts";
+import {validateReplayedSemanticUnitVerifierGate} from "./verifier_hook_contract.ts";
 
 const DEFAULT_TOKENIZER_ENCODING = "o200k_base";
 const SUPPORTED_TOKENIZER_ENCODINGS = new Set([
@@ -157,6 +157,7 @@ function buildKeepRawProjectionPayload(params: {
   readonly openObligations: string[];
   readonly reason: string;
   readonly historyErasureMode?: string | undefined;
+  readonly verifierGate?: JsonObject | null | undefined;
 }): JsonObject {
   const receiptMu = asJsonRecord(params.latestFold.receipt_mu);
   const preservedFailures = params.failureFacts.length > 0
@@ -165,6 +166,10 @@ function buildKeepRawProjectionPayload(params: {
   const preservedObligations = params.openObligations.length > 0
     ? params.openObligations
     : cleanStringArray(receiptMu.open_obligations);
+  const verifierGateOutcome =
+    params.verifierGate !== undefined
+      ? params.verifierGate
+      : jsonObject(params.latestFold.verifier_gate);
   return {
     schema_version:
       typeof params.latestFold.schema_version === "string" && params.latestFold.schema_version
@@ -186,6 +191,7 @@ function buildKeepRawProjectionPayload(params: {
     ...(params.historyErasureMode !== undefined
       ? {history_erasure_mode: params.historyErasureMode}
       : {}),
+    ...(verifierGateOutcome !== null ? {verifier_gate: verifierGateOutcome} : {}),
     error_observation: `Todo semantic-unit fold kept raw context (${params.reason}).`,
   };
 }
@@ -227,7 +233,11 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
   const failureFacts = cleanStringArray(latestFold.preserved_failure_facts);
   const openObligations = cleanStringArray(latestFold.preserved_open_obligations);
 
-  const failKeepRaw = (reason: string, historyErasureMode?: string): JsonObject => {
+  const failKeepRaw = (
+    reason: string,
+    historyErasureMode?: string,
+    verifierGateOverride?: JsonObject | null,
+  ): JsonObject => {
     const foldPayload = buildKeepRawProjectionPayload({
       latestFold,
       contextEpoch,
@@ -236,6 +246,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
       openObligations,
       reason,
       historyErasureMode,
+      verifierGate: verifierGateOverride,
     });
     return {
       decision: "keep_raw",
@@ -246,6 +257,28 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
   if (conflictReason !== null) return failKeepRaw(conflictReason);
   if (latestFold.operator !== "FoldToReceipt") {
     return failKeepRaw(String(latestFold.fallback_reason ?? "fold_not_committed"));
+  }
+  const sameTodoFoldCfgObligations =
+    typeof foldCfg.todo_id === "string" && foldCfg.todo_id.trim() === foldedTodo
+      ? cleanStringArray(foldCfg.open_obligations)
+      : [];
+  const verifierReplayCheck = validateReplayedSemanticUnitVerifierGate({
+    cached_fold: latestFold,
+    verifier_gate: foldCfg.verifier_gate,
+    context: {
+      todo_id: foldedTodo,
+      context_epoch: contextEpoch,
+      goal_id: goalId,
+      has_open_obligations: openObligations.length > 0 || sameTodoFoldCfgObligations.length > 0,
+    },
+    mode: "next_turn_projection",
+  });
+  if (verifierReplayCheck.enabled && !verifierReplayCheck.valid) {
+    return failKeepRaw(
+      verifierReplayCheck.fallback_reason ?? "verifier_gate_keep_raw",
+      undefined,
+      verifierReplayCheck.outcome,
+    );
   }
   if (latestFold.context_epoch !== contextEpoch) {
     return failKeepRaw("context_epoch_mismatch");
@@ -305,6 +338,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
         : foldMarker)
     : null;
 
+  const committedVerifierGate = jsonObject(latestFold.verifier_gate);
   const projectedFold: JsonObject = {
     schema_version: latestFold.schema_version ?? SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
     operator: "FoldToReceipt",
@@ -325,6 +359,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     receipt_sha256: latestFold.receipt_sha256 ?? null,
     replayed: true,
     history_erasure_mode: erasureSafety.executionMode,
+    ...(committedVerifierGate !== null ? {verifier_gate: committedVerifierGate} : {}),
   };
 
   const encodingName = optionalNonEmptyString(foldCfg.tokenizer_encoding, "tokenizer_encoding") ?? DEFAULT_TOKENIZER_ENCODING;
@@ -458,13 +493,6 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
   const recordedBaseline = rawInput.recorded_baseline ?? null;
   const sourceNumbers = resolveSourceNumbers(rawInput);
 
-  const failureFacts = mergeSemanticUnitFactLists(
-    Array.isArray(foldCfg.failure_facts) ? foldCfg.failure_facts : [],
-  );
-  const openObligations = mergeSemanticUnitFactLists(
-    Array.isArray(foldCfg.open_obligations) ? foldCfg.open_obligations : [],
-  );
-
   let completionReceipt: JsonObject | null;
   if (foldCfg.completion_receipt === false) {
     completionReceipt = null;
@@ -476,8 +504,8 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
       completion_receipt_id: receiptId,
       exit_code: 0,
       sha256: sha256Hex(stableJsonStringify(completionRecord, sourceNumbers)),
-      failure_facts: failureFacts,
-      open_obligations: openObligations,
+      failure_facts: foldCfg.failure_facts ?? [],
+      open_obligations: foldCfg.open_obligations ?? [],
       source_ref: sourceRef,
     };
   }
@@ -549,6 +577,7 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
 
   const foldEvalReq: JsonObject = {
     ...sanitizedFoldCfg,
+    goal_id: goalId,
     todo_id: todoId,
     turn_instance_id: turnInstanceId,
     prefix_digest: prefixDigest,

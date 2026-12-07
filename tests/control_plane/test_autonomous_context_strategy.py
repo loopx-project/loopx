@@ -1192,15 +1192,14 @@ raise SystemExit(1)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_late_rollout_append_after_fresh_planning_falls_back_to_resume_and_rejects_adoption(
+@pytest.mark.parametrize("changed_source", ["rollout_before_freeze", "binding_after_freeze"])
+def test_late_source_change_prevents_stale_codex_epoch_reset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    changed_source: str,
 ) -> None:
-    """If native rollout appends after initial planning selects `fresh` but before context freeze,
-    the same `turn run-once` must restore `resume` on the original session, omit the handoff,
-    and record the staged EpochReset as discarded rather than `adopted_and_settled`.
-    """
+    """Revalidate native history at freeze and the binding again before dispatch."""
     import contextlib
     import io
     from loopx.cli import main as cli_main
@@ -1324,7 +1323,9 @@ for raw in sys.stdin:
     fake_codex.chmod(0o700)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    def _run_cli_turn(instance_id: str, *, iter_ctx: str = "resume") -> dict[str, object]:
+    def _run_cli_turn(
+        instance_id: str, *, iter_ctx: str = "resume", expect_success: bool = True,
+    ) -> dict[str, object]:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cli_main(
@@ -1366,15 +1367,38 @@ for raw in sys.stdin:
                 ]
             )
         out = json.loads(buf.getvalue())
-        assert rc == 0 and out["ok"] is True, out
+        assert ((rc == 0 and out["ok"] is True) == expect_success), out
         return out
 
     # Turn 1 settles Todo 1 on `sess-native-1` and stages EpochReset for Turn 2.
     _run_cli_turn("late-t1")
 
+    orig_attach = turn_context_mod.attach_turn_context
+    if changed_source == "binding_after_freeze":
+        lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": ""}
+        original = _read_codex_cli_session_document(runtime, lineage=lineage, session_scope="agent")
+        assert original is not None
+        replacement = {}
+
+        def _replace_after_context_freeze(payload, **kwargs):
+            result = orig_attach(payload, **kwargs)
+            assert payload["context_strategy_state"]["handoff_delivered"] is True
+            replacement.update(_store_codex_cli_session(
+                runtime, lineage=lineage, session_scope="agent", session_id=original["session_id"],
+                goal_ref=original.get("goal_ref"), session_profile_digest="e" * 64,
+                expected_document=original,
+            ))
+            return result
+
+        monkeypatch.setattr(turn_context_mod, "attach_turn_context", _replace_after_context_freeze)
+        _run_cli_turn("late-t2", expect_success=False)
+        assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == 1
+        assert replacement
+        assert _read_codex_cli_session_document(runtime, lineage=lineage, session_scope="agent") == replacement
+        return
+
     # Inject a benign append to `rollout-sess-native-1.jsonl` AFTER initial planning
     # already chose `fresh`, right when `attach_turn_context` begins assembling host input!
-    orig_attach = turn_context_mod.attach_turn_context
     injected_once = {"done": False}
 
     def _late_append_before_context_freeze(payload, **kwargs):
@@ -1420,3 +1444,192 @@ for raw in sys.stdin:
     )
     assert "last_settled_epoch_reset" not in state_after_t3
     assert state_after_t3["last_invalidated_epoch_reset"]["status"] == "discarded_stale_source"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("decision", [
+    "accept", "reject", "concurrent", "profile_changed_before_backup",
+    "legacy_ledger_only", "legacy_codex_usage",
+])
+def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, decision: str,
+) -> None:
+    import contextlib
+    import hashlib
+    import io
+
+    from loopx.capabilities.context_strategy import turn_hooks
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.control_plane.turn_driver.codex_sessions import _session_path, select_codex_cli_session
+    from loopx.hosts.dsh import turn_host_adapter
+    from loopx.hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
+    from tests.test_loopx_turn_driver import _turn_journal, _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-dsh-session-condition")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
+    goal, agent, todo = "loopx-turn-fixture", "codex-fixture", "todo_fixture0001"
+    lineage = {"goal_id": goal, "agent_id": agent, "todo_id": todo}
+    binding_file = _session_path(runtime, lineage, session_file=DSH_SDK_SESSION_FILE)
+    opens: list[dict[str, object]] = []
+    prompts: list[str] = []
+
+    class FixtureOarClient:
+        def open_session(self, params):
+            opens.append(dict(params))
+            return {
+                "session_key": "test-handle",
+                "native_session_id": params.get("resume") or f"native-session-{len(opens)}",
+            }
+
+        def prompt_stream(self, payload, *, timeout):
+            prompts.append(payload["input"])
+            if decision == "concurrent" and len(prompts) == 2:
+                prior = read_binding()
+                _store_codex_cli_session(
+                    runtime, lineage=lineage, host="dsh", session_id="concurrent-session",
+                    session_profile_digest=prior["session_profile_digest"], goal_ref=prior.get("goal_ref"),
+                    session_file=DSH_SDK_SESSION_FILE,
+                )
+            return {"outcome": {"kind": "completed"}, "text": json.dumps({
+                "result_kind": "validated_progress",
+                "classification": "fixture_progress",
+                "summary": "Made verified progress on the current Todo.",
+                "next_action": "Continue the current Todo.",
+                "work_evidence": ["fixture result"],
+                "validation_evidence": ["fixture validation command"],
+                "delivery_outcome": "outcome_progress",
+                "delivery_batch_scale": "single_surface",
+                "vision_unchanged_reason": "Current Todo still matches the Goal.",
+                "path_delta_mode": "unchanged",
+            })}
+
+        def close_session(self, _session_key):
+            pass
+
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", FixtureOarClient)
+
+    def read_binding():
+        return select_codex_cli_session(
+            runtime, lineage=lineage, host="dsh", session_file=DSH_SDK_SESSION_FILE,
+        )
+
+    def run(turn_id, mode, validation, expected_during_validation=None):
+        validator = f"raise SystemExit({validation})"
+        if expected_during_validation is not None:
+            validator = (
+                "import json; from pathlib import Path; "
+                f"assert json.loads(Path({str(binding_file)!r}).read_bytes())['session_id'] "
+                f"== {expected_during_validation!r}; {validator}"
+            )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = cli_main([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "turn", "run-once", "--host", "dsh", "--goal-id", goal, "--agent-id", agent,
+                "--project", str(project), "--session-scope", "todo", "--iteration-context", "resume",
+                "--turn-instance-id", turn_id, "--context-strategy-mode", mode,
+                "--validation-command-json", json.dumps([sys.executable, "-c", validator]),
+                "--validation-command-scope", "selected_todo", "--no-global-sync", "--execute",
+            ])
+        return rc, json.loads(output.getvalue())
+
+    rc, original = run("dsh-epoch-original", "off", 0)
+    assert rc == 0 and original["status"] == "committed", original
+    assert read_binding()["session_id"] == "native-session-1"
+    staged = evaluate_and_commit_turn_context_strategy(
+        plan={
+            "host": {"kind": "dsh"}, "route": {"selected_todo": {"todo_id": todo}},
+            "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "todo"}},
+            "transaction": {"turn_key": _turn_journal(runtime)["turn_key"]},
+        },
+        result={
+            "result_kind": "validated_progress", "summary": "The original segment settled.",
+            "context_strategy_proposal_json": _proposal_json(
+                operator="EpochReset", boundary="replan_checkpoint",
+                failure_facts=["retain the original epoch finding"],
+                open_obligations=["continue the selected Todo"],
+            ),
+        },
+        evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+        runtime_root=runtime, goal_id=goal, agent_id=agent, project=project,
+        strategy_config={
+            "mode": "auto", "supported_capabilities_override": ["epoch_reset"],
+            "exploratory_history_text": "prior failed approach and measured outcome. " * 250,
+        },
+    )
+    assert staged["core_adoption"]["status"] == "staged_for_next_turn", staged
+
+    if decision in {"legacy_ledger_only", "legacy_codex_usage"}:
+        state = read_context_strategy_state(
+            runtime, goal_id=goal, agent_id=agent, todo_id=todo, session_scope="todo",
+        )
+        pending = state["pending_handoff"]
+        provenance = pending["staged_provenance"]
+        provenance.pop("native_binding_sha256")
+        if decision == "legacy_codex_usage":
+            # Older builds could stage this valid Codex rollout for a DSH binding
+            # with the same session ID even when both hosts used their own files.
+            rollout = tmp_path / "rollout-native-session-1.jsonl"
+            data = b'{"type":"session_meta","payload":{"id":"native-session-1"}}\n'
+            rollout.write_bytes(data)
+            source = {"path": str(rollout), "sha256": hashlib.sha256(data).hexdigest()}
+            pending["source_ref"] = source
+            provenance.update(source_ref=source, native_rollout_ref=source, native_rollout_present=True)
+        turn_hooks._save_context_strategy_state(
+            runtime, goal_id=goal, scope_key=state["scope_key"], state=state,
+        )
+        if decision == "legacy_codex_usage":
+            rc, resumed = run("dsh-epoch-legacy-codex-usage", "auto", 0, "native-session-1")
+            assert rc == 0 and resumed["status"] == "committed", resumed
+            assert len(opens) == 2 and opens[1].get("resume") == "native-session-1", resumed
+            assert "retain the original epoch finding" not in prompts[1]
+            assert read_binding()["session_id"] == "native-session-1"
+            return
+
+    if decision == "profile_changed_before_backup":
+        original_binding = read_binding()
+        original_lock = turn_hooks.exclusive_file_lock
+        replacement_profile = "c" * 64
+
+        @contextlib.contextmanager
+        def replace_binding_before_backup(path, *args, **kwargs):
+            if path == binding_file:
+                _store_codex_cli_session(
+                    runtime, lineage=lineage, host="dsh",
+                    session_id=original_binding["session_id"], session_file=DSH_SDK_SESSION_FILE,
+                    session_profile_digest=replacement_profile, goal_ref=original_binding.get("goal_ref"),
+                    expected_document=original_binding,
+                )
+            with original_lock(path, *args, **kwargs):
+                yield
+
+        monkeypatch.setattr(turn_hooks, "exclusive_file_lock", replace_binding_before_backup)
+        rc, rejected = run("dsh-epoch-changed-profile", "auto", 0)
+        assert rc != 0 and len(opens) == 1, rejected
+        assert read_binding()["session_id"] == original_binding["session_id"]
+        assert read_binding()["session_profile_digest"] == replacement_profile
+        state = read_context_strategy_state(
+            runtime, goal_id=goal, agent_id=agent, todo_id=todo, session_scope="todo",
+        )
+        assert state["last_invalidated_epoch_reset"]["discard_reason"] == "native_session_binding_changed"
+        assert "prior_session_binding_backup" not in state
+        return
+
+    previous = "concurrent-session" if decision == "concurrent" else "native-session-1"
+    rc, candidate = run("dsh-epoch-candidate", "auto", int(decision == "reject"), previous)
+    assert len(opens) == 2 and "resume" not in opens[1], candidate
+    assert "retain the original epoch finding" in prompts[1]
+    expected = "native-session-2" if decision in {"accept", "legacy_ledger_only"} else previous
+    assert read_binding()["session_id"] == expected, candidate
+    if decision == "reject":
+        assert candidate["effects"]["state_written"] is False, candidate
+        assert candidate["effects"]["quota_spent"] is False, candidate
+    else:
+        assert rc == 0 and candidate["status"] == "committed", candidate
+        rc, next_turn = run("dsh-epoch-next", "off", 0)
+        assert rc == 0 and next_turn["status"] == "committed", next_turn
+        assert opens[-1]["resume"] == expected

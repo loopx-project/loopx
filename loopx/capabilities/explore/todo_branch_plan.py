@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import re
 from typing import Any, Mapping, Sequence
 
 from ...control_plane.todos.contract import (
     TODO_STATUS_OPEN,
     TODO_TASK_CLASS_ADVANCEMENT,
     TODO_TASK_CLASS_MONITOR,
+    normalize_explore_result_node_refs,
     normalize_required_capabilities,
     normalize_required_write_scopes,
     normalize_todo_claimed_by,
@@ -43,31 +43,22 @@ from .todo_evidence import build_todo_typed_evidence_audit
 
 TODO_BRANCH_PLAN_SCHEMA_VERSION = "loopx_explore_todo_branch_plan_v0"
 DEFAULT_BRANCH_WIDTH = 3
-TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_:\-]{3,}")
 SHARED_DEPENDENCY_CAPABILITY_PREFIXES = (
     "shared_artifact:",
     "shared_implementation:",
 )
 
 
-def _tokenize(value: Any) -> set[str]:
-    return {match.group(0).lower() for match in TOKEN_PATTERN.finditer(str(value or ""))}
-
-
-def _frontier_tokens(projection: Mapping[str, Any] | None) -> set[str]:
-    tokens: set[str] = set()
+def _frontier_node_ids(projection: Mapping[str, Any] | None) -> set[str]:
     if not isinstance(projection, Mapping):
-        return tokens
-    for lane in ("frontier", "stuck"):
-        for item in projection.get(lane) or []:
-            if not isinstance(item, Mapping):
-                continue
-            tokens.update(_tokenize(item.get("node_id")))
-            tokens.update(_tokenize(item.get("title")))
-            tokens.update(_tokenize(item.get("summary")))
-            for tag in item.get("tags") or []:
-                tokens.update(_tokenize(tag))
-    return tokens
+        return set()
+    return {
+        node_id
+        for lane in ("frontier", "stuck")
+        for item in projection.get(lane) or []
+        if isinstance(item, Mapping)
+        if isinstance(node_id := item.get("node_id"), str)
+    }
 
 
 def _compact_text(value: Any, *, limit: int = 240) -> str:
@@ -164,8 +155,8 @@ def _branch_score(
     if capabilities:
         reason_codes.append("declared_capabilities")
 
-    text_tokens = _tokenize(item.get("text")) | _tokenize(item.get("title"))
-    overlap = sorted(text_tokens & frontier)
+    node_refs = normalize_explore_result_node_refs(item.get("explore_result_node_refs"))
+    overlap = frontier.intersection(node_refs)
     if overlap:
         score += min(12.0, 2.5 * len(overlap))
         reason_codes.append("explore_frontier_overlap")
@@ -324,7 +315,7 @@ def build_explore_todo_branch_plan(
     if gate["state"] == GATE_STATE_DISABLED:
         return _disabled_todo_branch_plan(goal_id=goal_id, agent_id=normalized_agent, gate=gate)
     normalized_width = int(gate["effective_width"])
-    frontier = _frontier_tokens(projection)
+    frontier = _frontier_node_ids(projection)
 
     candidates: list[dict[str, Any]] = []
     for item in todos:

@@ -6,9 +6,10 @@ import { writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cleanupBrowserSmoke, launchBrowser, loadPlaywright } from "./dashboard-browser-smoke-support.mjs";
+import { legacyDashboardDir } from "./legacy-dashboard-paths.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const dashboardDir = resolve(repoRoot, "apps/presentation/dashboard");
+const dashboardDir = legacyDashboardDir(repoRoot);
 const fixtureName = "status.operator-gate.browser-smoke.json";
 const approvedFixtureName = "status.operator-gate-approved.browser-smoke.json";
 const staleHistoryApprovedFixtureName = "status.operator-gate-approved-stale-history.browser-smoke.json";

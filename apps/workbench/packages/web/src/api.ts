@@ -321,6 +321,8 @@ export type StewardInlineCard =
       summary: string;
       status: string;
       goalId: string | null;
+      contextKind?: string | null;
+      sourceSessionId?: string | null;
       parameters: Record<string, unknown>;
       evidence: string[];
       availableTransitions: string[];
@@ -494,6 +496,43 @@ export interface StewardTaskRecord {
   pendingPromotionProposalId?: string | null;
 }
 
+export interface StewardPlanTaskOverride {
+  taskId: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode;
+  readonly?: boolean;
+  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
+}
+
+export interface StewardTaskPlanItemInput {
+  title: string;
+  objective: string;
+  doneWhen?: string[];
+  cwd?: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  readonly?: boolean;
+  permissionMode?: StewardTaskPermissionMode;
+  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
+  clientRequestId?: string;
+}
+
+export interface StewardTaskPlanInput {
+  tasks: StewardTaskPlanItemInput[];
+  requireApproval?: boolean;
+  returnRoute?: StewardReturnRoute | null;
+}
+
+export interface StewardTaskPlanResult {
+  planId: string;
+  status: 'started' | 'queued' | 'awaiting_approval' | 'partial';
+  requiresApproval: boolean;
+  tasks: StewardTaskRecord[];
+}
+
 export interface StewardSessionHandoffInput {
   mode: 'spawn' | 'continue';
   title?: string;
@@ -551,6 +590,9 @@ export interface StewardSurfaceSnapshot {
 }
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
+import type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+export type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+export type StewardPlanRememberScope = 'none' | 'thread' | 'global';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
@@ -1930,8 +1972,30 @@ export class Api {
   stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
     return this.request('POST', '/api/steward/handoff', input);
   }
-  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: unknown[] }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  stewardTaskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
+    return this.request('POST', '/api/steward/tasks/plan', input);
+  }
+  stewardApprovePlan(
+    planId: string,
+    overrides?: readonly StewardPlanTaskOverride[],
+    opts?: {
+      rememberScope?: StewardPlanRememberScope;
+      rememberPresetId?: string | null;
+      rememberPresetName?: string | null;
+    },
+  ): Promise<{ id: string; tasks: StewardTaskRecord[]; dispatchPresets?: DispatchPresetSettings }> {
+    const body: Record<string, unknown> = {};
+    if (overrides?.length) body.overrides = overrides;
+    if (opts?.rememberScope && opts.rememberScope !== 'none') {
+      body.rememberScope = opts.rememberScope;
+      if (opts.rememberPresetId) body.rememberPresetId = opts.rememberPresetId;
+      if (opts.rememberPresetName) body.rememberPresetName = opts.rememberPresetName;
+    }
+    return this.request(
+      'POST',
+      `/api/steward/plans/${encodeURIComponent(planId)}/approve`,
+      body,
+    );
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
@@ -2001,6 +2065,9 @@ export class Api {
   cancelExplore(): Promise<{ cancelled: boolean }> { return this.request('DELETE', '/api/personal/explore'); }
   draftModelPreferences(): Promise<Record<string, DraftModelPreference>> { return this.request('GET', '/api/draft-model-preferences'); }
   patchDraftModelPreference(agent: string, patch: ModelPreferencePatch): Promise<DraftModelPreference> { return this.request('PATCH', '/api/draft-model-preferences', { agent, ...patch }, { keepalive: true }); }
+  dispatchPresets(signal?: AbortSignal): Promise<DispatchPresetSettings> { return this.request('GET', '/api/dispatch-presets', undefined, { signal }); }
+  saveDispatchPresets(settings: DispatchPresetSettings): Promise<DispatchPresetSettings> { return this.request('PUT', '/api/dispatch-presets', settings); }
+  patchDispatchPresets(patch: DispatchPresetPatch): Promise<DispatchPresetSettings> { return this.request('PATCH', '/api/dispatch-presets', patch); }
   personalSettings(): Promise<PersonalSettings> { return this.request('GET', '/api/personal/settings'); }
   /** Switches her agent in place; a conversation under way is handed over to the new one. */
   switchPersonalAgent(agent: string): Promise<{ threadId: string | null; settings: PersonalSettings }> { return this.request('POST', '/api/personal/agent', { agent }); }

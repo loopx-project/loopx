@@ -552,6 +552,11 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'PUT') return sendJson(res, 200, await manager.saveDraftModelPreferences(await readJson(req)));
       if (method === 'PATCH') return sendJson(res, 200, await manager.patchDraftModelPreference(await readJson(req)));
     }
+    if (path === '/api/dispatch-presets') {
+      if (method === 'GET') return sendJson(res, 200, manager.dispatchPresets());
+      if (method === 'PUT') return sendJson(res, 200, manager.saveDispatchPresets(await readJson(req)));
+      if (method === 'PATCH') return sendJson(res, 200, manager.patchDispatchPresets(await readJson(req)));
+    }
     if (path === '/api/personal/plan' && method === 'GET') return sendJson(res, 200, await manager.personal.plan.get(url.searchParams.get('range') ?? 'day'));
     // POST /api/personal/agent: switch her agent in place; a conversation under way is handed over.
     if (path === '/api/personal/agent' && method === 'POST') return sendJson(res, 200, await manager.personal.switchAgent(await readJson(req)));
@@ -1169,7 +1174,22 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
       const planId = decodeURIComponent(stewardPlanMatch[1]!);
       if (stewardPlanMatch[2] === 'approve') {
-        return sendJson(res, 200, await deps.stewardLedger.dispatch.approvePlan(planId));
+        const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+        const overrides = Array.isArray(body.overrides) ? body.overrides : undefined;
+        const rememberScope = body.rememberScope !== undefined
+          ? (body.rememberScope as 'none' | 'thread' | 'global')
+          : undefined;
+        const rememberPresetId = typeof body.rememberPresetId === 'string' ? body.rememberPresetId : undefined;
+        const rememberPresetName = typeof body.rememberPresetName === 'string' ? body.rememberPresetName : undefined;
+        return sendJson(
+          res,
+          200,
+          await deps.stewardLedger.dispatch.approvePlan(planId, overrides, {
+            rememberScope,
+            rememberPresetId,
+            rememberPresetName,
+          }),
+        );
       }
       const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
       return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));
@@ -1193,7 +1213,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : undefined,
         workspace: body.workspace,
         ownerStep: body.ownerStep ?? null,
-        requireApproval: body.requireApproval === true,
+        requireApproval: typeof body.requireApproval === 'boolean' ? body.requireApproval : undefined,
         targetKind: body.targetKind,
         targetId: typeof body.targetId === 'string' ? body.targetId : undefined,
         expectedLastTurnId: body.expectedLastTurnId,
@@ -1310,6 +1330,30 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'GET' && path === '/api/steward/supervision') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       return sendJson(res, 200, deps.stewardLedger.supervision.status());
+    }
+
+    if (method === 'GET' && path === '/api/steward/budget') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward budget unavailable');
+      const threadId = url.searchParams.get('threadId')?.trim() || '';
+      const taskId = url.searchParams.get('taskId')?.trim() || '';
+      const planId = url.searchParams.get('planId')?.trim() || '';
+      const provided = [threadId, taskId, planId].filter(Boolean);
+      if (provided.length !== 1) {
+        throw new HttpError(400, 'specify exactly one of threadId, taskId, or planId');
+      }
+      const guard = deps.stewardLedger.budget;
+      if (planId) {
+        const plan = guard.inspectPlan(planId);
+        if (!plan) throw new HttpError(404, `plan not found: ${planId}`);
+        return sendJson(res, 200, plan);
+      }
+      if (taskId) {
+        const task = guard.inspectTask(taskId);
+        if (!task) throw new HttpError(404, `task not found: ${taskId}`);
+        return sendJson(res, 200, task);
+      }
+      if (!guard.hasThread(threadId)) throw new HttpError(404, `thread not found: ${threadId}`);
+      return sendJson(res, 200, guard.inspectThread(threadId));
     }
 
     if (method === 'GET' && path === '/api/steward/supervision/grants') {

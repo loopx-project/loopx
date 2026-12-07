@@ -28,6 +28,16 @@ SOURCE_FILES = (
     "loopx/zcode_goal_mode/contract.json",
 )
 BUILD_HELP = "Run npm ci and npm run build:chat in apps/presentation/dashboard (or reinstall a complete LoopX package)."
+# The OAR npm runtime is a build-owned distribution payload verified separately by
+# ``loopx.hosts.oar_distribution.validate_oar_bundle`` against its own manifest.
+# Installed releases carry it and checkouts may not; hashing it as Chat source
+# made an archive install look stale against a clean checkout.
+PACKAGED_DEPENDENCY_PREFIX = "loopx/control_plane/oar/node_modules/"
+PACKAGED_DEPENDENCY_MANIFEST = "loopx/control_plane/oar/npm-runtime-manifest.json"
+
+
+def _is_packaged_dependency(name: str) -> bool:
+    return name == PACKAGED_DEPENDENCY_MANIFEST or name.startswith(PACKAGED_DEPENDENCY_PREFIX)
 
 
 def digest(path: Path) -> str:
@@ -68,9 +78,11 @@ def source_inputs(root: Path) -> dict[str, str]:
     paths.append(root / "scripts/chat_bundle.py")
     paths.append(root / "loopx/presentation/chat_bundle.py")
     return {
-        path.relative_to(root).as_posix(): source_digest(path)
-        for path in sorted(paths)
-        if path.is_file()
+        name: source_digest(path)
+        for name, path in (
+            (path.relative_to(root).as_posix(), path) for path in sorted(paths)
+        )
+        if path.is_file() and not _is_packaged_dependency(name)
     }
 
 

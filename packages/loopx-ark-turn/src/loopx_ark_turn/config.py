@@ -1,7 +1,7 @@
 """Operator configuration and host-bound identity, never model-authored options."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
 import hashlib
@@ -16,8 +16,9 @@ class AdapterError(ValueError):
     """A bounded reason safe to show without provider response bodies."""
 
 
-def digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+def digest(value: Any, *, allow_nan: bool = True) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=allow_nan).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,13 @@ class Config:
             raise AdapterError("invalid_environment_variable_name")
         if "ARK_API_KEY" in self.mcp_env or any(name.startswith("LOOPX_TURN_") for name in self.mcp_env):
             raise AdapterError("provider_credentials_and_bound_identity_cannot_be_forwarded")
+
+
+def config_digest(config: Config) -> str:
+    binding_config = asdict(config)
+    for field in ("workspace", "state_dir"):
+        binding_config[field] = str(binding_config[field].resolve())
+    return digest(binding_config)
 
 
 def require_request(request: Mapping[str, Any]) -> dict[str, str]:

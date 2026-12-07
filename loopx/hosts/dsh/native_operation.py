@@ -12,7 +12,6 @@ from collections.abc import Callable
 from contextlib import ExitStack
 import importlib.metadata
 import json
-import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -29,6 +28,7 @@ from .turn_host_adapter import (
     terminal_output_budget_state,
 )
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ...control_plane.runtime.node_probe import resolve_node_executable
 from ...control_plane.turn_driver import managed_operation_host as operations
 from ...control_plane.turn_driver.operation_requests import operation_request_source, request_reference_instruction
 from ...control_plane.turn_driver.codex_sessions import _lineage, select_managed_operation_session
@@ -40,7 +40,9 @@ from ...control_plane.turn_driver.host_failure import BuiltInHostError
 DSH_OPERATION_TRANSPORT = "dsh-native-operation-tools-v0"
 
 
-def _sdk_runtime_pin(runtime_bin: Path | None = None) -> dict[str, Any]:
+def _sdk_runtime_pin(
+    runtime_bin: Path | None = None,
+) -> tuple[dict[str, Any], tuple[str, str] | None]:
     # The private process handle is fail-closed and qualified against this SDK.
     # A new SDK/runtime version needs its own real-path qualification first.
     sdk = importlib.metadata.distribution("deepseek-harness-sdk")
@@ -57,9 +59,10 @@ def _sdk_runtime_pin(runtime_bin: Path | None = None) -> dict[str, Any]:
             or modules.name != "node_modules"
         ):
             raise ValueError("explicit DSH operation runtime is not qualified")
-        node = shutil.which("node")
-        if node is None:
+        executable = resolve_node_executable()
+        if executable is None:
             raise ValueError("explicit DSH operation runtime requires Node")
+        node = Path(executable).resolve(strict=True)
         closure = hashlib.sha256()
         for path in sorted(modules.rglob("*")):
             if not path.is_file():
@@ -81,10 +84,10 @@ def _sdk_runtime_pin(runtime_bin: Path | None = None) -> dict[str, Any]:
             },
             "launch_files": {
                 str(entry): _digest(entry),
-                str(Path(node).resolve()): _digest(Path(node)),
+                str(node): _digest(node),
             },
             "npm_closure_sha256": closure.hexdigest(),
-        }
+        }, (str(node), str(entry))
     # Optional SDK distributions are untyped; their executable/files are pinned
     # below and exercised through the real native transport qualification.
     from deepseek_harness_runtime import resolve_bundled_launch_args  # type: ignore
@@ -104,7 +107,26 @@ def _sdk_runtime_pin(runtime_bin: Path | None = None) -> dict[str, Any]:
     return {
         "versions": versions,
         "launch_files": {str(path): _digest(path) for path in files},
-    }
+    }, None
+
+
+def _operation_sdk_harness(
+    config: dict[str, Any], explicit_launch: tuple[str, str] | None,
+) -> Any:
+    from deepseek_harness import DeepSeekHarness, DeepSeekHarnessConfig  # type: ignore
+
+    sdk_config = DeepSeekHarnessConfig(**config)
+    if explicit_launch is None:
+        return DeepSeekHarness(sdk_config)
+    # The qualified SDK normally executes the npm entry's env-node shebang.
+    # Its explicit argv bypasses default launch preparation, so carry the same
+    # home, profile and ordered patches into the pinned Node process.
+    sdk_config.env["DSH_HOME"] = sdk_config.dsh_home
+    patch_args = tuple(arg for patch in sdk_config.patches for arg in ("--patch", patch))
+    return DeepSeekHarness(
+        sdk_config,
+        _launch_args=(*explicit_launch, "--profile", sdk_config.profile, *patch_args),
+    )
 
 
 def _digest(path: Path) -> str:
@@ -173,13 +195,12 @@ def _run_dsh_operation_host(
         or not 0 < timeout_seconds <= 600
     ):
         raise ValueError("DSH operation run requires bounded token and time budgets")
-    from deepseek_harness import DeepSeekHarness, DeepSeekHarnessConfig  # type: ignore
-
     lineage = _lineage(request, checked_lineage=(authority["_session_lineage"]
                        if "work_contract" in request else None))
     module = operation_module.resolve(strict=True)
     patch = cordis.resolve(strict=True) if cordis else None
     request_source = operation_request_source(operation_request_file, operation_request_sha256)
+    runtime_pin, explicit_launch = _sdk_runtime_pin(runtime_bin)
     profile: dict[str, Any] = {
         "transport": DSH_OPERATION_TRANSPORT,
         "provider": provider,
@@ -198,7 +219,7 @@ def _run_dsh_operation_host(
             },
         },
         "patch": {"path": str(patch), "sha256": _digest(patch)} if patch else None,
-        "runtime": _sdk_runtime_pin(runtime_bin),
+        "runtime": runtime_pin,
     }
     if env is not None:
         # CLI-owned credentials stay out of state. Bind an explicitly resolved
@@ -269,13 +290,13 @@ def _run_dsh_operation_host(
             dsh_home=dsh_home.resolve(),
             max_tokens=max_tokens,
             cordis=patch,
-            runtime_bin=str(runtime_bin.resolve()) if runtime_bin else None,
+            runtime_bin=explicit_launch[1] if explicit_launch else None,
             request_timeout_seconds=timeout_seconds,
             env=env,
         )
         config["patches"] = (*config.get("patches", ()), str(owned_patch))
         harness = owner.resources.enter_context(
-            DeepSeekHarness(DeepSeekHarnessConfig(**config))
+            _operation_sdk_harness(config, explicit_launch)
         )
         owner.harness = harness
         process = getattr(harness.client, "_proc", None)

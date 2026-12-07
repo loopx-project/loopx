@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from ...hosts.oar_client import (
     OAR_LEGACY_ENGINE_REMOVED_CODE,
     OarHostError,
     OarSessionClient,
+    _client_environment,
     default_oar_client,
     ensure_oar_execution_engine,
     run_guarded_oar_turn,
@@ -608,7 +610,8 @@ def _result_schema(
 
 
 def normalize_codex_result(
-    request: Mapping[str, Any], result: Mapping[str, Any],
+    request: Mapping[str, Any], result: Mapping[str, Any], *,
+    native_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Translate strict-output null placeholders at both Codex boundaries."""
     normalized = dict(result)
@@ -623,7 +626,9 @@ def normalize_codex_result(
         if execution_profile_present(request) and any(
             normalized.get(field) is None for field in HOST_RESULT_EVIDENCE_LIMITS
         ):
-            raise BuiltInHostError("codex_material_result_missing_evidence")
+            raise BuiltInHostError(
+                "codex_material_result_missing_evidence", native_session_id=native_session_id,
+            )
     # Preserve non-null evidence, including malformed/empty arrays, for the
     # existing executor validator. Legacy material results may omit evidence.
     return normalized
@@ -668,9 +673,23 @@ def prepare_codex_cli_input(
     the original Host and outer executor.
     """
     checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
-    if checked is None:
-        return _prompt(request), codex_cli_result_schema(request)
     return _render_prompt(request, checked=checked), _result_schema(request, checked=checked)
+
+
+def _prepare_codex_cli_schema(
+    request: Mapping[str, Any], *, required_write_scope: str | None = None,
+) -> dict[str, Any]:
+    """Validate the turn source and build only the output schema."""
+    checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
+    return _result_schema(request, checked=checked)
+
+
+def _prepare_codex_cli_prompt(
+    request: Mapping[str, Any], *, required_write_scope: str | None = None,
+) -> str:
+    """Validate the finalized turn source and render only the prompt."""
+    checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
+    return _render_prompt(request, checked=checked)
 
 
 def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | None) -> str:
@@ -972,8 +991,20 @@ def _run_codex_exec(
     return observation
 
 
-_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int], bool] = {}
+_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int, int, int, bytes], bool] = {}
+_OAR_CODEX_BINARY_CACHE_MAX = 256
 _OAR_CODEX_BINARY_CACHE_LOCK = threading.Lock()
+
+
+def _codex_binary_cache_key(
+    resolved: str,
+    environment: dict[str, str],
+) -> tuple[str, int, int, int, bytes]:
+    stat_result = Path(resolved).stat()
+    # Keep only a digest of the exact environment sent to the probe in the cache.
+    env_bytes = json.dumps(environment, sort_keys=True, separators=(",", ":")).encode()
+    env_key = hashlib.sha256(env_bytes).digest()
+    return (resolved, stat_result.st_mtime_ns, stat_result.st_size, stat_result.st_ino, env_key)
 
 
 def _require_codex_oar_binary(
@@ -986,8 +1017,9 @@ def _require_codex_oar_binary(
     """Require a supported binary while preserving probe failures for the Turn journal."""
     if deadline is not None:
         deadline.remaining()
+    environment = _client_environment(client_environment)
     try:
-        cache_key = (resolved, Path(resolved).stat().st_mtime_ns)
+        cache_key = _codex_binary_cache_key(resolved, environment)
     except OSError as exc:
         raise OarHostError(
             "oar_runtime_unavailable", "Codex executable is unavailable", failure_kind="contract_rejected",
@@ -997,7 +1029,7 @@ def _require_codex_oar_binary(
             return
     client = oar_client or default_oar_client()
     probe = client.probe_runtime(
-        "codex", executable_path=resolved, client_environment=client_environment,
+        "codex", executable_path=resolved, client_environment=environment,
         timeout=deadline.remaining() if deadline is not None else None,
     )
     if deadline is not None:
@@ -1011,6 +1043,8 @@ def _require_codex_oar_binary(
     if probe.get("available") is not True:
         raise OarHostError("oar_probe_failed", "Invalid Codex probe result", failure_kind="transport_lost")
     with _OAR_CODEX_BINARY_CACHE_LOCK:
+        if len(_OAR_CODEX_BINARY_CACHE) >= _OAR_CODEX_BINARY_CACHE_MAX:
+            _OAR_CODEX_BINARY_CACHE.clear()
         _OAR_CODEX_BINARY_CACHE[cache_key] = True
 
 
@@ -1123,6 +1157,17 @@ def _oar_codex_usage_observation(
     return _codex_exec_usage(normalized, resolved_model)
 
 
+def _close_oar_session_quietly(
+    deadline: OarTurnDeadline,
+    oar_client: OarSessionClient,
+    session_key: str,
+) -> None:
+    try:
+        deadline.close(oar_client, session_key)
+    except Exception:
+        pass
+
+
 def _run_codex_via_oar(
     request: Mapping[str, Any],
     *,
@@ -1159,6 +1204,12 @@ def _run_codex_via_oar(
     mcp_env = collaboration_mcp_turn_environment(
         mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
     )
+    if "LOOPX_TURN_KEY" in mcp_env:
+        # @botiverse/oar's sessionCredentialRedactor treats any *_KEY MCP env
+        # var as a secret and would replace the public turn_key in Codex output
+        # with "[redacted]". collaboration_mcp reads LOOPX_TURN_KEY_ID first.
+        mcp_env = {**mcp_env, "LOOPX_TURN_KEY_ID": mcp_env["LOOPX_TURN_KEY"]}
+        mcp_env.pop("LOOPX_TURN_KEY", None)
     capture = _mapping(_mapping(request.get("detail_ref")).get("captured_decision"))
     open_params = build_oar_codex_session_params(
         project=project,
@@ -1208,14 +1259,16 @@ def _run_codex_via_oar(
                 f"codex_cli_{exc.code}",
                 failure_kind=normalized_kind,
             ) from exc
+        except OSError as exc:
+            raise BuiltInHostError("codex_cli_transport_lost", failure_kind="transport_lost") from exc
 
         session_key = str(opened["session_key"])
         native_id = str(opened.get("native_session_id") or "").strip()
         if not native_id:
-            deadline.close(oar_client, session_key)
+            _close_oar_session_quietly(deadline, oar_client, session_key)
             raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
         if session_id and native_id != session_id:
-            deadline.close(oar_client, session_key)
+            _close_oar_session_quietly(deadline, oar_client, session_key)
             raise BuiltInHostError("codex_cli_resume_session_identity_changed")
         observed_session.append(native_id)
 
@@ -1223,7 +1276,7 @@ def _run_codex_via_oar(
             nonlocal prepared_input
             if prepared_input is None:
                 source = finalize_request(request) if finalize_request is not None else request
-                prepared_input, _ = prepare_codex_cli_input(source, **write_context)
+                prepared_input = _prepare_codex_cli_prompt(source, **write_context)
             return {"sessionKey": session_key, "input": prepared_input, "closeOnDisconnect": True}
 
         observed_child_count = 0
@@ -1247,29 +1300,17 @@ def _run_codex_via_oar(
                 _record_native_child(event["item"])
 
         try:
-            if isinstance(oar_client, OarSessionClient):
-                prompt_result = oar_client.run_guarded_turn(
-                    session_key,
-                    _prepare_prompt_payload,
-                    deadline=deadline,
-                    on_event=_on_oar_event if child_observer is not None else None,
-                    launch_guard=launch_guard,
-                    check_running=check_running,
-                    check_interval=0.25,
-                    watcher_name="loopx-oar-codex-watch",
-                )
-            else:
-                prompt_result = run_guarded_oar_turn(
-                    oar_client,
-                    session_key,
-                    _prepare_prompt_payload,
-                    deadline=deadline,
-                    on_event=_on_oar_event if child_observer is not None else None,
-                    launch_guard=launch_guard,
-                    check_running=check_running,
-                    check_interval=0.25,
-                    watcher_name="loopx-oar-codex-watch",
-                )
+            prompt_result = run_guarded_oar_turn(
+                oar_client,
+                session_key,
+                _prepare_prompt_payload,
+                deadline=deadline,
+                on_event=_on_oar_event if child_observer is not None else None,
+                launch_guard=launch_guard,
+                check_running=check_running,
+                check_interval=0.25,
+                watcher_name="loopx-oar-codex-watch",
+            )
             if child_observer is not None and observed_child_count == 0:
                 raw_children = prompt_result.get("native_child_items")
                 if isinstance(raw_children, list):
@@ -1284,15 +1325,15 @@ def _run_codex_via_oar(
                     failure_kind="executor_timeout",
                     native_session_id=stored_id,
                 ) from exc
+            normalized_kind = exc.failure_kind if exc.failure_kind in HOST_FAILURE_KINDS else "unknown"
             raise BuiltInHostError(
                 f"codex_cli_{exc.code}",
-                failure_kind=exc.failure_kind or "unknown",
+                failure_kind=normalized_kind,
             ) from exc
+        except OSError as exc:
+            raise BuiltInHostError("codex_cli_transport_lost", failure_kind="transport_lost") from exc
         finally:
-            try:
-                deadline.close(oar_client, session_key)
-            except Exception:
-                pass
+            _close_oar_session_quietly(deadline, oar_client, session_key)
 
     outcome = _mapping(prompt_result.get("outcome"))
     prompt_native_id = str(prompt_result.get("native_session_id") or "").strip()
@@ -1309,7 +1350,8 @@ def _run_codex_via_oar(
         raise BuiltInHostError("codex_cli_turn_not_completed", failure_kind="contract_rejected")
     loopx_failure = _mapping(prompt_result.get("loopx_failure"))
     if outcome.get("kind") == "failed":
-        failure_kind = str(loopx_failure.get("failure_kind") or "unknown")
+        raw_kind = str(loopx_failure.get("failure_kind") or "unknown")
+        failure_kind = raw_kind if raw_kind in HOST_FAILURE_KINDS else "unknown"
         session_invalidated = bool(loopx_failure.get("session_invalidated"))
         recovery = loopx_failure.get("recovery_kind")
         stored_id = None
@@ -1322,8 +1364,7 @@ def _run_codex_via_oar(
             failure_kind=failure_kind,
             native_session_id=stored_id if recovery == "resume_session" else None,
         )
-    if observed_session:
-        store_session(observed_session[0])
+    stored_id = store_session(native_id)
     if on_usage_observed is not None:
         observed_usage = _oar_codex_usage_observation(prompt_result, model=model)
         if observed_usage is not None:
@@ -1332,11 +1373,11 @@ def _run_codex_via_oar(
     raw_text = str(prompt_result.get("text") or "").strip()
     try:
         result = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise BuiltInHostError("codex_cli_final_result_missing") from exc
+    except (ValueError, RecursionError) as exc:
+        raise BuiltInHostError("codex_cli_final_result_missing", native_session_id=stored_id) from exc
     if not isinstance(result, dict):
-        raise BuiltInHostError("codex_cli_final_result_not_object")
-    return finish_result(normalize_codex_result(request, result), native_id)
+        raise BuiltInHostError("codex_cli_final_result_not_object", native_session_id=stored_id)
+    return finish_result(normalize_codex_result(request, result, native_session_id=stored_id), native_id)
 
 
 def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
@@ -1383,6 +1424,7 @@ def run_codex_cli_host(
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
     on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
+    epoch_binding_backup: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     deadline = OarTurnDeadline(timeout_seconds)
     assert_turn_host_request_version(request)
@@ -1420,6 +1462,8 @@ def run_codex_cli_host(
         runtime_root, lineage=lineage, session_scope=session_scope,
         goal_admission=goal_admission, fresh=fresh_iteration,
     )
+    if epoch_binding_backup is not None and selected_document != epoch_binding_backup.get("document"):
+        raise ValueError("native session binding changed before the EpochReset candidate launched")
     profile_digest = (codex_session_profile_digest(
         project=project, codex_bin=str(resolved),
         home=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser(),
@@ -1535,10 +1579,13 @@ def run_codex_cli_host(
     if oar_client is None:
         ensure_oar_execution_engine()
 
-    # Compute only the static output schema before opening the OAR session;
-    # defer finalize_request() until right before prompt_stream() inside
-    # launch_guard so prefetched context stays fresh up to dispatch.
-    initial_prompt, oar_result_schema = prepare_codex_cli_input(request, **write_context)
+    # Compute only the static output schema before opening the OAR session when
+    # finalize_request() will build the finalized prompt inside launch_guard.
+    if finalize_request is None:
+        initial_prompt, oar_result_schema = prepare_codex_cli_input(request, **write_context)
+    else:
+        initial_prompt = None
+        oar_result_schema = _prepare_codex_cli_schema(request, **write_context)
     return _run_codex_via_oar(
         request,
         project=project,

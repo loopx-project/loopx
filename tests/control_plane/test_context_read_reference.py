@@ -1,9 +1,12 @@
 """Reader references hide repeated digests without weakening byte verification."""
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -160,6 +163,33 @@ def test_policy_oracle_rejects_replaced_current_capture(tmp_path, damage):
         target.symlink_to(saved)
     with pytest.raises(ValueError, match="digest mismatch|physical.*symlink"):
         read_cli_policy_payload(json.dumps(model), returncode=0)
+
+
+def test_context_reader_treats_short_read_as_integrity_failure(tmp_path, monkeypatch):
+    original = b'{"requirement":"Keep the complete capture."}'
+    capture = tmp_path / "capture.json"
+    capture.write_bytes(original)
+    command = shlex.join([
+        "loopx", "--format", "json", "quota", "context-read",
+        "--capture-file", str(capture), "--capture-sha256", hashlib.sha256(original).hexdigest(),
+    ])
+    fdopen = os.fdopen
+
+    @contextmanager
+    def short_read(descriptor, *args, **kwargs):
+        with fdopen(descriptor, *args, **kwargs) as stream:
+            # Keep the real descriptor and its size snapshot. Only the read returns fewer bytes.
+            yield SimpleNamespace(fileno=stream.fileno, read=lambda size: stream.read(size - 2))
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "fdopen", short_read)
+        rejected = read(command)
+    assert rejected["ok"] is False
+    assert "digest mismatch" in rejected["reason"]
+    assert "no guard, admission or spend" in rejected["recovery"]
+    recovered = read(command)
+    assert recovered["ok"] and recovered["eof"]
+    assert recovered["content"].encode() == original
 
 
 def test_native_navigation_keeps_digests_in_immutable_reference(tmp_path):

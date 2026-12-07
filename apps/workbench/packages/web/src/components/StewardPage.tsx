@@ -1,4 +1,6 @@
 import { StewardConversation, type StewardWaitingItem } from './StewardConversation';
+import type { EntityTarget } from './EntityMarkdown';
+import type { EntityLinkItem } from '../markdown-links';
 import type { Api, StewardLedgerItem, StewardLedgerSnapshot } from '../api';
 import type { LoopxStatusFailure } from '../loopx/status';
 
@@ -12,6 +14,10 @@ export function StewardPage({
   ledgerCapture = true,
   onPeekSession,
   waitingGoals,
+  entities,
+  onOpenEntity,
+  stewardGoalId,
+  stewardMonitorCount,
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
@@ -24,6 +30,10 @@ export function StewardPage({
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
+  entities?: readonly EntityLinkItem[];
+  onOpenEntity?: (target: EntityTarget) => void;
+  stewardGoalId?: string | null;
+  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
@@ -38,6 +48,10 @@ export function StewardPage({
       ledgerCapture={ledgerCapture}
       onPeekSession={onPeekSession}
       waitingGoals={waitingGoals}
+      entities={entities}
+      onOpenEntity={onOpenEntity}
+      stewardGoalId={stewardGoalId}
+      stewardMonitorCount={stewardMonitorCount}
       onOpenGoal={onOpenGoal}
       onOpenThread={onOpenThread}
       onOpenGoalsOverview={onOpenGoalsOverview}

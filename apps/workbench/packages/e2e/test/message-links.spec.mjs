@@ -28,10 +28,10 @@ test("every file, path and address a message names can be clicked, in an answer 
     const assets = join(daemon.workdir, 'assets');
     mkdirSync(assets, { recursive: true });
     writeFileSync(join(assets, 'icons.png'), png(64, 48, [232, 98, 44]));
-    writeFileSync(join(assets, 'loochat-icon.png'), png(96, 32, [44, 128, 232]));
+    writeFileSync(join(assets, 'loopx-icon.png'), png(96, 32, [44, 128, 232]));
     writeFileSync(join(assets, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="18" fill="#2ca048"/></svg>');
     writeFileSync(join(assets, 'notes.md'), '# Notes\n\n图标说明在这里。\n');
-    const icons = join(assets, 'icons.png'), favicon = join(assets, 'favicon.svg'), loochat = join(assets, 'loochat-icon.png'), notes = join(assets, 'notes.md');
+    const icons = join(assets, 'icons.png'), favicon = join(assets, 'favicon.svg'), loochat = join(assets, 'loopx-icon.png'), notes = join(assets, 'notes.md');
     // The report as it was sent: three pictures behind `file:` labels, across line breaks.
     const report = `图标做好了：\nfile: ${icons} file:\n${favicon} file:\n${loochat}\n拿去。`;
     const more = `说明在 ${notes}，线上文档 https://example.com/docs/icons 哦。`;

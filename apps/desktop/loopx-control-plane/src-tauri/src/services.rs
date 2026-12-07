@@ -8,7 +8,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -1193,10 +1193,7 @@ pub(crate) fn discovered_loopx_executables() -> Vec<String> {
 // bounded tool search for installation and owned services, without sourcing
 // arbitrary shell startup files or changing the parent process environment.
 pub(crate) fn configure_runtime_environment(command: &mut Command) {
-    command.env(
-        "PATH",
-        runtime_search_path(env::var_os("HOME"), env::var_os("PATH")),
-    );
+    runtime_environment(env::var_os("HOME"), env::var_os("PATH")).apply(command);
 }
 
 // A desktop Chat service has its own account binding. An unrelated terminal's
@@ -1224,11 +1221,12 @@ const NVM_ALIAS_DEPTH_LIMIT: usize = 8;
 // accepted forms; anything else is a non-version alias name to follow.
 #[cfg(unix)]
 fn nvm_version(name: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = name.trim().strip_prefix('v').unwrap_or(name.trim());
+    let trimmed = name.trim_matches([' ', '\t', '\r', '\n']);
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let mut fields = trimmed.split('.');
-    let major = fields.next()?.parse().ok()?;
-    let minor = fields.next()?.parse().ok()?;
-    let patch = fields.next()?.parse().ok()?;
+    let major = parse_ascii_u64(fields.next()?)?;
+    let minor = parse_ascii_u64(fields.next()?)?;
+    let patch = parse_ascii_u64(fields.next()?)?;
     fields.next().is_none().then_some((major, minor, patch))
 }
 
@@ -1325,50 +1323,119 @@ fn nvm_bin_agrees_with_inherited_node(nvm_bin: &Path, inherited: Option<&std::ff
     }
 }
 
-// Desktop targets the full OAR + Workbench + Core stack and mirrors Python's
-// `OAR_MIN_NODE` (loopx/control_plane/runtime/node_probe.py). When an older
-// system/Homebrew Node (e.g. 20.x/22.x) appears first on PATH, candidate
-// directories are probed against this floor so a qualifying `>= 24.21.0` Node
-// is prepended ahead of the older binary.
+// Desktop targets LoopX's unified Node 24 baseline matching Python's
+// `MINIMUM_NODE_VERSION` (loopx/control_plane/runtime/node_probe.py).
+// Packaged builds resolve the bundled `loopx-node` sidecar alongside the
+// canonical app binary and pass it directly via `LOOPX_NODE_BIN`, leaving host
+// `PATH` intact and falling back to host Node qualification only when
+// unpackaged or when `loopx-node` is absent.
 const MINIMUM_SUPPORTED_NODE: (u64, u64, u64) = (24, 21, 0);
+const BUNDLED_NODE_ENV_VAR: &str = "LOOPX_NODE_BIN";
+const BUNDLED_NODE_UNIX_FILENAME: &str = "loopx-node";
+const BUNDLED_NODE_WINDOWS_FILENAME: &str = "loopx-node.exe";
 
-fn parse_node_version(raw: &str) -> Option<((u64, u64, u64), bool)> {
-    let trimmed = raw.trim();
+fn bundled_node_filename(is_windows: bool) -> &'static str {
+    if is_windows {
+        BUNDLED_NODE_WINDOWS_FILENAME
+    } else {
+        BUNDLED_NODE_UNIX_FILENAME
+    }
+}
+
+fn bundled_node_candidate_for_app(app_executable: &Path, is_windows: bool) -> Option<PathBuf> {
+    let filename = bundled_node_filename(is_windows);
+    let resolved = fs::canonicalize(app_executable).unwrap_or_else(|_| app_executable.to_path_buf());
+    resolved.parent().map(|dir| dir.join(filename))
+}
+
+fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 15 || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn is_valid_semver_identifiers(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+type NodeVersionNumbers = (u64, u64, u64);
+
+fn parse_node_version_parts(raw: &str) -> Option<(NodeVersionNumbers, Option<&str>)> {
+    let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
     let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let without_build = without_v.split('+').next()?;
-    let (core, is_prerelease) = match without_build.split_once('-') {
-        Some((base, prerelease)) => {
-            if prerelease.is_empty() {
+    let without_build = match without_v.split_once('+') {
+        Some((before_build, build)) => {
+            if !is_valid_semver_identifiers(build) {
                 return None;
             }
-            (base, true)
+            before_build
         }
-        None => (without_build, false),
+        None => without_v,
+    };
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((base, prerelease)) => {
+            if !is_valid_semver_identifiers(prerelease) {
+                return None;
+            }
+            (base, Some(prerelease))
+        }
+        None => (without_build, None),
     };
     let mut fields = core.split('.');
-    let major = fields.next()?.parse::<u64>().ok()?;
-    let minor = fields.next()?.parse::<u64>().ok()?;
-    let patch = fields.next()?.parse::<u64>().ok()?;
+    let major = parse_ascii_u64(fields.next()?)?;
+    let minor = parse_ascii_u64(fields.next()?)?;
+    let patch = parse_ascii_u64(fields.next()?)?;
     if fields.next().is_some() {
         return None;
     }
-    Some(((major, minor, patch), is_prerelease))
+    Some(((major, minor, patch), prerelease))
+}
+
+fn parse_node_version(raw: &str) -> Option<(NodeVersionNumbers, bool)> {
+    parse_node_version_parts(raw).map(|(triple, prerelease)| (triple, prerelease.is_some()))
 }
 
 fn is_supported_node_version(triple: (u64, u64, u64), is_prerelease: bool) -> bool {
     triple > MINIMUM_SUPPORTED_NODE || (triple == MINIMUM_SUPPORTED_NODE && !is_prerelease)
 }
 
-fn node_executable_in_dir(directory: &Path) -> Option<PathBuf> {
+#[cfg(unix)]
+fn is_executable_file(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(candidate)
+        .is_ok_and(|metadata| metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0))
+}
+
+fn is_regular_executable_file(candidate: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if !metadata.file_type().is_file() {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn node_executable_in_dir(directory: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
         let candidate = directory.join("node");
-        let metadata = fs::metadata(&candidate).ok()?;
-        if metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0) {
-            return Some(candidate);
-        }
-        None
+        is_executable_file(&candidate).then_some(candidate)
     }
     #[cfg(not(unix))]
     {
@@ -1382,16 +1449,55 @@ fn node_executable_in_dir(directory: &Path) -> Option<PathBuf> {
     }
 }
 
-fn probe_node_version_in_dir(directory: &Path) -> Option<((u64, u64, u64), bool)> {
-    let candidate = node_executable_in_dir(directory)?;
-    let mut probe = Command::new(candidate);
+fn configure_node_options(command: &mut Command, bundled: bool) {
+    if bundled {
+        // Host flags and preloaders belong to the host installation, not our sidecar.
+        command.env_remove("NODE_OPTIONS");
+    }
+}
+
+fn probe_node_executable_banner(executable: &Path, bundled: bool) -> Option<String> {
+    let mut probe = Command::new(executable);
     probe.arg("--version");
+    configure_node_options(&mut probe, bundled);
     let output = timed_output(probe)?;
     if !output.status.success() {
         return None;
     }
-    let text = std::str::from_utf8(&output.stdout).ok()?;
-    parse_node_version(text)
+    String::from_utf8(output.stdout).ok()
+}
+
+fn probe_node_executable_version(executable: &Path) -> Option<((u64, u64, u64), bool)> {
+    let banner = probe_node_executable_banner(executable, false)?;
+    parse_node_version(&banner)
+}
+
+fn probe_node_version_in_dir(directory: &Path) -> Option<((u64, u64, u64), bool)> {
+    let candidate = node_executable_in_dir(directory)?;
+    probe_node_executable_version(&candidate)
+}
+
+// Resolve the bundled `loopx-node` sidecar strictly alongside the canonical
+// app binary (preventing symlink-parent hijacking) without spawning a child
+// process; Core's `probe_node()` owns full version verification under its
+// bounded startup budget.
+fn resolve_bundled_node_executable(app_executable: &Path) -> Option<PathBuf> {
+    let canonical_app = fs::canonicalize(app_executable).ok()?;
+    let candidate = bundled_node_candidate_for_app(&canonical_app, cfg!(windows))?;
+    if !is_regular_executable_file(&candidate) {
+        return None;
+    }
+    fs::canonicalize(&candidate).ok()
+}
+
+fn cached_bundled_node_executable() -> Option<PathBuf> {
+    static BUNDLED_NODE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BUNDLED_NODE
+        .get_or_init(|| {
+            let current_exe = env::current_exe().ok()?;
+            resolve_bundled_node_executable(&current_exe)
+        })
+        .clone()
 }
 
 // Scan candidate directories that actually contain a `node` executable. If the
@@ -1414,7 +1520,7 @@ fn promote_qualified_node_directory(paths: &mut Vec<PathBuf>) {
         return;
     }
 
-    let mut best: Option<(usize, (u64, u64, u64))> = None;
+    let mut best: Option<(usize, (u64, u64, u64), bool)> = None;
     for (index, directory) in paths.iter().enumerate().skip(first_node_index + 1) {
         let Some((version, is_prerelease)) = probe_node_version_in_dir(directory) else {
             continue;
@@ -1422,16 +1528,19 @@ fn promote_qualified_node_directory(paths: &mut Vec<PathBuf>) {
         if !is_supported_node_version(version, is_prerelease) {
             continue;
         }
+        let is_stable = !is_prerelease;
         let is_better = match best {
             None => true,
-            Some((_, best_version)) => version > best_version,
+            Some((_, best_version, best_stable)) => {
+                (version, is_stable) > (best_version, best_stable)
+            }
         };
         if is_better {
-            best = Some((index, version));
+            best = Some((index, version, is_stable));
         }
     }
 
-    if let Some((best_index, _)) = best {
+    if let Some((best_index, _, _)) = best {
         let promoted = paths.remove(best_index);
         paths.insert(first_node_index, promoted);
     }
@@ -1646,65 +1755,88 @@ fn nvm_root(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     home.map(|home| PathBuf::from(home).join(".nvm"))
 }
 
-fn runtime_search_path(
+struct RuntimeEnvironment {
+    path: std::ffi::OsString,
+    bundled_node: Option<PathBuf>,
+}
+
+impl RuntimeEnvironment {
+    fn apply(&self, command: &mut Command) {
+        command.env("PATH", &self.path);
+        if let Some(bundled_node) = &self.bundled_node {
+            command.env(BUNDLED_NODE_ENV_VAR, bundled_node);
+            configure_node_options(command, true);
+        } else {
+            // Keep child selection consistent with Desktop's qualified host PATH.
+            command.env_remove(BUNDLED_NODE_ENV_VAR);
+        }
+    }
+}
+
+fn runtime_environment(
     home: Option<std::ffi::OsString>,
     inherited: Option<std::ffi::OsString>,
-) -> std::ffi::OsString {
+) -> RuntimeEnvironment {
+    let bundled_node = cached_bundled_node_executable();
     #[cfg(unix)]
     let nvm_root = nvm_root(home.as_deref());
-    #[cfg(unix)]
-    let nvm_bin = env::var_os("NVM_BIN").filter(|value| !value.is_empty());
-    #[cfg(unix)]
-    let extra_manager_dirs = env_version_manager_directories();
-    runtime_search_path_with_extra_dirs(
+    runtime_environment_with_bundled(
         home,
         inherited,
+        bundled_node,
         #[cfg(unix)]
         nvm_root.as_deref(),
         #[cfg(unix)]
-        nvm_bin.as_deref(),
+        env::var_os("NVM_BIN")
+            .filter(|value| !value.is_empty())
+            .as_deref(),
         #[cfg(unix)]
-        &extra_manager_dirs,
+        &env_version_manager_directories(),
     )
 }
 
 // The nvm inputs are parameters so a test can pin them without mutating the
 // process environment that parallel tests read.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn runtime_search_path_from(
     home: Option<std::ffi::OsString>,
     inherited: Option<std::ffi::OsString>,
-    #[cfg(unix)] nvm_root: Option<&Path>,
-    #[cfg(unix)] nvm_bin: Option<&std::ffi::OsStr>,
+    nvm_root: Option<&Path>,
+    nvm_bin: Option<&std::ffi::OsStr>,
 ) -> std::ffi::OsString {
-    runtime_search_path_with_extra_dirs(
-        home,
-        inherited,
-        #[cfg(unix)]
-        nvm_root,
-        #[cfg(unix)]
-        nvm_bin,
-        #[cfg(unix)]
-        &[],
-    )
+    runtime_environment_with_bundled(home, inherited, None, nvm_root, nvm_bin, &[]).path
 }
 
-fn runtime_search_path_with_extra_dirs(
+#[cfg(all(test, unix))]
+fn runtime_environment_for_bundled_app(
+    app_executable: &Path,
     home: Option<std::ffi::OsString>,
     inherited: Option<std::ffi::OsString>,
+    nvm_root: Option<&Path>,
+    nvm_bin: Option<&std::ffi::OsStr>,
+) -> RuntimeEnvironment {
+    let bundled_node = resolve_bundled_node_executable(app_executable);
+    runtime_environment_with_bundled(home, inherited, bundled_node, nvm_root, nvm_bin, &[])
+}
+
+fn runtime_environment_with_bundled(
+    home: Option<std::ffi::OsString>,
+    inherited: Option<std::ffi::OsString>,
+    bundled_node: Option<PathBuf>,
     #[cfg(unix)] nvm_root: Option<&Path>,
     #[cfg(unix)] nvm_bin: Option<&std::ffi::OsStr>,
     #[cfg(unix)] extra_manager_dirs: &[PathBuf],
-) -> std::ffi::OsString {
+) -> RuntimeEnvironment {
     let mut paths = Vec::new();
+    let has_bundled_node = bundled_node.is_some();
     if let Some(ref home) = home {
-        paths.push(PathBuf::from(home).join(".local/bin"));
+        extend_unique(&mut paths, [PathBuf::from(home).join(".local/bin")]);
     }
     // An activation the launching shell exported keeps the precedence the
     // inherited PATH already gave it, but only while it still agrees with the
     // Node that PATH selects.
     #[cfg(unix)]
-    let explicit_nvm_bin = nvm_bin.and_then(|nvm_bin| {
+    let explicit_nvm_bin = nvm_bin.filter(|_| !has_bundled_node).and_then(|nvm_bin| {
         explicit_nvm_directories(Some(nvm_bin), inherited.as_deref())
             .into_iter()
             .next()
@@ -1762,8 +1894,14 @@ fn runtime_search_path_with_extra_dirs(
             discovered_version_manager_directories(home_path),
         );
     }
-    promote_qualified_node_directory(&mut paths);
-    env::join_paths(paths).unwrap_or_else(|_| inherited.unwrap_or_default())
+    // Version managers also own user-installed CLIs. Keep their directories on
+    // PATH in packaged runs; when a bundled sidecar is passed via LOOPX_NODE_BIN,
+    // skip host Node promotion so we never hijack PATH or probe host Node binaries.
+    if !has_bundled_node {
+        promote_qualified_node_directory(&mut paths);
+    }
+    let path = env::join_paths(paths).unwrap_or_else(|_| inherited.unwrap_or_default());
+    RuntimeEnvironment { path, bundled_node }
 }
 
 /// Resolve `python3` inside the same bounded tool search the installer and
@@ -1773,7 +1911,7 @@ fn runtime_search_path_with_extra_dirs(
 /// version — exactly the state `install-local.sh` rejects. The version probe
 /// is bounded so the status polling path cannot hang on it.
 pub(crate) fn python3_environment() -> (bool, Option<String>) {
-    let search_path = runtime_search_path(env::var_os("HOME"), env::var_os("PATH"));
+    let search_path = runtime_environment(env::var_os("HOME"), env::var_os("PATH")).path;
     let resolved = resolve_executable_path("python3", Some(search_path.as_os_str()));
     let found = resolved.is_some();
     let version = resolved.and_then(|python| {
@@ -1787,28 +1925,35 @@ pub(crate) fn python3_environment() -> (bool, Option<String>) {
 }
 
 pub(crate) fn node_environment() -> (bool, Option<String>) {
-    let path = runtime_search_path(env::var_os("HOME"), env::var_os("PATH"));
-    let executable = resolve_executable_path("node", Some(path.as_os_str()));
-    let found = executable.is_some();
-    let version = executable.and_then(|node| {
-        let mut probe = Command::new(node);
-        probe.arg("--version");
-        timed_output(probe)
-            .filter(|output| output.status.success())
-            .and_then(|output| {
-                let text = std::str::from_utf8(&output.stdout)
-                    .ok()?
-                    .trim()
-                    .strip_prefix('v')?;
-                let fields: Vec<_> = text.split('.').collect();
-                (fields.len() == 3
-                    && fields.iter().all(|field| {
-                        !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit())
-                    }))
-                .then(|| text.to_owned())
-            })
+    let environment = runtime_environment(env::var_os("HOME"), env::var_os("PATH"));
+    node_environment_for(&environment)
+}
+
+fn node_environment_for(environment: &RuntimeEnvironment) -> (bool, Option<String>) {
+    if let Some(bundled_node) = &environment.bundled_node {
+        return probe_node_environment_executable(bundled_node, true);
+    }
+    node_environment_in_path(Some(&environment.path))
+}
+
+fn probe_node_environment_executable(executable: &Path, bundled: bool) -> (bool, Option<String>) {
+    let version = probe_node_executable_banner(executable, bundled).and_then(|banner| {
+        let ((major, minor, patch), prerelease) = parse_node_version_parts(&banner)?;
+        Some(match prerelease {
+            Some(tag) => format!("{major}.{minor}.{patch}-{tag}"),
+            None => format!("{major}.{minor}.{patch}"),
+        })
     });
-    (found, version)
+    (true, version)
+}
+
+fn node_environment_in_path(search_path: Option<&OsStr>) -> (bool, Option<String>) {
+    let Some(executable) = search_path.and_then(|path| {
+        env::split_paths(path).find_map(|directory| node_executable_in_dir(&directory))
+    }) else {
+        return (false, None);
+    };
+    probe_node_environment_executable(&executable, false)
 }
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -2593,7 +2738,7 @@ mod tests {
 
     #[test]
     fn timed_output_large_output_does_not_deadlock() {
-        let mut cmd = Command::new("python3");
+        let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
         cmd.args(["-c", "import sys; sys.stdout.write('X' * 262144)"]);
 
         let start = Instant::now();

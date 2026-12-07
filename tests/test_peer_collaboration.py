@@ -38,6 +38,62 @@ from loopx.capabilities.manager_context.tracking import query
 from loopx.chat_store import ChatSessionStore
 
 
+@pytest.mark.parametrize("raw_path", [
+    r"\\?\D:\Peer inbox #1%\messages.sqlite3",
+    r"\\?\UNC\server\share\Peer inbox #1%\messages.sqlite3",
+    r"\\server\share\Peer inbox #1%\messages.sqlite3",
+])
+def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
+    import sqlite3
+    from pathlib import PureWindowsPath
+    from types import SimpleNamespace
+    from urllib.parse import unquote_to_bytes, urlsplit
+
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    path = PureWindowsPath(raw_path)
+    native_database = SimpleNamespace(absolute=lambda: path)
+    connect = sqlite3.connect
+    addresses = []
+
+    def open_local(address, *, uri):
+        assert uri
+        addresses.append(address)
+        return connect(":memory:")
+
+    monkeypatch.setattr(peer_mailbox.sqlite3, "connect", open_local)
+    with peer_mailbox._connection(native_database, write=True):
+        pass
+
+    address, = addresses
+    uri = urlsplit(address)
+    assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
+    assert unquote_to_bytes(uri.path) == os.fsencode(path)
+
+
+def test_peer_mailbox_reopen_preserves_mode_and_address(tmp_path):
+    import sqlite3
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    root = windows_extended_path(tmp_path / ("a" * 108) / ("b" * 108) / "peer #1%")
+    database = root / peer_mailbox.DATABASE
+    database.parent.mkdir(parents=True)
+    with pytest.raises(OSError, match="peer mailbox transaction failed"):
+        with peer_mailbox._connection(database, write=True):
+            pytest.fail("reopening a missing mailbox must fail")
+    assert not database.exists()
+    database.parent.rmdir()
+    assert peer_mailbox._database(root, create=True) == database
+    with peer_mailbox._connection(database, write=True) as connection:
+        connection.execute("CREATE TABLE example (value TEXT)")
+        connection.execute("INSERT INTO example VALUES ('original')")
+    with peer_mailbox._connection(database) as connection:
+        assert connection.execute("SELECT value FROM example").fetchone() == ("original",)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            connection.execute("DELETE FROM example")
+
+
 @pytest.fixture
 def scenario(tmp_path):
     registry = tmp_path / "registry.json"
@@ -1341,10 +1397,209 @@ def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario,
     assert accept()["replay"] and receipt.exists()
 
 
+def test_cold_peer_roundtrip_preserves_result_at_extended_database_address(scenario):
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import return_result
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "long-cold-review", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Verify the demand record")
+    return_result(root, "delivery", "reviewer", rid, "Demand verified", registry=registry)
+
+    owner = _root(root)
+    source = root / ("a" * 108) / ("b" * 108) / "peer #1%"
+    native_source = windows_extended_path(source)
+    native_source.parent.mkdir(parents=True)
+    owner.rename(native_source)
+    database = native_source / peer_mailbox.DATABASE
+    assert len(str(source / peer_mailbox.DATABASE)) > 260
+    original = database.read_bytes()
+    exported = source.with_name("export #1%")
+    restored = source.with_name("import #1%")
+
+    assert convert(source, exported, "file") == (1, 1)
+    assert not (windows_extended_path(exported) / peer_mailbox.DATABASE).exists()
+    assert convert(exported, restored, "sqlite") == (1, 1)
+    assert database.read_bytes() == original
+    windows_extended_path(restored).rename(owner)
+    [result] = cli(root, registry, "builder", "read")["peer_returns"]["items"]
+    assert (result["request_id"], result["text"]) == (rid, "Demand verified")
+
+
+def test_writing_an_existing_peer_result_protects_the_mailbox_directory(scenario):
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE, PROVISIONED
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "existing-review", brief)["request_id"]
+    cli(root, registry, "reviewer", "read")
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid, "--decision", "adopt", "--reason", "Review")
+    owner = _root(root)
+    marker = owner / PROVISIONED
+    marker.unlink()  # Recreate the layout produced before the marker existed.
+
+    result = cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Reviewed")
+    assert result["status"] == "queued_for_requester"
+    assert marker.is_file()
+
+    mailbox = (owner / DATABASE).parent
+    retained = mailbox.rename(owner.with_name("retained-mailbox"))
+    failed = cli(root, registry, "builder", "read", ok=False)
+    assert "Restore the existing database" in failed["error"]
+    retained.rename(mailbox)
+    assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Reviewed"]
+
+
+def test_provisioned_mailbox_directory_cannot_be_replaced(scenario):
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"]
+    owner = _root(root)
+    mailbox = (owner / DATABASE).parent
+    retained = mailbox.rename(owner.with_name("retained-mailbox"))
+
+    with pytest.raises(OSError, match="restore the existing mailbox"):
+        request(root, registry, "delivery", "builder", "reviewer", "next-review", brief)
+    failure = cli(root, registry, "reviewer", "read", ok=False)
+    assert "Restore the existing database" in failure["error"]
+    for backend in ("file", "sqlite"):
+        output = owner.with_name(f"incomplete-{backend}")
+        with pytest.raises(OSError, match="restore the existing mailbox"):
+            convert(owner, output, backend)
+        assert not output.exists()
+    assert not mailbox.exists()
+
+    retained.rename(mailbox)
+    assert request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"] == rid
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
+
+
+@pytest.mark.parametrize("damage", ["invalid_file", "damaged_requests_page"])
+def test_damaged_peer_database_requires_recovery_before_inbox_or_publication(scenario, damage):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.inbox_turn_start import turn_start_hook
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE, PROVISIONED
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"]
+    database = _root(root) / DATABASE
+    original = database.read_bytes()
+    if damage == "invalid_file":
+        damaged = b"Unavailable mailbox data" * 64
+    else:
+        with closing(sqlite3.connect(database)) as db:
+            page_size, = db.execute("PRAGMA page_size").fetchone()
+            page, = db.execute("SELECT rootpage FROM sqlite_schema WHERE name='requests'").fetchone()
+        file_bytes = bytearray(original)
+        file_bytes[(page - 1) * page_size] = 0
+        damaged = bytes(file_bytes)
+    database.write_bytes(damaged)
+
+    failure = cli(root, registry, "reviewer", "read", ok=False)
+    assert "io_failure" in failure["error"] and "database is damaged" in failure["error"]
+    if damage == "invalid_file":
+        assert "database is damaged" in cli(root, registry, "reviewer", "status", ok=False)["error"]
+    else:
+        status = cli(root, registry, "reviewer", "status")
+        assert status["coverage"]["unreadable"] == 1 and status["rows"] == []
+    observation = turn_start_hook(root, registry, "delivery", "reviewer").producer()
+    assert observation["status"] == "unavailable" and observation["error_code"] == "manager_context_unreadable"
+    with pytest.raises(OSError, match="database is damaged.*restore"):
+        request(root, registry, "delivery", "builder", "reviewer", "next-review", brief)
+    assert database.read_bytes() == damaged
+
+    # A cold snapshot may have only the committed SQLite records and marker.
+    snapshot = root / "cold-source"
+    snapshot_database = snapshot / DATABASE
+    snapshot_database.parent.mkdir(parents=True)
+    snapshot_database.write_bytes(damaged)
+    (snapshot / PROVISIONED).write_bytes((_root(root) / PROVISIONED).read_bytes())
+    for backend in ("sqlite", "file"):
+        output = root / f"cold-damaged-{backend}"
+        with pytest.raises((OSError, ValueError), match="database is damaged|integrity check failed"):
+            convert(snapshot, output, backend)
+        assert not output.exists() and snapshot_database.read_bytes() == damaged
+
+    snapshot_database.write_bytes(original)
+    validated = root / "cold-validated-sqlite"
+    assert convert(snapshot, validated, "sqlite") == (0, 0)
+    assert (validated / DATABASE).read_bytes() == snapshot_database.read_bytes() == original
+
+    database.write_bytes(original)
+    assert request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"] == rid
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
+
+
+def test_cold_sqlite_copy_rejects_an_unrelated_sqlite_schema(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from scripts.convert_peer_mailbox import convert
+
+    snapshot, output = tmp_path / "unrelated", tmp_path / "converted"
+    database = snapshot / DATABASE
+    database.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("CREATE TABLE settings (name TEXT PRIMARY KEY)")
+    original = database.read_bytes()
+
+    with pytest.raises(ValueError, match="missing the peer mailbox tables"):
+        convert(snapshot, output, "sqlite")
+    assert not output.exists() and database.read_bytes() == original
+
+
+@pytest.mark.parametrize("reader", ["turn_start", "storage"])
+def test_read_only_peer_mailbox_recovers_an_interrupted_writer(scenario, reader):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "interrupted-writer", brief)["request_id"]
+    owner = _root(root)
+    database = owner / peer_mailbox.DATABASE
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("""
+            CREATE TABLE crash_pages (body BLOB);
+            WITH RECURSIVE pages(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM pages WHERE i < 120)
+              INSERT INTO crash_pages SELECT zeroblob(12000) FROM pages;
+        """)
+    writer = subprocess.run([sys.executable, "-I", "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("PRAGMA cache_size=6; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")
+db.execute("UPDATE requests SET body='{}'")
+db.execute("UPDATE crash_pages SET body=randomblob(12000)")
+os._exit(17)
+""", str(database)], capture_output=True, text=True, timeout=15)
+    assert writer.returncode == 17, writer.stderr
+
+    entry = next((owner / "entries").glob(f"*/{rid}.json"))
+    journal = database.with_name(database.name + "-journal")
+    assert journal.is_file()
+    if reader == "turn_start":
+        hook = turn_start_hook(root, registry, "delivery", "reviewer")
+        assert hook.producer()["agent_read_required"]
+        assert hook.context_reader()["unfinished_delegations"]["incoming_count"] == 1
+        assert not journal.exists()
+    restored = peer_mailbox.receiver_entry(entry)
+    assert restored and restored["request_id"] == rid and restored["brief"] == brief
+    assert not journal.exists()
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
-    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE, PROVISIONED
     from scripts.convert_peer_mailbox import convert
 
     root, registry, brief, *_ = scenario
@@ -1368,6 +1623,10 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert convert(original, owner, "file") == (1, 2)
     assert not (owner / DATABASE).exists()
     assert json.loads(route_projection.read_text())["source_agent_id"] == "builder"
+    assert (original / PROVISIONED).is_file() and not (owner / PROVISIONED).exists()
+    replayed = request(root, registry, "delivery", "builder", "reviewer", "inspect", brief)
+    assert replayed["replayed"] and replayed["request_id"] == rid
+    assert not (owner / DATABASE).exists()
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
@@ -1380,6 +1639,7 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert lock.exists() and not (owner / lock.relative_to(legacy)).exists()
     assert (owner / other.relative_to(legacy)).exists()
     assert (owner / DATABASE).is_file()
+    assert (owner / PROVISIONED).is_file()
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
     route = legacy / "roundtrips" / (rid + ".json")
     copied = owner.with_name("sqlite-copy")

@@ -119,6 +119,8 @@ test('a CLI that is missing is reported as unavailable, never as an empty Goal',
 test('Controller Turn read requires Core to confirm the original session and limits the payload', async () => {
   const fixture = {
     ok: true, schema_version: 'loopx_turn_journal_inspection_v1', journal_consistent: true, journal_status: 'in_progress',
+    codex_role_configuration: { host: 'codex-cli', execution_mode: 'isolated-headless',
+      iteration_context: 'resume', operator_input: true, native_profile: 'private-profile' },
     codex_role_preview: { attempt: 1, observed_roles: ['controller'], native_calls: {
       controller: { sequence: 1, returned: false, input_sha256: 'private-input-digest' },
     } },
@@ -131,6 +133,7 @@ test('Controller Turn read requires Core to confirm the original session and lim
   const subject = { goalId: 'g1', agentId: 'codex', turnKey };
   assert.deepEqual(await readControllerTurn(cli, 'original', subject, 'fixture-native-profile'), {
     ...subject, status: 'in_progress', attempt: 1, calls: [{ role: 'controller', sequence: 1, returned: false }],
+    configuration: { iterationContext: 'resume', operatorInput: true },
   });
   await assert.rejects(readControllerTurn(cli, 'replacement', subject, 'fixture-native-profile'), /original_turn_unavailable/);
 });

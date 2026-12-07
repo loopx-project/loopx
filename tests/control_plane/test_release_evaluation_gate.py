@@ -24,9 +24,11 @@ from loopx.control_plane.testing.release_commit_qualification import (
     build_exact_release_commit_qualification,
 )
 from loopx.control_plane.testing.release_evaluation_gate import (
+    HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION,
     classify_semver_transition,
     validate_evaluation_document,
     validate_evaluation_ledger_tree,
+    validate_held_out_verify_tree_attestation,
     validate_release_evaluation_gate,
 )
 
@@ -1156,3 +1158,360 @@ def test_migrated_series_require_archived_assessments_while_native_v1_stays_exem
         )
         == []
     )
+
+
+def _valid_held_out_attestation(*, candidate_core_sha: str) -> dict[str, object]:
+    return {
+        "schema_version": HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION,
+        "pack_id": "loopx-verify-trees-l2-l3",
+        "tier": "L2+L3",
+        "candidate_core_sha": candidate_core_sha,
+        "pinned_tree_sha": "7" * 40,
+        "manifest_sha256": "8" * 64,
+        "passed_count": 42,
+        "failed_count": 0,
+        "skipped_count": 1,
+        "exit_code": 0,
+        "generated_at": "2026-12-07T04:00:00Z",
+        "attestation_sha256": "9" * 64,
+    }
+
+
+def test_held_out_verify_tree_attestation_and_b_cap_enforcement(tmp_path: Path) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    horizon = _load_json(dest / "horizon.json")
+    v240 = _load_json(dest / "history" / "v2.4.0.json")
+
+    candidate_commit = "a" * 40
+    candidate_source = {
+        "git_commit": candidate_commit,
+        "git_tree": "b" * 40,
+        "git_dirty": False,
+        "package_version": "2.6.0",
+        "version_tag": "v2.6.0",
+    }
+
+    # Build a future rubric_v2 requiring held-out VerifyTree attestation for B > 16
+    rubric_v1_snapshot = {
+        "schema_version": "loopx_commander_rubric_snapshot_v0",
+        "rubric_version": "rubric_v1",
+        "effective_from_series": "0.1.3",
+        "frozen_note": "Archived rubric_v1 snapshot for 0.1.3..2.5.x.",
+        "domain_weights": {d["id"]: d["weight"] for d in horizon["domains"]},
+        "anti_bloat_caps": copy.deepcopy(horizon["anti_bloat_caps"]),
+        "battleline_ids": [
+            b["id"] for d in horizon["domains"] for b in d["battlelines"]
+        ],
+        "superseded_by": "rubric_v2",
+        "superseded_from_series": "2.6.0",
+        "battleline_target_generation_major": {
+            b["id"]: b["target_generation_major"]
+            for d in horizon["domains"]
+            for b in d["battlelines"]
+        },
+    }
+    horizon_v2 = copy.deepcopy(horizon)
+    horizon_v2["rubric_version"] = "rubric_v2"
+    horizon_v2["effective_from_series"] = "2.6.0"
+    horizon_v2["require_held_out_verify_tree_attestation"] = True
+    horizon_v2["anti_bloat_caps"]["b_without_held_out_verify_tree_attestation_max"] = 16.0
+    horizon_v2["archived_rubrics"]["rubric_v1"] = rubric_v1_snapshot
+    (dest / "horizon.json").write_text(json.dumps(horizon_v2, indent=2), encoding="utf-8")
+    (dest / "archive" / "rubrics" / "rubric_v1.json").write_text(
+        json.dumps(rubric_v1_snapshot, indent=2), encoding="utf-8"
+    )
+
+    candidate = copy.deepcopy(v240)
+    candidate.pop("archived_assessments", None)
+    candidate["rubric_version"] = "rubric_v2"
+    candidate["generation_status"] = "candidate"
+    candidate["semver"] = {"major": 2, "minor": 6, "patch": 0}
+    candidate["source"] = dict(candidate_source)
+    for row in candidate["battlelines"]:
+        if row["id"] == "8.2":
+            row["dual_stack_or_ci_over_budget"] = False
+            row["dimensions"]["B"] = 21  # > 16
+    _recompute_scales(candidate, horizon_v2, candidate_major=2)
+    candidate["a_scale"]["delta_from_prior"] = round(
+        float(candidate["a_scale"]["score"]) - float(v240["a_scale"]["score"]), 1
+    )
+
+    # 1. Valid held_out_verify_tree_attestation_v0 passes cleanly (top-level or qualification_evidence)
+    valid_att = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
+    ok_flag, ok_issues = validate_held_out_verify_tree_attestation(
+        valid_att, expected_commit=candidate_commit
+    )
+    assert ok_flag is True
+    assert ok_issues == []
+
+    attested_top = copy.deepcopy(candidate)
+    attested_top["held_out_verify_tree_attestation"] = valid_att
+    assert (
+        validate_evaluation_document(
+            attested_top,
+            horizon=horizon_v2,
+            expected_version="2.6.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+            evaluations_dir=dest,
+        )
+        == []
+    )
+
+    attested_nested = copy.deepcopy(candidate)
+    attested_nested["qualification_evidence"]["held_out_verify_tree_attestation"] = valid_att
+    assert (
+        validate_evaluation_document(
+            attested_nested,
+            horizon=horizon_v2,
+            expected_version="2.6.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+            evaluations_dir=dest,
+        )
+        == []
+    )
+
+    # 2. Missing attestation enforces B <= 16 cap on required rubric (8.2=21, 3.2=20, 3.3=17)
+    missing_issues = validate_evaluation_document(
+        candidate,
+        horizon=horizon_v2,
+        expected_version="2.6.0",
+        candidate_source=candidate_source,
+        prior_evaluation=v240,
+        evaluations_dir=dest,
+    )
+    assert "b_cap_exceeded_without_held_out_verify_tree_attestation:8.2" in missing_issues
+    assert "b_cap_exceeded_without_held_out_verify_tree_attestation:3.2" in missing_issues
+    assert "b_cap_exceeded_without_held_out_verify_tree_attestation:3.3" in missing_issues
+
+    # Unmounted contributor degrading cleanly to L0/L1 public baseline (all B <= 16) passes
+    degraded = copy.deepcopy(candidate)
+    for row in degraded["battlelines"]:
+        if float(row["dimensions"]["B"]) > 16:
+            row["dimensions"]["B"] = 16
+    _recompute_scales(degraded, horizon_v2, candidate_major=2)
+    degraded["a_scale"]["delta_from_prior"] = round(
+        float(degraded["a_scale"]["score"]) - float(v240["a_scale"]["score"]), 1
+    )
+    assert (
+        validate_evaluation_document(
+            degraded,
+            horizon=horizon_v2,
+            expected_version="2.6.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+            evaluations_dir=dest,
+        )
+        == []
+    )
+
+    # 3. Commit-SHA-mismatched attestation is non-qualifying (enforces B <= 16 without hard schema error)
+    mismatch_att = _valid_held_out_attestation(candidate_core_sha="f" * 40)
+    mismatch_ok, mismatch_att_issues = validate_held_out_verify_tree_attestation(
+        mismatch_att, expected_commit=candidate_commit
+    )
+    assert mismatch_ok is False
+    assert mismatch_att_issues == ["held_out_verify_tree_attestation_commit_mismatch"]
+
+    mismatch_doc = copy.deepcopy(candidate)
+    mismatch_doc["held_out_verify_tree_attestation"] = mismatch_att
+    mismatch_issues = validate_evaluation_document(
+        mismatch_doc,
+        horizon=horizon_v2,
+        expected_version="2.6.0",
+        candidate_source=candidate_source,
+        prior_evaluation=v240,
+        evaluations_dir=dest,
+    )
+    assert "held_out_verify_tree_attestation_commit_mismatch" not in mismatch_issues
+    assert "b_cap_exceeded_without_held_out_verify_tree_attestation:8.2" in mismatch_issues
+
+    degraded_mismatch = copy.deepcopy(degraded)
+    degraded_mismatch["held_out_verify_tree_attestation"] = mismatch_att
+    assert (
+        validate_evaluation_document(
+            degraded_mismatch,
+            horizon=horizon_v2,
+            expected_version="2.6.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+            evaluations_dir=dest,
+        )
+        == []
+    )
+
+    # 4. Well-formed failing attestation (exit_code != 0 or failed_count > 0):
+    #    - Preserved honestly as diagnostic evidence when all B <= 16 (public baseline fallback passes)
+    #    - Rejects with b_cap_exceeded_without_held_out_verify_tree_attestation when any B > 16
+    failing_att = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
+    failing_att["exit_code"] = 1
+    failing_att["failed_count"] = 2
+    fail_ok, fail_att_issues = validate_held_out_verify_tree_attestation(
+        failing_att, expected_commit=candidate_commit
+    )
+    assert fail_ok is False
+    assert fail_att_issues == ["held_out_verify_tree_attestation_failed"]
+
+    degraded_failing = copy.deepcopy(degraded)
+    degraded_failing["held_out_verify_tree_attestation"] = failing_att
+    assert (
+        validate_evaluation_document(
+            degraded_failing,
+            horizon=horizon_v2,
+            expected_version="2.6.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+            evaluations_dir=dest,
+        )
+        == []
+    )
+    degraded_failing_path = dest / "history" / "v2.6.0.json"
+    degraded_failing_path.write_text(
+        json.dumps(degraded_failing, indent=2), encoding="utf-8"
+    )
+    degraded_failing_gate = validate_release_evaluation_gate(
+        evaluations_dir=dest,
+        candidate_source=candidate_source,
+        prior_stable_version="2.4.0",
+    )
+    assert degraded_failing_gate["ready"] is True
+    assert degraded_failing_gate["issues"] == []
+
+    failing_doc = copy.deepcopy(candidate)
+    failing_doc["held_out_verify_tree_attestation"] = failing_att
+    failing_issues = validate_evaluation_document(
+        failing_doc,
+        horizon=horizon_v2,
+        expected_version="2.6.0",
+        candidate_source=candidate_source,
+        prior_evaluation=v240,
+        evaluations_dir=dest,
+    )
+    assert "held_out_verify_tree_attestation_failed" not in failing_issues
+    assert "b_cap_exceeded_without_held_out_verify_tree_attestation:8.2" in failing_issues
+
+    # 5. Private path / suites/... snippet / unexpected private field fails closed
+    #    on BOTH passing and failing attestations, even when all B <= 16
+    synthetic_users_path = "/" + "Users/example/loopx-verify-trees"
+    synthetic_home_path = "/" + "home/example/loopx-verify-trees"
+    synthetic_tmp_path = "/" + "tmp/private-run"
+    for label, bad_patch in (
+        ("local_users_path", {"pack_id": synthetic_users_path}),
+        ("local_home_path", {"pack_id": synthetic_home_path}),
+        ("local_tmp_path", {"tier": synthetic_tmp_path}),
+        ("suites_snippet", {"pack_id": "suites/private/secret_case.py"}),
+        ("unexpected_field", {"private_suite_note": "secret detail"}),
+        ("bad_schema", {"schema_version": "unknown_v0"}),
+        ("bad_manifest_sha", {"manifest_sha256": "deadbeef"}),
+        ("negative_count", {"skipped_count": -1}),
+    ):
+        for outcome_label, outcome_patch in (
+            ("passing", {"exit_code": 0, "failed_count": 0}),
+            ("failing", {"exit_code": 1, "failed_count": 2}),
+        ):
+            bad_att = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
+            bad_att.update(outcome_patch)
+            bad_att.update(bad_patch)
+            ok, att_issues = validate_held_out_verify_tree_attestation(
+                bad_att, expected_commit=candidate_commit
+            )
+            assert ok is False, f"expected {label} ({outcome_label}) to fail"
+            assert att_issues, f"expected issues for {label} ({outcome_label})"
+            capped_doc = copy.deepcopy(degraded)
+            capped_doc["held_out_verify_tree_attestation"] = bad_att
+            doc_issues = validate_evaluation_document(
+                capped_doc,
+                horizon=horizon_v2,
+                expected_version="2.6.0",
+                candidate_source=candidate_source,
+                prior_evaluation=v240,
+                evaluations_dir=dest,
+            )
+            assert doc_issues, f"expected capped doc to fail closed for {label} ({outcome_label})"
+            assert "held_out_verify_tree_attestation_failed" not in doc_issues
+            if label in {
+                "local_users_path",
+                "local_home_path",
+                "local_tmp_path",
+                "suites_snippet",
+            }:
+                assert "held_out_verify_tree_attestation_private_content" in att_issues
+                assert "held_out_verify_tree_attestation_private_content" in doc_issues
+            if label == "unexpected_field":
+                assert (
+                    "held_out_verify_tree_attestation_unexpected_fields:private_suite_note"
+                    in att_issues
+                )
+                assert (
+                    "held_out_verify_tree_attestation_unexpected_fields:private_suite_note"
+                    in doc_issues
+                )
+
+    # 6. Historical ledger tree remains 100% valid & passing
+    full_receipt = validate_evaluation_ledger_tree(
+        EVAL_DIR,
+        repo_root=REPO_ROOT,
+        verify_git_tags=True,
+    )
+    assert full_receipt["ready"] is True
+    assert full_receipt["issues_by_file"] == {}
+
+    # 7. Horizon roadmap covers cross-repo VerifyTree isolation & open_protocol_core criteria
+    live_horizon = _load_json(EVAL_DIR / "horizon.json")
+    by_id = {
+        line["id"]: line
+        for domain in live_horizon["domains"]
+        for line in domain["battlelines"]
+    }
+    assert "loopx-project/loopx-verify-trees" in by_id["3.2"]["name"]
+    assert "loopx-verify-trees" in by_id["3.4"]["name"]
+    assert "externalPackBindings" in by_id["8.1"]["name"]
+    assert "externalPackBindings" in by_id["8.1"]["open_protocol_core_criteria"]
+    assert "externalPackBindings" in by_id["8.4"]["open_protocol_core_criteria"]
+    assert "held_out_verify_tree_attestation_v0" in by_id["8.2"]["name"]
+    assert "held_out_verify_tree_attestation_v0" in by_id["8.2"]["future_candidate_scoring_criteria"]
+    horizon_md = (EVAL_DIR / "horizon.md").read_text(encoding="utf-8")
+    for token in (
+        "loopx-project/loopx-verify-trees",
+        "externalPackBindings",
+        "held_out_verify_tree_attestation_v0",
+    ):
+        assert token in horizon_md
+
+
+@pytest.mark.parametrize("field", ("manifest_sha256", "attestation_sha256"))
+def test_held_out_verify_tree_attestation_enforces_canonical_bare_sha256(
+    field: str,
+) -> None:
+    candidate_commit = "a" * 40
+    mixed_lower = "0123456789abcdef" * 4
+
+    valid = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
+    valid[field] = mixed_lower
+    qualified, issues = validate_held_out_verify_tree_attestation(
+        valid, expected_commit=candidate_commit
+    )
+    assert qualified is True
+    assert issues == []
+
+    invalid_values: tuple[object, ...] = (
+        mixed_lower.upper(),
+        f"sha256:{mixed_lower}",
+        f" {mixed_lower} ",
+        f"{mixed_lower}\n",
+        mixed_lower[:-1],
+        f"{mixed_lower}0",
+        "g" * 64,
+        "",
+        None,
+        123456,
+    )
+    for invalid in invalid_values:
+        bad = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
+        bad[field] = invalid
+        ok, bad_issues = validate_held_out_verify_tree_attestation(
+            bad, expected_commit=candidate_commit
+        )
+        assert ok is False, f"expected {field}={invalid!r} to be rejected"
+        assert f"held_out_verify_tree_attestation_invalid_{field}" in bad_issues

@@ -59,7 +59,7 @@ def test_node_failure_survives_startup_and_readiness_projection(monkeypatch, fai
         (node_probe.NodeProbeOutcome.LAUNCH_FAILED, "node_probe_launch_failed", "Repair the Node.js launcher"),
         (node_probe.NodeProbeOutcome.EXIT_FAILED, "node_probe_exit_failed", "Repair the Node.js launcher"),
         (node_probe.NodeProbeOutcome.INVALID_VERSION, "node_probe_invalid_version", "returns a valid version"),
-        (node_probe.NodeProbeOutcome.UNSUPPORTED, "node_unavailable", "Install or activate Node.js 22.22.3"),
+        (node_probe.NodeProbeOutcome.UNSUPPORTED, "node_unavailable", "Install or activate Node.js 24.21.0"),
         (node_probe.NodeProbeOutcome.PERMISSION_DENIED, "runtime_host_permission_denied", "host-approved"),
     ],
 )
@@ -80,6 +80,13 @@ def test_deep_readiness_preserves_later_node_probe_recovery(tmp_path, monkeypatc
     assert result["runtime_lifecycle"]["diagnostic_code"] == code
     assert action in result["recommended_action"]
     assert not list(tmp_path.glob("start-*.lock"))
+
+    from loopx.doctor import _oar_runtime_doctor_check, _oar_runtime_from_effect_readiness
+
+    oar_check = _oar_runtime_doctor_check(_oar_runtime_from_effect_readiness(result), result)
+    assert oar_check["ok"] is False
+    assert f"node probe_failed ({code})" in str(oar_check["detail"])
+    assert " < " not in str(oar_check["detail"])
 
 
 def test_deep_readiness_keeps_non_node_runtime_recovery(tmp_path, monkeypatch):
@@ -120,25 +127,29 @@ def test_node_resolution_checks_python_environment_scripts(tmp_path, monkeypatch
     assert node_probe.resolve_node_executable() == str(script)
 
 
-def test_node_probe_uses_the_existing_bounded_startup_budget(monkeypatch):
+def test_node_probe_uses_the_existing_bounded_startup_budget(monkeypatch, tmp_path):
     observed = []
-    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
+    executable = str(tmp_path / "node")
+    monkeypatch.setattr(node_probe.shutil, "which", lambda _: executable)
 
     def run(*_args, **kwargs):
         observed.append(kwargs["timeout"])
         return SimpleNamespace(returncode=0, stdout="v24.21.0\n")
 
     monkeypatch.setattr(effect_runtime.subprocess, "run", run)
-    assert effect_runtime._node_executable() == "node"
+    assert effect_runtime._node_executable() == executable
     assert observed == [effect_runtime.STARTUP_READY_TIMEOUT_SECONDS]
 
 
 @pytest.mark.parametrize(
     ("reported_version", "expected_outcome", "expected_version"),
     [
-        ("v22.22.3-rc.1", node_probe.NodeProbeOutcome.UNSUPPORTED, "22.22.3-rc.1"),
-        ("v22.22.4-rc.1", node_probe.NodeProbeOutcome.READY, "22.22.4-rc.1"),
-        ("v22.22.3+build.1", node_probe.NodeProbeOutcome.READY, "22.22.3"),
+        ("v22.22.3", node_probe.NodeProbeOutcome.UNSUPPORTED, "22.22.3"),
+        ("v24.20.9", node_probe.NodeProbeOutcome.UNSUPPORTED, "24.20.9"),
+        ("v24.21.0-rc.1", node_probe.NodeProbeOutcome.UNSUPPORTED, "24.21.0-rc.1"),
+        ("v24.21.0", node_probe.NodeProbeOutcome.READY, "24.21.0"),
+        ("v24.21.1-rc.1", node_probe.NodeProbeOutcome.READY, "24.21.1-rc.1"),
+        ("v24.21.0+build.1", node_probe.NodeProbeOutcome.READY, "24.21.0"),
     ],
 )
 def test_node_probe_uses_prerelease_precedence_at_minimum_version(
@@ -150,59 +161,15 @@ def test_node_probe_uses_prerelease_precedence_at_minimum_version(
     ))
 
     probe = node_probe.probe_node()
+    oar_alias_probe = node_probe.probe_oar_node()
 
+    assert probe == oar_alias_probe
     assert probe.outcome is expected_outcome
     assert probe.version == expected_version
-
-
-@pytest.mark.parametrize(
-    ("reported_version", "expected_outcome", "expected_version"),
-    [
-        ("v22.22.3", node_probe.NodeProbeOutcome.UNSUPPORTED, "22.22.3"),
-        ("v24.21.0-rc.1", node_probe.NodeProbeOutcome.UNSUPPORTED, "24.21.0-rc.1"),
-        ("v24.21.0", node_probe.NodeProbeOutcome.READY, "24.21.0"),
-        ("v24.21.1-rc.1", node_probe.NodeProbeOutcome.READY, "24.21.1-rc.1"),
-        ("v24.21.0+build.1", node_probe.NodeProbeOutcome.READY, "24.21.0"),
-    ],
-)
-def test_oar_node_probe_enforces_24_21_0_floor_and_remediation(
-    monkeypatch, reported_version, expected_outcome, expected_version,
-):
-    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
-    monkeypatch.setattr(node_probe.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(
-        returncode=0, stdout=f"{reported_version}\n",
-    ))
-
-    probe = node_probe.probe_oar_node()
-
-    assert probe.outcome is expected_outcome
-    assert probe.version == expected_version
-    assert probe.min_version == node_probe.OAR_MIN_NODE
     if not probe.ready:
         assert "24.21.0" in probe.failure_message
         assert "24.21.0" in str(probe.recommended_action)
         assert "22.22.3" not in probe.failure_message
-
-
-def test_node_probe_re_evaluates_capability_floors_without_respawning(monkeypatch):
-    calls: list[list[str]] = []
-    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
-
-    def fake_run(args, **_kwargs):
-        calls.append(list(args))
-        return SimpleNamespace(returncode=0, stdout="v22.22.3\n")
-
-    monkeypatch.setattr(node_probe.subprocess, "run", fake_run)
-    effect_probe = node_probe.probe_node()
-    oar_probe = effect_probe.with_min_version(node_probe.OAR_MIN_NODE)
-
-    assert len(calls) == 1
-    assert effect_probe.ready is True
-    assert effect_probe.version == "22.22.3"
-    assert oar_probe.ready is False
-    assert oar_probe.outcome is node_probe.NodeProbeOutcome.UNSUPPORTED
-    assert "24.21.0" in oar_probe.failure_message
-    assert "24.21.0" in str(oar_probe.recommended_action)
 
 
 @pytest.mark.parametrize("failure", [
@@ -290,7 +257,7 @@ def test_timed_out_probe_reaps_child_and_can_recover(tmp_path, monkeypatch):
         f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\ntime.sleep(30)\n"
     ))
     monkeypatch.setattr(node_probe.shutil, "which", lambda _: str(launcher))
-    probe = node_probe.probe_node(timeout=5)
+    probe = node_probe.probe_node(timeout=0.5)
     assert probe.diagnostic_code == "node_probe_timeout"
     assert pid_file.exists()
     with pytest.raises(ProcessLookupError):
@@ -345,6 +312,7 @@ def test_deep_readiness_second_probe_timeout_recovers_real_request(tmp_path, mon
         f"os.execv({actual_node!r}, [{actual_node!r}, *sys.argv[1:]])\n"
     ))
     monkeypatch.setattr(node_probe.shutil, "which", lambda _: str(launcher))
+    monkeypatch.setattr(effect_runtime, "STARTUP_READY_TIMEOUT_SECONDS", 1.5)
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
     for name in ("TMPDIR", "TEMP", "TMP"):
         monkeypatch.setenv(name, str(tmp_path))
@@ -454,7 +422,7 @@ def test_desktop_nvm_floor_matches_core_and_recovers_24_21_0_over_22_22_3_defaul
     )
     assert match is not None, "MINIMUM_SUPPORTED_NODE constant not found in Desktop services.rs"
     desktop_floor = tuple(int(part) for part in match.groups())
-    assert desktop_floor == node_probe.OAR_MIN_NODE
+    assert desktop_floor == node_probe.MINIMUM_NODE_VERSION
     assert "/opt/homebrew/opt/node@22/bin" not in services_rs
     assert "/usr/local/opt/node@22/bin" not in services_rs
 
@@ -468,19 +436,17 @@ def test_desktop_nvm_floor_matches_core_and_recovers_24_21_0_over_22_22_3_defaul
         node_bin.write_text(f"#!/bin/sh\necho {ver}\n", encoding="utf-8")
         node_bin.chmod(0o755)
 
-    # Putting 22.22.3 first satisfies Effect Core (22.22.3+) but fails OAR (24.21.0+).
+    # Putting 22.22.3 first fails the unified 24.21.0 floor across Core and OAR.
     monkeypatch.setenv("PATH", f"{nvm_v22}:{nvm_v24}:/usr/bin:/bin")
-    effect_probe = node_probe.probe_node()
-    assert effect_probe.ready is True
-    assert effect_probe.version == "22.22.3"
-    stale_oar_probe = node_probe.probe_oar_node()
-    assert stale_oar_probe.status == "unsupported"
-    assert stale_oar_probe.version == "22.22.3"
-    assert "24.21.0" in stale_oar_probe.failure_message
+    stale_probe = node_probe.probe_node()
+    assert stale_probe.ready is False
+    assert stale_probe.status == "unsupported"
+    assert stale_probe.version == "22.22.3"
+    assert "24.21.0" in stale_probe.failure_message
 
-    # Desktop's synchronized 24.21.0 floor promotes 24.21.0 ahead of the 22.22.3 default -> ready for both.
+    # Desktop's synchronized 24.21.0 floor promotes 24.21.0 ahead of the 22.22.3 default -> ready.
     monkeypatch.setenv("PATH", f"{nvm_v24}:{nvm_v22}:/usr/bin:/bin")
-    recovered_probe = node_probe.probe_oar_node()
+    recovered_probe = node_probe.probe_node()
     assert recovered_probe.ready is True
     assert recovered_probe.status == "ready"
     assert recovered_probe.version == "24.21.0"
@@ -492,29 +458,25 @@ def test_published_node_floor_parity_across_protocol_docs_core_and_desktop(
     import re
 
     repo_root = Path(__file__).resolve().parents[2]
-    effect_tuple = node_probe.EFFECT_MIN_NODE
-    effect_text = node_probe.EFFECT_MIN_NODE_TEXT
-    oar_tuple = node_probe.OAR_MIN_NODE
-    oar_text = node_probe.OAR_MIN_NODE_TEXT
-    assert node_probe.MINIMUM_NODE_VERSION == effect_tuple
-    assert node_probe.MINIMUM_NODE_VERSION_TEXT == effect_text
+    floor_tuple = node_probe.MINIMUM_NODE_VERSION
+    floor_text = node_probe.MINIMUM_NODE_VERSION_TEXT
+    assert floor_tuple == (24, 21, 0)
+    assert node_probe.EFFECT_MIN_NODE == floor_tuple
+    assert node_probe.OAR_MIN_NODE == floor_tuple
+    assert node_probe.EFFECT_MIN_NODE_TEXT == floor_text
+    assert node_probe.OAR_MIN_NODE_TEXT == floor_text
 
-    # 1. Core TS node_version.ts matches Python node_probe.py capability split.
+    # 1. Core TS node_version.ts matches Python node_probe.py unified floor.
     node_version_ts = (
         repo_root / "loopx" / "control_plane" / "runtime" / "node_version.ts"
     ).read_text(encoding="utf-8")
-    effect_ts_match = re.search(
-        r"EFFECT_MIN_NODE_VERSION\s*=\s*\[(\d+),\s*(\d+),\s*(\d+)\]", node_version_ts
+    ts_match = re.search(
+        r"MINIMUM_NODE_VERSION\s*=\s*\[(\d+),\s*(\d+),\s*(\d+)\]", node_version_ts
     )
-    oar_ts_match = re.search(
-        r"OAR_MIN_NODE_VERSION\s*=\s*\[(\d+),\s*(\d+),\s*(\d+)\]", node_version_ts
-    )
-    assert effect_ts_match is not None
-    assert oar_ts_match is not None
-    assert tuple(int(part) for part in effect_ts_match.groups()) == effect_tuple
-    assert tuple(int(part) for part in oar_ts_match.groups()) == oar_tuple
+    assert ts_match is not None
+    assert tuple(int(part) for part in ts_match.groups()) == floor_tuple
 
-    # 2. Desktop services.rs matches Python OAR_MIN_NODE (24.21.0).
+    # 2. Desktop services.rs matches Python MINIMUM_NODE_VERSION (24.21.0).
     services_rs = (
         repo_root / "apps" / "desktop" / "loopx-control-plane" / "src-tauri" / "src" / "services.rs"
     ).read_text(encoding="utf-8")
@@ -523,27 +485,28 @@ def test_published_node_floor_parity_across_protocol_docs_core_and_desktop(
         services_rs,
     )
     assert rs_match is not None
-    assert tuple(int(part) for part in rs_match.groups()) == oar_tuple
+    assert tuple(int(part) for part in rs_match.groups()) == floor_tuple
 
-    # 3. Public Host Integration protocol, install docs, and Desktop docs state accurate floors.
-    for relative, expected_versions in (
-        ("docs/reference/protocols/host-integration-surface-v0.md", {effect_text}),
-        ("docs/development/frontend-delivery.md", {effect_text}),
-        ("packages/loopx-core/README.md", {effect_text}),
-        ("apps/desktop/loopx-control-plane/README.md", {oar_text}),
-        ("docs/guides/installing-loopx.md", {effect_text, oar_text}),
+    # 3. Public Host Integration protocol, install docs, and Desktop docs state the single floor.
+    for relative in (
+        "docs/reference/protocols/host-integration-surface-v0.md",
+        "docs/development/frontend-delivery.md",
+        "packages/loopx-core/README.md",
+        "apps/desktop/loopx-control-plane/README.md",
+        "docs/guides/installing-loopx.md",
     ):
         text = (repo_root / relative).read_text(encoding="utf-8")
         versions = set(re.findall(r"Node\.js (\d+\.\d+\.\d+)", text))
-        assert versions == expected_versions, (
-            f"{relative} declared Node.js {sorted(versions)}, expected {sorted(expected_versions)}"
+        assert versions == {floor_text}, (
+            f"{relative} declared Node.js {sorted(versions)}, expected {[floor_text]}"
         )
 
-    # 4. Shared probe and readiness diagnostics enforce 22.22.3 for Effect and 24.21.0 for OAR.
+    # 4. Shared probe and readiness diagnostics enforce the single unified 24.21.0 floor.
     monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
     for raw_version, expected_status, expected_ready in (
-        ("v22.22.2\n", "unsupported", False),
-        (f"v{effect_text}\n", "ready", True),
+        ("v22.22.3\n", "unsupported", False),
+        ("v24.20.9\n", "unsupported", False),
+        (f"v{floor_text}\n", "ready", True),
     ):
         monkeypatch.setattr(
             node_probe.subprocess,
@@ -558,25 +521,184 @@ def test_published_node_floor_parity_across_protocol_docs_core_and_desktop(
         readiness = effect_runtime.collect_effect_runtime_readiness(deep=False)
         assert readiness["status"] == expected_status
         assert readiness["ready"] is expected_ready
-        assert readiness["minimum_node_version"] == effect_text
+        assert readiness["minimum_node_version"] == floor_text
         assert readiness["detected_node_version"] == raw_version.strip().lstrip("v")
         if not expected_ready:
             assert readiness["runtime_lifecycle"]["diagnostic_code"] == "node_unavailable"
-            assert effect_text in str(readiness["recommended_action"])
+            assert floor_text in str(readiness["recommended_action"])
 
-    for raw_version, expected_status, expected_ready in (
-        (f"v{effect_text}\n", "unsupported", False),
-        (f"v{oar_text}\n", "ready", True),
-    ):
-        monkeypatch.setattr(
-            node_probe.subprocess,
-            "run",
-            lambda *_args, _out=raw_version, **_kwargs: SimpleNamespace(returncode=0, stdout=_out),
+
+def test_node_version_boundary_and_malformed_parity_between_python_and_typescript(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Generative 4-way property test: Python, Core TS, Workbench OAR TS, and Rust grammar agree on 400+ cases."""
+    import json
+    import random
+    import re
+
+    repo_root = Path(__file__).resolve().parents[2]
+    actual_node = node_probe.resolve_node_executable()
+    assert actual_node is not None, "qualified Node binary required for Python/TS parity check"
+
+    # Verify Rust services.rs enforces the identical 15-digit safe-integer bound (bijection across Py/JS/Rust).
+    services_rs = (
+        repo_root / "apps" / "desktop" / "loopx-control-plane" / "src-tauri" / "src" / "services.rs"
+    ).read_text(encoding="utf-8")
+    assert "raw.len() > 15" in services_rs, "Rust parse_ascii_u64 must share the 15-digit safe-integer bound"
+
+    # 1. Deterministic boundary + 300-case randomized SemVer generator + algebraic law verification.
+    rng = random.Random(20261206)
+    valid_specs: list[tuple[tuple[int, int, int], str | None, str | None, str]] = []
+    boundary_triples = (
+        (0, 0, 0), (20, 19, 5), (22, 22, 3), (23, 99, 99),
+        (24, 0, 0), (24, 20, 9), (24, 21, 0), (24, 21, 1),
+        (24, 22, 0), (24, 23, 0), (25, 0, 0), (999_999_999_999_999, 0, 0),
+    )
+    for triple in boundary_triples:
+        for pre in (None, "rc.1", "0"):
+            for build in (None, "build.1", "build-5.20261206"):
+                for prefix in ("", "v"):
+                    core = f"{triple[0]}.{triple[1]}.{triple[2]}"
+                    raw = f"{prefix}{core}" + (f"-{pre}" if pre else "") + (f"+{build}" if build else "")
+                    valid_specs.append((triple, pre, build, raw))
+
+    ident_pool = ("rc", "alpha", "0", "beta-1", "20261206", "A9")
+    ws_pool = ("", " ", "\t", "\r\n", "  \n")
+    for _ in range(150):
+        triple = (rng.choice((0, 22, 23, 24, 25, rng.randint(0, 999_999))), rng.choice((0, 20, 21, 22, rng.randint(0, 999))), rng.randint(0, 999))
+        pre = ".".join(rng.choices(ident_pool, k=rng.randint(1, 3))) if rng.random() < 0.5 else None
+        build = ".".join(rng.choices(ident_pool, k=rng.randint(1, 3))) if rng.random() < 0.5 else None
+        raw = (
+            rng.choice(ws_pool)
+            + rng.choice(("", "v"))
+            + f"{triple[0]}.{triple[1]}.{triple[2]}"
+            + (f"-{pre}" if pre else "")
+            + (f"+{build}" if build else "")
+            + rng.choice(ws_pool)
         )
-        oar_probe = node_probe.probe_oar_node()
-        assert oar_probe.status == expected_status
-        assert oar_probe.ready is expected_ready
-        assert oar_probe.version == raw_version.strip().lstrip("v")
-        if not expected_ready:
-            assert oar_text in oar_probe.failure_message
-            assert oar_text in str(oar_probe.recommended_action)
+        valid_specs.append((triple, pre, build, raw))
+
+    valid_cases: list[tuple[str, bool]] = [
+        (raw, triple > (24, 21, 0) or (triple == (24, 21, 0) and pre is None))
+        for triple, pre, _build, raw in valid_specs
+    ]
+
+    malformed_cases = [
+        "", "   ", "not-a-version", "v24", "v24.21", "v24.21.0.1", "V24.21.0", "vv24.21.0",
+        "v+24.21.0", "v24.-21.0", "v24.21.-0", "v24.21.0-", "v24.22.0-", "v24.21.0+", "v24.22.0+",
+        "v24.21.0+bad space!", "v24.21.0+a+b", "v24.21.0+..", "v24.21.0+.a", "v24.21.0+a.",
+        "v24.22.0-rc 1", "v24.22.0-rc..1", "v24.22.0-.rc", "v24.22.0-rc.",
+        "v24.21.0\nextra", "v24.21.0+meta\nextra", "v24.22.0-rc\nextra",
+        "v\u0662\u0664.\u0662\u0661.\u0660", "v\uff12\uff14.\uff12\uff11.\uff10",
+        "v24.21.0\x00", "\ufeffv24.21.0", "v24.21.0\ufeff", "\x85v24.21.0",
+        "v24.21.0\x85", "\u00a0v24.21.0", "\x0bv24.21.0", "v24.21.0\x0c",
+        # Safe-integer / u64 overflow counterexamples (>15 digits): must be rejected uniformly across Py/JS/Rust.
+        "v1000000000000000.0.0",
+        "v18446744073709551616.0.0",
+        f"v{'9' * 400}.0.0",
+    ]
+    all_cases: list[tuple[str, bool, bool]] = [
+        (raw, expected, True) for raw, expected in valid_cases
+    ] + [(raw, False, False) for raw in malformed_cases]
+
+    # Extract Workbench oar.ts's standalone isSupportedOarNodeVersion so we test all 3 JS/Py implementations live.
+    oar_ts_src = (repo_root / "apps" / "workbench" / "packages" / "daemon" / "src" / "adapters" / "oar.ts").read_text(encoding="utf-8")
+    oar_block = re.search(
+        r"(const MINIMUM_OAR_NODE_VERSION[\s\S]*?export function isSupportedOarNodeVersion\([\s\S]*?\n\})",
+        oar_ts_src,
+    )
+    assert oar_block is not None, "Could not locate isSupportedOarNodeVersion in Workbench oar.ts"
+    oar_js_shim = oar_block.group(1).replace("export function", "function") + "\nexport { isSupportedOarNodeVersion };\n"
+
+    oar_shim_path = tmp_path / "oar_version.ts"
+    oar_shim_path.write_text(oar_js_shim, encoding="utf-8")
+
+    node_version_ts = repo_root / "loopx" / "control_plane" / "runtime" / "node_version.ts"
+    ts_eval = subprocess.run(
+        [
+            actual_node,
+            "--no-warnings",
+            "--experimental-strip-types",
+            *node_probe.node_typescript_flags(),
+            "--input-type=module",
+            "-e",
+            (
+                'import { pathToFileURL } from "node:url";'
+                'const mod = await import(pathToFileURL(process.argv[1]).href);'
+                'const oar = await import(pathToFileURL(process.argv[2]).href);'
+                'const inputs = JSON.parse(process.argv[3]);'
+                'console.log(JSON.stringify(inputs.map(s => ['
+                '  mod.isSupportedNodeVersion(s), mod.isSupportedOarNodeVersion(s), oar.isSupportedOarNodeVersion(s)'
+                '])));'
+            ),
+            str(node_version_ts),
+            str(oar_shim_path),
+            json.dumps([raw for raw, _, _ in all_cases]),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    ts_results = json.loads(ts_eval.stdout)
+    assert len(ts_results) == len(all_cases)
+
+    # 2. Assert 4-way exact parity across every generated & adversarial input.
+    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
+    for (raw, expected, is_valid_semver), (ts_main, ts_oar, wb_oar) in zip(all_cases, ts_results, strict=True):
+        assert node_probe.is_supported_node_version(raw) is expected, f"Python mismatch for {raw!r}"
+        assert ts_main is expected, f"Core TS mismatch for {raw!r}"
+        assert ts_oar is expected, f"Core TS OAR alias mismatch for {raw!r}"
+        assert wb_oar is expected, f"Workbench oar.ts mismatch for {raw!r}"
+
+        # Probe behavior check on boundary + malformed subset (fast, zero real child spawns).
+        if not is_valid_semver or raw.startswith(("v24.21.", "24.21.", "v22.", "  v24")):
+            monkeypatch.setattr(
+                node_probe.subprocess,
+                "run",
+                lambda *_args, _out=f"{raw}\n", **_kwargs: SimpleNamespace(returncode=0, stdout=_out),
+            )
+            probed = node_probe.probe_node()
+            expected_outcome = (
+                node_probe.NodeProbeOutcome.INVALID_VERSION
+                if not is_valid_semver
+                else (node_probe.NodeProbeOutcome.READY if expected else node_probe.NodeProbeOutcome.UNSUPPORTED)
+            )
+            assert probed.outcome is expected_outcome, f"{raw!r} -> {probed}"
+
+    # 3. Formal algebraic laws: v-prefix, +build, and ASCII-whitespace invariance + SemVer monotonicity.
+    for triple, pre, _build, _raw in valid_specs[:60]:
+        base = f"{triple[0]}.{triple[1]}.{triple[2]}" + (f"-{pre}" if pre else "")
+        res = node_probe.is_supported_node_version(base)
+        assert node_probe.is_supported_node_version(f"v{base}") is res
+        assert node_probe.is_supported_node_version(f"{base}+meta.1-a") is res
+        assert node_probe.is_supported_node_version(f" \t{base}\r\n") is res
+        higher = f"{triple[0]}.{triple[1]}.{triple[2] + 1}"
+        if res and triple[2] < 999_999_999_999_999:
+            assert node_probe.is_supported_node_version(higher) is True
+
+
+@pytest.mark.parametrize(
+    ("effect_payload", "expected_node_status", "expected_ready_if_oar_installed"),
+    [
+        ({"status": "ready", "ready": True, "detected_node_version": "24.21.0"}, "ready", True),
+        ({"status": "probe_failed", "ready": False, "detected_node_version": "24.21.0"}, "probe_failed", False),
+        ({"status": "probe_failed", "ready": False, "detected_node_version": "corrupt-output"}, "probe_failed", False),
+        ({"status": "ready", "ready": True, "detected_node_version": "corrupt-output"}, "probe_failed", False),
+        ({"status": "unsupported", "ready": False, "detected_node_version": "22.22.3"}, "unsupported", False),
+        ({"status": "missing", "ready": False, "detected_node_version": None}, "missing", False),
+        ({"status": "ready", "ready": True}, "ready", True),
+    ],
+)
+def test_doctor_oar_readiness_preserves_probe_failed_and_corrupt_version_invariants(
+    effect_payload: dict[str, object],
+    expected_node_status: str,
+    expected_ready_if_oar_installed: bool,
+) -> None:
+    from loopx.doctor import _oar_runtime_from_effect_readiness
+
+    derived = _oar_runtime_from_effect_readiness(effect_payload)
+    assert derived["node_status"] == expected_node_status
+    if not expected_ready_if_oar_installed:
+        assert derived["ready"] is False

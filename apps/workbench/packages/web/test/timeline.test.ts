@@ -598,7 +598,7 @@ test('imagePathsIn finds local image files in an answer and leaves web addresses
   assert.deepEqual(imagePathsIn('https://example.com/pic.png and http://x.test/a/b.jpg'), [], 'part of a URL is not a path');
   assert.deepEqual(imagePathsIn('edit main.ts and style.css, then run npm test'), []);
   assert.deepEqual(imagePathsIn('a.png a.png A.PNG'), ['a.png', 'A.PNG'], 'each file once');
-  assert.equal(imagePathsIn(Array.from({ length: 20 }, (_, i) => `shot-${i}.png`).join(' ')).length, 6, 'no more than six');
+  assert.equal(imagePathsIn(Array.from({ length: 20 }, (_, i) => `shot-${i}.png`).join(' ')).length, 16, 'no more than sixteen');
   assert.deepEqual(imagePathsIn(''), []);
   assert.deepEqual(imagePathsIn('[截图](</tmp/report/截图 (1).png>)'), ['/tmp/report/截图 (1).png']);
   assert.deepEqual(imagePathsIn('[截图](/tmp/report/a%20b.png) [missing.png](https://example.com/a.png)'), ['/tmp/report/a b.png']);

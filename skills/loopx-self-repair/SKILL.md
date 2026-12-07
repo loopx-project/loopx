@@ -28,7 +28,27 @@ not only an apology or a one-off explanation.
    fallback. Do not load the complete catalog, paginate it into context, or
    reread unchanged references already available in this task. If no pattern
    fits, diagnose from current facts and add one after the fix.
-4. **Assign the responsible layer.** Separate:
+4. **Assign the responsible layer (Control Plane Before Agent Prose).**
+   When the current repository or Goal mounts a `DomainVerifyTreePack` (public
+   VerifyTree pack plus optional mounted external L2/L3 packs), **NEVER stop at
+   blaming only an agent behavior mistake** before auditing the owning
+   control-plane invariant (`SYS-*` / `ownerContract`). Query the single TS
+   frontier owner (`verify_tree.frontier.project` with `trigger="self_repair"`
+   or `"workspace_guard_stall"`) to inspect:
+   - which `system_invariant` / `journey` node failed to fail-closed or prevent
+     the stall, ranked under Meta-Invariant `M1` (Behavior-Before-Efficiency);
+   - whether any mounted external pack carries `empty_pack_gap=true` or
+     unpinned adversarial coverage;
+   - the lane's `M3` write-boundary mode: ordinary delivery/solver lanes run as
+     `adjudicated_consumer` (`can_mutate_adjudicating_packs=false`; never read
+     or edit held-out L3 test sources — verify only via opaque public-safe
+     `held_out_verify_tree_attestation_v0`), whereas an explicitly authorized
+     `pack_maintainer` lane may evolve both public L0/L1 leaves and mounted
+     private L2/L3 packs while keeping public PRs free of private suite paths
+     or fixture snippets.
+   Separate:
+   - control-plane / VerifyTree invariant gap (fix the single TS owner AND pin
+     the counterexample leaf);
    - agent behavior mistake;
    - state projection or quota payload bug;
    - active-state authoring gap;
@@ -37,8 +57,12 @@ not only an apology or a one-off explanation.
 5. **Repair at the lowest durable layer.**
    - If it is a one-off agent mistake, write back the correct state/todo and
      size the next scoped effort to its verifiable result, evidence and risk.
-   - If the machine projection misled the agent, fix CLI/status/quota
-     projection and add a focused smoke.
+   - If the machine projection misled the agent, prefer deleting duplicate
+     authority or conflicting branches over adding a patch layer; fix the owning
+     CLI/status/quota projection and harden the invariant.
+   - If a repository rule, skill, or interaction doc misled the agent while the
+     projection was accurate, repair the owning skill, interaction doc, or typed
+     policy at its source instead of altering a correct projection.
    - If a direct user correction changes what counts as success, first update
      the matching durable outcome requirements through
      [outcome refinement](../loopx-project/references/outcome-refinement.md).
@@ -63,31 +87,50 @@ not only an apology or a one-off explanation.
      before implementing broad behavior.
    - If benchmark evidence is not attributable, add posthoc trace/parity
      checks before claiming uplift or regression.
-6. **Validate before resuming.** Run the smallest smoke or CLI check that would
-   have caught the issue, plus `loopx check` on changed public surfaces
-   when docs/contracts changed.
+6. **Validate and harden before resuming.**
+   - **Turn every bug we've ever fixed into a property test (for reusable code,
+     projection, skill, or contract repairs):** encode the repaired root cause
+     as a property, parameterized invariant, or mutation test (that fails before
+     the fix or when the invariant is reverted or inverted) and retain the
+     minimal public-safe counterexample—not just a one-off case replay.
+   - **Find implicit invariants; prove or break them:** before closing a
+     reusable repair, check adjacent callers and state transitions for sibling
+     counterexamples (stale cache, untracked state, wrong base, or inverted
+     modality).
+   - For repairs confined to active task/Todo state (no product or contract
+     code change), verified CLI readback of the repaired state is sufficient to
+     resume without editing source.
+   - Run the narrowest smoke or CLI check that proves the repaired state or
+     invariant holds, plus `loopx check` on changed public surfaces when
+     docs/contracts changed.
 7. **Write back the lesson.** Update active goal state, docs, contributor
    tasks, or this skill so the same failure mode is visible next time.
 
-When work repeatedly enters a receipt-owned retry, first check the caller's
-typed outcome against the selected Todo. Rejecting a candidate with new,
-validated evidence can advance an evaluation Todo while leaving the broader
-stage open; it is not automatically an execution blocker. Pure reuse or setup
-does not qualify as progress. Use `blocked` only when the Todo's actual next
-step cannot execute, preserve genuine retry clocks, and replan finite answered
-questions through the existing Todo/vision. Finishing one question or submitting
-its PR does not close an ongoing user objective. Use the retained requirements
-and already authorized sources to select the next useful independent slice;
-source discovery does not need a new human assignment. Missing cost,
-comprehension, adoption or review evidence limits the corresponding claim or
-dependent operation, not all research or implementation. Do not retire an
-ongoing vision merely to suppress replan. If an earlier authoring mistake did
-so, repair the original Todo/vision, keep genuine dependency waits scoped, and
-verify that the public entrypoint admits independent work before continuing it.
-Preserve actual authority, budget and stop conditions; when no useful authorized
-work remains, retain the evidenced wait rather than inventing activity. Never
-erase receipts or fabricate progress to escape a wait. See
-[settlement classification](https://github.com/loopx-project/loopx/blob/main/docs/quota-allocation.md#allocation-contract).
+### Retry & Continuation Boundaries
+
+- **Receipt-owned retries vs. real blockers:** When work repeatedly enters a
+  receipt-owned retry, first check the caller's typed outcome against the
+  selected Todo. Rejecting a candidate with new, validated evidence can advance
+  an evaluation Todo while leaving the broader stage open; it is not
+  automatically an execution blocker. Pure reuse or setup does not qualify as
+  progress. Use `blocked` only when the Todo's actual next step cannot execute,
+  preserve genuine retry clocks, and replan finite answered questions through
+  the existing Todo/vision.
+- **Ongoing user objectives & independent slices:** Finishing one question or
+  submitting its PR does not close an ongoing user objective. Use the retained
+  requirements and already authorized sources to select the next useful
+  independent slice; source discovery does not need a new human assignment.
+  Missing cost, comprehension, adoption or review evidence limits the
+  corresponding claim or dependent operation, not all research or
+  implementation.
+- **Vision & wait integrity:** Do not retire an ongoing vision merely to
+  suppress replan. If an earlier authoring mistake did so, repair the original
+  Todo/vision, keep genuine dependency waits scoped, and verify that the public
+  entrypoint admits independent work before continuing it. Preserve actual
+  authority, budget and stop conditions; when no useful authorized work remains,
+  retain the evidenced wait rather than inventing activity. Never erase receipts
+  or fabricate progress to escape a wait. See
+  [settlement classification](https://github.com/loopx-project/loopx/blob/main/docs/quota-allocation.md#allocation-contract).
 
 ## Upstream Issue Escalation
 

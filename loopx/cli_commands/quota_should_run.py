@@ -124,6 +124,9 @@ def dispatch_quota_turn_start_hooks(
                 extend_turn_start_dispatch as extend_decision_context,
             )
             from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
+            from ..capabilities.machine_configuration.verify_tree_packs import (
+                extend_turn_start_dispatch as extend_verify_tree_packs,
+            )
             from ..capabilities.semantic_preference.agent_preferences import (
                 extend_turn_start_dispatch as extend_preferences,
             )
@@ -182,6 +185,13 @@ def dispatch_quota_turn_start_hooks(
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
             )
+            context_dispatch = extend_verify_tree_packs(
+                context_dispatch,
+                runtime_root=root,
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+            )
             dispatch = dict(dispatch)
             for key in ("results", "required_reads", "failures", "contexts"):
                 if key == "contexts" and not context_dispatch.get(key):
@@ -194,7 +204,7 @@ def dispatch_quota_turn_start_hooks(
                     context_dispatch.get(key) or 0
                 )
             if not preview:
-                from ..capabilities.periodic_report.cadence_runtime import (
+                from ..capabilities.periodic_report.runtime_hooks import (
                     extend_cadence_turn_start_dispatch,
                 )
 

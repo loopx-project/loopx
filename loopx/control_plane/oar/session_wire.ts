@@ -17,20 +17,31 @@ export function remainingOarRecordBytes(metadata: object, responseBudget = OAR_R
 }
 
 /** A live buffer and its SQLite prefix share one count, byte budget and continuation. */
-export function oarRecordPage(rows: Iterable<RawEvent | string>, lastSeq: number, limit: number, maxBytes = Infinity) {
+export function oarRecordPageWithBytes(rows: Iterable<RawEvent | string>, lastSeq: number, limit: number, maxBytes = Infinity) {
   const records: RawEvent[] = [];
+  let usedBytes = 2; // "[]"
+  let remaining = maxBytes;
   for (const row of rows) {
-    if (Number.isFinite(maxBytes)) {
+    if (Number.isFinite(remaining)) {
       const size = Buffer.byteLength(typeof row === "string" ? row : JSON.stringify(row, encodeOarCollection)) + 1;
-      if (size > maxBytes) {
+      if (size > remaining) {
         if (records.length) break;
         throw new EffectRuntimeRequestError("One OAR record cannot fit in the requested response", "response_too_large");
       }
-      maxBytes -= size;
+      remaining -= size;
+      usedBytes += size;
     }
     records.push(typeof row === "string" ? JSON.parse(row) as RawEvent : row);
     if (records.length >= limit) break;
   }
   const last = records.at(-1);
-  return { records, next_after_seq: last && last.seq < lastSeq ? last.seq : null };
+  return {
+    page: { records, next_after_seq: last && last.seq < lastSeq ? last.seq : null },
+    usedBytes,
+  };
+}
+
+/** A live buffer and its SQLite prefix share one count, byte budget and continuation. */
+export function oarRecordPage(rows: Iterable<RawEvent | string>, lastSeq: number, limit: number, maxBytes = Infinity) {
+  return oarRecordPageWithBytes(rows, lastSeq, limit, maxBytes).page;
 }

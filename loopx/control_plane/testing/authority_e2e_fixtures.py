@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -24,7 +23,7 @@ from ..coordination.authority_core import HandoffMode
 from ..coordination.coordination_state_contract_generated import (
     LOCAL_AUTHORITY_SHADOW_CONFIG_SCHEMA,
 )
-from ..runtime.node_probe import node_typescript_flags
+from ..runtime.node_probe import node_typescript_flags, resolve_node_executable
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TS_READBACK_PROBE = Path("tests") / "control_plane_ts" / "authority_store_readback_probe.ts"
@@ -523,7 +522,7 @@ def kill_now(process: subprocess.Popen[str]) -> None:
 
 
 def node_executable() -> str | None:
-    return shutil.which("node")
+    return resolve_node_executable()
 
 
 def ts_readback(
