@@ -188,6 +188,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/turn_driver/controller_input.ts",
   "control_plane/turn_driver/turn_journal.ts",
   "control_plane/turn_driver/turn_journal_query.ts",
+  "control_plane/verify_tree/drift_guard.ts",
   "control_plane/turn_driver/semantic_unit_fold_core.ts",
   "control_plane/work_items/operation_agent_handoff.ts",
   "control_plane/work_items/goal_context_source.ts",
