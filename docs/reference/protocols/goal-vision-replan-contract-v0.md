@@ -865,8 +865,10 @@ When a candidate for the open question has a current settled verification that
 passes the original threshold, the opening prioritizes that proof even when the
 comparison points to another candidate. The comparison and its general
 guidance remain available from the original capture.
-A native Host with a digest-bound context reader uses that same selection.
-The original capture supplies deferred guidance, larger optional authoring
+Ordinary Host input also defers a comparison covered by current settled proof
+when the digest-bound reader is unavailable. It retains inline guidance and
+other comparisons in that case. With a digest-bound reader, the original
+capture supplies deferred guidance, larger optional authoring
 templates and cross-Todo queries via `guidance_ref`, `template_ref` and
 `work_yardstick_command_ref` when present.
 Use `detail_ref.context_read --select` with that pointer when needed.
@@ -944,8 +946,9 @@ criterion that allows a negative conclusion.
 其他提示仍可从 Explore 读取。有未决问题时，首读仅在存在匹配提示时优先交付通用指南。
 当当前问题已有候选通过原阈值下的已结算核验时，首读优先交付这份证据，即使比较指向另一候选。
 候选比较和通用指南可从原捕获按需回读。
-宿主支持按摘要读取原捕获时，内联内容使用同一选取规则。延后的通用指南、较长的可选
-写回模板和跨 Todo 查询可按需回读。看到 `guidance_ref`、`template_ref` 或
+宿主暂时无法按摘要读取原捕获时，普通执行轮也延后当前达标证据已覆盖的比较，
+其余比较和内联指南仍可读。宿主支持按摘要读取原捕获时，可按需回读延后的通用指南、
+较长的可选写回模板和跨 Todo 查询。看到 `guidance_ref`、`template_ref` 或
 `work_yardstick_command_ref` 时，可把该指针传给
 `detail_ref.context_read --select`。代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
 

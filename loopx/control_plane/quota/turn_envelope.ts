@@ -84,7 +84,7 @@ import {
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
-  resolveExploreGuidance, projectCapturedWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
+  resolveExploreGuidance, projectHostWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
 } from "./turn_envelope_references.ts";
 
 export { TURN_ENVELOPE_BUDGET_BYTES } from "./turn_envelope_budget.ts";
@@ -979,7 +979,7 @@ function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean)
   if (Object.hasOwn(agent, "work_context")) {
     const work = resolveExploreGuidance(decision, object(agent.work_context));
     interaction.agent_channel = {...agent,
-      work_context: canReadOriginal ? projectCapturedWorkYardstick(decision, work) : work};
+      work_context: projectHostWorkYardstick(decision, work, canReadOriginal)};
   }
   const packet = object(decision.replan_action_packet);
   if (Object.hasOwn(object(packet.writeback_contract), "vision_authoring_ref"))

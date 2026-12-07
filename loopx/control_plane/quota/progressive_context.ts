@@ -1392,7 +1392,8 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
   if (!selected) return;
   const {sourceIndex, measurementIndex, cueIndex} = selected;
   const passingProof = question && hasCurrentPassingVerification(question);
-  return {sourceIndex, measurementIndex, cueIndex: passingProof ? -1 : cueIndex, hasQuestion: !!question};
+  return {sourceIndex, measurementIndex, cueIndex: passingProof ? -1 : cueIndex,
+    deferredCueIndex: passingProof ? cueIndex : -1, hasQuestion: !!question};
 }
 
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
