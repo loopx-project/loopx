@@ -327,10 +327,6 @@
   box-shadow: var(--lg-warn-rim);
 }
 
-.app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip.topbar-lead-link {
-  color: var(--text);
-}
-
 /* Mobile: keep title pill compact, offset pills clear of iOS 26/27's system status-bar progressive
    blur pocket (which feathers down to ~99pt on notched/Dynamic-Island devices when safe-area-inset-top
    is non-zero), and float any active status chip cleanly below the bar. */
@@ -631,7 +627,6 @@ button.pet-summon:hover,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .menu-btn,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-lead .icon-btn,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-actions .icon-btn,
-.app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip.topbar-lead-link,
 .settings-topbar > .icon-btn {
   transition: transform 0.16s cubic-bezier(0.22, 1.12, 0.36, 1), background 0.14s ease, color 0.14s ease;
 }
@@ -639,7 +634,6 @@ button.pet-summon:hover,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .menu-btn:active,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-lead .icon-btn:active,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-actions .icon-btn:active,
-.app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip.topbar-lead-link:active,
 .round-btn:active,
 .jump-btn:active,
 .pet-summon:active,
@@ -778,8 +772,7 @@ button.pet-summon:hover,
   .settings-topbar > .icon-btn,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .menu-btn,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-lead .icon-btn,
-  .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-actions .icon-btn,
-  .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip.topbar-lead-link {
+  .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-actions .icon-btn {
     transition: none;
   }
   .dialog:not(.desk-spread),

@@ -189,18 +189,84 @@ def _normalize_exact_heads(value: Any, *, label: str) -> list[str]:
     return sorted(normalized, key=lambda item: (int(item.split("@", 1)[0]), item))
 
 
-def _previous_handled_exact_heads(value: Any, *, repository: str) -> list[str]:
+def repository_member_set(
+    repository: object,
+    *,
+    repositories: Sequence[str] = (),
+) -> frozenset[str]:
+    explicit = frozenset(
+        str(repo).strip().casefold()
+        for repo in repositories
+        if str(repo).strip()
+    )
+    if explicit:
+        return explicit
+    raw = str(repository or "").strip()
+    if not raw:
+        return frozenset()
+    return frozenset(
+        part.strip().casefold()
+        for part in raw.split(",")
+        if part.strip()
+    )
+
+
+def repositories_match_scope(
+    previous_repository: object,
+    current_repository: object,
+    *,
+    previous_repositories: Sequence[str] = (),
+    current_repositories: Sequence[str] = (),
+) -> bool:
+    return repository_member_set(
+        previous_repository, repositories=previous_repositories
+    ) == repository_member_set(
+        current_repository, repositories=current_repositories
+    )
+
+
+def _previous_repositories(observation: Mapping[str, Any]) -> tuple[str, ...]:
+    policy = observation.get("scheduling_policy")
+    if not isinstance(policy, Mapping):
+        return ()
+    raw = policy.get("repository_priority_order")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    return tuple(str(item).strip() for item in raw if str(item).strip())
+
+
+def _previous_handled_exact_heads(
+    value: Any,
+    *,
+    repository: str,
+    repositories: Sequence[str] = (),
+) -> list[str]:
     observation = _previous_observation(value)
-    if str(observation.get("repository") or "").strip() != repository:
+    if not repositories_match_scope(
+        observation.get("repository"),
+        repository,
+        previous_repositories=_previous_repositories(observation),
+        current_repositories=repositories,
+    ):
         return []
     return _normalize_exact_heads(
         observation.get("handled_exact_heads"), label="handled exact head"
     )
 
 
-def _previous_candidate_exact_head(value: Any, *, repository: str) -> str | None:
+def _previous_candidate_exact_head(
+    value: Any,
+    *,
+    repository: str,
+    repositories: Sequence[str] = (),
+) -> str | None:
     observation = _previous_observation(value)
-    if str(observation.get("repository") or "").strip() != repository:
+    if not repositories_match_scope(
+        observation.get("repository"),
+        repository,
+        previous_repositories=_previous_repositories(observation),
+        current_repositories=repositories,
+    ):
         return None
     candidate = observation.get("candidate")
     if isinstance(candidate, Mapping):
@@ -214,9 +280,19 @@ def _previous_candidate_exact_head(value: Any, *, repository: str) -> str | None
     return _exact_head_key(number, head_oid)
 
 
-def _previous_projected_exact_heads(value: Any, *, repository: str) -> list[str]:
+def _previous_projected_exact_heads(
+    value: Any,
+    *,
+    repository: str,
+    repositories: Sequence[str] = (),
+) -> list[str]:
     observation = _previous_observation(value)
-    if str(observation.get("repository") or "").strip() != repository:
+    if not repositories_match_scope(
+        observation.get("repository"),
+        repository,
+        previous_repositories=_previous_repositories(observation),
+        current_repositories=repositories,
+    ):
         return []
     if (
         observation.get("schema_version") != OBSERVATION_SCHEMA_VERSION
@@ -348,14 +424,24 @@ def build_pull_request_review_queue_observation(
     review_priority: object = DEFAULT_REVIEW_PRIORITY,
     review_order: str | None = None,
     owner_logins: Sequence[str] = (),
+    repositories: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build one read-only observation and at most one exact-head candidate."""
 
     normalized_repository = str(repository or "").strip()
+    normalized_repositories = list(
+        dict.fromkeys(
+            str(repo).strip().lower()
+            for repo in repositories
+            if str(repo).strip()
+        )
+    )
     normalized_priority = normalize_review_priority(review_priority)
     previous = _previous_observation(previous_observation)
     previous_handled = _previous_handled_exact_heads(
-        previous_observation, repository=normalized_repository
+        previous_observation,
+        repository=normalized_repository,
+        repositories=normalized_repositories,
     )
     supplied_handled = _normalize_exact_heads(
         handled_exact_heads, label="handled exact head"
@@ -365,12 +451,15 @@ def build_pull_request_review_queue_observation(
     )
     allowed_supplied = set(previous_handled)
     previous_candidate = _previous_candidate_exact_head(
-        previous_observation, repository=normalized_repository
+        previous_observation,
+        repository=normalized_repository,
+        repositories=normalized_repositories,
     )
     previous_projected = set(
         _previous_projected_exact_heads(
             previous_observation,
             repository=normalized_repository,
+            repositories=normalized_repositories,
         )
     )
     projected_set = set(previous_projected)
@@ -454,6 +543,7 @@ def build_pull_request_review_queue_observation(
                 review_priority=normalized_priority,
                 review_order=review_order,
                 owner_logins=owner_logins,
+                repositories=repositories,
             ),
             "write_authority_granted": False,
             "external_write_performed": False,
@@ -477,7 +567,9 @@ def build_pull_request_review_queue_observation(
         )
     )
     from .order import order_queue
-    normalized_ranked_items = order_queue(normalized_ranked_items, review_order)
+    normalized_ranked_items = order_queue(
+        normalized_ranked_items, review_order, repositories=repositories
+    )
     ranked_items = [
         {**item, "rank": rank}
         for rank, item in enumerate(normalized_ranked_items, start=1)
@@ -528,13 +620,23 @@ def build_pull_request_review_queue_observation(
             "repository": normalized_repository,
             "review_priority": normalized_priority.value,
             **({"review_order": review_order} if review_order is not None else {}),
+            **(
+                {"repositories": normalized_repositories}
+                if len(normalized_repositories) > 1
+                else {}
+            ),
             "items": queue_items,
         }
     )
     previous_repository = str(previous.get("repository") or "").strip()
     prior_items = (
         _previous_items(previous_observation)
-        if previous_repository == normalized_repository
+        if repositories_match_scope(
+            previous_repository,
+            normalized_repository,
+            previous_repositories=_previous_repositories(previous),
+            current_repositories=normalized_repositories,
+        )
         else {}
     )
     changed = [
@@ -670,6 +772,7 @@ def build_pull_request_review_queue_observation(
             review_priority=normalized_priority,
             review_order=review_order,
             owner_logins=owner_logins,
+            repositories=repositories,
         ),
         "write_authority_granted": False,
         "external_write_performed": False,
@@ -682,4 +785,6 @@ __all__ = [
     "OBSERVATION_STATES",
     "TODO_PREVIEW_SCHEMA_VERSION",
     "build_pull_request_review_queue_observation",
+    "repositories_match_scope",
+    "repository_member_set",
 ]

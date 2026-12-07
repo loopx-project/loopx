@@ -69,3 +69,23 @@ test('JSON-RPC survives a broken stdin pipe before the exit event', async () => 
   child.stderr.destroy();
   child.stdin.destroy();
 });
+
+test('JSON-RPC preserves records across arbitrary UTF-8 chunks and mixed line endings', () => {
+  const values = ['一'.repeat(60), 'é🌍', 'tail'];
+  const wire = Buffer.from(values.map(text => JSON.stringify({ method: 'sample', params: text })).join('\r\n\n') + '\n');
+  for (const width of [1, 2, 7, 64, wire.length]) {
+    const seen: unknown[] = [];
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), kill: () => true,
+    });
+    const peer = new JsonRpcPeer(child as unknown as ChildProcessWithoutNullStreams, {
+      onNotification: (_method, params) => seen.push(params), onRequest: () => undefined,
+    }, 'fixture');
+    for (let i = 0; i < wire.length; i += width) child.stdout.write(wire.subarray(i, i + width));
+    assert.deepEqual(seen, values);
+    peer.close();
+    child.stdout.destroy();
+    child.stderr.destroy();
+    child.stdin.destroy();
+  }
+});

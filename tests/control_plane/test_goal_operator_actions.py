@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from loopx.control_plane.goals.activation import build_goal_activation
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
 from loopx.registry import registry_goals
@@ -58,7 +59,11 @@ def _write_registry(
         "quota": {"compute": 1, "allowed_slots": 4, "spent_slots": 0},
     }
     if activation_state == "stopped":
-        goal["activation_state"] = "stopped"
+        goal["activation"] = build_goal_activation(
+            state="stopped",
+            updated_at="2026-04-01T00:00:00Z",
+            reason="Fixture goal stopped.",
+        )
     if goal_instance_id is not None:
         goal["goal_instance_id"] = goal_instance_id
     registry_path.write_text(
@@ -296,19 +301,26 @@ def test_typescript_projection_rejects_invalid_state_and_fingerprint() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("activation_state", "expected_action"),
+    [("active", "goal.stop"), ("stopped", "goal.resume")],
+)
 def test_catalog_contains_only_fresh_lifecycle_action(
     tmp_path: Path,
+    activation_state: str,
+    expected_action: str,
 ) -> None:
     from loopx.control_plane.goals.operator_actions import build_goal_action_catalog
 
-    _project, registry_path = _write_registry(tmp_path)
+    _project, registry_path = _write_registry(tmp_path, activation_state=activation_state)
 
     packet = build_goal_action_catalog(
         registry_path=registry_path,
         goal_id=GOAL_ID,
     )
 
-    assert [action["action_id"] for action in packet["actions"]] == ["goal.stop"]
+    assert packet["activation_state"] == activation_state
+    assert [action["action_id"] for action in packet["actions"]] == [expected_action]
     assert all(action["goal_id"] == GOAL_ID for action in packet["actions"])
     assert all(action["requires_confirmation"] is True for action in packet["actions"])
     assert packet["authority_owner"] == "typescript_control_plane"

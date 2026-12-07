@@ -71,9 +71,12 @@ test('@ session mention searches local sessions and opens peek without sending a
     },
   ];
 
+  let finishSlow: (() => void) | undefined;
   const fakeApi = {
     async stewardFindSessions(query: string) {
       findQueries.push(query);
+      if (query === 'error') throw new Error('synthetic search failure');
+      if (query === 'slow') await new Promise<void>(resolve => { finishSlow = resolve; });
       return {
         query,
         revision: 'rev-1',
@@ -140,6 +143,30 @@ test('@ session mention searches local sessions and opens peek without sending a
       },
     ]);
 
+    for (const query of ['nothing', 'error', 'slow']) {
+      await act(async () => {
+        textarea.props.onChange({ target: { value: '@猫', selectionStart: 2, selectionEnd: 2 } });
+        await tick();
+      });
+      assert.equal(renderer!.root.findAllByProps({ role: 'option' }).length, 1);
+      const draft = `keep draft @${query}`;
+      await act(async () => {
+        textarea.props.onChange({ target: { value: draft, selectionStart: draft.length, selectionEnd: draft.length } });
+        await tick();
+      });
+      assert.equal(renderer!.root.findAllByProps({ role: 'option' }).length, 0, 'a new query cannot select previous hits');
+      let prevented = false;
+      await act(async () => {
+        textarea.props.onKeyDown({ key: 'Enter', shiftKey: false, nativeEvent: { isComposing: false }, preventDefault() { prevented = true; } });
+        await tick();
+      });
+      assert.equal(prevented, true);
+      assert.equal(turnSends, 0, 'loading, empty and failed @ searches never submit a message');
+      assert.equal(peeked.length, 1, 'loading searches never peek at a previous hit');
+      assert.equal(textarea.props.value, draft);
+      await act(async () => { finishSlow?.(); finishSlow = undefined; await tick(); });
+    }
+
     // When ledgerCapture=false, @ button and popover are completely hidden.
     await act(async () => {
       renderer!.update(
@@ -153,7 +180,8 @@ test('@ session mention searches local sessions and opens peek without sending a
       );
       await tick();
     });
-    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-btn' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'aria-label': '定位本机会话' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ role: 'listbox' }).length, 0);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = originalFetch;

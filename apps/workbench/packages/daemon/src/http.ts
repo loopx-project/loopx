@@ -1332,6 +1332,30 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, deps.stewardLedger.supervision.status());
     }
 
+    if (method === 'GET' && path === '/api/steward/budget') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward budget unavailable');
+      const threadId = url.searchParams.get('threadId')?.trim() || '';
+      const taskId = url.searchParams.get('taskId')?.trim() || '';
+      const planId = url.searchParams.get('planId')?.trim() || '';
+      const provided = [threadId, taskId, planId].filter(Boolean);
+      if (provided.length !== 1) {
+        throw new HttpError(400, 'specify exactly one of threadId, taskId, or planId');
+      }
+      const guard = deps.stewardLedger.budget;
+      if (planId) {
+        const plan = guard.inspectPlan(planId);
+        if (!plan) throw new HttpError(404, `plan not found: ${planId}`);
+        return sendJson(res, 200, plan);
+      }
+      if (taskId) {
+        const task = guard.inspectTask(taskId);
+        if (!task) throw new HttpError(404, `task not found: ${taskId}`);
+        return sendJson(res, 200, task);
+      }
+      if (!guard.hasThread(threadId)) throw new HttpError(404, `thread not found: ${threadId}`);
+      return sendJson(res, 200, guard.inspectThread(threadId));
+    }
+
     if (method === 'GET' && path === '/api/steward/supervision/grants') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       return sendJson(res, 200, {

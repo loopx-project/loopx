@@ -46,6 +46,7 @@ from ..control_plane.quota.error_codes import (
 )
 from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..file_lock import lock_timeout_error_fields
+from ..install_contract import render_host_cli_command
 
 QUOTA_EVENT_KINDS = {
     "should-run": "quota_should_run",
@@ -251,6 +252,17 @@ def quota_failure_payload(
                 "agent_must_attempt": error.admission_must_attempt,
                 "delivery_allowed": error.admission_delivery_allowed,
             }
+        preparation = error.execution_preparation
+        if preparation is not None:
+            selection_conflict["execution_preparation"] = preparation
+            if preparation["reason_code"] == "lease_workspace_divergence" and error.requested_todo_id:
+                inspect_argv = [*current_loopx_cli_argv(), "--registry", str(registry_path), "--format", "json"]
+                inspect_root = resolved_runtime_root or runtime_root_arg
+                if inspect_root is not None:
+                    inspect_argv.extend(["--runtime-root", str(inspect_root)])
+                inspect_argv.extend(["task-lease", "inspect", "--goal-id", args.goal_id,
+                                     "--todo-id", error.requested_todo_id])
+                selection_conflict["lease_inspect_command"] = render_host_cli_command(inspect_argv)
         if error.retained_selection:
             selection_conflict["retained_selection"] = True
             selection_conflict["retained_selection_todo_id"] = error.selected_todo_id

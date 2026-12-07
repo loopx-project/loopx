@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -24,6 +25,7 @@ from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.time import now_utc, utc_isoformat
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 from loopx.entrypoint import main as loopx_cli_main
+from loopx.install_contract import powershell_literal
 from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
     active_task_lease_matches_prepared_receipt,
@@ -440,6 +442,59 @@ def test_active_managed_claim_stays_with_its_original_worktree(
     assert (gate_code, blocked["normal_delivery_allowed"], new_code, replay_code) == (0, False, 1, 1)
     assert blocked["execution_preparation"]["reason_code"] == "lease_workspace_divergence"
     assert not blocked["interaction_contract"]["agent_channel"]["delivery_allowed"]
+    turn_id = "workspace-mismatch-explicit"
+    bound_guard = [*guard, "--codex-app", "--turn-instance-id", turn_id, "--todo-id", TODO]
+    bound_code, refused = cli(sibling, *bound_guard)
+    assert bound_code == 1 and not refused["should_run"], refused
+    assert refused["heartbeat_receipt"]["status"] == "not_committed"
+    disagreement = refused["action_selection_conflict"]
+    assert disagreement["kind"] == "not_admitted"
+    assert disagreement["execution_preparation"]["reason_code"] == "lease_workspace_divergence"
+    assert "original worktree" in refused["recommended_action"]
+    inspect = shlex.split(disagreement["lease_inspect_command"])
+    assert inspect[-6:] == ["task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO]
+    inspection = subprocess.run(inspect, cwd=sibling, capture_output=True, text=True, check=True)
+    inspected = json.loads(inspection.stdout)
+    assert inspected["active"], inspected
+    assert inspected["lease"]["owner"] == AGENT
+    assert inspected["lease"]["lease_epoch"] == before["leases"][0]["lease_epoch"]
+
+    launcher = tmp_path / "owner's LoopX.ps1"
+    launcher.write_text(
+        f"& {powershell_literal(sys.executable)} '-m' 'loopx.entrypoint' @args\n"
+        "exit $LASTEXITCODE\n", encoding="utf-8",
+    )
+    ps_code, ps_refused = cli(sibling, "--cli-bin", str(launcher), *bound_guard)
+    assert ps_code == 1 and ps_refused["heartbeat_receipt"]["status"] == "not_committed"
+    ps_inspect = ps_refused["action_selection_conflict"]["lease_inspect_command"]
+    assert ps_inspect.startswith(f"& {powershell_literal(launcher)} ")
+    if powershell := shutil.which("pwsh"):
+        completed = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", ps_inspect],
+            cwd=sibling, capture_output=True, text=True, check=True,
+        )
+        assert json.loads(completed.stdout)["lease"] == inspected["lease"]
+
+    capture_root = tmp_path / "explicit-captures"
+    capture_root.mkdir(mode=0o700)
+    capture_code, compact = cli(sibling, *bound_guard, "--context-delivery", "on",
+                                "--decision-output-root", str(capture_root))
+    assert capture_code == 1 and compact.get("action_selection_conflict") == disagreement, compact
+    captured = compact["captured_decision"]
+    detail_code, detail = cli(sibling, "quota", "context-read", "--capture-file", captured["path"],
+                             "--capture-sha256", captured["sha256"], "--select", "/action_selection_conflict",
+                             "--select", "/heartbeat_receipt")
+    assert detail_code == 0 and detail["eof"]
+    selected = {row["pointer"]: row["value"] for row in json.loads(detail["content"])["selections"]}
+    assert selected["/action_selection_conflict"] == disagreement
+    assert selected["/heartbeat_receipt"] == refused["heartbeat_receipt"]
+
+    lookup = ["quota", "receipt", "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id", turn_id]
+    receipt_code, missing = cli(sibling, *lookup)
+    assert receipt_code == 0 and missing["heartbeat_receipt"] is None
+    admitted_code, admitted = cli(child, *bound_guard)
+    assert admitted_code == 0 and admitted["execution_preparation"]["state"] == "ready", admitted
+    assert admitted["normal_delivery_allowed"] is True and admitted["heartbeat_receipt"]["turn_instance_id"] == turn_id
     assert new_claim["error_code"] == replay["error_code"] == "lease_workspace_divergence"
     code, unavailable = cli(tmp_path, *claim, "original-claim")
     assert code == 1 and unavailable["error_code"] == "lease_workspace_divergence"
@@ -662,6 +717,21 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     if location == "root":
         assert list(root.iterdir()) == [native]
     read = shlex.split(ready["recovery"]["command"])
+    unrelated = subprocess.run([*read, "--select", "/reason"], cwd=tmp_path,
+        capture_output=True, text=True, check=True, timeout=30)
+    unrelated_page = json.loads(unrelated.stdout)
+    assert unrelated_page["ok"] and unrelated_page["eof"]
+    journal_path = native / "session.json"
+    partial = subprocess.run([*read, "--select", "/interaction_contract/cli_channel", "--page-bytes", "1000"],
+        cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+    partial_page = json.loads(partial.stdout)
+    assert partial_page["ok"] and not partial_page["eof"]
+    for observation in (unrelated_page, partial_page):
+        subprocess.run(hook, input=json.dumps({**hook_event, "tool_response": observation}), env=hook_env,
+            cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+        prepared_journal = json.loads(journal_path.read_text())["host_execution_preparation"]
+        assert "ready_read_observed" not in prepared_journal
+        assert "ready_presented_sha256" not in prepared_journal
     runtime_capabilities = "/agent_identity/runtime_available_capabilities"
     pointers = ["/execution_preparation", "/selected_todo", "/heartbeat_receipt", "/interaction_contract/cli_channel",
         runtime_capabilities,
@@ -726,6 +796,13 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     # Simulate a Host losing the successful Hook output and presenting its
     # original pre-claim capture again in the same session.
     assert _present_saved_guard(tmp_path, native, capture, scenario, "preparation-turn") == digest
+    journal_path = native / "session.json"
+    journal = json.loads(journal_path.read_bytes())
+    # Older journals can retain an observation which the current authority
+    # does not confirm. It must never suppress recovery of an unsettled Turn.
+    journal["host_execution_preparation"]["settlement_observed"] = True
+    journal["host_execution_preparation"]["ready_read_observed"] = True
+    journal_path.write_text(json.dumps(journal), encoding="utf-8")
     lost_output = subprocess.run(hook, input=json.dumps(hook_event), env=hook_env, cwd=tmp_path,
         capture_output=True, text=True, timeout=30)
     assert lost_output.returncode == 0, lost_output.stderr
@@ -753,6 +830,10 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
             env=hook_env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
         assert shown.returncode == 0, shown.stderr
         assert ("host_execution_preparation_readback_required" in shown.stdout) is should_repeat, shown.stdout
+    prepared_journal = json.loads(journal_path.read_bytes())["host_execution_preparation"]
+    assert "settlement_observed" not in prepared_journal
+    assert "ready_read_observed" not in prepared_journal
+    assert prepared_journal["ready_presented_sha256"] == prepared_journal["ready_capture"]["sha256"]
     assert log.read_bytes() == events
 
     source = Path(source)

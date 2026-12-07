@@ -50,6 +50,11 @@ from .runtime_observation import (
     benchmark_run_status_is_terminal as benchmark_run_status_is_terminal,
     reconcile_normalized_benchmark_experiment_board_rows,
 )
+from .cost_attribution import (
+    COST_ATTRIBUTION_EFFORT_INT_FIELDS,
+    COST_ATTRIBUTION_NON_NEGATIVE_EFFORT_FLOAT_FIELDS,
+    COST_ATTRIBUTION_SIGNED_EFFORT_FLOAT_FIELDS,
+)
 from .token_capacity import (
     CONTEXT_POLICY_EFFORT_TELEMETRY_FIELDS,
     normalize_operator_counts,
@@ -102,22 +107,41 @@ def _effort(value: object) -> Payload:
         "goal_turns",
         "token_count",
         *CONTEXT_POLICY_EFFORT_TELEMETRY_FIELDS,
+        *COST_ATTRIBUTION_EFFORT_INT_FIELDS,
     )
+    non_negative_float_fields = (
+        "estimated_cost_usd",
+        *COST_ATTRIBUTION_NON_NEGATIVE_EFFORT_FLOAT_FIELDS,
+    )
+    signed_float_fields = COST_ATTRIBUTION_SIGNED_EFFORT_FLOAT_FIELDS
     _reject_unknown_fields(
         view,
-        allowed={*int_fields, "estimated_cost_usd", "operator_counts"},
+        allowed={
+            *int_fields,
+            *non_negative_float_fields,
+            *signed_float_fields,
+            "operator_counts",
+        },
         field="effort",
     )
     result: Payload = {}
     for field in int_fields:
         if field in view:
             result[field] = _non_negative_int(view[field], field=f"effort.{field}")
-    if "estimated_cost_usd" in view:
-        result["estimated_cost_usd"] = _finite_number(
-            view["estimated_cost_usd"],
-            field="effort.estimated_cost_usd",
-            non_negative=True,
-        )
+    for field in non_negative_float_fields:
+        if field in view:
+            result[field] = _finite_number(
+                view[field],
+                field=f"effort.{field}",
+                non_negative=True,
+            )
+    for field in signed_float_fields:
+        if field in view:
+            result[field] = _finite_number(
+                view[field],
+                field=f"effort.{field}",
+                non_negative=False,
+            )
     if "operator_counts" in view:
         result["operator_counts"] = normalize_operator_counts(
             view["operator_counts"],

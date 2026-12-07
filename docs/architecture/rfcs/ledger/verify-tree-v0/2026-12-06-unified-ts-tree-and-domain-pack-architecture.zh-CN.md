@@ -18,54 +18,54 @@ L0 根北极星目标：在有界预算与最小人工注意力开销内，交�
 │   └── M3 [写边界硬隔离]：求解 Agent 绝不可篡改裁决用 verifier、留出集（held-out sets）或公私边界扫描器
 │
 ├── L1 领域 1：Workbench Chat（工作台即时对话）
-│   ├── L2 J01：零配置启动、复用既有 :8767 Core 与本机会话零拷贝导入 [部分就绪：qualified_on_main + planned_gap]
+│   ├── L2 J01：零配置启动、单常驻回环 Core 复用与指针式本机会话导入 [部分就绪：qualified_on_main + planned_gap]
 │   │   ├── L3 产品不变量：回环单常驻守护进程复用；只读指针导入而不复制转录原文
 │   │   ├── L3 共享引用：-> SYS-1, SYS-6, SYS-8
-│   │   └── L4 叶节点：CLI/Workbench 启动探针 + 会话导入回放 [qualified_on_main / planned_gap：完整打包 E2E]
-│   └── L2 J02：多宿主流式对话、运行中 Stop/Steer/Queue 与一键 0-Token Fork [部分就绪：qualified_on_main + planned_gap]
-│       ├── L3 产品不变量：Stop 精确围栏会话与 Turn 认领；0-Token Fork 零重推理共享不可变父前缀
+│   │   └── L4 叶节点：公开 L0/L1 CLI 启动与投影探针 [qualified_on_main / planned_gap：完整打包 E2E]
+│   └── L2 J02：多宿主流式对话、运行中 Stop/Steer/Queue 与前缀保序 Fork [部分就绪：qualified_on_main + planned_gap]
+│       ├── L3 产品不变量：Stop 精确围栏会话与 Turn 认领；前缀保序 Fork 共享不可变父前缀避免无效重推理
 │       ├── L3 共享引用：-> SYS-1, SYS-2, SYS-3, SYS-5
-│       └── L4 叶节点：对话 Turn 认领恢复 + 离线分叉回放（PR 9923）[qualified_on_main / planned_gap：多宿主实时 UI E2E]
+│       └── L4 叶节点：公开 L0/L1 Turn 认领与上下文投递探针 [qualified_on_main / planned_gap：多宿主实时 UI E2E]
 │
 ├── L1 领域 2：Workbench Loop（工作台受管长程闭环）
-│   ├── L2 J03：一键 promote_attach 升级为 Goal 驱动 loop、监督栏与 15 类内联类型化审批卡片 [部分就绪：qualified_on_main + planned_gap]
-│   │   ├── L3 产品不变量：会话无损晋升挂载 Goal；类型化审批卡片绑定精确动作与版本权限
+│   ├── L2 J03：会话晋升挂载 Goal、监督栏与内联类型化审批门禁 [部分就绪：qualified_on_main + planned_gap]
+│   │   ├── L3 产品不变量：会话无损晋升挂载 Goal；内联审批门禁绑定精确动作与版本权限
 │   │   ├── L3 共享引用：-> SYS-1, SYS-2, SYS-4, SYS-6
-│   │   └── L4 叶节点：Goal 晋升与类型化门禁契约检查 [qualified_on_main / planned_gap：15 类内联卡片全路径 E2E]
-│   ├── L2 J04：同一 (Goal, Agent) 原会话快车道日常闲聊 + 慢车道受管 native_turn + 无阻塞 /stop [部分就绪：qualified_on_main + planned_gap]
+│   │   └── L4 叶节点：公开 L0/L1 协调与类型化门禁契约探针 [qualified_on_main / planned_gap：完整内联 UI E2E]
+│   ├── L2 J04：前台快车道对话 + 后台受管 native_turn 双车道协作及无阻塞 /stop [部分就绪：qualified_on_main + planned_gap]
 │   │   ├── L3 产品不变量：前台对话绝不死锁后台 native_turn；/stop 即时阻断派发并围栏陈旧写回
 │   │   ├── L3 共享引用：-> SYS-1, SYS-2, SYS-3, SYS-4, SYS-7
-│   │   └── L4 叶节点：Turn 恢复 TLA+/File/SQLite 套件 + 双车道停止围栏探针 [qualified_on_main / planned_gap：打包 UI 联合回放]
-│   └── L2 J05：独立 Origin CSP 沙盒 HTML 战报审阅（零读侧变更）+ 六元组 Explore 多臂对比 [部分就绪：qualified_on_main + planned_gap]
+│   │   └── L4 叶节点：Turn 恢复 TLA+/File/SQLite 套件 + 公开 L0/L1 turn-driver／配额探针 [qualified_on_main / planned_gap：打包 UI 联合回放]
+│   └── L2 J05：沙盒只读产物审阅（零读侧变更）与多臂 Explore 血缘对比 [部分就绪：qualified_on_main + planned_gap]
 │       ├── L3 产品不变量：隔离 Origin 与严格 CSP 阻断凭据与 DOM 外泄；只读 Explore 完整保留各实验臂血缘
 │       ├── L3 共享引用：-> SYS-1, SYS-4, SYS-6
-│       └── L4 叶节点：CSP 边界与 Explore 六元组 schema／读回检查 [qualified_on_main / planned_gap：浏览器沙盒视觉门禁]
+│       └── L4 叶节点：公开 L0/L1 投影与读回检查 [qualified_on_main / planned_gap：浏览器沙盒视觉门禁]
 │
 ├── L1 领域 3：Lark / Feishu Collaboration（飞书深度协作）
-│   ├── L2 J06：仓外 lark-bridge 回环连接与双端已确认 listening 对比未确认状态的对等一致 [qualified_on_main / planned_gap：打包桌面端对等]
-│   │   ├── L3 产品不变量：已配置 != listening；Workbench 与飞书对已确认监听与未确认状态展示严格一致（PR 9899）
+│   ├── L2 J06：仓外 IM 桥接回环连接与双端已确认 listening 对等一致 [qualified_on_main / planned_gap：打包桌面端对等]
+│   │   ├── L3 产品不变量：已配置 != listening；Workbench 与 IM 渠道对已确认监听与未确认状态展示严格一致
 │   │   ├── L3 共享引用：-> SYS-1, SYS-6, SYS-8
-│   │   └── L4 叶节点：test_nextgen_lark_chat_contract_tree.py + 回环桥接就绪探针
-│   ├── L2 J07：三级群绑定、扁平主群三点低噪发声纪律与双 @ 活跃 worker 防重 [部分就绪：qualified_on_main + planned_gap]
-│   │   ├── L3 产品不变量：主群／话题／私聊路由隔离（PR 10072）；主群仅在三类关键节点发声；双 @ 同一活跃链路单次派发防重
+│   │   └── L4 叶节点：公开 L0/L1 CLI／可移植探针 + 仓外私有 L2 包（loopx-core-deep）
+│   ├── L2 J07：频道／话题路由隔离、低噪里程碑发声与活跃 worker 防重 [部分就绪：qualified_on_main + planned_gap]
+│   │   ├── L3 产品不变量：频道／话题／私聊路由隔离；关键节点简洁汇报；活跃链路并发提及防重
 │   │   ├── L3 共享引用：-> SYS-1, SYS-2, SYS-4, SYS-7
-│   │   └── L4 叶节点：飞书群绑定与双 @ 防重契约测试 [qualified_on_main / planned_gap：多 Bot 实时群回放]
-│   └── L2 J08：运行中纠偏、一次性认领卡片门禁与归档后精确受众原路回传 [部分就绪：qualified_on_main + planned_gap]
+│   │   └── L4 叶节点：公开 L0/L1 协调／投影探针 + 仓外私有 L2 包（loopx-core-deep）
+│   └── L2 J08：运行中纠偏、一次性认领门禁与归档后精确受众原路回传 [部分就绪：qualified_on_main + planned_gap]
 │       ├── L3 产品不变量：回调认领令牌单次消费；会话归档或切换后仍向精确获准受众原路回传结果
 │       ├── L3 共享引用：-> SYS-2, SYS-3, SYS-4, SYS-6
-│       └── L4 叶节点：OperationDeliveryJournalRoute.lean + 回调幂等与原路回传检查
+│       └── L4 叶节点：OperationDeliveryJournalRoute.lean + 公开 L0/L1 协调探针 + 仓外私有 L2 包（loopx-core-deep）
 │
 ├── L1 领域 4：Global Steward（全局管家，DOM-D）
-│   ├── L2 J09：跨 Goal 真实分诊（区分 user_gate / user_action / agent_work / 未核实依赖）+ 最多 32 路独立 (goal_id, agent_id) context_handoff 派发 [qualified_on_main]
+│   ├── L2 J09：跨 Goal 真实分诊（区分 user_gate / user_action / agent_work / 未核实依赖）与独立作用域交接派发 [qualified_on_main]
 │   │   ├── L3 产品不变量：陈旧 Todo 绝不伪造催审／催合请求；按接收方独立生成作用域简报与回执（不凭单路回复推断整批完成）
-│   │   ├── L3 子系统分支：-> S1..S6（PR 10290 管家无损快照／完成后增量／源绑定／not_read／样板去重／Token 棘轮）[qualified_on_main]
+│   │   ├── L3 子系统分支：-> S1..S6（管家无损快照／完成后增量／源绑定／not_read／样板去重／Token 棘轮）[qualified_on_main]
 │   │   ├── L3 共享引用：-> SYS-1, SYS-4, SYS-6, SYS-7
-│   │   └── L4 叶节点：Steward*.lean（PR 9546；PR 9548 为 candidate_in_review）+ test_nextgen_delegation_replan_tree.py + test_steward_token_efficiency_verify_tree.py + PR 10276 预留绑定
-│   └── L2 J10：零消耗静默 continuous_monitor、[window_start, window_end) 周期战报对账与多账号资格／跨 Bot 循环熔断 [部分就绪：qualified_on_main + planned_gap]
-│       ├── L3 产品不变量：静默监控消耗 0 模型额度；带时区左闭右开分页绑定 expected_source_revision；免费降级账号与循环互 @ 自动熔断
-│       ├── L3 子系统分支：-> S1, S2, S4, S5, S6（PR 10290）[qualified_on_main]
+│   │   └── L4 叶节点：Steward*.lean + 公开 L0/L1 协调／上下文／投影探针 + 仓外私有 L2 包（loopx-core-deep）
+│   └── L2 J10：零消耗静默 continuous_monitor、有界窗口战报对账与订阅资格／循环熔断 [部分就绪：qualified_on_main + planned_gap]
+│       ├── L3 产品不变量：静默监控消耗 0 模型额度；有界窗口分页绑定 expected_source_revision；资格与循环熔断 fail-closed
+│       ├── L3 子系统分支：-> S1, S2, S4, S5, S6 [qualified_on_main]
 │       ├── L3 共享引用：-> SYS-3, SYS-4, SYS-7, SYS-8
-│       └── L4 叶节点：MonitorPollSuccessorIdentity.lean + PR 9525 节拍证明 + PR 10267 订阅资格健康检查 + PR 10276 预留绑定 + P1-2 熔断规范 [planned_gap：完整 USD／跳数熔断器]
+│       └── L4 叶节点：MonitorPollSuccessorIdentity.lean + 发布／资格／配额探针 + 仓外私有 L2 包（loopx-core-deep）[planned_gap：完整 USD／跳数熔断器]
 │
 └── L1 领域 5：长程效果 × 效率与 RSI 学术基准（DOM-E）
     ├── L2 B01（Tier-0 / Tier-1 微基准）：benchmark/microbench M1–M3 双模型“行为门控效率”探针（PR 9508, PR 10292）+ S6 [qualified_on_main]
@@ -216,7 +216,7 @@ export interface DomainVerifyTreePack {
 将**领域无关的 VerifyTree 核心引擎**与可插拔 **`DomainVerifyTreePack`** 及可选 **`externalPackBindings`** 解耦，使 LoopX 能以同一套严密机制同时治理公开 L0/L1、私有 L2/L3 深度包与垂直行业 RSI 客户落地，且零污染核心包与开源克隆体验：
 
 - **Pack 0（`loopx-self-host` 自举包，公开 L0/L1）：** 注册 LoopX 自身的 4 大产品领域、人工定义的 Top-10 核心旅程（`J01`–`J10`）、8 条共享内核不变量（`SYS-1`–`SYS-8`）、`M1`–`M3` 微基准、`FrontierCS-2 / SForge / EdgeBench` 长程基准及 7 项公开 L0/L1 套件。
-- **外置私有包（`externalPackBindings`，例如位于 `loopx-project/loopx-verify-trees`、`L2_private_deep` 层级的 `loopx-core-deep`，禁止 Git Submodule）：** 通过固定 `pinned_revision`、`manifest_sha256` 与 `mount_env_var`（`LOOPX_PRIVATE_VERIFY_TREES_DIR`）绑定已迁移的 11 项 L2 套件。未挂载贡献者返回显式 `skipped_unmounted_public_contributor` 且公开门禁 `ok: true`（严禁伪报 `passed`）；已挂载检出则强校验 git `HEAD` 与清单 SHA-256，不匹配即 fail-closed。
+- **外置私有包（`externalPackBindings`，例如位于 `loopx-project/loopx-verify-trees`、`L2_private_deep` 层级的 `loopx-core-deep`，禁止 Git Submodule）：** 通过 `pack_id`、`repository`、`tier`、`mount_env_var`（`LOOPX_PRIVATE_VERIFY_TREES_DIR`）与 `manifest_path` 声明仓外深度 L2/L3 验收明细与私有套件；`pinned_revision` 与 `manifest_sha256` 为**可选字段**且默认在公开绑定中省略，以避免私有仓日常迭代阻塞公开 `loopx` PR。未挂载贡献者返回显式 `skipped_unmounted_public_contributor` 且公开门禁 `ok: true`（严禁伪报 `passed`）；已挂载检出则对无效 Git 检出、损坏或空清单、缺失／篡改套件 fail-closed（回报实测 `HEAD` 与清单 SHA-256），并在显式设置 pin 时强制比对精确 git `HEAD` 与清单 SHA-256。
 - **垂直 RSI 客户领域包（通过 [PR #9570](https://github.com/loopx-project/loopx/pull/9570) `LOOPX_BYOC_ZERO_EGRESS=1` 实现 BYOC 隔离）：** 面向垂直行业的长程 RSI 部署——例如量化因子与策略研究、系统与 GPU 算子内核优化、EDA／硬件形式化验证、以及企业数字员工合规业务流——在仓外挂载各自的 `DomainVerifyTreePack`，自主声明：
   1. 领域北极星业务成果与关键作业旅程；
   2. 领域硬性风控、物理定律或合规不变量（`scope: "domain_compliance"`）；
@@ -229,6 +229,6 @@ export interface DomainVerifyTreePack {
 
 | 表面／资产 | 成熟度状态 | 已核实范围与剩余出口条件 |
 | --- | --- | --- |
-| 可执行 TypeScript VerifyTree 主干与机械反漂移门禁（`loopx/control_plane/verify_tree/types.ts`、`pack_loopx.ts`、`drift_guard.ts`、`index.ts`、`examples/control_plane/verify-tree-drift-smoke.py`）、`SYS-1`–`SYS-8` 核心 File/SQLite 发布不变量、管家 `S1`–`S6` VerifyTree（[PR #10290](https://github.com/loopx-project/loopx/pull/10290)）、Wave 2 管家黑盒契约树（[PR #10276](https://github.com/loopx-project/loopx/pull/10276)，经 `externalPackBindings` 迁入 `loopx-core-deep`）、Lean 4 `regression/*.lean`（[PR #9523](https://github.com/loopx-project/loopx/pull/9523)、[PR #9525](https://github.com/loopx-project/loopx/pull/9525)、[PR #9546](https://github.com/loopx-project/loopx/pull/9546)、[PR #9805](https://github.com/loopx-project/loopx/pull/9805)、[PR #9813](https://github.com/loopx-project/loopx/pull/9813)）、Turn TLA+ 模型、`B01` M1–M3 微基准（[PR #9508](https://github.com/loopx-project/loopx/pull/9508)、[PR #10292](https://github.com/loopx-project/loopx/pull/10292)）、BYOC 验证器隔离（[PR #9570](https://github.com/loopx-project/loopx/pull/9570)）、TS 折叠单 owner 收敛（[PR #9947](https://github.com/loopx-project/loopx/pull/9947)）、订阅资格健康门禁（[PR #10267](https://github.com/loopx-project/loopx/pull/10267)）及已绑定公开 L0/L1 `tests/verify_tree/*.py` 桥接探针 | `qualified_on_main` | 当前 `main` 可直接复跑验证；`drift_guard.ts` 对孤儿 `tests/verify_tree/*.py`、`ledger/verify-tree-v0/*.md`、叶节点生命周期冲突、已挂载 `externalPackBindings` 版本／哈希不匹配与双语 RFC 节点 ID 漂移一律 fail-closed 拦截 |
-| 开放 PR 反漂移观察项：跨代同总数分页反例（[PR #9548](https://github.com/loopx-project/loopx/pull/9548)）、历史工作集与 DSH 恢复增量对齐（[PR #10261](https://github.com/loopx-project/loopx/pull/10261)、[PR #10270](https://github.com/loopx-project/loopx/pull/10270)）、OAR 会话策略与多路分帧加固（[PR #10275](https://github.com/loopx-project/loopx/pull/10275)、[PR #10277](https://github.com/loopx-project/loopx/pull/10277)）、协调／重规划／配额／资源余量探针与核心技能对抗透镜切片（[PR #10247](https://github.com/loopx-project/loopx/pull/10247)、[PR #10249](https://github.com/loopx-project/loopx/pull/10249)、[PR #10259](https://github.com/loopx-project/loopx/pull/10259)、[PR #10284](https://github.com/loopx-project/loopx/pull/10284)、[PR #10289](https://github.com/loopx-project/loopx/pull/10289)、[PR #10291](https://github.com/loopx-project/loopx/pull/10291)） | `candidate_in_review` | 在 `pack_loopx.ts` 中显式登记，`pending_pr_reservation` 路径合入时自动晋升绑定，且不将未合入分支伪报为 `main` 已生效行为 |
+| 可执行 TypeScript VerifyTree 主干与机械反漂移门禁（`loopx/control_plane/verify_tree/types.ts`、`pack_loopx.ts`、`drift_guard.ts`、`index.ts`、`examples/control_plane/verify-tree-drift-smoke.py`）、`SYS-1`–`SYS-8` 核心 File/SQLite 发布不变量、管家 `S1`–`S6` VerifyTree 契约、Lean 4 `regression/*.lean` 证明、Turn TLA+ 模型、`B01` M1–M3 微基准、BYOC 验证器隔离、TS 折叠单 owner 收敛、订阅资格健康门禁、可选 `externalPackBindings` 挂载契约（`loopx-project/loopx-verify-trees` 中的 `loopx-core-deep`）及已绑定公开 L0/L1 `tests/verify_tree/*.py` 桥接探针 | `qualified_on_main` | 当前 `main` 可直接复跑验证；`drift_guard.ts` 对孤儿 `tests/verify_tree/*.py`、`ledger/verify-tree-v0/*.md`、叶节点生命周期冲突、无效或不匹配的已挂载 `externalPackBindings` 与双语 RFC 节点 ID 漂移一律 fail-closed 拦截 |
+| 在审 PR 针对规范 VerifyTree 节点登记的临时 `pending_pr_reservation` 叶节点或可选开放 PR 雷达观察项 | `candidate_in_review` | 仅在 `pack_loopx.ts` 中保留仍在审的活跃观察项（已合入／已关闭 PR 快照及时清理），且绝不将未合入分支伪报为 `main` 已生效行为 |
 | 独立 `@loopx/verify-tree` 工作区拆包、单源自动生成 Onboarding／用例文档、Workbench 交互式 VerifyTree 面板、Loop 3 自动执行器投影、`J01`–`J10` 全量打包 UI/Lark E2E 叶节点、生产环境默认切换 `VerifiedClose` 实时折叠、PostgreSQL 全量恢复矩阵及 P1-2 真实 USD／跳数熔断器 | `planned_gap` | 目标架构与契约已在 `verify-tree-v0` 及本账本中明确定义；严禁声称为 `main` 现行默认实现 |
