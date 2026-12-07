@@ -596,11 +596,14 @@ def _run_check(
                             if pipe is not None:
                                 pipe.close()
         finally:
-            if not retain_fixture:
-                try:
-                    _remove_fixture_root(root)
-                except (OSError, RuntimeError, ValueError) as error:
-                    cleanup_error = f"fixture cleanup failed; retained {root}: {error}"
+            # Uncertain process-group exit keeps the files for any surviving
+            # writers. The fixture still owns its managed runtime namespaces.
+            cleanup = _retire_fixture_runtimes if retain_fixture else _remove_fixture_root
+            try:
+                cleanup(root)
+            except (OSError, RuntimeError, ValueError) as error:
+                fixture_error = f"fixture cleanup failed; retained {root}: {error}"
+                cleanup_error = f"{cleanup_error}; {fixture_error}" if cleanup_error else fixture_error
 
     except subprocess.TimeoutExpired as exc:
         result.update(

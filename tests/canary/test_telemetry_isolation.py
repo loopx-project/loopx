@@ -242,8 +242,16 @@ def test_runtime_started_by_smoke_is_stopped_before_fixture_cleanup(tmp_path, mo
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process exit observation")
-@pytest.mark.parametrize("outcome", ["passed", "failed", "timed_out"])
-def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize(
+    ("outcome", "observe_group"),
+    [
+        ("passed", True),
+        ("failed", True),
+        ("timed_out", True),
+        pytest.param("timed_out", False, id="unconfirmed-group"),
+    ],
+)
+def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outcome, observe_group):
     from loopx.control_plane import effect_runtime
 
     marker = tmp_path / "owned-runtimes.json"
@@ -283,6 +291,14 @@ def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outco
         return process
 
     monkeypatch.setattr(subprocess, "Popen", spawn)
+    if not observe_group:
+        terminate = runner.force_terminate_process
+
+        def fail_group_observation(process, **kwargs):
+            terminate(process, **kwargs)
+            raise RuntimeError("owned POSIX process-group observation failed")
+
+        monkeypatch.setattr(runner, "force_terminate_process", fail_group_observation)
     try:
         result = runner._run_check(
             {"command": "python examples/revisions.py"},
@@ -290,7 +306,9 @@ def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outco
         )
         assert result["status"] == outcome, result
         recorded = json.loads(marker.read_text())
-        assert not Path(recorded["root"]).exists()
+        assert Path(recorded["root"]).exists() == (not observe_group)
+        if not observe_group:
+            assert "owned POSIX process-group observation failed" in result["reason"]
         for info in recorded["infos"]:
             status = subprocess.run(
                 ["ps", "-p", str(info["pid"]), "-o", "stat="],
