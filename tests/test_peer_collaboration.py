@@ -48,16 +48,20 @@ def test_peer_mailbox_uri_preserves_windows_verbatim_paths(tmp_path, monkeypatch
     from unittest.mock import Mock
     from loopx.control_plane.collaboration import peer_mailbox
 
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / raw_path).touch()
-    native_path = PureWindowsPath(raw_path)
-    path = Mock(wraps=native_path)
-    path.absolute = Mock(return_value=native_path)
+    mailbox = (tmp_path / peer_mailbox.DATABASE).parent
+    mailbox.mkdir()
+    monkeypatch.chdir(mailbox)
+    database = mailbox / raw_path
+    database.touch()
+    # Only the URI spelling is synthetic. Provisioning uses the real mailbox directory.
+    path = Mock(wraps=database, parents=database.parents)
+    path.absolute.return_value = PureWindowsPath(raw_path)
     with peer_mailbox._connection(path, write=True) as connection:
         connection.execute("CREATE TABLE example (value TEXT)")
         connection.execute("INSERT INTO example VALUES ('original')")
     with peer_mailbox._connection(path) as connection:
         assert connection.execute("SELECT value FROM example").fetchone() == ("original",)
+    assert (tmp_path / peer_mailbox.PROVISIONED).is_file()
 
 
 def test_peer_mailbox_reopen_preserves_mode_and_address(tmp_path):
