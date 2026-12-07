@@ -127,8 +127,6 @@ def test_native_retry_requires_fresh_admission_and_is_bounded_per_input(
 
 @pytest.mark.parametrize("delayed_revalidation", [False, True])
 def test_stop_hook_shares_one_deadline_before_reserving_retry(tmp_path, monkeypatch, delayed_revalidation):
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
-
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
     clock = [0.0]
@@ -173,7 +171,7 @@ def test_stop_hook_shares_one_deadline_before_reserving_retry(tmp_path, monkeypa
         updates.append("observed")
         return subprocess.CompletedProcess([], 0, stdout='{"should_run":true}')
 
-    monkeypatch.setattr(provider, "_rpc_post", read)
+    monkeypatch.setattr(runtime, "_rpc_post", read)
     monkeypatch.setattr(runtime.subprocess, "run", core)
     args = bound(tmp_path)
     result = runtime.stop_hook(args, event())
