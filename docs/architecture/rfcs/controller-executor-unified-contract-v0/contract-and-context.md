@@ -496,6 +496,12 @@ not native session capture or a benchmark/model outcome. A matching outer
 source hash alone previously admitted an unsupported version or invalid inner
 binding through `replan-view`; the reader now uses the existing complete-contract
 validator, while unversioned historical reads retain their decoder.
+A digest-verified staged writeback points to the complete Vision authoring
+inside the settlement plan when the captured contract already shares that
+owner. The reference resolves inside the same response. The executable steps
+and the original capture continue to carry the same bindings and content.
+Explicit detail and reads without a verified capture digest keep inline
+authoring in the writeback contract.
 For a bound periodic replan, the captured review uses the same verified
 outcome navigation as the opening read. It expands related outcomes and gives
 state counts and exact read references for independent outcomes. The original

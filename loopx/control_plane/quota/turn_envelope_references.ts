@@ -1027,8 +1027,24 @@ function projectReplanView(
       writeback.next_cli_actions = [boundContract.successor_command];
     }
     const steps = Array.isArray(plan.ordered_steps) ? plan.ordered_steps.map(object) : [];
-    const refresh = steps.find(step => step.kind === "durable_writeback");
+    const refreshIndex = steps.findIndex(step => step.kind === "durable_writeback");
+    const refresh = steps[refreshIndex];
     const spend = steps.find(step => step.kind === "quota_spend");
+    const stagedAuthoring = jsonObject(refresh?.vision_authoring);
+    const sourceAuthoring = jsonObject(originalContract.vision_authoring);
+    const sourceAuthoringRef = object(packet.writeback_contract).vision_authoring_ref;
+    // Keep the original plan as the inline authoring owner in the projected
+    // result. A previously validated source reference can point to that same
+    // content in the result without another capture read.
+    if (payload.schema_version === COMPLETE_TURN_DECISION_VERSION && reads &&
+        typeof request.capture_sha256 === "string" && object(payload.contract_binding).include_vision_detail !== true &&
+        refreshIndex >= 0 && stagedAuthoring && sourceAuthoring &&
+        sourceAuthoringRef === `$.interaction_contract.cli_channel.settlement_plan.ordered_steps[${refreshIndex}].vision_authoring` &&
+        isDeepStrictEqual(stagedAuthoring, sourceAuthoring) &&
+        (precision?.equalProjection(stagedAuthoring, sourceAuthoring) ?? true)) {
+      delete boundContract.vision_authoring;
+      boundContract.vision_authoring_ref = `$.writeback.settlement_plan.ordered_steps[${refreshIndex}].vision_authoring`;
+    }
     const receipt = object(payload.heartbeat_receipt), identity = object(plan.identity);
     const cli = object(object(payload.interaction_contract).cli_channel);
     const settlement = object(cli.replan_settlement_contract), binding = object(settlement.settlement_binding);
