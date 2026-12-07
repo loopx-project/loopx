@@ -284,3 +284,16 @@ def test_core_does_not_offer_an_unqualified_package_upgrade(manager):
         doctor_command="loopx doctor", distribution_name="loopx-core",
     )
     assert command is None
+
+
+@pytest.mark.parametrize("manager", ["pip", "pipx"])
+def test_standalone_core_renders_only_its_package_upgrade(manager):
+    command = python_distribution_upgrade_command(
+        owner=PythonInstallOwner(manager), python_executable=sys.executable,
+        doctor_command="loopx doctor", distribution_name="loopx-core",
+        standalone_core_qualified=True,
+    )
+    assert command is not None
+    upgrade, doctor_command = command.splitlines()
+    assert upgrade.endswith("install --upgrade loopx-core" if manager == "pip" else "pipx upgrade loopx-core")
+    assert doctor_command == "loopx doctor"
