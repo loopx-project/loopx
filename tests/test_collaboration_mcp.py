@@ -250,7 +250,7 @@ def test_scoped_stdio_tools_do_not_offer_shell_or_sender_override(tmp_path):
             }
             read_tool = next(tool for tool in tools.tools if tool.name == "read_context")
             consume_tool = next(tool for tool in tools.tools if tool.name == "consume_peer_result")
-            assert set(read_tool.inputSchema["properties"]) == {"cursor"}
+            assert set(read_tool.inputSchema["properties"]) == {"cursor", "request_id"}
             assert set(consume_tool.inputSchema["properties"]) == {"request_id", "disposition", "result_key", "read_token"}
             assert set(consume_tool.inputSchema["required"]) == {"request_id", "disposition"}
             for tool in tools.tools:
@@ -375,6 +375,16 @@ def test_bound_peer_read_preserves_result_without_resupplying_inbox(tmp_path, mo
             unproved = await session.call_tool("consume_peer_result", args)
             assert unproved.isError and "in this work Turn" in unproved.content[0].text
 
+            selected_id = min(incoming)
+            selected = await session.call_tool("read_context", {"request_id": selected_id})
+            assert not selected.isError
+            selected_view = json.loads(selected.content[0].text)
+            assert [row["request_id"] for row in selected_view["items"]] == [selected_id]
+            assert not selected_view.get("peer_returns", {}).get("items")
+            assert "model_turn" not in json.loads(delivery.read_text())
+            foreign = await session.call_tool("read_context", {"request_id": rid})
+            assert foreign.isError
+
             result = await session.call_tool("read_peer_returns", {})
             assert not result.isError
             narrow = json.loads(result.content[0].text)
@@ -441,8 +451,8 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
     def result_id(row):
         return row["request_id"], row.get("result_key", "conclusion")
 
-    async def page(session, **args):
-        response = await session.call_tool("read_peer_returns", args)
+    async def page(session, tool="read_peer_returns", **args):
+        response = await session.call_tool(tool, args)
         assert not response.isError, response
         return json.loads(response.content[0].text)["peer_returns"]
 
@@ -450,20 +460,28 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
         first_turn, later_turn = "sha256:" + "a" * 64, "sha256:" + "b" * 64
         async with stdio_client(launch(first_turn)) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
-            first = await page(session)
+            first = await page(session, "read_context")
             assert first["has_more"] and len(first["items"]) == 20
             first_ids = {result_id(row) for row in first["items"]}
             cursor = first.get("next_cursor")
             assert cursor, "the pending tail has no continuation"
+            assert all("acknowledge_command" in row and "read_token" not in row for row in first["items"])
 
             for row in first["items"]:
                 request_id, key = result_id(row)
-                disposition = {"request_id": request_id, "result_key": key, "disposition": "deferred",
-                    "read_token": row["read_token"]}
+                disposition = {"request_id": request_id, "result_key": key, "disposition": "deferred"}
                 reply = await session.call_tool("consume_peer_result", disposition)
                 assert not reply.isError and json.loads(reply.content[0].text)["status"] == "deferred"
-            assert await page(session) == first
+            assert await page(session, "read_context") == first
+            bound = await page(session)
+            assert bound["next_cursor"] == cursor
+            contextual = await page(session, "read_context")
+            assert {result_id(row): row["read_token"] for row in contextual["items"]} == {
+                result_id(row): row["read_token"] for row in bound["items"]
+            }
 
+        async with stdio_client(launch(first_turn)) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
             later_id, later_key = min(results.keys() - first_ids)
             disposition = {"request_id": later_id, "result_key": later_key, "disposition": "accepted"}
             assert (await session.call_tool("consume_peer_result", disposition)).isError
@@ -489,15 +507,25 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
             assert {result_id(row) for row in continuation["peer_returns"]["items"]} == results.keys() - first_ids
             assert not continuation["peer_returns"]["has_more"]
             assert all("--read-token" in row["acknowledge_command"] for row in continuation["peer_returns"]["items"])
+            contextual_tail = await page(session, "read_context", cursor=cursor)
+            assert await page(session, "read_context", cursor=cursor) == contextual_tail
             tail = await page(session, cursor=cursor)
+            assert await page(session, cursor=cursor) == tail
+            tokens = {result_id(row): row["read_token"] for row in tail["items"]}
+            assert {result_id(row): row["read_token"] for row in contextual_tail["items"]} == tokens
+            assert {result_id(row): row["read_token"] for row in continuation["peer_returns"]["items"]} == tokens
+            read_token = tokens[later_id, later_key]
+            deferred = await session.call_tool("consume_peer_result", {
+                **disposition, "disposition": "deferred", "read_token": read_token,
+            })
+            assert not deferred.isError and json.loads(deferred.content[0].text)["status"] == "deferred"
             assert await page(session, cursor=cursor) == tail
             assert not tail["has_more"]
             assert {result_id(row) for row in tail["items"]} == results.keys() - first_ids
             assert {result_id(row): row["text"] for row in first["items"] + tail["items"]} == results
             assert json.loads(delivery.read_text())["model_turn"]["turn_instance_id"] == first_turn
-            foreign = await session.call_tool("consume_peer_result", {**disposition, "read_token": first["items"][0]["read_token"]})
+            foreign = await session.call_tool("consume_peer_result", {**disposition, "read_token": bound["items"][0]["read_token"]})
             assert foreign.isError and "read_token" in foreign.content[0].text
-            read_token = next(row["read_token"] for row in tail["items"] if result_id(row) == (later_id, later_key))
             accepted = await session.call_tool("consume_peer_result", {**disposition, "read_token": read_token})
             assert not accepted.isError and json.loads(accepted.content[0].text)["status"] == "consumed"
 
@@ -505,17 +533,44 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
             await session.initialize()
             rejected = await session.call_tool("read_peer_returns", {"cursor": cursor})
             assert rejected.isError and "cursor scope mismatch" in rejected.content[0].text
+            stale_read = await session.call_tool("read_context", {"cursor": cursor})
+            assert stale_read.isError and "cursor scope mismatch" in stale_read.content[0].text
             reopened = await page(session)
             assert {result_id(row) for row in reopened["items"]} == first_ids
-            prior = first["items"][0]
+            prior = bound["items"][0]
             stale = await session.call_tool("consume_peer_result", {"request_id": prior["request_id"],
                 "result_key": prior.get("result_key", "conclusion"), "disposition": "accepted",
                 "read_token": prior["read_token"]})
             assert stale.isError and "read_token" in stale.content[0].text
             remaining = await page(session, cursor=reopened["next_cursor"])
             assert {result_id(row) for row in remaining["items"]} == results.keys() - first_ids - {(later_id, later_key)}
+        return later_id, later_key
 
-    asyncio.run(exercise())
+    consumed_id = asyncio.run(exercise())
+
+    def cli_read(agent, *args, ok=True):
+        completed = subprocess.run([
+            sys.executable, "-m", "loopx.cli", "--registry", str(registry),
+            "--runtime-root", str(root), "--format", "json", "manager-inbox", "read",
+            "--goal-id", "goal-a", "--agent-id", agent, *args,
+        ], cwd=tmp_path, capture_output=True, text=True, timeout=45)
+        assert completed.returncode == (0 if ok else 1), (completed.stdout, completed.stderr)
+        return json.loads(completed.stdout)
+
+    head = cli_read("agent-a")["peer_returns"]
+    assert head["has_more"] and len(head["items"]) == 20
+    scope_error = cli_read("agent-b", "--cursor", head["next_cursor"], ok=False)
+    assert "cursor scope mismatch" in scope_error["error"]
+    continuation = cli_read("agent-a", "--cursor", head["next_cursor"])
+    assert continuation["items"] == []
+    tail = continuation["peer_returns"]
+    assert not tail["has_more"] and len(tail["items"]) == 2
+    combined = head["items"] + tail["items"]
+    assert len({result_id(row) for row in combined}) == 22
+    assert {result_id(row): row["text"] for row in combined} == {
+        key: value for key, value in results.items() if key != consumed_id
+    }
+    assert all("read_token" not in row and "acknowledge_command" not in row for row in combined)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
