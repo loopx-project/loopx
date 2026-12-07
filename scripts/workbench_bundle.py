@@ -67,7 +67,7 @@ def digest(root: Path, paths: list[Path], *, source: bool = False, parallel_file
     entries = (entry for path in paths for entry in visit(path))
     if parallel_files:
         # Overlap file opens on macOS while keeping the digest in traversal order.
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
             while batch := list(islice(entries, 64)):
                 contents = pool.map(file_digest, (path for _, path in batch if path is not None))
                 for metadata, path in batch:
