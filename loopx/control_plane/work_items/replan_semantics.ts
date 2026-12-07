@@ -629,12 +629,15 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
     outcomes.some(outcome => VISION_OUTCOMES.some(known => known === outcome)) &&
     acknowledgedAt !== null && gaps.length > 0 && gaps.every(covered => covered);
   const observedAt = timestamp(request.unbound_vision_observed_at);
+  // Ordinary Vision writes may omit an advancement policy. Apply the bounded
+  // recheck here without changing the stored policy or linked-wait semantics.
   if (!acknowledged || acknowledgedAt === null || observedAt === null || !formalObligation ||
       !satisfying.includes("fresh_vision_path_outcome") ||
       satisfying.some(outcome => outcome === "coverage_backed_no_followup" ||
         outcome === "coverage_backed_exploration_exhausted") ||
       !acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&
-        gap.source === "latest_agent_vision" && gap.advancement_policy === "as_needed")) {
+        gap.source === "latest_agent_vision" &&
+        (gap.advancement_policy == null || gap.advancement_policy === "as_needed"))) {
     return {acknowledged};
   }
   if (acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&

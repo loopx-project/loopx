@@ -1381,7 +1381,7 @@ def build_goal_frontier_projection_context_from_status(
         and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
         and not safe_non_negative_int(summary.get("current_agent_blocker_count"))
         and not safe_non_negative_int(summary.get("monitor_due_count"))
-        and any(gap.get("advancement_policy") == "as_needed" for gap in acceptance_gaps)
+        and any(gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER for gap in acceptance_gaps)
     ):
         unbound_vision_observed_at = receipt_bound_guard_recorded_at or now_utc_iso()
     vision_acknowledgement = _vision_gap_acknowledgement(

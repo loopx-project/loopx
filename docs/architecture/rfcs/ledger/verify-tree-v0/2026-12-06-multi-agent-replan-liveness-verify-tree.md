@@ -57,8 +57,10 @@ In [test_verify_tree_release_invariants.py](../../../../../tests/control_plane/t
    - **Verified through production CLI (`quota should-run --agent-id agent-a`):** `blocked_successor_wait_candidates == []`, `effective_action == "autonomous_replan_required"`, `should_run is True`, and `autonomous_replan_obligation` carries `vision_acceptance_gap`.
    - **Positive control (TS owner `resume_planning.test.ts`):** When `agent-a` explicitly claims a dependent successor waiting on `todo_peer_c1`, `blocked_successor_items` retains that successor.
 
-An acknowledged open `as_needed` Vision without a causal wait gets a one-hour
-recheck deadline from the accepted review's timestamp. During this window the
+An acknowledged open Vision with `as_needed` or an omitted advancement
+policy gets a one-hour recheck deadline from the accepted review's timestamp
+when it has no causal wait. Explicit `repeat_until_closed` keeps its existing
+handling. During this window the
 scheduler can wait for the deadline or an earlier known transition, without
 opening a model Turn for the unchanged Vision. At the deadline an outstanding
 gap can again require replan. A linked wait keeps its original condition, and

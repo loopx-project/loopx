@@ -838,9 +838,10 @@ def test_verify_tree_unclaimed_cross_peer_blocked_successor_does_not_park_other_
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("scenario", ["cooldown", "elapsed", "independent_monitor", "typed_wait"])
+@pytest.mark.parametrize("policy", ["as_needed", None], ids=["explicit", "omitted"])
+@pytest.mark.parametrize("scenario", ["cooldown", "elapsed", "independent_monitor", "typed_wait", "newer_evidence"])
 def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, scenario: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, scenario: str, policy: str | None,
 ) -> None:
     from test_replan_successor_guard_reentry import AGENT, GOAL, _fixture, _guard
 
@@ -854,19 +855,24 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     }
     call, runtime, index = _fixture(
         tmp_path, monkeypatch, provider, later_vision=True,
-        future_monitor=scenario == "independent_monitor",
+        future_monitor=scenario in {"independent_monitor", "newer_evidence"},
         initial_todos=[waiting] if scenario == "typed_wait" else None,
     )
-    age = timedelta(minutes=5) if scenario == "cooldown" else timedelta(hours=2)
+    age = timedelta(minutes=5) if scenario in {"cooldown", "newer_evidence"} else timedelta(hours=2)
     acknowledgement_at = datetime.now(timezone.utc).replace(microsecond=0) - age
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     for row in rows:
         row["generated_at"] = acknowledgement_at.isoformat()
         if vision := row.get("agent_vision"):
-            vision["vision_patch"]["advancement_policy"] = "as_needed"
+            if policy is None:
+                del vision["vision_patch"]["advancement_policy"]
+            else:
+                vision["vision_patch"]["advancement_policy"] = policy
+            if scenario == "newer_evidence":
+                row["generated_at"] = (acknowledgement_at + timedelta(seconds=1)).isoformat()
             vision["todo_delta"] = [f"retain:{linked_todo_id}"] if scenario == "typed_wait" else []
     index.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    turn = f"verifytree-unbound-vision-{provider}-{scenario}"
+    turn = f"verifytree-unbound-vision-{provider}-{scenario}-{policy or 'omitted'}"
 
     first = call(
         "quota", "should-run", "--codex-app", "--goal-id", GOAL,
