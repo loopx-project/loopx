@@ -65,16 +65,24 @@ def test_source_stage_assembles_fresh_packages_without_a_copy(locked_release, mo
     source, release, npm_calls = locked_release
     target = release / oar_distribution.OAR_DIRECTORY
     copied_to = []
+    inspected = []
     copytree = oar_distribution.shutil.copytree
+    bundle_files = oar_distribution._bundle_files
 
     def track_copy(src, dst, *args, **kwargs):
         copied_to.append(Path(dst))
         return copytree(src, dst, *args, **kwargs)
 
+    def track_inventory(directory):
+        inspected.append(directory)
+        return bundle_files(directory)
+
     monkeypatch.setattr(oar_distribution.shutil, "copytree", track_copy)
+    monkeypatch.setattr(oar_distribution, "_bundle_files", track_inventory)
     oar_distribution.stage_installed_oar(source, release, prebuilt=False)
 
     assert not copied_to
+    assert len(inspected) == 1
     assert oar_distribution.validate_oar_bundle(release) == target
     outer_module = target / "node_modules" / "@botiverse" / "oar"
     assert (outer_module / "index.js").read_text(encoding="utf-8") == "export default '1.0.0';\n"
@@ -90,6 +98,24 @@ def test_source_stage_assembles_fresh_packages_without_a_copy(locked_release, mo
 
     oar_distribution.stage_installed_oar(source, release, prebuilt=True)
     assert len(npm_calls) == 1
+    assert len(inspected) == 3
+
+
+def test_fresh_stage_rejects_lock_changed_during_inventory(locked_release, monkeypatch):
+    source, release, _ = locked_release
+    target = release / oar_distribution.OAR_DIRECTORY
+    bundle_files = oar_distribution._bundle_files
+    lock = release / "package-lock.json"
+
+    def change_lock_during_inventory(directory):
+        entries = bundle_files(directory)
+        lock.write_text(lock.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        return entries
+
+    monkeypatch.setattr(oar_distribution, "_bundle_files", change_lock_during_inventory)
+    with pytest.raises(RuntimeError, match="npm manifest/lock changed"):
+        oar_distribution.stage_installed_oar(source, release, prebuilt=False)
+    assert list(target.iterdir()) == [target / "session_host_server.ts"]
 
 
 def test_moving_locked_packages_keeps_hardlinked_files_independent(tmp_path):

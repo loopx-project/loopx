@@ -102,6 +102,13 @@ def _bundle_files(directory: Path) -> dict[str, str]:
     return files
 
 
+def _validate_package_versions(directory: Path, packages: dict[str, dict]) -> None:
+    for name, metadata in packages.items():
+        package = json.loads((directory / name / "package.json").read_text(encoding="utf-8"))
+        if package.get("version") != metadata["version"]:
+            raise RuntimeError(f"OAR bundled package version differs from the lock: {name}")
+
+
 def validate_oar_bundle(root: Path, directory: Path | None = None) -> Path:
     """Reject stale or changed prebuilt dependencies before reusing an sdist."""
     directory = directory or root / OAR_DIRECTORY
@@ -117,10 +124,7 @@ def validate_oar_bundle(root: Path, directory: Path | None = None) -> Path:
         raise RuntimeError("OAR dependency bundle does not match the locked package set")
     if manifest.get("files") != _bundle_files(directory):
         raise RuntimeError("OAR dependency bundle files changed or are missing")
-    for name, metadata in packages.items():
-        package = json.loads((directory / name / "package.json").read_text(encoding="utf-8"))
-        if package.get("version") != metadata["version"]:
-            raise RuntimeError(f"OAR bundled package version differs from the lock: {name}")
+    _validate_package_versions(directory, packages)
     return directory
 
 
@@ -225,7 +229,12 @@ def prepared_oar_bundle(root: Path, *, staging_parent: Path | None = None) -> It
         (bundle / BUNDLE_MANIFEST).write_text(
             json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8",
         )
-        yield validate_oar_bundle(root, bundle)
+        # The manifest hashes come directly from this private staged tree.
+        # Recheck the source inputs before handing it to the installer or builder.
+        if _inputs(root) != inputs:
+            raise RuntimeError("OAR npm manifest/lock changed during the build")
+        _validate_package_versions(bundle, packages)
+        yield bundle
 
 
 def copy_oar_bundle(bundle: Path | None, destination: Path) -> None:
