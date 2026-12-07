@@ -190,6 +190,7 @@ class _QuotaDecisionPreparation:
     prioritize_initial_replan_todo: Callable[[dict[str, Any], Mapping[str, object] | None], dict[str, Any]]
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
+    workspace_guard_stall: dict[str, Any] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:

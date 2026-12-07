@@ -273,6 +273,8 @@ EVENT_LEDGER_STATE_CLASSIFICATIONS = {
 EVENT_LEDGER_EVIDENCE_CLASSIFICATIONS = {
     "inspect_eval_result",
     "inspect_result",
+    "monitor_observation_unavailable",
+    "quota_monitor_poll",
     "needs_more_read_only_evidence",
     "read_only_project_map",
 }
@@ -288,7 +290,6 @@ EVENT_LEDGER_EVIDENCE_HINTS = (
     "failure",
     "fail",
     "metric",
-    "monitor",
     "validation",
 )
 

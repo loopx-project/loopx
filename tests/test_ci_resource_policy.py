@@ -318,6 +318,7 @@ def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> Non
     ("package-smoke", ["README.md"], False),
     ("package-smoke", ["packages/loopx-core/prepare.py"], True),
     ("package-smoke", ["apps/presentation/dashboard/src/App.tsx"], True),
+    ("package-smoke", ["deprecated/dashboard/src/App.tsx"], True),
     ("package-smoke", ["scripts/chat_bundle.py"], True),
     ("package-smoke", ["tests/test_core_benchmark_distribution.py"], True),
     ("package-smoke", ["loopx/extensions/runtime.py"], True),
@@ -325,12 +326,14 @@ def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> Non
     ("desktop-release-artifacts", ["loopx/cli.py"], False),
     ("desktop-release-artifacts", ["apps/desktop/loopx-control-plane/src-tauri/src/main.rs"], True),
     ("desktop-release-artifacts", ["apps/presentation/dashboard/src/App.tsx"], True),
+    ("desktop-release-artifacts", ["deprecated/dashboard/src/App.tsx"], True),
     ("desktop-updater", ["apps/presentation/dashboard/src/App.tsx"], False),
     ("desktop-updater", ["apps/desktop/loopx-control-plane/src-tauri/src/main.rs"], True),
     ("ark-turn", ["packages/loopx-ark-turn/src/loopx_ark_turn/adapter.py"], True),
     ("ark-turn", ["apps/presentation/dashboard/src/App.tsx", "docs/guide.md"], False),
     ("ark-turn", ["loopx/control_plane/turn_driver/runtime.py", "apps/presentation/dashboard/src/App.tsx"], True),
     ("frontstage-pages", ["docs/guide.md"], True),
+    ("frontstage-pages", ["deprecated/dashboard/src/App.tsx"], True),
     ("frontstage-pages", ["loopx/cli.py"], False),
 ])
 def test_specialized_workflows_trigger_for_related_pr_paths(name: str, paths: list[str], expected: bool) -> None:
@@ -371,8 +374,11 @@ def test_daily_smokes_keep_every_shard_and_verify_one_shared_source_artifact() -
     run = next(step for step in consumers["steps"] if step.get("name") == "Run full-public shard")
     # Demo-readiness skips when the Dashboard compiler is absent. Shared build
     # output must not remove the consumer's local npm runtime preparation.
-    dependencies = next(step for step in consumers["steps"]
-                        if step.get("run") == "npm --prefix apps/presentation/dashboard ci --ignore-scripts")
+    dependencies = next(
+        step
+        for step in consumers["steps"]
+        if step.get("run") == 'npm --prefix "${{ steps.legacy-dashboard.outputs.dir }}" ci --ignore-scripts'
+    )
     node = next(step for step in consumers["steps"] if step.get("uses", "").startswith("actions/setup-node@"))
     assert consumers["steps"].index(node) < consumers["steps"].index(dependencies) < consumers["steps"].index(run)
     assert "continue-on-error" not in dependencies

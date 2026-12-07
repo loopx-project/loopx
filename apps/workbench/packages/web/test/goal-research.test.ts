@@ -70,7 +70,7 @@ test('GoalDetails deep-link section=research opens and reads only Explore histor
       await tick();
     });
     const toggles = renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, false, false, true, false]);
+    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, false, false, true, false, false]);
     assert.equal(requests.length, 1);
     assert.equal(requests[0].method, 'GET');
     assert.ok(requests[0].url.includes('explore-results?goal_id=g-res&view=history'));
@@ -916,6 +916,242 @@ test('GoalResearch rejects mismatched work_yardstick binding goal/agent and miss
       assert.equal(renderer!.root.findAll(n => n.type === 'tr').length, 0, `${nextScenario} must not rank rows`);
       await act(async () => renderer!.unmount());
     }
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalResearch supports search, status filter, UTC date range, invalid-range guard, and portable JSON export', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const exports: Array<{ filename: string; content: string; recordCount: number }> = [];
+
+  const items: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'e-dec05',
+      result_id: 'r-dec05',
+      recorded_at: '2026-12-06T01:00:00+08:00', // 2026-12-05T17:00:00Z
+      title: 'Cache Warmup Strategy',
+      summary: 'Improved throughput by 22%',
+      status: 'confirmed',
+      evidence_refs: ['ev://cache-warmup'],
+    }),
+    makeFinding({
+      event_id: 'e-dec07',
+      result_id: 'r-dec07',
+      recorded_at: '2026-12-07T03:00:00Z',
+      title: 'Sparse Index Fallback',
+      summary: 'Pending hardware runner',
+      status: 'blocked',
+      blocked_reason: 'runner offline',
+      evidence_refs: ['ev://sparse-index'],
+    }),
+  ];
+
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    goal_id: 'g-res',
+    items,
+    total: 3, // partial history to verify coverage.history_complete=false
+    next_cursor: 'cur-2',
+  });
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, {
+        goalId: 'g-res',
+        onExportSnapshot: payload => exports.push(payload),
+      }));
+      await tick();
+    });
+
+    // Search + status + UTC date filter
+    const searchInput = renderer!.root.findByProps({ className: 'goal-research-search' });
+    const statusSelect = renderer!.root.findByProps({ className: 'goal-research-select' });
+    const dateInputs = renderer!.root.findAllByProps({ className: 'goal-research-date' });
+    assert.equal(dateInputs.length, 2);
+
+    await act(async () => {
+      searchInput.props.onChange({ target: { value: 'warmup' } });
+      statusSelect.props.onChange({ target: { value: 'confirmed' } });
+      dateInputs[0]!.props.onChange({ target: { value: '2026-12-05' } });
+      dateInputs[1]!.props.onChange({ target: { value: '2026-12-05' } });
+    });
+
+    const filteredJson = JSON.stringify(renderer!.toJSON());
+    assert.match(filteredJson, /Cache Warmup Strategy/);
+    assert.doesNotMatch(filteredJson, /Sparse Index Fallback/);
+
+    // Portable JSON snapshot export reflects active filters and partial history honestly
+    const exportBtn = renderer!.root.find(
+      node => node.type === 'button' && node.props.children === t('loopx.research.exportJson'),
+    );
+    assert.equal(exportBtn.props.disabled, false);
+    await act(async () => {
+      exportBtn.props.onClick();
+    });
+    assert.equal(exports.length, 1);
+    assert.match(exports[0]!.filename, /^loopx-research-g-res-\d{4}-\d{2}-\d{2}\.json$/);
+    assert.equal(exports[0]!.recordCount, 1);
+    const parsed = JSON.parse(exports[0]!.content);
+    assert.equal(parsed.goal_id, 'g-res');
+    assert.deepEqual(parsed.filters, {
+      query: 'warmup',
+      status: 'confirmed',
+      from: '2026-12-05',
+      to: '2026-12-05',
+    });
+    assert.deepEqual(parsed.coverage, {
+      loaded_records: 2,
+      exported_records: 1,
+      history_complete: false,
+      refresh_failed: false,
+    });
+    assert.deepEqual(parsed.records.map((r: ExploreHistoryEvent) => r.event_id), ['e-dec05']);
+
+    // Invalid UTC range (from > to) surfaces alert and disables export
+    await act(async () => {
+      dateInputs[0]!.props.onChange({ target: { value: '2026-12-09' } });
+      dateInputs[1]!.props.onChange({ target: { value: '2026-12-05' } });
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.research.invalidDateRange')));
+    const disabledExportBtn = renderer!.root.find(
+      node => node.type === 'button' && node.props.children === t('loopx.research.exportJson'),
+    );
+    assert.equal(disabledExportBtn.props.disabled, true);
+
+    // Clear filters restores all loaded records cleanly
+    const clearBtn = renderer!.root.find(
+      node => node.type === 'button' && node.props.children === t('loopx.research.clearFilters'),
+    );
+    await act(async () => {
+      clearBtn.props.onClick();
+    });
+    const restoredJson = JSON.stringify(renderer!.toJSON());
+    assert.match(restoredJson, /Cache Warmup Strategy/);
+    assert.match(restoredJson, /Sparse Index Fallback/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalResearch search keeps superseded marker on earlier finding when correcting revision is filtered out and exports only matched items', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const exports: Array<{ filename: string; content: string; recordCount: number }> = [];
+
+  const items: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'evt-early',
+      result_id: 'res-early',
+      recorded_at: '2026-12-06T09:00:00Z',
+      title: 'Early Flawed Estimate',
+      summary: 'Initial estimate before data fix',
+      status: 'completed',
+      measurements: [{
+        metric: 'accuracy',
+        value: 0.96,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'bench-supersede',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-early',
+        evidence_ref: 'ev://early',
+      }],
+    }),
+    makeFinding({
+      event_id: 'evt-corrected',
+      result_id: 'res-corrected',
+      supersedes: 'evt-early',
+      recorded_at: '2026-12-07T09:00:00Z',
+      title: 'Corrected Verified Result',
+      summary: 'Supersedes earlier estimate after fixing label leak',
+      status: 'completed',
+      measurements: [{
+        metric: 'accuracy',
+        value: 0.84,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'bench-supersede',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-corrected',
+        evidence_ref: 'ev://corrected',
+      }],
+    }),
+  ];
+
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    goal_id: 'g-res',
+    items,
+    total: 2,
+    next_cursor: null,
+  });
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, {
+        goalId: 'g-res',
+        onExportSnapshot: payload => exports.push(payload),
+      }));
+      await tick();
+    });
+
+    // Search only for the earlier superseded title so the correcting revision is filtered out
+    const searchInput = renderer!.root.findByProps({ className: 'goal-research-search' });
+    await act(async () => {
+      searchInput.props.onChange({ target: { value: 'Early Flawed Estimate' } });
+    });
+
+    // Comparison view: earlier arm stays visible with superseded marker and is NOT promoted to leader
+    const comparisonRows = renderer!.root.findAll(n => n.type === 'tr').slice(1);
+    assert.equal(comparisonRows.length, 1);
+    assert.match(String(comparisonRows[0]!.props.className ?? ''), /is-superseded/);
+    const comparisonJson = JSON.stringify(renderer!.toJSON());
+    assert.match(comparisonJson, /Early Flawed Estimate/);
+    assert.doesNotMatch(comparisonJson, /Corrected Verified Result/);
+    assert.match(comparisonJson, new RegExp(t('loopx.research.superseded')));
+    assert.doesNotMatch(comparisonJson, new RegExp(`"${t('loopx.research.leader')}"`));
+
+    // Findings view: earlier finding stays visible AND retains its superseded marker (not presented as current conclusion)
+    const findingsTab = renderer!.root.find(
+      node => node.type === 'button' && node.children.includes(t('loopx.research.subviewFindings')),
+    );
+    await act(async () => {
+      findingsTab.props.onClick();
+    });
+    const findingCards = renderer!.root.findAll(
+      node => node.type === 'article' && String(node.props.className ?? '').includes('goal-research-card'),
+    );
+    assert.equal(findingCards.length, 1);
+    assert.match(String(findingCards[0]!.props.className ?? ''), /is-superseded/);
+    const findingsJson = JSON.stringify(renderer!.toJSON());
+    assert.match(findingsJson, /Early Flawed Estimate/);
+    assert.doesNotMatch(findingsJson, /Corrected Verified Result/);
+    assert.match(findingsJson, new RegExp(t('loopx.research.superseded')));
+
+    // Filtered JSON export still exports ONLY the matched earlier item
+    const exportBtn = renderer!.root.find(
+      node => node.type === 'button' && node.props.children === t('loopx.research.exportJson'),
+    );
+    await act(async () => {
+      exportBtn.props.onClick();
+    });
+    assert.equal(exports.length, 1);
+    assert.equal(exports[0]!.recordCount, 1);
+    const parsed = JSON.parse(exports[0]!.content);
+    assert.deepEqual(parsed.coverage, {
+      loaded_records: 2,
+      exported_records: 1,
+      history_complete: true,
+      refresh_failed: false,
+    });
+    assert.deepEqual(parsed.records.map((r: ExploreHistoryEvent) => r.event_id), ['evt-early']);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
