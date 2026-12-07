@@ -49,6 +49,10 @@ export class EffectRuntimeConflictError extends EffectRuntimeBoundaryError {
   }
 }
 
+export class EffectRuntimeTransientIOError extends EffectRuntimeBoundaryError {
+  readonly kind = "io_transient" as const;
+}
+
 export class EffectRuntimeLockTimeoutError extends EffectRuntimeBoundaryError {
   readonly kind = "lock_timeout" as const;
 

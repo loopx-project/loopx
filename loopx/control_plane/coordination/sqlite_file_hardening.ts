@@ -204,13 +204,14 @@ export function applyReadOnlySqlitePragmas(db: DatabaseSync): void {
 
 export function applyWritableSqlitePragmas(
   db: DatabaseSync,
-  options: { journalSizeLimitBytes?: number } = {},
+  options: { journalSizeLimitBytes?: number; deferFullSynchronization?: boolean } = {},
 ): void {
   const limitBytes = normalizeJournalSizeLimitBytes(options.journalSizeLimitBytes);
+  const synchronous = options.deferFullSynchronization ? "" : "PRAGMA synchronous = FULL; ";
   db.exec(
     `PRAGMA busy_timeout = ${SQLITE_HARDENED_BUSY_TIMEOUT_MS}; ` +
-    "PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY; " +
-    `PRAGMA journal_size_limit = ${limitBytes};`,
+    "PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; " +
+    synchronous + `PRAGMA journal_size_limit = ${limitBytes};`,
   );
 }
 

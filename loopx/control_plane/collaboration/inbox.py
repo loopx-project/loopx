@@ -70,7 +70,8 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None) -> dict:
         # The native owner reports filesystem failures as typed runtime errors.
         # Callers and the CLI still classify them as IO failures; keep the
         # retryable/permanent diagnostic instead of leaking a runtime traceback.
-        raise OSError(f"{exc.diagnostic_code}: {exc}") from exc
+        error_type = peer_mailbox.PeerMailboxBusyError if exc.diagnostic_code == "io_busy" else OSError
+        raise error_type(f"{exc.diagnostic_code}: {exc}") from exc
     if not isinstance(result, dict):
         raise RuntimeError("native Inbox read must return an object")
     return result
@@ -392,14 +393,9 @@ def acknowledge(
     request_revision_digest: str | None = None,
 ) -> dict:
     if scope is None and registry is not None:
-        from .goal_instance_scope import collaboration_goal_scope
+        from .goal_instance_scope import retry_mailbox_operation
 
-        with collaboration_goal_scope(
-            registry,
-            goal_id=goal_id,
-            agents=(agent_id,),
-            caller_goal_ref=caller_goal_ref,
-        ) as goal_scope:
+        def acknowledge_in_scope(goal_scope: CollaborationGoalScope) -> dict:
             return acknowledge(
                 runtime_root,
                 goal_id,
@@ -411,6 +407,13 @@ def acknowledge(
                 request_revision=request_revision,
                 request_revision_digest=request_revision_digest,
             )
+
+        return retry_mailbox_operation(
+            acknowledge_in_scope, registry, goal_id=goal_id, agents=(agent_id,),
+            caller_goal_ref=caller_goal_ref,
+        )
+    if not BARE_SHA256_PATTERN.fullmatch(request_id):
+        raise ValueError("invalid context request id")
     target = _record_identity(goal_id, agent_id, scope)
     route = _registered_chat_route(runtime_root, request_id)
     include_peer = route is None
@@ -470,12 +473,14 @@ def acknowledge(
                 "current_request_revision": plan["view"]["revision"], "request_control": plan["view"]}
         if request_revision is not None or request_revision_digest is not None:
             raise ValueError("explicit revision assessment requires a controlled request")
-        if path.exists():
-            read = _read if include_peer else _read_file
-            if {k: v for k, v in read(path).items() if k != "decided_at"} != value:
-                raise ValueError("context decision already recorded")
-        else:
+        read = _read if include_peer else _read_file
+        try:
+            saved = read(path)
+        except FileNotFoundError:
             _write(path, value | {"decided_at": _now()})
+        else:
+            if {k: v for k, v in saved.items() if k != "decided_at"} != value:
+                raise ValueError("context decision already recorded")
     return {"ok": True, **value}
 
 
@@ -515,47 +520,53 @@ def record_read(root: Path, items: list[dict], *, scope: CollaborationGoalScope 
             row["request_read_receipt"] = receipt
 
 
-def _receipt(root: Path, lane: str, row: dict[str, Any], *, include_peer: bool = True) -> tuple[dict[str, Any], str | None]:
+def _validate_receipt(value: dict[str, Any], lane: str, row: dict[str, Any]) -> None:
+    if any(
+        value.get(k) != row.get(k)
+        for k in ("goal_id", "agent_id", "request_id", "goal_ref")
+        if k in row
+    ):
+        raise ValueError("receipt identity conflict")
+    if lane == "decisions":
+        decision = value.get("decision")
+        if not isinstance(decision, str) or decision not in {"adopt", "defer", "reject", "no_change"}:
+            raise ValueError("invalid decision receipt")
+    if lane == "reads" and (
+        value.get("kind") != "receiver_cli_read"
+        or not isinstance(value.get("read_at"), str)
+    ):
+        raise ValueError("invalid read receipt")
+    if lane == "links":
+        for key, pattern in [
+            ("todo_ids", TODO_ID_PATTERN),
+            ("evidence_ids", ENVELOPED_SHA256_PATTERN),
+        ]:
+            refs = value.get(key)
+            if (
+                not isinstance(refs, list)
+                or len(refs) > 16
+                or any(
+                    not isinstance(ref, str) or not pattern.fullmatch(ref)
+                    for ref in refs
+                )
+            ):
+                raise ValueError("invalid linked reference")
+
+
+def _receipt(
+    root: Path, lane: str, row: dict[str, Any], *, include_peer: bool = True,
+    propagate_mailbox_busy: bool = False,
+) -> tuple[dict[str, Any], str | None]:
     path = _root(root) / lane / (row["request_id"] + ".json")
-    if not path.exists():
-        return {}, None
     try:
         value = _read(path) if include_peer else _read_file(path)
-        if any(
-            value.get(k) != row.get(k)
-            for k in ("goal_id", "agent_id", "request_id", "goal_ref")
-            if k in row
-        ):
-            raise ValueError("receipt identity conflict")
-        if lane == "decisions" and value.get("decision") not in {
-            "adopt",
-            "defer",
-            "reject",
-            "no_change",
-        }:
-            raise ValueError("invalid decision receipt")
-        if lane == "reads" and (
-            value.get("kind") != "receiver_cli_read"
-            or not isinstance(value.get("read_at"), str)
-        ):
-            raise ValueError("invalid read receipt")
-        if lane == "links":
-            for key, pattern in [
-                ("todo_ids", TODO_ID_PATTERN),
-                ("evidence_ids", ENVELOPED_SHA256_PATTERN),
-            ]:
-                refs = value.get(key)
-                if (
-                    not isinstance(refs, list)
-                    or len(refs) > 16
-                    or any(
-                        not isinstance(ref, str) or not pattern.fullmatch(ref)
-                        for ref in refs
-                    )
-                ):
-                    raise ValueError("invalid linked reference")
+        _validate_receipt(value, lane, row)
         return value, None
-    except (OSError, ValueError, TypeError):
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError, TypeError) as exc:
+        if propagate_mailbox_busy and isinstance(exc, peer_mailbox.PeerMailboxBusyError):
+            raise
         return {}, lane + "_unreadable_or_conflicting"
 
 
@@ -617,7 +628,6 @@ def record_result(
 
     folder = _root(root) / "replies" / request_id
     include_peer = route is None or route.get("kind") == "peer"
-    read = _read if include_peer else _read_file
     with _request_lock(root, request_id, scope, folder / "report.lock", force_exact="recipient" in row):
         row = _entry(root, row.get("goal_id"), row.get("agent_id"), request_id,
                      scope=scope, recipient=row.get("recipient"), include_peer=include_peer)
@@ -625,11 +635,13 @@ def record_result(
             registered = _read_file(_root(root) / "roundtrips" / (request_id + ".json"))
             if registered != route or not _matches_registered_chat_route(registered, row):
                 raise ValueError("context return route changed during publication")
-        decision, error = _receipt(root, "decisions", row, include_peer=include_peer)
+        local_peer = include_peer and phase == "conclusion" and row.get("source_kind") == "peer"
+        decision, error = _receipt(
+            root, "decisions", row, include_peer=include_peer, propagate_mailbox_busy=local_peer,
+        )
         if "request_control" not in row and (error or not decision):
             raise ValueError("record the receiver decision before returning a reply")
-        observations = [_result_observation(path.stem, read(path))
-                        for path in result_paths(folder, include_peer=include_peer)]
+        observations = _result_history_observations(folder, include_peer=include_peer)
         try:
             plan = effect_runtime_result("collaboration.result.plan_publication", {
                 "request": row, "phase": phase, "text": text,
@@ -654,8 +666,10 @@ def record_result(
                 except (EffectRuntimeRejected, EffectRuntimeIOError) as exc:
                     raise ValueError("return recovery record unavailable or conflicting") from exc
                 result["return_witness_id"] = witness["id"]
-            if (not include_peer or phase != "conclusion" or row.get("source_kind") != "peer"
-                    or not peer_mailbox.publish_result(path, result)):
+            # Controlled and mixed-file histories still need per-receipt observation.
+            canonical_decision = decision if (local_peer and "request_control" not in row
+                and not error and not result_paths(folder, include_peer=False)) else None
+            if not local_peer or not peer_mailbox.publish_result(path, result, receiver_decision=canonical_decision):
                 _write(path, result)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
@@ -671,19 +685,31 @@ def result_paths(folder: Path, *, include_peer: bool = True):
              or re.fullmatch(r"(?:conclusion|decision)-[0-9]{8}", path.stem)}
     if include_peer:
         paths.update(folder / (key + ".json") for key in peer_mailbox.result_keys(folder))
-    return sorted(paths, key=lambda path: (path.stem not in {"decision", "conclusion"},
-                                          path.stem != "decision", path.stem))
+    return sorted(paths, key=lambda path: _result_sort_key(path.stem))
 
 
-def inspect_result_identity(reply, row, path, *, include_peer=True):
+def _result_sort_key(key: str) -> tuple[bool, bool, str]:
+    return key not in {"decision", "conclusion"}, key != "decision", key
+
+
+def _result_history_observations(folder: Path, *, include_peer: bool = True) -> list[dict]:
+    observations = {}
+    if include_peer:
+        for key, value in peer_mailbox.result_history(folder):
+            observations[key] = _result_observation(key, value)
+    for path in result_paths(folder, include_peer=False):
+        if path.stem not in observations:
+            observations[path.stem] = _result_observation(path.stem, _read_file(path))
+    return [observations[key] for key in sorted(observations, key=_result_sort_key)]
+
+
+def inspect_result_identity(reply, row, path, *, include_peer: bool = True, propagate_mailbox_busy: bool = False):
     from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
     try:
         observations = [_result_observation(path.stem, reply)]
         if reply.get("update_id") is not None or reply.get("phase") == "decision":
-            read = _read if include_peer else _read_file
-            observations = [_result_observation(candidate.stem, read(candidate))
-                            for candidate in result_paths(path.parent, include_peer=include_peer)]
+            observations = _result_history_observations(path.parent, include_peer=include_peer)
         legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json"),
                                   include_peer=include_peer) if (
             "request_control" in row or "request_revision" in reply) else {}
@@ -695,13 +721,17 @@ def inspect_result_identity(reply, row, path, *, include_peer=True):
             "request_revision": reply.get("request_revision"), "legacy_assessment": legacy.get("value"),
             "results": observations,
         })
-    except (EffectRuntimeRejected, OSError, ValueError):
+    except (EffectRuntimeRejected, OSError, ValueError) as exc:
+        if propagate_mailbox_busy and isinstance(exc, peer_mailbox.PeerMailboxBusyError):
+            raise
         return None
     return inspected if reply.get("result_key", reply.get("phase")) == path.stem else None
 
 
-def result_identity_matches(reply, row, path):
-    return inspect_result_identity(reply, row, path) is not None
+def result_identity_matches(reply, row, path, *, include_peer: bool = True, propagate_mailbox_busy: bool = False):
+    return inspect_result_identity(
+        reply, row, path, include_peer=include_peer, propagate_mailbox_busy=propagate_mailbox_busy,
+    ) is not None
 
 
 def _result_observation(key, value):
@@ -749,7 +779,10 @@ def reply_status(root, row, *, include_result_key=None, observe_result=None, inc
         state_path = path.with_name(path.stem + ".delivery.json")
         try:
             reply = read(path)
-            state = read(state_path) if state_path.exists() else {}
+            try:
+                state = read(state_path)
+            except FileNotFoundError:
+                state = {}
         except (OSError, ValueError):
             result.append({
                 "phase": phase, "status": "explicit_unverified",
