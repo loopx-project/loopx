@@ -274,7 +274,7 @@ function NodeProgressionList({ nodes }: { nodes: ExploreNodeEntry[] }) {
         {nodes.map(node => {
           const earlier = node.revisions.filter(rev => rev.eventId !== node.eventId);
           return (
-            <li key={node.eventId} className="goal-research-node-item">
+            <li key={node.eventId} className={`goal-research-node-item${node.superseded ? ' is-superseded' : ''}`}>
               <div className="goal-research-card-head">
                 <strong>{node.title}</strong>
                 <div className="goal-research-card-meta">
@@ -284,6 +284,7 @@ function NodeProgressionList({ nodes }: { nodes: ExploreNodeEntry[] }) {
                       {node.status}
                     </span>
                   )}
+                  {node.superseded && <span className="goal-research-badge">{t('loopx.research.superseded')}</span>}
                   {node.agentId && <span>{node.agentId}</span>}
                   {node.recordedAt && <time dateTime={node.recordedAt}>{formatDateTime(node.recordedAt)}</time>}
                 </div>
@@ -491,6 +492,11 @@ export function GoalResearch({
     [state.events, hasActiveFilters, query, statusFilter, dateFrom, dateTo],
   );
 
+  const visibleEventIds = useMemo(
+    () => (hasActiveFilters ? new Set(filteredEvents.map(event => event.event_id)) : undefined),
+    [hasActiveFilters, filteredEvents],
+  );
+
   const fullProjection = useMemo(
     () => (state.loaded ? projectExploreComparison(state.events, goalId, state.total) : null),
     [state.loaded, state.events, goalId, state.total],
@@ -499,11 +505,11 @@ export function GoalResearch({
     () => (
       !state.loaded
         ? null
-        : hasActiveFilters
-          ? projectExploreComparison(filteredEvents, goalId, filteredEvents.length)
+        : visibleEventIds
+          ? projectExploreComparison(state.events, goalId, state.total, visibleEventIds)
           : fullProjection
     ),
-    [state.loaded, hasActiveFilters, filteredEvents, goalId, fullProjection],
+    [state.loaded, visibleEventIds, state.events, goalId, state.total, fullProjection],
   );
 
   const handleExport = useCallback(() => {

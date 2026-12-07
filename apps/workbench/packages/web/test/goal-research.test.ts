@@ -1037,3 +1037,123 @@ test('GoalResearch supports search, status filter, UTC date range, invalid-range
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch search keeps superseded marker on earlier finding when correcting revision is filtered out and exports only matched items', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const exports: Array<{ filename: string; content: string; recordCount: number }> = [];
+
+  const items: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'evt-early',
+      result_id: 'res-early',
+      recorded_at: '2026-12-06T09:00:00Z',
+      title: 'Early Flawed Estimate',
+      summary: 'Initial estimate before data fix',
+      status: 'completed',
+      measurements: [{
+        metric: 'accuracy',
+        value: 0.96,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'bench-supersede',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-early',
+        evidence_ref: 'ev://early',
+      }],
+    }),
+    makeFinding({
+      event_id: 'evt-corrected',
+      result_id: 'res-corrected',
+      supersedes: 'evt-early',
+      recorded_at: '2026-12-07T09:00:00Z',
+      title: 'Corrected Verified Result',
+      summary: 'Supersedes earlier estimate after fixing label leak',
+      status: 'completed',
+      measurements: [{
+        metric: 'accuracy',
+        value: 0.84,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'bench-supersede',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-corrected',
+        evidence_ref: 'ev://corrected',
+      }],
+    }),
+  ];
+
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    goal_id: 'g-res',
+    items,
+    total: 2,
+    next_cursor: null,
+  });
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, {
+        goalId: 'g-res',
+        onExportSnapshot: payload => exports.push(payload),
+      }));
+      await tick();
+    });
+
+    // Search only for the earlier superseded title so the correcting revision is filtered out
+    const searchInput = renderer!.root.findByProps({ className: 'goal-research-search' });
+    await act(async () => {
+      searchInput.props.onChange({ target: { value: 'Early Flawed Estimate' } });
+    });
+
+    // Comparison view: earlier arm stays visible with superseded marker and is NOT promoted to leader
+    const comparisonRows = renderer!.root.findAll(n => n.type === 'tr').slice(1);
+    assert.equal(comparisonRows.length, 1);
+    assert.match(String(comparisonRows[0]!.props.className ?? ''), /is-superseded/);
+    const comparisonJson = JSON.stringify(renderer!.toJSON());
+    assert.match(comparisonJson, /Early Flawed Estimate/);
+    assert.doesNotMatch(comparisonJson, /Corrected Verified Result/);
+    assert.match(comparisonJson, new RegExp(t('loopx.research.superseded')));
+    assert.doesNotMatch(comparisonJson, new RegExp(`"${t('loopx.research.leader')}"`));
+
+    // Findings view: earlier finding stays visible AND retains its superseded marker (not presented as current conclusion)
+    const findingsTab = renderer!.root.find(
+      node => node.type === 'button' && node.children.includes(t('loopx.research.subviewFindings')),
+    );
+    await act(async () => {
+      findingsTab.props.onClick();
+    });
+    const findingCards = renderer!.root.findAll(
+      node => node.type === 'article' && String(node.props.className ?? '').includes('goal-research-card'),
+    );
+    assert.equal(findingCards.length, 1);
+    assert.match(String(findingCards[0]!.props.className ?? ''), /is-superseded/);
+    const findingsJson = JSON.stringify(renderer!.toJSON());
+    assert.match(findingsJson, /Early Flawed Estimate/);
+    assert.doesNotMatch(findingsJson, /Corrected Verified Result/);
+    assert.match(findingsJson, new RegExp(t('loopx.research.superseded')));
+
+    // Filtered JSON export still exports ONLY the matched earlier item
+    const exportBtn = renderer!.root.find(
+      node => node.type === 'button' && node.props.children === t('loopx.research.exportJson'),
+    );
+    await act(async () => {
+      exportBtn.props.onClick();
+    });
+    assert.equal(exports.length, 1);
+    assert.equal(exports[0]!.recordCount, 1);
+    const parsed = JSON.parse(exports[0]!.content);
+    assert.deepEqual(parsed.coverage, {
+      loaded_records: 2,
+      exported_records: 1,
+      history_complete: true,
+      refresh_failed: false,
+    });
+    assert.deepEqual(parsed.records.map((r: ExploreHistoryEvent) => r.event_id), ['evt-early']);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
