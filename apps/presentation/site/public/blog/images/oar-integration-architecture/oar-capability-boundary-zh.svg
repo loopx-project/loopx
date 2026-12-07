@@ -85,7 +85,7 @@
   <text x="24" y="34" class="title">OAR（@botiverse/oar）核心能力与 LoopX 架构红线</text>
   <text x="24" y="57" class="subtitle">厂商无关的 TypeScript Agent 运行时抽象：划清「交给 OAR 托管」与「留在 LoopX 原生侧」的分工边界</text>
   <rect x="1166" y="17" width="250" height="28" rx="6" class="pill-muted" />
-  <text x="1291.0" y="35.5" text-anchor="middle" class="pill-muted-t">16 内置 + 3 社区 · 单会话隔离</text>
+  <text x="1291.0" y="35.5" text-anchor="middle" class="pill-muted-t">16 内置 + 3 社区</text>
   <line x1="24" y1="71" x2="1416" y2="71" class="rule" />
   <text x="24" y="95" class="sec-hdr">一、OAR 能力分层与运行时矩阵</text>
   <rect x="24" y="106" width="916" height="232" rx="10" class="panel" />
@@ -109,11 +109,11 @@
   <rect x="40" y="246" width="286" height="70" rx="8" class="box-p" />
   <circle cx="62" cy="269" r="10" fill="#7C3AED" /><text x="62" y="273" text-anchor="middle" class="step-n">4</text>
   <text x="80" y="273" class="bt-p">事件流与纯归约</text>
-  <text x="54" y="294" class="bs">@botiverse/oar/observe (零 Node) · openVoyage</text>
+  <text x="54" y="294" class="bs">./observe · 浏览器可用的纯投影</text>
   <rect x="338" y="246" width="286" height="70" rx="8" class="box-i" />
   <circle cx="360" cy="269" r="10" fill="#4F46E5" /><text x="360" y="273" text-anchor="middle" class="step-n">5</text>
   <text x="378" y="273" class="bt-i">MCP 注入与只读清点</text>
-  <text x="352" y="294" class="bs">serveMcpTools (./mcp) · skills / commands</text>
+  <text x="352" y="294" class="bs">serveMcpTools · skills / commands</text>
   <rect x="636" y="246" width="286" height="70" rx="8" class="box-a" />
   <circle cx="658" cy="269" r="10" fill="#D97706" /><text x="658" y="273" text-anchor="middle" class="step-n">6</text>
   <text x="676" y="273" class="bt-a">SPI · 子代理 · 测试</text>
@@ -122,7 +122,7 @@
   <rect x="960" y="106" width="4" height="40" rx="2" fill="#0F766E" />
   <text x="976" y="132" class="p-title">16 + 3 运行时生态</text>
   <rect x="1318" y="115" width="84" height="24" rx="5" class="tag-t" />
-  <text x="1360.0" y="131" text-anchor="middle" class="tag-t-s" fill="#0F766E">强制隔离</text>
+  <text x="1360.0" y="131" text-anchor="middle" class="tag-t-s" fill="#0F766E">运行时目录</text>
   <line x1="960" y1="148" x2="1416" y2="148" class="rule-soft" />
   <rect x="976" y="158" width="424" height="54" rx="8" class="box-b" />
   <text x="990" y="185" class="bt-b">8 个独立协议 / SDK 核心</text>
@@ -132,7 +132,7 @@
   <text x="990" y="266" class="bs">antigravity · codebuddy · devin · grok · kimi · opencode</text>
   <rect x="976" y="278" width="424" height="54" rx="8" class="box-a" />
   <text x="990" y="305" class="bt-a">2 Peer + 3 社区  ·  单入口 1–2.5 MB</text>
-  <text x="990" y="326" class="bs">cursor · pi-durable ｜ morph · cybion · dim</text>
+  <text x="990" y="326" class="bs">cursor · pi-durable（宿主内）｜ morph · cybion · dim</text>
   <line x1="24" y1="364" x2="1416" y2="364" class="water-line" />
   <rect x="480" y="350" width="480" height="28" rx="14" class="water-pill" />
   <text x="720" y="368.5" text-anchor="middle" class="water-t">二、架构红线：交给 OAR 托管  vs  留在 LoopX 原生侧</text>
@@ -153,7 +153,7 @@
   <text x="54" y="580" class="bs">进程内权威工具 · commands / skills / quota</text>
   <rect x="368" y="532" width="318" height="70" rx="8" class="box-t" />
   <text x="382" y="559" class="bt-t">6 个上游 PR 已合 main</text>
-  <text x="382" y="580" class="bs">#1335–#1337 · #1341–#1343（待 0.145 发版）</text>
+  <text x="382" y="580" class="bs">#1335–#1337 · #1341–#1343（已发布于 0.145）</text>
   <rect x="724" y="392" width="692" height="232" rx="10" class="panel" />
   <rect x="724" y="392" width="4" height="40" rx="2" fill="#DC2626" />
   <text x="740" y="418" class="p-title">坚决留在 LoopX 原生侧（客观边界与治理权威）</text>
