@@ -798,7 +798,6 @@ def codex_session_profile_digest(
     paths. It does not install them or admit a changed active-session profile.
     """
     home = home.expanduser().resolve()
-    config = home / "config.toml"
     profile = {
         "workspace": str(project.resolve()),
         "codex_home": str(home),
