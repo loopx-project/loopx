@@ -9,6 +9,7 @@ import {
   requireNonEmptyString,
 } from "../runtime_decode.ts";
 import {
+  MAX_TODO_FOLD_FACT_LENGTH,
   MAX_TODO_FOLD_FAILURE_FACTS,
   MAX_TODO_FOLD_OPEN_OBLIGATIONS,
   SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION,
@@ -83,22 +84,31 @@ function optionalInt(value: unknown, label: string, min: number, max: number): n
   return value;
 }
 
-function cleanTextList(value: unknown, limit = 32): string[] {
-  if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
-  const items: string[] = [];
-  for (const raw of value) {
-    let text = "";
-    if (typeof raw === "string") text = raw.trim();
-    else if (raw && typeof raw === "object") text = JSON.stringify(raw);
-    if (!text) continue;
-    const bounded = text.length > 512 ? `${text.slice(0, 509)}...` : text;
-    if (seen.has(bounded)) continue;
-    seen.add(bounded);
-    items.push(bounded);
-    if (items.length >= limit) break;
+function collectEpochReceiptFacts(value: unknown, limit: number): {
+  full: string[];
+  header: string[];
+  complete: boolean;
+} {
+  if (!Array.isArray(value)) {
+    return {full: [], header: [], complete: value === undefined || value === null};
   }
-  return items;
+  const seen = new Set<string>();
+  let valid = true;
+  for (const raw of value) {
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed) seen.add(trimmed);
+    } else if (raw && typeof raw === "object") {
+      seen.add(JSON.stringify(raw));
+    } else {
+      valid = false;
+    }
+  }
+  const full = [...seen];
+  const header = full.slice(0, limit).map((fact) => fact.length > MAX_TODO_FOLD_FACT_LENGTH
+    ? `${fact.slice(0, MAX_TODO_FOLD_FACT_LENGTH - 3)}...`
+    : fact);
+  return {full, header, complete: valid && !exceedsSemanticUnitFactBudget(full, limit)};
 }
 
 export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThenSwapPolicy {
@@ -479,11 +489,11 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
   const context_epoch = requireNonEmptyString(rawRequest.context_epoch, "context_epoch");
   const reclaimed_turns =
     optionalInt(rawRequest.reclaimed_turns, "reclaimed_turns", 0, 1_000_000) ?? 0;
-  const failure_facts = cleanTextList(rawRequest.failure_facts, 32);
+  const failureFacts = collectEpochReceiptFacts(rawRequest.failure_facts, MAX_TODO_FOLD_FAILURE_FACTS);
   const raw_dropped_failures =
     optionalInt(rawRequest.dropped_failures, "dropped_failures", 0, 1_000_000) ?? 0;
-  const dropped_failures = Math.max(raw_dropped_failures, failure_facts.length);
-  const open_obligations = cleanTextList(rawRequest.open_obligations, 64);
+  const dropped_failures = Math.max(raw_dropped_failures, failureFacts.full.length);
+  const openObligations = collectEpochReceiptFacts(rawRequest.open_obligations, MAX_TODO_FOLD_OPEN_OBLIGATIONS);
   const source_ref = normalizeSourceRef(rawRequest.source_ref);
   const baseline_bytes = optionalInt(rawRequest.baseline_bytes, "baseline_bytes", 0, 100_000_000);
   const baseline_tokens = optionalInt(rawRequest.baseline_tokens, "baseline_tokens", 0, 100_000_000);
@@ -526,8 +536,8 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
     context_epoch,
     reclaimed_turns,
     dropped_failures,
-    failure_facts,
-    open_obligations,
+    failure_facts: failureFacts.header,
+    open_obligations: openObligations.header,
     exit_code,
     truncated: effectiveTruncated,
     source_ref,
@@ -564,6 +574,8 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
     fallback_reason = "output_truncated";
   } else if (retained_bytes > config.max_output_bytes) {
     fallback_reason = "output_overflow";
+  } else if (!failureFacts.complete || !openObligations.complete) {
+    fallback_reason = "incomplete_receipt_facts";
   } else if (baseline_bytes !== null && (net_savings_bytes ?? -1) < minNetSavings) {
     fallback_reason = "negative_net_savings";
   } else if (tokenGate.evaluated && !tokenGate.passed) {
@@ -611,8 +623,8 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
       latency_ms,
       header,
       header_fields: fields,
-      preserved_failure_facts: failure_facts,
-      preserved_open_obligations: open_obligations,
+      preserved_failure_facts: failureFacts.full,
+      preserved_open_obligations: openObligations.full,
       prefetched_output: "",
       hydrated_text: null,
       output_sha256,
@@ -651,8 +663,8 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
     latency_ms,
     header,
     header_fields: fields,
-    preserved_failure_facts: failure_facts,
-    preserved_open_obligations: open_obligations,
+    preserved_failure_facts: failureFacts.full,
+    preserved_open_obligations: openObligations.full,
     prefetched_output,
     hydrated_text,
     output_sha256,
@@ -1072,8 +1084,9 @@ function normalizeObsNextCommand(rawObs: unknown) {
   return evaluateObsNextCommand(rawObs);
 }
 
-function asStringOrUndefinedArray(value: unknown): readonly unknown[] | null {
-  return Array.isArray(value) ? value : null;
+function factListHasInvalidItems(value: unknown): boolean {
+  return value !== undefined && value !== null
+    && (!Array.isArray(value) || value.some((item) => typeof item !== "string"));
 }
 
 export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
@@ -1083,12 +1096,12 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   const context_epoch = requireNonEmptyString(rawRequest.context_epoch, "context_epoch");
   const rawReceipt = jsonObject(rawRequest.completion_receipt);
   const receiptFailureFacts = mergeSemanticUnitFactLists(
-    asStringOrUndefinedArray(rawReceipt?.failure_facts),
-    asStringOrUndefinedArray(rawRequest.failure_facts),
+    rawReceipt?.failure_facts,
+    rawRequest.failure_facts,
   );
   const receiptOpenObligations = mergeSemanticUnitFactLists(
-    asStringOrUndefinedArray(rawReceipt?.open_obligations),
-    asStringOrUndefinedArray(rawRequest.open_obligations),
+    rawReceipt?.open_obligations,
+    rawRequest.open_obligations,
   );
 
   const minSavingsTokens =
@@ -1292,7 +1305,11 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   ) {
     fallbackReason = "invalid_reclaim_range";
   } else if (rawReceipt === null) fallbackReason = "missing_completion_receipt";
-  else if (receiptTodoId === null || receiptId === null) fallbackReason = "invalid_completion_receipt";
+  else if (
+    receiptTodoId === null || receiptId === null
+    || [rawReceipt.failure_facts, rawReceipt.open_obligations, rawRequest.failure_facts, rawRequest.open_obligations]
+      .some(factListHasInvalidItems)
+  ) fallbackReason = "invalid_completion_receipt";
   else if (receiptTodoId !== todo_id) fallbackReason = "receipt_todo_mismatch";
   else if (receiptSha === null) fallbackReason = "invalid_completion_sha256";
   else if (sourceRefInvalid || sourceRef === null) fallbackReason = "missing_source_ref";
