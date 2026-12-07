@@ -15998,13 +15998,18 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .steward-tray .main-dock-tray-title { font-size: 14px; }
 .steward-tray .main-dock-tray-title .main-dock-count { margin-left: 6px; color: var(--muted); }
 .steward-tray .main-dock-close { width: 36px; height: 36px; border-radius: var(--radius-sm); }
-.steward-tray-body { max-height: min(52dvh, 420px); overflow-y: auto; overscroll-behavior: contain; }
+.steward-tray-body {
+  max-height: min(52dvh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
 .steward-tray-list {
   margin: 0;
   padding: 0;
-  overflow-y: auto;
   list-style: none;
-  overscroll-behavior: contain;
 }
 .steward-tray-item + .steward-tray-item { border-top: 1px solid var(--border); }
 .steward-tray-row {

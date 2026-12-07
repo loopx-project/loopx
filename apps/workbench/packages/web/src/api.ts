@@ -425,7 +425,18 @@ export interface StewardSurfaceItem {
   doneWhen: string[];
   queuedBehindTaskId: string | null;
   supervisionGrant?: StewardSupervisionGrant | null;
+  reviewStatus?: string | null;
+  reviewSummary?: string | null;
   updatedAt: string;
+}
+
+export interface StewardTaskReviewResult {
+  id?: string;
+  taskId?: string;
+  verdict?: string;
+  summary?: string;
+  blockingCount?: number;
+  findings?: StewardReviewFinding[];
 }
 
 export interface StewardSurfaceSourceHealth {
@@ -2030,7 +2041,7 @@ export class Api {
   stewardReviewTask(
     taskId: string,
     body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
-  ): Promise<unknown> {
+  ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
   stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
