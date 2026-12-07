@@ -523,9 +523,13 @@ def test_separate_agent_has_no_access_to_another_receivers_agenda(flow):
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("reader_output_bytes", [5_000, 64_000])
+@pytest.mark.parametrize(("reader_output_bytes", "max_inline_output_bytes"), [
+    (5_000, None),
+    (64_000, None),
+    (64_000, 64_000),
+])
 def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
-    tmp_path, monkeypatch, provider, reader_output_bytes,
+    tmp_path, monkeypatch, provider, reader_output_bytes, max_inline_output_bytes,
 ):
     from loopx.control_plane.turn_driver.decision_capture import (
         read_context_read_reference,
@@ -597,6 +601,9 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     command = shlex.split(read["command"])
     assert command[0] == str(console)
     assert "--attention-only" in command
+    if max_inline_output_bytes is not None:
+        command.extend(["--max-inline-output-bytes", str(max_inline_output_bytes)])
+
     def invoke(argv, output_limit=12_000):
         result = subprocess.run(argv, cwd=project, capture_output=True, timeout=40)
         assert result.returncode == 0, result.stderr
@@ -677,7 +684,7 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         if cursor is None:
             break
     assert seen == request_ids and logical_pages == 2 and captured_pages > 1
-    assert captured_inbox_pages == (1 if reader_output_bytes == 64_000 else 2)
+    assert captured_inbox_pages == (1 if max_inline_output_bytes is not None else 2)
     if reader_output_bytes == 64_000:
         # The 23-request fixture fits in a handful of declared large pages.
         assert captured_pages <= 8
