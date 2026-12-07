@@ -14,6 +14,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 
 export const DOMAIN_PACK_MANIFEST_SCHEMA_VERSION =
   "loopx_domain_pack_manifest_v0" as const;
@@ -68,7 +69,6 @@ export type DomainPackVerifyTreeQualificationStatus =
 
 const IDENTIFIER_RE = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
 const SEMVER_LIKE_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-z0-9.-]+)?$/i;
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const SHA1_HEX_RE = /^[0-9a-f]{40}$/i;
 const REMOTE_URL_RE = /\b(?:https?|ftp|wss?|s3|gs):\/\/[^\s"'<>]+/i;
 const WINDOWS_ABS_PATH_RE = /^[a-z]:[\\/]/i;
@@ -491,17 +491,17 @@ export function validateDomainPackManifest(
 
     let manifestSha256: string | null = null;
     if (vt.manifest_sha256 !== undefined && vt.manifest_sha256 !== null) {
-      if (
-        typeof vt.manifest_sha256 !== "string" ||
-        !SHA256_HEX_RE.test(vt.manifest_sha256.trim())
-      ) {
+      const normalized = typeof vt.manifest_sha256 === "string"
+        ? vt.manifest_sha256.trim().toLowerCase()
+        : null;
+      if (normalized === null || !BARE_SHA256_PATTERN.test(normalized)) {
         push(
           "invalid_verify_tree_manifest_sha256",
           "verify_tree_pack.manifest_sha256",
           "manifest_sha256 must be a 64-character lowercase hex SHA-256 digest",
         );
       } else {
-        manifestSha256 = vt.manifest_sha256.trim().toLowerCase();
+        manifestSha256 = normalized;
       }
     }
 
@@ -739,10 +739,10 @@ export function validateDomainPackManifest(
   const computedDigest = canonicalManifestDigest(baseManifest);
 
   if (raw.manifest_digest !== undefined && raw.manifest_digest !== null) {
-    if (
-      typeof raw.manifest_digest !== "string" ||
-      !SHA256_HEX_RE.test(raw.manifest_digest.trim())
-    ) {
+    const providedDigest = typeof raw.manifest_digest === "string"
+      ? raw.manifest_digest.trim().toLowerCase()
+      : null;
+    if (providedDigest === null || !BARE_SHA256_PATTERN.test(providedDigest)) {
       push(
         "invalid_manifest_digest",
         "manifest_digest",
@@ -750,7 +750,7 @@ export function validateDomainPackManifest(
       );
       return { ok: false, manifest: null, manifest_digest: null, violations };
     }
-    if (raw.manifest_digest.trim().toLowerCase() !== computedDigest) {
+    if (providedDigest !== computedDigest) {
       push(
         "manifest_digest_mismatch",
         "manifest_digest",

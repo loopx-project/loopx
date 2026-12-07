@@ -23,6 +23,29 @@ from loopx.file_lock import exclusive_file_lock
 from tests.control_plane.host_process_fixture import write_python_host_fixture
 
 
+def test_codex_role_fingerprint_resolves_default_home_before_reading_config(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.codex_sessions import codex_session_profile_digest
+
+    default_home = Path("~/.codex")
+    native_home = tmp_path / "profile"
+    native_home.mkdir()
+    config = native_home / "config.toml"
+    config.write_text('approval_policy = "never"\n')
+    expanduser = Path.expanduser
+
+    def expand_home(path):
+        return native_home if path == default_home else expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand_home)
+    options = {"project": tmp_path, "codex_bin": "/fixture/codex", "sandbox": "workspace_only"}
+    admitted = codex_session_profile_digest(home=native_home, **options)
+
+    assert codex_session_profile_digest(home=default_home, **options) == admitted
+
+    config.write_text('approval_policy = "on-request"\n')
+    assert codex_session_profile_digest(home=default_home, **options) != admitted
+
+
 def _codex_fixture(root: Path, *, marker: str, expected: str, collide: bool, reset_usage: bool,
                    queue_probe: Path | None = None) -> Path:
     source = r'''
