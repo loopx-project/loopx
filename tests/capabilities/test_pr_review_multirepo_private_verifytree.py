@@ -1098,3 +1098,213 @@ def test_multirepo_strict_repository_tier_priority_forward_reverse_limit_and_par
         assert [row["number"] for row in legacy_rev["review_sequence"]] == [103, 102, 101]
         assert "repository_priority_order" not in legacy_fwd["scheduling_policy"]
         assert "repository_priority_order" not in legacy_rev["scheduling_policy"]
+
+
+def test_multirepo_reordering_preserves_observation_checkpoint_and_rejects_member_change(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(tmp_path / "runtime"),
+                "goals": [
+                    {
+                        "id": "dual-ckpt",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["review-a", "review-b"]
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    checkpoint_file = tmp_path / "pr-review-monitor.json"
+    common = [
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(tmp_path / "runtime"),
+        "--format",
+        "json",
+    ]
+    repo_a = "loopx-project/loopx"
+    repo_b = "loopx-project/loopx-verify-trees"
+    repo_c = "loopx-project/loopx-extra"
+
+    assert (
+        main(
+            [
+                *common,
+                "configure-goal",
+                "--goal-id",
+                "dual-ckpt",
+                "--no-pr-review-wait-for-ci",
+                "--pr-review-agent-order",
+                "review-a=reverse",
+                "--pr-review-repo",
+                repo_a,
+                "--pr-review-repo",
+                repo_b,
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    pr_a1 = _base_pr(10, author="other", ready_at="2026-09-01T00:00:00Z", head_char="1")
+    pr_a1["url"] = f"https://github.com/{repo_a}/pull/10"
+    pr_a2 = _base_pr(11, author="other", ready_at="2026-09-02T00:00:00Z", head_char="2")
+    pr_a2["url"] = f"https://github.com/{repo_a}/pull/11"
+    pr_b1 = _base_pr(20, author="other", ready_at="2026-09-03T00:00:00Z", head_char="a")
+    pr_b1["url"] = f"https://github.com/{repo_b}/pull/20"
+    pr_b2 = _base_pr(21, author="other", ready_at="2026-09-04T00:00:00Z", head_char="b")
+    pr_b2["url"] = f"https://github.com/{repo_b}/pull/21"
+    pr_c1 = _base_pr(30, author="other", ready_at="2026-09-05T00:00:00Z", head_char="c")
+    pr_c1["url"] = f"https://github.com/{repo_c}/pull/30"
+
+    by_repo = {
+        repo_a: [pr_a1, pr_a2],
+        repo_b: [pr_b1, pr_b2],
+        repo_c: [pr_c1],
+    }
+
+    def fake_scan_prs(*, repo: str | None, **kwargs):
+        del kwargs
+        rows = [dict(item) for item in by_repo.get(repo or "", [])]
+        return {
+            "schema_version": "pr_review_source_scan_v0",
+            "complete": True,
+            "pull_requests": rows,
+            "states": [
+                {
+                    "state": "open",
+                    "fetch_limit": 101,
+                    "fetched_count": len(rows),
+                    "included_after_window": len(rows),
+                    "detail_read_failures": 0,
+                    "source_saturated": False,
+                    "source_read_valid": True,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(pr_review_cli_module, "scan_github_pull_requests", fake_scan_prs)
+    monkeypatch.setattr(
+        pr_review_cli_module, "resolve_current_github_login", lambda: "reviewer"
+    )
+    monkeypatch.setattr(
+        pr_review_cli_module, "resolve_current_github_repository", lambda: repo_a
+    )
+
+    obs_cmd = [
+        *common,
+        "pr-review",
+        "--goal-id",
+        "dual-ckpt",
+        "--agent-id",
+        "review-a",
+        "--autonomous-observation",
+        "--observation-state-file",
+        str(checkpoint_file),
+    ]
+
+    # Step 1: Initial observation with [repo_a, repo_b] under reverse picks repo_a#11.
+    assert main(obs_cmd) == 0
+    pkt1 = json.loads(capsys.readouterr().out)
+    assert pkt1["autonomous_review"]["candidate"]["repository"] == repo_a
+    assert pkt1["autonomous_review"]["candidate"]["number"] == 11
+
+    # Step 2: Mark repo_a#11 handled -> candidate advances to repo_a#10.
+    handled_a2 = f"11@{'2' * 40}"
+    assert main([*obs_cmd, "--handled-exact-head", handled_a2]) == 0
+    pkt2 = json.loads(capsys.readouterr().out)
+    assert pkt2["autonomous_review"]["handled_exact_heads"] == [handled_a2]
+    assert pkt2["autonomous_review"]["candidate"]["repository"] == repo_a
+    assert pkt2["autonomous_review"]["candidate"]["number"] == 10
+
+    # Step 3: Mark repo_a#10 projected -> candidate advances to repo_b#21.
+    projected_a1 = f"10@{'1' * 40}"
+    assert main([*obs_cmd, "--projected-exact-head", projected_a1]) == 0
+    pkt3 = json.loads(capsys.readouterr().out)
+    assert pkt3["autonomous_review"]["handled_exact_heads"] == [handled_a2]
+    assert pkt3["autonomous_review"]["projected_candidate_exact_heads"] == [projected_a1]
+    assert pkt3["autonomous_review"]["candidate"]["repository"] == repo_b
+    assert pkt3["autonomous_review"]["candidate"]["number"] == 21
+
+    # Step 4: Reorder the SAME two repositories via configure-goal: [repo_b, repo_a].
+    assert (
+        main(
+            [
+                *common,
+                "configure-goal",
+                "--goal-id",
+                "dual-ckpt",
+                "--pr-review-repo",
+                repo_b,
+                "--pr-review-repo",
+                repo_a,
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Step 5: Re-run autonomous observation against the SAME checkpoint file.
+    # Must succeed, detect material_transition from priority reorder, select repo_b first,
+    # preserve both handled and projected cursors, avoid spurious changed PR diffs, and
+    # persist the new repository order in the checkpoint file.
+    assert main(obs_cmd) == 0
+    pkt4 = json.loads(capsys.readouterr().out)
+    obs4 = pkt4["autonomous_review"]
+    assert obs4["observation_state"] == "material_transition"
+    assert obs4["repository"] == f"{repo_b}, {repo_a}"
+    assert obs4["candidate"]["repository"] == repo_b
+    assert obs4["candidate"]["number"] == 21
+    assert obs4["handled_exact_heads"] == [handled_a2]
+    assert obs4["projected_candidate_exact_heads"] == [projected_a1]
+    assert obs4["changed_pr_numbers"] == []
+    assert obs4["removed_pr_numbers"] == []
+    saved_ckpt = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+    assert saved_ckpt["repository"] == f"{repo_b}, {repo_a}"
+    assert saved_ckpt["autonomous_review"]["handled_exact_heads"] == [handled_a2]
+    assert saved_ckpt["autonomous_review"]["projected_candidate_exact_heads"] == [projected_a1]
+
+    # Step 6: Steady-state rerun with reordered [repo_b, repo_a] is now observed_unchanged.
+    assert main(obs_cmd) == 0
+    pkt5 = json.loads(capsys.readouterr().out)
+    assert pkt5["autonomous_review"]["observation_state"] == "observed_unchanged"
+    assert pkt5["autonomous_review"]["handled_exact_heads"] == [handled_a2]
+    assert pkt5["autonomous_review"]["projected_candidate_exact_heads"] == [projected_a1]
+
+    # Step 7: Change repository member set to [repo_b, repo_c] -> MUST still fail closed
+    # with repository mismatch and leave the checkpoint file untouched!
+    assert (
+        main(
+            [
+                *common,
+                "configure-goal",
+                "--goal-id",
+                "dual-ckpt",
+                "--pr-review-repo",
+                repo_b,
+                "--pr-review-repo",
+                repo_c,
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    before_bytes = checkpoint_file.read_bytes()
+    assert main(obs_cmd) == 1
+    mismatch_pkt = json.loads(capsys.readouterr().out)
+    assert mismatch_pkt["ok"] is False
+    assert "observation state repository does not match" in mismatch_pkt["error"]
+    assert checkpoint_file.read_bytes() == before_bytes

@@ -26,6 +26,7 @@ from ..capabilities.pr_review_queue.readiness_observation import (
     read_readiness_observations,
     record_readiness_observation,
 )
+from ..capabilities.pr_review_queue.core import repositories_match_scope
 from ..capabilities.pr_review_queue.github_source import (
     GitHubPullRequestHeadMismatchError,
     GitHubPullRequestNotFoundError,
@@ -881,7 +882,11 @@ def handle_pr_review_command(
             ).strip()
             if (
                 checkpoint_repository
-                and checkpoint_repository != str(repository or "").strip()
+                and not repositories_match_scope(
+                    checkpoint_repository,
+                    repository,
+                    current_repositories=active_repositories,
+                )
             ):
                 raise ValueError(
                     "observation state repository does not match the requested repository"
