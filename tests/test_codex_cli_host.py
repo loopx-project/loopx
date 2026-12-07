@@ -8,6 +8,7 @@ import pytest
 
 from loopx.control_plane.turn_driver.codex_cli import (
     _OAR_CODEX_BINARY_CACHE,
+    CodexFailureObservation,
     _codex_binary_cache_key,
     _codex_binary_supports_oar,
     _codex_error_info_category,
@@ -188,6 +189,82 @@ def test_codex_cli_host_rejects_retired_legacy_engine_toggle(
 
     assert raised.value.code == OAR_LEGACY_ENGINE_REMOVED_CODE
     assert raised.value.failure_kind == "contract_rejected"
+
+
+def test_codex_failure_observation_classifies_structured_and_incomplete_streams() -> None:
+    obs = CodexFailureObservation()
+    assert obs.observe_stdout('{"type":"turn.failed","error":{"code":"model_at_capacity"}}') is True
+    assert obs.failure_kind(complete=True) == "provider_capacity"
+    assert obs.failure_kind(complete=False) == "unknown"
+
+    diag = CodexFailureObservation()
+    assert diag.observe_stdout("{truncated") is False
+    diag.observe_stderr("Server overloaded; please retry.")
+    assert diag.failure_kind(complete=True) == "provider_overloaded"
+    assert diag.failure_kind(complete=False) == "unknown"
+
+
+def test_codex_failure_observation_preserves_benchmark_consumers_and_heartbeat_adapter(
+    tmp_path: Path,
+) -> None:
+    import importlib
+
+    microbench_models = importlib.import_module("benchmark.microbench.models")
+    assert microbench_models.CodexFailureObservation is CodexFailureObservation
+
+    from benchmark.runtime.worker import heartbeat_host_failure
+
+    wake_structured = tmp_path / "wake_structured"
+    wake_structured.mkdir()
+    (wake_structured / "stdout.jsonl").write_text(
+        '{"type":"turn.failed","error":{"code":"model_at_capacity"}}\n',
+        encoding="utf-8",
+    )
+    (wake_structured / "stderr.log").write_text("", encoding="utf-8")
+    structured = heartbeat_host_failure(wake_structured, {"ok": False})
+    assert structured["schema_version"] == "loopx_turn_host_failure_v0"
+    assert structured["kind"] == "provider_capacity"
+    assert structured["attempt"] == 1
+
+    wake_truncated = tmp_path / "wake_truncated"
+    wake_truncated.mkdir()
+    (wake_truncated / "stdout.jsonl").write_text("{truncated\n", encoding="utf-8")
+    (wake_truncated / "stderr.log").write_text("Server overloaded; please retry.\n", encoding="utf-8")
+    truncated = heartbeat_host_failure(wake_truncated, {"ok": False})
+    assert truncated["kind"] == "unknown"
+    assert truncated["attempt"] == 1
+
+
+def test_run_codex_cli_host_normalizes_unrecognized_oar_failure_kind(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    runtime = tmp_path / "rt"
+    runtime.mkdir()
+    fake_bin = tmp_path / "codex"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    class _BadFailureKindClient:
+        def open_session(self, params, *, timeout=None):
+            return {"session_key": "sk-bad", "native_session_id": "thread-bad"}
+
+        def prompt_stream(self, params, *, on_event=None, timeout=None, launch_guard=None, **kwargs):
+            raise OarHostError("custom_code", "weird error", failure_kind="unrecognized_vendor_kind")
+
+        def close_session(self, session_key, *, timeout=None):
+            return {"closed": True}
+
+    with pytest.raises(BuiltInHostError) as raised:
+        run_codex_cli_host(
+            _minimal_request(),
+            runtime_root=runtime,
+            project=project,
+            codex_bin=str(fake_bin),
+            oar_client=_BadFailureKindClient(),  # type: ignore[arg-type]
+            timeout_seconds=10,
+        )
+    assert raised.value.reason == "codex_cli_custom_code"
+    assert raised.value.failure_kind == "unknown"
 
 
 def test_oar_codex_binary_cache_keys_on_environment_and_file_identity(tmp_path: Path) -> None:
@@ -430,7 +507,7 @@ def test_codex_binary_cache_recovers_after_failed_probe_and_ignores_false_entrie
         lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("probe hung")),
     )
     assert _codex_binary_supports_oar(str(codex_timeout)) is False
-    assert (str(codex_timeout), codex_timeout.stat().st_mtime_ns) not in _OAR_CODEX_BINARY_CACHE
+    assert _codex_binary_cache_key(str(codex_timeout)) not in _OAR_CODEX_BINARY_CACHE
 
 
 @pytest.mark.parametrize(

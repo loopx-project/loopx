@@ -927,8 +927,7 @@ def build_result(
             result[field] = candidate[field]
     raw_capability_fields = request.get("capability_result_fields") if isinstance(request, Mapping) else None
     if isinstance(raw_capability_fields, Mapping):
-        for field in raw_capability_fields:
-            field_name = str(field)
+        for field_name in sorted(str(field) for field in raw_capability_fields):
             if field_name in candidate:
                 # Preserve optional values verbatim for the owning validator.
                 result[field_name] = candidate[field_name]

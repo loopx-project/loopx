@@ -161,6 +161,7 @@ export function projectTurnContext(input: JsonObject): JsonObject {
   const accepted: Array<{
     hookId: string;
     capabilityId: string;
+    basisDigest: string;
     fields: JsonObject;
     advice: string[];
     results: JsonObject;
@@ -183,6 +184,7 @@ export function projectTurnContext(input: JsonObject): JsonObject {
       accepted.push({
         hookId: String(projected.hook_id ?? ""),
         capabilityId: String(projected.capability_id ?? ""),
+        basisDigest: String(projected.basis_digest ?? ""),
         fields,
         advice,
         results,
@@ -193,7 +195,9 @@ export function projectTurnContext(input: JsonObject): JsonObject {
     }
   }
   accepted.sort((left, right) =>
-    compareCodepoint(left.hookId, right.hookId) || compareCodepoint(left.capabilityId, right.capabilityId));
+    compareCodepoint(left.hookId, right.hookId)
+    || compareCodepoint(left.capabilityId, right.capabilityId)
+    || compareCodepoint(left.basisDigest, right.basisDigest));
   const rawContext: JsonObject = {}, rawResults: JsonObject = {};
   const instructions: string[] = [];
   for (const item of accepted) {

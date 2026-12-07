@@ -226,7 +226,10 @@ def host_context_projection(request: Mapping[str, object]) -> dict[str, object]:
     raw_result_fields = request.get("capability_result_fields")
     if projection or raw_instructions or raw_result_fields:
         if isinstance(raw_instructions, (set, frozenset)):
-            instructions_list = sorted(raw_instructions, key=str)
+            instructions_list = sorted(
+                raw_instructions,
+                key=lambda item: (str(item), type(item).__name__),
+            )
         elif isinstance(raw_instructions, Iterable) and not isinstance(
             raw_instructions, (str, bytes, Mapping)
         ):
@@ -249,8 +252,10 @@ def _canonicalize_schema_value(value: object, *, key_name: str | None = None) ->
         }
     if isinstance(value, (list, tuple)):
         items = [_canonicalize_schema_value(item) for item in value]
-        if key_name in {"required", "type"} and all(isinstance(item, str) for item in items):
-            return sorted(items)
+        if key_name in {"required", "type"} and all(
+            isinstance(item, str) for item in items
+        ):
+            return sorted(item for item in items if isinstance(item, str))
         return items
     if isinstance(value, (set, frozenset)):
         items = [_canonicalize_schema_value(item) for item in value]
