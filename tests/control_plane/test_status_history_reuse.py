@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 import hashlib
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 
 import loopx.history as history_module
+from loopx.entrypoint import main
 from loopx.contract import check_contract
 from loopx.history import collect_history, collect_status_history
 from loopx.status import collect_status
@@ -25,7 +27,7 @@ def _write_run_index(
     runs: list[dict[str, Any]],
 ) -> None:
     runs_dir = runtime_root / "goals" / goal_id / "runs"
-    runs_dir.mkdir(parents=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
     artifact = runs_dir / "artifact.json"
     artifact.write_text("{}\n", encoding="utf-8")
     rows = []
@@ -284,3 +286,67 @@ def test_contract_rejects_a_history_audit_from_another_runtime(
             include_public_boundary_scan=False,
             history_audit=mismatched,
         )
+
+
+@pytest.mark.parametrize(("run", "category"), [
+    ({"classification": "quota_monitor_poll"}, "evidence"),
+    ({
+        "classification": "quota_monitor_poll",
+        "monitor_event": {
+            "event_type": "quota_monitor_poll",
+            "monitor_mode": "due_monitor_observed_without_material_transition",
+        },
+    }, "evidence"),
+    ({"classification": "monitor_observation_unavailable"}, "evidence"),
+    ({
+        "classification": "scheduled_observation",
+        "monitor_event": {"event_type": "quota_monitor_poll"},
+    }, "evidence"),
+    ({"classification": "monitor_dashboard_implementation"}, "work"),
+    ({
+        "classification": "monitor_dashboard_implementation",
+        "monitor_event": {"event_type": ["quota_monitor_poll"]},
+    }, "work"),
+    ({"classification": "delivery_ranker_implementation"}, "work"),
+    ({"classification": "inspect_result"}, "evidence"),
+    ({"classification": "scheduled_observation", "waiting_on": "external_evidence"}, "evidence"),
+    ({"classification": "quota_slot_spent"}, "accounting"),
+    ({"classification": "operator_gate_approved"}, "decision"),
+    ({"classification": "state_refreshed"}, "state"),
+    ({
+        "classification": "state_refreshed",
+        "monitor_event": {"event_type": "quota_monitor_poll"},
+    }, "state"),
+    ({
+        "classification": "public_harness_healthy",
+        "monitor_event": {"event_type": "quota_monitor_poll"},
+    }, "state"),
+    ({
+        "classification": "state_refreshed",
+        "monitor_event": {"event_type": "quota_monitor_poll"},
+        "waiting_on": "external_evidence",
+    }, "evidence"),
+])
+def test_status_ledger_uses_monitor_observation_facts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], run: dict[str, Any], category: str,
+) -> None:
+    registry_path, runtime_root = _write_fixture(tmp_path)
+    _write_run_index(runtime_root, REGISTERED_GOAL_ID, [
+        {"generated_at": datetime.now(UTC).isoformat(), **run},
+    ])
+
+    for other_goal in (SECOND_REGISTERED_GOAL_ID, RUNTIME_ONLY_GOAL_ID):
+        _write_run_index(runtime_root, other_goal, [])
+
+    code = main([
+        "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+        "--format", "json", "status",
+    ])
+    output = capsys.readouterr()
+    assert code == 1, output.err
+    ledger = json.loads(output.out)["event_ledger_summary"]
+    expected = {key: int(key == category) for key in ("accounting", "decision", "evidence", "state", "work")}
+    goal = next(item for item in ledger["goals"] if item["goal_id"] == REGISTERED_GOAL_ID)
+    for window in ("24h", "7d"):
+        assert goal[f"by_class_{window}"] == expected
+        assert ledger["totals"][f"by_class_{window}"] == expected

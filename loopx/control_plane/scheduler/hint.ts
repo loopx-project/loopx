@@ -105,13 +105,21 @@ interface Cadence {local: number[]; app: number[]; app_max: number; local_max: n
 function cadenceProjection(profile: HintProfile, payload: JsonObject, request: JsonObject): {cadence: Cadence; profile: HintProfile} {
   const retry = hintPendingRetry(payload);
   const due = retry && hintTimestamp(request, retry.due_at);
-  let effective = profile;
+  const visionReview = ["quiet_wait", "monitor_wait"].includes(profile.cadence_class) &&
+    hintFrontier(request);
+  const visionSeconds = visionReview ? visionReview.frontier_recheck_after_seconds : null;
+  const visionMinutes = visionReview && visionReview.frontier_recheck_source === "vision_acceptance_gap" &&
+    typeof visionSeconds === "number" ? Math.max(1, Math.ceil(visionSeconds / 60)) : null;
+  let effective = visionMinutes === null ? profile : {
+    ...profile, interval: visionMinutes, maximum: visionMinutes, progression: [visionMinutes],
+    cli_limit: null, claude_limit: null, reset: undefined,
+  };
   if (["human_gate", "quiet_wait", "agent_scope_wait", "monitor_wait"].includes(profile.cadence_class) && due && due.after_seconds > 0) {
     let horizon = Math.max(1, Math.ceil(due.after_seconds / 60));
     const frontier = hintFrontier(request);
     if (frontier) horizon = Math.min(horizon, Math.max(1, Math.ceil(Number(frontier.frontier_recheck_after_seconds) / 60)));
-    if (horizon < profile.interval) effective = {...profile, interval: horizon, progression: [horizon], reset: undefined,
-      detail: {...profile.detail, blocked_retry: retry}};
+    if (horizon < effective.interval) effective = {...effective, interval: horizon, progression: [horizon], reset: undefined,
+      detail: {...effective.detail, blocked_retry: retry}};
   }
   const local = effective.progression?.length ? effective.progression : [0, 1, 2].map(step => Math.min(effective.interval * 2 ** step, effective.maximum));
   const appMax = Math.min(Math.max(1, effective.maximum), 60);

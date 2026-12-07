@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -283,8 +284,9 @@ def test_presentation_exemption_retains_real_frontend_checks_and_force_full() ->
 def test_windows_lane_rebuilds_the_frontend_without_a_usable_python3() -> None:
     job = WORKFLOW.split("  windows-powershell:\n", 1)[1].split("  presentation:\n", 1)[0]
     assert "timeout-minutes: 30" in job
-    assert "cache-dependency-path: apps/presentation/dashboard/package-lock.json" in job
-    assert "working-directory: apps/presentation/dashboard" in job
+    assert "id: legacy-dashboard" in job
+    assert "cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json" in job
+    assert "working-directory: ${{ steps.legacy-dashboard.outputs.dir }}" in job
     assert "npm ci --ignore-scripts" in job
     assert "npm run build:chat" in job
     assert "shell: pwsh" in job
@@ -848,3 +850,29 @@ def test_merge_queue_candidates_run_full_qualification() -> None:
     assert "github.event_name != 'merge_group'" in WORKFLOW.split("  sonar:\n", 1)[1].split("    uses:", 1)[0]
     # The required check list is unchanged: merge-gate always reports.
     assert "if: always()" in WORKFLOW.split("  merge-gate:\n", 1)[1]
+
+
+def test_pytest_timeout_dumps_blocked_test_and_exits(tmp_path: Path) -> None:
+    project_config = (WORKFLOW_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    ini = tomllib.loads(project_config)["tool"]["pytest"]["ini_options"]
+    assert ini["faulthandler_timeout"] == 180
+    assert ini["faulthandler_exit_on_timeout"] is True
+
+    (tmp_path / "pyproject.toml").write_text(project_config, encoding="utf-8")
+    (tmp_path / "test_blocked.py").write_text(
+        "from threading import Event\n\ndef test_blocked():\n    Event().wait()\n",
+        encoding="utf-8",
+    )
+    env = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST")}
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-o", "faulthandler_timeout=0.25"],
+        cwd=tmp_path,
+        env={**env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "Timeout (" in completed.stderr
+    assert "in test_blocked" in completed.stderr

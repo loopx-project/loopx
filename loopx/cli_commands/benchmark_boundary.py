@@ -7,16 +7,22 @@ import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from ..capabilities.benchmark_toolkit import (
+    BENCHMARK_COST_ATTRIBUTION_SCHEMA_VERSION,
     BENCHMARK_FOUR_ARM_CONTRACT_SCHEMA_VERSION,
     BENCHMARK_FOUR_ARM_QUALIFICATION_SCOPE,
     BENCHMARK_INTEGRITY_QUALIFICATION_SCHEMA_VERSION,
     BENCHMARK_MODEL_ROUTE_RECEIPT_SCHEMA_VERSION,
+    BENCHMARK_PRICING_CATALOG_SCHEMA_VERSION,
     BENCHMARK_RUNTIME_CONTINUITY_SCHEMA_VERSION,
     BENCHMARK_SOURCE_REVISION_FENCE_SCHEMA_VERSION,
     BENCHMARK_TREATMENT_CONTINUATION_RECEIPT_SCHEMA_VERSION,
+    BILLING_WINDOW_SELECTORS,
+    INPUT_ACCOUNTING_MODES,
     TRAE_BENCHMARK_EVIDENCE_SCHEMA_VERSION,
+    BenchmarkCostAttributionError,
     BenchmarkEventWindowState,
     BenchmarkJobReceiptState,
     BenchmarkRunnerOwnerState,
@@ -24,6 +30,7 @@ from ..capabilities.benchmark_toolkit import (
     BenchmarkRuntimeContinuityTransition,
     BenchmarkSourceRevisionFenceError,
     build_benchmark_candidate_source_boundary,
+    build_benchmark_cost_attribution,
     build_benchmark_four_arm_contract_from_spec,
     build_benchmark_integrity_qualification,
     build_benchmark_runtime_continuity,
@@ -43,18 +50,20 @@ PrintPayload = Callable[
 ]
 OutputFormat = Callable[[argparse.Namespace], str]
 
-BENCHMARK_TOOLKIT_COMMANDS = {
+_BENCHMARK_COMMANDS = (
     "candidate-source-boundary",
     "classify-artifacts",
-    "integrity-qualification",
+    "cost-attribution",
     "four-arm-contract",
+    "integrity-qualification",
     "runtime-continuity",
     "runtime-observation",
     "source-revision-fence",
     "traex-evidence",
     "treatment-continuation-receipt",
     "verify-verifier-reward",
-}
+)
+BENCHMARK_TOOLKIT_COMMANDS = set(_BENCHMARK_COMMANDS)
 
 
 def _read_json_object(path_text: str, label: str) -> dict[str, object]:
@@ -124,6 +133,17 @@ def _render_four_arm_contract(payload: dict[str, object]) -> str:
 
 
 def _render_source_revision_fence(payload: dict[str, object]) -> str:
+    companion_lines = ""
+    if payload.get("companion_fence_configured"):
+        companion_lines = (
+            f"- Companion fence configured: `{payload.get('companion_fence_configured')}`\n"
+            f"- Companion clean: `{payload.get('companion_clean')}`\n"
+            "- Companion local matches expected: "
+            f"`{payload.get('companion_local_matches_expected')}`\n"
+            "- Companion observed reference matches expected: "
+            f"`{payload.get('companion_observed_reference_matches_expected')}`\n"
+            f"- Companion manifest verified: `{payload.get('companion_manifest_verified')}`\n"
+        )
     return (
         "# Benchmark Source Revision Fence\n\n"
         f"- Admitted: `{payload.get('admitted')}`\n"
@@ -132,8 +152,48 @@ def _render_source_revision_fence(payload: dict[str, object]) -> str:
         f"- Local matches expected: `{payload.get('local_matches_expected')}`\n"
         "- Observed reference matches expected: "
         f"`{payload.get('observed_reference_matches_expected')}`\n"
-        f"- Source path recorded: `{payload.get('source_path_recorded')}`\n"
+        + companion_lines
+        + f"- Source path recorded: `{payload.get('source_path_recorded')}`\n"
         f"- Revision values recorded: `{payload.get('revision_values_recorded')}`\n"
+    )
+
+
+def _render_cost_attribution(payload: dict[str, object]) -> str:
+    if not payload.get("ok"):
+        return (
+            "# Benchmark Cost Attribution\n\n"
+            f"- OK: `{payload.get('ok')}`\n"
+            f"- Reason: `{payload.get('reason_code')}`\n"
+        )
+    paired = payload.get("paired_comparison")
+    paired_lines = ""
+    if isinstance(paired, dict):
+        paired_lines = (
+            "- Paired billing window resolution: "
+            f"`{paired.get('billing_window_resolution')}`\n"
+            f"- Cost delta: `{paired.get('cost_delta')}` `{payload.get('currency')}`\n"
+            "- Direction-adjusted metric gain: "
+            f"`{paired.get('direction_adjusted_metric_gain')}`\n"
+            "- Marginal cost per metric gain: "
+            f"`{paired.get('marginal_cost_per_metric_gain')}`\n"
+        )
+    return (
+        "# Benchmark Cost Attribution\n\n"
+        f"- Model: `{payload.get('resolved_model_id')}`\n"
+        f"- Billing window: `{payload.get('billing_window')}` (`{payload.get('billing_window_source')}`)\n"
+        f"- Input accounting: `{payload.get('input_accounting')}`\n"
+        f"- Total prompt tokens: `{payload.get('total_prompt_tokens')}`\n"
+        f"- Cache read tokens: `{payload.get('cache_read_tokens')}`\n"
+        f"- Cache miss tokens: `{payload.get('cache_miss_tokens')}`\n"
+        f"- Output tokens: `{payload.get('output_tokens')}`\n"
+        f"- Cache hit ratio: `{payload.get('cache_hit_ratio')}`\n"
+        f"- Billed cost: `{payload.get('billed_cost')}` `{payload.get('currency')}`\n"
+        "- Uncached counterfactual cost: "
+        f"`{payload.get('uncached_counterfactual_cost')}` `{payload.get('currency')}`\n"
+        "- Cache discount savings: "
+        f"`{payload.get('cache_discount_savings')}` `{payload.get('currency')}`\n"
+        f"- Cache savings ratio: `{payload.get('cache_savings_ratio')}`\n"
+        + paired_lines
     )
 
 
@@ -184,7 +244,7 @@ def _render_traex_evidence(payload: dict[str, object]) -> str:
 
 
 def register_benchmark_boundary_commands(
-    benchmark_subparsers: argparse._SubParsersAction,
+    benchmark_subparsers: argparse._SubParsersAction[Any],
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     four_arm_parser = benchmark_subparsers.add_parser(
@@ -229,7 +289,76 @@ def register_benchmark_boundary_commands(
     revision_parser.add_argument("--source-checkout", required=True)
     revision_parser.add_argument("--expected-revision", required=True)
     revision_parser.add_argument("--observed-reference-revision", required=True)
+    revision_parser.add_argument(
+        "--companion-checkout",
+        "--verify-tree-checkout",
+        dest="companion_checkout_values",
+        action="append",
+        default=None,
+        help="Optional companion VerifyTree or private benchmark-pack checkout root.",
+    )
+    revision_parser.add_argument("--expected-companion-revision")
+    revision_parser.add_argument("--observed-companion-reference-revision")
+    revision_parser.add_argument("--companion-manifest-relpath")
+    revision_parser.add_argument("--expected-companion-manifest-sha256")
     revision_parser.add_argument("--require-admitted", action="store_true")
+
+    cost_parser = benchmark_subparsers.add_parser(
+        "cost-attribution",
+        help="Compute deterministic API cost attribution and KV-cache discount savings.",
+    )
+    add_subcommand_format(cost_parser)
+    cost_parser.add_argument("--model", help="Canonical model id or alias.")
+    cost_parser.add_argument(
+        "--usage-json",
+        help="Optional compact token-usage JSON path, or - for stdin.",
+    )
+    cost_parser.add_argument("--input-tokens", type=int)
+    cost_parser.add_argument("--cache-read-tokens", type=int)
+    cost_parser.add_argument("--cache-write-tokens", type=int)
+    cost_parser.add_argument("--output-tokens", type=int)
+    cost_parser.add_argument(
+        "--input-accounting",
+        choices=list(INPUT_ACCOUNTING_MODES),
+    )
+    cost_parser.add_argument(
+        "--billing-window",
+        choices=list(BILLING_WINDOW_SELECTORS),
+    )
+    cost_parser.add_argument(
+        "--observed-at",
+        help="Optional ISO-8601 timestamp with timezone for --billing-window auto.",
+    )
+    cost_parser.add_argument(
+        "--pricing-catalog-json",
+        help="Optional benchmark_pricing_catalog_v0 override/extension JSON path.",
+    )
+    cost_parser.add_argument(
+        "--baseline-usage-json",
+        help="Optional baseline compact token-usage JSON path for paired comparison.",
+    )
+    cost_parser.add_argument(
+        "--baseline-observed-at",
+        help=(
+            "Optional baseline ISO-8601 timestamp with timezone for "
+            "--billing-window auto when not embedded in --baseline-usage-json."
+        ),
+    )
+    cost_parser.add_argument("--baseline-metric", type=float)
+    cost_parser.add_argument("--treatment-metric", type=float)
+    direction_group = cost_parser.add_mutually_exclusive_group()
+    direction_group.add_argument(
+        "--higher-is-better",
+        dest="metric_direction",
+        action="store_const",
+        const="higher",
+    )
+    direction_group.add_argument(
+        "--lower-is-better",
+        dest="metric_direction",
+        action="store_const",
+        const="lower",
+    )
 
     runtime_parser = benchmark_subparsers.add_parser(
         "runtime-observation",
@@ -352,17 +481,27 @@ def _invalid_integrity_input() -> dict[str, object]:
 
 
 def _render_reward_contract(payload: dict[str, object]) -> str:
+    raw_invalid = payload.get("invalid_keys")
+    invalid_keys = (
+        [str(item) for item in raw_invalid]
+        if isinstance(raw_invalid, list)
+        else []
+    )
     return (
         "# Verifier Reward Contract\n\n"
         f"- Valid: `{payload.get('valid')}`\n"
         f"- Reason: `{payload.get('reason_code')}`\n"
         f"- Entries: `{payload.get('entry_count')}`\n"
-        f"- Invalid keys: `{','.join(payload.get('invalid_keys') or [])}`\n"
+        f"- Invalid keys: `{','.join(invalid_keys)}`\n"
     )
 
 
-def _invalid_source_revision_fence_input() -> dict[str, object]:
-    return {
+def _invalid_source_revision_fence_input(
+    *,
+    companion_configured: bool = False,
+    manifest_configured: bool = False,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
         "schema_version": BENCHMARK_SOURCE_REVISION_FENCE_SCHEMA_VERSION,
         "admitted": False,
         "reason_code": "source_revision_fence_input_invalid",
@@ -372,6 +511,36 @@ def _invalid_source_revision_fence_input() -> dict[str, object]:
         "source_path_recorded": False,
         "revision_values_recorded": False,
         "network_access_performed": False,
+        "write_performed": False,
+    }
+    if companion_configured:
+        payload.update(
+            {
+                "companion_fence_configured": True,
+                "companion_clean": False,
+                "companion_local_matches_expected": False,
+                "companion_observed_reference_matches_expected": False,
+                "companion_manifest_verified": (
+                    False if manifest_configured else None
+                ),
+            }
+        )
+    return payload
+
+
+def _invalid_cost_attribution_input(
+    reason_code: str = "cost_attribution_input_invalid",
+) -> dict[str, object]:
+    return {
+        "ok": False,
+        "schema_version": BENCHMARK_COST_ATTRIBUTION_SCHEMA_VERSION,
+        "pricing_catalog_schema_version": BENCHMARK_PRICING_CATALOG_SCHEMA_VERSION,
+        "reason_code": reason_code,
+        "public_boundary": {
+            "pricing_catalog_path_recorded": False,
+            "usage_path_recorded": False,
+            "network_access_performed": False,
+        },
         "write_performed": False,
     }
 
@@ -506,17 +675,126 @@ def handle_benchmark_boundary_command(
         return 1 if args.require_qualified and not payload.get("qualified") else 0
 
     if args.benchmark_command == "source-revision-fence":
+        companion_values = args.companion_checkout_values or []
+        companion_configured = bool(
+            companion_values
+            or args.expected_companion_revision is not None
+            or args.observed_companion_reference_revision is not None
+            or args.companion_manifest_relpath is not None
+            or args.expected_companion_manifest_sha256 is not None
+        )
+        manifest_configured = bool(
+            args.companion_manifest_relpath is not None
+            or args.expected_companion_manifest_sha256 is not None
+        )
         try:
+            if len(companion_values) > 1:
+                raise BenchmarkSourceRevisionFenceError(
+                    "companion_checkout_ambiguous"
+                )
+            companion_checkout = companion_values[0] if companion_values else None
             fence = inspect_benchmark_source_revision_fence(
                 args.source_checkout,
                 expected_revision=args.expected_revision,
                 observed_reference_revision=args.observed_reference_revision,
+                companion_checkout=companion_checkout,
+                expected_companion_revision=args.expected_companion_revision,
+                observed_companion_reference_revision=(
+                    args.observed_companion_reference_revision
+                ),
+                companion_manifest_relpath=args.companion_manifest_relpath,
+                expected_companion_manifest_sha256=(
+                    args.expected_companion_manifest_sha256
+                ),
             )
             payload = compact_benchmark_source_revision_fence_receipt(fence)
         except BenchmarkSourceRevisionFenceError:
-            payload = _invalid_source_revision_fence_input()
+            payload = _invalid_source_revision_fence_input(
+                companion_configured=companion_configured,
+                manifest_configured=manifest_configured,
+            )
         print_payload(payload, output_format(args), _render_source_revision_fence)
         return 1 if args.require_admitted and not payload.get("admitted") else 0
+
+    if args.benchmark_command == "cost-attribution":
+        try:
+            stdin_sources = [
+                path
+                for path in (
+                    args.usage_json,
+                    args.pricing_catalog_json,
+                    args.baseline_usage_json,
+                )
+                if path == "-"
+            ]
+            if len(stdin_sources) > 1:
+                raise BenchmarkCostAttributionError(
+                    "stdin_multiple_streams_denied"
+                )
+            direct_token_flags_present = any(
+                val is not None
+                for val in (
+                    args.input_tokens,
+                    args.cache_read_tokens,
+                    args.cache_write_tokens,
+                    args.output_tokens,
+                )
+            )
+            if args.usage_json is not None and direct_token_flags_present:
+                raise BenchmarkCostAttributionError("usage_source_ambiguous")
+            usage_obj = (
+                _read_json_object(args.usage_json, "--usage-json")
+                if args.usage_json is not None
+                else None
+            )
+            catalog_obj = (
+                _read_json_object(
+                    args.pricing_catalog_json, "--pricing-catalog-json"
+                )
+                if args.pricing_catalog_json is not None
+                else None
+            )
+            baseline_usage_obj = (
+                _read_json_object(
+                    args.baseline_usage_json, "--baseline-usage-json"
+                )
+                if args.baseline_usage_json is not None
+                else None
+            )
+            payload = build_benchmark_cost_attribution(
+                model=args.model,
+                input_tokens=args.input_tokens,
+                cache_read_tokens=(
+                    args.cache_read_tokens
+                    if args.cache_read_tokens is not None
+                    else 0
+                ),
+                cache_write_tokens=(
+                    args.cache_write_tokens
+                    if args.cache_write_tokens is not None
+                    else 0
+                ),
+                output_tokens=(
+                    args.output_tokens if args.output_tokens is not None else 0
+                ),
+                usage=usage_obj,
+                input_accounting=args.input_accounting,
+                billing_window=args.billing_window,
+                observed_at=args.observed_at,
+                pricing_catalog=catalog_obj,
+                baseline_usage=baseline_usage_obj,
+                baseline_observed_at=args.baseline_observed_at,
+                baseline_metric=args.baseline_metric,
+                treatment_metric=args.treatment_metric,
+                higher_is_better=args.metric_direction != "lower",
+            )
+            json.dumps(payload, allow_nan=False)
+        except BenchmarkCostAttributionError as exc:
+            payload = _invalid_cost_attribution_input(exc.reason_code)
+        except (OSError, UnicodeError, TypeError, ValueError):
+            payload = _invalid_cost_attribution_input()
+        print_payload(payload, output_format(args), _render_cost_attribution)
+        return 0 if payload.get("ok") else 1
 
     if args.benchmark_command == "runtime-observation":
         payload = build_benchmark_runtime_observation(

@@ -421,6 +421,10 @@ def build_scheduler_hint(
         todo_summary_frontier_deadline(payload.get(key), current_time=current_time)
         for key in ("agent_todo_summary", "user_todo_summary")
     ]
+    frontier = _fields(payload.get("goal_frontier_projection"), ("vision_recheck_deadline",))
+    vision_deadline = frontier.get("vision_recheck_deadline")
+    if isinstance(vision_deadline, dict):
+        deadlines.append(vision_deadline)
     facts = _projection_facts(payload)
     raw_goal_ref = payload.get("goal_ref")
     goal_ref = cast(Mapping[str, object], raw_goal_ref) if isinstance(raw_goal_ref, Mapping) else None

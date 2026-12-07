@@ -328,6 +328,21 @@ progress references. This read-only history projection also applies with stride
 及其后续进展。stride 为 `off` 时也保留这一只读历史投影，不会启用 stride 策略或
 其 Explore 上下文。
 
+When the admitted Turn closes with `new_runnable_successor`, the next
+review can read its evidence-linked Vision decision. The original
+`refresh-state` settlement ACK supplies the exact successor, including a
+predecessor that the settlement already verified. The ACK links only that Todo
+and its later result. The path must be readable and any attached Stride decision
+must reference the settled obligation. Incomplete or conflicting records leave
+the latest qualified decision available. The readback preserves the original
+satisfying outcome and conveys neither execution authority nor goal gain.
+
+原回合以 `new_runnable_successor` 结算时，下一次审阅可回读关联了证据的 Vision
+决策。原 `refresh-state` 结算回执给出确切后继，包括结算已核验的前序义务所建
+后继。回执只关联该 Todo 及其后续结果。路径须可读取，附带的 Stride 决策须引用
+本次已结算义务。记录缺失或冲突时保留最近一项通过资格检查的决策。读回保留原
+义务满足结果，无需授予执行权限，也不据此推断目标收益。
+
 The projection uses the existing Goal/Agent/Turn binding and immutable
 history source order; timestamps do not decide causality. The full local index
 supplies append positions. Compact newest-first carriers and the named
