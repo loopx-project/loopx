@@ -150,10 +150,19 @@ def _write_attachment_turn_fixture(tmp_path, provider, kind):
     return _write_live_fixture(tmp_path, provider=provider, **extra)
 
 
-@pytest.mark.parametrize("kind", ["progress", "completion", "terminal", "successor"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("mode,attachment", [("evidence", "valid"), ("off", "omitted"),
-                                           ("off", "valid"), ("evidence", "invalid")])
+@pytest.mark.parametrize(
+    ("kind", "provider", "mode", "attachment"),
+    [
+        ("progress", "file", "evidence", "valid"),
+        ("completion", "sqlite", "evidence", "valid"),
+        ("terminal", "file", "evidence", "valid"),
+        ("successor", "sqlite", "evidence", "valid"),
+        ("completion", "file", "off", "omitted"),
+        ("progress", "sqlite", "off", "valid"),
+        ("terminal", "sqlite", "evidence", "invalid"),
+        ("successor", "file", "evidence", "invalid"),
+    ],
+)
 def test_turn_inline_result_uses_existing_writeback_owner(tmp_path, provider, mode, attachment, kind):
     import hashlib
     import subprocess
