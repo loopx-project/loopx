@@ -493,6 +493,14 @@ def test_real_cli_host_rendezvous_sends_delta_and_keeps_same_capture_full(tmp_pa
     reset, _ = invoke({"scope": {**scope, "context_epoch": "compacted"}, "baseline": cold,
         "retained": {"complete": True, "target": cold["target"]}})
     assert reset["mode"] == "full"
+    no_retention, directory = invoke({"scope": scope, "baseline": cold, "retained": []})
+    assert no_retention["schema_version"] == "context_delivery_v1"
+    assert no_retention["mode"] == "full"
+    current_capture = directory / "projection.json"
+    current_bytes = current_capture.read_bytes()
+    assert no_retention["context"] == json.loads(current_bytes)
+    assert no_retention["recovery"]["path"] == str(current_capture)
+    assert no_retention["recovery"]["sha256"] == hashlib.sha256(current_bytes).hexdigest()
     unobserved, directory = invoke({"scope": scope, "baseline": cold,
         "retained": {"complete": True, "target": cold["target"]}, "native_input": {}})
     assert unobserved["mode"] == "full" and unobserved["reason"] == "baseline_unavailable"
