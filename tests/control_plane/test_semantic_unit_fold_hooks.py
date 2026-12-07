@@ -407,7 +407,7 @@ def _completion_callbacks(todo_id: str, observed_requests: list[dict], *, result
 
 @pytest.mark.parametrize(
     "failure_case",
-    ["recovery_conflict"],
+    ["recovery_conflict", "failure_facts_overflow", "obligations_overflow"],
 )
 def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     tmp_path: Path, failure_case: str,
@@ -423,18 +423,24 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
 
     plan1 = _plan_turn(route, "turn-fail-1")
     seen1: list[dict] = []
-    turn1_result_kind = "validated_progress" if failure_case == "progress_not_settled" else "validated_completion"
-    cb1 = _completion_callbacks("todo_fixture0001", seen1, result_kind=turn1_result_kind)
+    cb1 = _completion_callbacks("todo_fixture0001", seen1)
+    failure_facts = ["keep raw failure fact"]
+    obligations = ["keep raw open obligation"]
+    if failure_case == "failure_facts_overflow":
+        failure_facts.append("f" * 512 + " exact failure suffix")
+    if failure_case == "obligations_overflow":
+        obligations.extend(f"active obligation {index}" for index in range(1, 65))
+    receipt_only = failure_case != "recovery_conflict"
     fold_cfg_1: dict[str, object] = {
         "enabled": True,
         "todo_id": "todo_fixture0001",
         "context_epoch": "epoch-fail-turn",
         "parent_prefix": parent_prefix,
         "exploratory_context": turn1_exp,
-        "baseline_text": "tiny" if failure_case == "negative_savings" else raw_bloat,
-        "obs_next_cmd": {"command": ["cat", str(tmp_path / "missing.txt" if failure_case == "obs_command_error" else obs_ok)]},
-        "failure_facts": ["keep raw failure fact"],
-        "open_obligations": ["keep raw open obligation"],
+        "baseline_text": raw_bloat,
+        "obs_next_cmd": {"command": ["cat", str(obs_ok)]},
+        "failure_facts": failure_facts,
+        "open_obligations": obligations,
     }
     res1 = run_loopx_turn_once(
         plan1,
@@ -448,11 +454,9 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     )
     assert res1["ok"] is True
 
-    if failure_case in {"obs_command_error", "negative_savings"}:
+    if receipt_only:
         assert res1["semantic_unit_fold"]["operator"] == "KeepRaw"
         assert res1["semantic_unit_fold"]["preserves_raw_state"] is True
-    elif failure_case == "progress_not_settled":
-        assert "semantic_unit_fold" not in res1
 
     added = add_goal_todo(
         registry_path=registry,
@@ -473,7 +477,9 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     )
 
     plan2 = _plan_turn(route, "turn-fail-2")
-    if failure_case == "recovery_conflict":
+    if receipt_only:
+        assert plan2["session"]["action"] == "start_new"
+    else:
         plan2["unsettled_host_turn_recovery"] = {"state": "attention_required"}
     seen2: list[dict] = []
     cb2 = _completion_callbacks(todo2_id, seen2, result_kind="validated_progress")
@@ -488,25 +494,28 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
             "enabled": True,
             "todo_id": todo2_id,
             "context_epoch": "epoch-fail-turn",
-            "parent_prefix": {"goal_policy": "mutated Q!"} if failure_case == "prefix_drift" else parent_prefix,
-            "exploratory_context": turn1_exp,
+            "parent_prefix": parent_prefix,
+            **({} if receipt_only else {"exploratory_context": turn1_exp}),
         },
         **cb2,
     )
     assert res2["ok"] is True
     assert len(seen2) == 1
     delivered2 = seen2[0]
-    # Every fail-closed case MUST preserve raw exploratory_context intact!
-    assert delivered2["exploratory_context"] == turn1_exp
-    if failure_case != "progress_not_settled":
-        fold2 = delivered2["semantic_unit_fold"]
-        assert fold2["operator"] == "KeepRaw"
-        assert fold2["preserves_raw_state"] is True
-        assert "keep raw failure fact" in fold2["preserved_failure_facts"]
-        assert "keep raw open obligation" in fold2["preserved_open_obligations"]
-        assert "KeepRaw" in codex_cli_prompt(delivered2)
+    fold2 = delivered2["semantic_unit_fold"]
+    assert fold2["operator"] == "KeepRaw"
+    assert fold2["preserves_raw_state"] is True
+    assert fold2["preserved_failure_facts"] == failure_facts
+    assert set(obligations) <= set(fold2["preserved_open_obligations"])
+    prompt = codex_cli_prompt(delivered2)
+    assert "KeepRaw" in prompt
+    if receipt_only:
+        assert not delivered2.get("exploratory_context")
+        assert failure_facts[-1] in prompt
+        assert obligations[-1] in prompt
+        assert raw_bloat not in prompt
     else:
-        assert "semantic_unit_fold" not in delivered2
+        assert delivered2["exploratory_context"] == turn1_exp
 
 
 def test_run_loopx_turn_once_todo_fold_default_off_zero_drift(tmp_path: Path) -> None:
