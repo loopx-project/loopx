@@ -8,6 +8,7 @@ import {tmpdir} from "node:os";
 import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
+import {acquireFileMutationLock, mutationLockOwner, releaseFileMutationLock} from "../../loopx/control_plane/effect_runtime_io.ts";
 import {peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
@@ -49,6 +50,28 @@ function deliveredMessage(requestId: string, key: string): JsonObject {
   return {status: "delivered",
     message_id: "handoff." + createHash("sha256").update(`["${requestId}", "${key}"]`).digest("hex")};
 }
+
+test("the final Inbox write retires its handed-off guard and refuses a superseded guard", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  const registry_path = join(f.root, "registry.json");
+  const target = join(f.root, ".loopx", "lifecycle", "goal-instance", "guards",
+    createHash("sha256").update("research").digest("hex") + ".guard");
+  const current = await acquireFileMutationLock(target);
+  const handoff = {registry_path, target, pid: process.pid, token: current.token};
+  await f.call("receiver_read", {final_goal_lock: handoff});
+  assert.equal(existsSync(current.lockPath), false);
+  const before = sourceBytes(join(f.base, "reads"));
+
+  const replacement = await acquireFileMutationLock(target);
+  try {
+    await assert.rejects(f.call("receiver_read", {final_goal_lock: handoff}), /Inbox Goal lock changed/);
+    assert.equal((await mutationLockOwner(target))?.token, replacement.token);
+    assert.deepEqual(sourceBytes(join(f.base, "reads")), before);
+  } finally {
+    await releaseFileMutationLock(target, replacement.token);
+  }
+});
 
 for (const profile of ["legacy", "exact"] as const) {
   test(`${profile}: Turn observation retains full counts without writing or exposing long source`, async t => {

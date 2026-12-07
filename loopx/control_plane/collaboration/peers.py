@@ -351,7 +351,7 @@ def returns(root, goal_id, agent_id, *, mark_read=False, scope=None, turn_instan
         query["turn_instance_id"] = turn_instance_id
     if cursor is not None:
         query["cursor"] = cursor
-    return read_inbox_transaction(root, query, scope=scope)
+    return read_inbox_transaction(root, query, scope=scope, finish_goal_guard=mark_read and scope is not None)
 
 
 @effect_runtime_request_scope()
@@ -739,11 +739,12 @@ def read_inbox(
         read_scope = {"goal_id": goal_id, "agent_id": agent_id,
             "goal_ref": dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None}
         try:
+            defer_recording = operation_cursor is not None or (root / "chat" / "actions" / "actions.json").is_file()
             snapshot = read_inbox_transaction(root, {
                 "operation": "receiver_read", "goal_id": goal_id, "agent_id": agent_id,
                 **read_arguments, "read_command": read_command,
-                "defer_recording": operation_cursor is not None or (root / "chat" / "actions" / "actions.json").is_file(),
-            }, scope=goal_scope)
+                "defer_recording": defer_recording,
+            }, scope=goal_scope, finish_goal_guard=not defer_recording)
         except EffectRuntimeResponseAmbiguous as exc:
             raise InboxReadResponseAmbiguous(exc, stage="receiver_read", scope=read_scope,
                 read_arguments=read_arguments) from exc
@@ -786,7 +787,7 @@ def read_inbox(
                     "native_child_result_ids": snapshot.get("native_child_result_ids", []),
                     **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
                     "include_context": include_context, "read_command": read_command,
-                }, scope=goal_scope)
+                }, scope=goal_scope, finish_goal_guard=True)
             except EffectRuntimeResponseAmbiguous as exc:
                 raise InboxReadResponseAmbiguous(exc, stage="record_read", scope=read_scope,
                     read_arguments=read_arguments, items=result["items"], deliveries=snapshot["deliveries"],

@@ -7,7 +7,8 @@ import {basename, dirname, isAbsolute, join, resolve, toNamespacedPath} from "no
 import {setImmediate as yieldToRuntime} from "node:timers/promises";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {atomicWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
+import {atomicWriteJson, claimFileMutationLock, mutationLockOwner, releaseFileMutationLock,
+  releaseFileMutationLockClaim, withFileMutationLock} from "../effect_runtime_io.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {normalizeManagerReturnDeliveryAttempt, returnReconciliationMode} from "./return_delivery.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
@@ -781,6 +782,34 @@ function receiverWork(source: InboxSource, items: JsonObject[]): {observations: 
 }
 
 export async function readCollaborationInbox(params: JsonObject): Promise<JsonObject> {
+  if (params.final_goal_lock === undefined) return readInboxWithMailbox(params);
+  if (!(params.operation === "record_read" || params.operation === "receiver_read" && params.defer_recording !== true
+      || params.operation === "returns" && params.mark_read === true)) fail("invalid Inbox Goal lock handoff operation");
+  const lock = requireJsonObject(params.final_goal_lock, "final Inbox Goal lock");
+  const registry = requireNonEmptyString(lock.registry_path, "registry path");
+  const goal = requireNonEmptyString(params.goal_id, "Goal");
+  const token = requireNonEmptyString(lock.token, "Goal lock token");
+  const pid = requireInteger(lock.pid, "Goal lock owner");
+  const target = join(dirname(registry), ".loopx", "lifecycle", "goal-instance", "guards",
+    createHash("sha256").update(goal).digest("hex") + ".guard");
+  if (resolve(registry) !== registry || target !== lock.target || pid <= 0) fail("invalid Inbox Goal lock handoff");
+  const claim = await claimFileMutationLock(target, token);
+  if (!claim) fail("Inbox Goal lock changed; repeat the read");
+  let adopted = false;
+  try {
+    const owner = await mutationLockOwner(target);
+    if (owner?.token !== token || owner.pid !== pid) fail("Inbox Goal lock changed; repeat the read");
+    adopted = true;
+    return await readInboxWithMailbox(params);
+  } finally {
+    // This is the final effect under the Python guard. The transport may have
+    // gone away, so the native receipt writer owns marker cleanup after commit.
+    if (adopted) await releaseFileMutationLock(target, token, claim, true);
+    else await releaseFileMutationLockClaim(claim);
+  }
+}
+
+async function readInboxWithMailbox(params: JsonObject): Promise<JsonObject> {
   const runtime = requireNonEmptyString(params.runtime_root, "runtime root");
   if (!isAbsolute(runtime)) fail("inbox runtime root must be absolute");
   const root = toNamespacedPath(join(runtime, ".local", "manager-context"));
