@@ -1099,7 +1099,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 if plan.turn_id != candidate_turn_id:
                     raise ValueError("chat turn acceptance selected an invalid candidate")
                 turn_id = candidate_turn_id
-                payload = {
+                payload: dict[str, object] = {
                     "schema_version": CHAT_TURN_SCHEMA_VERSION,
                     "turn_id": turn_id,
                     "session_id": session_token,
