@@ -550,6 +550,9 @@ export class MainConversationWakeRelay {
           if (this.inflightFingerprints.get(item.task.id) === item.fingerprint) {
             this.inflightFingerprints.delete(item.task.id);
           }
+          // A report scheduled for this task while the attempt was in flight is newer than the
+          // rejected one; retrying the old report would replace it in the pending bucket.
+          if (this.pendingByParent.get(parentThreadId)?.items.has(item.task.id)) continue;
           const prevEntry = retryMap.get(item.task.id);
           const nextRetries = (prevEntry?.retries ?? 0) + 1;
           if (nextRetries <= MAX_QUEUE_FULL_RETRIES) {
