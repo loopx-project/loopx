@@ -705,11 +705,17 @@ def test_pr_review_autonomous_queue_guidance_preserves_goal_multirepo_tiers() ->
     assert "--goal-id GOAL" in normalized_section
     assert "single-repository filtering" in normalized_section
     assert "disambiguating `--target-exact-head` / `--check-merge-readiness`" in normalized_section
+    assert "Reordering the same configured repository set reuses that checkpoint" in normalized_section
+    assert "new scope-bound `--observation-state-file` path" in normalized_section
+    assert "preserve the prior checkpoint file" in normalized_section
     assert re.search(r"--repo\s+owner/repo[^\n`]*--autonomous-observation", skill) is None
 
     normalized_readme = " ".join(readme.split())
     assert "pull_request_review.repositories" in normalized_readme
     assert "omit `--repo`" in normalized_readme
+    assert "reordering the same configured repository member set" in normalized_readme
+    assert "new scope-bound `--observation-state-file` path" in normalized_readme
+    assert "preserve the prior checkpoint file" in normalized_readme
     assert re.search(r"--repo\s+owner/repo[^`]*--autonomous-observation", readme) is None
 
     autonomous_commands = [

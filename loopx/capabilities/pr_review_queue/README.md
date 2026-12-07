@@ -361,8 +361,15 @@ loopx --format json pr-review --goal-id GOAL --state open \
   --observation-state-file .local/pr-review-monitor.json
 ```
 
-The same command reuses that checkpoint on later Codex tasks. Its atomic local
-write grants no GitHub, Todo, push, or merge authority.
+The same command reuses that checkpoint on later Codex tasks, including when
+reordering the same configured repository member set. Changing repository
+membership (for example, migrating an existing single-repository monitor to a
+multi-repository Goal queue, or adding/removing a repository) is rejected on
+the old checkpoint by design: switch to a new scope-bound
+`--observation-state-file` path, preserve the prior checkpoint file rather than
+deleting it, and carry over `--projected-exact-head` / `--handled-exact-head`
+only after verifying matching repository and exact-head receipts. Its atomic
+local write grants no GitHub, Todo, push, or merge authority.
 `--previous-observation-json` remains available for stateless callers and is
 mutually exclusive with `--observation-state-file`:
 
