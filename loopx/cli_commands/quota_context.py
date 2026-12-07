@@ -300,6 +300,7 @@ def prepare_quota_command_context(
         ..., Callable[..., dict[str, object]]
     ],
     force_projection_refresh: bool = False,
+    before_status_collection: Callable[[str | None], bool] | None = None,
 ) -> QuotaCommandContext:
     command = args.quota_command
     heartbeat_turn_id, scheduler_context, begin_turn = (
@@ -307,6 +308,8 @@ def prepare_quota_command_context(
     )
     if begin_turn:
         heartbeat_turn_id = mint_turn_instance_id(prefix="guided-start")
+    if before_status_collection is not None:
+        force_projection_refresh = before_status_collection(heartbeat_turn_id) or force_projection_refresh
 
     try:
         requested_limit = int(getattr(args, "limit", 0))
