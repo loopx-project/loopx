@@ -959,6 +959,27 @@ function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] |
   });
 }
 
+
+/** Share an identical hint in the review display without altering the captured
+ * acceptance rows, their authority, or differently worded guidance. */
+function compactReviewGapHints(core: JsonObject, retain: ReturnType<typeof contextProjectionRetainFields>): JsonObject {
+  const index = jsonObject(core.outcome_requirements_index);
+  if (!index || Object.hasOwn(index, "shared_resolution_hint") ||
+      !Array.isArray(index.acceptance_gaps) || index.acceptance_gaps.length < 2) return core;
+
+  const gaps = index.acceptance_gaps.map(jsonObject);
+  const hint = gaps[0]?.resolution_hint;
+  if (typeof hint !== "string" || !hint ||
+      !gaps.every((gap): gap is JsonObject => gap?.resolution_hint === hint)) return core;
+
+  const compactGaps = gaps.map(gap => {
+    const {resolution_hint: _hint, ...fields} = gap;
+    return retain(fields, gap);
+  });
+  const reviewIndex = retain({...index, acceptance_gaps: compactGaps, shared_resolution_hint: hint}, index);
+  return retain({...core, outcome_requirements_index: reviewIndex}, core);
+}
+
 function projectReplanView(
   request: JsonObject, payload: JsonObject, sourceHash: string,
   resolveWriteback: WritebackResolver, precision?: ReplanReadPrecision,
@@ -1113,7 +1134,7 @@ function projectReplanView(
   const todoMetaGoals = reviewTodoMetaGoals(payload, context.todo_meta_goals);
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
-    core_goal: core,
+    core_goal: payload.schema_version === COMPLETE_TURN_DECISION_VERSION ? compactReviewGapHints(core, retain) : core,
     planning_guidance: packet.planning_guidance ?? [],
     // The staged writer only carries authoring rules. Deliver the captured
     // decision advice here so it can inform the choice before writeback.

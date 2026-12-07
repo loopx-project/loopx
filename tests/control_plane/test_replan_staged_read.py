@@ -636,6 +636,46 @@ def test_complete_review_indexes_current_requirements_without_changing_historica
         assert detail["outcome"] == original
 
 
+def test_complete_review_shares_only_identical_acceptance_gap_hints(tmp_path):
+    from replan_packet_fixture import populated_replan_source
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+
+    source = populated_replan_source(tmp_path, acceptance=True)
+    outcomes = source["autonomous_replan_obligation"]["replan_context"]["core_goal"][
+        "acceptance_contract"]["outcome_requirements"]
+    hint = "Verify the exact remaining criterion and preserve each approved outcome condition. " * 6
+    gaps = [{
+        "kind": "goal_outcome_uncovered", "outcome_id": f"outcome-{i}",
+        "requirement_ids": [f"criterion-{i}"], "acceptance_summary": f"Acceptance check {i}",
+        "resolution_hint": hint,
+    } for i in range(9)]
+    outcomes["acceptance_gaps"] = gaps
+    original = copy.deepcopy(source)
+
+    _, legacy, _ = _views(source)
+    assert legacy["core_goal"]["outcome_requirements_index"]["acceptance_gaps"] == gaps
+
+    complete = compose_turn_decision(source)
+    _, review, params = _views(complete)
+    index = review["core_goal"]["outcome_requirements_index"]
+    assert index["shared_resolution_hint"] == hint
+    assert [dict(row, resolution_hint=index["shared_resolution_hint"]) for row in index["acceptance_gaps"]] == gaps
+    assert all("resolution_hint" not in row for row in index["acceptance_gaps"])
+    assert index["outcome_refs"] == legacy["core_goal"]["outcome_requirements_index"]["outcome_refs"]
+    assert json_bytes(legacy["core_goal"]) - json_bytes(review["core_goal"]) > 3 * 1024
+    for ref, expected in zip(index["outcome_refs"], outcomes["outcomes"], strict=True):
+        assert _turn_envelope_result("replan_view", **params, stage="acceptance", outcome_ref=ref)["outcome"] == expected
+    assert source == original
+
+    for alternative in ("Keep this requirement waiting for its current dependency.", None):
+        if alternative is None:
+            gaps[-1].pop("resolution_hint")
+        else:
+            gaps[-1]["resolution_hint"] = alternative
+        _, mixed, _ = _views(compose_turn_decision(source))
+        mixed_index = mixed["core_goal"]["outcome_requirements_index"]
+        assert "shared_resolution_hint" not in mixed_index
+        assert mixed_index["acceptance_gaps"] == gaps
 def test_bound_periodic_review_defers_only_independent_outcome_detail(tmp_path):
     from replan_packet_fixture import AGENT_ID, GOAL_ID, populated_replan_source
     from loopx.control_plane.quota.turn_envelope import compose_turn_decision
@@ -718,7 +758,6 @@ def test_bound_periodic_review_defers_only_independent_outcome_detail(tmp_path):
     conflicts = [r for r in ambiguous["acceptance_index"]["outcomes"] if r["id"] == "outcome-1"]
     assert len(conflicts) == 2
     assert all("requirement_states" in r for r in ambiguous["acceptance_index"]["outcomes"])
-
 
 def test_populated_history_and_cumulative_acceptance_have_separate_budgets(tmp_path):
     from replan_packet_fixture import populated_replan_source

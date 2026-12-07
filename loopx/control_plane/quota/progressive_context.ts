@@ -458,7 +458,7 @@ export function pendingInboxSettlementSelectors(context: JsonObject): string[] |
     && ack.execute === true && ack.no_spend === true && args?.host_match_observed === true
     && args.goal_id === identity.goal_id && args.agent_id === identity.agent_id
     && args.turn_instance_id === identity.turn_instance_id;
-  if (!hasSettledCodexSchedule(app) && !boundAck) return undefined;
+  if (!hasSettledCodexSchedule(app ?? undefined) && !boundAck) return undefined;
   const attachmentsPath = [...vision.path.slice(0, -1), "optional_attachments"];
   const attachments = at(context, attachmentsPath);
   // The exact built-in optional attachment has its own supporting route.
