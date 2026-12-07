@@ -3,6 +3,8 @@
 ':' //; breaks=$(printf '\r\n.'); breaks=${breaks%.}
 ':' //; case "$node" in -*/*) node="./$node" ;; esac
 ':' //; case "$node" in -*|*["$breaks"]*) echo "Invalid LOOPX_NODE_BIN" >&2; exit 127 ;; esac
+':' //; case "$node" in */*) [ -e "$node" ] || { echo "Node executable not found" >&2; exit 127; } ;; *) resolved=$(command -v "$node" 2>/dev/null) || { echo "Node executable not found" >&2; exit 127; }; case "$resolved" in */*) node=$resolved ;; *) case ":${PATH:-}:" in *::*) [ -f "./$resolved" ] && [ -x "./$resolved" ] && node="./$resolved" || { echo "Node executable not found" >&2; exit 127; } ;; *) echo "Node executable not found" >&2; exit 127 ;; esac ;; esac ;; esac
+':' //; [ -f "$node" ] && [ -x "$node" ] || { echo "Node executable is not executable" >&2; exit 126; }
 ':' //; exec "$node" "$0" "$@"
 // The shell selects Node when an agent runs this command on PATH. Node also accepts this file directly.
 import './legacy-env.mjs';
