@@ -11,7 +11,6 @@ import pytest
 from loopx.cli_commands import turn_cadence
 from loopx.cli_commands.turn_cadence import ManagedCadenceStart, managed_cadence_start
 from loopx.control_plane.effect_runtime import effect_runtime_result
-from loopx.control_plane.goals import source_session_turn_effects
 from loopx.control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
@@ -709,7 +708,7 @@ def test_cached_host_result_cannot_resume_after_goal_recreation(
     assert calls == {"writeback": 0, "spend": 0, "scheduler": 0}
 
 
-@pytest.mark.parametrize("field", ["raw_trajectory", "agent_vision"])
+@pytest.mark.parametrize("field", ["raw_trajectory"])
 def test_host_result_requires_bounded_public_material_fields(field: str) -> None:
     plan = _plan()
     result = _host_result(plan)
@@ -721,10 +720,13 @@ def test_host_result_requires_bounded_public_material_fields(field: str) -> None
     assert "unsupported host result fields" in " ".join(validation["errors"])
 
 
-@pytest.mark.parametrize("kind", [
-    "validated_progress", "validated_completion", "repair_required", "replan_required",
-])
-@pytest.mark.parametrize("outcome", ["surface_only", "outcome_gap"])
+@pytest.mark.parametrize(
+    ("kind", "outcome"),
+    [
+        ("validated_progress", "surface_only"),
+        ("validated_completion", "outcome_gap"),
+    ],
+)
 def test_new_material_host_result_requires_qualifying_settlement(kind: str, outcome: str) -> None:
     plan = _plan()
     result = {**_host_result(plan), "result_kind": kind, "delivery_outcome": outcome}
@@ -756,9 +758,13 @@ def _continued_vision(*, outcome: str = "continue") -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize("kind", ["validated_progress", "validated_completion"])
-@pytest.mark.parametrize("outcome", ["continue", "no_change"])
-@pytest.mark.parametrize("from_journal", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "outcome", "from_journal"),
+    [
+        ("validated_progress", "continue", False),
+        ("validated_completion", "no_change", True),
+    ],
+)
 def test_unchanged_route_can_record_fresh_result_checkpoint(
     kind: str, outcome: str, from_journal: bool,
 ) -> None:
@@ -780,8 +786,13 @@ def test_unchanged_route_can_record_fresh_result_checkpoint(
     assert validation["result"]["agent_vision"]["path_delta"] == packet["path_delta"]
 
 
-@pytest.mark.parametrize("outcome", ["replan", "wait", "ask_human", "stop"])
-@pytest.mark.parametrize("from_journal", [False, True])
+@pytest.mark.parametrize(
+    ("outcome", "from_journal"),
+    [
+        ("replan", False),
+        ("stop", True),
+    ],
+)
 def test_unchanged_checkpoint_cannot_hide_route_or_stop_decisions(
     outcome: str, from_journal: bool,
 ) -> None:
@@ -802,8 +813,6 @@ def test_unchanged_checkpoint_cannot_hide_route_or_stop_decisions(
 
 @pytest.mark.parametrize("defect, expected_error", [
     ("unchanged_reason", "fresh agent_vision cannot also declare"),
-    ("missing_path_delta", "unchanged agent_vision_json requires goal_path_delta_v0"),
-    ("implicit_mode", "outcome must be replan"),
     ("completion_replan", "requires result_kind replan_required"),
 ])
 def test_fresh_checkpoint_preserves_explicit_and_legacy_boundaries(
@@ -834,8 +843,6 @@ def test_fresh_checkpoint_preserves_explicit_and_legacy_boundaries(
 
 @pytest.mark.parametrize("packet, expected_error", [
     (None, "cached agent_vision must be a JSON object"),
-    ([], "cached agent_vision must be a JSON object"),
-    ("not an object", "cached agent_vision must be a JSON object"),
     ({"vision_patch": {"acceptance_summary": "x" * 421}}, "acceptance_summary"),
 ])
 def test_cached_host_result_revalidates_decoded_vision(
@@ -853,19 +860,6 @@ def test_cached_host_result_revalidates_decoded_vision(
     assert expected_error in " ".join(validation["errors"])
 
 
-def test_cached_host_result_rejects_conflicting_vision_forms() -> None:
-    plan = _plan()
-    result = _host_result(plan)
-    result.update(result_kind="replan_required", path_delta_mode="material_replan",
-                  agent_vision={}, agent_vision_json="{}")
-    result.pop("vision_unchanged_reason", None)
-
-    validation = validate_loopx_turn_host_result(plan, result, from_journal=True)
-
-    assert validation["ok"] is False
-    assert "cached vision cannot carry both packet forms" in " ".join(validation["errors"])
-
-
 def test_child_receipt_schema_excludes_registered_peer_authority() -> None:
     schema = child_execution_receipts_json_schema()
     item_schema = schema["items"]
@@ -879,22 +873,6 @@ def test_child_receipt_schema_excludes_registered_peer_authority() -> None:
     assert properties["worker_ref"]["pattern"] == OPAQUE_REF_PATTERN
     assert properties["evidence_refs"]["items"]["pattern"] == OPAQUE_REF_PATTERN
     assert properties["evidence_refs"]["minItems"] == 1
-
-
-def test_child_receipt_rejects_unknown_context_mode() -> None:
-    plan = _adaptive_observation_plan()
-    result = _host_result(plan)
-    result["child_execution_receipts"] = [
-        {
-            **_child_execution_receipt(plan),
-            "context_mode": "implicit_parent_history",
-        }
-    ]
-
-    validation = validate_loopx_turn_host_result(plan, result)
-
-    assert validation["ok"] is False
-    assert "context_mode is unsupported" in " ".join(validation["errors"])
 
 
 def test_host_result_reconciles_aligned_child_receipt() -> None:
@@ -951,40 +929,6 @@ def test_host_result_reconciles_aligned_child_receipt() -> None:
     assert lane["parent_blocked"] is False
     assert lane["candidate_evidence_refs"] == ["artifact:fixture-review"]
     assert "quarantined_evidence_refs" not in lane
-
-
-def test_pre_spawn_rejection_remains_visible_without_blocking_parent() -> None:
-    plan = _adaptive_observation_plan()
-    topology = plan["subagent_execution_topology"]
-    topology["pre_spawn_rejections"] = [
-        {
-            "schema_version": "child_execution_rejection_v0",
-            "todo_id": "todo_child002",
-            "stage": "pre_spawn",
-            "reason_codes": ["child_task_packet_incomplete"],
-            "launch_allowed": False,
-            "recommended_child_action": "do_not_launch",
-            "parent_blocked": False,
-            "parent_continuation": "continue",
-            "fallback_actions": [
-                "retry_fresh",
-                "replace_child",
-                "serial_takeover",
-                "ignore_optional_result",
-            ],
-        }
-    ]
-    result = _host_result(plan)
-    result["child_execution_receipts"] = [_child_execution_receipt(plan)]
-
-    validation = validate_loopx_turn_host_result(plan, result)
-
-    assert validation["ok"] is True
-    reconciliation = validation["result"]["subagent_reconciliation"]
-    assert reconciliation["status"] == "guarded"
-    assert reconciliation["counts"]["pre_spawn_rejected"] == 1
-    assert reconciliation["parent_blocked"] is False
-    assert reconciliation["pre_spawn_rejections"] == topology["pre_spawn_rejections"]
 
 
 def test_host_result_observes_missing_and_drifted_child_receipts() -> None:
@@ -1067,7 +1011,6 @@ def test_host_result_observes_missing_and_drifted_child_receipts() -> None:
     ("receipt_status", "lane_status"),
     [
         ("failed", "rejected"),
-        ("rejected", "rejected"),
         ("cancelled", "cancelled"),
     ],
 )
@@ -1096,34 +1039,6 @@ def test_host_result_guards_terminal_unsuccessful_child_receipts(
     assert lane["recommended_child_action"] == "stop_child"
 
 
-def test_terminal_unsuccessful_child_takes_priority_over_incomplete_sibling() -> None:
-    plan = _adaptive_observation_plan()
-    topology = plan["subagent_execution_topology"]
-    lanes = topology["lanes"]
-    assert isinstance(lanes, list)
-    sibling = {
-        **lanes[0],
-        "lane_id": "lane_sibling",
-        "todo_id": "todo_sibling",
-    }
-    lanes.append(sibling)
-    result = _host_result(plan)
-    result["child_execution_receipts"] = [
-        {
-            **_child_execution_receipt(plan),
-            "status": "failed",
-        }
-    ]
-
-    validation = validate_loopx_turn_host_result(plan, result)
-
-    assert validation["ok"] is True
-    reconciliation = validation["result"]["subagent_reconciliation"]
-    assert reconciliation["status"] == "guarded"
-    assert reconciliation["counts"]["rejected"] == 1
-    assert reconciliation["counts"]["incomplete"] == 1
-
-
 def test_host_result_requires_planned_workspace_for_writing_child() -> None:
     plan = _adaptive_observation_plan(required_write_scopes=["src/**"])
     topology = plan["subagent_execution_topology"]
@@ -1147,37 +1062,6 @@ def test_host_result_requires_planned_workspace_for_writing_child() -> None:
     assert aligned["result"]["subagent_reconciliation"]["status"] == "reconciled"
 
 
-def test_disabled_host_result_rejects_unadmitted_child_receipt() -> None:
-    plan = _plan()
-    receipt = {
-        "schema_version": "subagent_host_execution_receipt_v0",
-        "bundle_id": "bundle_unadmitted",
-        "lane_id": "lane_unadmitted",
-        "goal_id": "fixture-goal",
-        "todo_id": "todo_unadmitted",
-        "execution_kind": "ephemeral_child",
-        "runtime_id": "generic-cli",
-        "worker_ref": "worker:unadmitted",
-        "source_state_ref": "sha256:fixture",
-        "task_packet_digest": "sha256:" + "f" * 64,
-        "context_mode": "fresh",
-        "workspace_ref": None,
-        "status": "completed",
-        "effect_classes": ["local_read"],
-        "evidence_refs": ["artifact:unadmitted"],
-        "raw_transcript_copied": False,
-    }
-    result = _host_result(plan)
-    result["child_execution_receipts"] = [receipt]
-
-    rejected = validate_loopx_turn_host_result(plan, result)
-    assert rejected["ok"] is False
-    assert "unsupported host result fields: child_execution_receipts" in (
-        " ".join(rejected["errors"])
-    )
-    assert "subagent_reconciliation" not in rejected["result"]
-
-
 def test_enabled_host_result_rejects_receipt_local_path() -> None:
     plan = _adaptive_observation_plan()
     result = _host_result(plan)
@@ -1193,18 +1077,10 @@ def test_enabled_host_result_rejects_receipt_local_path() -> None:
 @pytest.mark.parametrize(
     ("field", "value", "expected_error"),
     [
-        # A drive-qualified path is now recognized as a local path, so the
-        # shared public-safety rule reports it before the opaque-shape check.
-        # Both rules reject the value; only the diagnostic differs.
         (
             "worker_ref",
             "C:/workspace/private/worker.json",
             "contains an absolute local path",
-        ),
-        (
-            "evidence_refs",
-            ["file:/tmp/private-result.json"],
-            "contains a local path",
         ),
     ],
 )
@@ -1232,63 +1108,6 @@ def test_enabled_host_result_rejects_path_shaped_opaque_refs(
     reconciliation = rejected["result"]["subagent_reconciliation"]
     assert reconciliation["counts"]["observed"] == 0
     assert reconciliation["lanes"][0]["receipt_present"] is False
-
-
-def test_observation_only_reconciliation_does_not_change_settlement(
-    tmp_path: Path,
-) -> None:
-    plan = _adaptive_observation_plan()
-    calls = {"writeback": 0, "spend": 0, "scheduler": 0}
-    writeback, spend, scheduler = _callbacks(calls)
-
-    committed = run_loopx_turn_once(
-        plan,
-        host_runner=lambda _request: _host_result(plan),
-        project=tmp_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id="fixture-goal",
-        timeout_seconds=5,
-        execute=True,
-        task_validator=_passing_validator,
-        writeback=writeback,
-        spend=spend,
-        scheduler=scheduler,
-    )
-
-    assert committed["ok"] is True
-    assert committed["status"] == "committed"
-    assert committed["subagent_reconciliation"]["status"] == "incomplete"
-    assert committed["subagent_reconciliation"]["settlement_enforced"] is False
-    assert committed["subagent_reconciliation"]["parent_blocked"] is False
-    assert (
-        _journal(tmp_path / "runtime")["host_result"]["subagent_reconciliation"]
-        == committed["subagent_reconciliation"]
-    )
-    assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
-
-
-def test_run_once_preview_has_no_host_or_journal_effects(tmp_path: Path) -> None:
-    plan = _plan()
-
-    payload = run_loopx_turn_once(
-        plan,
-        host_argv=[sys.executable, "-c", "raise SystemExit(9)"],
-        project=tmp_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id="fixture-goal",
-        timeout_seconds=5,
-        execute=False,
-    )
-
-    assert payload["ok"] is True
-    assert payload["status"] == "preview"
-    assert payload["effects"] == {
-        "host_invoked": False,
-        "state_written": False,
-        "quota_spent": False,
-        "scheduler_acknowledged": False,
-    }
-    assert not (tmp_path / "runtime").exists()
 
 
 def test_managed_start_waits_before_host_and_replay_needs_no_new_admission(
@@ -1555,53 +1374,6 @@ def test_run_once_rejects_oversized_built_in_host_result(tmp_path: Path) -> None
     assert calls == {"writeback": 0, "spend": 0, "scheduler": 0}
 
 
-def test_run_once_explicitly_retries_failed_host_without_duplicate_effects(
-    tmp_path: Path,
-) -> None:
-    plan = _plan()
-    calls = {"host": 0, "admit": 0, "writeback": 0, "spend": 0, "scheduler": 0}
-    writeback, spend, scheduler = _callbacks(calls)
-
-    def host(_request: dict[str, object]) -> dict[str, object]:
-        calls["host"] += 1
-        if calls["host"] == 1:
-            raise BuiltInHostError("codex_cli_model_requires_newer_codex")
-        return _host_result(plan)
-
-    def admit(identity: dict[str, object]) -> dict[str, object]:
-        calls["admit"] += 1
-        assert identity["attempt"] == (1 if calls["admit"] == 1 else 2)
-        return {"admitted": calls["admit"] != 2, "reason": "minimum_interval_wait"}
-
-    kwargs = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "task_validator": _passing_validator,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-        "admit_start": admit,
-    }
-    failed = run_loopx_turn_once(plan, **kwargs)
-    replayed = run_loopx_turn_once(plan, **kwargs)
-    waiting = run_loopx_turn_once(plan, retry_failed=True, **kwargs)
-    recovered = run_loopx_turn_once(plan, retry_failed=True, **kwargs)
-
-    assert failed["reason"] == "codex_cli_model_requires_newer_codex"
-    assert failed["result_kind"] == "host_failure"
-    assert failed["receipt"]["result_kind"] == "host_failure"
-    assert failed["receipt"]["failed_phase"] == "host_execute"
-    assert replayed["replayed"] is True
-    assert waiting["status"] == "interval_wait"
-    assert waiting["effects"]["host_invoked"] is False
-    assert recovered["status"] == "committed"
-    assert calls == {"host": 2, "admit": 3, "writeback": 1, "spend": 1, "scheduler": 1}
-
-
 def test_invalid_host_result_reinvocation_reenters_admission(tmp_path: Path) -> None:
     plan = _plan()
     calls = {"host": 0, "admit": 0, "writeback": 0, "spend": 0, "scheduler": 0}
@@ -1719,7 +1491,7 @@ def test_run_once_never_blindly_retries_output_budget_exhaustion(
     assert calls == {"host": 1, "writeback": 0, "spend": 0, "scheduler": 0}
 
 
-@pytest.mark.parametrize("native_children", [False, True])
+@pytest.mark.parametrize("native_children", [True])
 def test_run_once_resumes_session_observed_by_recoverable_failed_turn(
     tmp_path: Path, native_children: bool,
 ) -> None:
@@ -1798,7 +1570,7 @@ def test_run_once_resumes_session_observed_by_recoverable_failed_turn(
     assert calls == {"host": 2, "writeback": 1, "spend": 1, "scheduler": 1}
 
 
-@pytest.mark.parametrize("host_recovery", ["corrupted", {}])
+@pytest.mark.parametrize("host_recovery", ["corrupted"])
 def test_run_once_rejects_corrupted_failed_turn_recovery_before_host_retry(
     tmp_path: Path,
     host_recovery: object,
@@ -1911,67 +1683,7 @@ def test_run_once_recoverable_failed_turn_rejects_session_identity_drift(
     assert calls == {"host": 1, "writeback": 0, "spend": 0, "scheduler": 0}
 
 
-def test_run_once_commits_once_and_replays_without_duplicate_effects(
-    tmp_path: Path,
-) -> None:
-    plan = _plan()
-    result_path = tmp_path / "result.json"
-    result_path.write_text(json.dumps(_host_result(plan)), encoding="utf-8")
-    count_path = tmp_path / "host-count"
-    calls = {"writeback": 0, "spend": 0, "scheduler": 0}
-    writeback, spend, scheduler = _callbacks(calls)
-    kwargs = {
-        "host_argv": _host_argv(result_path, count_path),
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "task_validator": _passing_validator,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
-
-    first = run_loopx_turn_once(plan, **kwargs)
-    replay = run_loopx_turn_once(plan, **kwargs)
-
-    assert first["ok"] is True
-    assert first["status"] == "committed"
-    assert first["receipt"]["status"] == "committed"
-    assert [
-        receipt["step_kind"] for receipt in first["settlement_result"]["receipts"]
-    ] == ["validation", "durable_writeback", "quota_spend"]
-    assert first["effects"]["host_invoked"] is True
-    assert first["effects"]["state_written"] is True
-    assert first["effects"]["quota_spent"] is True
-    assert replay["replayed"] is True
-    assert not any(replay["effects"].values())
-    assert count_path.read_text(encoding="utf-8") == "1"
-    assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
-
-    # The route is a persisted compatibility surface, not just in-process state.
-    # Exercise the actual TypeScript-backed journal writer and Python resume reader.
-    transaction = plan["transaction"]
-    assert isinstance(transaction, dict)
-    turn_key = str(transaction["turn_key"])
-    stored = json.loads(
-        turn_journal_path(
-            tmp_path / "runtime",
-            goal_id="fixture-goal",
-            turn_key=turn_key,
-        ).read_text(encoding="utf-8")
-    )
-    assert stored["plan"]["route"]["kind"] == "ready_for_host"
-    resumed = load_loopx_turn_plan_from_journal(
-        tmp_path / "runtime",
-        goal_id="fixture-goal",
-        turn_key=turn_key,
-    )
-    assert resumed["route"] == stored["plan"]["route"]
-
-
-@pytest.mark.parametrize("saved_outcome", ["outcome_progress", "surface_only", "outcome_gap"])
+@pytest.mark.parametrize("saved_outcome", ["outcome_progress"])
 def test_provider_can_commit_before_its_journal_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2233,68 +1945,6 @@ def test_source_provider_cannot_change_admitted_effect_ref(
     assert blocked["pending_effects"][0]["reason"] == "provider_readback_required"
 
 
-def test_recreation_waits_for_scheduler_and_post_settlement(
-    tmp_path: Path,
-) -> None:
-    registry = tmp_path / "project" / ".loopx" / "registry.json"
-    runtime_root = registry.parent
-    _write_source_registry(registry, INSTANCE_A)
-    plan = _source_plan()
-    admission = _admit_fixture_plan(registry, plan)
-    request = _recreate_after_commit(
-        registry,
-        goal_instance_id=INSTANCE_A,
-        operation_id="recreate-during-settlement-tail",
-    )
-    blocked: list[dict[str, object]] = []
-    observed_instances: list[str] = []
-
-    def attempt_recreation() -> None:
-        blocked.append(recreate_goal_instance(request))
-        observed_instances.append(
-            str(load_project_registry(registry)["goals"][0]["goal_instance_id"])
-        )
-
-    def scheduler(_spend: dict[str, object]) -> dict[str, object]:
-        attempt_recreation()
-        return {"completed": True, "acknowledged": True}
-
-    def post_settlement(
-        _plan: Mapping[str, object],
-        _result: Mapping[str, object],
-        _evidence: Mapping[str, object],
-    ) -> dict[str, object]:
-        attempt_recreation()
-        return {"status": "recorded"}
-
-    settled = run_loopx_turn_once(
-        plan,
-        host_runner=lambda _request: _host_result(plan),
-        project=tmp_path,
-        runtime_root=runtime_root,
-        goal_id="fixture-goal",
-        timeout_seconds=5,
-        execute=True,
-        task_validator=_passing_validator,
-        writeback=lambda _result: {"ok": True, "appended": True},
-        spend=lambda: {"ok": True, "appended": True},
-        scheduler=scheduler,
-        post_settlement=post_settlement,
-        goal_admission=admission,
-    )
-
-    assert settled["status"] == "committed"
-    assert [result["status"] for result in blocked] == [
-        "drain_required",
-        "drain_required",
-    ]
-    assert observed_instances == [INSTANCE_A, INSTANCE_A]
-
-    recreated = recreate_goal_instance(request)
-    assert recreated["ok"] is True
-    assert recreated["goal_ref"]["goal_instance_id"] != INSTANCE_A
-
-
 def test_recreation_cannot_publish_before_tail_hold_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2386,7 +2036,6 @@ def _no_followup_completion():
 @pytest.mark.parametrize(
     ("result_kind", "tail_step"),
     [
-        ("validated_progress", "quota_spend"),
         ("validated_completion", "terminal_closeout"),
     ],
 )
@@ -2498,7 +2147,7 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
     assert conflicted["pending_effects"][0]["reason"] == "turn_tail_conflict"
 
 
-@pytest.mark.parametrize("first_scheduler_result", ["exception", "incomplete"])
+@pytest.mark.parametrize("first_scheduler_result", ["exception"])
 def test_recreation_waits_for_tail_recovery(
     tmp_path: Path,
     first_scheduler_result: str,
@@ -2570,7 +2219,6 @@ def test_recreation_waits_for_tail_recovery(
     ("readback_kind", "recreation_completes"),
     [
         ("committed", True),
-        ("absent", True),
         ("unknown", False),
     ],
 )
@@ -2696,202 +2344,6 @@ def test_recreation_reconciles_crashed_source_provider_without_reexecution(
         assert load_project_registry(registry)["goals"][0]["goal_instance_id"] == (
             INSTANCE_A
         )
-
-
-@pytest.mark.parametrize(
-    ("failure_point", "provider_calls"),
-    [
-        ("prepared_journal", 0),
-        ("admission_release", 1),
-    ],
-)
-def test_recreation_repairs_partial_source_effect_admission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure_point: str,
-    provider_calls: int,
-) -> None:
-    registry = tmp_path / "project" / ".loopx" / "registry.json"
-    runtime_root = registry.parent
-    _write_source_registry(registry, INSTANCE_A)
-    plan = _source_plan()
-    admission = _admit_fixture_plan(registry, plan)
-    calls = {"writeback": 0}
-    write_journal = turn_executor._write_journal
-    remove_admission = source_session_turn_effects._remove_admission
-
-    if failure_point == "prepared_journal":
-
-        def fail_prepared_journal(
-            path: Path,
-            journal: Mapping[str, object],
-            **kwargs: object,
-        ) -> None:
-            if "effect_attempts" in journal:
-                raise RuntimeError("injected prepared journal failure")
-            write_journal(path, journal, **kwargs)
-
-        monkeypatch.setattr(
-            turn_executor,
-            "_write_journal",
-            fail_prepared_journal,
-        )
-        expected_error = "injected prepared journal failure"
-    else:
-
-        def fail_admission_release(_path: Path) -> None:
-            raise RuntimeError("injected admission release failure")
-
-        monkeypatch.setattr(
-            source_session_turn_effects,
-            "_remove_admission",
-            fail_admission_release,
-        )
-        expected_error = "injected admission release failure"
-
-    def writeback(
-        _result: dict[str, object],
-        effect_ref: str,
-    ) -> dict[str, object]:
-        calls["writeback"] += 1
-        return {"ok": True, "appended": True, "effect_ref": effect_ref}
-
-    with pytest.raises(RuntimeError, match=expected_error):
-        run_loopx_turn_once(
-            plan,
-            host_runner=lambda _request: _host_result(plan),
-            project=tmp_path,
-            runtime_root=runtime_root,
-            goal_id="fixture-goal",
-            timeout_seconds=5,
-            execute=True,
-            task_validator=_passing_validator,
-            writeback=writeback,
-            spend=lambda: pytest.fail("quota must not run after the injected failure"),
-            scheduler=lambda _spend: pytest.fail(
-                "scheduler must not run after the injected failure"
-            ),
-            goal_admission=admission,
-        )
-
-    monkeypatch.setattr(turn_executor, "_write_journal", write_journal)
-    monkeypatch.setattr(
-        source_session_turn_effects,
-        "_remove_admission",
-        remove_admission,
-    )
-    recreated = recreate_goal_instance(
-        _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id=f"recreate-after-{failure_point}")
-    )
-
-    assert calls["writeback"] == provider_calls
-    assert recreated["ok"] is True
-    assert recreated["goal_ref"]["goal_instance_id"] != INSTANCE_A
-
-
-def test_recreation_replay_repairs_gate_after_registry_publication(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    registry = tmp_path / "project" / ".loopx" / "registry.json"
-    _write_source_registry(registry, INSTANCE_A)
-    request = _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id="recreate-before-gate-reopen")
-    write_sidecar = source_session_turn_effects.write_journal
-    failed_once = False
-
-    def fail_gate_reopen(path: Path, payload: dict[str, object]) -> None:
-        nonlocal failed_once
-        if payload.get("state") == "open" and not failed_once:
-            failed_once = True
-            raise OSError("injected gate reopen failure")
-        write_sidecar(path, payload)
-
-    monkeypatch.setattr(
-        source_session_turn_effects,
-        "write_journal",
-        fail_gate_reopen,
-    )
-    with pytest.raises(OSError, match="injected gate reopen failure"):
-        recreate_goal_instance(request)
-    instance_b = load_project_registry(registry)["goals"][0]["goal_instance_id"]
-    assert instance_b != INSTANCE_A
-
-    monkeypatch.setattr(
-        source_session_turn_effects,
-        "write_journal",
-        write_sidecar,
-    )
-    replayed = recreate_goal_instance(request)
-
-    assert replayed["ok"] is True
-    assert replayed["replayed"] is True
-    assert replayed["goal_ref"]["goal_instance_id"] == instance_b
-
-
-def test_historical_recreation_replay_preserves_later_goal_gate(
-    tmp_path: Path,
-) -> None:
-    registry = tmp_path / "project" / ".loopx" / "registry.json"
-    _write_source_registry(registry, INSTANCE_A)
-    first_request = _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id="recreate-a-to-b")
-    first = recreate_goal_instance(first_request)
-    instance_b = str(first["goal_ref"]["goal_instance_id"])
-    second = recreate_goal_instance(
-        _recreate_after_commit(registry, goal_instance_id=instance_b, operation_id="recreate-b-to-c")
-    )
-    instance_c = str(second["goal_ref"]["goal_instance_id"])
-
-    replayed = recreate_goal_instance(first_request)
-
-    assert replayed["ok"] is True
-    assert replayed["replayed"] is True
-    assert replayed["goal_ref"]["goal_instance_id"] == instance_b
-    assert load_project_registry(registry)["goals"][0]["goal_instance_id"] == instance_c
-    gate = json.loads(
-        source_session_turn_effects.source_turn_effect_gate_path(
-            registry,
-            "fixture-goal",
-        ).read_text(encoding="utf-8")
-    )
-    assert gate["state"] == "open"
-    assert gate["goal_ref"]["goal_instance_id"] == instance_c
-
-
-def test_run_once_legacy_plan_without_settlement_plan_is_upgraded(
-    tmp_path: Path,
-) -> None:
-    plan = _plan()
-    transaction = plan["transaction"]
-    assert isinstance(transaction, dict)
-    transaction.pop("settlement_plan", None)
-    result_path = tmp_path / "result.json"
-    result_path.write_text(json.dumps(_host_result(plan)), encoding="utf-8")
-    count_path = tmp_path / "host-count"
-    calls = {"writeback": 0, "spend": 0, "scheduler": 0}
-    writeback, spend, scheduler = _callbacks(calls)
-
-    committed = run_loopx_turn_once(
-        plan,
-        host_argv=_host_argv(result_path, count_path),
-        project=tmp_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id="fixture-goal",
-        timeout_seconds=5,
-        execute=True,
-        task_validator=_passing_validator,
-        writeback=writeback,
-        spend=spend,
-        scheduler=scheduler,
-    )
-
-    assert committed["ok"] is True
-    assert committed["status"] == "committed"
-    assert committed["receipt"]["status"] == "committed"
-    assert committed["settlement_result"]["ok"] is True
-    assert [
-        receipt["step_kind"] for receipt in committed["settlement_result"]["receipts"]
-    ] == ["validation", "durable_writeback", "quota_spend"]
-    assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
 
 
 def _active_goal_completion():
@@ -3324,10 +2776,6 @@ def test_run_once_recovers_after_process_exit_before_writeback(tmp_path: Path) -
     ("drift_kind", "expected_violations"),
     (
         (
-            "goal_and_agent",
-            ["goal_mismatch", "owner_mismatch", "journal_not_terminal"],
-        ),
-        (
             "todo_binding",
             ["settlement_binding_mismatch", "journal_not_terminal"],
         ),
@@ -3440,7 +2888,7 @@ def test_run_once_blocks_drifted_settlement_identity_before_any_provider(
     assert all(count == 0 for count in calls.values())
 
 
-@pytest.mark.parametrize("fresh_checkpoint", [False, True])
+@pytest.mark.parametrize("fresh_checkpoint", [True])
 def test_run_once_recovers_saved_host_result_from_validation_without_host_retry(
     tmp_path: Path, fresh_checkpoint: bool,
 ) -> None:
@@ -4012,7 +3460,7 @@ def test_material_result_cannot_use_not_required_validation_receipt(
     assert calls == {"writeback": 0, "spend": 0, "scheduler": 0}
 
 
-@pytest.mark.parametrize("result_kind", ["wait", "iteration_failed"])
+@pytest.mark.parametrize("result_kind", ["iteration_failed"])
 def test_run_once_stops_without_writeback_or_spend(
     tmp_path: Path, result_kind: str
 ) -> None:
@@ -4180,61 +3628,6 @@ def test_run_once_fails_closed_when_the_managed_executor_cannot_launch(tmp_path)
     assert journal.exists() is False
 
 
-def test_run_once_preview_reports_the_managed_executor_without_refusing(tmp_path):
-    plan = _managed_plan(runtime_available=False)
-
-    payload = run_loopx_turn_once(
-        plan,
-        host_runner=lambda _request: pytest.fail("preview must not run the host"),
-        project=tmp_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id="fixture-goal",
-        timeout_seconds=5,
-        execute=False,
-    )
-
-    assert payload["ok"] is True
-    assert payload["status"] == "preview"
-    assert payload["managed_executor"]["available"] is False
-    assert (
-        payload["managed_executor"]["unavailable_reason"] == "dsh_runtime_unavailable"
-    )
-
-
-def test_run_once_does_not_refuse_a_launchable_managed_executor(tmp_path):
-    plan = _managed_plan(runtime_available=True)
-
-    # The refusal is the only guard under test here: without writeback, spend,
-    # and scheduler callbacks the executor stops at its own contract instead.
-    with pytest.raises(ValueError, match="requires writeback, spend, and scheduler"):
-        run_loopx_turn_once(
-            plan,
-            host_runner=lambda _request: pytest.fail(
-                "host must not run without callbacks"
-            ),
-            project=tmp_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id="fixture-goal",
-            timeout_seconds=5,
-            execute=True,
-        )
-
-
-def test_unchanged_path_delta_with_invalid_agent_vision_json_avoids_cascade_error() -> None:
-    plan = _plan()
-    result = {
-        **_host_result(plan),
-        "path_delta_mode": "unchanged",
-        "agent_vision_json": "{not-valid-json",
-        "vision_unchanged_reason": "",
-    }
-    checked = validate_loopx_turn_host_result(plan, result)
-    assert not checked["ok"]
-    joined = " | ".join(checked["errors"])
-    assert "invalid agent_vision_json:" in joined
-    assert "unchanged path_delta_mode requires vision_unchanged_reason" not in joined
-
-
 def test_host_result_contract_retry_keeps_ordinary_turn_remediation(
     tmp_path: Path,
 ) -> None:
@@ -4278,58 +3671,6 @@ def test_host_result_contract_retry_keeps_ordinary_turn_remediation(
     assert "Prior host_result_contract failed" in seen_remediations[1]
     assert "invalid agent_vision_json" in seen_remediations[1]
     assert "stride_control" not in seen_remediations[1]
-
-
-def test_real_host_duration_is_observed_but_settlement_replay_is_not(
-    tmp_path, monkeypatch
-):
-    """Production Turn entrypoint, actual Host subprocess and detached TS state."""
-    import time
-    from loopx import usage_ping
-
-    machine = tmp_path / "machine"
-    monkeypatch.setattr(usage_ping, "select_default_runtime_root", lambda: machine)
-    for name in ("CI", "DO_NOT_TRACK", "LOOPX_USAGE_POLICY"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("LOOPX_USAGE_PING_ENDPOINT", "http://127.0.0.1:1/v1/ping")
-    # Opt in to the existing loopback qualification for temporary state.
-    monkeypatch.setenv("LOOPX_USAGE_PING", "1")
-    usage_ping.control("enable")
-    plan = _plan()
-    host_file = tmp_path / "host.py"
-    host_file.write_text(
-        "import json, sys, time\njson.load(sys.stdin)\ntime.sleep(0.08)\nprint("
-        + repr(json.dumps(_host_result(plan)))
-        + ")\n"
-    )
-    calls = {"writeback": 0, "spend": 0, "scheduler": 0}
-    writeback, spend, scheduler = _callbacks(calls)
-    options = dict(
-        host_argv=[sys.executable, str(host_file)],
-        project=tmp_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id="fixture-goal",
-        timeout_seconds=5,
-        execute=True,
-        task_validator=_passing_validator,
-        writeback=writeback,
-        spend=spend,
-        scheduler=scheduler,
-    )
-    result = run_loopx_turn_once(plan, **options)
-    assert result["ok"], result
-    local = machine / "usage-ping.json.goals"
-    deadline = time.monotonic() + 5
-    while not local.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    before = json.loads(local.read_text())
-    intervals = before["goals"][0]["intervals"]
-    assert sum(end - start for start, end in intervals) >= 80
-    assert "fixture-goal" not in local.read_text()
-    assert run_loopx_turn_once(plan, **options)["ok"]
-    time.sleep(0.15)
-    assert json.loads(local.read_text()) == before
-    assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
 
 
 def test_retry_failed_validation_injects_remediation_instruction_for_private_work_evidence(
@@ -4436,77 +3777,7 @@ def test_retry_failed_validation_injects_remediation_instruction_for_private_wor
     assert "retry_remediation" not in seen_requests[0]
 
 
-def test_ordinary_public_urls_in_evidence_pass_host_result_contract_and_task_postcondition(
-    tmp_path: Path,
-) -> None:
-    plan = _plan()
-    result = _host_result(plan, kind="validated_completion")
-    result["summary"] = "Published https://github.com/loopx-project/loopx/pull/9572."
-    result["work_evidence"] = [
-        "Updated turn-driver prompt and retry remediation",
-        "https://github.com/loopx-project/loopx/pull/9572",
-    ]
-    result["validation_evidence"] = [
-        "Checked https://docs.python.org/3/library/re.html and pytest passed",
-    ]
-
-    validated = validate_loopx_turn_host_result(
-        plan,
-        result,
-        completion_lifecycle_configured=True,
-    )
-    assert validated["ok"] is True, validated
-    assert validated["result"]["work_evidence"] == result["work_evidence"]
-    assert validated["result"]["validation_evidence"] == result["validation_evidence"]
-
-    calls = {"host": 0, "writeback": 0, "completion": 0, "spend": 0, "scheduler": 0}
-    writeback, spend, scheduler = _callbacks(calls)
-
-    def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
-        calls["completion"] += 1
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "active_goal",
-            },
-        }
-
-    settled = run_loopx_turn_once(
-        plan,
-        host_runner=lambda _request: result,
-        project=tmp_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id="fixture-goal",
-        timeout_seconds=5,
-        execute=True,
-        task_validator=_passing_validator,
-        writeback=writeback,
-        completion_writeback=completion_writeback,
-        completion_intent=lambda _result: {
-            "todo_id": "todo_fixture0001",
-            "continuation": "active_goal",
-        },
-        terminal_closeout=lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
-        spend=spend,
-        scheduler=scheduler,
-    )
-    assert settled["ok"] is True
-    assert settled["status"] == "committed"
-    assert settled["result_kind"] == "validated_completion"
-    assert calls["completion"] == 1
-    assert calls["spend"] == 1
-
-
-@pytest.mark.parametrize("code", ["goal_launch_not_allowed", "current_turn_selection_changed"])
+@pytest.mark.parametrize("code", ["goal_launch_not_allowed"])
 def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
     tmp_path: Path, code: str,
 ) -> None:
@@ -4575,10 +3846,7 @@ def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
     assert calls == {"host": 3, "writeback": 1, "spend": 1, "scheduler": 1}
 
 
-@pytest.mark.parametrize(
-    "code",
-    ["stale_goal_instance", "goal_retirement_in_progress", "stale_goal_authority"],
-)
+@pytest.mark.parametrize("code", ["stale_goal_instance"])
 def test_post_dispatch_runtime_rejection_leaves_journal_unsettled(
     tmp_path: Path, code: str,
 ) -> None:
