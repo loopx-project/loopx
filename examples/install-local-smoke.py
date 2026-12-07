@@ -10,7 +10,6 @@ import re
 import shlex
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -22,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from loopx import __version__  # noqa: E402
+from loopx.canary.runner import smoke_runtime_fixture  # noqa: E402
 from loopx.doctor import add_promotion_readiness_freshness, build_install_freshness  # noqa: E402
 from loopx.release_manifest import release_version_tag  # noqa: E402
 from loopx.release_manifest import build_release_manifest, load_release_manifest  # noqa: E402
@@ -206,8 +206,7 @@ def assert_release_snapshot_source_fallback(root: Path) -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="loopx-install-smoke-") as tmp:
-        root = Path(tmp)
+    with smoke_runtime_fixture() as root:
         home = root / "home"
         home.mkdir()
         bin_dir = home / ".local" / "bin"
@@ -260,6 +259,9 @@ def main() -> int:
             "CODEX_HOME": str(codex_home),
             "LOOPX_REGISTRY": str(home / ".loopx" / "registry.global.json"),
             "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
+            "TMPDIR": str(root),
+            "TEMP": str(root),
+            "TMP": str(root),
             "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
             "LOOPX_BIN_DIR": str(bin_dir),
             "LOOPX_SHELL_PROFILE": str(profile),

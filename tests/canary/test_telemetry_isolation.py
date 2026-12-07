@@ -251,16 +251,22 @@ def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outco
     examples.mkdir()
     script = examples / "revisions.py"
     script.write_text(
-        "import json,os,time\nfrom pathlib import Path\n"
+        "import json,os,tempfile,time\nfrom pathlib import Path\n"
+        "from loopx.canary.runner import smoke_runtime_fixture\n"
         "from loopx.control_plane import effect_runtime as r\n"
-        "infos=[]\n"
-        "for fingerprint in (r._runtime_fingerprint(), 'f'*64):\n"
-        " infos.append(r._start_runtime(fingerprint=fingerprint, info_path=r._runtime_info_path(fingerprint)))\n"
-        f"marker = Path({str(marker)!r})\n"
-        "staged = marker.with_suffix('.tmp')\n"
-        "staged.write_text(json.dumps({'root':os.environ['TMPDIR'],'infos':infos}), encoding='utf-8')\n"
-        "os.replace(staged, marker)\n"
-        + ("time.sleep(60)\n" if outcome == "timed_out" else "")
+        "fingerprint = r._runtime_fingerprint()\n"
+        "infos = [r._start_runtime(fingerprint=fingerprint, info_path=r._runtime_info_path(fingerprint))]\n"
+        "with smoke_runtime_fixture() as scope:\n"
+        " tempfile.tempdir = str(scope)\n"
+        " fingerprint = 'f'*64\n"
+        " locator = r._runtime_info_path(fingerprint)\n"
+        " assert locator.is_relative_to(scope)\n"
+        " infos.append(r._start_runtime(fingerprint=fingerprint, info_path=locator))\n"
+        f" marker = Path({str(marker)!r})\n"
+        " staged = marker.with_suffix('.tmp')\n"
+        " staged.write_text(json.dumps({'root':os.environ['TMPDIR'],'infos':infos}), encoding='utf-8')\n"
+        " os.replace(staged, marker)\n"
+        + (" time.sleep(60)\n" if outcome == "timed_out" else "")
         + f"raise SystemExit({3 if outcome == 'failed' else 0})\n",
         encoding="utf-8",
     )
@@ -356,6 +362,10 @@ def test_fixture_retirement_does_not_follow_runtime_namespace_links(tmp_path, mo
     namespace = root / "loopx-effect-runtime-local"
     namespace.mkdir()
     (namespace / locator.name).symlink_to(locator)
+    external_namespace = external / "loopx-effect-runtime-outside"
+    external_namespace.mkdir()
+    (external_namespace / locator.name).write_text("external nested runtime metadata")
+    (root / "loopx-smoke-runtime-linked").symlink_to(external, target_is_directory=True)
     monkeypatch.setattr(effect_runtime, "_read_info", lambda *a, **kw: pytest.fail("followed external locator"))
     runner._retire_fixture_runtimes(root)
     assert locator.read_text() == "external runtime metadata"
