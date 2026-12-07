@@ -7,7 +7,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -195,20 +195,84 @@ async function runAnchoredTypecheck(dashboardDir) {
   return 0;
 }
 
+export function resolveRepoRelativePath(repoRoot, relativePath) {
+  if (typeof relativePath !== "string" || relativePath.trim().length === 0) {
+    throw new Error("Expected a non-empty repository-relative path");
+  }
+  if (path.isAbsolute(relativePath)) {
+    throw new Error(`Repository-relative path must not be absolute: ${relativePath}`);
+  }
+  const resolvedRoot = path.resolve(repoRoot);
+  const target = path.resolve(resolvedRoot, relativePath);
+  const rel = path.relative(resolvedRoot, target);
+  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Path escapes LoopX repository root: ${relativePath}`);
+  }
+  return target;
+}
+
+function runAnchoredExecutable(dashboardDir, executable, rawArgs) {
+  const args = [...rawArgs];
+  let useRepoCwd = false;
+  while (args.length > 0 && args[0] === "--cwd-repo") {
+    useRepoCwd = true;
+    args.shift();
+  }
+  const scriptRel = args.shift();
+  if (!scriptRel) {
+    process.stderr.write(
+      "Usage: node repo-root-anchor.mjs <run-node|run-bash> [--cwd-repo] <repo-relative-script> [args...]\n",
+    );
+    return 2;
+  }
+  const repoRoot = findLoopxRepoRoot(dashboardDir);
+  const target = resolveRepoRelativePath(repoRoot, scriptRel);
+  if (!existsSync(target)) {
+    process.stderr.write(`Anchored script not found: ${target}\n`);
+    return 127;
+  }
+  const canonicalTarget = realpathSync(target);
+  const result = spawnSync(executable, [canonicalTarget, ...args], {
+    cwd: useRepoCwd ? repoRoot : dashboardDir,
+    env: { ...process.env, LOOPX_REPO_ROOT: repoRoot },
+    stdio: "inherit",
+  });
+  if (result.error) {
+    process.stderr.write(`Unable to run ${executable}: ${result.error.message}\n`);
+    return result.error.code === "ENOENT" ? 127 : 1;
+  }
+  if (result.signal) {
+    return 1;
+  }
+  return result.status ?? 1;
+}
+
 function runBuildChatLauncher(dashboardDir, extraArgs) {
   const repoRoot = findLoopxRepoRoot(dashboardDir);
   const launcher = path.join(repoRoot, "scripts", "chat_bundle_launcher.mjs");
-  const result = spawnSync(process.execPath, [launcher, ...extraArgs], {
+  if (!existsSync(launcher)) {
+    process.stderr.write(`Anchored script not found: ${launcher}\n`);
+    return 127;
+  }
+  const result = spawnSync(process.execPath, [realpathSync(launcher), ...extraArgs], {
     cwd: dashboardDir,
     env: { ...process.env, LOOPX_REPO_ROOT: repoRoot },
     stdio: "inherit",
   });
+  if (result.error) {
+    process.stderr.write(`Unable to run ${process.execPath}: ${result.error.message}\n`);
+    return result.error.code === "ENOENT" ? 127 : 1;
+  }
+  if (result.signal) {
+    return 1;
+  }
   return result.status ?? 1;
 }
 
 const isMain =
   process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  existsSync(process.argv[1]) &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
 
 if (isMain) {
   const dashboardDir = path.dirname(fileURLToPath(import.meta.url));
@@ -217,8 +281,32 @@ if (isMain) {
     process.exitCode = await runAnchoredTypecheck(dashboardDir);
   } else if (command === "build-chat") {
     process.exitCode = runBuildChatLauncher(dashboardDir, process.argv.slice(3));
+  } else if (command === "run-node") {
+    process.exitCode = runAnchoredExecutable(
+      dashboardDir,
+      process.execPath,
+      process.argv.slice(3),
+    );
+  } else if (command === "run-bash") {
+    process.exitCode = runAnchoredExecutable(
+      dashboardDir,
+      "bash",
+      process.argv.slice(3),
+    );
+  } else if (command === "resolve") {
+    const targetRel = process.argv[3];
+    if (!targetRel) {
+      process.stderr.write("Usage: node repo-root-anchor.mjs resolve <repo-relative-path>\n");
+      process.exitCode = 2;
+    } else {
+      const repoRoot = findLoopxRepoRoot(dashboardDir);
+      process.stdout.write(`${resolveRepoRelativePath(repoRoot, targetRel)}\n`);
+      process.exitCode = 0;
+    }
   } else {
-    process.stderr.write("Usage: node repo-root-anchor.mjs <typecheck|build-chat>\n");
+    process.stderr.write(
+      "Usage: node repo-root-anchor.mjs <typecheck|build-chat|run-node|run-bash|resolve>\n",
+    );
     process.exitCode = 2;
   }
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -663,3 +664,131 @@ def test_repo_root_anchor_resolves_shared_modules_across_dashboard_depths(tmp_pa
         check=True,
     )
     assert proc.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None or shutil.which("npm") is None or os.name == "nt",
+    reason="POSIX Node/npm required for anchored npm script smoke",
+)
+def test_repo_root_anchor_runs_npm_dev_and_css_scripts_across_layouts(tmp_path):
+    repo_source = Path(__file__).resolve().parents[2]
+    source_dashboard = repo_source / legacy_dashboard_relpath(repo_source)
+
+    # Decoy scripts one directory above checkout would be hit by naive ../../../scripts.
+    decoy_scripts = tmp_path / "scripts"
+    decoy_scripts.mkdir(parents=True)
+    for name in (
+        "dashboard-dev.sh",
+        "check-css-custom-properties.test.mjs",
+        "check-css-custom-properties.mjs",
+        "loopx-python.sh",
+    ):
+        (decoy_scripts / name).write_text("echo DECOY >&2; exit 99\n", encoding="utf-8")
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "LOOPX_REPO_ROOT"
+    }
+
+    for layout in ("apps/presentation/dashboard", "deprecated/dashboard"):
+        case_root = tmp_path / f"case_{layout.replace('/', '_')}" / "checkout"
+        (case_root / "loopx/control_plane").mkdir(parents=True)
+        (case_root / "pyproject.toml").write_text("[project]\nname='loopx'\n", encoding="utf-8")
+        scripts_dir = case_root / "scripts"
+        scripts_dir.mkdir(parents=True)
+        (case_root / "examples").mkdir(parents=True)
+
+        (scripts_dir / "dashboard-dev.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "echo \"DEV_SCRIPT:${BASH_SOURCE[0]}\"\n"
+            "echo \"DEV_REPO_ROOT:${LOOPX_REPO_ROOT}\"\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "check-css-custom-properties.test.mjs").write_text(
+            "console.log(`CSS_TEST:${import.meta.filename}`);\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "check-css-custom-properties.mjs").write_text(
+            "console.log(`CSS_CHECK:${import.meta.filename}:${process.argv.slice(2).join(',')}`);\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "loopx-python.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "echo \"DEMO_CWD:$(pwd)\"\n"
+            "echo \"DEMO_ARGS:$*\"\n",
+            encoding="utf-8",
+        )
+        (case_root / "examples/dashboard-demo-readiness-smoke.py").write_text(
+            "print('ok')\n",
+            encoding="utf-8",
+        )
+
+        dashboard_dir = case_root / layout
+        dashboard_dir.mkdir(parents=True)
+        shutil.copyfile(source_dashboard / "package.json", dashboard_dir / "package.json")
+        shutil.copyfile(
+            source_dashboard / "repo-root-anchor.mjs",
+            dashboard_dir / "repo-root-anchor.mjs",
+        )
+
+        expected_root = str(case_root.resolve())
+
+        dev_proc = subprocess.run(
+            ["npm", "run", "dev"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dev_proc.returncode == 0, dev_proc.stderr
+        assert f"DEV_SCRIPT:{(scripts_dir / 'dashboard-dev.sh').resolve()}" in dev_proc.stdout
+        assert f"DEV_REPO_ROOT:{expected_root}" in dev_proc.stdout
+
+        css_proc = subprocess.run(
+            ["npm", "run", "check:css-custom-properties"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert css_proc.returncode == 0, css_proc.stderr
+        assert f"CSS_TEST:{(scripts_dir / 'check-css-custom-properties.test.mjs').resolve()}" in css_proc.stdout
+        assert f"CSS_CHECK:{(scripts_dir / 'check-css-custom-properties.mjs').resolve()}:dashboard" in css_proc.stdout
+
+        demo_proc = subprocess.run(
+            ["npm", "run", "smoke:demo-readiness"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert demo_proc.returncode == 0, demo_proc.stderr
+        assert f"DEMO_CWD:{expected_root}" in demo_proc.stdout
+        assert "DEMO_ARGS:--exec examples/dashboard-demo-readiness-smoke.py" in demo_proc.stdout
+
+        # Negative cases: path traversal and missing target fail closed.
+        escape_proc = subprocess.run(
+            ["node", "repo-root-anchor.mjs", "run-bash", "../scripts/dashboard-dev.sh"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert escape_proc.returncode != 0
+        assert "escapes LoopX repository root" in escape_proc.stderr
+
+        missing_proc = subprocess.run(
+            ["node", "repo-root-anchor.mjs", "run-bash", "scripts/does-not-exist.sh"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert missing_proc.returncode == 127
+        assert "Anchored script not found" in missing_proc.stderr
