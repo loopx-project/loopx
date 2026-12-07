@@ -37,7 +37,7 @@
  * Exit codes: 0 = clean, 1 = undefined token references found.
  */
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
 import ts from "typescript";
@@ -316,4 +316,9 @@ function main() {
 // classifier's negative case directly. Running the script still scans.
 export { collectDefinitions };
 
-if (import.meta.filename === process.argv[1]) main();
+function isDirectEntrypoint() {
+  if (!process.argv[1] || !existsSync(process.argv[1])) return false;
+  return realpathSync(import.meta.filename) === realpathSync(process.argv[1]);
+}
+
+if (isDirectEntrypoint()) main();
