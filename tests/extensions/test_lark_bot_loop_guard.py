@@ -1525,14 +1525,6 @@ def test_prune_cursor_handles_inode_swap_iteration_error_normalization_and_concu
     now = datetime.now(UTC).timestamp()
     stale_epoch = now - 9 * 86400
     real_scandir = guard.os.scandir
-
-    # 1. Directory inode replacement closes stale scandir FD immediately and scans the live replacement bucket.
-    swap_root = tmp_path / "swap_state"
-    swap_bucket = swap_root / "00"
-    swap_bucket.mkdir(parents=True)
-    for index in range(64):
-        (swap_bucket / f"old_{index:03d}.json").write_text("{}", encoding="utf-8")
-
     opens = closes = 0
 
     class _TrackedScan:
@@ -1568,29 +1560,39 @@ def test_prune_cursor_handles_inode_swap_iteration_error_normalization_and_concu
             self._seen += 1
             return item
 
-    with monkeypatch.context() as mp:
-        mp.setattr(guard.os, "scandir", lambda target: _TrackedScan(target))
-        guard._prune_stale_state_files(
-            swap_root, current_path=swap_bucket / "live.json", now_epoch=now, budget=16, interval_seconds=0,
-        )
-        assert opens == 1 and closes == 0
+    # 1. Directory inode replacement closes stale scandir FD immediately and scans the live replacement bucket.
+    # Windows prevents renaming a directory with an active FindFirstFileW handle.
+    if os.name != "nt":
+        swap_root = tmp_path / "swap_state"
+        swap_bucket = swap_root / "00"
+        swap_bucket.mkdir(parents=True)
+        for index in range(64):
+            (swap_bucket / f"old_{index:03d}.json").write_text("{}", encoding="utf-8")
 
-        renamed_away = tmp_path / "00_renamed_away"
-        swap_bucket.rename(renamed_away)
-        swap_bucket.mkdir()
-        new_stale = []
-        for index in range(4):
-            path = swap_bucket / f"new_stale_{index}.json"
-            path.write_text("{}", encoding="utf-8")
-            os.utime(path, (stale_epoch, stale_epoch))
-            new_stale.append(path)
+        opens = closes = 0
+        with monkeypatch.context() as mp:
+            mp.setattr(guard.os, "scandir", lambda target: _TrackedScan(target))
+            guard._prune_stale_state_files(
+                swap_root, current_path=swap_bucket / "live.json", now_epoch=now, budget=16, interval_seconds=0,
+            )
+            assert opens == 1 and closes == 0
 
-        pruned = guard._prune_stale_state_files(
-            swap_root, current_path=swap_bucket / "live.json", now_epoch=now + 1, budget=16, interval_seconds=0,
-        )
-        assert pruned == 4
-        assert not any(path.exists() for path in new_stale)
-        assert opens == closes
+            renamed_away = tmp_path / "00_renamed_away"
+            swap_bucket.rename(renamed_away)
+            swap_bucket.mkdir()
+            new_stale = []
+            for index in range(4):
+                path = swap_bucket / f"new_stale_{index}.json"
+                path.write_text("{}", encoding="utf-8")
+                os.utime(path, (stale_epoch, stale_epoch))
+                new_stale.append(path)
+
+            pruned = guard._prune_stale_state_files(
+                swap_root, current_path=swap_bucket / "live.json", now_epoch=now + 1, budget=16, interval_seconds=0,
+            )
+            assert pruned == 4
+            assert not any(path.exists() for path in new_stale)
+            assert opens == closes
 
     # 2. Mid-iteration OSError closes the underlying scandir FD, evicts the cursor, and lets next sweep advance.
     err_root = tmp_path / "err_state"
@@ -1624,15 +1626,17 @@ def test_prune_cursor_handles_inode_swap_iteration_error_normalization_and_concu
     alias_b0.mkdir(parents=True)
     for index in range(40):
         (alias_b0 / f"a_{index:02d}.json").write_text("{}", encoding="utf-8")
-    rel_alias = Path(os.path.relpath(alias_root, os.getcwd()))
-    guard._prune_stale_state_files(
-        alias_root, current_path=alias_b0 / "live.json", now_epoch=now, budget=8, interval_seconds=0,
-    )
-    assert list(guard._prune_cursors) == [guard._prune_cursor_key(alias_root)]
-    guard._prune_stale_state_files(
-        rel_alias, current_path=rel_alias / "00" / "live.json", now_epoch=now + 1, budget=8, interval_seconds=0,
-    )
-    assert list(guard._prune_cursors) == [guard._prune_cursor_key(alias_root)]
+    with monkeypatch.context() as mp:
+        mp.chdir(tmp_path)
+        rel_alias = Path("alias_state")
+        guard._prune_stale_state_files(
+            alias_root, current_path=alias_b0 / "live.json", now_epoch=now, budget=8, interval_seconds=0,
+        )
+        assert list(guard._prune_cursors) == [guard._prune_cursor_key(alias_root)]
+        guard._prune_stale_state_files(
+            rel_alias, current_path=rel_alias / "00" / "live.json", now_epoch=now + 1, budget=8, interval_seconds=0,
+        )
+        assert list(guard._prune_cursors) == [guard._prune_cursor_key(alias_root)]
 
     # Generation fencing: explicit close during an active sweep closes the finished cursor instead of re-caching it.
     opens = closes = 0
