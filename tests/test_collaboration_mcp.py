@@ -574,6 +574,22 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
                 assert not reply.isError and json.loads(reply.content[0].text)["status"] == "deferred"
             assert await page(session) == first
 
+        boundary = result_id(first["items"][-1])
+        select_delivery = "SELECT delivery FROM results WHERE request_id=? AND result_key=?"
+        write_delivery = "UPDATE results SET delivery=? WHERE request_id=? AND result_key=?"
+        with closing(sqlite3.connect(database)) as db, db:
+            original_delivery, = db.execute(select_delivery, boundary).fetchone()
+            saved = json.loads(original_delivery)
+            assert saved["model_turn"]["read_token"] == first["items"][-1]["read_token"]
+            damaged_delivery = json.dumps({**saved, "result_key": "wrong-result-key"})
+            assert db.execute(write_delivery, (damaged_delivery, *boundary)).rowcount == 1
+
+        async with stdio_client(launch(first_turn)) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            partial = await page(session)
+            assert partial["items"] == first["items"][:-1]
+            assert partial["unavailable_count"] == 1 and partial["has_more"]
+            assert partial["next_cursor"] == cursor
             later_id, later_key = min(results.keys() - first_ids)
             disposition = {"request_id": later_id, "result_key": later_key, "disposition": "accepted"}
             assert (await session.call_tool("consume_peer_result", disposition)).isError
@@ -588,6 +604,10 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
 
             opening = inbox(turn_instance_id=first_turn)
             assert opening["peer_returns"]["next_cursor"] == cursor
+            assert opening["peer_returns"]["unavailable_count"] == 1
+            assert [result_id(row) for row in opening["peer_returns"]["items"]] == [
+                result_id(row) for row in partial["items"]
+            ]
             assert "--cursor" in opening["followthrough"]
             for options in ({}, {"turn_instance_id": later_turn}, {"turn_instance_id": first_turn, "operation_cursor": cursor}):
                 with pytest.raises(ValueError):
@@ -601,6 +621,10 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
             assert all("--read-token" in row["acknowledge_command"] for row in continuation["peer_returns"]["items"])
             tail = await page(session, cursor=cursor)
             assert await page(session, cursor=cursor) == tail
+            with closing(sqlite3.connect(database)) as db, db:
+                assert db.execute(select_delivery, boundary).fetchone() == (damaged_delivery,)
+                assert db.execute(write_delivery, (original_delivery, *boundary)).rowcount == 1
+            assert await page(session) == first
             assert not tail["has_more"]
             assert {result_id(row) for row in tail["items"]} == results.keys() - first_ids
             assert {result_id(row): row["text"] for row in first["items"] + tail["items"]} == results
