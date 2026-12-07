@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
 import errno
 import hashlib
 import inspect
@@ -24,7 +23,6 @@ import os
 from pathlib import Path
 import secrets
 import select
-import signal
 import socket
 import subprocess
 import sys
@@ -33,7 +31,7 @@ import threading
 import time
 from types import EllipsisType, TracebackType
 import uuid
-from typing import IO, TYPE_CHECKING, Protocol, TypedDict
+from typing import IO, TYPE_CHECKING
 import weakref
 
 from ..control_plane.runtime.node_probe import (
@@ -48,38 +46,40 @@ from ..control_plane.runtime.private_permissions import (
     require_private_path,
 )
 from ..file_lock import exclusive_cross_runtime_file_lock
+from .oar_containment import (
+    _DaemonPopenOptions as _DaemonPopenOptions,
+    _OarDaemonContainment as _OarDaemonContainment,
+    _WindowsJobHandle as _WindowsJobHandle,
+)
+from .oar_status import (
+    OAR_ENDED_SESSION_STATUS_CODES as OAR_ENDED_SESSION_STATUS_CODES,
+    OAR_EXECUTION_ENGINE_ENV as OAR_EXECUTION_ENGINE_ENV,
+    OAR_HOST_INFO_SCHEMA as OAR_HOST_INFO_SCHEMA,
+    OAR_LEGACY_ENGINE_REMOVED_CODE as OAR_LEGACY_ENGINE_REMOVED_CODE,
+    OAR_PROMPT_SOCKET_GRACE_SECONDS as OAR_PROMPT_SOCKET_GRACE_SECONDS,
+    OAR_TERMINAL_SESSION_REJECTIONS as OAR_TERMINAL_SESSION_REJECTIONS,
+    OarHostEndpoint as OarHostEndpoint,
+    OarHostError as OarHostError,
+    StreamEventCallback as StreamEventCallback,
+    _bound_live_status as _bound_live_status,
+    ensure_oar_execution_engine as ensure_oar_execution_engine,
+    is_oar_root_event as is_oar_root_event,
+    is_oar_session_ended_telemetry as is_oar_session_ended_telemetry,
+    legacy_execution_engine_env_error as legacy_execution_engine_env_error,
+    oar_execution_engine_selected as oar_execution_engine_selected,
+    oar_session_is_live as oar_session_is_live,
+    public_oar_status as public_oar_status,
+    public_oar_status_or_none as public_oar_status_or_none,
+    read_public_oar_status as read_public_oar_status,
+)
 
 if TYPE_CHECKING:
     from .oar_deadline import OarTurnDeadline
 
 _LOGGER = logging.getLogger(__name__)
 
-OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0"
-OAR_TERMINAL_SESSION_REJECTIONS = frozenset({
-    "runtime_exited",
-    "session_released",
-    "session_not_found",
-    "oar_session_not_found",
-    "oar_session_unavailable",
-    "oar_session_archived",
-    "transport_lost",
-    "disposed",
-    "exited",
-})
-OAR_ENDED_SESSION_STATUS_CODES = frozenset({
-    "oar_session_not_found",
-    "session_not_found",
-    "session_released",
-    "oar_session_archived",
-    "runtime_exited",
-    "disposed",
-    "exited",
-})
-OAR_EXECUTION_ENGINE_ENV = "LOOPX_EXECUTION_ENGINE"
-OAR_LEGACY_ENGINE_REMOVED_CODE = "oar_legacy_engine_removed"
 DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 STARTUP_WAIT_SECONDS = 15.0
-OAR_PROMPT_SOCKET_GRACE_SECONDS = 15.0
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_STARTUP_STDERR_BYTES = 8 * 1024
 _PRIVATE_HOST_ENV_KEYS = frozenset({
@@ -96,25 +96,6 @@ _PRIVATE_HOST_ENV_PREFIXES = (
     "LOOCHAT_OAR_CORE_",
     "LOOPX_OAR_QUOTA_BRIDGE_",
 )
-
-StreamEventCallback = Callable[[dict[str, object]], None]
-
-
-class OarHostError(RuntimeError):
-    """Typed error returned by the LoopX OAR Session Host."""
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        failure_kind: str | None = None,
-        recovery_kind: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.failure_kind = failure_kind
-        self.recovery_kind = recovery_kind
 
 
 def _rpc_timeout(limit: float, deadline: float | None) -> float:
@@ -135,156 +116,6 @@ def _rpc_lock(lock: threading.Lock, deadline: float | None) -> Iterator[None]:
         yield
     finally:
         lock.release()
-
-
-@dataclass(frozen=True)
-class OarHostEndpoint:
-    host: str
-    port: int
-    auth_nonce: str
-    pid: int
-    fingerprint: str
-    info_path: Path
-
-
-def is_oar_root_event(event: Mapping[str, object], native_session_id: str | None) -> bool:
-    """Match the root event lane used by OAR's promptAndWait result."""
-    return (
-        bool(native_session_id)
-        and event.get("sessionId") == native_session_id
-        and event.get("agentPath") == []
-    )
-
-
-def _bound_live_status(telemetry: dict[str, object], key: str) -> dict[str, object] | None:
-    status = telemetry.get("status")
-    if (telemetry.get("session_key") == key and isinstance(status, dict)
-            and status.get("kind") in ("idle", "running") and status.get("released") is not True
-            and telemetry.get("exited") is not True):
-        return status
-    return None
-
-
-def oar_session_is_live(client: OarSessionClient, session_key: str) -> bool:
-    """Check a bound Chat handle without starting another daemon."""
-    try:
-        telemetry = client.session_telemetry(session_key, status_only=True, timeout=5.0)
-    except (OarHostError, OSError):
-        return False
-    return _bound_live_status(telemetry, session_key) is not None
-
-
-def public_oar_status(telemetry: dict[str, object], key: str) -> dict[str, object]:
-    """Return only user-facing status for the currently bound OAR stream."""
-    status = _bound_live_status(telemetry, key)
-    if status is None:
-        raise ValueError("OAR session status unavailable")
-    # Native status can include tool arguments, identifiers and failure text.
-    # Publish only typed display values from the current session's projection.
-    result: dict[str, object] = {"kind": status["kind"]}
-    for field in ("model", "effort"):
-        value = telemetry.get(field)
-        if isinstance(value, str) and 0 < len(value) <= 160 and value.strip() and value.isprintable():
-            result[field] = value
-    phase = status.get("phase")
-    if status["kind"] == "running":
-        if phase in ("waiting_model", "thinking", "responding", "compacting"):
-            result["phase"] = phase
-        elif isinstance(phase, dict) and isinstance(phase.get("tool"), str):
-            result["phase"] = "tool"
-    outcome = status.get("lastTurnOutcome")
-    if status["kind"] == "idle" and isinstance(outcome, dict) and outcome.get("kind") in ("completed", "aborted", "failed"):
-        result["last_outcome"] = outcome["kind"]
-    context = telemetry.get("context_usage")
-    percent = context.get("percent") if isinstance(context, dict) else None
-    if isinstance(percent, (int, float)) and not isinstance(percent, bool) and 0 <= percent <= 100:
-        result["context_percent"] = percent
-    persistence = telemetry.get("persistence")
-    if isinstance(persistence, dict) and persistence.get("degraded") is True:
-        result["persistence_degraded"] = True
-        failed_count = persistence.get("failed_record_count")
-        if type(failed_count) is int and failed_count > 0:
-            result["failed_record_count"] = failed_count
-    return result
-
-
-def is_oar_session_ended_telemetry(telemetry: Mapping[str, object], key: str) -> bool:
-    """Return True when telemetry positively reports a bound session as closed/released/exited."""
-    if telemetry.get("session_key") != key:
-        return False
-    if telemetry.get("exited") is True:
-        return True
-    status = telemetry.get("status")
-    if isinstance(status, str):
-        return status in ("closed", "released", "exited")
-    if isinstance(status, Mapping):
-        return (
-            status.get("released") is True
-            or status.get("kind") in ("closed", "released", "exited")
-        )
-    return False
-
-
-def public_oar_status_or_none(
-    telemetry: dict[str, object], key: str,
-) -> dict[str, object] | None:
-    """Project live user-facing status, returning None when the bound session ended cleanly."""
-    if is_oar_session_ended_telemetry(telemetry, key):
-        return None
-    return public_oar_status(telemetry, key)
-
-
-def read_public_oar_status(
-    client: OarSessionClient,
-    session_key: str,
-    *,
-    timeout: float = 5.0,
-) -> dict[str, object] | None:
-    """Read live user-facing status for one bound OAR session, or None when released/exited."""
-    try:
-        telemetry = client.session_telemetry(session_key, status_only=True, timeout=timeout)
-    except OarHostError as exc:
-        if exc.code in OAR_ENDED_SESSION_STATUS_CODES:
-            return None
-        raise
-    return public_oar_status_or_none(telemetry, session_key)
-
-
-def legacy_execution_engine_env_error(
-    environ: Mapping[str, str] | None = None,
-) -> str | None:
-    """Return a clear migration error if ``LOOPX_EXECUTION_ENGINE`` selects a retired/unsupported engine."""
-    env = os.environ if environ is None else environ
-    raw_value = env.get(OAR_EXECUTION_ENGINE_ENV)
-    raw = raw_value.strip() if isinstance(raw_value, str) else ("" if raw_value is None else str(raw_value).strip())
-    if not raw or raw.lower() == "oar":
-        return None
-    if raw.lower() == "legacy":
-        return (
-            f"{OAR_EXECUTION_ENGINE_ENV}=legacy has been removed; LoopX runs single-track on OAR. "
-            f"Unset {OAR_EXECUTION_ENGINE_ENV} or set it to 'oar'."
-        )
-    return (
-        f"Unsupported {OAR_EXECUTION_ENGINE_ENV}={raw!r}; LoopX runs single-track on OAR. "
-        f"Unset {OAR_EXECUTION_ENGINE_ENV} or set it to 'oar'."
-    )
-
-
-def ensure_oar_execution_engine(environ: Mapping[str, str] | None = None) -> None:
-    """Fail fast when a caller explicitly requests the retired legacy execution engine."""
-    message = legacy_execution_engine_env_error(environ)
-    if message is not None:
-        raise OarHostError(
-            OAR_LEGACY_ENGINE_REMOVED_CODE,
-            message,
-            failure_kind="contract_rejected",
-        )
-
-
-def oar_execution_engine_selected(environ: Mapping[str, str] | None = None) -> bool:
-    """Validate ``LOOPX_EXECUTION_ENGINE`` and return True (OAR is the sole execution engine)."""
-    ensure_oar_execution_engine(environ)
-    return True
 
 
 def _repo_root() -> Path:
@@ -588,172 +419,6 @@ def _decode_result(decoded: object) -> dict[str, object]:
     if not isinstance(result, dict):
         raise OarHostError("invalid_response", "OAR Session Host returned non-object result")
     return result
-
-
-class _WindowsJobHandle(Protocol):
-    name: str
-
-    def assign(self, process: subprocess.Popen[bytes]) -> None: ...
-
-    def transfer_lifetime_to(self, process: subprocess.Popen[bytes]) -> None: ...
-
-    def __exit__(self, *exc: object) -> None: ...
-
-
-class _DaemonPopenOptions(TypedDict, total=False):
-    start_new_session: bool
-    creationflags: int
-
-
-class _OarDaemonContainment:
-    """Cross-platform process-tree containment for the spawned OarSessionHost daemon.
-
-    - On Windows (``nt``): assigns the Node daemon process to a non-inherited,
-      non-breakaway ``WindowsHostJob`` (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``)
-      immediately after spawn. The daemon keeps the Job alive across client exits;
-      the kernel disposes its remaining children when the daemon exits.
-    - On POSIX: starts the daemon in its own process group (``start_new_session``)
-      and retains the ``Popen`` handle so exited children are reaped without PID
-      reuse hazards and failed/timed-out shutdown falls back to ``SIGTERM`` ->
-      ``SIGKILL`` on the verified live process group.
-    """
-
-    def __init__(
-        self,
-        *,
-        platform_name: str | None = None,
-        windows_job_factory: Callable[[], _WindowsJobHandle] | None = None,
-    ) -> None:
-        self._platform_name = os.name if platform_name is None else platform_name
-        self._windows_job_factory = windows_job_factory
-        self._lock = threading.Lock()
-        self._daemon: subprocess.Popen[bytes] | None = None
-        self._retired_daemons: list[subprocess.Popen[bytes]] = []
-
-    @property
-    def mode(self) -> str:
-        return "windows_job_object" if self._platform_name == "nt" else "posix_process_group"
-
-    def popen_kwargs(self) -> _DaemonPopenOptions:
-        if self._platform_name == "nt":
-            create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
-            create_new_group = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
-            return {"creationflags": create_no_window | create_new_group}
-        return {"start_new_session": True}
-
-    def _create_windows_job(self) -> _WindowsJobHandle:
-        if self._windows_job_factory is not None:
-            return self._windows_job_factory()
-        from ..control_plane.turn_driver.windows_host_job import WindowsHostJob
-
-        return WindowsHostJob()  # type: ignore[no-untyped-call]
-
-    def _reap_retired_locked(self) -> None:
-        still_running: list[subprocess.Popen[bytes]] = []
-        for proc in self._retired_daemons:
-            try:
-                if proc.poll() is None:
-                    still_running.append(proc)
-            except OSError:
-                pass
-        self._retired_daemons = still_running[-16:]
-
-    def reap_exited(self) -> None:
-        """Reap any directly spawned daemon child that has already exited."""
-        with self._lock:
-            self._reap_retired_locked()
-            if self._daemon is not None:
-                try:
-                    if self._daemon.poll() is not None:
-                        self._daemon = None
-                except OSError:
-                    self._daemon = None
-
-    def attach(self, proc: subprocess.Popen[bytes]) -> None:
-        with self._lock:
-            self._release_locked(terminate=False)
-            if self._platform_name == "nt":
-                job = self._create_windows_job()
-                try:
-                    job.assign(proc)
-                    job.transfer_lifetime_to(proc)
-                except BaseException:
-                    try:
-                        job.__exit__(None, None, None)
-                    except Exception:
-                        pass
-                    raise
-            self._daemon = proc
-
-    def terminate_and_close(self, *, graceful: bool = False) -> None:
-        with self._lock:
-            self._release_locked(terminate=True, graceful=graceful)
-
-    @staticmethod
-    def _signal_posix_process_group(proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
-        # Only signal while the parent still holds an unreaped Popen handle so
-        # the OS cannot have recycled proc.pid into an unrelated process group.
-        if proc.poll() is not None:
-            return
-        try:
-            pgid = os.getpgid(proc.pid)
-        except (OSError, ProcessLookupError):
-            return
-        try:
-            if pgid == proc.pid:
-                os.killpg(pgid, sig)
-            elif sig == signal.SIGKILL:
-                proc.kill()
-            else:
-                proc.terminate()
-        except (OSError, ProcessLookupError):
-            pass
-
-    @classmethod
-    def _terminate_posix_daemon(cls, daemon: subprocess.Popen[bytes], *, graceful: bool) -> None:
-        if daemon.poll() is not None:
-            return
-        if graceful:
-            try:
-                daemon.wait(timeout=5)
-                return
-            except subprocess.TimeoutExpired:
-                pass
-        cls._signal_posix_process_group(daemon, signal.SIGTERM)
-        try:
-            daemon.wait(timeout=5)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        cls._signal_posix_process_group(daemon, signal.SIGKILL)
-        with suppress(OSError, subprocess.TimeoutExpired):
-            daemon.wait(timeout=5)
-
-    def _release_locked(self, *, terminate: bool, graceful: bool = False) -> None:
-        self._reap_retired_locked()
-        daemon = self._daemon
-        self._daemon = None
-        if daemon is None:
-            return
-        if not terminate:
-            try:
-                if daemon.poll() is None:
-                    self._retired_daemons.append(daemon)
-            except OSError:
-                pass
-            return
-        if self._platform_name == "nt":
-            if daemon.poll() is None:
-                if graceful:
-                    try:
-                        daemon.wait(timeout=5)
-                        return
-                    except subprocess.TimeoutExpired:
-                        pass
-                daemon.kill()
-                daemon.wait(timeout=5)
-            return
-        self._terminate_posix_daemon(daemon, graceful=graceful)
 
 
 class _TransportState:
