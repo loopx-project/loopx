@@ -378,7 +378,7 @@ def _index_receiver_history(owner: Path, database: Path) -> None:
         with peer_mailbox._connection(database) as db:
             rows = db.execute("""
                 SELECT request_id, sender_scope, operation, receiver_scope,
-                       COALESCE(receiver_override, body), receiver_decision IS NOT NULL FROM requests
+                       COALESCE(receiver_override, body), receiver_decision FROM requests
                 WHERE request_id>? AND EXISTS (SELECT 1 FROM results
                     WHERE results.request_id=requests.request_id AND result_key='conclusion')
                 ORDER BY request_id LIMIT 128
@@ -398,9 +398,17 @@ def _index_receiver_history(owner: Path, database: Path) -> None:
                 continue
             if entry.parent.name != receiver or result_paths(owner / "replies" / rid, include_peer=False):
                 continue
-            decision, error = _receipt(runtime, "decisions", row, include_peer=bool(archived_decision))
-            if decision and not error:
-                candidates.append((row, decision))
+            if archived_decision is None:
+                decision, error = _receipt(runtime, "decisions", row, include_peer=False)
+                if not decision or error:
+                    continue
+            else:
+                try:
+                    decision = peer_mailbox._decode(archived_decision)
+                    _validate_receipt(decision, "decisions", row)
+                except (TypeError, ValueError):
+                    continue
+            candidates.append((row, decision))
         if candidates:
             states = _pending_receipt_states(runtime, [row for row, _ in candidates])
             peer_mailbox.index_verified_receiver_history(owner, [

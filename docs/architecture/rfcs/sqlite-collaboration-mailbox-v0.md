@@ -195,7 +195,11 @@ SQLite cold copy and File export verify the request, result, Goal and any record
 
 The cold File import writes requests, results and terminal receipts in one FULL-synchronous transaction with foreign keys enabled on the private staging database. Each record is read back before commit. The staged directory is published after index rebuilding, route checks and database validation.
 
-For an existing SQLite snapshot, validation of retained receiver entries reuses one connection on the staged copy. The backfill loads decision presence with each bounded request batch. It keeps the archived SQLite decision authoritative when present and reads legacy decision files for the remaining rows.
+For an existing SQLite snapshot, validation of retained receiver entries reuses one connection on the staged copy. Each bounded request batch reads and validates the archived SQLite decisions with the requests. The backfill opens legacy decision files only for requests without an archived decision.
+
+Four alternating cold copies of a local snapshot with 20,000 archived decisions and 100 pending requests produced identical request, result and receipt rows. Reading the decisions in the request batch reduced Python SQLite connections during index rebuild from 20,315 to 315 per copy. End-to-end offline copy time ranged from 16.7–19.9 seconds before the change and 12.6–14.8 seconds after it. This experiment used a memory-backed volume.
+
+On the separate 100,000-completed and 100-pending snapshot, four alternating cold copies took 66.3 and 71.4 seconds with one archived-decision lookup per request, and 48.7 and 48.9 seconds after batching. Python SQLite connections during index rebuild fell from 101,565 to 1,565 per copy. Each output matched all request, result and receipt rows, the source digest stayed unchanged, and integrity and foreign-key checks passed. This measurement covers local offline recovery on a memory-backed volume.
 
 On one local SSD, four interleaved trials converted the same 2,140 requests and 2,040 results. Reusing one staging transaction reduced median import time from 36.23 to 21.58 seconds. File copying took 17.68–33.01 seconds across those trials and a follow-up using the final implementation. In that follow-up, the import phase took 17.32 seconds. Canonical SQLite rows and retained File records matched across every run.
 
