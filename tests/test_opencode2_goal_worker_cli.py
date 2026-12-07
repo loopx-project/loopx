@@ -16,7 +16,6 @@ from loopx.cli_commands.opencode2_goal_worker import (
     handle_opencode2_goal_worker_command,
 )
 from loopx.control_plane.runtime.node_probe import (
-    OAR_MIN_NODE,
     NodeProbe,
     NodeProbeOutcome,
 )
@@ -143,6 +142,20 @@ def test_worker_reported_failure_keeps_ok_false(monkeypatch) -> None:
     assert payload["error"] == "boom"
 
 
+def test_api_worker_respects_invalid_explicit_node(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(tmp_path / "missing-node"))
+    monkeypatch.setattr(
+        "loopx.cli_commands.opencode2_goal_worker.subprocess.Popen",
+        lambda *_a, **_kw: pytest.fail("the worker must not launch PATH node"),
+    )
+    captured = []
+    code = handle_opencode2_goal_worker_command(
+        _worker_args(), lambda payload, _fmt, _renderer: captured.append(payload),
+    )
+    assert code == 1
+    assert captured[0]["error_kind"] == "node_unavailable"
+
+
 def test_missing_node_is_reported_as_node_unavailable(monkeypatch) -> None:
     def raise_not_found(*args, **kwargs):
         raise FileNotFoundError("node")
@@ -189,7 +202,7 @@ def test_worker_stderr_tail_uses_bounded_in_memory_deque_without_temp_files(
     assert "worker-line-000" not in tail
 
 
-def test_oar_engine_uses_probe_oar_node_typescript_flags_and_no_console_creationflags(
+def test_oar_engine_uses_probe_node_typescript_flags_and_no_console_creationflags(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     launched: list[tuple[list[str], dict[str, object]]] = []
@@ -208,12 +221,11 @@ def test_oar_engine_uses_probe_oar_node_typescript_flags_and_no_console_creation
 
     monkeypatch.setattr(
         worker_mod,
-        "probe_oar_node",
+        "probe_node",
         lambda: NodeProbe(
             NodeProbeOutcome.READY,
             "/custom/node24/bin/node",
             "24.21.0",
-            min_version=OAR_MIN_NODE,
         ),
     )
     monkeypatch.setattr(
@@ -243,17 +255,16 @@ def test_oar_engine_uses_probe_oar_node_typescript_flags_and_no_console_creation
     assert kwargs["creationflags"] == 0x08000000
 
 
-def test_oar_engine_rejects_node_below_oar_min_node_before_spawn(
+def test_oar_engine_rejects_node_below_minimum_version_before_spawn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         worker_mod,
-        "probe_oar_node",
+        "probe_node",
         lambda: NodeProbe(
             NodeProbeOutcome.UNSUPPORTED,
             "/custom/node22/bin/node",
             "22.22.3",
-            min_version=OAR_MIN_NODE,
         ),
     )
     monkeypatch.setattr(

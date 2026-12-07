@@ -61,6 +61,7 @@ export function placeImages(places: ImagePlace[]) {
     visit(tree);
     if (left.size) (tree.children ??= []).push(strip([...left].map((p) => p.path)));
     removeMentions(tree, places.map((p) => p.path));
+    coalesceImageStrips(tree);
   };
 }
 
@@ -156,6 +157,89 @@ function removeMentions(tree: Node, paths: string[]): void {
     return kept.length === 0 || kept.every(saysNothing);
   };
   prune(tree);
+}
+
+function readStripNodePaths(node: Node): string[] {
+  const raw = (node.data?.hProperties as { dataPaths?: unknown } | undefined)?.dataPaths;
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function isPureImageListItem(node: Node): boolean {
+  if (node.type !== 'listItem') return false;
+  const kids = node.children ?? [];
+  return kids.length > 0 && kids.every(isStrip);
+}
+
+/**
+ * Coalesces consecutive standalone image strips (such as bullet lists of screenshots
+ * `- a.png\n- b.png\n- c.png` or blank-line-separated image paths) into a single
+ * horizontal strip so multi-image replies never expand into tall vertical stacks.
+ */
+function coalesceImageStrips(node: Node): void {
+  const children = node.children;
+  if (!children?.length) return;
+  for (const child of children) coalesceImageStrips(child);
+
+  // First: inside lists, merge runs of 2+ pure-image listItems. If the entire list consisted
+  // of 2+ pure-image items, the parent replaces the list with a single merged strip.
+  if (node.type === 'list') {
+    const merged: Node[] = [];
+    let i = 0;
+    while (i < children.length) {
+      if (isPureImageListItem(children[i]!)) {
+        let j = i;
+        const paths: string[] = [];
+        while (j < children.length && isPureImageListItem(children[j]!)) {
+          for (const st of children[j]!.children ?? []) {
+            for (const p of readStripNodePaths(st)) {
+              if (!paths.includes(p)) paths.push(p);
+            }
+          }
+          j++;
+        }
+        if (j - i >= 2) {
+          merged.push({ type: 'listItem', children: [strip(paths)] });
+          i = j;
+          continue;
+        }
+      }
+      merged.push(children[i]!);
+      i++;
+    }
+    node.children = merged;
+    if (merged.length === 1 && children.length >= 2 && isPureImageListItem(merged[0]!)) {
+      // Tag so parent unwraps the pure-image multi-item list into a bare strip (no stray bullet dot).
+      (node.data ??= {}).unwrapSingleStrip = merged[0]!.children![0]!;
+    }
+    return;
+  }
+
+  // Unwrap any tagged pure-image multi-item list and merge adjacent imageStrip siblings.
+  const unwrapped: Node[] = [];
+  for (const child of children) {
+    const replacement = child.data?.unwrapSingleStrip as Node | undefined;
+    unwrapped.push(replacement ?? child);
+  }
+  const merged: Node[] = [];
+  for (const child of unwrapped) {
+    const prev = merged.at(-1);
+    if (prev && isStrip(prev) && isStrip(child)) {
+      const combined = [...readStripNodePaths(prev)];
+      for (const p of readStripNodePaths(child)) {
+        if (!combined.includes(p)) combined.push(p);
+      }
+      merged[merged.length - 1] = strip(combined);
+    } else {
+      merged.push(child);
+    }
+  }
+  node.children = merged;
 }
 
 /** The paths a strip carries, read back from the element Markdown drew. */

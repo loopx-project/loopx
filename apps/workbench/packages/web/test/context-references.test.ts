@@ -27,18 +27,22 @@ test('references coexist with numbered comments, preserve quoted paths and round
 });
 
 test('ordinary messages and malformed blocks are not silently removed', () => {
-  for (const text of ['hello', '<loochat-references>\nnot json\n</loochat-references>']) assert.deepEqual(splitReferences(text), { references: [], body: text });
+  for (const text of ['hello', '<loopx-context kind="references">\nnot json\n</loopx-context>', '<loochat-references>\nnot json\n</loochat-references>']) assert.deepEqual(splitReferences(text), { references: [], body: text });
 });
 
 test('combined queued messages recover every reference without exposing wire data', () => {
   const other = { ...reference, id: 'other', title: 'other folder' };
   const text = withReferences([reference], 'First question.') + '\n\n' + withReferences([other], 'Second question.');
+  assert.match(text, /^<loopx-context kind="references">\n/);
   const split = splitReferences(text);
   assert.deepEqual(split.references, [reference, other]);
   assert.match(split.body, /First question\./);
   assert.match(split.body, /Second question\./);
-  assert.ok(!split.body.includes('loochat-references'));
-  assert.ok(!referencePreview(text).includes('loochat-references'));
+  assert.ok(!split.body.includes('loopx-context'));
+  assert.ok(!referencePreview(text).includes('loopx-context'));
+  const legacyText = `<loochat-references>\n${JSON.stringify([reference])}\n</loochat-references>\n\nLegacy ask.`;
+  assert.deepEqual(splitReferences(legacyText), { references: [reference], body: 'Legacy ask.' });
+  assert.equal(referencePreview(legacyText), `${reference.title}\nLegacy ask.`);
 });
 
 test('message context snapshots stay separate from notes when a draft is reloaded', () => {

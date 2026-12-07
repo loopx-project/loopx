@@ -115,7 +115,7 @@ test('GoalReports viewing stays strictly passive, falls back to Markdown on 503,
     assert.equal(renderer!.root.findByProps({ 'data-report-viewed': 'true' }).children[0], t('loopx.reports.status.viewed'));
     assert.equal(requests.filter(r => r.method !== 'GET').length, 0, 'opening report must never mutate Core');
 
-    // 2. Reject requires non-empty feedback, previews edit with [打回修改], confirms, and reloads open + note.
+    // 2. Reject requires non-empty feedback, then runs preview + apply in one click and reloads open + note.
     const rejectBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.action.reject')))[0];
     await act(async () => { rejectBtn.props.onClick(); });
     assert.match(JSON.stringify(renderer!.root.findByProps({ role: 'alert' }).children), new RegExp(t('loopx.reports.feedbackRequired')));
@@ -126,19 +126,14 @@ test('GoalReports viewing stays strictly passive, falls back to Markdown on 503,
     const previewRejectReq = requests.find(r => r.url.endsWith('/actions/preview'));
     assert.equal((previewRejectReq?.body?.normalized_parameters as Record<string, unknown>).note, '[打回修改] 请补充回滚方案');
     assert.equal((previewRejectReq?.body?.normalized_parameters as Record<string, unknown>).operation, 'edit');
-
-    const confirmRejectBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.confirmRejectBtn')))[0];
-    await act(async () => { confirmRejectBtn.props.onClick(); await flush(); });
     assert.equal(changedCount, 1);
     assert.equal(renderer!.root.findByProps({ 'data-report-status': 'open' }).children[0], t('loopx.reports.status.pending'));
     assert.ok(renderer!.root.findByProps({ 'data-report-note': 'true' }));
     assert.match(JSON.stringify(renderer!.toJSON()), /请补充回滚方案/);
 
-    // 3. Accept previews complete, confirms, and readback reflects status === 'done'.
+    // 3. Accept runs preview + apply in one click, and readback reflects status === 'done'.
     const acceptBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.action.accept')))[0];
     await act(async () => { acceptBtn.props.onClick(); await flush(); });
-    const confirmAcceptBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.confirmAcceptBtn')))[0];
-    await act(async () => { confirmAcceptBtn.props.onClick(); await flush(); });
     assert.equal(changedCount, 2);
     assert.equal(renderer!.root.findByProps({ 'data-report-status': 'done' }).children[0], t('loopx.reports.status.accepted'));
     assert.equal(renderer!.root.findAllByProps({ 'data-report-actions': 'true' }).length, 0);

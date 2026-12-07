@@ -9,7 +9,7 @@
  * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -184,6 +184,7 @@ interface ManagedSessionEntry {
   readonly mcpAttached: boolean;
   readonly unsubscribe: () => void;
   readonly records: RawEvent[];
+  recordHead: number;
   readonly maxBufferedRecords: number;
   view: SessionView;
   tasks: TaskState;
@@ -199,6 +200,16 @@ interface ManagedSessionEntry {
   activeTurnPersistence: { count: number; seqs: number[] } | null;
 }
 
+// --- Upstream-pending OAR compatibility shims (quarantined for removal) ---
+
+/**
+ * Upstream-pending shim: per-request `maxTokens` Cordis patch overlay for DSH.
+ *
+ * Removal trigger: delete `DshMaxTokensOverlay`, `prepareDshMaxTokensOverlay`,
+ * `verifyDshMaxTokensOverlayApplied`, and `dshRequestBudgetError` once
+ * `@botiverse/oar` publishes native per-session `maxTokens` support on `dshRuntime`
+ * (tracked in `botiverse/oar#1341`).
+ */
 interface DshMaxTokensOverlay {
   readonly wrapperCommand: string;
   readonly appliedPath: string;
@@ -258,8 +269,6 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
     );
     const wrapperPath = path.join(dir, process.platform === "win32" ? "dsh-wrapper.cmd" : "dsh-wrapper");
     if (process.platform === "win32") {
-      const cmdEscapedReal = command.replaceAll('"', '""');
-      const cmdEscapedPatch = patchPath.replaceAll('"', '""');
       const helperPath = path.join(dir, "dsh-wrapper.mjs");
       writeFileSync(
         helperPath,
@@ -275,8 +284,6 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
         ].join("\n"),
         { mode: 0o600 },
       );
-      void cmdEscapedReal;
-      void cmdEscapedPatch;
       writeFileSync(
         wrapperPath,
         `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
@@ -301,6 +308,21 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
   } catch (error) {
     cleanup();
     throw error;
+  }
+}
+
+function verifyDshMaxTokensOverlayApplied(
+  overlay: DshMaxTokensOverlay,
+  expectedMaxTokens: number,
+): void {
+  const applied =
+    existsSync(overlay.appliedPath) &&
+    readFileSync(overlay.appliedPath, "utf8").trim() === String(expectedMaxTokens);
+  if (!applied) {
+    throw new EffectRuntimeRequestError(
+      "DSH runtime did not apply the requested per-request maxTokens limit",
+      "oar_dsh_output_token_limit_unsupported",
+    );
   }
 }
 
@@ -700,6 +722,39 @@ function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
   return { configOptions, models, agentCapabilities };
 }
 
+/**
+ * Upstream-pending shim: verify native sandbox readback on Codex resume/fork.
+ *
+ * Removal trigger: for ordinary `read_only` / `workspace_write` sessions, once
+ * `@botiverse/oar` publishes `#1337` (per-session `options.env.OAR_CODEX_SANDBOX`)
+ * to npm and `session_policy.ts` stops using `nativePermissions: "inherit"`,
+ * OAR forwards `sandbox` directly on `thread/resume` and `thread/fork`; retain
+ * readback confirmation only for `writeDirectory` custom profiles.
+ */
+function canonicalizeBoundaryPath(baseDir: string, target: string): string {
+  let cursor = path.resolve(baseDir, target);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(cursor);
+      return tail.length === 0 ? real : path.join(real, ...tail.reverse());
+    } catch (error) {
+      const parent = path.dirname(cursor);
+      // Only a genuinely absent leaf can inherit its parent's resolved boundary.
+      // An existing, unresolvable directory entry has no verified physical target.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === cursor ||
+          lstatSync(cursor, { throwIfNoEntry: false })) {
+        throw new EffectRuntimeRequestError(
+          "Could not verify the writable directory reported by Codex resume",
+          "oar_unsupported_session_option",
+        );
+      }
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 function assertCodexResumePermissions(params: OpenOarSessionParams, session: Session): void {
   if (params.resume === undefined
     || params.permissionMode === "inherit"
@@ -713,12 +768,21 @@ function assertCodexResumePermissions(params: OpenOarSessionParams, session: Ses
     if (!isPlainRecord(body) || !["thread/resume", "thread/fork"].includes(String(body.type))) continue;
     if (isPlainRecord(body.native) && isPlainRecord(body.native.sandbox)) sandbox = body.native.sandbox;
   }
+  if (sandbox?.networkAccess === true) {
+    throw new EffectRuntimeRequestError(
+      "Codex resume reported networkAccess enabled outside the requested sandbox; start a new session with the intended permissionMode",
+      "oar_unsupported_session_option",
+    );
+  }
   if (sandbox?.type === "readOnly") return;
   if (params.permissionMode !== "read_only" && !params.writeDirectory && sandbox?.type === "workspaceWrite") {
-    const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) => path.resolve(params.cwd, dir));
+    const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) =>
+      canonicalizeBoundaryPath(params.cwd, dir),
+    );
     const roots = sandbox.writableRoots;
     if (Array.isArray(roots) && roots.every((root) => typeof root === "string" && allowed.some((dir) => {
-      const relative = path.relative(dir, path.resolve(params.cwd, root));
+      const canonicalRoot = canonicalizeBoundaryPath(params.cwd, root);
+      const relative = path.relative(dir, canonicalRoot);
       return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
     }))) return;
   }
@@ -774,7 +838,15 @@ function serializeLiveEvent(event: Event): Record<string, unknown> {
   return { ...(event as unknown as Record<string, unknown>) };
 }
 
-/** Codex may identify commentary only on completion, after sending unphased deltas. */
+/**
+ * Upstream-pending shim: extract Codex `final_answer` phase text while ignoring
+ * `commentary` items that Codex may label only on `item/completed` after sending
+ * unphased deltas.
+ *
+ * Removal trigger: delete `completedCodexChatAnswer` and the `codexChatAnswer`
+ * wire flag once `@botiverse/oar` publishes `PromptRun.textParts` / phase-aware
+ * Codex text observation natively (tracked in `botiverse/oar#1342`).
+ */
 function completedCodexChatAnswer(record: RawEvent, rootId: string, previous: string | undefined): string | undefined {
   if (record.kind !== "frame" || record.sessionId !== rootId || record.agentPath.length ||
       record.body.type !== "item/completed" || !isPlainRecord(record.body.native)) return previous;
@@ -842,6 +914,7 @@ export function extractSanitizedNativeChildItem(
 export class OarSessionHub {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
   private readonly pendingSessionKeys = new Set<string>();
+  private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly degradedPersistenceBySession = new Map<string, PersistenceHealth>();
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
@@ -875,6 +948,11 @@ export class OarSessionHub {
 
   get activeSessionCount(): number {
     return this.sessions.size;
+  }
+
+  hasActiveTurn(sessionKey: string): boolean {
+    const entry = this.sessions.get(sessionKey);
+    return entry !== undefined && entry.activeTurnAbort !== null;
   }
 
   private requireEntry(sessionKey: string): ManagedSessionEntry {
@@ -930,7 +1008,7 @@ export class OarSessionHub {
       mcp_attached: entry.mcpAttached,
       opened_at_ms: entry.openedAtMs,
       last_activity_ms: entry.lastActivityMs,
-      buffered_records: entry.records.length,
+      buffered_records: entry.records.length - entry.recordHead,
     }));
     return {
       schema_version: "loopx_oar_session_list_v0",
@@ -989,6 +1067,10 @@ export class OarSessionHub {
     const sessionKey = (params.sessionKey ?? `oar_${randomUUID().replaceAll("-", "")}`).trim();
     if (!sessionKey) {
       throw new EffectRuntimeRequestError("sessionKey must be non-empty", "invalid_request");
+    }
+    const inflightClose = this.closingSessions.get(sessionKey);
+    if (inflightClose) {
+      await inflightClose.catch(() => {});
     }
     if (this.sessions.has(sessionKey) || this.pendingSessionKeys.has(sessionKey)) {
       throw new EffectRuntimeRequestError(
@@ -1133,16 +1215,8 @@ export class OarSessionHub {
         throw new EffectRuntimeRequestError("OAR did not fork a distinct native session", "oar_unsupported_session_option");
       }
       if (runtime.id === "codex") assertCodexResumePermissions(params, session);
-      if (dshBudgetOverlay !== null) {
-        const applied =
-          existsSync(dshBudgetOverlay.appliedPath) &&
-          readFileSync(dshBudgetOverlay.appliedPath, "utf8").trim() === String(params.maxTokens);
-        if (!applied) {
-          throw new EffectRuntimeRequestError(
-            "DSH runtime did not apply the requested per-request maxTokens limit",
-            "oar_dsh_output_token_limit_unsupported",
-          );
-        }
+      if (dshBudgetOverlay !== null && params.maxTokens !== undefined) {
+        verifyDshMaxTokensOverlayApplied(dshBudgetOverlay, params.maxTokens);
       }
       if (mcpBridge) {
         mcpBridge.setUsageProvider(() => ({
@@ -1167,6 +1241,7 @@ export class OarSessionHub {
         mcpAttached,
         unsubscribe: () => {},
         records,
+        recordHead: 0,
         maxBufferedRecords: this.maxBufferedRecords,
         view: initialSessionView(session.id),
         tasks: initialTaskState(),
@@ -1208,8 +1283,12 @@ export class OarSessionHub {
           }
           const sanitized = redactRecord(record);
           entry.records.push(sanitized);
-          if (entry.records.length > entry.maxBufferedRecords) {
-            entry.records.splice(0, entry.records.length - entry.maxBufferedRecords);
+          if (entry.records.length - entry.recordHead > entry.maxBufferedRecords) {
+            entry.recordHead = entry.records.length - entry.maxBufferedRecords;
+            if (entry.recordHead >= entry.maxBufferedRecords) {
+              entry.records.splice(0, entry.recordHead);
+              entry.recordHead = 0;
+            }
           }
           entry.view = reduceSessionView(entry.view, sanitized, session.id);
           entry.tasks = reduceTaskState(entry.tasks, sanitized);
@@ -1257,7 +1336,7 @@ export class OarSessionHub {
       persistedSessionRow = false;
 
       const snapshotRecords =
-        typeof session.records === "function" ? session.records() : entry.records;
+        typeof session.records === "function" ? session.records() : entry.records.slice(entry.recordHead);
       const acpMeta = extractAcpHandshakeMetadata(snapshotRecords);
 
       return {
@@ -1337,7 +1416,7 @@ export class OarSessionHub {
     entry.activeTurnAbortOutcome = abortOutcomePromise;
     entry.activeTurnId = turnId;
     const normalizedInputId = normalizeOarInputId(params.inputId);
-    const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
+    const startSeq = entry.records.length > entry.recordHead ? entry.records[entry.records.length - 1]!.seq : -1;
     // The lifetime sample is bounded and may already be full before this turn.
     const turnPersistence = { count: 0, seqs: [] as number[] };
     entry.activeTurnPersistence = turnPersistence;
@@ -1436,7 +1515,7 @@ export class OarSessionHub {
           turnAbort.abort(new Error("turn_timeout"));
           abortGraceTimer = setTimeout(() => {
             abortGraceTimer = undefined;
-            void entry.session.dispose().catch(() => {});
+            void this.closeSession(entry.sessionKey).catch(() => {});
           }, this.abortGraceMs);
           abortGraceTimer.unref?.();
         }, params.timeoutMs);
@@ -1777,11 +1856,14 @@ export class OarSessionHub {
   }
 
   private *liveRecordStream(entry: ManagedSessionEntry, afterSeq: number): Iterable<string | RawEvent> {
-    const first = entry.records[0];
+    const first = entry.recordHead < entry.records.length ? entry.records[entry.recordHead] : undefined;
     if (this.sessionStore && first && afterSeq < first.seq - 1) {
       yield* this.sessionStore.recordJsonBetween(entry.sessionKey, afterSeq, first.seq - 1);
     }
-    for (const record of entry.records) if (record.seq > afterSeq) yield record;
+    for (let i = entry.recordHead; i < entry.records.length; i += 1) {
+      const record = entry.records[i]!;
+      if (record.seq > afterSeq) yield record;
+    }
   }
 
   readRecords(params: ReadRecordsParams, responseBudget?: number) {
@@ -1828,7 +1910,7 @@ export class OarSessionHub {
       );
     }
     entry.lastActivityMs = Date.now();
-    const lastSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
+    const lastSeq = entry.records.length > entry.recordHead ? entry.records[entry.records.length - 1]!.seq : -1;
     const metadata = {
       schema_version: "loopx_oar_records_v0",
       session_key: entry.sessionKey,
@@ -1915,6 +1997,10 @@ export class OarSessionHub {
   async closeSession(sessionKey: string): Promise<Record<string, unknown>> {
     const entry = this.sessions.get(sessionKey);
     if (!entry) {
+      const inflight = this.closingSessions.get(sessionKey);
+      if (inflight) {
+        await inflight;
+      }
       return {
         schema_version: "loopx_oar_session_closed_v0",
         session_key: sessionKey,
@@ -1924,22 +2010,44 @@ export class OarSessionHub {
     this.sessions.delete(sessionKey);
     entry.mcpBridge?.revokeActiveGrant("session_closed");
     entry.activeTurnAbort?.abort(new Error("session_closed"));
-    try {
-      await entry.session.dispose();
-    } finally {
-      entry.unsubscribe();
-      entry.cleanupOverlay?.();
-      if (entry.mcpBridge) {
-        await entry.mcpBridge.close();
-      }
+    // Track whether the finally cleanup already ran synchronously (e.g. when
+    // entry.session.dispose() throws synchronously with no async cleanup) so we
+    // never leak an already-settled promise into closingSessions while still
+    // starting entry.session.dispose() synchronously for abort callers.
+    let settleFinished = false;
+    let trackedClose!: Promise<void>;
+    trackedClose = (async () => {
       try {
-        if (this.sessionStore?.markSessionClosed(sessionKey, Date.now(), entry.persistence)) {
-          this.degradedPersistenceBySession.delete(sessionKey);
+        try {
+          await entry.session.dispose();
+        } finally {
+          entry.unsubscribe();
+          entry.cleanupOverlay?.();
+          try {
+            if (entry.mcpBridge) {
+              await entry.mcpBridge.close();
+            }
+          } finally {
+            try {
+              if (this.sessionStore?.markSessionClosed(sessionKey, Date.now(), entry.persistence)) {
+                this.degradedPersistenceBySession.delete(sessionKey);
+              }
+            } catch {
+              // Best-effort status update during session disposal.
+            }
+          }
         }
-      } catch {
-        // Best-effort status update during session disposal.
+      } finally {
+        settleFinished = true;
+        if (this.closingSessions.get(sessionKey) === trackedClose) {
+          this.closingSessions.delete(sessionKey);
+        }
       }
+    })();
+    if (!settleFinished) {
+      this.closingSessions.set(sessionKey, trackedClose);
     }
+    await trackedClose;
     return {
       schema_version: "loopx_oar_session_closed_v0",
       session_key: sessionKey,
@@ -1951,6 +2059,9 @@ export class OarSessionHub {
     const keys = [...this.sessions.keys()];
     for (const key of keys) {
       await this.closeSession(key).catch(() => {});
+    }
+    if (this.closingSessions.size > 0) {
+      await Promise.allSettled([...this.closingSessions.values()]);
     }
     return keys.length;
   }

@@ -1363,7 +1363,11 @@ export class Store {
   isRouterThread(threadId: string): boolean {
     return !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
       AND json_extract(data, '$.hiddenPrompt') = 1
-      AND instr(json_extract(data, '$.text'), ?) > 0 LIMIT 1`).get(threadId, '\n\n<loochat-personal-router>\n');
+      AND (instr(json_extract(data, '$.text'), ?) > 0 OR instr(json_extract(data, '$.text'), ?) > 0) LIMIT 1`).get(
+      threadId,
+      '\n\n<loopx-context kind="personal-router">\n',
+      '\n\n<loochat-personal-router>\n',
+    );
   }
 
   isReviewThread(threadId: string): boolean {
@@ -1852,15 +1856,17 @@ export class Store {
       if (turnId && type === 'turn.started') {
         this.turnStarts.set(turnId, seq);
         const text = typeof data.displayText === 'string' ? data.displayText : data.text;
-        if (typeof text === 'string' && !data.handover && !data.coordination) this.saveText(threadId, turnId, 'user', ts, text);
+        if (typeof text === 'string' && !data.handover && !data.coordination && !data.childTaskReport) this.saveText(threadId, turnId, 'user', ts, text);
       } else if (turnId && (type === 'turn.done' || type === 'turn.error')) {
         // Without the start (the daemon was restarted mid-turn) the whole thread is read for it.
-        this.indexText(threadId, turnId, (this.turnStarts.get(turnId) ?? 1) - 1);
+        if (!(type === 'turn.done' && data.silent === true)) {
+          this.indexText(threadId, turnId, (this.turnStarts.get(turnId) ?? 1) - 1);
+        }
         this.turnStarts.delete(turnId);
       }
       // The sidebar's preview line is the newest ask, whatever wrote it — a live turn, an import, a
-      // sync from the terminal. Hub-injected handover turns are not the user asking.
-      if (type === 'turn.started' && typeof data.text === 'string' && data.text.trim() && !data.handover && !data.coordination) {
+      // sync from the terminal. Hub-injected handover/system turns are not the user asking.
+      if (type === 'turn.started' && typeof data.text === 'string' && data.text.trim() && !data.handover && !data.coordination && !data.childTaskReport) {
         this.db.prepare('UPDATE threads SET preview = ? WHERE id = ?').run(askedText(typeof data.displayText === 'string' ? data.displayText : data.text).slice(0, 80), threadId);
       }
       const event = { threadId, seq, turnId, type, ts, data };
@@ -1894,9 +1900,9 @@ export class Store {
     this.transaction(() => {
       this.db.prepare('UPDATE events SET data=? WHERE thread_id=? AND seq=?').run(JSON.stringify(event.data), threadId, seq);
       this.history.record(event);
-      if (event.turnId && !event.data.handover && !event.data.coordination) {
+      if (event.turnId && !event.data.handover && !event.data.coordination && !event.data.childTaskReport) {
         this.saveText(threadId, event.turnId, 'user', event.ts, displayText);
-        const latest = this.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE thread_id=? AND type='turn.started' AND json_extract(data, '$.handover') IS NULL AND json_extract(data, '$.coordination') IS NULL").get(threadId);
+        const latest = this.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE thread_id=? AND type='turn.started' AND json_extract(data, '$.handover') IS NULL AND json_extract(data, '$.coordination') IS NULL AND json_extract(data, '$.childTaskReport') IS NULL").get(threadId);
         if (latest?.seq === seq) this.db.prepare('UPDATE threads SET preview=? WHERE id=?').run(askedText(displayText).slice(0, 80), threadId);
       }
     });

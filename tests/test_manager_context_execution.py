@@ -16,6 +16,8 @@ from loopx.capabilities.manager_context import execution
 from loopx.chat import _turn_prompt, normalize_agent_response
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.manager_context.inspection import manager_index
+from loopx.control_plane.goals.activation import build_goal_activation
+from loopx.history import load_registry
 from test_local_delegation import brief, wait, service as delegation_service  # noqa: F401
 from test_independent_delegation_validation import independent_binding
 
@@ -246,8 +248,14 @@ def test_no_launch_after_source_or_registration_changes(flow, change):
         if change == "requester":
             data["goals"][0]["coordination"]["registered_agents"] = ["worker"]
         else:
-            data["goals"][0]["activation_state"] = "stopped"
+            assert execution.catalog(root, registry, session, turn)["bindings"]
+            data["goals"][0]["activation"] = build_goal_activation(
+                state="stopped",
+                updated_at="2026-04-01T00:00:00Z",
+                reason="Fixture goal stopped.",
+            )
         registry.write_text(json.dumps(data))
+        assert load_registry(registry)["goals"]
     _write(_root(root) / "policy.json", policy)
     assert not dispatch(flow)["submitted"]
     assert not started

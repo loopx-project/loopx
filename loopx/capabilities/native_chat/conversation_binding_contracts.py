@@ -20,8 +20,14 @@ CoreEffectFn = Callable[..., BindingPayload]
 ReadJsonFn = Callable[[Path], BindingPayload]
 WriteJsonFn = Callable[..., None]
 ReplyStatusFn = Callable[[Path, BindingPayload], Sequence[BindingPayload]]
-InspectResultFn = Callable[[BindingPayload, BindingPayload, Path], object]
 LockFn = Callable[..., AbstractContextManager[object]]
+
+
+class InspectResultFn(Protocol):
+    def __call__(
+        self, reply: BindingPayload, row: BindingPayload, path: Path,
+        *, observed_paths: Sequence[Path] | None = None,
+    ) -> object: ...
 
 
 class ObserveAudienceFn(Protocol):

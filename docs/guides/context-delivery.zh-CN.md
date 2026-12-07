@@ -56,6 +56,10 @@ flowchart TD
 生命周期 IO 留给 [Codex adapter](../../loopx/control_plane/turn_driver/codex_context.py)。
 一次共享准备调用，不证明所有最终消费者已经迁移。
 
+Codex 分阶段重规划的首读可以附带 `/scheduler_hint/app_automation/host_action`。
+当前捕获明确给出 `none` 时，Host 可直接进入原重规划评审，省去单独读取调度详情。
+字段缺失时，从同一捕获读取调度详情，并按其中的确认、更新或失败动作处理。
+
 ### 三种复用分别看
 
 | 机制 | 复用什么 | 不证明什么 |
@@ -131,6 +135,12 @@ Full 表示完整保存视图可用，不要求判断任何问题前先遍历所
 
 使用当前响应返回的路径、摘要与命令。原生响应的 `recovery` 指向当前完整必要视图；
 `context_details` 则可指向包含延后证据的原始 capture。不能交换两份文件的 hash。
+
+恢复原生任务租约时，执行返回的 `readiness_command`，把它返回的摘要代入
+`ready_context_command_template`，并保留模板里的原生上下文目录。就绪捕获的暂存目录
+保存来源文件。原生会话在认领前记录日志目录的路径、设备和 inode。发布时同时核对
+该绑定、原认领、回合与捕获，即使另一目录完整复制了会话或在同一路径替换了原目录。
+缺少目录绑定的旧预留仍可凭原摘要回读回执。
 
 - 已知 JSON Pointer 直接选择，相关字段用重复 `--select` 批量读取。
 - 未知 pointer 先对最近的已知父节点执行 `--list /interaction_contract --list-depth 2`，

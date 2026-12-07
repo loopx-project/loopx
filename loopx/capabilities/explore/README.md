@@ -767,20 +767,24 @@ completing A does. Successor lineage alone is not a completion dependency. Futur
 work remains visible for planning, and fresh quota, claim and lease checks still
 govern execution after any plan, handoff or readiness change.
 
-An advancement todo may opt into typed result diagnostics by attaching one or
-more explicit Explore node ids:
+An advancement Todo can attach one or more explicit Explore node IDs:
 
 ```bash
 loopx todo add --goal-id <id> --role agent --text "Evaluate the rejected route" \
   --task-class advancement_task --explore-result-node-ref node_rejected_route
 ```
 
-`todo-branch-plan` resolves only those explicit links. Its bounded
-`typed_evidence_audit` reports linked node lifecycle, finding statuses,
-relevant `supports`/`refutes` edges, unknown ids, and dead-end/refutation
-hazards. The audit is diagnostic-only (`score_delta=0`) and cannot claim,
-lease, launch, write state, or spend quota. Unlinked todos retain the prior
-planner behavior. Repair a stale link by replacing it with another repeated
+The enabled Todo and worker planners award `explore_frontier_overlap` for
+explicit links to currently exploring or blocked nodes. Titles, summaries,
+tags, and unlinked Todos contribute no overlap bonus. Worker grouping first
+uses declared write scopes or required capabilities, then the Todo's target
+key, capability binding, domain, action kind, or repository. A Todo without
+those fields uses the general group regardless of its wording.
+
+The Todo planner's bounded `typed_evidence_audit` reports linked node lifecycle,
+finding statuses, relevant `supports`/`refutes` edges, unknown ids, and
+dead-end/refutation hazards. The audit is diagnostic-only (`score_delta=0`).
+Both planners are dry runs. Repair a stale link by replacing it with another
 `--explore-result-node-ref`, or remove all links with
 `loopx todo update ... --clear-explore-result-node-refs`.
 

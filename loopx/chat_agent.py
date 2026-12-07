@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from .control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
+from .control_plane.turn_driver.native_context_profile import (
+    NATIVE_CONTEXT_STDIO_CONFIG_KEY,
+    private_capture_supported,
+)
 from .presentation.codex_activity import CodexActivitySteps
 from .chat import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -269,23 +273,12 @@ def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:
             "misalignment_policy_violation",
             "Codex 上游返回了策略违规拦截，本轮未完成。",
         ),
-        "usageLimitExceeded": (
-            "usage_limit_exceeded",
-            "Codex 上游用量已达限制，本轮未完成。",
-        ),
-        "rateLimitExceeded": (
-            "rate_limit_exceeded",
-            "Codex 上游请求频率受限，本轮未完成。",
-        ),
-        "serverOverloaded": (
-            "server_overloaded",
-            "当前模型繁忙，本轮未完成。",
-        ),
-        "contextWindowExceeded": (
-            "context_window_exceeded",
-            "Codex 上下文超过限制，本轮未完成。",
-        ),
+        "usageLimitExceeded": ("usage_limit_exceeded", "Codex 上游用量已达限制，本轮未完成。"),
+        "rateLimitExceeded": ("rate_limit_exceeded", "Codex 上游请求频率受限，本轮未完成。"),
+        "serverOverloaded": ("server_overloaded", "当前模型繁忙，本轮未完成。"),
+        "contextWindowExceeded": ("context_window_exceeded", "Codex 上下文超过限制，本轮未完成。"),
         "unauthorized": ("unauthorized", "Codex 上游身份验证失败，本轮未完成。"),
+        "badRequest": ("upstream_invalid_request", "Codex 上游拒绝了本轮请求参数。"),
     }
     selected = known.get(info) if isinstance(info, str) else None
     # Reuse the v2 envelope validator. A prior retry is not the terminal
@@ -317,6 +310,8 @@ def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:
                 if code == "server_overloaded"
                 else "保留原会话并核对已有结果；连接错误不证明本轮没有产生副作用，不自动重放。"
                 if code == "upstream_transport_failure"
+                else "在设置中核对所选模型与 Codex 账户、服务商配置是否匹配，再重试；本次请求不会自动重放。"
+                if code == "upstream_invalid_request"
                 else "请处理对应的上游限制后再继续。"
             ),
         },
@@ -461,7 +456,7 @@ def materialize_codex_thread(
     write_guard: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> None:
     """Persist an empty native thread without sending a model Turn."""
-    if getattr(session, "_oar_session_key", None) is not None:
+    if bool(getattr(session, "uses_oar_backend", False)):
         if write_guard is not None:
             with write_guard():
                 pass
@@ -535,8 +530,25 @@ class CodexChatAgentSession:
     _oar_session_key: str | None = field(default=None, repr=False)
     _oar_runtime_id: str | None = field(default=None, repr=False)
     _oar_unhealthy: bool = field(default=False, repr=False)
+    _oar_backend: Any = field(default=None, repr=False)
+    _backend_route: Any = field(default=None, repr=False)
     workspace_instructions_loaded: bool = False
     _primed_turn_prompt_mode: tuple[bool, str, bool] | None = field(default=None, repr=False)
+
+    @property
+    def uses_oar_backend(self) -> bool:
+        return self._oar_backend is not None or self._oar_session_key is not None or self._oar_client is not None
+
+    @property
+    def oar_backend(self) -> Any:
+        if self._oar_backend is not None:
+            return self._oar_backend
+        if self._oar_session_key is not None or self._oar_client is not None:
+            from .chat.oar_codex_chat import OarCodexChatBackend
+
+            self._oar_backend = OarCodexChatBackend(self)
+            return self._oar_backend
+        return None
 
     @classmethod
     def start(
@@ -573,6 +585,7 @@ class CodexChatAgentSession:
         _compatibility_catalog_path: Path | None = None,
         has_history_import: bool = False,
         requires_native_turn_options: bool = False,
+        managed_context_reader: bool = False,
         implicit_codex_home: Path | None = None,
         thread_name: str | None = None,
         oar_client: Any = None,
@@ -626,6 +639,10 @@ class CodexChatAgentSession:
             # The native filesystem helper re-executes this binary. A symlink
             # under the user's home must not require opening that directory.
             resolved = str(Path(resolved).resolve())
+        if managed_context_reader:
+            from .control_plane.turn_driver.native_context_profile import native_context_stdio_config
+
+            host_config = native_context_stdio_config(host_config)
         owner_git_write = (project_context is not None and not permissions_profile
             and selected_sandbox == "workspace-write"
             and (root / ".git").is_dir() and not (root / ".git").is_symlink())
@@ -655,38 +672,42 @@ class CodexChatAgentSession:
             provider=provider_override, eligible=not execution_mode, consumer=account_consumer,
             model=model, environment=runtime_env)
         from .chat.oar_codex_chat import (
-            is_ordinary_oar_codex_chat_eligible,
-            start_oar_codex_chat_session,
+            CodexChatSecurityShellRequirements,
+            OarCodexChatBackend,
+            select_codex_chat_backend,
         )
-        if is_ordinary_oar_codex_chat_eligible(
-            resolved_binary=resolved,
+        shell_requirements = CodexChatSecurityShellRequirements(
             selected_sandbox=selected_sandbox,
             permissions_profile=permissions_profile,
             worker_identity=worker_identity,
-            dynamic_tools=dynamic_tools,
-            api_transport=api_transport,
-            retain_transport=retain_transport,
-            provider_override=provider_override,
-            read_only_review=read_only_review,
-            metadata_review_context=metadata_review_context,
-            answer_review_context=answer_review_context,
             owner_git_write=owner_git_write,
             codex_home=codex_home,
             implicit_codex_home=implicit_codex_home,
-            runtime_env=runtime_env,
+            api_transport=api_transport,
+            retain_transport=retain_transport,
+            provider_override=provider_override,
             compatibility_catalog_path=_compatibility_catalog_path,
-            fork_thread_id=fork_thread_id,
-            account_runtime_root=account_runtime_root,
             host_config=account_base_config,
+            dynamic_tools=dynamic_tools,
+            read_only_review=read_only_review,
+            metadata_review_context=metadata_review_context,
+            answer_review_context=answer_review_context,
+            fork_thread_id=fork_thread_id,
             execution_mode=execution_mode,
             has_history_import=has_history_import,
             requires_native_turn_options=requires_native_turn_options or (
                 project_context is not None and policy["context"].get("audience") == "bound_owner"
             ),
+        )
+        backend_route = select_codex_chat_backend(
+            shell_requirements,
+            resolved_binary=resolved,
+            runtime_env=runtime_env,
             oar_client=oar_client,
             oar_scripted_turns=oar_scripted_turns,
-        ):
-            return start_oar_codex_chat_session(
+        )
+        if backend_route.uses_oar:
+            session = OarCodexChatBackend.open(
                 cls,
                 resolved_binary=resolved,
                 root=root,
@@ -710,7 +731,12 @@ class CodexChatAgentSession:
                 error_cls=CodexChatAgentError,
                 gate_fn=_host_tool_gate,
             )
+            session._backend_route = backend_route
+            return session
         command = [resolved, "app-server"]
+        if requires_native_turn_options and private_capture_supported():
+            # Managed shell tools read LoopX state inside a read-only sandbox.
+            command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
         if permissions_profile or worker_identity is not None:
             # Keep this native store independent even when the account's
             # default credential backend is a shared OS keychain.
@@ -1039,6 +1065,7 @@ class CodexChatAgentSession:
                     account_runtime_root=account_runtime_root,
                     account_consumer=account_consumer,
                     requires_native_turn_options=requires_native_turn_options,
+                    managed_context_reader=managed_context_reader,
                     _compatibility_catalog_path=catalog_path,
                 )
         except Exception:
@@ -1375,21 +1402,16 @@ class CodexChatAgentSession:
 
     def compact_history(self, *, check: Callable[[], None] | None = None) -> int | None:
         self._primed_turn_prompt_mode = None
-        if self._oar_client is not None:
-            from .chat.oar_codex_chat import compact_oar_codex_chat
-
-            return compact_oar_codex_chat(self, check=check)
+        if (backend := self.oar_backend) is not None:
+            return backend.compact(check=check)
         from .capabilities.native_chat.codex_adapter import compact_native_history
         return compact_native_history(self, check=check)
 
     def steer(self, user_message: str, *, expected_turn_id: str,
               client_message_id: str | None = None) -> str:
         """Inject one user message into the exact active Codex Turn."""
-        if self._oar_session_key is not None:
-            from .chat.oar_codex_chat import steer_oar_codex_chat
-
-            return steer_oar_codex_chat(
-                self,
+        if (backend := self.oar_backend) is not None and self._oar_session_key is not None:
+            return backend.steer(
                 user_message,
                 expected_turn_id=expected_turn_id,
                 client_message_id=client_message_id,
@@ -1418,10 +1440,8 @@ class CodexChatAgentSession:
         return turn_id
 
     def interrupt(self, turn_id: str | None = None) -> None:
-        if self._oar_session_key is not None:
-            from .chat.oar_codex_chat import interrupt_oar_codex_chat
-
-            interrupt_oar_codex_chat(self, turn_id)
+        if (backend := self.oar_backend) is not None and self._oar_session_key is not None:
+            backend.interrupt(turn_id)
             return
         selected_turn_id = str(turn_id or self.current_turn_id or "").strip()
         if not selected_turn_id:
@@ -1656,11 +1676,8 @@ class CodexChatAgentSession:
     ) -> dict[str, Any]:
         if not _native_task and (self._native_task_policy_used or self._managed_goal_read_default) and sandbox_policy is None:
             sandbox_policy = {"type": "readOnly", "networkAccess": False}
-        if self._oar_session_key is not None:
-            from .chat.oar_codex_chat import send_oar_codex_chat_turn
-
-            return send_oar_codex_chat_turn(
-                self,
+        if (backend := self.oar_backend) is not None and self._oar_session_key is not None:
+            return backend.send(
                 user_message,
                 attachments=attachments,
                 on_event=on_event,
@@ -1699,7 +1716,9 @@ class CodexChatAgentSession:
             and not _native_task
             and self._primed_turn_prompt_mode == prompt_mode
         )
-        if output_schema is None:
+        # Native task messages already carry the signed Turn prompt and result
+        # contract. The ordinary Chat review envelope belongs to interactive Chat.
+        if output_schema is None and not _native_task:
             text = _turn_prompt(
                 text,
                 context_summary="" if is_primed else self.context_summary,
@@ -1918,7 +1937,7 @@ class CodexChatAgentSession:
                                         reply_image_turn_id=reply_image_turn_id, reply_documents=reply_documents,
                                         envelope_intents=envelope_intents)
         if output_schema is None and on_event:
-            if (
+            if not _native_task and (
                 CHAT_REVIEW_OPEN_TAG not in raw_response
                 or CHAT_REVIEW_CLOSE_TAG not in raw_response
             ):
@@ -1955,10 +1974,8 @@ class CodexChatAgentSession:
         )
 
     def close(self) -> None:
-        if self._oar_session_key is not None:
-            from .chat.oar_codex_chat import close_oar_codex_chat
-
-            close_oar_codex_chat(self)
+        if (backend := self.oar_backend) is not None and self._oar_session_key is not None:
+            backend.close()
             return
         if self.process is not None:
             self._close_process(self.process, process_tree_owned=self.process_tree_owned)

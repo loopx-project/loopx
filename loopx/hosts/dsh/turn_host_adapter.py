@@ -1,9 +1,9 @@
 """OAR-backed DeepSeek Harness (dsh) host adapter for the LoopX governed Turn contract.
 
-Runs bounded DeepSeek Harness segments through LoopX's persistent Node 24
-``OarSessionHost`` (``@botiverse/oar/runtimes/dsh``, requiring DSH >=0.2.1-rc.5)
-with ``LOOPX_EXECUTION_ENGINE=legacy`` retaining the SDK transport and
-``--dsh-runner`` retaining the explicit custom-script / hermetic test bypass, preserving the ``python -m loopx.hosts.dsh`` CLI contract.
+Runs bounded DeepSeek Harness segments single-track through LoopX's persistent
+Node 24 ``OarSessionHost`` (``@botiverse/oar/runtimes/dsh``, requiring DSH >=0.2.1-rc.5),
+with ``--dsh-runner`` retaining the explicit custom-script / hermetic test bypass
+and preserving the ``python -m loopx.hosts.dsh`` CLI contract.
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ from ...control_plane.turn_driver.host_failure import BuiltInHostError
 from ...entrypoint import pin_utf8_stdio
 from ..dsh_capabilities import DSH_HOST_CAPABILITIES as DSH_HOST_CAPABILITIES
 from ..oar_deadline import oar_timeout_ms
-from ..oar_client import OarHostError, OarSessionClient, default_oar_client, oar_execution_engine_selected
+from ..oar_client import OarHostError, OarSessionClient, default_oar_client, ensure_oar_execution_engine
 from .host_failure_map import classify_dsh_failure, classify_dsh_terminal_reason
 from .turn_session import DshSession as DshSession, DshSessionPreparer
 
@@ -142,10 +142,10 @@ def build_oar_dsh_session_params(
     resume_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Build ``oar.open_session`` parameters for OAR's native ``dshRuntime``."""
-    # OAR refuses arbitrary overlays because they can disable its native bridge.
-    # The explicit legacy engine still forwards this patch to the DSH SDK.
+    # OAR refuses arbitrary Cordis overlays because they can disable its native
+    # bridge. Custom Cordis patches require an explicit native DSH operation module.
     if cordis is not None:
-        raise BuiltInHostError("dsh_cordis_requires_legacy_engine", failure_kind="contract_rejected")
+        raise BuiltInHostError("dsh_cordis_requires_operation_module", failure_kind="contract_rejected")
     merged_env: dict[str, str] = dict(env or {})
     merged_env["DSH_HOME"] = str(dsh_home)
     if max_tokens is not None:
@@ -274,89 +274,6 @@ def _oar_prompt_result_to_outcome(
     }
 
 
-def _run_legacy_dsh_turn(
-    *,
-    prompt: str,
-    session_id: str | None,
-    workspace: Path,
-    session_root: Path,
-    provider: str,
-    model: str,
-    reasoning_effort: str | None,
-    max_tokens: int | None,
-    cordis: Path | None,
-    runtime_bin: str | None,
-    request_timeout_seconds: float | None,
-    env: Mapping[str, str] | None = None,
-    resume_existing: bool = False,
-    confirm_resume: Callable[[], None] | None = None,
-    store_created_session: Callable[[str], None] | None = None,
-    before_prompt: Callable[[], None] | None = None,
-) -> dict[str, Any]:
-    """Run one bounded DeepSeek Harness session through the Python SDK.
-
-    Returns the terminal outcome (final response, finish reason, events)
-    instead of only the final response: the SDK reports provider failures
-    through ``RunResult.finish_reason`` and the last ``turn/end`` event
-    rather than raising a Python exception.
-    """
-
-    try:
-        from deepseek_harness import DeepSeekHarness, DeepSeekHarnessConfig
-    except ImportError as exc:
-        raise RuntimeError(
-            "deepseek-harness-sdk is required; install it with "
-            "`python -m pip install 'loopx[deepseek-harness]'`"
-        ) from exc
-
-    config = build_sdk_config(
-        provider=provider,
-        model=model,
-        reasoning_effort=(
-            require_supported_reasoning_effort(reasoning_effort)
-            if reasoning_effort is not None
-            else None
-        ),
-        workspace=workspace,
-        dsh_home=session_root,
-        max_tokens=max_tokens,
-        cordis=cordis,
-        runtime_bin=runtime_bin,
-        request_timeout_seconds=request_timeout_seconds,
-        env=env,
-    )
-    with DeepSeekHarness(DeepSeekHarnessConfig(**config)) as harness:
-        if resume_existing:
-            if session_id is None:
-                raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
-            try:
-                session = harness.resume_session(session_id)
-                if session.id != session_id:
-                    raise ValueError("DSH restored a different session")
-            except Exception as exc:  # noqa: BLE001 - never send input after a failed restore
-                raise BuiltInHostError(
-                    "dsh_session_restore_failed", failure_kind="contract_rejected",
-                ) from exc
-            if confirm_resume is not None:
-                confirm_resume()
-            if before_prompt is not None:
-                before_prompt()
-            result = session.run(prompt)
-        else:
-            if before_prompt is not None:
-                before_prompt()
-            result = harness.run(prompt, session_id=session_id)
-    outcome = normalize_runner_outcome(result)
-    if resume_existing or store_created_session is not None:
-        if getattr(result, "session_id", None) != session_id:
-            raise DshHostResultError("DSH returned a different session")
-    # A proven new SDK session may be bound after the owned runtime has flushed
-    # its history. A failed start must not adopt an unbound historical ID.
-    if store_created_session is not None and terminal_error_reason(outcome) is None:
-        store_created_session(result.session_id)
-    return outcome
-
-
 def run_dsh_turn(
     *,
     prompt: str,
@@ -376,17 +293,11 @@ def run_dsh_turn(
     store_created_session: Callable[[str], None] | None = None,
     before_prompt: Callable[[], None] | None = None,
     oar_client: OarSessionClient | None = None,
+    render_session_prompt: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Run one bounded turn with the selected OAR or legacy SDK transport."""
-    if oar_client is None and not oar_execution_engine_selected():
-        return _run_legacy_dsh_turn(
-            prompt=prompt, session_id=session_id, workspace=workspace,
-            session_root=session_root, provider=provider, model=model,
-            reasoning_effort=reasoning_effort, max_tokens=max_tokens, cordis=cordis,
-            runtime_bin=runtime_bin, request_timeout_seconds=request_timeout_seconds,
-            env=env, resume_existing=resume_existing, confirm_resume=confirm_resume,
-            store_created_session=store_created_session, before_prompt=before_prompt,
-        )
+    """Run one bounded turn single-track on OAR ``dshRuntime``."""
+    if oar_client is None:
+        ensure_oar_execution_engine()
     validated_effort = (
         require_supported_reasoning_effort(reasoning_effort)
         if reasoning_effort is not None
@@ -412,6 +323,8 @@ def run_dsh_turn(
     except OarHostError as exc:
         if exc.code in {"oar_runtime_unavailable", "oar_dsh_output_token_limit_unsupported"}:
             raise BuiltInHostError(exc.code, failure_kind="contract_rejected") from exc
+        if resume_existing and exc.code == "oar_session_not_found":
+            raise BuiltInHostError("dsh_session_history_missing", failure_kind="session_missing") from exc
         if resume_existing:
             raise BuiltInHostError(
                 "dsh_session_restore_failed", failure_kind="contract_rejected",
@@ -424,12 +337,15 @@ def run_dsh_turn(
             if resume_existing or store_created_session is not None or not session_id:
                 raise BuiltInHostError("dsh_session_identity_missing", failure_kind="contract_rejected")
             native_session_id = session_id
+            render_session_prompt = None
         if resume_existing and native_session_id != session_id:
             raise BuiltInHostError("dsh_session_restore_failed", failure_kind="contract_rejected")
         if confirm_resume is not None:
             confirm_resume()
         if before_prompt is not None:
             before_prompt()
+        if render_session_prompt is not None:
+            prompt = render_session_prompt(native_session_id)
         prompt_payload: dict[str, object] = {"sessionKey": session_key, "input": prompt}
         if request_timeout_seconds is not None:
             prompt_payload["timeoutMs"] = oar_timeout_ms(request_timeout_seconds)
@@ -517,6 +433,7 @@ class DshHostConfig:
     dsh_runner: Path | None = None
     env: Mapping[str, str] | None = None
     decision_capture_dir: Path | None = None
+    session_context_root: Path | None = None
 
     def resolved_profile(self) -> dict[str, Any]:
         return managed_execution_profile(
@@ -581,6 +498,8 @@ def _execute_turn_host_request(
     try:
         prompt = render_prompt(authority, detail_read_instruction=detail_read_instruction)
         runner = load_dsh_runner(config.dsh_runner.expanduser().resolve()) if config.dsh_runner else run_dsh_turn
+        if config.dsh_runner is None:
+            ensure_oar_execution_engine()
         runner_arguments: dict[str, Any] = {
             "prompt": prompt,
             "session_id": session_id,
@@ -611,12 +530,28 @@ def _execute_turn_host_request(
                     runner_arguments["session_id"] = None
                 if session is not None:
                     runner_arguments.update(session.runner_options())
+                    if config.decision_capture_dir is not None and config.session_context_root is not None:
+                        from .context_pages import render_dsh_session_prompt
+
+                        def session_prompt(native_id: str) -> str:
+                            return render_dsh_session_prompt(
+                                request, authority, native_id=native_id,
+                                capture_dir=config.decision_capture_dir, context_root=config.session_context_root,
+                                detail_read_instruction=detail_read_instruction,
+                                fallback_prompt=prompt,
+                            )
+
+                        runner_arguments["render_session_prompt"] = session_prompt
             if before_prompt is not None:
                 runner_arguments["before_prompt"] = before_prompt
         dsh_home.mkdir(parents=True, exist_ok=True)
         outcome = normalize_runner_outcome(runner(**runner_arguments))
     except BuiltInHostError:
         raise
+    except OarHostError as exc:
+        if exc.code == "oar_legacy_engine_removed":
+            raise
+        raise BuiltInHostError("dsh_execution_failed", failure_kind=classify_dsh_failure(exc)) from exc
     except DshHostResultError as exc:
         raise BuiltInHostError("dsh_host_result_rejected", failure_kind="contract_rejected") from exc
     except Exception as exc:  # noqa: BLE001

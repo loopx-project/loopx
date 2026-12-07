@@ -139,6 +139,8 @@ original_run = subprocess.run
 def run(command, **kwargs):
     if command[0] == 'git':
         return subprocess.CompletedProcess(command, 0, stdout='a' * 40)
+    if command[0] != sys.executable:
+        return original_run(command, **kwargs)
     mode = 'ci' if command[1] == 'ci' else 'build'
     output = kwargs.get('env', {}).get('LOOPX_CHAT_OUT_DIR', '')
     return original_run([sys.executable, str(root / 'backend.py'), str(root), mode, output], check=True)
@@ -393,6 +395,24 @@ def test_frontend_source_inputs_ignore_placeholder_checkout_line_endings(tmp_pat
 
     asset.write_bytes(b"<svg><path/></svg>\n")
     assert builder.contract.source_inputs(tmp_path) != original
+
+
+def test_packaged_oar_dependencies_are_not_chat_source_inputs(tmp_path):
+    # An installed archive ships the OAR npm runtime; a clean checkout does not.
+    # That payload is verified by validate_oar_bundle, so it must not leak into
+    # the Chat source fingerprint and make an archive install look stale.
+    dependency = tmp_path / "loopx/control_plane/oar/node_modules/@botiverse/oar"
+    dependency.mkdir(parents=True)
+    (dependency / "package.json").write_text('{"name":"@botiverse/oar"}', encoding="utf-8")
+    (dependency / "runtime.ts").write_text("export {};", encoding="utf-8")
+    (tmp_path / "loopx/control_plane/oar/npm-runtime-manifest.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "loopx/control_plane/oar/session_host_server.ts").write_text("export {};", encoding="utf-8")
+
+    inputs = builder.contract.source_inputs(tmp_path)
+
+    assert not any("oar/node_modules" in name for name in inputs)
+    assert "loopx/control_plane/oar/npm-runtime-manifest.json" not in inputs
+    assert "loopx/control_plane/oar/session_host_server.ts" in inputs
 
 
 @pytest.mark.parametrize("name", ["contract.ts", "contract.json"])

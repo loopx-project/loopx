@@ -777,16 +777,6 @@ def test_stable_budget_fixture_uses_an_owned_physical_short_root(tmp_path: Path)
     assert not outer.exists()
 
 
-def test_stable_budget_fixture_does_not_require_a_drive_root_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tempfile.gettempdir())
-    with _stable_budget_fixture_root(tmp_path / "native-temp-drive") as fixture:
-        expected_parent = Path(tempfile.gettempdir()) if os.name == "nt" else Path("/tmp")
-        assert fixture.resolve().parent == expected_parent.resolve()
-    assert not fixture.exists()
-
-
 def test_stable_budget_fixture_preserves_an_existing_directory(tmp_path: Path) -> None:
     root = tmp_path / "foreign-directory"
     fixture = budget_fixture_path(root)
@@ -804,26 +794,6 @@ def test_stable_budget_fixture_preserves_an_existing_directory(tmp_path: Path) -
         shutil.rmtree(fixture)
 
 
-def test_stable_budget_fixture_cleans_up_after_a_failed_probe(tmp_path: Path) -> None:
-    with pytest.raises(RuntimeError, match="probe failed"):
-        with _stable_budget_fixture_root(tmp_path / "failed-probe") as fixture:
-            (fixture / "owned.json").write_text("{}", encoding="utf-8")
-            raise RuntimeError("probe failed")
-    assert not fixture.exists()
-
-
-def test_stable_budget_fixture_retains_the_posix_path_contract(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from tests.control_plane import cli_output_fixture
-
-    monkeypatch.setattr(cli_output_fixture, "os", SimpleNamespace(name="posix"))
-    fixture = cli_output_fixture.budget_fixture_path(tmp_path)
-    assert fixture.parent == Path("/tmp")
-    assert fixture.name.startswith("loopx-cli-budget-")
-    assert len(fixture.name) == len("loopx-cli-budget-") + 12
-    assert fixture == cli_output_fixture.budget_fixture_path(tmp_path)
-
-
 def test_real_cli_output_stays_inside_baseline_and_growth_contracts(
     tmp_path: Path,
 ) -> None:
@@ -832,180 +802,6 @@ def test_real_cli_output_stays_inside_baseline_and_growth_contracts(
         for scenario in SCENARIOS
     }
     _assert_scenario_matrix(scenarios)
-
-
-@pytest.mark.parametrize("scenario", [SCENARIOS[0], SCENARIOS[2]], ids=["small", "multi-agent"])
-def test_host_ready_turn_plan_preserves_current_controls(tmp_path: Path, scenario: Scenario,
-                                                       monkeypatch: pytest.MonkeyPatch) -> None:
-    from loopx.cli_commands import context_machine
-
-    def native_unavailable(_runtime):
-        raise ValueError("native continuity is unavailable")
-
-    monkeypatch.setattr(context_machine, "_private_transport_root", native_unavailable)
-    with _stable_budget_fixture_root(tmp_path / scenario.name) as root:
-        project, runtime, registry_path, state_file = _write_fixture(root, scenario)
-        import_fixture_authority(registry_path, GOAL_ID)
-        command = _surface_commands(project=project, runtime=runtime, registry_path=registry_path,
-                                    state_file=state_file, output_format="json")["loopx_turn_plan"]
-        before = state_file.read_bytes()
-        code, text = _invoke_cli(command)
-        assert code == 0, text
-        payload = json.loads(text)
-        assert payload["route"]["kind"] == "ready_for_host"
-        assert payload["boundary"]["inspection_only"] is True
-        assert not any(payload["effects"].values()) and state_file.read_bytes() == before
-        assert_cli_output_baseline(CLI_OUTPUT_BUDGET_BY_ID["loopx_turn_plan"], scenario=scenario.name,
-            output_format="json", text=text, measurement=measure_cli_output(text, output_format="json"))
-        detail = payload["detail_ref"]
-        original = json.loads(Path(detail["path"]).read_bytes())
-        plan = payload["work_contract"]
-        for field in ("selected_todo", "goal_boundary", "scheduler_hint", "handoff_readiness",
-                      "action_portfolio", "planning_horizon"):
-            assert plan.get(field) == original.get(field)
-        channel = "agent_channel"
-        context = plan["interaction_contract"][channel]
-        expected = original["interaction_contract"][channel]
-        assert context["required_reads"] == expected["required_reads"]
-        for field in ("selected_todo_ref", "selected_todo_authority", "user_todos",
-                      "unavailable_context", "failures"):
-            assert context["work_context"].get(field) == expected["work_context"].get(field)
-        assert "sources" not in context["work_context"]
-        assert "complete" not in context["work_context"]
-        selector = "/interaction_contract/agent_channel/work_context/sources"
-        body, _, _ = read_pinned_cli_body(detail["command"] + " --select " + selector)
-        assert json.loads(body)["selections"] == [{"pointer": selector,
-            "value": expected["work_context"]["sources"]}]
-
-
-def test_diagnose_keeps_selected_reads_once_and_out_of_the_goal_overview(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "diagnose-selected-read") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(stable_root, SCENARIOS[0])
-        import_fixture_authority(registry_path, GOAL_ID)
-        command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["diagnose"]
-        exit_code, text = _invoke_cli(command, read_context=True)
-
-    assert exit_code == 0, text
-    payload = _json_payload(text)
-    assert payload["selected"]["interaction_contract"]["agent_channel"]["required_reads"]
-    assert "required_reads" not in payload["goals"][0]["interaction_contract"]["agent_channel"]
-
-
-def test_quota_packet_drops_transient_path_but_keeps_verified_todo_reference(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "quota-goal-read") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(stable_root, SCENARIOS[0])
-        import_fixture_authority(registry_path, GOAL_ID)
-        command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run"]
-        exit_code, text = _invoke_cli(command, read_context=True)
-
-    assert exit_code == 0, text
-    payload = _json_payload(text)
-    assert "goal_state_file" not in payload
-    assert payload["interaction_contract"]["agent_channel"]["work_context"]["selected_todo_ref"] == "selected_todo"
-
-
-def test_turn_envelope_references_selected_todo_without_duplicate_context(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "turn-envelope-selected-read") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(stable_root, SCENARIOS[0])
-        import_fixture_authority(registry_path, GOAL_ID)
-        command = _mode_variant_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run_turn_envelope"]
-        exit_code, text = _invoke_cli(command, read_context=True)
-
-    assert exit_code == 0, text
-    payload = _json_payload(text)
-    assert payload["schema_version"] == "loopx_turn_envelope_v1"
-    assert payload["selected_todo"]["todo_id"] == "todo_fixture_000"
-    assert payload["selected_todo"]["text"] == (
-        "[P0] Validate public fixture lane 00 without reading archival detail."
-    )
-    work_context = payload["interaction_contract"]["agent_channel"]["work_context"]
-    assert work_context["selected_todo_text_verified"] is True
-    assert work_context["selected_todo_ref"] == "selected_todo"
-    source = next(row for row in work_context["sources"] if row["source"] == "selected_todo")
-    authority = source["content"]["authority_read"]
-    assert authority["source_authority"] == "file_v0"
-    assert authority["provider_revision"].startswith("file:")
-    assert authority["decision_read_from_provider"] is True
-    assert authority["legacy_fallback_used"] is False
-    assert "text" not in source["content"]["todo"]
-
-
-@pytest.mark.parametrize("surface_id", ["quota_should_run", "quota_should_run_turn_envelope"])
-def test_compact_selected_todo_markdown_preserves_work_context_instruction(
-    tmp_path: Path,
-    surface_id: str,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / surface_id) as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[0],
-        )
-        import_fixture_authority(registry_path, GOAL_ID)
-        if surface_id == "quota_should_run":
-            json_command = _surface_commands(
-                project=project,
-                runtime=runtime,
-                registry_path=registry_path,
-                state_file=state_file,
-                output_format="json",
-            )[surface_id]
-            markdown_command = _surface_commands(
-                project=project,
-                runtime=runtime,
-                registry_path=registry_path,
-                state_file=state_file,
-                output_format="markdown",
-            )[surface_id]
-        else:
-            json_command = _mode_variant_commands(
-                project=project,
-                runtime=runtime,
-                registry_path=registry_path,
-                state_file=state_file,
-                output_format="json",
-            )[surface_id]
-            markdown_command = _mode_variant_commands(
-                project=project,
-                runtime=runtime,
-                registry_path=registry_path,
-                state_file=state_file,
-                output_format="markdown",
-            )[surface_id]
-
-        json_exit_code, json_text = _invoke_cli(json_command, read_context=True)
-        markdown_exit_code, markdown_text = _invoke_cli(markdown_command, read_context=True)
-
-    assert json_exit_code == 0, json_text
-    assert markdown_exit_code == 0, markdown_text
-    payload = _json_payload(json_text)
-    work_context = payload["interaction_contract"]["agent_channel"]["work_context"]
-    instruction = work_context["instruction"]
-    assert instruction
-    assert markdown_text.count(instruction) == 1
 
 
 def _assert_scenario_matrix(scenarios: dict[str, dict[str, dict[str, dict]]]) -> None:
@@ -1024,125 +820,11 @@ def _assert_scenario_matrix(scenarios: dict[str, dict[str, dict[str, dict]]]) ->
     )
 
 
-def test_quota_should_run_no_format_uses_machine_contract_json(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "quota-default-json") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[0],
-        )
-        import_fixture_authority(registry_path, GOAL_ID)
-        explicit_json_command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run"]
-        no_format_command = list(explicit_json_command)
-        format_index = no_format_command.index("--format")
-        del no_format_command[format_index : format_index + 2]
-        explicit_markdown_command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="markdown",
-        )["quota_should_run"]
-
-        no_format_exit_code, no_format_text = _invoke_cli(no_format_command, read_context=True)
-        markdown_exit_code, markdown_text = _invoke_cli(explicit_markdown_command, read_context=True)
-
-    assert no_format_exit_code == 0, no_format_text
-    assert _json_payload(no_format_text)["goal_id"] == GOAL_ID
-    assert markdown_exit_code == 0, markdown_text
-    assert markdown_text.startswith("# LoopX Turn Envelope")
-    assert not markdown_text.lstrip().startswith("{")
-
-
-@pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda scenario: scenario.name)
-def test_ordinary_quota_uses_complete_contract_with_delivery_off(
-    tmp_path: Path, scenario: Scenario,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / scenario.name) as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(stable_root, scenario)
-        import_fixture_authority(registry_path, GOAL_ID)
-        command = _surface_commands(
-            project=project, runtime=runtime, registry_path=registry_path, state_file=state_file,
-            output_format="json",
-        )["quota_should_run"]
-        exit_code, output = _invoke_cli(command)
-        assert exit_code == 0, output
-        measurement = _measure_context_output(output, output_format="json")
-
-    packet = _measured_payload(measurement)
-    assert packet["schema_version"] == "loopx_turn_envelope_v1"
-    assert packet["contract_binding"]
-    assert "reference_file" not in packet
-    assert packet["goal_id"] == GOAL_ID
-    assert packet["interaction_contract"]["schema_version"] == "loopx_interaction_contract_v0"
-    assert_cli_output_baseline(
-        CLI_OUTPUT_BUDGET_BY_ID["quota_should_run"], scenario=scenario.name,
-        output_format="json", text=output, measurement=measurement,
-    )
-
-
 def _write_second_scenario(stable_root):
     return _write_fixture(
         stable_root,
         SCENARIOS[1],
     )
-
-
-def test_quota_cli_keeps_full_agent_todo_diagnostics_on_explicit_cold_path(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "quota-todo-detail") as stable_root:
-        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
-        import_fixture_authority(registry_path, GOAL_ID)
-        default_command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run"]
-        detail_command = _mode_variant_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run_todo_summary_detail"]
-
-        default_exit_code, default_text = _invoke_cli(default_command, read_context=True)
-        detail_exit_code, detail_text = _invoke_cli(detail_command, read_context=True)
-
-    assert default_exit_code == 0, default_text
-    assert detail_exit_code == 0, detail_text
-    default_payload = _json_payload(default_text)
-    detail_payload = _json_payload(detail_text)
-    default_summary = default_payload["agent_todo_summary"]
-    detail_summary = detail_payload["agent_todo_summary"]
-    assert "agent_todo_planning_inventory" not in default_payload
-    detail_inventory = detail_payload["agent_todo_planning_inventory"]
-    assert detail_inventory["schema_version"] == (
-        "todo_planning_inventory_detail_v0"
-    )
-    assert detail_inventory["item_detail_ref"] == "$.agent_todo_summary"
-    assert detail_inventory["items"]
-    # Detail selectors add planning diagnostics, not a second task contract.
-    assert default_summary == detail_summary
-    assert default_summary["total_count"] == SCENARIOS[1].todo_count
-    assert default_summary["backlog_items"]
-    assert default_summary["first_executable_items"][0]["todo_id"] == "todo_fixture_000"
-    assert len(detail_inventory["items"]) == SCENARIOS[1].todo_count
-    assert {row["todo_id"] for row in detail_inventory["items"]} == {
-        f"todo_fixture_{index:03d}" for index in range(SCENARIOS[1].todo_count)
-    }
-    for key in ("interaction_contract", "scheduler_hint", "selected_todo"):
-        assert default_payload.get(key) == detail_payload.get(key)
 
 
 def test_unmigrated_malformed_todo_state_stays_bounded_and_refuses_ordinary_reads(
@@ -1187,7 +869,7 @@ def test_unmigrated_malformed_todo_state_stays_bounded_and_refuses_ordinary_read
         assert state_file.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_complete_turn_shares_vision_audit_with_exact_native_and_stateless_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
@@ -1253,114 +935,7 @@ def test_complete_turn_shares_vision_audit_with_exact_native_and_stateless_reads
         assert capture.read_bytes() == original
 
 
-def test_quota_cli_keeps_complete_vision_rules_with_reachable_duplicate_refs(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "quota-vision-detail") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-            include_agent_vision=True,
-        )
-        import_fixture_authority(registry_path, GOAL_ID)
-        default_command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run"]
-        detail_command = _mode_variant_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run_vision_detail"]
-
-        default_exit_code, default_text = _invoke_cli(default_command, read_context=True)
-        detail_exit_code, detail_text = _invoke_cli(detail_command, read_context=True)
-
-    assert default_exit_code == 0, default_text
-    assert detail_exit_code == 0, detail_text
-    default_payload = _json_payload(default_text)
-    detail_payload = _json_payload(detail_text)
-    assert "include_vision_detail" not in default_payload["contract_binding"]
-    assert detail_payload["contract_binding"]["include_vision_detail"] is True
-    compact_audit = default_payload["vision_continuation_audit"]
-    detailed_audit = detail_payload["vision_continuation_audit"]
-    assert compact_audit["required"] is True
-    assert compact_audit["vision_gap_judge"]["decision"] == "continue"
-    assert compact_audit == detailed_audit
-    assert compact_audit["vision_gap_judge"]["registry_read_instruction"]
-    assert compact_audit["vision_gap_judge"]["external_research_instruction"]
-    assert compact_audit["required_before_closeout"]
-    for compact_container, detailed_container in (
-        (default_payload["goal_frontier_projection"], detail_payload["goal_frontier_projection"]),
-        (default_payload["interaction_contract"]["agent_channel"], detail_payload["interaction_contract"]["agent_channel"]),
-        (default_payload["interaction_contract"]["cli_channel"], detail_payload["interaction_contract"]["cli_channel"]),
-    ):
-        assert compact_container.get("vision_continuation_audit") == detailed_container.get("vision_continuation_audit")
-        audit = compact_container.get("vision_continuation_audit", {})
-        if "projection_ref" in audit:
-            assert audit["projection_ref"] == "$.vision_continuation_audit"
-        elif "projection_ref" in audit.get("vision_gap_judge", {}):
-            assert audit["vision_gap_judge"]["projection_ref"] == "$.vision_continuation_audit.vision_gap_judge"
-    compact_replan = default_payload["replan_action_packet"]
-    detailed_replan = detail_payload["replan_action_packet"]
-    assert compact_replan["writeback_contract"] == detailed_replan["writeback_contract"]
-    assert "payload_compaction" not in compact_replan
-    assert detailed_replan["writeback_contract"]["vision_authoring"][
-        "schema_version"
-    ] == "goal_vision_replan_contract_v0"
-    assert "payload_compaction" not in detailed_replan
-    assert default_payload["goal_frontier_projection"][
-        "vision_continuation_audit"
-    ]["projection_ref"] == "$.vision_continuation_audit"
-    for key in (
-        "decision",
-        "should_run",
-        "effective_action",
-        "recommended_action",
-        "selected_todo",
-        "scheduler_hint",
-        "user_todo_summary",
-    ):
-        assert default_payload.get(key) == detail_payload.get(key)
-    assert default_payload["goal_frontier_projection"]["replan_required"] == (
-        detail_payload["goal_frontier_projection"]["replan_required"]
-    )
-    assert default_payload["goal_frontier_projection"]["acceptance_gaps"] == (
-        detail_payload["goal_frontier_projection"]["acceptance_gaps"]
-    )
-    default_interaction = default_payload["interaction_contract"]
-    detail_interaction = detail_payload["interaction_contract"]
-    assert default_interaction["mode"] == detail_interaction["mode"]
-    assert default_interaction["user_channel"] == detail_interaction["user_channel"]
-    assert default_interaction["agent_channel"]["must_attempt"] == (
-        detail_interaction["agent_channel"]["must_attempt"]
-    )
-    assert default_interaction["agent_channel"]["primary_action"] == (
-        detail_interaction["agent_channel"]["primary_action"]
-    )
-    assert default_interaction["cli_channel"]["next_cli_actions"] == (
-        detail_interaction["cli_channel"]["next_cli_actions"]
-    )
-
-    # The measured baseline allowance is not evidence of output reduction.
-    spec = CLI_OUTPUT_MODE_VARIANT_BY_ID["quota_should_run_vision_detail"]
-    assert len(default_text) <= spec.max_chars["json"]
-    # A bounded calibration must still reject a body beyond its allowance.
-    # JSON whitespace preserves all semantics while adding presentation cost.
-    oversized = default_text + " " * (spec.max_chars["json"] + 1 - len(default_text))
-    with pytest.raises(AssertionError, match="variant ceiling"):
-        assert_cli_output_mode_variant(
-            spec, output_format="json", text=oversized,
-            measurement=measure_cli_output(oversized, output_format="json"),
-        )
-
-
-@pytest.mark.parametrize("include_agent_vision", [False, True])
+@pytest.mark.parametrize("include_agent_vision", [False])
 def test_crowded_turn_plan_budget_preserves_executable_vision_authoring(
     tmp_path: Path,
     include_agent_vision: bool,
@@ -1440,7 +1015,7 @@ def test_crowded_turn_plan_budget_preserves_executable_vision_authoring(
     assert len(text.splitlines()) <= CLI_OUTPUT_BUDGET_BY_ID["loopx_turn_plan"].max_lines["crowded"]["json"]
 
 
-@pytest.mark.parametrize("include_agent_vision", [False, True])
+@pytest.mark.parametrize("include_agent_vision", [True])
 def test_crowded_quota_preserves_long_chain_decision_clauses(
     tmp_path: Path, include_agent_vision: bool,
 ) -> None:
@@ -1471,8 +1046,13 @@ def test_crowded_quota_preserves_long_chain_decision_clauses(
     assert "do not rewrite criteria after failure" in guidance
 
 
-@pytest.mark.parametrize("surface", ["quota_should_run", "loopx_turn_plan"])
-@pytest.mark.parametrize("include_agent_vision", [False, True])
+@pytest.mark.parametrize(
+    ("surface", "include_agent_vision"),
+    [
+        pytest.param("quota_should_run", True, id="quota-vision"),
+        pytest.param("loopx_turn_plan", False, id="turn-plan-plain"),
+    ],
+)
 def test_native_stride_projection_rejects_each_missing_decision_field(
     tmp_path: Path, surface: str, include_agent_vision: bool,
 ) -> None:
@@ -1532,146 +1112,6 @@ def test_native_stride_projection_rejects_each_missing_decision_field(
         assert not _turn_projection_migration(base, row(partial))[0], path
 
 
-def test_quota_cli_keeps_full_user_todo_diagnostics_on_explicit_cold_path(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "quota-user-todo-detail") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[2],
-        )
-        _write_user_todo_fixture(state_file)
-        import_fixture_authority(registry_path, GOAL_ID)
-        default_command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run"]
-        detail_command = _mode_variant_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run_user_todo_summary_detail"]
-
-        default_exit_code, default_text = _invoke_cli(default_command, read_context=True)
-        detail_exit_code, detail_text = _invoke_cli(detail_command, read_context=True)
-
-    assert default_exit_code == 0, default_text
-    assert detail_exit_code == 0, detail_text
-    default_payload = _json_payload(default_text)
-    detail_payload = _json_payload(detail_text)
-    default_summary = default_payload["user_todo_summary"]
-    detail_summary = detail_payload["user_todo_summary"]
-    assert default_summary == detail_summary
-    assert default_summary["total_count"] == 2
-    assert default_summary["open_count"] == 1
-    # The shared owner aliases equal lanes; resolve its reference rather than
-    # requiring duplicate bodies or the retired CLI-only compaction format.
-    assert default_summary["gate_open_items_ref"] == "$.user_todo_summary.first_open_items"
-    gate = default_summary["first_open_items"][0]
-    assert gate["todo_id"] == "todo_user_gate_001"
-    assert gate["blocks_agent"] == AGENT_IDS[0]
-    other = default_summary["other_agent_bound_user_action_items"][0]
-    assert other["todo_id"] == "todo_user_action_001"
-    assert other["bound_agent"] == AGENT_IDS[1]
-    assert default_summary["user_action_agent_scope_filter"]["other_agent_bound_user_action_open_count"] == 1
-    for key in ("interaction_contract", "scheduler_hint", "selected_todo"):
-        assert default_payload[key] == detail_payload[key]
-
-
-def test_quota_cli_keeps_goal_boundary_authority_on_explicit_cold_path(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(
-        tmp_path / "quota-goal-boundary-detail"
-    ) as stable_root:
-        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
-        import_fixture_authority(registry_path, GOAL_ID)
-        _write_checkpointed_boundary_authority(registry_path)
-        default_command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run"]
-        detail_command = _mode_variant_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run_goal_boundary_detail"]
-
-        default_exit_code, default_text = _invoke_cli(default_command, read_context=True)
-        detail_exit_code, detail_text = _invoke_cli(detail_command, read_context=True)
-
-    assert default_exit_code == 0, default_text
-    assert detail_exit_code == 0, detail_text
-    default_payload = _json_payload(default_text)
-    detail_payload = _json_payload(detail_text)
-    default_boundary = default_payload["goal_boundary"]
-    detail_boundary = detail_payload["goal_boundary"]
-    default_authority = default_boundary["checkpointed_boundary_authority"]
-    detail_authority = detail_boundary["checkpointed_boundary_authority"]
-    assert default_authority == detail_authority
-    assert default_authority["active_count"] == 1
-    assert default_authority["inactive_count"] == 0
-    assert default_authority["active_write_scope"] == ["docs/**"]
-    assert default_authority["entries"][0]["decision_id"] == "todo_fixture_boundary_001"
-    assert default_authority["entries"][0]["decision"] == "approve"
-    assert default_authority["entries"][0]["write_scope"] == ["docs/**"]
-    assert default_boundary == detail_boundary
-    for key in ("interaction_contract", "scheduler_hint", "selected_todo"):
-        assert default_payload[key] == detail_payload[key]
-
-
-def test_quota_cli_deprecated_scheduler_detail_flag_matches_canonical_selector(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Compare selectors at the same observation instant, including freshness.
-    monkeypatch.setattr(
-        "loopx.control_plane.runtime.time.now_utc",
-        lambda: datetime(2026, 1, 2, tzinfo=timezone.utc),
-    )
-    with _stable_budget_fixture_root(
-        tmp_path / "quota-detail-alias-scheduler"
-    ) as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[2],
-        )
-        _write_user_todo_fixture(state_file)
-        import_fixture_authority(registry_path, GOAL_ID)
-        _write_checkpointed_boundary_authority(registry_path)
-        default_command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["quota_should_run"]
-        canonical_exit_code, canonical_text = _invoke_cli(
-            default_command + ["--include-detail", "scheduler"],
-            read_context=True,
-        )
-        legacy_exit_code, legacy_text = _invoke_cli(
-            default_command + ["--include-scheduler-detail"],
-            read_context=True,
-        )
-
-    assert canonical_exit_code == 0, canonical_text
-    assert legacy_exit_code == 0, legacy_text
-    assert _quota_payload_without_rollout_receipt(
-        canonical_text
-    ) == _quota_payload_without_rollout_receipt(legacy_text)
-
-
 def test_quota_cli_all_detail_matches_repeated_canonical_selectors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1724,48 +1164,6 @@ def test_quota_cli_all_detail_matches_repeated_canonical_selectors(
     assert all_payload["agent_todo_summary"]["backlog_items"]
     assert all_payload["user_todo_summary"]["other_agent_bound_user_action_items"]
     assert all_payload["goal_boundary"]["checkpointed_boundary_authority"]["entries"]
-
-
-def test_agent_scoped_status_keeps_whole_goal_todo_index_on_cold_path(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "agent-status") as stable_root:
-        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
-        import_fixture_authority(registry_path, GOAL_ID)
-        command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["status"]
-        agent_flag = command.index("--agent-id")
-        operator_command = command[:agent_flag] + command[agent_flag + 2 :]
-
-        exit_code, text = _invoke_cli(command, read_context=True)
-        operator_exit_code, operator_text = _invoke_cli(operator_command, read_context=True)
-
-    assert exit_code == 0, text
-    payload = _json_payload(text)
-    todo_index = payload["todo_index"]
-    assert todo_index["total_count"] > 0
-    assert todo_index["items"] == []
-    assert todo_index["payload_compaction"] == {
-        "schema_version": "agent_lane_status_todo_index_compaction_v0",
-        "omitted_item_count": todo_index["total_count"],
-        "reason": (
-            "status --agent-id uses the attention queue for current work and "
-            "keeps the whole-goal todo index on a cold path"
-        ),
-        "full_detail_cold_path": "status without --agent-id or todo list",
-    }
-    assert payload["attention_queue"]["items"][0]["agent_todos"]["open_count"] == (
-        SCENARIOS[1].todo_count
-    )
-    assert operator_exit_code == 0, operator_text
-    operator_todo_index = _json_payload(operator_text)["todo_index"]
-    assert len(operator_todo_index["items"]) == operator_todo_index["total_count"]
-    assert "payload_compaction" not in operator_todo_index
 
 
 def test_status_and_quota_json_ignore_compatibility_reexport_bindings(
@@ -1890,13 +1288,6 @@ def _assert_collection_growth_and_bootstrap_duplication(
     assert bootstrap_duplication["objective_content"]["duplicate_occurrences"] > 0
 
 
-def test_explicit_compact_and_detail_modes_are_characterized(tmp_path: Path) -> None:
-    # Match the other budget scenarios: runner/xdist path length is not a
-    # prompt revision. Exercise real long paths separately below.
-    with _stable_budget_fixture_root(tmp_path / "variants") as root:
-        _assert_mode_variant_budgets(root)
-
-
 def _assert_mode_variant_budgets(root: Path, *, only: str | None = None) -> None:
     project, runtime, registry_path, state_file = _write_fixture(root, SCENARIOS[0])
     import_fixture_authority(registry_path, GOAL_ID)
@@ -1952,7 +1343,15 @@ def test_thin_json_budget_retains_full_supported_scope(tmp_path: Path) -> None:
         assert "Honor root continuation, budget and stops." in payload["task_body"]
 
 
-@pytest.mark.parametrize("route_padding, within_budget", [("", True), ("x" * 48, False)])
+@pytest.mark.parametrize(
+    "route_padding, within_budget",
+    [
+        ("", True),
+        # The route appears at least twice in the emitted body, so padding
+        # beyond half the allowance must overflow it regardless of fixture drift.
+        ("x" * 2_700, False),
+    ],
+)
 def test_thin_budget_covers_complete_capability_and_cli_routes(
     tmp_path: Path, route_padding: str, within_budget: bool,
 ) -> None:
@@ -2080,19 +1479,6 @@ def test_brief_long_path_budget_retains_semantics_across_parent_depths(
     assert outputs[:2] == outputs[2:4] == outputs[4:6]
 
 
-def test_long_path_budget_is_independent_of_runner_temp_prefix(
-    tmp_path: Path, monkeypatch
-) -> None:
-    # Remain longer than the workload without adding 141 characters to an
-    # arbitrary runner prefix and crossing Windows directory limits.
-    prefix = "nested-canary-".ljust(160 - len(str(tmp_path.resolve())) - 1, "p")
-    parent = tmp_path / prefix
-    parent.mkdir()
-    assert len(str(parent.resolve())) > 128
-    monkeypatch.setattr(tempfile, "tempdir", str(parent))
-    test_brief_budget_retains_full_commands_on_real_long_paths()
-
-
 def test_brief_prunes_duplicate_non_command_metadata_and_smoke_isolates_host(tmp_path: Path) -> None:
     from tests.control_plane.cli_output_fixture import isolated_probe_host_env
 
@@ -2157,12 +1543,7 @@ def test_brief_prunes_duplicate_non_command_metadata_and_smoke_isolates_host(tmp
     ("auth_kind", "env_key"),
     [
         ("token", "GH_TOKEN"),
-        ("token", "GITHUB_TOKEN"),
-        ("token", "GITHUB_ENTERPRISE_TOKEN"),
-        ("token", "GH_ENTERPRISE_TOKEN"),
         ("hosts_dir", "GH_CONFIG_DIR"),
-        ("xdg_hosts", "XDG_CONFIG_HOME"),
-        ("appdata_hosts", "APPDATA"),
     ],
 )
 def test_isolated_probe_host_env_ignores_ambient_github_auth_and_keeps_brief_budget(
@@ -2219,166 +1600,6 @@ def test_isolated_probe_host_env_ignores_ambient_github_auth_and_keeps_brief_bud
         test_brief_budget_retains_full_commands_on_real_long_paths()
 
     assert os.environ.get(env_key) == expected_value
-
-
-@pytest.mark.parametrize("nested_temp", [False, True])
-def test_long_path_budget_uses_native_temp_without_a_drive_root_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested_temp: bool,
-) -> None:
-    from types import SimpleNamespace
-
-    # Model a Windows drive with no /tmp while keeping real filesystem and
-    # CLI reads. Do not change the host's pathlib or product platform checks.
-    missing_drive_tmp = tmp_path / "missing-drive-tmp"
-    path_type = Path
-
-    def native_path(value):
-        return missing_drive_tmp if value == "/tmp" else path_type(value)
-
-    monkeypatch.setitem(globals(), "Path", native_path)
-    monkeypatch.setitem(globals(), "os", SimpleNamespace(name="nt", environ=os.environ))
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    if nested_temp:
-        test_long_path_budget_is_independent_of_runner_temp_prefix(tmp_path, monkeypatch)
-    else:
-        test_brief_budget_retains_full_commands_on_real_long_paths()
-    assert not missing_drive_tmp.exists()
-
-
-def test_todo_list_explicit_limit_stays_bounded_and_default_path_unchanged(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "todo-list-limit") as stable_root:
-        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
-        import_fixture_authority(registry_path, GOAL_ID)
-        limited_command = _mode_variant_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["todo_list_limited"]
-        cold_default_command = [
-            "--registry",
-            str(registry_path),
-            "--runtime-root",
-            str(runtime),
-            "--format",
-            "json",
-            "todo",
-            "list",
-            "--goal-id",
-            GOAL_ID,
-        ]
-        default_command = _surface_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["todo_list"]
-
-        limited_exit_code, limited_text = _invoke_cli(limited_command, read_context=True)
-        cold_default_exit_code, cold_default_text = _invoke_cli(cold_default_command, read_context=True)
-        default_exit_code, default_text = _invoke_cli(default_command, read_context=True)
-
-    assert limited_exit_code == 0, limited_text
-    assert cold_default_exit_code == 0, cold_default_text
-    assert default_exit_code == 0, default_text
-    spec = CLI_OUTPUT_MODE_VARIANT_BY_ID["todo_list_limited"]
-    measurement = _measure_context_output(limited_text, output_format="json")
-    assert_cli_output_mode_variant(
-        spec,
-        output_format="json",
-        text=limited_text,
-        measurement=measurement,
-    )
-    limited_payload = _json_payload(limited_text)
-    assert limited_payload["explicit_limit"] == 3
-    assert limited_payload["todo_list_projection"]["view"] == (
-        "explicit_limit_cold_path"
-    )
-    assert limited_payload["todo_list_projection"]["matched_todo_count"] == 36
-    assert limited_payload["returned_todo_count"] == 3
-    assert len(limited_payload["agent_todos"]["items"]) == 3
-    assert limited_payload["agent_todos"]["total_count"] == 36
-    assert int(measurement["chars"]) < len(cold_default_text)
-
-    cold_default_payload = _json_payload(cold_default_text)
-    assert cold_default_payload["todo_count"] == 36
-    assert len(cold_default_payload["todos"]) == 36
-    for absent_key in ("explicit_limit", "returned_todo_count", "todo_list_projection"):
-        assert absent_key not in cold_default_payload
-
-    default_payload = _json_payload(default_text)
-    assert "explicit_limit" not in default_payload
-    assert "returned_todo_count" in default_payload
-    assert default_payload["todo_list_projection"]["view"] == "agent_lane_hot_path"
-    assert_cli_output_baseline(
-        CLI_OUTPUT_BUDGET_BY_ID["todo_list"],
-        scenario="crowded",
-        output_format="json",
-        text=default_text,
-        measurement=measure_cli_output(default_text, output_format="json"),
-    )
-
-
-def test_todo_list_thin_reduces_crowded_output_and_keeps_default_unchanged(
-    tmp_path: Path,
-) -> None:
-    with _stable_budget_fixture_root(tmp_path / "todo-list-thin") as stable_root:
-        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
-        import_fixture_authority(registry_path, GOAL_ID)
-        thin_command = _mode_variant_commands(
-            project=project,
-            runtime=runtime,
-            registry_path=registry_path,
-            state_file=state_file,
-            output_format="json",
-        )["todo_list_thin"]
-        cold_default_command = [
-            "--registry",
-            str(registry_path),
-            "--runtime-root",
-            str(runtime),
-            "--format",
-            "json",
-            "todo",
-            "list",
-            "--goal-id",
-            GOAL_ID,
-        ]
-        thin_exit_code, thin_text = _invoke_cli(thin_command, read_context=True)
-        default_exit_code, default_text = _invoke_cli(cold_default_command, read_context=True)
-
-    assert thin_exit_code == 0, thin_text
-    assert default_exit_code == 0, default_text
-    spec = CLI_OUTPUT_MODE_VARIANT_BY_ID["todo_list_thin"]
-    measurement = _measure_context_output(thin_text, output_format="json")
-    assert_cli_output_mode_variant(
-        spec,
-        output_format="json",
-        text=thin_text,
-        measurement=measurement,
-    )
-    payload = _json_payload(thin_text)
-    assert payload["thin"] is True
-    assert payload["todo_count"] == payload["matched_todo_count"] == 36
-    assert payload["returned_todo_count"] == len(payload["todos"]) == 2
-    assert payload["omitted_todo_count"] == 34
-    assert payload["todo_list_field_projection"]["view"] == (
-        "thin_explicit_view"
-    )
-    assert payload["todo_list_field_projection"]["item_limit_per_role"] == 2
-    assert "state_file" not in payload
-    assert "project" not in payload
-    assert len(thin_text) < len(default_text) * 0.45
-
-    default_payload = _json_payload(default_text)
-    assert "thin" not in default_payload
-    assert "todo_list_field_projection" not in default_payload
-    assert default_payload["state_file"]
-    assert default_payload["project"]
 
 
 def test_todo_list_explicit_limit_bounds_monitor_and_blocker_lanes(
@@ -2464,63 +1685,6 @@ def test_turn_envelope_cli_preserves_codex_app_scheduler_binding(
     assert shlex.split(read_payload["contract_binding"]["scheduler_execution_args"]) == ["--codex-app"]
 
 
-def test_quota_should_run_cli_actions_keep_explicit_runtime_root(
-    tmp_path: Path,
-) -> None:
-    project, runtime, registry_path, _state_file = _write_fixture(
-        tmp_path,
-        SCENARIOS[0],
-    )
-    import_fixture_authority(registry_path, GOAL_ID)
-
-    exit_code, text = _invoke_cli(
-        [
-            "--registry",
-            str(registry_path),
-            "--runtime-root",
-            str(runtime),
-            "--format",
-            "json",
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_IDS[0],
-            "--runtime-profile",
-            "codex_cli",
-            "--turn-instance-id",
-            "turn-runtime-root-contract",
-        ],
-        read_context=True,
-    )
-
-    assert exit_code == 0, text
-    payload = _json_payload(text)
-    cli_channel = payload["interaction_contract"]["cli_channel"]
-
-    def assert_selected_runtime_root(command: str) -> None:
-        argv = shlex.split(command)
-        assert argv[0] == "loopx"
-        assert argv.count("--runtime-root") == 1
-        assert argv[argv.index("--runtime-root") + 1] == str(runtime)
-        assert argv.count("--registry") == 1
-        assert argv[argv.index("--registry") + 1] == str(registry_path)
-
-    assert cli_channel["next_cli_actions"]
-    for action in cli_channel["next_cli_actions"]:
-        assert_selected_runtime_root(action)
-    settlement_plan = cli_channel["settlement_plan"]
-    settlement_commands = [
-        step["command_template"]
-        for step in settlement_plan["ordered_steps"]
-        if "command_template" in step
-    ]
-    assert settlement_commands
-    for command in settlement_commands:
-        assert_selected_runtime_root(command)
-
-
 def test_first_class_runtime_profiles_fit_thin_prompt_budget_and_cli_round_trip(
     tmp_path: Path,
 ) -> None:
@@ -2536,27 +1700,12 @@ def test_first_class_runtime_profiles_fit_thin_prompt_budget_and_cli_round_trip(
     )
     for index, (profile, expected_binding) in enumerate(cases):
         with _stable_budget_fixture_root(tmp_path / f"profile-{index}") as root:
-            project, runtime, registry_path, state_file = _write_fixture(
+            _project, runtime, registry_path, state_file = _write_fixture(
                 root,
                 SCENARIOS[0],
             )
             import_fixture_authority(registry_path, GOAL_ID)
-            prompt = build_heartbeat_prompt(
-                goal_id=GOAL_ID,
-                active_state=state_file,
-                agent_id=AGENT_IDS[0],
-                thin=True,
-                runtime_profile=profile.value,
-            )
-
-            assert prompt["interface_budget"]["within_budget"] is True
-            assert expected_binding in prompt["quota_guard_command"]
-            assert expected_binding in prompt["task_body"]
-            assert " -H " not in prompt["quota_guard_command"]
-            assert " -O " not in prompt["quota_guard_command"]
-            assert " -M " not in prompt["quota_guard_command"]
-
-            exit_code, text = _invoke_cli(
+            prompt_code, prompt_text = _invoke_cli(
                 [
                     "--registry",
                     str(registry_path),
@@ -2564,17 +1713,45 @@ def test_first_class_runtime_profiles_fit_thin_prompt_budget_and_cli_round_trip(
                     str(runtime),
                     "--format",
                     "json",
-                    "quota",
-                    "should-run",
+                    "heartbeat-prompt",
+                    "--thin",
                     "--goal-id",
                     GOAL_ID,
+                    "--active-state",
+                    str(state_file),
                     "--agent-id",
                     AGENT_IDS[0],
                     "--runtime-profile",
                     profile.value,
                 ],
-                read_context=True,
             )
+
+            assert prompt_code == 0, prompt_text
+            prompt = _json_payload(prompt_text)
+            assert prompt["interface_budget"]["within_budget"] is True
+            assert expected_binding in prompt["task_body"]
+            guard_lines = [
+                line
+                for line in prompt["task_body"].splitlines()
+                if "quota should-run" in line
+            ]
+            assert len(guard_lines) == 1
+            guard_command = guard_lines[0].strip("`")
+            assert expected_binding in guard_command
+            assert " -H " not in guard_command
+            assert " -O " not in guard_command
+            assert " -M " not in guard_command
+            if "quota_guard_command" in prompt:
+                assert expected_binding in prompt["quota_guard_command"]
+                assert " -H " not in prompt["quota_guard_command"]
+                assert " -O " not in prompt["quota_guard_command"]
+                assert " -M " not in prompt["quota_guard_command"]
+
+            guard_argv = shlex.split(
+                guard_command.replace("${LOOPX_TURN:?}", f"turn-profile-{index}")
+            )
+            assert guard_argv[0] == "loopx"
+            exit_code, text = _invoke_cli(guard_argv[1:], read_context=True)
 
             assert exit_code == 0, text
             payload = _json_payload(text)

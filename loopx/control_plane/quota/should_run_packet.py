@@ -38,6 +38,7 @@ from ..agents.agent_scope_frontier import (
     read_frontier_action,
 )
 from ..goals.goal_frontier import AUTONOMOUS_REPLAN_REQUIRED_MODE
+from ..goals.peer_coordination_digest_source import attach_turn_peer_coordination_digest
 from ..quota.decision_summary import (
     quota_decision_agent_id,
     refine_quota_recommended_action,
@@ -1415,6 +1416,7 @@ def _build_quota_should_run_payload(
     turn_instance_id: str | None = None,
     include_agent_todo_detail: bool = False,
     runtime_root: str | Path | None = None,
+    workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
     scheduler_state_read_observer: (
         Callable[[Mapping[str, Any]], None] | None
@@ -1443,6 +1445,7 @@ def _build_quota_should_run_payload(
         runtime_root=_interaction_runtime_root(runtime_root, prepared.status_payload),
         goal_id=prepared.safe_goal_id,
         agent_id=quota_decision_agent_id(payload) or prepared.requested_agent_id,
+        workspace_path=workspace_path,
         obligation=(
             payload["execution_obligation"]
             if isinstance(payload.get("execution_obligation"), dict)
@@ -1519,6 +1522,8 @@ def _build_quota_should_run_payload(
             "interaction_contract": payload["interaction_contract"],
             "selection_context": action_selection_context(payload),
         })
+    attach_turn_peer_coordination_digest(payload, prepared=prepared, turn_instance_id=turn_instance_id,
+        runtime_root=_interaction_runtime_root(runtime_root, prepared.status_payload))
     return payload
 
 

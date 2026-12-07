@@ -82,7 +82,7 @@ for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) 
       assert.equal(await page.locator('.coord-row').count(), 0);
       const choiceRow = list.getByRole('menuitem', { name: /claude/i }).first();
       assert.ok(await choiceRow.locator('svg').count());
-      const shots = process.env.LOOCHAT_E2E_SHOTS_DIR ?? '/tmp/loochat-coordination-shots'; mkdirSync(shots, { recursive: true });
+      const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR ?? '/tmp/loochat-coordination-shots'; mkdirSync(shots, { recursive: true });
       await page.screenshot({ path: `${shots}/${phone ? 'phone' : 'desktop'}-${colorScheme}-menu.png` });
       await choiceRow.click();
       assert.equal(await box.inputValue(), 'Keep this draft while choosing a collaborator');

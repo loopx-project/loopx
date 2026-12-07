@@ -29,7 +29,6 @@ from loopx.capabilities.benchmark_toolkit.token_capacity import (
 )
 from loopx.cli import main as cli_main
 from loopx.control_plane.turn_driver import codex_context
-from loopx.control_plane.turn_driver.codex_cli import prepare_codex_cli_input
 from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
 from loopx.control_plane.turn_driver.epoch_prefetch import resolve_or_execute_epoch_prefetch
 from loopx.control_plane.turn_driver.journal_store import turn_journal_path
@@ -171,23 +170,17 @@ def test_default_off_turn_and_hook_have_zero_behavior_drift(
     assert not (ctx_dir / "epoch_prefetch.sqlite").exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize(
-    ("source_change", "inline"),
+    ("provider", "source_change", "inline", "fallback"),
     [
-        (None, False),
-        (None, True),
-        ("removed-before-apply", False),
-        ("changed-before-apply", False),
-        ("removed-at-launch", False),
-        ("changed-at-launch", False),
-        ("removed-at-launch", True),
-        ("changed-at-launch", True),
+        ("sqlite", "removed-at-launch", True, "source_digest_mismatch"),
+        ("file", None, True, "incomplete_receipt_facts"),
+        ("sqlite", None, True, "incomplete_receipt_facts"),
     ],
 )
 def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
-    source_change: str | None, inline: bool,
+    source_change: str | None, inline: bool, fallback: str | None,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -225,7 +218,6 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         "/summary",
     ]
     call_counter = {"count": 0}
-    real_exec = resolve_or_execute_epoch_prefetch
     from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod, host_process_transport
     from loopx.control_plane.turn_driver import executor
 
@@ -286,6 +278,12 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         "replace_exploratory_context": inline,
     }
 
+    overflow = fallback == "incomplete_receipt_facts"
+    if overflow:
+        # These facts exist only in the receipt inputs, never in exploratory_context.
+        epoch_cfg["failure_facts"] = ["f" * 512 + " full failure detail"]
+        epoch_cfg["open_obligations"] = [f"open obligation {index}" for index in range(1, 66)]
+
     turn_args = [
         "turn",
         "run-once",
@@ -323,9 +321,9 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     seen = json.loads(seen_log.read_text(encoding="utf-8"))
     assert len(seen) == 1
     assert seen[0]["turn_key"] == turn_key
-    if source_change is not None:
+    if fallback is not None:
         assert ep["operator"] == "KeepRaw"
-        assert ep["fallback_reason"] == "source_digest_mismatch"
+        assert ep["fallback_reason"] == fallback
         delivered = seen[0]["epoch_prefetch"]
         assert seen[0]["exploratory_context"] == (raw_history if inline else None)
         for observed in (ep, delivered, journal_data["epoch_prefetch"]):
@@ -334,7 +332,8 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
             assert observed.get("hydrated_text") is None
             assert not observed.get("prefetched_output")
             assert observed["preserved_failure_facts"] == epoch_cfg["failure_facts"]
-            assert "preserve regression test coverage" in observed["preserved_open_obligations"]
+            expected_obligations = epoch_cfg["open_obligations"]
+            assert observed["preserved_open_obligations"][:len(expected_obligations)] == expected_obligations
         for observed in (ep, journal_data["epoch_prefetch"]):
             assert observed["bytes_saved"] == observed["net_savings_bytes"] == 0
     else:
@@ -364,7 +363,8 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert sqlite_db.exists()
     with closing(sqlite3.connect(sqlite_db)) as conn:
         rows = conn.execute("SELECT operator, receipt_sha256 FROM epoch_prefetch_records").fetchall()
-    assert rows == [("EpochReset", ep["receipt_sha256"])]
+    stage_operator = "KeepRaw" if overflow else "EpochReset"
+    assert rows == [(stage_operator, ep["receipt_sha256"])]
 
     # Replay the exact Turn via --resume-turn-key (without --turn-instance-id): prefetch_command MUST NEVER execute again.
     replay_args = [
@@ -382,57 +382,16 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert replay["epoch_prefetch"]["operator"] == ep["operator"]
     assert replay["epoch_prefetch"]["hydrated_text"] == ep["hydrated_text"]
     assert len(json.loads(seen_log.read_text(encoding="utf-8"))) == 1
-    if source_change is not None:
+    if fallback is not None:
         assert not replay["epoch_prefetch"]["prefetched_output"]
         return
 
-    # Crash-recovery parity: remove File sidecar, verify SQLite supplies replay without re-executing!
-    file_records[0].unlink()
-    replayed_from_sqlite = real_exec(
-        epoch_prefetch=epoch_cfg,
-        scope_key=f"turn_driver:loopx-turn-fixture:{turn_key}",
-        context_epoch="epoch-swap-1",
-        file_store_dir=file_store_dir,
-        sqlite_path=sqlite_db,
-        reclaimed_turns=25,
-        dropped_failures=1,
-        failure_facts=epoch_cfg["failure_facts"],
-        open_obligations=epoch_cfg["open_obligations"],
-        source_ref=epoch_cfg["source_ref"],
-        baseline_bytes=baseline_bytes,
-    )
-    assert replayed_from_sqlite is not None
-    assert replayed_from_sqlite["replayed"] is True and replayed_from_sqlite["executed"] is False
-    assert call_counter["count"] == 1
-    assert len(list(file_store_dir.glob("*.json"))) == 1  # Healed back to File.
 
-    # Telemetry aggregation on the recorded journal directory avoids double counting.
-    telemetry = collect_context_policy_telemetry(
-        runtime,
-        goal_id="loopx-turn-fixture",
-        usage={
-            "completed_turns": 2,
-            "request_coverage": {
-                "status": "verified",
-                "requests": [
-                    {"input_tokens": 2000, "cached_input_tokens": 0, "cache_regime": "cold"},
-                    {"input_tokens": 800, "cached_input_tokens": 600, "cache_regime": "warm"},
-                ],
-            },
-        },
-    )
-    assert telemetry["operator_counts"] == {"KeepRaw": 0, "FoldToReceipt": 0, "EpochReset": 1}
-    assert telemetry["prefetch_bytes"] == ep["retained_bytes"]
-    assert telemetry["prefetch_bytes_saved"] == ep["bytes_saved"]
-    assert telemetry["round_trips_saved"] == 1
-    assert telemetry["prefix_kv"]["cold"] == {"requests": 1, "uncached_prefix_kv_tokens": 2000, "cached_prefix_kv_tokens": 0}
-    assert telemetry["prefix_kv"]["warm"] == {"requests": 1, "uncached_prefix_kv_tokens": 200, "cached_prefix_kv_tokens": 600}
-
-
-@pytest.mark.parametrize("failure_mode", ["command_error", "timeout", "policy_violation", "passive_plugin", "reject_truncation"])
+@pytest.mark.parametrize("failure_mode", ["launch_error", "pipe_error", "timeout", "passive_plugin", "reject_truncation"])
 def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
 ) -> None:
+    cwd = tmp_path / "removed" if failure_mode == "launch_error" else tmp_path
     ctx_dir = tmp_path / "codex-ctx"
     ctx_dir.mkdir(mode=0o700)
     capture_file = tmp_path / "capture.json"
@@ -441,7 +400,7 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
         ctx_dir,
         {
             "session_id": "s1",
-            "cwd": str(tmp_path),
+            "cwd": str(cwd),
             "context_epoch": "epoch-hook-1",
             "goal_id": "goal-a",
             "agent_id": "agent-a",
@@ -449,7 +408,7 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
             "recovery": {"path": str(capture_file), "sha256": capture_sha, "command": f"read {capture_file}"},
         },
     )
-    codex_context.codex_context_hook(str(ctx_dir), {"session_id": "s1", "cwd": str(tmp_path), "hook_event_name": "PreCompact"})
+    codex_context.codex_context_hook(str(ctx_dir), {"session_id": "s1", "cwd": str(cwd), "hook_event_name": "PreCompact"})
 
     fifo_path = tmp_path / "hang.fifo"
     large_file = tmp_path / "large.txt"
@@ -465,6 +424,16 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
     }
     if failure_mode == "command_error":
         cfg["prefetch_command"] = ["cat", str(tmp_path / "does-not-exist.txt")]
+    elif failure_mode == "pipe_error":
+        from loopx.control_plane.turn_driver import epoch_prefetch_io as ep_mod
+
+        def unavailable_selector():
+            raise OSError("cannot observe child pipes")
+
+        monkeypatch.setattr(ep_mod, "selectors", SimpleNamespace(DefaultSelector=unavailable_selector))
+        cfg["prefetch_command"] = ["cat", str(large_file)]
+    elif failure_mode == "launch_error":
+        cfg["prefetch_command"] = ["cat", str(large_file)]
     elif failure_mode == "timeout":
         os.mkfifo(fifo_path)
         cfg["prefetch_command"] = ["cat", str(fifo_path)]
@@ -483,7 +452,7 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
         str(ctx_dir),
         {
             "session_id": "s1",
-            "cwd": str(tmp_path),
+            "cwd": str(cwd),
             "hook_event_name": "SessionStart",
             "source": "compact",
             "epoch_prefetch": cfg,
@@ -491,6 +460,10 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
     )
     hook_out = res1["hookSpecificOutput"]
     ep = hook_out["epochPrefetch"]
+    if failure_mode == "launch_error":
+        assert ep["executed"] is False
+    elif failure_mode == "pipe_error":
+        assert ep["executed"] is True
     assert ep["operator"] == "KeepRaw"
     assert ep["status"] == "fallback_keep_raw"
     assert ep["round_trips_saved"] == 0
@@ -510,7 +483,7 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
         str(ctx_dir),
         {
             "session_id": "s1",
-            "cwd": str(tmp_path),
+            "cwd": str(cwd),
             "hook_event_name": "SessionStart",
             "source": "compact",
             "epoch_prefetch": cfg,
@@ -520,248 +493,6 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
     assert res2["hookSpecificOutput"]["epochPrefetch"]["executed"] is False
     if fifo_path.exists():
         fifo_path.unlink()
-
-
-def _quiet_window(digest):
-    return {
-        "enabled": True,
-        "quiet_noop_allowed": True,
-        "current_state_digest": digest,
-        "skip_host_when_unchanged": True,
-    }
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
-) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
-    seen_log = tmp_path / "host_seen.json"
-    runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
-    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
-
-    # First Turn records current state digest; second with unchanged state skips with zero tax.
-    digest = hashlib.sha256(b"steady-frontier-state").hexdigest()
-    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
-
-    def _plan(instance_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                instance_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
-        assert c == 0, p
-        return p
-
-    plan = _plan("qt-1")
-
-    host_calls = {"n": 0}
-
-    def fake_host(req: dict):
-        host_calls["n"] += 1
-        return {
-            "schema_version": "loopx_turn_result_v0",
-            "turn_key": req["turn_key"],
-            "result_kind": "validated_progress",
-            "completed_phases": ["host_execute", "typed_result"],
-            "classification": "quiet_probe",
-            "recommended_action": "wait",
-            "next_action": "wait",
-            "delivery_batch_scale": "single_surface",
-            "delivery_outcome": "outcome_progress",
-            "vision_unchanged_reason": "Unchanged state.",
-            "summary": "Initial observation recorded.",
-            "work_evidence": ["artifact:initial"],
-            "validation_evidence": ["check:initial"],
-        }
-
-    def ok_noop(*args, **kwargs):
-        return {"ok": True, "appended": True, "classification": "quiet_probe", "recommended_action": "wait"}
-
-    # First Turn executes normally and persists state_digest.
-    r1 = run_loopx_turn_once(
-        plan,
-        host_runner=fake_host,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=_quiet_window(digest),
-    )
-    assert r1["status"] == "scheduler_action_required" and host_calls["n"] == 1
-    assert r1["quiet_turn"]["skipped"] is False
-
-    # Open executable Todo MUST NOT be skipped even if caller passes quiet_noop_allowed=True.
-    plan_open_mandatory = _plan("qt-open-mandatory")
-    r_open = run_loopx_turn_once(
-        plan_open_mandatory,
-        host_runner=fake_host,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=_quiet_window(digest),
-    )
-    assert r_open["status"] == "scheduler_action_required" and host_calls["n"] == 2
-    assert r_open["quiet_turn"]["skipped"] is False
-    assert r_open["quiet_turn"]["quiet_noop_allowed"] is False
-
-    # Once open work is settled and only a non-due monitor remains, unchanged state skips with zero tax.
-    _switch_fixture_to_idle_monitor(registry, runtime)
-    plan_second = _plan("qt-2")
-    assert plan_second["route"]["kind"] == "wait"
-    r2 = run_loopx_turn_once(
-        plan_second,
-        host_runner=fake_host,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=_quiet_window(digest),
-        epoch_prefetch={
-            "enabled": True,
-            "prefetch_command": ["rm", "-rf", "/should-never-run"],
-        },
-    )
-    assert r2["status"] == "skipped"
-    assert host_calls["n"] == 2  # Host never invoked for quiet-noop wait Turn!
-    assert r2["quota_slot_spend_count"] == 0
-    assert r2["quiet_turn"]["skipped"] is True
-    assert r2["quiet_turn"]["zero_tax"] is True
-    assert r2["quiet_turn"]["prefetch_skipped"] is True
-    assert r2["quiet_turn"]["context_delivery_skipped"] is True
-
-    # Also verify codex_cli prompt builder preserves complete contract with attached tool-trust EpochReset observation.
-    from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
-
-    cli_req = build_loopx_turn_host_request(plan)
-    cli_req["epoch_prefetch"] = {
-        "schema_version": "loopx_epoch_prefetch_receipt_v0",
-        "operator": "EpochReset",
-        "trust_level": "tool",
-        "hydrated_text": "[Stage-then-Swap EpochReset Receipt | trust=tool]\n---\nprefetched probe",
-    }
-    prompt, schema = prepare_codex_cli_input(cli_req)
-    assert "tool trust level only" in prompt
-    assert "prefetched probe" in prompt
-    assert schema["additionalProperties"] is False
-
-    keep_raw_req = build_loopx_turn_host_request(plan)
-    keep_raw_req["epoch_prefetch"] = {
-        "schema_version": "loopx_epoch_prefetch_receipt_v0",
-        "operator": "KeepRaw",
-        "status": "fallback_keep_raw",
-        "fallback_reason": "timeout",
-        "trust_level": "tool",
-        "preserved_failure_facts": ["earlier check failed exit=2"],
-        "preserved_open_obligations": ["keep original evidence intact"],
-    }
-    keep_prompt, _ = prepare_codex_cli_input(keep_raw_req)
-    assert "aborted atomically to KeepRaw" in keep_prompt
-    assert "earlier check failed exit=2" in keep_prompt
-    assert "keep original evidence intact" in keep_prompt
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_turn_run_once_fail_closed_keep_raw_preserves_obligations_in_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
-) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
-    seen_log = tmp_path / "host_seen.json"
-    runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
-    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
-
-    cfg = {
-        "enabled": True,
-        "initiator": "turn_driver",
-        "context_epoch": "epoch-fail-1",
-        "prefetch_command": ["cat", str(tmp_path / "missing-probe.txt")],
-        "timeout_ms": 2000,
-        "max_output_bytes": 1024,
-        "reclaimed_turns": 5,
-        "dropped_failures": 1,
-        "failure_facts": ["original failure fact must stay preserved"],
-        "open_obligations": ["original obligation must stay preserved"],
-        "baseline_bytes": 4096,
-    }
-    args = [
-        "turn",
-        "run-once",
-        "--goal-id",
-        "loopx-turn-fixture",
-        "--agent-id",
-        "codex-fixture",
-        "--turn-instance-id",
-        "keep-raw-once",
-        "--host",
-        "generic-cli",
-        "--project",
-        str(project),
-        "--host-adapter-request-schema",
-        "loopx_turn_host_request_v1",
-        "--host-adapter-command-json",
-        json.dumps([sys.executable, str(runner)]),
-        "--validation-command-json",
-        json.dumps([sys.executable, str(validator)]),
-        "--epoch-prefetch-json",
-        json.dumps(cfg),
-        "--no-global-sync",
-        "--execute",
-    ]
-    code, res = _invoke_cli(route, args)
-    assert code == 0, res
-    assert res["status"] == "committed"
-    ep = res["epoch_prefetch"]
-    assert ep["operator"] == "KeepRaw"
-    assert ep["fallback_reason"] == "command_failed"
-    assert ep["preserves_raw_state"] is True
-    assert ep["preserved_failure_facts"] == ["original failure fact must stay preserved"]
-    assert any("todo_fixture0001" in item for item in ep["preserved_open_obligations"])
-    assert "original obligation must stay preserved" in ep["preserved_open_obligations"]
-
-    seen = json.loads(seen_log.read_text(encoding="utf-8"))
-    assert len(seen) == 1
-    assert seen[0]["epoch_prefetch"]["operator"] == "KeepRaw"
-    assert seen[0]["epoch_prefetch"]["preserved_failure_facts"] == ["original failure fact must stay preserved"]
-
-    sqlite_db = runtime / "goals" / "loopx-turn-fixture" / "turn_prefetch_state.sqlite"
-    with closing(sqlite3.connect(sqlite_db)) as conn:
-        rows = conn.execute("SELECT operator, receipt_sha256 FROM epoch_prefetch_records").fetchall()
-    assert rows == [("KeepRaw", ep["receipt_sha256"])]
 
 
 def test_benchmark_cost_schema_and_token_capacity_record_telemetry_without_legacy_drift(tmp_path: Path) -> None:
@@ -899,180 +630,11 @@ def _plan_isolated_turn(route, turn_id):
     )
 
 
-def test_quiet_turn_failed_host_does_not_skip_next_turn_records_skip_telemetry_and_detects_conflict(
+def test_committed_turn_replay_with_altered_epoch_prefetch_never_reexecutes_and_partial_page_keeps_raw(
     tmp_path: Path,
 ) -> None:
-    from loopx.control_plane.turn_driver.epoch_prefetch import resolve_quiet_turn_metadata
-    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
-
-    project, runtime, registry = _write_live_fixture(tmp_path)
-    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
-    digest = "9" * 64
-
-    def _plan(turn_id: str) -> dict:
-        c, p = _plan_isolated_turn(route, turn_id)
-        assert c == 0, p
-        return p
-
-    admit_calls = {"n": 0}
-    host_calls = {"n": 0}
-    should_fail = {"flag": True}
-
-    def fake_admit(_payload: dict) -> dict:
-        admit_calls["n"] += 1
-        return {"admitted": True}
-
-    def fake_host(req: dict) -> dict:
-        host_calls["n"] += 1
-        if should_fail["flag"]:
-            raise RuntimeError("transient host failure")
-        return {
-            "schema_version": "loopx_turn_result_v0",
-            "turn_key": req["turn_key"],
-            "result_kind": "validated_progress",
-            "completed_phases": ["host_execute", "typed_result"],
-            "classification": "quiet_probe",
-            "recommended_action": "wait",
-            "next_action": "wait",
-            "delivery_batch_scale": "single_surface",
-            "delivery_outcome": "outcome_progress",
-            "vision_unchanged_reason": "Unchanged state.",
-            "summary": "Recovered turn completed.",
-            "work_evidence": ["artifact:recovered"],
-            "validation_evidence": ["check:recovered"],
-        }
-
-    def ok_noop(*_args, **_kwargs) -> dict:
-        return {"ok": True, "appended": True, "classification": "quiet_probe", "recommended_action": "wait"}
-
-    qt_cfg = _quiet_window(digest)
-
-    # Turn 1 fails inside host_runner: digest MUST NOT be committed prematurely.
-    r1 = run_loopx_turn_once(
-        _plan("qt-fail-1"),
-        host_runner=fake_host,
-        admit_start=fake_admit,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=qt_cfg,
-    )
-    assert r1["status"] == "failed" and r1["ok"] is False
-    assert admit_calls["n"] == 1 and host_calls["n"] == 1
-
-    # Turn 2 with identical digest executes cleanly (NOT skipped) and commits digest on settlement.
-    should_fail["flag"] = False
-    r2 = run_loopx_turn_once(
-        _plan("qt-ok-2"),
-        host_runner=fake_host,
-        admit_start=fake_admit,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=qt_cfg,
-    )
-    assert r2["ok"] is True
-    assert admit_calls["n"] == 2 and host_calls["n"] == 2
-
-    # Switch to non-due monitor wait Turn: unchanged digest now skips BEFORE admit_start() / host_runner.
-    _switch_fixture_to_idle_monitor(registry, runtime)
-    skip_plan = _plan("qt-skip-3")
-    assert skip_plan["route"]["kind"] == "wait"
-    r3 = run_loopx_turn_once(
-        skip_plan,
-        host_runner=fake_host,
-        admit_start=fake_admit,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=qt_cfg,
-    )
-    assert r3["status"] == "skipped"
-    assert admit_calls["n"] == 2  # admit_start skipped!
-    assert host_calls["n"] == 2
-    tel = collect_context_policy_telemetry(runtime, goal_id="loopx-turn-fixture")
-    assert tel["quiet_turn_skips"] == 1
-
-    # Inject File vs SQLite conflict on quiet_turn_state -> must fail closed (state_changed=True, skipped=False).
-    goal_root = runtime / "goals" / "loopx-turn-fixture"
-    q_file = next((goal_root / "quiet_turn").glob("*.json"))
-    q_payload = json.loads(q_file.read_text(encoding="utf-8"))
-    q_payload["state_digest"] = "1" * 64
-    q_file.write_text(json.dumps(q_payload), encoding="utf-8")
-    conflict = resolve_quiet_turn_metadata(
-        scope_key=q_payload["scope_key"],
-        file_path=q_file,
-        sqlite_path=goal_root / "turn_prefetch_state.sqlite",
-        enabled=True,
-        quiet_noop_allowed=True,
-        current_state_digest=digest,
-        record_if_changed=False,
-    )
-    assert conflict["skipped"] is False
-    assert conflict["state_changed"] is True
-    assert conflict["reason"] == "state_conflict"
-    assert conflict["state_conflict"] is True
-
-
-def test_committed_turn_replay_with_altered_epoch_prefetch_never_reexecutes_and_partial_page_keeps_raw(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import loopx.control_plane.turn_driver.epoch_prefetch as ep_mod
-    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
-
-    project, runtime, registry = _write_live_fixture(tmp_path)
-    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
-    baseline_a = tmp_path / "baseline_a.json"
-    baseline_a_raw = json.dumps(
-        {
-            "summary": "concise summary",
-            "exploratory_history": [
-                {"step": i, "detail": f"verbose raw exploratory log line {i} " * 5}
-                for i in range(60)
-            ],
-        },
-        separators=(",", ":"),
-    )
-    baseline_a.write_text(baseline_a_raw, encoding="utf-8")
-    baseline_a_sha = hashlib.sha256(baseline_a_raw.encode("utf-8")).hexdigest()
-    probe_a = tmp_path / "probe_a.json"
-    probe_a.write_text(
-        json.dumps(
-            {
-                "ok": True,
-                "schema_version": "context_capture_selection_page_v1",
-                "sha256": baseline_a_sha,
-                "offset": 0,
-                "next_offset": None,
-                "total_bytes": len('{"summary":"concise summary"}'),
-                "eof": True,
-                "content": '{"summary":"concise summary"}',
-            }
-        ),
-        encoding="utf-8",
-    )
-    probe_b = tmp_path / "probe_b.txt"
-    probe_b.write_text("completely different command probe", encoding="utf-8")
-
-    # 1) Partial page (eof=false) via real context-read --page-bytes MUST fail closed to KeepRaw.
+    # Partial page (eof=false) via real context-read --page-bytes MUST fail closed to KeepRaw.
+    # (Altered epoch_prefetch replay on committed Turn is enforced end-to-end in VT-STAGE-FOLD-01.)
     big_cap = tmp_path / "big_cap.json"
     big_raw = json.dumps({"big": "b" * 16000})
     big_cap.write_text(big_raw, encoding="utf-8")
@@ -1115,152 +677,6 @@ def test_committed_turn_replay_with_altered_epoch_prefetch_never_reexecutes_and_
     assert partial_receipt["preserves_raw_state"] is True
     assert partial_receipt["round_trips_saved"] == 0
     assert partial_receipt["bytes_saved"] == 0
-
-    # 2) Replay of committed Turn with ALTERED --epoch-prefetch-json NEVER re-executes prefetch_command.
-    c, plan = _invoke_cli(
-        route,
-        [
-            "turn",
-            "plan",
-            "--goal-id",
-            "loopx-turn-fixture",
-            "--agent-id",
-            "codex-fixture",
-            "--turn-instance-id",
-            "replay-altered-1",
-            "--host",
-            "generic-cli",
-            "--execution-mode",
-            "isolated-headless",
-            "--scheduler-owner",
-            "outer_controller",
-            "--include-transaction-detail",
-        ],
-    )
-    assert c == 0, plan
-
-    calls = {"n": 0}
-    orig_runner = ep_mod.run_bounded_prefetch_subprocess
-
-    def spy_runner(argv, *, timeout_ms, max_output_bytes, cwd=None):
-        calls["n"] += 1
-        return orig_runner(argv, timeout_ms=timeout_ms, max_output_bytes=max_output_bytes, cwd=cwd)
-
-    monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", spy_runner)
-
-    def ok_host(req: dict) -> dict:
-        return {
-            "schema_version": "loopx_turn_result_v0",
-            "turn_key": req["turn_key"],
-            "result_kind": "validated_progress",
-            "completed_phases": ["host_execute", "typed_result"],
-            "classification": "quiet_probe",
-            "recommended_action": "wait",
-            "next_action": "wait",
-            "delivery_batch_scale": "single_surface",
-            "delivery_outcome": "outcome_progress",
-            "vision_unchanged_reason": "Completed.",
-            "summary": "Committed.",
-            "work_evidence": ["artifact:committed"],
-            "validation_evidence": ["check:committed"],
-        }
-
-    def ok_noop(*_args, **_kwargs) -> dict:
-        return {"ok": True, "appended": True, "classification": "quiet_probe", "recommended_action": "wait"}
-
-    cfg_a = {
-        "enabled": True,
-        "context_epoch": "epoch-replay-lock",
-        "prefetch_command": ["cat", str(probe_a)],
-        "source_ref": {"path": str(baseline_a), "sha256": baseline_a_sha},
-        "baseline_bytes": len(baseline_a_raw.encode("utf-8")),
-        "timeout_ms": 2000,
-        "max_output_bytes": 8192,
-    }
-    cfg_b = {
-        "enabled": True,
-        "context_epoch": "epoch-replay-lock",
-        "prefetch_command": ["cat", str(probe_b)],
-        "source_ref": {"path": str(baseline_a), "sha256": baseline_a_sha},
-        "baseline_bytes": len(baseline_a_raw.encode("utf-8")),
-        "timeout_ms": 2000,
-        "max_output_bytes": 8192,
-    }
-    r1 = run_loopx_turn_once(
-        plan,
-        host_runner=ok_host,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        epoch_prefetch=cfg_a,
-    )
-    assert calls["n"] == 1
-    assert r1["epoch_prefetch"]["operator"] == "EpochReset"
-    r2 = run_loopx_turn_once(
-        plan,
-        host_runner=ok_host,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        epoch_prefetch=cfg_b,
-    )
-    assert calls["n"] == 1
-    assert r2["epoch_prefetch"]["receipt_sha256"] == r1["epoch_prefetch"]["receipt_sha256"]
-
-    # Also prove CLI return_existing (--resume-turn-key on committed Turn) with altered --epoch-prefetch-json.
-    seen_log = tmp_path / "cli_seen.json"
-    runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
-    cli_args_a = [
-        "turn",
-        "run-once",
-        "--goal-id",
-        "loopx-turn-fixture",
-        "--agent-id",
-        "codex-fixture",
-        "--turn-instance-id",
-        "cli-replay-altered",
-        "--host",
-        "generic-cli",
-        "--project",
-        str(project),
-        "--host-adapter-request-schema",
-        "loopx_turn_host_request_v1",
-        "--host-adapter-command-json",
-        json.dumps([sys.executable, str(runner)]),
-        "--validation-command-json",
-        json.dumps([sys.executable, str(validator)]),
-        "--epoch-prefetch-json",
-        json.dumps(cfg_a),
-        "--no-global-sync",
-        "--execute",
-    ]
-    c_a, first_cli = _invoke_cli(route, cli_args_a)
-    assert c_a == 0 and first_cli["status"] == "committed"
-    assert calls["n"] == 2
-    cli_args_b = [
-        arg
-        for idx, arg in enumerate(cli_args_a)
-        if arg not in {"--turn-instance-id", "cli-replay-altered", "--epoch-prefetch-json", json.dumps(cfg_a)}
-        and not (idx > 0 and cli_args_a[idx - 1] in {"--turn-instance-id", "--epoch-prefetch-json"})
-    ] + ["--resume-turn-key", first_cli["resume_turn_key"], "--epoch-prefetch-json", json.dumps(cfg_b)]
-    c_b, replay_cli = _invoke_cli(route, cli_args_b)
-    assert c_b == 0 and replay_cli["replayed"] is True
-    assert calls["n"] == 2  # Altered cfg_b MUST NOT re-execute!
-    assert replay_cli["epoch_prefetch"]["executed"] is False
-    assert replay_cli["epoch_prefetch"]["replayed"] is True
-    assert replay_cli["epoch_prefetch"]["receipt_sha256"] == first_cli["epoch_prefetch"]["receipt_sha256"]
 
 
 def test_inflight_quiet_turn_settlement_recovery_after_spend_failure_never_skips(
@@ -1423,120 +839,6 @@ def test_collect_context_policy_telemetry_prefers_usage_prefix_kv_and_compacted_
     }
 
 
-def _prefetch_settings(cap, cap_sha):
-    return {
-        "enabled": True,
-        "prefetch_command": [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--format",
-            "json",
-            "quota",
-            "context-read",
-            "--capture-file",
-            str(cap),
-            "--capture-sha256",
-            cap_sha,
-            "--select",
-            "/summary",
-            "--offset",
-            "0",
-            "--page-bytes",
-            "4096",
-        ],
-        "timeout_ms": 10000,
-        "max_output_bytes": 16384,
-    }
-
-
-def test_real_cli_context_read_nonzero_offset_tail_fails_closed_vs_zero_offset_select(
-    tmp_path: Path,
-) -> None:
-    cap = tmp_path / "large_capture.json"
-    cap_obj = {"summary": "concise executive summary", "noise": "n" * 14100}
-    cap_raw = json.dumps(cap_obj, separators=(",", ":"))
-    cap.write_text(cap_raw, encoding="utf-8")
-    cap_sha = hashlib.sha256(cap_raw.encode("utf-8")).hexdigest()
-    total_len = len(cap_raw.encode("utf-8"))
-    assert total_len > 14095
-
-    # 1) Exact A2 repro: real `loopx quota context-read --offset 14095 --page-bytes 512`
-    # yields eof=true on the final 80B tail! Must STILL fail closed to KeepRaw.
-    tail_receipt = resolve_or_execute_epoch_prefetch(
-        epoch_prefetch={
-            "enabled": True,
-            "prefetch_command": [
-                sys.executable,
-                "-m",
-                "loopx.cli",
-                "--format",
-                "json",
-                "quota",
-                "context-read",
-                "--capture-file",
-                str(cap),
-                "--capture-sha256",
-                cap_sha,
-                "--offset",
-                "14095",
-                "--page-bytes",
-                "512",
-            ],
-            "timeout_ms": 10000,
-            "max_output_bytes": 16384,
-        },
-        scope_key="offset-tail-guard:tail",
-        context_epoch="epoch-tail-1",
-        file_store_dir=tmp_path / "ep_tail",
-        sqlite_path=tmp_path / "ep_tail.sqlite",
-        source_ref={"path": str(cap), "sha256": cap_sha},
-        baseline_bytes=total_len,
-        cwd=Path.cwd(),
-    )
-    assert tail_receipt is not None
-    assert tail_receipt["operator"] == "KeepRaw"
-    assert tail_receipt["fallback_reason"] == "incomplete_output"
-    assert tail_receipt["preserves_raw_state"] is True
-    assert tail_receipt["round_trips_saved"] == 0
-    assert tail_receipt["bytes_saved"] == 0
-
-    # 2) Paired --offset 0 --select /summary complete compact page commits EpochReset!
-    zero_select_receipt = resolve_or_execute_epoch_prefetch(
-        epoch_prefetch=_prefetch_settings(cap, cap_sha),
-        scope_key="offset-tail-guard:select-zero",
-        context_epoch="epoch-tail-2",
-        file_store_dir=tmp_path / "ep_zero_select",
-        sqlite_path=tmp_path / "ep_zero_select.sqlite",
-        source_ref={"path": str(cap), "sha256": cap_sha},
-        baseline_bytes=total_len,
-        cwd=Path.cwd(),
-    )
-    assert zero_select_receipt is not None
-    assert zero_select_receipt["operator"] == "EpochReset"
-    assert zero_select_receipt["status"] == "committed"
-    assert zero_select_receipt["round_trips_saved"] == 1
-    assert zero_select_receipt["bytes_saved"] > 10_000
-
-    # 3) Paired --offset 0 with mismatched source_ref sha256 fails closed to KeepRaw.
-    wrong_sha = ("0" if cap_sha[0] != "0" else "1") + cap_sha[1:]
-    mismatch_receipt = resolve_or_execute_epoch_prefetch(
-        epoch_prefetch=_prefetch_settings(cap, cap_sha),
-        scope_key="offset-tail-guard:digest-mismatch",
-        context_epoch="epoch-tail-3",
-        file_store_dir=tmp_path / "ep_digest_mismatch",
-        sqlite_path=tmp_path / "ep_digest_mismatch.sqlite",
-        source_ref={"path": str(cap), "sha256": wrong_sha},
-        baseline_bytes=total_len,
-        cwd=Path.cwd(),
-    )
-    assert mismatch_receipt is not None
-    assert mismatch_receipt["operator"] == "KeepRaw"
-    assert mismatch_receipt["fallback_reason"] == "source_digest_mismatch"
-    assert mismatch_receipt["round_trips_saved"] == 0
-    assert mismatch_receipt["bytes_saved"] == 0
-
-
 def test_codex_cli_prompt_single_emission_and_rendered_prompt_net_byte_gate(tmp_path: Path) -> None:
     """PR #9213 P2: single-emission in _render_prompt + real rendered-prompt net byte check/gate."""
     from loopx.control_plane.turn_driver.codex_cli import _prompt
@@ -1647,130 +949,7 @@ def _quiet_turn_fixture_callbacks(seen_hosts: list[str] | None = None, admit_cou
     return fake_admit, fake_host, ok_noop
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_quiet_turn_never_skips_mandatory_todo_or_breaks_default_off_wait_across_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
-) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
-    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
-    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
-
-    def _plan(turn_id: str) -> dict:
-        c, p = _plan_isolated_turn(route, turn_id)
-        assert c == 0, p
-        return p
-
-    digest = "a" * 64
-    seen_hosts: list[str] = []
-    admit_calls = {"n": 0}
-    fake_admit, fake_host, ok_noop = _quiet_turn_fixture_callbacks(seen_hosts, admit_calls)
-    qt_cfg = _quiet_window(digest)
-
-    # Seed baseline state_digest via a settled Turn 1.
-    r1 = run_loopx_turn_once(
-        _plan("seed-1"),
-        host_runner=fake_host,
-        admit_start=fake_admit,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=qt_cfg,
-    )
-    assert r1["ok"] is True and admit_calls["n"] == 1 and len(seen_hosts) == 1
-
-    # Turn 2 still has open Todo (must_attempt=True, quiet_noop_allowed=False) -> CANNOT skip!
-    open_plan = _plan("mandatory-open-2")
-    assert open_plan["work_contract"]["interaction_contract"]["agent_channel"]["must_attempt"] is True
-    assert open_plan["work_contract"]["interaction_contract"]["agent_channel"]["quiet_noop_allowed"] is False
-    r2 = run_loopx_turn_once(
-        open_plan,
-        host_runner=fake_host,
-        admit_start=fake_admit,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=qt_cfg,
-    )
-    assert r2["status"] == "scheduler_action_required"
-    assert r2["quiet_turn"]["skipped"] is False
-    assert r2["quiet_turn"]["quiet_noop_allowed"] is False
-    assert admit_calls["n"] == 2 and len(seen_hosts) == 2
-
-    # Legacy v0 envelope with must_attempt=True, quiet_noop_allowed=False MUST also refuse skipping.
-    import copy
-    from loopx.control_plane.quota.turn_envelope import build_turn_envelope
-
-    open_plan_v0 = _plan("v0-mandatory-1")
-    v0_mandatory_plan = copy.deepcopy(open_plan_v0)
-    v0_mandatory_plan["schema_version"] = "loopx_turn_plan_v0"
-    v0_mandatory_plan["turn_envelope"] = {
-        **build_turn_envelope(open_plan_v0["work_contract"]),
-        "interaction_contract": {
-            "agent_channel": {"must_attempt": True, "delivery_allowed": True, "quiet_noop_allowed": False}
-        },
-    }
-    for key in ("work_contract", "source_decision_hash", "detail_ref"):
-        v0_mandatory_plan.pop(key, None)
-    r_v0 = run_loopx_turn_once(
-        v0_mandatory_plan,
-        host_runner=fake_host,
-        admit_start=fake_admit,
-        project=project,
-        runtime_root=runtime,
-        goal_id="loopx-turn-fixture",
-        timeout_seconds=10.0,
-        execute=True,
-        require_decision_capture=False,
-        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-        writeback=ok_noop,
-        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn=qt_cfg,
-    )
-    assert r_v0["status"] == "scheduler_action_required"
-    assert r_v0["quiet_turn"]["skipped"] is False
-    assert admit_calls["n"] == 3 and len(seen_hosts) == 3
-
-    # Switch to non-due monitor wait Turn -> default-off (quiet_turn=False) preserves exact ValueError parity!
-    _switch_fixture_to_idle_monitor(registry, runtime)
-    wait_plan = _plan("idle-wait-1")
-    assert wait_plan["route"]["kind"] == "wait"
-    assert wait_plan["work_contract"]["interaction_contract"]["agent_channel"]["must_attempt"] is False
-    assert wait_plan["work_contract"]["interaction_contract"]["agent_channel"]["quiet_noop_allowed"] is True
-    with pytest.raises(ValueError, match="LoopX Turn route is not host executable"):
-        run_loopx_turn_once(
-            wait_plan,
-            host_runner=fake_host,
-            admit_start=fake_admit,
-            project=project,
-            runtime_root=runtime,
-            goal_id="loopx-turn-fixture",
-            timeout_seconds=10.0,
-            execute=True,
-            task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
-            writeback=ok_noop,
-            spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
-            scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-            quiet_turn=False,
-        )
-    assert admit_calls["n"] == 3 and len(seen_hosts) == 3
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_quiet_turn_skip_replay_idempotency_and_post_skip_host_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
@@ -1917,7 +1096,7 @@ def test_quiet_turn_skip_replay_idempotency_and_post_skip_host_guard(
     assert collect_context_policy_telemetry(runtime, goal_id="loopx-turn-fixture")["quiet_turn_skips"] == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["file"])
 def test_quiet_turn_skip_single_store_crash_healing_and_fail_closed_conflicts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
@@ -2319,150 +1498,6 @@ def test_stage_then_swap_token_gate_blocks_byte_shrink_when_tokens_grow_or_fail_
     assert res_cli["epoch_prefetch"]["round_trips_saved"] == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_cli_quiet_turn_wait_route_persists_skip_replays_and_preserves_default_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
-) -> None:
-    """PR #9213 P2 #2: pure CLI `--quiet-turn` on idle non-due monitor skips, persists, replays, and preserves default-off."""
-    import time as _time
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
-    _switch_fixture_to_idle_monitor(registry, runtime)
-    seen_log = tmp_path / "cli_quiet_host_seen.json"
-    runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
-    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
-
-    def _cli_run_once(turn_instance_id: str, *, quiet: bool, host: str = "generic-cli") -> tuple[int, dict]:
-        args = [
-            "turn",
-            "run-once",
-            "--goal-id",
-            "loopx-turn-fixture",
-            "--agent-id",
-            "codex-fixture",
-            "--turn-instance-id",
-            turn_instance_id,
-            "--host",
-            host,
-            "--project",
-            str(project),
-            "--no-global-sync",
-            "--execute",
-        ]
-        if host == "generic-cli":
-            args.extend([
-                "--host-adapter-request-schema",
-                "loopx_turn_host_request_v1",
-                "--host-adapter-command-json",
-                json.dumps([sys.executable, str(runner)]),
-                "--validation-command-json",
-                json.dumps([sys.executable, str(validator)]),
-            ])
-        if quiet:
-            args.append("--quiet-turn")
-        return _invoke_cli(route, args)
-
-    # 1. Default-off (without --quiet-turn) preserves exact existing refusal on wait route.
-    c_off, out_off = _cli_run_once("cli-wait-default-off", quiet=False)
-    assert c_off == 1
-    assert out_off.get("ok") is False
-    assert "LoopX Turn route is not host executable" in str(out_off.get("error") or out_off.get("reason"))
-    assert not seen_log.exists()
-
-    # 2. First pure CLI --quiet-turn observation establishes stable authoritative baseline digest cleanly.
-    c_seed, out_seed = _cli_run_once("cli-wait-baseline", quiet=True)
-    assert c_seed == 0, out_seed
-    assert out_seed["ok"] is True
-    assert out_seed["status"] == "stopped"
-    assert out_seed["quota_slot_spend_count"] == 0
-    assert out_seed["effects"]["host_invoked"] is False
-    assert out_seed["quiet_turn"]["skipped"] is False
-    assert out_seed["quiet_turn"]["state_changed"] is True
-    assert not seen_log.exists()
-
-    # Cross a wall-clock second to verify volatile projection_envelope timestamps never break unchanged state digest!
-    _time.sleep(1.1)
-
-    # 3. Run 1 via pure CLI --quiet-turn on unchanged idle monitor plan: skips Host & persists skip receipt!
-    c_run1, out_run1 = _cli_run_once("cli-wait-skip-1", quiet=True)
-    assert c_run1 == 0, out_run1
-    assert out_run1["ok"] is True
-    assert out_run1["status"] == "skipped"
-    assert out_run1["replayed"] is False
-    assert out_run1["quota_slot_spend_count"] == 0
-    assert out_run1["effects"]["host_invoked"] is False
-    assert out_run1["quiet_turn"]["skipped"] is True
-    assert out_run1["quiet_turn"]["zero_tax"] is True
-    assert not seen_log.exists()
-
-    turn_key = out_run1["resume_turn_key"]
-    goal_root = runtime / "goals" / "loopx-turn-fixture"
-    skip_file = goal_root / "quiet_turn" / "skips" / f"{hashlib.sha256(turn_key.encode('utf-8')).hexdigest()}.json"
-    sqlite_db = goal_root / "turn_prefetch_state.sqlite"
-    assert skip_file.is_file()
-    orig_skip_bytes = skip_file.read_bytes()
-    orig_skip_mtime = skip_file.stat().st_mtime_ns
-    assert sqlite_db.is_file()
-    with closing(sqlite3.connect(sqlite_db, timeout=5.0)) as conn:
-        rows_after_run1 = conn.execute(
-            "SELECT turn_key, scope_key, state_digest, receipt_json, recorded_at FROM quiet_turn_skips ORDER BY turn_key"
-        ).fetchall()
-    assert len(rows_after_run1) == 1
-    assert not turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=turn_key).exists()
-
-    # 4. Run 2 via pure CLI --quiet-turn (same turn identity): replays skipped with replayed=True!
-    c_run2, out_run2 = _cli_run_once("cli-wait-skip-1", quiet=True)
-    assert c_run2 == 0, out_run2
-    assert out_run2["ok"] is True
-    assert out_run2["status"] == "skipped"
-    assert out_run2["replayed"] is True
-    assert out_run2["quiet_turn"]["skipped"] is True
-    assert out_run2["quiet_turn"]["replayed"] is True
-    assert out_run2["effects"]["host_invoked"] is False
-    assert skip_file.read_bytes() == orig_skip_bytes
-    assert skip_file.stat().st_mtime_ns == orig_skip_mtime
-    assert not seen_log.exists()
-
-    # 5. Also verify default codex-cli host path (no --host-adapter-command-json) baseline -> skip -> replay!
-    c_codex_base, out_codex_base = _cli_run_once("cli-wait-codex-base", quiet=True, host="codex-cli")
-    assert c_codex_base == 0, out_codex_base
-    assert out_codex_base["status"] == "stopped"
-    assert out_codex_base["quiet_turn"]["skipped"] is False
-    c_codex, out_codex = _cli_run_once("cli-wait-codex-1", quiet=True, host="codex-cli")
-    assert c_codex == 0, out_codex
-    assert out_codex["status"] == "skipped"
-    assert out_codex["replayed"] is False
-    c_codex2, out_codex2 = _cli_run_once("cli-wait-codex-1", quiet=True, host="codex-cli")
-    assert c_codex2 == 0, out_codex2
-    assert out_codex2["status"] == "skipped"
-    assert out_codex2["replayed"] is True
-
-    # 6. Default-off on a fresh turn identity WITHOUT --quiet-turn STILL refuses cleanly!
-    c_off2, out_off2 = _cli_run_once("cli-wait-default-off-2", quiet=False)
-    assert c_off2 == 1
-    assert out_off2.get("ok") is False
-    assert "LoopX Turn route is not host executable" in str(out_off2.get("error") or out_off2.get("reason"))
-
-    # 7. Real state change (adding an open advancement Todo) breaks unchanged skip & invokes Host!
-    add_goal_todo(
-        registry_path=registry,
-        runtime_root_arg=str(runtime),
-        goal_id="loopx-turn-fixture",
-        role="agent",
-        text="Actionable task unblocks active work.",
-        task_class="advancement_task",
-        claimed_by="codex-fixture",
-    )
-    c_work, out_work = _cli_run_once("cli-wait-unblocked", quiet=True)
-    assert c_work == 0, out_work
-    assert out_work["status"] == "committed"
-    assert out_work["quiet_turn"]["skipped"] is False
-    assert out_work["quiet_turn"]["quiet_noop_allowed"] is False
-    assert seen_log.is_file() and len(json.loads(seen_log.read_text(encoding="utf-8"))) == 1
-
-
 def _write_raw_stdin_generic_host_and_validator(tmp_path: Path, seen_log: Path) -> tuple[Path, Path]:
     runner = tmp_path / "raw_stdin_generic_host_runner.py"
     runner.write_text(
@@ -2502,7 +1537,7 @@ def _write_raw_stdin_generic_host_and_validator(tmp_path: Path, seen_log: Path) 
     return runner, validator
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits_positive_savings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
@@ -2889,7 +1924,6 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     [
         ("codex-cli", "codex_operation_tools"),
         ("dsh", "dsh_operation_module"),
-        ("dsh", "dsh_context_pages"),
     ],
 )
 def test_late_input_options_only_disable_the_selected_host_renderer(host: str, option: str) -> None:

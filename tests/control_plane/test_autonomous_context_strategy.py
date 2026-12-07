@@ -508,106 +508,118 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
 codex_home = Path(os.environ["CODEX_HOME"])
 log_path = Path({str(invocations_log)!r})
 existing_lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
 turn_idx = len(existing_lines) + 1
+is_resume = False
+session_id = f"sess-native-{{turn_idx}}"
 
-is_resume = "resume" in args
-out_idx = args.index("--output-last-message")
-output_path = Path(args[out_idx + 1])
-schema_idx = args.index("--output-schema")
-schema = json.loads(Path(args[schema_idx + 1]).read_text(encoding="utf-8"))
-
-if is_resume:
-    session_id = args[-2]
-else:
-    session_id = f"sess-native-{{turn_idx}}"
-
-rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
-prior_rollout = rollout_path.read_text(encoding="utf-8") if (is_resume and rollout_path.exists()) else ""
-if not prior_rollout:
-    prior_rollout = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
-
-# Extract turn_key from prompt JSON payload
-turn_key = ""
-for line in prompt.splitlines():
-    if line.startswith('{{"'):
-        obj = json.loads(line)
-        turn_key = obj.get("turn_key") or ""
-        break
-
-if turn_idx == 1:
-    # Simulate dense ~3,800-token exploratory tool trace in Turn 1 before settling Todo 1
-    exploration_blob = ("probe_trace: checked candidate kernel bounds and rejected naive quadratic branch. " * 260)
-    rollout_entry = json.dumps({{"type": "event_msg", "payload": {{"type": "agent_trace", "text": exploration_blob}}}}) + "\\n"
-    rollout_path.write_text(prior_rollout + rollout_entry, encoding="utf-8")
-    result_kind = "validated_completion"
-    proposal = json.dumps({{
-        "schema_version": "turn_context_strategy_proposal_v0",
-        "proposed_operator": "EpochReset",
-        "boundary_kind": "todo_settled",
-        "rationale": "Todo 1 settled after large exploration; start Todo 2 clean with git status",
-        "retain_raw_dependency": "",
-        "failure_facts": ["quadratic branch exceeded latency target"],
-        "open_obligations": ["implement Todo 2 with linear scan"],
-        "next_command": ["git", "status", "--short"],
-    }}, separators=(",", ":"))
-elif turn_idx == 2:
-    # Counterexample on Turn 2: active hypothesis depends on raw failing trace -> KeepRaw
-    active_trace = ("active_debug: edge case counterexample at index 17 needs exact raw assertion output. " * 60)
-    rollout_entry = json.dumps({{"type": "event_msg", "payload": {{"type": "agent_trace", "text": active_trace}}}}) + "\\n"
-    rollout_path.write_text(prior_rollout + rollout_entry, encoding="utf-8")
-    result_kind = "validated_progress"
-    proposal = json.dumps({{
-        "schema_version": "turn_context_strategy_proposal_v0",
-        "proposed_operator": "EpochReset",
-        "boundary_kind": "active_hypothesis",
-        "rationale": "Checking whether reset is allowed mid-debug",
-        "retain_raw_dependency": "Next step requires exact counterexample assertion line from live Turn 2 trace",
-    }}, separators=(",", ":"))
-else:
-    rollout_path.write_text(prior_rollout + '{{"type":"event_msg","payload":{{"type":"done"}}}}\\n', encoding="utf-8")
-    result_kind = "validated_completion"
-    proposal = ""
-
-msg = {{
-    "schema_version": "loopx_turn_result_v0",
-    "turn_key": turn_key,
-    "result_kind": result_kind,
-    "completed_phases": ["host_execute", "typed_result"],
-    "classification": f"turn_{{turn_idx}}_done",
-    "recommended_action": "continue",
-    "next_action": "advance",
-    "delivery_batch_scale": "single_surface",
-    "delivery_outcome": "outcome_progress",
-    "vision_unchanged_reason": "aligned with active goal",
-    "path_delta_mode": "unchanged",
-    "agent_vision_json": "",
-    "progress_observation_json": "",
-    "replan_successor_json": "",
-    "summary": f"Turn {{turn_idx}} finished ({{result_kind}})",
-    "work_evidence": [f"docs/stage.md#turn{{turn_idx}}"],
-    "validation_evidence": ["validator exited 0"],
-}}
-if "context_strategy_proposal_json" in schema.get("properties", {{}}):
-    msg["context_strategy_proposal_json"] = proposal
-
-log_record = {{
-    "turn_idx": turn_idx,
-    "is_resume": is_resume,
-    "session_id": session_id,
-    "prompt_chars": len(prompt),
-    "retained_rollout_chars": len(prior_rollout),
-    "effective_model_input_text": prior_rollout + prompt,
-    "has_handoff_receipt": "handoff_receipt" in prompt and "quadratic branch exceeded latency target" in prompt,
-}}
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(log_record) + "\\n")
-
-output_path.write_text(json.dumps(msg), encoding="utf-8")
-print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method, req_id, params = req.get("method"), req.get("id"), req.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        is_resume = method == "thread/resume"
+        session_id = params.get("threadId") or f"sess-native-{{turn_idx}}"
+        _send({{"id": req_id, "result": {{"thread": {{"id": session_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        schema = params.get("outputSchema") or {{}}
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": session_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
+        prior_rollout = rollout_path.read_text(encoding="utf-8") if (is_resume and rollout_path.exists()) else ""
+        if not prior_rollout:
+            prior_rollout = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
+        turn_key = ""
+        for pline in prompt.splitlines():
+            if pline.startswith('{{"'):
+                obj = json.loads(pline)
+                turn_key = obj.get("turn_key") or ""
+                break
+        if turn_idx == 1:
+            exploration_blob = ("probe_trace: checked candidate kernel bounds and rejected naive quadratic branch. " * 260)
+            rollout_entry = json.dumps({{"type": "event_msg", "payload": {{"type": "agent_trace", "text": exploration_blob}}}}) + "\\n"
+            rollout_path.write_text(prior_rollout + rollout_entry, encoding="utf-8")
+            result_kind = "validated_completion"
+            proposal = json.dumps({{
+                "schema_version": "turn_context_strategy_proposal_v0",
+                "proposed_operator": "EpochReset",
+                "boundary_kind": "todo_settled",
+                "rationale": "Todo 1 settled after large exploration; start Todo 2 clean with git status",
+                "retain_raw_dependency": "",
+                "failure_facts": ["quadratic branch exceeded latency target"],
+                "open_obligations": ["implement Todo 2 with linear scan"],
+                "next_command": ["git", "status", "--short"],
+            }}, separators=(",", ":"))
+        elif turn_idx == 2:
+            active_trace = ("active_debug: edge case counterexample at index 17 needs exact raw assertion output. " * 60)
+            rollout_entry = json.dumps({{"type": "event_msg", "payload": {{"type": "agent_trace", "text": active_trace}}}}) + "\\n"
+            rollout_path.write_text(prior_rollout + rollout_entry, encoding="utf-8")
+            result_kind = "validated_progress"
+            proposal = json.dumps({{
+                "schema_version": "turn_context_strategy_proposal_v0",
+                "proposed_operator": "EpochReset",
+                "boundary_kind": "active_hypothesis",
+                "rationale": "Checking whether reset is allowed mid-debug",
+                "retain_raw_dependency": "Next step requires exact counterexample assertion line from live Turn 2 trace",
+            }}, separators=(",", ":"))
+        else:
+            rollout_path.write_text(prior_rollout + '{{"type":"event_msg","payload":{{"type":"done"}}}}\\n', encoding="utf-8")
+            result_kind = "validated_completion"
+            proposal = ""
+        msg = {{
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": result_kind,
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": f"turn_{{turn_idx}}_done",
+            "recommended_action": "continue",
+            "next_action": "advance",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "aligned with active goal",
+            "path_delta_mode": "unchanged",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": "",
+            "summary": f"Turn {{turn_idx}} finished ({{result_kind}})",
+            "work_evidence": [f"docs/stage.md#turn{{turn_idx}}"],
+            "validation_evidence": ["validator exited 0"],
+        }}
+        if "context_strategy_proposal_json" in schema.get("properties", {{}}):
+            msg["context_strategy_proposal_json"] = proposal
+        log_record = {{
+            "turn_idx": turn_idx,
+            "is_resume": is_resume,
+            "session_id": session_id,
+            "prompt_chars": len(prompt),
+            "retained_rollout_chars": len(prior_rollout),
+            "effective_model_input_text": prior_rollout + prompt,
+            "has_handoff_receipt": "handoff_receipt" in prompt and "quadratic branch exceeded latency target" in prompt,
+        }}
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(log_record) + "\\n")
+        _send({{"method": "item/completed", "params": {{"threadId": session_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(msg)}}}}}})
+        _send({{"method": "turn/completed", "params": {{"threadId": session_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
 """,
             encoding="utf-8",
         )
@@ -797,68 +809,92 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
 codex_home = Path(os.environ["CODEX_HOME"])
 log_path = Path({str(invocations_log)!r})
 turn_idx = (len(log_path.read_text(encoding="utf-8").splitlines()) if log_path.exists() else 0) + 1
-is_resume = "resume" in args
-session_id = args[-2] if is_resume else f"sess-native-{{turn_idx}}"
-out_path = Path(args[args.index("--output-last-message") + 1])
+is_resume = False
+session_id = f"sess-native-{{turn_idx}}"
 
-rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
-prior = rollout_path.read_text(encoding="utf-8") if rollout_path.exists() else ""
-if not prior:
-    prior = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
-blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx == 1 else "done"
-rollout_path.write_text(prior + json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
-
-turn_key = ""
-for line in prompt.splitlines():
-    if line.startswith('{{"'):
-        turn_key = json.loads(line).get("turn_key") or ""
-        break
-
-proposal = ""
-if turn_idx == 1:
-    proposal = json.dumps({{
-        "schema_version": "turn_context_strategy_proposal_v0",
-        "proposed_operator": "EpochReset",
-        "boundary_kind": "todo_settled",
-        "rationale": "Todo 1 complete",
-        "failure_facts": ["stale-handoff-marker-fact"],
-        "open_obligations": ["todo-2-obligation"],
-        "next_command": ["git", "status", "--short"],
-    }}, separators=(",", ":"))
-
-out_path.write_text(json.dumps({{
-    "schema_version": "loopx_turn_result_v0",
-    "turn_key": turn_key,
-    "result_kind": "validated_completion",
-    "completed_phases": ["host_execute", "typed_result"],
-    "classification": f"turn_{{turn_idx}}_done",
-    "recommended_action": "continue",
-    "next_action": "advance",
-    "delivery_batch_scale": "single_surface",
-    "delivery_outcome": "outcome_progress",
-    "vision_unchanged_reason": "aligned",
-    "path_delta_mode": "unchanged",
-    "agent_vision_json": "",
-    "progress_observation_json": "",
-    "replan_successor_json": "",
-    "summary": f"Turn {{turn_idx}} finished",
-    "work_evidence": ["ok"],
-    "validation_evidence": ["ok"],
-    "context_strategy_proposal_json": proposal,
-}}), encoding="utf-8")
-
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{
-        "turn_idx": turn_idx,
-        "is_resume": is_resume,
-        "session_id": session_id,
-        "injected_stale_handoff": "stale-handoff-marker-fact" in prompt,
-    }}) + "\\n")
-print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method, req_id, params = req.get("method"), req.get("id"), req.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        is_resume = method == "thread/resume"
+        session_id = params.get("threadId") or f"sess-native-{{turn_idx}}"
+        _send({{"id": req_id, "result": {{"thread": {{"id": session_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": session_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
+        prior = rollout_path.read_text(encoding="utf-8") if rollout_path.exists() else ""
+        if not prior:
+            prior = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
+        blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx == 1 else "done"
+        rollout_path.write_text(prior + json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
+        turn_key = ""
+        for pline in prompt.splitlines():
+            if pline.startswith('{{"'):
+                turn_key = json.loads(pline).get("turn_key") or ""
+                break
+        proposal = ""
+        if turn_idx == 1:
+            proposal = json.dumps({{
+                "schema_version": "turn_context_strategy_proposal_v0",
+                "proposed_operator": "EpochReset",
+                "boundary_kind": "todo_settled",
+                "rationale": "Todo 1 complete",
+                "failure_facts": ["stale-handoff-marker-fact"],
+                "open_obligations": ["todo-2-obligation"],
+                "next_command": ["git", "status", "--short"],
+            }}, separators=(",", ":"))
+        result = {{
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "validated_completion",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": f"turn_{{turn_idx}}_done",
+            "recommended_action": "continue",
+            "next_action": "advance",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "aligned",
+            "path_delta_mode": "unchanged",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": "",
+            "summary": f"Turn {{turn_idx}} finished",
+            "work_evidence": ["ok"],
+            "validation_evidence": ["ok"],
+            "context_strategy_proposal_json": proposal,
+        }}
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{
+                "turn_idx": turn_idx,
+                "is_resume": is_resume,
+                "session_id": session_id,
+                "injected_stale_handoff": "stale-handoff-marker-fact" in prompt,
+            }}) + "\\n")
+        _send({{"method": "item/completed", "params": {{"threadId": session_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)}}}}}})
+        _send({{"method": "turn/completed", "params": {{"threadId": session_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
 """,
         encoding="utf-8",
     )
@@ -996,59 +1032,81 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
 codex_home = Path(os.environ["CODEX_HOME"])
 cnt_path = Path({str(count_file)!r})
 turn_idx = int(cnt_path.read_text()) + 1 if cnt_path.exists() else 1
-cnt_path.write_text(str(turn_idx))
+session_id = f"sess-candidate-{{turn_idx}}"
 
-is_resume = "resume" in args
-session_id = args[-2] if is_resume else f"sess-candidate-{{turn_idx}}"
-out_path = Path(args[args.index("--output-last-message") + 1])
-
-rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
-blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx == 1 else "candidate"
-header = {{"type": "session_meta", "payload": {{"id": session_id}}}}
-line = {{"type": "event_msg", "payload": {{"text": blob}}}}
-rollout_path.write_text(json.dumps(header) + "\\n" + json.dumps(line) + "\\n", encoding="utf-8")
-
-turn_key = ""
-for line in prompt.splitlines():
-    if line.startswith('{{"'):
-        turn_key = json.loads(line).get("turn_key") or ""
-        break
-
-proposal = ""
-if turn_idx == 1:
-    proposal = json.dumps({{
-        "schema_version": "turn_context_strategy_proposal_v0",
-        "proposed_operator": "EpochReset",
-        "boundary_kind": "todo_settled",
-        "rationale": "Todo 1 complete",
-        "next_command": ["git", "status", "--short"],
-    }}, separators=(",", ":"))
-
-out_path.write_text(json.dumps({{
-    "schema_version": "loopx_turn_result_v0",
-    "turn_key": turn_key,
-    "result_kind": "validated_completion",
-    "completed_phases": ["host_execute", "typed_result"],
-    "classification": f"turn_{{turn_idx}}_done",
-    "recommended_action": "continue",
-    "next_action": "advance",
-    "delivery_batch_scale": "single_surface",
-    "delivery_outcome": "outcome_progress",
-    "vision_unchanged_reason": "aligned",
-    "path_delta_mode": "unchanged",
-    "agent_vision_json": "",
-    "progress_observation_json": "",
-    "replan_successor_json": "",
-    "summary": f"Turn {{turn_idx}} finished",
-    "work_evidence": ["ok"],
-    "validation_evidence": ["ok"],
-    "context_strategy_proposal_json": proposal,
-}}), encoding="utf-8")
-print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method, req_id, params = req.get("method"), req.get("id"), req.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        session_id = params.get("threadId") or f"sess-candidate-{{turn_idx}}"
+        _send({{"id": req_id, "result": {{"thread": {{"id": session_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        cnt_path.write_text(str(turn_idx))
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": session_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
+        blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx == 1 else "candidate"
+        header = {{"type": "session_meta", "payload": {{"id": session_id}}}}
+        entry = {{"type": "event_msg", "payload": {{"text": blob}}}}
+        rollout_path.write_text(json.dumps(header) + "\\n" + json.dumps(entry) + "\\n", encoding="utf-8")
+        turn_key = ""
+        for pline in prompt.splitlines():
+            if pline.startswith('{{"'):
+                turn_key = json.loads(pline).get("turn_key") or ""
+                break
+        proposal = ""
+        if turn_idx == 1:
+            proposal = json.dumps({{
+                "schema_version": "turn_context_strategy_proposal_v0",
+                "proposed_operator": "EpochReset",
+                "boundary_kind": "todo_settled",
+                "rationale": "Todo 1 complete",
+                "next_command": ["git", "status", "--short"],
+            }}, separators=(",", ":"))
+        result = {{
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "validated_completion",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": f"turn_{{turn_idx}}_done",
+            "recommended_action": "continue",
+            "next_action": "advance",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "aligned",
+            "path_delta_mode": "unchanged",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": "",
+            "summary": f"Turn {{turn_idx}} finished",
+            "work_evidence": ["ok"],
+            "validation_evidence": ["ok"],
+            "context_strategy_proposal_json": proposal,
+        }}
+        _send({{"method": "item/completed", "params": {{"threadId": session_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)}}}}}})
+        _send({{"method": "turn/completed", "params": {{"threadId": session_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
 """,
         encoding="utf-8",
     )
@@ -1134,15 +1192,14 @@ raise SystemExit(1)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_late_rollout_append_after_fresh_planning_falls_back_to_resume_and_rejects_adoption(
+@pytest.mark.parametrize("changed_source", ["rollout_before_freeze", "binding_after_freeze"])
+def test_late_source_change_prevents_stale_codex_epoch_reset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    changed_source: str,
 ) -> None:
-    """If native rollout appends after initial planning selects `fresh` but before context freeze,
-    the same `turn run-once` must restore `resume` on the original session, omit the handoff,
-    and record the staged EpochReset as discarded rather than `adopted_and_settled`.
-    """
+    """Revalidate native history at freeze and the binding again before dispatch."""
     import contextlib
     import io
     from loopx.cli import main as cli_main
@@ -1172,77 +1229,103 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
 codex_home = Path(os.environ["CODEX_HOME"])
 log_path = Path({str(invocations_log)!r})
 turn_idx = (len(log_path.read_text(encoding="utf-8").splitlines()) if log_path.exists() else 0) + 1
-is_resume = "resume" in args
-session_id = args[-2] if is_resume else f"sess-native-{{turn_idx}}"
-out_path = Path(args[args.index("--output-last-message") + 1])
+is_resume = False
+session_id = f"sess-native-{{turn_idx}}"
 
-rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
-prior = rollout_path.read_text(encoding="utf-8") if rollout_path.exists() else ""
-if not prior:
-    prior = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
-blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx in (1, 2) else "done"
-rollout_path.write_text(prior + json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
-
-turn_key = ""
-for line in prompt.splitlines():
-    if line.startswith('{{"'):
-        turn_key = json.loads(line).get("turn_key") or ""
-        break
-
-proposal = ""
-if turn_idx in (1, 2):
-    proposal = json.dumps({{
-        "schema_version": "turn_context_strategy_proposal_v0",
-        "proposed_operator": "EpochReset",
-        "boundary_kind": "todo_settled",
-        "rationale": f"Todo {{turn_idx}} complete",
-        "failure_facts": [f"marker-fact-turn-{{turn_idx}}"],
-        "open_obligations": [f"todo-{{turn_idx + 1}}-obligation"],
-        "next_command": ["git", "status", "--short"],
-    }}, separators=(",", ":"))
-
-out_path.write_text(json.dumps({{
-    "schema_version": "loopx_turn_result_v0",
-    "turn_key": turn_key,
-    "result_kind": "validated_completion",
-    "completed_phases": ["host_execute", "typed_result"],
-    "classification": f"turn_{{turn_idx}}_done",
-    "recommended_action": "continue",
-    "next_action": "advance",
-    "delivery_batch_scale": "single_surface",
-    "delivery_outcome": "outcome_progress",
-    "vision_unchanged_reason": "aligned",
-    "path_delta_mode": "unchanged",
-    "agent_vision_json": "",
-    "progress_observation_json": "",
-    "replan_successor_json": "",
-    "summary": f"Turn {{turn_idx}} finished",
-    "work_evidence": ["ok"],
-    "validation_evidence": ["ok"],
-    "context_strategy_proposal_json": proposal,
-}}), encoding="utf-8")
-
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{
-        "turn_idx": turn_idx,
-        "argv": args,
-        "is_resume": is_resume,
-        "session_id": session_id,
-        "has_t1_handoff": "marker-fact-turn-1" in prompt,
-        "has_t2_handoff": "marker-fact-turn-2" in prompt,
-    }}) + "\\n")
-print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method, req_id, params = req.get("method"), req.get("id"), req.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        is_resume = method == "thread/resume"
+        session_id = params.get("threadId") or f"sess-native-{{turn_idx}}"
+        _send({{"id": req_id, "result": {{"thread": {{"id": session_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": session_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
+        prior = rollout_path.read_text(encoding="utf-8") if rollout_path.exists() else ""
+        if not prior:
+            prior = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
+        blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx in (1, 2) else "done"
+        rollout_path.write_text(prior + json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
+        turn_key = ""
+        for pline in prompt.splitlines():
+            if pline.startswith('{{"'):
+                turn_key = json.loads(pline).get("turn_key") or ""
+                break
+        proposal = ""
+        if turn_idx in (1, 2):
+            proposal = json.dumps({{
+                "schema_version": "turn_context_strategy_proposal_v0",
+                "proposed_operator": "EpochReset",
+                "boundary_kind": "todo_settled",
+                "rationale": f"Todo {{turn_idx}} complete",
+                "failure_facts": [f"marker-fact-turn-{{turn_idx}}"],
+                "open_obligations": [f"todo-{{turn_idx + 1}}-obligation"],
+                "next_command": ["git", "status", "--short"],
+            }}, separators=(",", ":"))
+        result = {{
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "validated_completion",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": f"turn_{{turn_idx}}_done",
+            "recommended_action": "continue",
+            "next_action": "advance",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "aligned",
+            "path_delta_mode": "unchanged",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": "",
+            "summary": f"Turn {{turn_idx}} finished",
+            "work_evidence": ["ok"],
+            "validation_evidence": ["ok"],
+            "context_strategy_proposal_json": proposal,
+        }}
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{
+                "turn_idx": turn_idx,
+                "argv": ["exec", "resume", session_id] if is_resume else ["exec"],
+                "is_resume": is_resume,
+                "session_id": session_id,
+                "has_t1_handoff": "marker-fact-turn-1" in prompt,
+                "has_t2_handoff": "marker-fact-turn-2" in prompt,
+            }}) + "\\n")
+        _send({{"method": "item/completed", "params": {{"threadId": session_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)}}}}}})
+        _send({{"method": "turn/completed", "params": {{"threadId": session_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
 """,
         encoding="utf-8",
     )
     fake_codex.chmod(0o700)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    def _run_cli_turn(instance_id: str, *, iter_ctx: str = "resume") -> dict[str, object]:
+    def _run_cli_turn(
+        instance_id: str, *, iter_ctx: str = "resume", expect_success: bool = True,
+    ) -> dict[str, object]:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cli_main(
@@ -1284,15 +1367,38 @@ print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=T
                 ]
             )
         out = json.loads(buf.getvalue())
-        assert rc == 0 and out["ok"] is True, out
+        assert ((rc == 0 and out["ok"] is True) == expect_success), out
         return out
 
     # Turn 1 settles Todo 1 on `sess-native-1` and stages EpochReset for Turn 2.
     _run_cli_turn("late-t1")
 
+    orig_attach = turn_context_mod.attach_turn_context
+    if changed_source == "binding_after_freeze":
+        lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": ""}
+        original = _read_codex_cli_session_document(runtime, lineage=lineage, session_scope="agent")
+        assert original is not None
+        replacement = {}
+
+        def _replace_after_context_freeze(payload, **kwargs):
+            result = orig_attach(payload, **kwargs)
+            assert payload["context_strategy_state"]["handoff_delivered"] is True
+            replacement.update(_store_codex_cli_session(
+                runtime, lineage=lineage, session_scope="agent", session_id=original["session_id"],
+                goal_ref=original.get("goal_ref"), session_profile_digest="e" * 64,
+                expected_document=original,
+            ))
+            return result
+
+        monkeypatch.setattr(turn_context_mod, "attach_turn_context", _replace_after_context_freeze)
+        _run_cli_turn("late-t2", expect_success=False)
+        assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == 1
+        assert replacement
+        assert _read_codex_cli_session_document(runtime, lineage=lineage, session_scope="agent") == replacement
+        return
+
     # Inject a benign append to `rollout-sess-native-1.jsonl` AFTER initial planning
     # already chose `fresh`, right when `attach_turn_context` begins assembling host input!
-    orig_attach = turn_context_mod.attach_turn_context
     injected_once = {"done": False}
 
     def _late_append_before_context_freeze(payload, **kwargs):
@@ -1338,3 +1444,192 @@ print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=T
     )
     assert "last_settled_epoch_reset" not in state_after_t3
     assert state_after_t3["last_invalidated_epoch_reset"]["status"] == "discarded_stale_source"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("decision", [
+    "accept", "reject", "concurrent", "profile_changed_before_backup",
+    "legacy_ledger_only", "legacy_codex_usage",
+])
+def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, decision: str,
+) -> None:
+    import contextlib
+    import hashlib
+    import io
+
+    from loopx.capabilities.context_strategy import turn_hooks
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.control_plane.turn_driver.codex_sessions import _session_path, select_codex_cli_session
+    from loopx.hosts.dsh import turn_host_adapter
+    from loopx.hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
+    from tests.test_loopx_turn_driver import _turn_journal, _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-dsh-session-condition")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
+    goal, agent, todo = "loopx-turn-fixture", "codex-fixture", "todo_fixture0001"
+    lineage = {"goal_id": goal, "agent_id": agent, "todo_id": todo}
+    binding_file = _session_path(runtime, lineage, session_file=DSH_SDK_SESSION_FILE)
+    opens: list[dict[str, object]] = []
+    prompts: list[str] = []
+
+    class FixtureOarClient:
+        def open_session(self, params):
+            opens.append(dict(params))
+            return {
+                "session_key": "test-handle",
+                "native_session_id": params.get("resume") or f"native-session-{len(opens)}",
+            }
+
+        def prompt_stream(self, payload, *, timeout):
+            prompts.append(payload["input"])
+            if decision == "concurrent" and len(prompts) == 2:
+                prior = read_binding()
+                _store_codex_cli_session(
+                    runtime, lineage=lineage, host="dsh", session_id="concurrent-session",
+                    session_profile_digest=prior["session_profile_digest"], goal_ref=prior.get("goal_ref"),
+                    session_file=DSH_SDK_SESSION_FILE,
+                )
+            return {"outcome": {"kind": "completed"}, "text": json.dumps({
+                "result_kind": "validated_progress",
+                "classification": "fixture_progress",
+                "summary": "Made verified progress on the current Todo.",
+                "next_action": "Continue the current Todo.",
+                "work_evidence": ["fixture result"],
+                "validation_evidence": ["fixture validation command"],
+                "delivery_outcome": "outcome_progress",
+                "delivery_batch_scale": "single_surface",
+                "vision_unchanged_reason": "Current Todo still matches the Goal.",
+                "path_delta_mode": "unchanged",
+            })}
+
+        def close_session(self, _session_key):
+            pass
+
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", FixtureOarClient)
+
+    def read_binding():
+        return select_codex_cli_session(
+            runtime, lineage=lineage, host="dsh", session_file=DSH_SDK_SESSION_FILE,
+        )
+
+    def run(turn_id, mode, validation, expected_during_validation=None):
+        validator = f"raise SystemExit({validation})"
+        if expected_during_validation is not None:
+            validator = (
+                "import json; from pathlib import Path; "
+                f"assert json.loads(Path({str(binding_file)!r}).read_bytes())['session_id'] "
+                f"== {expected_during_validation!r}; {validator}"
+            )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = cli_main([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "turn", "run-once", "--host", "dsh", "--goal-id", goal, "--agent-id", agent,
+                "--project", str(project), "--session-scope", "todo", "--iteration-context", "resume",
+                "--turn-instance-id", turn_id, "--context-strategy-mode", mode,
+                "--validation-command-json", json.dumps([sys.executable, "-c", validator]),
+                "--validation-command-scope", "selected_todo", "--no-global-sync", "--execute",
+            ])
+        return rc, json.loads(output.getvalue())
+
+    rc, original = run("dsh-epoch-original", "off", 0)
+    assert rc == 0 and original["status"] == "committed", original
+    assert read_binding()["session_id"] == "native-session-1"
+    staged = evaluate_and_commit_turn_context_strategy(
+        plan={
+            "host": {"kind": "dsh"}, "route": {"selected_todo": {"todo_id": todo}},
+            "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "todo"}},
+            "transaction": {"turn_key": _turn_journal(runtime)["turn_key"]},
+        },
+        result={
+            "result_kind": "validated_progress", "summary": "The original segment settled.",
+            "context_strategy_proposal_json": _proposal_json(
+                operator="EpochReset", boundary="replan_checkpoint",
+                failure_facts=["retain the original epoch finding"],
+                open_obligations=["continue the selected Todo"],
+            ),
+        },
+        evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+        runtime_root=runtime, goal_id=goal, agent_id=agent, project=project,
+        strategy_config={
+            "mode": "auto", "supported_capabilities_override": ["epoch_reset"],
+            "exploratory_history_text": "prior failed approach and measured outcome. " * 250,
+        },
+    )
+    assert staged["core_adoption"]["status"] == "staged_for_next_turn", staged
+
+    if decision in {"legacy_ledger_only", "legacy_codex_usage"}:
+        state = read_context_strategy_state(
+            runtime, goal_id=goal, agent_id=agent, todo_id=todo, session_scope="todo",
+        )
+        pending = state["pending_handoff"]
+        provenance = pending["staged_provenance"]
+        provenance.pop("native_binding_sha256")
+        if decision == "legacy_codex_usage":
+            # Older builds could stage this valid Codex rollout for a DSH binding
+            # with the same session ID even when both hosts used their own files.
+            rollout = tmp_path / "rollout-native-session-1.jsonl"
+            data = b'{"type":"session_meta","payload":{"id":"native-session-1"}}\n'
+            rollout.write_bytes(data)
+            source = {"path": str(rollout), "sha256": hashlib.sha256(data).hexdigest()}
+            pending["source_ref"] = source
+            provenance.update(source_ref=source, native_rollout_ref=source, native_rollout_present=True)
+        turn_hooks._save_context_strategy_state(
+            runtime, goal_id=goal, scope_key=state["scope_key"], state=state,
+        )
+        if decision == "legacy_codex_usage":
+            rc, resumed = run("dsh-epoch-legacy-codex-usage", "auto", 0, "native-session-1")
+            assert rc == 0 and resumed["status"] == "committed", resumed
+            assert len(opens) == 2 and opens[1].get("resume") == "native-session-1", resumed
+            assert "retain the original epoch finding" not in prompts[1]
+            assert read_binding()["session_id"] == "native-session-1"
+            return
+
+    if decision == "profile_changed_before_backup":
+        original_binding = read_binding()
+        original_lock = turn_hooks.exclusive_file_lock
+        replacement_profile = "c" * 64
+
+        @contextlib.contextmanager
+        def replace_binding_before_backup(path, *args, **kwargs):
+            if path == binding_file:
+                _store_codex_cli_session(
+                    runtime, lineage=lineage, host="dsh",
+                    session_id=original_binding["session_id"], session_file=DSH_SDK_SESSION_FILE,
+                    session_profile_digest=replacement_profile, goal_ref=original_binding.get("goal_ref"),
+                    expected_document=original_binding,
+                )
+            with original_lock(path, *args, **kwargs):
+                yield
+
+        monkeypatch.setattr(turn_hooks, "exclusive_file_lock", replace_binding_before_backup)
+        rc, rejected = run("dsh-epoch-changed-profile", "auto", 0)
+        assert rc != 0 and len(opens) == 1, rejected
+        assert read_binding()["session_id"] == original_binding["session_id"]
+        assert read_binding()["session_profile_digest"] == replacement_profile
+        state = read_context_strategy_state(
+            runtime, goal_id=goal, agent_id=agent, todo_id=todo, session_scope="todo",
+        )
+        assert state["last_invalidated_epoch_reset"]["discard_reason"] == "native_session_binding_changed"
+        assert "prior_session_binding_backup" not in state
+        return
+
+    previous = "concurrent-session" if decision == "concurrent" else "native-session-1"
+    rc, candidate = run("dsh-epoch-candidate", "auto", int(decision == "reject"), previous)
+    assert len(opens) == 2 and "resume" not in opens[1], candidate
+    assert "retain the original epoch finding" in prompts[1]
+    expected = "native-session-2" if decision in {"accept", "legacy_ledger_only"} else previous
+    assert read_binding()["session_id"] == expected, candidate
+    if decision == "reject":
+        assert candidate["effects"]["state_written"] is False, candidate
+        assert candidate["effects"]["quota_spent"] is False, candidate
+    else:
+        assert rc == 0 and candidate["status"] == "committed", candidate
+        rc, next_turn = run("dsh-epoch-next", "off", 0)
+        assert rc == 0 and next_turn["status"] == "committed", next_turn
+        assert opens[-1]["resume"] == expected

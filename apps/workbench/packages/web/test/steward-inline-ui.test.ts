@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { registerHooks } from 'node:module';
 import * as React from 'react';
@@ -326,7 +327,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
   }
 });
 
-test('StewardConversation renders core_action_proposal inline cards and counts them in StewardStatusDock', async () => {
+test('StewardConversation consolidates cross-Goal core_action_proposal cards into interactive Needs-you dock drawer with provenance/timestamp while keeping session-bound proposals inline', async () => {
   const originalFetch = globalThis.fetch;
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
@@ -358,8 +359,8 @@ test('StewardConversation renders core_action_proposal inline cards and counts t
 
   const surface: StewardSurfaceSnapshot = {
     generatedAt: '2026-12-02T05:00:00Z',
-    counts: { needsYou: 1, coreActions: 1, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
-    sources: { coreActions: { status: 'ok', itemCount: 1 } },
+    counts: { needsYou: 2, coreActions: 2, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
+    sources: { coreActions: { status: 'ok', itemCount: 2 } },
     inlineCards: [
       {
         id: 'core_action:proposal-gate-1',
@@ -369,6 +370,8 @@ test('StewardConversation renders core_action_proposal inline cards and counts t
         summary: '批准进入上线验证阶段',
         status: 'preview_ready',
         goalId: 'goal-release',
+        contextKind: 'manager',
+        sourceSessionId: null,
         parameters: { decision: 'approve' },
         evidence: ['Dry-run checked'],
         availableTransitions: ['apply', 'cancel'],
@@ -381,6 +384,29 @@ test('StewardConversation renders core_action_proposal inline cards and counts t
         regeneratedFrom: null,
         createdAt: '2026-12-02T05:00:00Z',
         updatedAt: '2026-12-02T05:00:00Z',
+      },
+      {
+        id: 'core_action:proposal-session-1',
+        kind: 'core_action_proposal',
+        proposalId: 'proposal-session-1',
+        actionKind: 'todo.create',
+        summary: '当前对话生成的待办',
+        status: 'preview_ready',
+        goalId: 'goal-release',
+        contextKind: 'manager',
+        sourceSessionId: 'steward-session',
+        parameters: { text: 'Current turn todo' },
+        evidence: [],
+        availableTransitions: ['apply', 'cancel'],
+        permissionClassification: 'durable_write',
+        riskLevel: 'medium',
+        requiresConfirmation: true,
+        stale: false,
+        gate: null,
+        error: null,
+        regeneratedFrom: null,
+        createdAt: '2026-12-06T15:00:00Z',
+        updatedAt: '2026-12-06T15:00:00Z',
       },
     ],
     inProgress: [],
@@ -406,19 +432,38 @@ test('StewardConversation renders core_action_proposal inline cards and counts t
       await tick();
     });
 
-    // Status dock pill reflects pending Core Action count in needsYou.
+    // Status dock pill reflects total pending Core Action count (2) in needsYou.
     const needsPill = renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' });
     const pillText = needsPill
       .findAllByType('span')
       .map((s) => s.children.join(''))
       .join(' ');
-    assert.match(pillText, /1/);
+    assert.match(pillText, /2/);
 
-    // Inline CoreActionProposalCard renders and applies directly inside the Steward stream.
-    const card = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
-    assert.equal(card.props['data-action-kind'], 'gate.resolve');
+    // Before opening the dock drawer, ONLY the session-bound proposal renders in the chat stream;
+    // the cross-Goal/historical proposal stays out of the chat stream.
+    const initialCards = renderer!.root.findAllByProps({ 'data-card-kind': 'core_action_proposal' });
+    assert.deepEqual(
+      initialCards.map((c) => c.props['data-proposal-id']),
+      ['proposal-session-1'],
+    );
+
+    // Open the Needs-you dock drawer -> cross-Goal proposal is interactive right inside the drawer,
+    // complete with provenance + timestamp metadata and working apply button.
     await act(async () => {
-      card.findByProps({ 'data-action': 'apply' }).props.onClick();
+      needsPill.props.onClick();
+      await tick();
+    });
+    const trayContainer = renderer!.root.findByProps({ 'data-tray-cards': 'needs_you' });
+    const drawerCards = trayContainer.findAllByProps({ 'data-card-kind': 'core_action_proposal' });
+    const crossGoalCard = drawerCards.find((c) => c.props['data-proposal-id'] === 'proposal-gate-1');
+    assert.ok(crossGoalCard, 'cross-Goal proposal must render interactively inside the Needs-you drawer');
+    assert.equal(crossGoalCard.props['data-action-kind'], 'gate.resolve');
+    const provenance = crossGoalCard.findByProps({ 'data-proposal-created-at': '2026-12-02T05:00:00Z' });
+    assert.ok(provenance.props['data-proposal-source'], 'proposal card must render source provenance');
+
+    await act(async () => {
+      crossGoalCard.findByProps({ 'data-action': 'apply' }).props.onClick();
       await tick();
       await tick();
     });
@@ -631,4 +676,148 @@ test('GeneralSettingsDialog toggles supervisionEnabled and StewardStatusDock gra
       dockRenderer?.unmount();
     });
   }
+});
+
+test('StewardStatusDock reviewing tray surfaces pending_verification outcome and in-place accept/rework decisions', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const reviewCalls: Array<{ taskId: string; body: Record<string, unknown> }> = [];
+  let failReview = false;
+  let changedCount = 0;
+
+  const dockApi = {
+    async stewardReviewTask(taskId: string, body: Record<string, unknown> = {}) {
+      reviewCalls.push({ taskId, body });
+      if (failReview) throw new Error('review_service_unavailable');
+      if (body.verdict === 'accepted') {
+        return { id: 'rev_accept', taskId, verdict: 'accepted', summary: '验收通过' };
+      }
+      if (body.action === 'rework') {
+        return { id: 'rev_rework', taskId, verdict: 'rework', summary: '第 1/2 轮自动打回：补齐验证' };
+      }
+      return {
+        id: 'rev_pending',
+        taskId,
+        verdict: 'pending_verification',
+        summary: '已保留 Worker 自述（agent_reported）：缺少逐项独立验收证据，保持待核',
+      };
+    },
+  } as unknown as Api;
+
+  const surface: StewardSurfaceSnapshot = {
+    generatedAt: '2026-12-07T10:00:00Z',
+    supervisionEnabled: false,
+    counts: { needsYou: 0, coreActions: 0, inProgress: 0, stewardReviewing: 2, openConcerns: 0, dueFollowups: 0 },
+    inlineCards: [],
+    inProgress: [],
+    stewardReviewing: [
+      {
+        id: 'task:t_rev_1',
+        kind: 'task',
+        taskId: 't_rev_1',
+        threadId: 'th_rev_1',
+        title: 'Task awaiting review',
+        agent: 'codex',
+        cwd: 'demo/workspace',
+        status: 'steward_reviewing',
+        summary: 'Worker 自述（待核验）：示例完成',
+        doneWhen: ['tests pass'],
+        queuedBehindTaskId: null,
+        supervisionGrant: null,
+        updatedAt: '2026-12-07T10:00:00Z',
+      },
+      {
+        id: 'task:t_rev_2',
+        kind: 'task',
+        taskId: 't_rev_2',
+        threadId: 'th_rev_2',
+        title: 'Task already pending verification',
+        agent: 'codex',
+        cwd: 'demo/workspace',
+        status: 'steward_reviewing',
+        summary: 'Worker 自述（待核验）：已输出报告',
+        doneWhen: ['report exists'],
+        queuedBehindTaskId: null,
+        supervisionGrant: null,
+        reviewStatus: 'pending_verification',
+        reviewSummary: '已保留 Worker 自述（agent_reported）：等待老板确认',
+        updatedAt: '2026-12-07T10:00:00Z',
+      },
+    ],
+    concerns: [],
+    followups: [],
+  };
+
+  let dockRenderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      dockRenderer = create(
+        createElement(StewardStatusDock, {
+          waitingGoals: [],
+          surface,
+          api: dockApi,
+          onChanged: () => { changedCount += 1; },
+        }),
+      );
+      await tick();
+    });
+
+    await act(async () => {
+      dockRenderer!.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
+      await tick();
+    });
+
+    const items = dockRenderer!.root.findAllByProps({ className: 'steward-tray-item steward-tray-with-action' });
+    assert.equal(items.length, 2);
+
+    // Item 2 already has persisted reviewStatus=pending_verification -> shows status + accept/rework immediately.
+    const persistedStatus = items[1]!.findByProps({ role: 'status' });
+    assert.match(String(persistedStatus.props.children), /等待老板确认/);
+    await act(async () => {
+      items[1]!.findByProps({ 'data-review-action': 'rework' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { action: 'rework' } });
+
+    // Item 1: failure on reviewNow surfaces alert; retry succeeds -> displays pending_verification status + accept/rework.
+    failReview = true;
+    await act(async () => {
+      items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
+      await tick();
+    });
+    assert.match(String(items[0]!.findByProps({ role: 'alert' }).props.children), /review_service_unavailable/);
+
+    failReview = false;
+    await act(async () => {
+      items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: {} });
+    const statusNote = items[0]!.findByProps({ role: 'status' });
+    assert.equal(statusNote.props['data-review-status'], 'pending_verification');
+    assert.match(String(statusNote.props.children), /保持待核/);
+
+    // Owner confirms acceptance in place -> calls review with verdict=accepted and triggers surface refresh.
+    await act(async () => {
+      items[0]!.findByProps({ 'data-review-action': 'accept' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { verdict: 'accepted' } });
+    assert.equal(changedCount, 3);
+  } finally {
+    await act(async () => {
+      dockRenderer?.unmount();
+    });
+  }
+});
+
+test('steward tray keeps a single scroll container on .steward-tray-body without nested overscroll trap on .steward-tray-list', () => {
+  const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const bodyBlock = css.match(/\.steward-tray-body\s*\{([^}]*)\}/)?.[1] ?? '';
+  const listBlock = css.match(/\.steward-tray-list\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(bodyBlock, /overflow-y:\s*auto/);
+  assert.match(bodyBlock, /overscroll-behavior:\s*contain/);
+  assert.match(bodyBlock, /scrollbar-width:\s*thin/);
+  assert.doesNotMatch(listBlock, /overflow-y:\s*auto/);
+  assert.doesNotMatch(listBlock, /overscroll-behavior:\s*contain/);
 });

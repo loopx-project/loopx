@@ -71,6 +71,23 @@ test('restrictive permissions are refused before a permissive OAR session opens'
   assert.equal(calls, 0);
 });
 
+test('an immediate standalone stop skips the pending prompt and permits the next turn', async t => {
+  const seen: string[] = [];
+  const runtime = scriptedRuntime({ turn(turn) {
+    seen.push(turn.input);
+    turn.say('done');
+  } });
+  const adapter = new OarAdapter('grok', [], {}, async () => runtime);
+  const session = await adapter.start({ cwd: '/tmp', permissionMode: 'full_access' });
+  t.after(() => session.close());
+  const pending = session.prompt({ text: 'stop before sending', images: [] }, hooks([]));
+  await session.cancel();
+  assert.equal((await pending).stopReason, 'cancelled');
+  assert.deepEqual(seen, []);
+  assert.equal((await session.prompt({ text: 'next', images: [] }, hooks([]))).stopReason, 'end_turn');
+  assert.deepEqual(seen, ['next']);
+});
+
 test('cancellation waits for the native OAR turn to end, then permits a new turn', async () => {
   let entered!: () => void;
   const began = new Promise<void>(resolve => { entered = resolve; });
@@ -135,13 +152,18 @@ test('native models keep opaque ids, default and supported efforts; login refusa
 });
 
 test('OAR environment removes inherited hub authority and retains explicitly scoped tools', () => {
-  const env = oarEnvironment({}, { LOOCHAT_TOOLS_KEY: 'scoped-test-key', LOOCHAT_TOOLS_SOCKET: '/tmp/test.sock' });
+  const env = oarEnvironment({}, { LOOPX_WORKBENCH_TOOLS_KEY: 'scoped-test-key', LOOPX_WORKBENCH_TOOLS_SOCKET: '/tmp/test.sock' });
+  assert.equal(env.LOOPX_WORKBENCH_TOKEN, null);
+  assert.equal(env.LOOPX_WORKBENCH_HUB_TOKEN, null);
+  assert.equal(env.LOOPX_WORKBENCH_OAR_CORE_ENV, null);
   assert.equal(env.LOOCHAT_TOKEN, null);
   assert.equal(env.LOOCHAT_HUB_TOKEN, null);
+  assert.equal(env.LOOCHAT_OAR_CORE_ENV, null);
   assert.equal(env.CALLI_HUB_TOKEN, null);
   assert.equal(env.LOOPX_OAR_HOST_TOKEN, null);
+  assert.equal(env.LOOPX_WORKBENCH_TEAM_KEY, null);
   assert.equal(env.LOOCHAT_TEAM_KEY, null);
-  assert.equal(env.LOOCHAT_TOOLS_KEY, 'scoped-test-key');
+  assert.equal(env.LOOPX_WORKBENCH_TOOLS_KEY, 'scoped-test-key');
 });
 
 test('tool argument and output fragments reach the existing timeline as complete values', () => {

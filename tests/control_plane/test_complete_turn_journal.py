@@ -7,7 +7,8 @@ import pytest
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.turn_driver.journal_store import (
-    find_loopx_turn_key_by_settlement_identity, load_loopx_turn_plan_from_journal, turn_journal_path,
+    find_loopx_turn_key_by_settlement_identity, load_loopx_turn_plan_from_journal,
+    load_loopx_turn_resume_source, turn_journal_path,
 )
 from loopx.control_plane.turn_driver.turn_journal_runtime import write_turn_journal
 from tests.control_plane.canonical_authority_fixture import (
@@ -156,6 +157,20 @@ def test_complete_journal_keeps_numeric_source_and_historical_decoder(complete_j
     assert json.loads(path.read_text())["plan"]["work_contract"]["future_measurements"] == [1.0, -0.0, 2**60 + 1]
     assert load_loopx_turn_plan_from_journal(runtime, goal_id=GOAL_ID,
         agent_id=AGENT_ID, turn_key=key) == plan
+    resumed, context = load_loopx_turn_resume_source(
+        runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_key=key, prepare_execution=True,
+    )
+    assert resumed == plan
+    if plan["schema_version"] == "loopx_turn_plan_v1":
+        from loopx.control_plane.turn_driver.driver import read_turn_execution_context
+
+        assert context == read_turn_execution_context(plan)
+        assert context["selected_todo"]["todo_id"] == TODO_ID
+    else:
+        assert context is None
+    with pytest.raises(ValueError, match="belongs to another agent"):
+        load_loopx_turn_resume_source(runtime, goal_id=GOAL_ID, agent_id="other-agent",
+                                     turn_key=key, prepare_execution=True)
     assert _inspect(project, runtime, registry, key)["journal_consistent"] is True
     assert find_loopx_turn_key_by_settlement_identity(runtime, goal_id=GOAL_ID,
         agent_id=AGENT_ID, todo_id=TODO_ID, turn_instance_id="journal-source") == key

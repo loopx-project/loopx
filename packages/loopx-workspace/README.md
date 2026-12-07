@@ -32,6 +32,8 @@ your browser. A host and its normal prerequisites are required to send a model
 request. Existing work and checked results can be viewed without invoking a
 model.
 
+Use `loopx worker-bridge attached-session-list` to find already-bound host sessions. For binding, claiming, and completing a turn, see [Attached Agent Session Broker](../../docs/integrations/attached-agent-session-broker.md).
+
 Stop the local server before removing Workspace. Your existing Core commands
 continue to use the same registry and task records.
 

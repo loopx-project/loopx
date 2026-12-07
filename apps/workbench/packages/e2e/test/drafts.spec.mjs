@@ -46,8 +46,10 @@ test('each thread keeps its own draft', async () => {
   assert.equal(await box().inputValue(), 'half a thought for the first');
 
   // Leaving the conversation for the steward preserves the conversation draft.
-  await page.locator('.side-link', { hasText: 'LoopX 管家' }).click();
+  await page.getByTestId('sidebar-seg-steward').click();
   await page.locator('.steward-page').waitFor();
+  assert.equal(await page.getByTestId('sidebar-seg-steward').getAttribute('aria-pressed'), 'true');
+  await page.getByTestId('sidebar-seg-chat').click();
   await open('second thread');
   assert.equal(await box().inputValue(), 'something for the second');
 
@@ -61,6 +63,8 @@ test('each thread keeps its own draft', async () => {
 });
 
 test('a sent first message does not linger in the next new thread', async () => {
+  await openUi(page, daemon);
+  await page.getByTestId('sidebar-seg-chat').click();
   await startNewThread(page);
   await page.locator('.composer .context-btn').first().click();
   await page.getByRole('menuitemradio', { name: /^pi/ }).click();

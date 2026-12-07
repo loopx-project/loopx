@@ -45,11 +45,12 @@ from ..control_plane.turn_driver import (
     run_loopx_turn_once,
 )
 from ..control_plane.turn_driver.host_input import resolve_host_input_renderer
+from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
-from ..control_plane.turn_driver.codex_sessions import adopt_codex_session_candidate
+from ..control_plane.turn_driver.codex_sessions import adopt_native_session_candidate
 from .turn_cadence import managed_cadence_start as managed_cadence_start
 from .turn_host_request import bind_codex_role_preview, prepare_turn_host_request
 from .turn_decision import collect_turn_status_payload, current_turn_host_launch_decision
@@ -66,6 +67,7 @@ from .turn_todo_writeback import (
     materialize_replan_successor_before_refresh,
     publish_settled_replan_successor as publish_settled_replan_successor,
     refresh_turn_candidate,
+    resolve_codex_completion_lease,
     write_turn_validated_completion,
 )
 from .turn_run_once_host_wiring import (
@@ -116,6 +118,8 @@ def execute_turn_run_once(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    recorded_execution_context: dict[str, Any] | None = None,
+    cli_start_replay: CliStartReplay | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -133,6 +137,7 @@ def execute_turn_run_once(
             native_session_binding_resolver=native_session_binding_resolver,
             native_task_validator=native_task_validator,
             validator_builder=build_loopx_turn_command_validator,
+            recorded_execution_context=recorded_execution_context,
         )
         role_preview = bind_codex_role_preview(args, payload, project=project,
             runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
@@ -153,6 +158,10 @@ def execute_turn_run_once(
                     cached_completion_lease = dict(native_completion_lease_resolver())
                 else:
                     proof = execution_context.get("task_lease_proof") or {}
+                    if args.host == "codex-cli" and proof and initial_lease_epoch is not None:
+                        proof = resolve_codex_completion_lease(
+                            runtime_root, settlement_identity, proof, initial_lease_epoch,
+                        )
                     cached_completion_lease = {
                         "task_lease_idempotency_key": proof.get("idempotency_key"),
                         "task_lease_expected_version": proof.get("expected_version"),
@@ -331,6 +340,7 @@ def execute_turn_run_once(
                 completion_turn_key=completion_turn_key,
                 staged_replan_successor_todo_id=staged_replan_successor_todo_id,
                 dry_run=dry_run,
+                retain_pending_completion=isinstance(payload.get("delegation_operation_locator"), Mapping),
             )
         if (
             args.host == "generic-cli"
@@ -914,9 +924,11 @@ def execute_turn_run_once(
             goal_id=args.goal_id,
             timeout_seconds=args.timeout_seconds,
             execute=bool(args.execute),
-            retry_failed=bool(args.retry_failed_turn),
+            retry_failed=bool(args.retry_failed_turn) and cli_start_replay is None,
             resume_existing_turn=(args.host == "generic-cli" or role_preview is not None)
             and bool(getattr(args, "resume_turn_key", None)),
+            explicit_replay=bool(getattr(args, "resume_turn_key", None)),
+            cli_start_replay=cli_start_replay,
             task_validator=task_validator,
             settlement_admission=wiring.settlement_admission,
             defer_progress_settlement=wiring.defer_progress_settlement,
@@ -944,8 +956,8 @@ def execute_turn_run_once(
                 operation="turn_external_host_launch",
             ) if raw_argv is not None and goal_admission is not None else None),
             adopt_session_candidate=(partial(
-                adopt_codex_session_candidate, runtime_root, goal_admission=goal_admission,
-            ) if args.host == "codex-cli" else None),
+                adopt_native_session_candidate, runtime_root, goal_admission=goal_admission, host=args.host,
+            ) if args.host in {"codex-cli", "dsh"} else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=wiring.quiet_turn_option,
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),

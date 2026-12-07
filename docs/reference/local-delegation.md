@@ -1191,24 +1191,25 @@ paths, credential/endpoint configuration, or provider payloads.
 或原 runner 配置，再重新核验。模块可用不证明凭据、profile、任务验收或远端容量；
 此检查不暴露解释器路径、凭据/endpoint 配置或 provider 原始数据。
 
-Ordinary DSH Turns use OAR by default. Set `LOOPX_EXECUTION_ENGINE=legacy` to
-use the original SDK transport, including custom `--dsh-cordis` patches. OAR
-rejects those patches before launch with `dsh_cordis_requires_legacy_engine`.
-Session bindings retain their transport profile; start a fresh session when
-switching engines. The OAR preview leaves runtime availability unverified until
-OAR opens the session with the selected executable, applies and verifies the configured
-per-request output token limit across every Messages request, and fails closed with
-`oar_dsh_output_token_limit_unsupported` before model input if the runtime does not apply
-that limit. If the runtime is unavailable, restore it or correct the executable path
-before starting a fresh Turn.
+Ordinary DSH Turns run single-track on OAR (`LOOPX_EXECUTION_ENGINE=legacy` has
+been removed and fails closed with `oar_legacy_engine_removed`). Custom
+`--dsh-cordis` patches require an explicit native `--dsh-operation-module`; OAR
+rejects custom `--dsh-cordis` patches on ordinary DSH Turns before launch with
+`dsh_cordis_requires_operation_module`. The OAR preview leaves runtime
+availability unverified until OAR opens the session with the selected
+executable, applies and verifies the configured per-request output token limit
+across every Messages request, and fails closed with
+`oar_dsh_output_token_limit_unsupported` before model input if the runtime does
+not apply that limit. If the runtime is unavailable, restore it or correct the
+executable path before starting a fresh Turn.
 
-普通 DSH Turn 默认通过 OAR 运行。设置 `LOOPX_EXECUTION_ENGINE=legacy` 可使用原 SDK
-传输及自定义 `--dsh-cordis` 补丁；OAR 对此类补丁在启动前以
-`dsh_cordis_requires_legacy_engine` 拒绝。会话绑定保留传输配置，切换引擎时应新建会话。
-OAR 预览时运行时可用性为未知，打开会话时由 OAR 核对所选的可执行文件，
-在实际启动时注入并核对每次 Messages 请求的输出上限，若运行时未生效则在发送模型请求前以
-`oar_dsh_output_token_limit_unsupported` 拒绝。如果运行时不可用，请恢复运行时或修正路径，
-然后发起新的 Turn。
+普通 DSH Turn 单轨运行在 OAR 之上（`LOOPX_EXECUTION_ENGINE=legacy` 已移除，设置后会以
+`oar_legacy_engine_removed` 快速失败）。自定义 `--dsh-cordis` 补丁需要显式使用原生
+`--dsh-operation-module`；普通 OAR DSH Turn 在启动前会以
+`dsh_cordis_requires_operation_module` 拒绝自定义补丁。OAR 预览时运行时可用性为未知，
+打开会话时由 OAR 核对所选的可执行文件，在实际启动时注入并核对每次 Messages 请求的输出上限，
+若运行时未生效则在发送模型请求前以 `oar_dsh_output_token_limit_unsupported` 拒绝。
+如果运行时不可用，请恢复运行时或修正路径，然后发起新的 Turn。
 
 Restricted OAR Codex and Claude sessions reject raw launch arguments that
 replace the selected permission or tool boundary. Codex resume/fork also
@@ -1605,6 +1606,8 @@ official source `2fbf4359` plus explicit npm runtime
 `@deepseek-ai/dsh@0.2.1-alpha.3`; it is not a published Python runtime release.
 SDK/bundled runtime `0.1.5rc1` cannot resume across processes. Do not substitute
 `--dsh-runner`, a replacement home/session, or a changed provider endpoint.
+The explicit npm runtime uses the same Node executable for its frozen profile
+and SDK launch, honoring `LOOPX_NODE_BIN` or normal Node discovery.
 An absolute module path selects the native SDK for a new bounded operation.
 The `oar` selector identifies the original OAR transport. Existing OAR bindings
 retain their identity while bounded execution is unavailable.
@@ -1629,7 +1632,8 @@ Ordinary DSH and legacy Codex paths retain their existing behavior.
 
 中文：DSH 候选通过正常 CLI 显式加载绝对路径原生模块，并把相同参数保留在原
 delegation binding。保持原 runtime/home/patch、provider、模型/深度、token
-预算及 endpoint；不能换 session 绕过恢复失败。缺失/损坏历史在模型输入前拒绝。
+预算及 endpoint。显式 npm runtime 会用同一个 Node 可执行文件计算指纹并启动 SDK，
+优先使用 `LOOPX_NODE_BIN`。不能换 session 绕过恢复失败。缺失/损坏历史在模型输入前拒绝。
 首次启动和确认后唤醒的 DSH 进程都会加载指定的原生模块，并应用传入的 Cordis 配置。
 配置可用不等于运行资格；夹具确认、派发、规范结果、原卡回传和真实交易分别验收。
 移除模块开关只关闭后续 Turn 的该 transport，不取消旧操作或解除未知结果；保留

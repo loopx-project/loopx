@@ -1,5 +1,6 @@
 import { RouterSignalConflict, routerSignalKeys, routerSourceRef } from './router-signal-receipts.js';
 import { applyModelPreference, readModelPreferences, type DraftModelPreference, type DraftModelPreferences, type ModelPreferencePatch } from './model-preferences.js';
+import { applyDispatchPresetPatch, DISPATCH_PRESETS_SETTING_KEY, readDispatchPresetSettings, type DispatchPresetPatch, type DispatchPresetSettings } from './dispatch-presets.js';
 import { PreviewNotes } from './preview-notes.js';
 import { ContextReferences, referenceBody, referenceDisplay } from './context-references.js';
 import { GitManager, gitWorktreeRoot } from './git.js';
@@ -23,7 +24,7 @@ import { Injections, type InjectionGate } from './injections.js';
 import type { LoopxHooks } from './adapters/loopx/service.js';
 import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -53,7 +54,19 @@ import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } fr
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
-import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type TurnChannel } from './events.js';
+import {
+  coalesceToolEvents,
+  compactDeltas,
+  isExactChildTaskSilentReply,
+  isPendingChildTaskSilentPrefix,
+  replaceMessageTail,
+  toolText,
+  type ChildTaskReport,
+  type EmittedEvent,
+  type EventType,
+  type StoredEvent,
+  type TurnChannel,
+} from './events.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { subscribedSignal, urgencyOf, type WorkerSignal } from './store.js';
@@ -88,7 +101,7 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
-  /** Enable automatic Steward supervision (transient retries and automatic review/rework) for explicitly granted tasks. Defaults to false. */
+  /** Enable automatic Steward supervision (transient retries and automatic review/rework). Defaults to true. */
   supervisionEnabled: boolean;
 }
 
@@ -157,7 +170,7 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   waiting: boolean;
   waitingReason: 'approval' | 'question' | 'plan' | null;
   /** Messages sent while a turn was running. They go out, in order, as turns finish. */
-  queued: Array<{ id: string; text: string; images: number; videos: number; files?: number; targets?: string[]; error?: string; channel?: TurnChannel }>;
+  queued: Array<{ id: string; text: string; images: number; videos: number; files?: number; targets?: string[]; error?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport }>;
   /** The upstream model-provider queue reported by the native runtime, if this turn is waiting there. */
   modelQueue?: ModelQueueView | null;
   /** Turns the terminal added to this session since the hub last wrote to it. */
@@ -176,6 +189,7 @@ interface QueuedTurn {
   assistantSay?: string;
   displayText?: string;
   channel?: TurnChannel;
+  childTaskReport?: ChildTaskReport;
   /** Later sends carrying a batch fold into this one instead of queueing behind it. */
   coalesce?: TurnBatch;
   voiceSummary?: string;
@@ -249,14 +263,15 @@ function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-const FOLLOWUP_CONTEXT_PREFIX = '[Loochat interrupted-turn context]';
+const FOLLOWUP_CONTEXT_PREFIX = '[LoopX interrupted-turn context]';
+const LEGACY_FOLLOWUP_CONTEXT_PREFIX = '[Loochat interrupted-turn context]';
 const FOLLOWUP_CONTEXT_LIMIT = 12_000;
 
 /** A turn's identity for matching hub turns against the agent's history. */
 function turnKey(text: string): string {
   const key = text.trim();
   // Follow-ups share a long context header; the complete prompt distinguishes their requests.
-  return key.startsWith(FOLLOWUP_CONTEXT_PREFIX) ? key : key.slice(0, 200);
+  return key.startsWith(FOLLOWUP_CONTEXT_PREFIX) || key.startsWith(LEGACY_FOLLOWUP_CONTEXT_PREFIX) ? key : key.slice(0, 200);
 }
 
 function interruptedFollowupPrompt(previous: string, current: string): string {
@@ -433,6 +448,7 @@ export class ThreadManager {
   /** Messages waiting for the running turn of their thread to finish. Kept in memory only. */
   private readonly queues = new Map<string, QueuedTurn[]>();
   private closing = false;
+  private sessionsClosed = false;
   /** Private replay evidence, never inferred from a channel, fromUser flag, or protocol text. */
   private readonly queuedReferenceInputs = new WeakMap<object, string[]>();
   /** Latest provider queue position per thread. Kept in memory; it is only meaningful while a turn runs. */
@@ -448,6 +464,8 @@ export class ThreadManager {
   readonly briefs: PersonalBriefSchedule;
   private readonly quietTurns = new Set<string>();
   private readonly settlingHandovers = new Set<Promise<unknown>>();
+  /** Single-file HTML/SVG preview grants for files outside browseRoots that a thread's answer explicitly named. */
+  private readonly previewRefs = new Map<string, string>();
 
   constructor(
     private readonly store: Store,
@@ -473,8 +491,8 @@ export class ThreadManager {
     this.lark = new LarkChannel(store, this.personal);
     this.briefs = new PersonalBriefSchedule(store, () => this.personal.review.status().quietHours, () => todoStages(this, this.listTodos()));
     this.dirs.personalDirectory = () => this.personal.directory();
-    this.skills = new SkillsManager(this.adapters);
-    this.mcp = new McpManager(this.adapters, store.mcpEntries);
+    this.skills = new SkillsManager(this.adapters, () => this.dirs.roots()[0]);
+    this.mcp = new McpManager(this.adapters, store.mcpEntries, () => this.dirs.roots()[0]);
   }
 
   /** Watches parked threads for their quota to reset, then continues them. Owned here so the HTTP layer can reach it. */
@@ -500,7 +518,7 @@ export class ThreadManager {
   /** The LoopX Goal adapter, when one is attached: a thread it binds is a Goal conversation, every other is ordinary. */
   loopx: LoopxHooks | null = null;
   /** What the last local-session scan knows of a native session: where it came from, and its Goal. */
-  /** Directories whose sessions are not offered for import (`LOOCHAT_HIDDEN_SESSION_DIRS`). */
+  /** Directories whose sessions are not offered for import (`LOOPX_WORKBENCH_HIDDEN_SESSION_DIRS`). */
   hiddenSessionDirs: string[] = [];
   sessionIndex: ((sessionId: string) => { origin?: 'app' | 'cli' | null; loopx?: import('./session-enrich.js').SessionLoopx } | undefined) | null = null;
 
@@ -543,28 +561,29 @@ export class ThreadManager {
   }
 
   async listAgents(): Promise<AgentInfo[]> {
-    const out: AgentInfo[] = [];
     const meta = new Map(this.agentMeta().map((m) => [m.id, m]));
-    for (const [id, a] of this.adapters) {
-      // The key is the instance id: a second account of the same CLI must not report the
-      // adapter's own name, or the picker could not tell the two apart.
-      const m = meta.get(id);
-      out.push({
-        id,
-        label: a.label,
-        icon: a.icon,
-        ...(m?.adapter ? { adapter: m.adapter } : {}),
-        ...(m?.account !== undefined ? { account: m.account } : {}),
-        ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
-        available: await a.available(),
-        ...(a.unavailableReason ? { unavailableReason: a.unavailableReason } : {}),
-        ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
-        ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
-        capabilities: a.capabilities,
-        ...(a.capabilities.streamBridge ? { streamBridgeEnabled: a.streamBridgeEnabled ?? false } : {}),
-      });
-    }
-    return out;
+    return Promise.all(
+      [...this.adapters.entries()].map(async ([id, a]): Promise<AgentInfo> => {
+        // The key is the instance id: a second account of the same CLI must not report the
+        // adapter's own name, or the picker could not tell the two apart.
+        const m = meta.get(id);
+        const available = await a.available();
+        return {
+          id,
+          label: a.label,
+          icon: a.icon,
+          ...(m?.adapter ? { adapter: m.adapter } : {}),
+          ...(m?.account !== undefined ? { account: m.account } : {}),
+          ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
+          available,
+          ...(a.unavailableReason ? { unavailableReason: a.unavailableReason } : {}),
+          ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
+          ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
+          capabilities: a.capabilities,
+          ...(a.capabilities.streamBridge ? { streamBridgeEnabled: a.streamBridgeEnabled ?? false } : {}),
+        };
+      }),
+    );
   }
 
   /** Invalidate only metadata; running turns keep their existing adapter until they finish. */
@@ -585,9 +604,12 @@ export class ThreadManager {
    * Plan usage of an agent instance. The probe costs a CLI run (claude's takes seconds), so the
    * answer is reused for a minute and concurrent callers share one run.
    */
-  agentQuota(agent: string, refresh = false, force = false): Promise<PlanQuota> {
+  async agentQuota(agent: string, refresh = false, force = false): Promise<PlanQuota> {
     const adapter = this.adapters.get(agent);
     if (!adapter) throw new HttpError(404, `unknown agent: ${agent}`);
+    if (!adapter.capabilities.quota && adapter.fetchQuota) {
+      await adapter.available(refresh);
+    }
     if (!adapter.capabilities.quota || !adapter.fetchQuota) throw new HttpError(400, `${agent} has no plan usage to read`);
     const hit = this.quotaCache.get(agent);
     if (!refresh && hit && Date.now() - hit.at < QUOTA_TTL_MS) return hit.value;
@@ -846,6 +868,9 @@ export class ThreadManager {
     if (lightweight && opts.turnId) throw new HttpError(400, 'a lightweight fork starts a fresh session and does not accept turnId');
     if (!lightweight && across) throw new HttpError(400, 'full-history fork stays on the same agent; use lightweight fork to switch agent');
     if (!lightweight) {
+      if (!adapter.capabilities.fork && adapter.forkSession) {
+        await adapter.available();
+      }
       if (!adapter.capabilities.fork || !adapter.forkSession) throw new HttpError(400, `${thread.agent} cannot fork a conversation`);
       if (!thread.agentSessionId) throw new HttpError(400, 'there is nothing to fork yet; send a message first');
     }
@@ -1023,10 +1048,11 @@ export class ThreadManager {
           text: carriedPrompt,
           ...(hidden ? { displayText: firstMessage } : {}),
           ...(failedStart?.data.channel ? { channel: failedStart.data.channel as TurnChannel } : {}),
+          ...(failedStart?.data.childTaskReport ? { childTaskReport: failedStart.data.childTaskReport as ChildTaskReport } : {}),
           ...(carriedImages.length ? { images: carriedImages } : {}),
           ...(carriedVideos.length ? { videos: carriedVideos } : {}),
           ...(explicitReferences.length ? { references: explicitReferences } : {}),
-          ...(claimCollaboration ? { handoverFrom: id } : { fromUser: true }),
+          ...(claimCollaboration ? { handoverFrom: id } : failedStart?.data.childTaskReport ? {} : { fromUser: true }),
         },
         claimCollaboration && turnId
           ? {
@@ -1053,7 +1079,7 @@ export class ThreadManager {
 
   /**
    * Every thread ID in the same grouped fork family (and any collaboration on it),
-   * so related conversations can read each other on demand via `loochat history`.
+   * so related conversations can read each other on demand via `loopx-context history`.
    */
   forkFamilyIds(threadId: string): Set<string> {
     const out = new Set<string>();
@@ -1096,7 +1122,7 @@ export class ThreadManager {
       const label = !t.forkGroup ? `主会话「${t.title}」` : t.forkTag ? `[${t.forkTag}] ${t.title}` : t.title;
       return `- ${label}（id: ${t.id}，状态: ${t.status === 'running' ? '运行中' : '空闲'}）`;
     });
-    return `<loochat-forks>\n同工作区关联会话（按需只读；平时不要主动读取，需要接着做或对照细节时用 \`loochat history <id> --turns 6\` 查成对问答，\`--user-inputs\` 仅作轮次目录）：\n${lines.join('\n')}\n</loochat-forks>`;
+    return `<loopx-context kind="forks">\n同工作区关联会话（按需只读；平时不要主动读取，需要接着做或对照细节时用 \`loopx-context history <id> --turns 6\` 查成对问答，\`--user-inputs\` 仅作轮次目录）：\n${lines.join('\n')}\n</loopx-context>`;
   }
 
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */
@@ -1353,20 +1379,34 @@ export class ThreadManager {
     if (hit && (hit.pending || (!refresh && Date.now() - hit.at < 60000))) return hit.value;
     const entry = { at: Date.now(), pending: true, value: Promise.resolve<unknown>(null) };
     entry.value = (async () => {
-      const base = { agent, label: adapter.label, capabilities: adapter.capabilities };
+      const snapshotBase = () => ({ agent, label: adapter.label, capabilities: { ...adapter.capabilities } });
       try {
-        if (!await adapter.available()) return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
+        const available = await adapter.available(refresh);
+        const base = snapshotBase();
+        const unsupportedVersion = available ? undefined : adapter.unsupportedVersion;
+        const unavailableReason = available ? undefined : adapter.unavailableReason;
+        if (!available && unsupportedVersion === undefined && !unavailableReason) {
+          return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
+        }
+        if (!available && unsupportedVersion === undefined && unavailableReason) {
+          const state = /timeout|timed out|超时/i.test(unavailableReason) ? 'timeout' : 'unsupported';
+          return { ...base, checkedAt: new Date().toISOString(), state, message: unavailableReason, version: null, protocol: null, models: [] };
+        }
         const runtime = await adapter.diagnose?.().catch(() => null);
+        if (unsupportedVersion !== undefined) return {
+          ...base, version: null, protocol: null, ...runtime, checkedAt: new Date().toISOString(),
+          state: 'unsupported', message: unsupportedVersion.reason, models: [],
+        };
         if (adapter.capabilities.modelCatalog === false) return {
           ...base, ...runtime, checkedAt: new Date().toISOString(), state: 'cli_only', models: [],
           message: 'CLI 可启动；原生接口不提供模型目录，沿用 CLI 默认设置。登录有效性以实际请求结果为准。',
         };
         try {
-          const models = await this.adapterModels(adapter, refresh);
+          const models = await this.adapterModels(adapter, refresh, { reuseInstallation: true });
           return { ...base, ...runtime, checkedAt: new Date().toISOString(), state: models.length ? 'ready' : 'empty',
             message: models.length ? '模型读取成功。登录有效性以实际请求结果为准。' : 'CLI 可启动，但未返回可选模型。请检查原生 CLI 的登录、模型配置和套餐。', models };
         } catch (error) { return { ...base, ...runtime, checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
-      } catch (error) { return { ...base, checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
+      } catch (error) { return { ...snapshotBase(), checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
     })().finally(() => { entry.pending = false; });
     this.diagnosticCache.set(agent, entry);
     return entry.value;
@@ -1396,7 +1436,7 @@ export class ThreadManager {
     if (split) this.rememberModelPreference(agent, { model: split.option.id, effort: (saved?.effort as EffortLevel | null) ?? split.effort });
   }
 
-  private adapterModels(adapter: AgentAdapter, refresh = false): Promise<ModelOption[]> {
+  private adapterModels(adapter: AgentAdapter, refresh = false, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]> {
     const agent = [...this.adapters].find(([, current]) => current === adapter)?.[0];
     adapter.onModelsChanged = models => {
       // Instance ids can differ from adapter ids; removed/replaced instances must not publish.
@@ -1407,7 +1447,7 @@ export class ThreadManager {
         ts: new Date().toISOString(), data: { agent: id, models } };
       for (const listener of this.listeners) listener(event);
     };
-    return adapter.models(refresh).then(models => {
+    return adapter.models(refresh, options).then(models => {
       if (agent && this.adapters.get(agent) === adapter) this.migrateCombinedModels(agent, models);
       return models;
     }).catch(error => { throw modelLoginFailure(error, adapter.label); });
@@ -1520,7 +1560,7 @@ export class ThreadManager {
       autoArchiveDays: storedAutoArchiveDays(value?.autoArchiveDays),
       autoImportLocal: value?.autoImportLocal !== false,
       ledgerCapture: value?.ledgerCapture !== false,
-      supervisionEnabled: value?.supervisionEnabled === true,
+      supervisionEnabled: value?.supervisionEnabled !== false,
     };
   }
 
@@ -1585,6 +1625,29 @@ export class ThreadManager {
     const preference = applyModelPreference(all[agent], patch);
     this.store.saveHubSetting(DRAFT_MODEL_PREFERENCES_KEY, { ...all, [agent]: preference });
     return preference;
+  }
+
+  dispatchPresets(): DispatchPresetSettings {
+    return readDispatchPresetSettings(this.store.hubSetting<unknown>(DISPATCH_PRESETS_SETTING_KEY, null));
+  }
+
+  saveDispatchPresets(input: unknown): DispatchPresetSettings {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new HttpError(400, 'invalid dispatch presets');
+    }
+    const next = readDispatchPresetSettings(input);
+    this.store.saveHubSetting(DISPATCH_PRESETS_SETTING_KEY, next);
+    return next;
+  }
+
+  patchDispatchPresets(input: unknown): DispatchPresetSettings {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new HttpError(400, 'invalid dispatch preset patch');
+    }
+    const current = this.dispatchPresets();
+    const next = applyDispatchPresetPatch(current, input as DispatchPresetPatch);
+    this.store.saveHubSetting(DISPATCH_PRESETS_SETTING_KEY, next);
+    return next;
   }
 
   private async validateModelOrNull(agent: string, model: string): Promise<string | null> {
@@ -1684,6 +1747,7 @@ export class ThreadManager {
       });
       return { id: q.id, text: q.voiceSummary ? '[语音结束总结]' : q.displayText ?? q.text, images: q.images.length, ...this.queuedUploads(thread.id, q.videos),
         ...(q.channel ? { channel: q.channel } : {}),
+        ...(q.childTaskReport ? { childTaskReport: q.childTaskReport } : {}),
         ...(targets.length ? { targets } : {}), ...(q.error ? { error: q.error } : {}) };
     });
     // The terminal wrote to this session after the hub last did: the UI asks before sending more.
@@ -1798,20 +1862,41 @@ export class ThreadManager {
    * link inside cannot point the way out. Anything else is "not found", whether it exists or not.
    * `root` is the real path of the folder it was found in, which the file browser counts from.
    */
-  resolveInThread(threadId: string, rawPath: unknown, notFound: HttpError, scope: 'browse' | 'task' = 'browse'): { real: string; root: string } {
+  resolveInThread(threadId: string, rawPath: unknown, notFound: HttpError, scope: 'browse' | 'task' = 'browse'): { real: string; root: string; rootIndex: number } {
     const thread = this.getThread(threadId);
     if (rawPath !== undefined && rawPath !== null && typeof rawPath !== 'string') throw new HttpError(400, 'path must be a string');
     if (typeof rawPath === 'string' && rawPath.length > 4096) throw new HttpError(400, 'path is too long');
     const given = !rawPath ? thread.cwd : expandHome(stripFileUrl(rawPath));
+    const roots = scope === 'browse' ? this.browseRoots(thread) : this.taskRoots(thread);
 
-    let real: string;
-    try {
-      real = realpathSync(isAbsolute(given) ? given : resolve(thread.cwd, given));
-    } catch {
-      throw notFound;
-    }
-    for (const root of scope === 'browse' ? this.browseRoots(thread) : this.taskRoots(thread)) {
-      if (real === root.path || real.startsWith(root.path.endsWith(sep) ? root.path : root.path + sep)) return { real, root: root.path };
+    const resolveCandidate = (candidate: string): { real: string; root: string; rootIndex: number } | null => {
+      let real: string;
+      try {
+        real = realpathSync(candidate);
+      } catch {
+        return null;
+      }
+      for (let i = 0; i < roots.length; i++) {
+        const root = roots[i]!;
+        if (real === root.path || real.startsWith(root.path.endsWith(sep) ? root.path : root.path + sep)) {
+          return { real, root: root.path, rootIndex: i };
+        }
+      }
+      return null;
+    };
+
+    const direct = resolveCandidate(isAbsolute(given) ? given : resolve(thread.cwd, given));
+    if (direct) return direct;
+
+    // For non-traversing relative paths (such as `.local/playground/...` referenced from a worktree),
+    // also resolve against configured project roots before failing closed.
+    if (scope === 'browse' && !isAbsolute(given) && !given.startsWith('..') && !given.includes('/../') && !given.includes('\\..\\')) {
+      for (let i = 1; i < roots.length; i++) {
+        const root = roots[i]!;
+        if (root.kind !== 'project') continue;
+        const found = resolveCandidate(resolve(root.path, given));
+        if (found) return found;
+      }
     }
     throw notFound;
   }
@@ -1913,13 +1998,76 @@ export class ThreadManager {
     return { root: real, ...(await findFiles(real, query)) };
   }
 
-  /** A text file in the thread's directory, for the file viewer. A binary one comes back without text. */
-  /** One file of the thread's directory (or an artifact dir), resolved and checked, for previews. */
+  /**
+   * One file of the thread's directory (or another browse root, or a single referenced HTML/SVG file),
+   * resolved and checked for sandbox previews.
+   */
   threadFile(threadId: string, rawPath: unknown): { real: string; rel: string } {
     const notFound = new HttpError(404, 'no such file in this thread');
-    const { real, root } = this.resolveInThread(threadId, rawPath, notFound);
+    if (typeof rawPath === 'string') {
+      // Single-file grant for an explicitly referenced HTML/SVG outside browseRoots:
+      // only the exact registered file may be read (never sibling directory assets).
+      const refMatch = /^__ref\/([0-9a-f]{16})\/([^/]+)$/.exec(rawPath);
+      if (refMatch) {
+        const real = this.previewRefs.get(`${threadId}:${refMatch[1]}`);
+        if (!real || basename(real) !== refMatch[2]) throw notFound;
+        try {
+          if (!statSync(real).isFile()) throw notFound;
+        } catch {
+          throw notFound;
+        }
+        return { real, rel: rawPath };
+      }
+      // File inside a secondary browse root (project root, session artifact dir, or home):
+      // resolve strictly inside that exact root so sibling relative assets keep working.
+      const rootMatch = /^__root\/(\d+)\/(.+)$/.exec(rawPath);
+      if (rootMatch) {
+        const idx = Number(rootMatch[1]);
+        const subPath = rootMatch[2]!;
+        const roots = this.browseRoots(this.getThread(threadId));
+        const root = idx > 0 && idx < roots.length ? roots[idx] : undefined;
+        if (!root) throw notFound;
+        let real: string;
+        try {
+          real = realpathSync(resolve(root.path, subPath));
+        } catch {
+          throw notFound;
+        }
+        const prefix = root.path.endsWith(sep) ? root.path : root.path + sep;
+        if (real !== root.path && !real.startsWith(prefix)) throw notFound;
+        if (!statSync(real).isFile()) throw notFound;
+        return { real, rel: rawPath };
+      }
+    }
+
+    try {
+      const { real, root, rootIndex } = this.resolveInThread(threadId, rawPath, notFound);
+      if (!statSync(real).isFile()) throw notFound;
+      const relPath = real === root ? '' : real.slice(root.length + 1).split(sep).join('/');
+      return { real, rel: rootIndex > 0 ? `__root/${rootIndex}/${relPath}` : relPath };
+    } catch (error) {
+      if (error !== notFound) throw error;
+    }
+
+    // Outside browseRoots: allow single-file sandbox preview ONLY for explicitly referenced HTML/SVG files
+    // (never non-previewable files like .md or path traversals, and never granting sibling directory access).
+    if (typeof rawPath !== 'string' || !rawPath || !/\.(?:html?|svg)$/i.test(stripFileUrl(rawPath))) throw notFound;
+    let real: string;
+    try {
+      real = this.resolveReadableFile(threadId, rawPath, notFound).real;
+    } catch {
+      throw notFound;
+    }
+    if (!/\.(?:html?|svg)$/i.test(real)) throw notFound;
     if (!statSync(real).isFile()) throw notFound;
-    return { real, rel: real === root ? '' : real.slice(root.length + 1) };
+    const refId = createHash('sha256').update(real).digest('hex').slice(0, 16);
+    const key = `${threadId}:${refId}`;
+    this.previewRefs.set(key, real);
+    if (this.previewRefs.size > 200) {
+      const oldest = this.previewRefs.keys().next().value;
+      if (oldest) this.previewRefs.delete(oldest);
+    }
+    return { real, rel: `__ref/${refId}/${basename(real)}` };
   }
 
   readThreadText(threadId: string, rawPath: unknown): { root: string; path: string; hash: string | null; editable: boolean } & TextFile {
@@ -2601,9 +2749,11 @@ export class ThreadManager {
   /**
    * Run once when the daemon starts. A thread still marked running was cut off when the last
    * daemon stopped without ending its turn; nothing is running now. The open turn gets an ending,
-   * so the thread reads as interrupted instead of working forever.
+   * so the thread reads as interrupted instead of working forever. Returns every interrupted turn
+   * so StewardReplyRecoveryService can adopt upstream answers or dispatch bounded reply recovery.
    */
-  recoverInterrupted(): void {
+  recoverInterrupted(): Array<{ threadId: string; turnId: string }> {
+    const interrupted: Array<{ threadId: string; turnId: string }> = [];
     for (const thread of [...this.store.listThreads(), ...this.store.listThreads({ archived: true })]) {
       if (thread.status !== 'running') continue;
       const turnId = this.store.openTurn(thread.id);
@@ -2612,9 +2762,11 @@ export class ThreadManager {
           message: 'The hub restarted while this turn was running.',
           code: 'interrupted',
         });
+        interrupted.push({ threadId: thread.id, turnId });
       }
       this.store.updateThread(thread.id, { status: turnId ? 'error' : 'idle' });
     }
+    return interrupted;
   }
 
   /** How many hub-only turns may be skipped while matching the agent's history. See syncThread. */
@@ -3021,6 +3173,10 @@ export class ThreadManager {
   async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
     if (!images.length) return;
     const adapter = this.adapters.get(agent);
+    if (adapter && !adapter.capabilities.images) {
+      // Lazy-probed OAR adapters populate `capabilities.images` during their first availability check.
+      await adapter.available();
+    }
     if (!adapter?.capabilities.images) throw new HttpError(400, `${agent} does not accept images`);
     let option = await this.modelOption(adapter, model);
     if (adapter.modelForImages) option = await adapter.modelForImages(model);
@@ -3067,7 +3223,7 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { [routerSignalKeys]?: string[]; [subscribedSignal]?: SubscribedWorkerInput; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
+    input: { [routerSignalKeys]?: string[]; [subscribedSignal]?: SubscribedWorkerInput; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -3093,7 +3249,7 @@ export class ThreadManager {
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
     const originalText = typeof input.text === 'string' ? input.text.trim() : '';
     const queuedAttachments = this.queuedReferenceInputs.get(input);
-    const humanAttachments = queuedAttachments !== undefined || input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.channel;
+    const humanAttachments = queuedAttachments !== undefined || input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.channel && !input.childTaskReport;
     const reference = this.references.prepare(threadId, originalText, humanAttachments, input.handoverFrom, queuedAttachments ?? input.references);
     if (thread.workMode === 'plan' && /^\/goal(?:\s|$)/.test(originalText) && !['/goal', '/goal pause', '/goal clear'].includes(originalText)) throw new HttpError(409, '请切到执行模式后启动目标');
     const mentions = Array.isArray(input.mentions) && input.mentions.length ? input.mentions : undefined;
@@ -3149,7 +3305,7 @@ export class ThreadManager {
       }
       if (queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
+      const queued: QueuedTurn = { ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}), ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
       acceptSignal('queued');
       if (signalKeys?.length) {
         this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, queued.id, 'queued', thread.cwd));
@@ -3173,12 +3329,12 @@ export class ThreadManager {
     // A collaboration member spoken to by the person directly answers the person, not the lead.
     const fromUser = Boolean(input.fromUser && !delivery && this.coordination?.isMember(threadId));
     // A resent prompt (a retry, a handover) carries its blocks already: they are not attached twice.
-    const gate: InjectionGate = (kind, block) => !rawText.includes(`<loochat-${kind}>`) && this.injections.needed(threadId, kind, block);
+    const gate: InjectionGate = (kind, block) => !rawText.includes(`<loopx-context kind="${kind}">`) && !rawText.includes(`<loochat-${kind}>`) && this.injections.needed(threadId, kind, block);
     const coordinated = slashCommand ? rawText : rawText ? (this.coordination?.instructions(input.handoverFrom ?? threadId, rawText, fromUser, gate) ?? rawText) : '';
     // A background question goes as asked: no hints, tools or progress request around it.
     const bare = this.backgroundThreads.has(threadId);
     const interruptedContext = !bare && !slashCommand && Boolean(rawText) && !input.voiceSummary && !input.handover
-      && !input.autoContinuation && !input.scheduled && !input.review && !input.proactive && !input.channel && !delivery
+      && !input.autoContinuation && !input.scheduled && !input.review && !input.proactive && !input.channel && !input.childTaskReport && !delivery
       && input.displayText === undefined
       ? this.interruptedFollowupContext(threadId)
       : null;
@@ -3207,7 +3363,7 @@ export class ThreadManager {
     const followupContextText = interruptedContext
       ? [interruptedContext, displayText].filter(Boolean).join('\n\n').slice(-FOLLOWUP_CONTEXT_LIMIT)
       : null;
-    const askProgress = !bare && !slashCommand && Boolean(rawText) && this.progressWanted();
+    const askProgress = !bare && !slashCommand && !input.childTaskReport && Boolean(rawText) && this.progressWanted();
     const text = askProgress ? progressInstructions(withAnchor, gate) : withAnchor;
 
     if (rawImages.length > 0) {
@@ -3219,7 +3375,7 @@ export class ThreadManager {
     this.git.assertTurnAllowed(thread.cwd);
     const { stored, images } = this.attachments.save(threadId, rawImages);
     const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
-      && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation;
+      && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.childTaskReport;
     const context = personalHuman && !slashCommand ? await this.personal.router.context(threadId) : null;
     const goalContext = !slashCommand && rawText && !bare ? await this.loopx?.context(threadId) ?? '' : '';
     const promptBody = (context?.text ?? '') + goalContext + text + this.attachments.videoNote(threadId, storedVideos);
@@ -3249,8 +3405,8 @@ export class ThreadManager {
         }
         this.running.set(threadId, { turnId, cancelRequested: false, since: new Date().toISOString() });
         this.modelQueues.delete(threadId);
-        this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: true });
-        if (thread.title === 'New thread' && !input.voiceSummary) {
+        this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: !input.childTaskReport });
+        if (thread.title === 'New thread' && !input.voiceSummary && !input.childTaskReport) {
           const title = askedText(displayText).split('\n')[0].slice(0, 60) || (storedVideos.length ? storedVideos.every(v => isVideoType(v.mimeType)) ? '视频' : storedVideos[0].name : '图片');
           this.store.updateThread(threadId, { title });
           this.store.setTitleBy(threadId, 'default');
@@ -3258,6 +3414,7 @@ export class ThreadManager {
         this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
           ...(input.channel ? { channel: input.channel } : {}),
+          ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}),
           ...(input[routerSignalKeys]?.length ? { routerSignalRefs: input[routerSignalKeys].map(routerSourceRef) } : {}),
           ...(input.displayText !== undefined ? { hiddenPrompt: true } : {}),
           ...(bare ? { background: true } : {}),
@@ -3266,7 +3423,7 @@ export class ThreadManager {
           workMode: thread.workMode ?? 'execute',
           ...(delivery ? { coordination: delivery.source } : {}),
           ...(fromUser ? { fromUser: true } : {}),
-          userOrigin: input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover ? 'person' : 'hub',
+          userOrigin: input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.childTaskReport ? 'person' : 'hub',
           ...(personalHuman ? { personalOrigin: 'person' } : {}),
           ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}),
           ...(promptText !== displayText ? { displayText } : {}),
@@ -3339,7 +3496,7 @@ export class ThreadManager {
     const cancelled = end.type === 'turn.done' && end.data.stopReason === 'cancelled';
     const interrupted = end.type === 'turn.error' && end.data.code === 'interrupted';
     if (!cancelled && !interrupted) return null;
-    if (start.data.handover || start.data.coordination || start.data.control || start.data.imported
+    if (start.data.handover || start.data.coordination || start.data.childTaskReport || start.data.control || start.data.imported
       || start.data.fromTerminal || start.data.source === 'background' || start.data.background
       || start.data.hiddenPrompt || start.data.proactive || start.data.voiceSummary
       || start.data.scheduled || start.data.review) return null;
@@ -3380,7 +3537,7 @@ export class ThreadManager {
     });
     const text = String(failed.data.displayText ?? failed.data.text ?? '');
     const turnId = randomUUID();
-    await this.startTurn(id, { text: failed.data.hiddenPrompt ? failed.data.text : text, ...(failed.data.hiddenPrompt ? { displayText: text } : {}), channel: failed.data.channel as TurnChannel | undefined, images, videos: ((failed.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), autoContinuation: true }, {
+    await this.startTurn(id, { text: failed.data.hiddenPrompt ? failed.data.text : text, ...(failed.data.hiddenPrompt ? { displayText: text } : {}), channel: failed.data.channel as TurnChannel | undefined, ...(failed.data.childTaskReport ? { childTaskReport: failed.data.childTaskReport as ChildTaskReport } : {}), images, videos: ((failed.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), autoContinuation: true }, {
       turnId, source: { retry: failedTurn }, displayText: text,
       claim: () => this.coordination?.retryHandoverTurn(id, failedTurn, turnId),
     }, true);
@@ -3515,7 +3672,7 @@ export class ThreadManager {
     this.dispatchingQueues.add(threadId);
     if (rest.length) this.queues.set(threadId, rest);
     else this.queues.delete(threadId);
-    const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
+    const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, ...(next.childTaskReport ? { childTaskReport: next.childTaskReport } : {}), voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
     this.startTurn(threadId, input, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
       // The source archive retries the unclaimed remainder of a channel-only batch.
@@ -3635,6 +3792,11 @@ export class ThreadManager {
       const handoverBudgetMs = Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.25));
       await withBoundedTimeout(Promise.allSettled([...this.settlingHandovers]), handoverBudgetMs);
     }
+    if (this.sessionStarts.size > 0) {
+      const startBudgetMs = Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.2));
+      await withBoundedTimeout(Promise.allSettled([...this.sessionStarts.values()]), startBudgetMs);
+    }
+    this.sessionsClosed = true;
     const sessions = [...this.sessions.values()];
     this.personalScopes.clear();
     this.sessions.clear();
@@ -3650,12 +3812,69 @@ export class ThreadManager {
 
   private async runTurn(thread: ThreadRecord, turnId: string, input: TurnInput): Promise<void> {
     const start = this.store.listTurnEvents(thread.id, turnId).find(e => e.type === 'turn.started');
+    const isChildTaskReport = Boolean(start?.data.childTaskReport);
     if (!start?.data.handover && !start?.data.control) this.autoHandover.reserve(thread.id, turnId);
     let finalStatus: ThreadRecord['status'] = 'idle';
     // A finished turn is something new to look at. A turn the user stopped is not.
     let unread = true;
+    let silentDigest = false;
+    let bufferedSilentText = '';
+    let emittedAssistantChars = 0;
+    const baseHooks = this.hooksFor(thread.id, turnId);
+    const flushSilentBuffer = () => {
+      if (!bufferedSilentText) return;
+      const text = bufferedSilentText;
+      bufferedSilentText = '';
+      emittedAssistantChars += text.length;
+      baseHooks.emit({ type: 'message.delta', data: { text } });
+    };
+    // Strictly scoped to typed child-task-report turns: hold only a tiny leading prefix that could
+    // still match exact `NO_REPLY` so silent acknowledgments never flash in live streams.
+    const hooks: TurnHooks = !isChildTaskReport ? baseHooks : {
+      emit: (ev: EmittedEvent) => {
+        if (ev.type === 'message.delta') {
+          const piece = String(ev.data.text ?? '');
+          if (emittedAssistantChars === 0 && isPendingChildTaskSilentPrefix(bufferedSilentText + piece)) {
+            bufferedSilentText += piece;
+            return;
+          }
+          flushSilentBuffer();
+          emittedAssistantChars += piece.length;
+          baseHooks.emit(ev);
+          return;
+        }
+        if (ev.type === 'message.replace') {
+          if (bufferedSilentText) {
+            const next = replaceMessageTail(bufferedSilentText, ev.data);
+            if (emittedAssistantChars === 0 && isPendingChildTaskSilentPrefix(next)) {
+              bufferedSilentText = next;
+              return;
+            }
+            bufferedSilentText = next;
+            flushSilentBuffer();
+            return;
+          }
+          baseHooks.emit(ev);
+          return;
+        }
+        if (bufferedSilentText && (ev.type === 'tool.start' || ev.type === 'reasoning.delta' || ev.type === 'plan.delta' || ev.type === 'plan.completed')) {
+          flushSilentBuffer();
+        }
+        baseHooks.emit(ev);
+      },
+      ...(baseHooks.requestInput ? {
+        requestInput: (req) => {
+          flushSilentBuffer();
+          return baseHooks.requestInput!(req);
+        },
+      } : {}),
+      cancelInput: baseHooks.cancelInput,
+      requestApproval: (req) => {
+        flushSilentBuffer();
+        return baseHooks.requestApproval(req);
+      },
+    };
     try {
-      const hooks = this.hooksFor(thread.id, turnId);
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_start', reused: this.sessions.has(thread.id) } });
       const session = await this.ensureSession(thread);
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_ready' } });
@@ -3664,7 +3883,7 @@ export class ThreadManager {
         waiters.add(resolve);
         this.nativeIdle.set(thread.id, waiters);
       });
-      if (this.running.get(thread.id)?.cancelRequested) {
+      if (this.running.get(thread.id)?.cancelRequested || this.closing) {
         // Cancelled while the agent was starting: never send the prompt.
         unread = false;
         this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: 'cancelled' });
@@ -3676,6 +3895,7 @@ export class ThreadManager {
       if (!start?.data.handover && !start?.data.control) this.autoHandover.reserve(thread.id, turnId);
       if (result.stopReason === 'cancelled' || this.quietTurns.has(turnId) && result.stopReason !== 'error') unread = false;
       if (result.stopReason === 'error') {
+        flushSilentBuffer();
         finalStatus = 'error';
         const message = result.error ?? 'agent error';
         const code = result.errorCode ?? (this.adapters.get(thread.agent)?.planExhausted?.(message) ? 'plan_exhausted' : undefined);
@@ -3684,10 +3904,34 @@ export class ThreadManager {
           ...(code ? { code, ...(code === 'permission_refused' ? { refused: result.refused ?? [] } : {}) } : {}),
         });
       } else {
-        this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: result.stopReason });
-        if (result.stopReason !== 'cancelled' && this.reportTurns.has(turnId)) this.recordProgress(thread.id, turnId);
+        const hadVisibleInteraction = isChildTaskReport && result.stopReason !== 'cancelled' && this.store.listTurnEvents(thread.id, turnId).some(
+          (e) => e.type === 'agent.notice' || e.type === 'approval.request' || e.type === 'input.request',
+        );
+        if (
+          isChildTaskReport &&
+          result.stopReason !== 'cancelled' &&
+          !hadVisibleInteraction &&
+          emittedAssistantChars === 0 &&
+          isExactChildTaskSilentReply(bufferedSilentText)
+        ) {
+          silentDigest = true;
+          bufferedSilentText = '';
+          unread = false;
+          this.quietTurns.add(turnId);
+          this.emitThreadEvent(thread.id, turnId, 'turn.done', {
+            stopReason: result.stopReason,
+            quiet: true,
+            silent: true,
+            silentReason: 'no_reply',
+          });
+        } else {
+          flushSilentBuffer();
+          this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: result.stopReason });
+          if (result.stopReason !== 'cancelled' && this.reportTurns.has(turnId)) this.recordProgress(thread.id, turnId);
+        }
       }
     } catch (err) {
+      flushSilentBuffer();
       finalStatus = 'error';
       const message = err instanceof Error ? err.message : String(err);
       const exhausted = this.adapters.get(thread.agent)?.planExhausted?.(message);
@@ -3719,7 +3963,7 @@ export class ThreadManager {
           const file = newestArticle(this.threadView(thread.id).cwdReal);
           if (file !== writing.file) this.store.setThreadWriting(thread.id, { ...writing, file });
         }
-        this.store.updateThread(thread.id, { status: finalStatus, ...(unread ? { unread: true } : {}) }, { touch: true });
+        this.store.updateThread(thread.id, { status: finalStatus, ...(unread ? { unread: true } : {}) }, { touch: !silentDigest });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
         // A goal may have ended with the turn without a notification the hub understood.
         void this.refreshGoal(thread.id);
@@ -3884,7 +4128,7 @@ export class ThreadManager {
           unsubscribe = this.subscribe(event => {
             if (ended || !event.turnId) return;
             const outcome = turnOutcome(event);
-            if (event.threadId === nativeThreadId && outcome && !outcome.imported && !outcome.fromTerminal && !this.store.isVoiceSummary(nativeThreadId, event.turnId)) {
+            if (event.threadId === nativeThreadId && outcome && !outcome.imported && !outcome.fromTerminal && event.data.silent !== true && !this.store.isVoiceSummary(nativeThreadId, event.turnId)) {
               const answer = turnAnswer(this.store.voiceAnswerEvents(nativeThreadId, event.turnId), event.turnId);
               report(`turn:${event.turnId}`, outcome.outcome === 'ok' ? answer
                 : outcome.outcome === 'cancelled' ? '任务已停止。' : `任务失败。${outcome.message ?? answer}`);
@@ -3946,6 +4190,7 @@ export class ThreadManager {
       if (existing.setWorkMode) await existing.setWorkMode(thread.workMode ?? 'execute');
       return existing;
     }
+    if (this.sessionsClosed) throw new Error('Hub is shutting down');
     const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
     const session = await adapter.start({
       borrowedTool: this.borrowing?.toolForThread(thread.id),
@@ -3975,6 +4220,10 @@ export class ThreadManager {
       model: thread.model ?? undefined,
       effort: (thread.effort ?? undefined) as EffortLevel | undefined,
     });
+    if (this.sessionsClosed) {
+      await session.close().catch(() => undefined);
+      throw new Error('Hub is shutting down');
+    }
     session.setSessionHooks?.({
       turnStarted: (nativeId, opts) => {
         // An upstream delegation is a real user task; captions alone never resume collaboration.
@@ -4023,7 +4272,7 @@ export class ThreadManager {
     this.sessions.set(thread.id, session);
     this.sessionAdapters.set(thread.id, adapter);
     const onClosed = (session as { onClosed?: (listener: () => void) => unknown }).onClosed;
-    if (typeof onClosed === 'function') {
+    if (typeof onClosed === 'function' && onClosed.length >= 1) {
       onClosed.call(session, () => {
         if (this.sessions.get(thread.id) === session) {
           this.personalScopes.delete(thread.id);

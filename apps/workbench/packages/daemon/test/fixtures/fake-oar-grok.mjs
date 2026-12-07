@@ -45,7 +45,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       update({ sessionUpdate: 'tool_call', toolCallId: `read-${message.id}`, title: 'Read README', kind: 'read', status: 'in_progress', rawInput: { path: 'README.md' } });
       update({ sessionUpdate: 'tool_call_update', toolCallId: `read-${message.id}`, status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'fixture content' } }] });
       const account = process.env.LOOPX_FIXTURE_ACCOUNT;
-      const hasHostAuthority = Boolean(process.env.LOOPX_OAR_HOST_TOKEN || process.env.LOOCHAT_HUB_TOKEN || process.env.CALLI_HUB_TOKEN || process.env.LOOCHAT_OAR_CORE_ENV);
+      const hasHostAuthority = Boolean(
+        process.env.LOOPX_OAR_HOST_TOKEN || process.env.LOOPX_WORKBENCH_HUB_TOKEN || process.env.LOOCHAT_HUB_TOKEN ||
+        process.env.CALLI_HUB_TOKEN || process.env.LOOPX_WORKBENCH_OAR_CORE_ENV || process.env.LOOCHAT_OAR_CORE_ENV,
+      );
       const answer = text === 'fixture-env'
         ? JSON.stringify({ account, workbenchOnly: Boolean(process.env.LOOPX_FIXTURE_WORKBENCH_ONLY), hasHostAuthority })
         : 'Native ACP answer: ' + text;

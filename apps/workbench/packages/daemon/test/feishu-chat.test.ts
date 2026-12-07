@@ -25,7 +25,7 @@ const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catc
 const flag = (call: Call, name: string) => call.args[call.args.indexOf(name) + 1];
 const event = (id: string, content = 'hello', extra: Record<string, unknown> = {}) => ({ message_id: id, chat_id: 'oc_private', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'text', content, ...extra });
 const idleSetup = { state: 'idle', url: null, reason: null, kind: null };
-const createUrl = 'https://example.invalid/authorize?fixture=loochat';
+const createUrl = 'https://example.invalid/authorize?fixture=loopx-workbench';
 const loginUrl = 'https://example.invalid/authorize?fixture=login';
 
 async function setup(config: Record<string, unknown> = {}, options: { executable?: string; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number } = {}) {
@@ -37,6 +37,7 @@ async function setup(config: Record<string, unknown> = {}, options: { executable
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
   const chat = new FeishuChat(store, manager, { executable: resolve('test/fixtures/fake-lark-feishu.mjs'), timeoutMs: 1000, retryMs: 20, setupTimeoutMs: 3000, ...options,
     env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: configFile, FAKE_LARK_EVENTS: script,
+      LOOPX_WORKBENCH_TOKEN: 'fixture-secret', LOOPX_WORKBENCH_TOOLS_KEY: 'fixture-secret',
       LOOCHAT_TOKEN: 'fixture-secret', LOOCHAT_TOOLS_KEY: 'fixture-secret', LOOCHAT_UNKNOWN: 'fixture-secret' } });
   const calls = (): Call[] => readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
   const replies = () => calls().filter(call => call.args[3] === '+messages-reply');
@@ -100,7 +101,7 @@ test('owner text preserves inner newlines and indentation, matches web normaliza
       assert.equal(h.store.listEventsOfType(webThread.id, 'turn.started')[0].data.text, h.store.listEventsOfType(thread.id, 'turn.started')[0].data.text);
       assert.equal(h.store.listEventsOfType(webThread.id, 'message.delta').map(row => row.data.text).join(''), `echo:${normalized}`);
     } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
-    assert.ok(h.calls().every(call => call.args[0] === '--profile' && call.args[1] === 'loochat' && call.credentials.length === 0));
+    assert.ok(h.calls().every(call => call.args[0] === '--profile' && call.args[1] === 'loopx-workbench' && call.credentials.length === 0));
     assert.ok(h.calls().some(call => call.args.slice(2, 5).join(' ') === 'im reactions create'));
   } finally { await h.close(); }
 });
@@ -232,7 +233,7 @@ test('QR setup returns a URL, adopts the authorized user and refuses replacing a
     await h.chat.startSetup(); assert.equal(h.calls().filter(call => call.args[0] === 'config').length, 1); h.changeConfig({ setupFinish: true });
     await wait(async () => (await h.chat.status()).setup.state === 'done', 'setup completion'); assert.equal(h.chat.getSettings().owner, 'ou_authorized'); assert.equal((await h.chat.status()).configured, true);
     assert.deepEqual((await h.chat.status()).setup, { state: 'done', url: null, reason: null, kind: 'create' });
-    await assert.rejects(h.chat.startSetup(), (error: any) => error.status === 409); assert.ok(h.calls().every(call => call.credentials.length === 0 && (call.args.join(' ') === 'config init --new --name loochat' || call.args[0] === '--profile' && call.args[1] === 'loochat')));
+    await assert.rejects(h.chat.startSetup(), (error: any) => error.status === 409); assert.ok(h.calls().every(call => call.credentials.length === 0 && (call.args.join(' ') === 'config init --new --name loopx-workbench' || call.args[0] === '--profile' && call.args[1] === 'loopx-workbench')));
   } finally { await h.close(); }
 });
 
@@ -254,12 +255,12 @@ for (const owner of ['', 'ou_previous']) test(`QR login confirms the user and ${
     assert.deepEqual((await h.chat.startLogin()).setup, waiting.setup);
     assert.deepEqual((await h.chat.startSetup()).setup, waiting.setup);
     const logins = h.calls().filter(call => call.args[3] === 'login'); assert.equal(logins.length, 1);
-    assert.deepEqual(logins[0].args, ['--profile', 'loochat', 'auth', 'login', '--domain', 'im']); assert.ok(alive(logins[0].pid));
+    assert.deepEqual(logins[0].args, ['--profile', 'loopx-workbench', 'auth', 'login', '--domain', 'im']); assert.ok(alive(logins[0].pid));
     h.changeConfig({ loginFinish: true }); await wait(async () => (await h.chat.status()).setup.state === 'done', 'login completion');
     assert.deepEqual((await h.chat.status()).setup, { state: 'done', url: null, reason: null, kind: 'login' });
     assert.deepEqual(h.chat.getSettings(), { ...before, owner: 'ou_logged_in' });
     assert.equal(h.store.hubSetting<any>('feishu', {}).owner, 'ou_logged_in');
-    assert.ok(h.calls().every(call => call.credentials.length === 0 && call.args[0] === '--profile' && call.args[1] === 'loochat'));
+    assert.ok(h.calls().every(call => call.credentials.length === 0 && call.args[0] === '--profile' && call.args[1] === 'loopx-workbench'));
     await wait(() => !alive(logins[0].pid), 'login child to exit');
   } finally { await h.close(); }
 });

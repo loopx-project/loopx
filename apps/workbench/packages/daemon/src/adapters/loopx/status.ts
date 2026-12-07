@@ -76,6 +76,7 @@ interface ControllerTurnReadback {
   status: string;
   attempt: number;
   calls: { role: string; sequence: number; returned: boolean }[];
+  configuration?: { iterationContext: 'fresh' | 'resume'; operatorInput: boolean };
   inputEnabled?: true;
   executionLost?: true;
   goalActivation?: { state: 'active' | 'stopped'; title: string; sourceFingerprint: string };
@@ -140,6 +141,15 @@ export function readControllerTurn(
         if (typeof scope.goalId !== 'string' || typeof scope.agentId !== 'string' || typeof scope.turnKey !== 'string'
           || !/^sha256:[a-f0-9]{64}$/.test(scope.turnKey)) throw new Error('original_turn_unavailable');
         const projected: ControllerTurnReadback = { ...scope, status: payload.journal_status, attempt: preview.attempt, calls };
+        const configuration = payload.codex_role_configuration;
+        if (configuration?.host === 'codex-cli' && configuration.execution_mode === 'isolated-headless'
+            && (configuration.iteration_context === 'fresh' || configuration.iteration_context === 'resume')
+            && typeof configuration.operator_input === 'boolean') {
+          projected.configuration = {
+            iterationContext: configuration.iteration_context,
+            operatorInput: configuration.operator_input,
+          };
+        }
         if (payload.controller_input_enabled === true) projected.inputEnabled = true;
         if (payload.controller_execution_lost === true) projected.executionLost = true;
         const activation = payload.controller_goal_activation;
@@ -175,8 +185,10 @@ export function readControllerTurn(
 }
 
 export function cliFromEnv(env: NodeJS.ProcessEnv = process.env): LoopxCli {
-  const command = (env.LOOCHAT_LOOPX_CMD || 'loopx').split(/\s+/).filter(Boolean);
-  return { command, ...(env.LOOCHAT_LOOPX_CWD ? { cwd: env.LOOCHAT_LOOPX_CWD } : {}), ...(env.LOOCHAT_LOOPX_REGISTRY ? { registry: env.LOOCHAT_LOOPX_REGISTRY } : {}) };
+  const command = (env.LOOPX_WORKBENCH_LOOPX_CMD || env.LOOCHAT_LOOPX_CMD || 'loopx').split(/\s+/).filter(Boolean);
+  const cwd = env.LOOPX_WORKBENCH_LOOPX_CWD || env.LOOCHAT_LOOPX_CWD;
+  const registry = env.LOOPX_WORKBENCH_LOOPX_REGISTRY || env.LOOCHAT_LOOPX_REGISTRY;
+  return { command, ...(cwd ? { cwd } : {}), ...(registry ? { registry } : {}) };
 }
 
 function group(todos: any): TodoGroup {

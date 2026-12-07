@@ -73,9 +73,9 @@ test('answers yield pictures by any mention and files only when handed over', ()
 });
 
 test('closing markup tags are not file references; explicit paths remain supported', () => {
-  const text = '<loochat-tools>Use loochat tools search.</loochat-tools>\n<loochat-progress>Report progress.</loochat-progress>\n<div>answer<br/></div >';
+  const text = '<loopx-context kind="tools">Use loopx-context tools search.</loopx-context>\n<loopx-context kind="progress">Report progress.</loopx-context>\n<div>answer<br/></div >';
   assert.deepEqual(pathsIn(text), []);
-  for (const tag of ['</loochat-tools>', '</loochat-progress>', '<br/>']) assert.deepEqual(pathsIn(tag), [], tag);
+  for (const tag of ['</loopx-context>', '</loochat-tools>', '</loochat-progress>', '<br/>']) assert.deepEqual(pathsIn(tag), [], tag);
   assert.deepEqual(mentionedFiles([{ turnId: 't1', seq: 1, ts: '1', text }], '/w'), { images: [], files: [] });
   assert.deepEqual(pathsIn('[root](</README>) <file:///tmp/report.md> </tmp/report.md> `/README`').map(f => f.path), ['/README', '/tmp/report.md', '/tmp/report.md', '/README']);
   assert.deepEqual(pathsIn('</srv/out/report.html> <file:///tmp/a b.png> </srv/README> </report.html> <file:///README>').map(f => f.path), ['/srv/out/report.html', '/tmp/a b.png', '/srv/README', '/report.html', '/README']);

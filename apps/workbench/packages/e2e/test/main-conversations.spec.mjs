@@ -4,7 +4,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
 import { startDaemon, openUi, api, launchBrowser, repoRoot } from '../harness.mjs';
@@ -219,8 +220,7 @@ let page;
 const shotDir = process.env.E2E_SHOT_DIR || '';
 
 before(async () => {
-  const workdir = join('/tmp', `loochat-main-e2e-${Date.now()}`);
-  mkdirSync(workdir, { recursive: true });
+  const workdir = mkdtempSync(join(tmpdir(), 'loopx-main-e2e-'));
   fakeCore = await startFakeCore(workdir);
   const fakeLoopxCli = join(workdir, '.fake-loopx-cli.mjs');
   writeFileSync(
@@ -321,9 +321,9 @@ child.on('exit', (code) => process.exit(code ?? 0));
   );
   daemon = await startDaemon(
     {
-      LOOCHAT_LOOPX_CORE_URL: fakeCore.url,
-      LOOCHAT_LOOPX_CMD: `${process.execPath} ${fakeLoopxCli}`,
-      LOOCHAT_CLAUDE_ACP_BIN: naturalAcpShim,
+      LOOPX_WORKBENCH_LOOPX_CORE_URL: fakeCore.url,
+      LOOPX_WORKBENCH_LOOPX_CMD: `${process.execPath} ${fakeLoopxCli}`,
+      LOOPX_WORKBENCH_CLAUDE_ACP_BIN: naturalAcpShim,
       FAKE_ACP_VISIBLE_ECHO: '1',
     },
     { workdir },
@@ -537,7 +537,7 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.deepEqual(supStatusAfterClick.activeGrants.map((g) => g.taskId), [taskIdA1], 'grant must be strictly scoped to Loop A, never Loop B');
 
   const bodyText = await page.locator('main.main').innerText();
-  assert.ok(!bodyText.includes('</loochat-loopx>'), 'visible conversation must not contain raw </loochat-loopx> protocol tags');
+  assert.ok(!bodyText.includes('</loopx-context>') && !bodyText.includes('</loochat-loopx>'), 'visible conversation must not contain raw protocol tags');
   assert.ok(!bodyText.includes('goal_not_found'), 'visible Goal card must not show goal_not_found when Core status is available');
 
   // Real-data sidebar status grouping: ALL THREE groups visible simultaneously in a real populated state:
@@ -828,7 +828,7 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   await page.locator(`[data-testid="main-dock-tray-done"] [data-child-thread-id="${childThreadIdA}"] .main-dock-task-summary`, { hasText: '已按批准结果完成风控依赖安装与回归校验。' }).waitFor({ timeout: 10_000 });
   await page.locator('.main-dock-close').click();
 
-  // 10. Model-driven dispatch from Loop A via real LOOCHAT_MAIN_SOCKET + LOOCHAT_MAIN_TOKEN!
+  // 10. Model-driven dispatch from Loop A via real LOOPX_WORKBENCH_MAIN_SOCKET + LOOPX_WORKBENCH_MAIN_TOKEN!
   await page.locator('.composer textarea').fill('请帮我派一个子 Agent 做接口时延巡检');
   await page.locator('.composer textarea').press('Enter');
   await page.getByText('已为你派出「接口时延巡检」子任务，结果与审批会直接回到当前 loop。').waitFor({ timeout: 15_000 });

@@ -28,10 +28,10 @@ test("every file, path and address a message names can be clicked, in an answer 
     const assets = join(daemon.workdir, 'assets');
     mkdirSync(assets, { recursive: true });
     writeFileSync(join(assets, 'icons.png'), png(64, 48, [232, 98, 44]));
-    writeFileSync(join(assets, 'loochat-icon.png'), png(96, 32, [44, 128, 232]));
+    writeFileSync(join(assets, 'loopx-icon.png'), png(96, 32, [44, 128, 232]));
     writeFileSync(join(assets, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="18" fill="#2ca048"/></svg>');
     writeFileSync(join(assets, 'notes.md'), '# Notes\n\n图标说明在这里。\n');
-    const icons = join(assets, 'icons.png'), favicon = join(assets, 'favicon.svg'), loochat = join(assets, 'loochat-icon.png'), notes = join(assets, 'notes.md');
+    const icons = join(assets, 'icons.png'), favicon = join(assets, 'favicon.svg'), loochat = join(assets, 'loopx-icon.png'), notes = join(assets, 'notes.md');
     // The report as it was sent: three pictures behind `file:` labels, across line breaks.
     const report = `图标做好了：\nfile: ${icons} file:\n${favicon} file:\n${loochat}\n拿去。`;
     const more = `说明在 ${notes}，线上文档 https://example.com/docs/icons 哦。`;
@@ -93,7 +93,7 @@ test("every file, path and address a message names can be clicked, in an answer 
         await fileLink.click();
         const panel = page.locator('.files-panel');
         await panel.getByText('图标说明在这里。', { exact: true }).waitFor({ timeout: 5000 });
-        if (process.env.LOOCHAT_E2E_SHOTS_DIR) await page.screenshot({ animations: 'disabled', path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `message-links-open-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
+        if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) await page.screenshot({ animations: 'disabled', path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `message-links-open-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
         await panel.getByRole('button', { name: mobile ? '关闭' : '关闭文件', exact: true }).click();
         // A keyboard opens it the same way: Enter on the focused link.
         await fileLink.focus();
@@ -107,7 +107,7 @@ test("every file, path and address a message names can be clicked, in an answer 
         await answer().locator('.file-image img').waitFor({ timeout: 15_000 });
         assert.ok((await answer().innerText()).includes('/nonexistent/zzz.md'), 'a missing file is not a link');
         assert.equal(await answer().locator('a.file-link').count(), 0);
-        if (process.env.LOOCHAT_E2E_SHOTS_DIR) await page.screenshot({ animations: 'disabled', path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `message-links-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
+        if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) await page.screenshot({ animations: 'disabled', path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `message-links-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
         // A file beyond the conversation's folders, named by the person first and then by the answer: closed until an
         // answer names it, a link in both afterwards.
         const outside = join(tmpdir(), `loochat-outside-${process.pid}.txt`);

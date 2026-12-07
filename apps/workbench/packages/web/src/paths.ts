@@ -72,6 +72,12 @@ export function nameAttachments(text: string): string {
 /** File names the hub can show as pictures. Whether a file really is one is for the daemon to say. */
 export const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
 
+/** HTML pages rendered in the isolated-origin sandbox preview by default. */
+export const HTML_FILE = /\.html?$/i;
+
+/** Files that offer an explicit Preview | Source toggle in the preview and file panels. */
+export const PREVIEWABLE_FILE = /\.(?:html?|svg)$/i;
+
 /** File names the browser can play itself. Shown with a player rather than as binary. */
 export const VIDEO_FILE = /\.(?:mp4|m4v|mov|webm)$/i;
 
@@ -84,12 +90,26 @@ export type LinkTarget =
   /** Another thread of this hub, written as `thread://<id>`. The id may be a short prefix; where
    *  the whole thread is found is decided where it is opened, so an archived thread links too. */
   | { kind: 'thread'; id: string }
+  /** A dispatched Steward task in this workbench, written as `task://<id>`. */
+  | { kind: 'task'; id: string }
+  /** A LoopX Goal Todo, written as `todo://<id>` or `todo://<goalId>/<id>`. */
+  | { kind: 'todo'; id: string; goalId?: string }
+  /** A LoopX Goal, written as `goal://<id>`. */
+  | { kind: 'goal'; id: string }
   /** A file on the agent's host. The browser cannot go there; `path` is what the daemon is asked for. */
   | { kind: 'file'; path: string }
   /** A place on this page, such as a footnote. */
   | { kind: 'anchor' }
   /** Nothing that should be followed. */
   | { kind: 'none' };
+
+function decodeLinkPart(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 /**
  * Where a link in an answer leads. Agents link the files they wrote, as `file://` addresses or as
@@ -103,19 +123,38 @@ export function linkTarget(href: string): LinkTarget {
   if (/^(?:https?:\/\/|mailto:|tel:)/i.test(raw)) return { kind: 'web', url: raw };
   if (/^thread:\/\//i.test(raw)) {
     // An agent names another conversation like this; an empty or bare-slash rest is not a thread.
-    const id = raw.slice('thread://'.length).replace(/\/+$/, '').trim();
+    const id = decodeLinkPart(raw.slice('thread://'.length)).replace(/\/+$/, '').trim();
     if (id) return { kind: 'thread', id };
+    return { kind: 'none' };
+  }
+  if (/^task:\/\//i.test(raw)) {
+    const id = decodeLinkPart(raw.slice('task://'.length)).replace(/\/+$/, '').trim();
+    if (id) return { kind: 'task', id };
+    return { kind: 'none' };
+  }
+  if (/^goal:\/\//i.test(raw)) {
+    const id = decodeLinkPart(raw.slice('goal://'.length)).replace(/\/+$/, '').trim();
+    if (id) return { kind: 'goal', id };
+    return { kind: 'none' };
+  }
+  if (/^todo:\/\//i.test(raw)) {
+    const rest = raw.slice('todo://'.length);
+    const [pathPart, queryPart = ''] = rest.split('?');
+    const segments = pathPart.split('/').map(s => decodeLinkPart(s).trim()).filter(Boolean);
+    const params = new URLSearchParams(queryPart);
+    const queryGoalId = params.get('goalId')?.trim() || params.get('goal')?.trim() || undefined;
+    if (segments.length >= 2) {
+      return { kind: 'todo', goalId: segments[0], id: segments.slice(1).join('/') };
+    }
+    if (segments.length === 1) {
+      return queryGoalId ? { kind: 'todo', id: segments[0]!, goalId: queryGoalId } : { kind: 'todo', id: segments[0]! };
+    }
     return { kind: 'none' };
   }
   const isFileUrl = /^file:\/\//i.test(raw);
   // Anything else with a scheme is not ours to follow. `a.ts:12` is a path with a line number, not a scheme.
   if (!isFileUrl && /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:javascript|vbscript|data|blob):)/i.test(raw)) return { kind: 'none' };
   let path = isFileUrl ? raw.slice('file://'.length) : raw;
-  try {
-    // Markdown links arrive percent-encoded (spaces, Chinese file names).
-    path = decodeURIComponent(path);
-  } catch {
-    // A stray "%" in a real file name: use it as written.
-  }
+  path = decodeLinkPart(path);
   return path ? { kind: 'file', path } : { kind: 'none' };
 }

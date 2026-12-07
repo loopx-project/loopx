@@ -1617,6 +1617,7 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
     monkeypatch.setenv("LOOPX_CHAT_PUBLIC_SOURCE_READ", "on" if public_reader else "off")
     toolchain, _ = _system_toolchain_fixture(monkeypatch, **tool_options)
     safe_toolchain = not tool_options
+    verify_managed_reader = safe_toolchain and not public_reader and grant == "workspace_read" and os.name == "posix"
     profile = "loopx_workspace_only_" + ("write" if grant == "workspace_write" else "read")
     previous_reader = {"loopx_public_source_read": {"enabled": True}} if resume and not public_reader else {}
     process = _FakeAppServerProcess(config_response={"config": {
@@ -1638,6 +1639,7 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id=None, objective="project", project_context=context, codex_home=tmp_path / "account-codex",
         resume_thread_id="thread-loopx-chat" if resume else None,
+        managed_context_reader=verify_managed_reader,
         model="synthetic-model", reasoning_effort="high",
         host_config={"skills": {"include_instructions": True}, "project_doc_max_bytes": 32768,
                      "features": {"apps": True, "shell_tool": True},
@@ -1680,7 +1682,11 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
         assert Path(env["CODEX_HOME"]) != tmp_path / "account-codex"
         environment = params["config"]["shell_environment_policy"]
         assert environment["inherit"] == "none"
-        assert environment["include_only"] == ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]
+        transport_key = "LOOPX_EFFECT_RUNTIME_TRANSPORT"
+        assert environment["include_only"] == ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] + (
+            [transport_key] if verify_managed_reader else []
+        )
+        assert environment["set"].get(transport_key) == ("stdio" if verify_managed_reader else None)
         assert environment["experimental_use_profile"] is False
         expected_path = "/usr/bin:/bin:/usr/sbin:/sbin"
         if safe_toolchain:
@@ -2834,6 +2840,20 @@ def test_unstructured_upstream_error_stays_generic() -> None:
     )
     assert error.error_code == "host_gate"
     assert "private upstream" not in str(error) + json.dumps(error.gate)
+
+
+def test_typed_bad_request_error_classifies_without_leaking_prose() -> None:
+    error = chat_agent._terminal_turn_error(
+        {
+            "codexErrorInfo": "badRequest",
+            "message": "private model entitlement detail",
+        },
+        "generic fallback",
+    )
+    assert error.error_code == "upstream_invalid_request"
+    assert "private model" not in str(error) + json.dumps(error.gate)
+    assert "模型" in error.gate["next_action"]
+    assert "不会自动重放" in error.gate["next_action"]
 
 
 @pytest.mark.parametrize("retry_info", [

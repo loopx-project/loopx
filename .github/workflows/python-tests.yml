@@ -88,7 +88,8 @@ jobs:
           extra=()
           if [[ "$FORCE_FULL" == true ]]; then extra+=(--force-full); fi
           if [[ "$EVENT_NAME" == pull_request ]]; then
-            python scripts/ci/review_gate.py classify --base "$BASE_SHA" --head "$HEAD_SHA" --plan impact-plan.json "${extra[@]}" >> "$GITHUB_OUTPUT"
+            python scripts/ci/review_gate.py classify --base "$BASE_SHA" --head "$HEAD_SHA" \
+              --tested-merge "$CHECKOUT_SHA" --plan impact-plan.json "${extra[@]}" >> "$GITHUB_OUTPUT"
           else
             python scripts/ci/review_gate.py classify --base "$CHECKOUT_SHA" --head "$CHECKOUT_SHA" --non-pr --plan impact-plan.json >> "$GITHUB_OUTPUT"
           fi
@@ -419,8 +420,8 @@ jobs:
       - name: Verify upgraded Workbench uses the shared OAR session
         if: matrix.shard == 1 && needs.changes.outputs.workbench_oar_tests == 'true'
         run: |
-          npm ci --prefix apps/workbench --workspace @loopx/loochat --ignore-scripts
-          npm run --prefix apps/workbench build --workspace @loopx/loochat
+          npm ci --prefix apps/workbench --workspace @loopx/workbench-daemon --ignore-scripts
+          npm run --prefix apps/workbench build --workspace @loopx/workbench-daemon
           test -f apps/workbench/packages/daemon/dist/adapters/oar.js
           test -f node_modules/@botiverse/oar/package.json
           python -m pytest -q tests/test_workbench_cli.py::test_upgraded_workbench_service_creates_one_session_on_the_shared_core
@@ -622,7 +623,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Qualify the public minimum Node.js runtime
@@ -1184,7 +1185,7 @@ jobs:
       - name: Set up the qualified SQLite runtime for settlement recovery
         uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
 
       - name: Qualify native PowerShell settlement recovery and its immutable baseline
         run: >-
@@ -1291,11 +1292,12 @@ jobs:
       - name: Qualify mocked GitHub replies on native Windows
         run: python examples/value-connectors-github-public-probe-smoke.py
 
-      - name: Qualify native Windows peer reads and long-path inputs
+      - name: Qualify native Windows peer reads, long paths and cold rollback
         run: >-
           python -m pytest -q
           tests/test_peer_collaboration.py::test_peer_cli_preserves_unicode_request_and_reply
           tests/test_peer_collaboration.py::test_peer_exchange_survives_long_private_store_paths
+          tests/test_peer_collaboration.py::test_cold_peer_roundtrip_preserves_result_at_extended_database_address
           tests/test_peer_collaboration.py::test_peer_binary_artifact_preserves_crlf_and_ctrl_z_digest
           tests/test_peer_collaboration.py::test_peer_read_qualifies_long_workspace_input
 

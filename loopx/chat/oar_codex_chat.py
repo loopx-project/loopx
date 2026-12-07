@@ -1,21 +1,37 @@
-"""Opt-in OAR-backed backend for ordinary (non-isolated) Codex Chat sessions.
+"""Explicit OAR backend for ordinary (non-isolated) Codex Chat sessions.
 
-Ordinary ``CodexChatAgentSession`` instances stay on direct ``codex app-server``
-by default until OAR-backed Codex readback and ``implicit_codex_home``
-cold-resume parity are complete. Set ``LOOPX_OAR_CODEX_CHAT=1`` (or pass an
-explicit ``oar_client`` / ``oar_scripted_turns``) to opt ordinary sessions into
-LoopX's unified :class:`OarSessionClient` runtime.
+Separates ordinary OAR-backed Codex Chat (:class:`OarCodexChatBackend`) from
+LoopX's dedicated high-isolation direct ``codex app-server`` security shell in
+:mod:`loopx.chat_agent` through :class:`CodexChatSecurityShellRequirements` and
+:func:`select_codex_chat_backend`.
 
 High-isolation Codex Chat sessions — workspace-only ``permissions_profile`` with
 ``config/read`` layer checks and ``public_source_reader``, Linux ``setpriv``
 ``worker_identity``, multi-account ``codex_auth`` overrides, ``dynamic_tools``,
-review modes, and custom ``CODEX_HOME`` — always stay on the dedicated direct
-``codex app-server`` security shell in :mod:`loopx.chat_agent`.
+review modes, custom ``CODEX_HOME``, native history import, and per-turn native
+sandbox/schema overrides — ALWAYS route to the direct ``codex app-server``
+security shell with zero privilege widening.
+
+Upstream ``@botiverse/oar`` contract gaps keeping ordinary Codex Chat opt-in
+(``LOOPX_OAR_CODEX_CHAT=1`` or explicit ``oar_client`` / ``oar_scripted_turns``):
+
+1. **Native Codex readback RPCs**: ``@botiverse/oar``'s ``Session`` contract
+   declines generic session readback and does not yet expose Codex app-server
+   control readback RPCs (``thread/turns/list``, ``thread/items/list``,
+   ``thread/backgroundTerminals/list``; driver-native Codex readback is tracked
+   upstream in ``botiverse/oar#631``) required by ``codex_adapter.py``
+   (``steering_delivery_readback``, ``completed_work_observation``,
+   ``answer_review_replaceable``).
+2. **``implicit_codex_home`` cold-resume provider pinning**: ``@botiverse/oar``'s
+   ``codexRuntime.session()`` does not expose pre-resume ``config/read``
+   discovery or ``thread/resume { modelProvider }`` pinning required when
+   cold-resuming ordinary Codex threads pinned to ``implicit_codex_home``.
 """
 
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import json
 import os
 import queue
@@ -25,7 +41,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..chat import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -45,14 +61,18 @@ from ..hosts.oar_client import (
     OarHostError,
     OarSessionClient,
     default_oar_client,
+    ensure_oar_execution_engine,
     is_oar_root_event,
     oar_session_is_live,
-    oar_execution_engine_selected,
     run_guarded_oar_turn,
 )
 
 OAR_CODEX_CHAT_ENV = "LOOPX_OAR_CODEX_CHAT"
 _OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}
+OAR_CODEX_CHAT_UPSTREAM_BLOCKERS: tuple[str, ...] = (
+    "oar_missing_codex_control_readback_rpcs",
+    "oar_missing_codex_resume_model_provider_pin",
+)
 
 _IMAGE_MIME_EXTENSIONS: dict[str, str] = {
     "image/png": ".png",
@@ -86,11 +106,147 @@ def _materialize_oar_attachments(
         target = temp_dir / f"attachment-{index + 1}{suffix}"
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, raw_bytes)
+            view = memoryview(raw_bytes)
+            written = 0
+            while written < len(view):
+                chunk_written = os.write(fd, view[written:])
+                if chunk_written <= 0:
+                    raise OSError(f"short write while materializing attachment {target.name}")
+                written += chunk_written
         finally:
             os.close(fd)
         images.append({"path": str(target), "mediaType": mime_type})
     return text_blocks, images
+
+
+@dataclass(frozen=True)
+class CodexChatSecurityShellRequirements:
+    """Typed boundary classifying whether a Codex Chat session requires the direct app-server security shell.
+
+    Grouped into three auditable domains so privilege/protocol isolation is
+    explicit rather than an unstructured boolean list:
+    1. Process & filesystem isolation (sandbox, permissions_profile, setpriv worker_identity, owner_git_write, custom CODEX_HOME).
+    2. Auth & model routing (codex_auth api_transport / retain_transport, provider_override, compatibility_catalog, host_config).
+    3. Direct app-server protocol hooks (dynamic_tools, review modes, fork, execution_mode, history import, per-turn native options).
+    """
+
+    # 1. Process & filesystem isolation
+    selected_sandbox: str
+    permissions_profile: str | None = None
+    worker_identity: Any = None
+    owner_git_write: bool = False
+    codex_home: Path | None = None
+    implicit_codex_home: Path | None = None
+
+    # 2. Auth & model routing
+    api_transport: Any = None
+    retain_transport: bool = False
+    provider_override: str = ""
+    compatibility_catalog_path: Path | None = None
+    host_config: Mapping[str, Any] | None = None
+
+    # 3. Direct app-server protocol hooks
+    dynamic_tools: list[dict[str, Any]] | None = None
+    read_only_review: bool = False
+    metadata_review_context: Mapping[str, Any] | None = None
+    answer_review_context: Mapping[str, Any] | None = None
+    fork_thread_id: str | None = None
+    execution_mode: bool = False
+    has_history_import: bool = False
+    requires_native_turn_options: bool = False
+
+    def blocking_reasons(self) -> tuple[str, ...]:
+        """Return every active security-shell / direct-protocol requirement."""
+        reasons: list[str] = []
+        # Process & filesystem isolation
+        if self.selected_sandbox not in _OAR_PERMISSION_MODES:
+            reasons.append("unsupported_sandbox")
+        if self.permissions_profile is not None:
+            reasons.append("permissions_profile")
+        if self.worker_identity is not None:
+            reasons.append("worker_identity_setpriv")
+        if self.owner_git_write:
+            reasons.append("owner_git_write")
+        if self.codex_home is not None and self.codex_home != self.implicit_codex_home:
+            reasons.append("custom_codex_home")
+        # Auth & model routing
+        if self.api_transport is not None or self.retain_transport:
+            reasons.append("codex_auth_transport")
+        if self.provider_override:
+            reasons.append("provider_override")
+        if self.compatibility_catalog_path is not None:
+            reasons.append("compatibility_catalog")
+        if self.host_config:
+            reasons.append("host_config")
+        # Direct app-server protocol hooks
+        if self.dynamic_tools:
+            reasons.append("dynamic_tools")
+        if (
+            self.read_only_review
+            or self.metadata_review_context is not None
+            or self.answer_review_context is not None
+        ):
+            reasons.append("review_mode")
+        if self.fork_thread_id is not None:
+            reasons.append("fork_thread")
+        if self.execution_mode:
+            reasons.append("execution_mode")
+        if self.has_history_import:
+            reasons.append("history_import")
+        if self.requires_native_turn_options:
+            reasons.append("native_turn_options")
+        return tuple(reasons)
+
+
+@dataclass(frozen=True)
+class CodexChatBackendRoute:
+    """Explicit routing verdict between ordinary OAR Codex Chat and the direct security shell."""
+
+    backend: Literal["oar", "direct_app_server"]
+    reasons: tuple[str, ...] = ()
+    requires_security_shell: bool = False
+
+    @property
+    def uses_oar(self) -> bool:
+        return self.backend == "oar"
+
+
+def select_codex_chat_backend(
+    requirements: CodexChatSecurityShellRequirements,
+    *,
+    resolved_binary: str,
+    runtime_env: Mapping[str, str] | None = None,
+    oar_client: OarSessionClient | None = None,
+    oar_scripted_turns: list[dict[str, Any]] | None = None,
+) -> CodexChatBackendRoute:
+    """Select ``oar`` or ``direct_app_server`` with fail-closed security-shell precedence."""
+    shell_reasons = requirements.blocking_reasons()
+    if shell_reasons:
+        return CodexChatBackendRoute(
+            backend="direct_app_server",
+            reasons=shell_reasons,
+            requires_security_shell=True,
+        )
+    if oar_client is not None or oar_scripted_turns is not None:
+        if oar_client is None:
+            ensure_oar_execution_engine()
+            if runtime_env is not None:
+                ensure_oar_execution_engine(runtime_env)
+        return CodexChatBackendRoute(backend="oar")
+    if os.environ.get(OAR_CODEX_CHAT_ENV, "").strip() != "1":
+        return CodexChatBackendRoute(
+            backend="direct_app_server",
+            reasons=("oar_opt_in_not_enabled", *OAR_CODEX_CHAT_UPSTREAM_BLOCKERS),
+        )
+    ensure_oar_execution_engine()
+    if runtime_env is not None:
+        ensure_oar_execution_engine(runtime_env)
+    if not _codex_binary_supports_oar(resolved_binary, client_environment=runtime_env):
+        return CodexChatBackendRoute(
+            backend="direct_app_server",
+            reasons=("codex_binary_unsupported_by_oar",),
+        )
+    return CodexChatBackendRoute(backend="oar")
 
 
 def is_ordinary_oar_codex_chat_eligible(
@@ -121,42 +277,37 @@ def is_ordinary_oar_codex_chat_eligible(
     oar_scripted_turns: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return True only when explicitly opted into OAR and no app-server-only hook is active."""
-    # Note: ``account_runtime_root`` is already evaluated by
-    # ``codex_auth.prepare_conversation_transport()`` before this check; when
-    # no operator API transport, retained transport, provider override, or
-    # host_config was activated, Dashboard's default ``account_runtime_root``
-    # must not exclude ordinary Codex Chat sessions from OAR.
+    # ``account_runtime_root`` is evaluated by ``codex_auth.prepare_conversation_transport()``
+    # before routing; Dashboard's default root alone does not force the security shell.
     del account_runtime_root
-    if any(
-        (
-            selected_sandbox not in _OAR_PERMISSION_MODES,
-            permissions_profile is not None,
-            worker_identity is not None,
-            bool(dynamic_tools),
-            api_transport is not None,
-            retain_transport,
-            bool(provider_override),
-            read_only_review,
-            metadata_review_context is not None,
-            answer_review_context is not None,
-            owner_git_write,
-            codex_home is not None and codex_home != implicit_codex_home,
-            compatibility_catalog_path is not None,
-            fork_thread_id is not None,
-            bool(host_config),
-            execution_mode,
-            has_history_import,
-            requires_native_turn_options,
-        )
-    ):
-        return False
-    if oar_client is not None or oar_scripted_turns is not None:
-        return True
-    if os.environ.get(OAR_CODEX_CHAT_ENV, "").strip() != "1":
-        return False
-    return oar_execution_engine_selected() and _codex_binary_supports_oar(
-        resolved_binary, client_environment=runtime_env
+    requirements = CodexChatSecurityShellRequirements(
+        selected_sandbox=selected_sandbox,
+        permissions_profile=permissions_profile,
+        worker_identity=worker_identity,
+        owner_git_write=owner_git_write,
+        codex_home=codex_home,
+        implicit_codex_home=implicit_codex_home,
+        api_transport=api_transport,
+        retain_transport=retain_transport,
+        provider_override=provider_override,
+        compatibility_catalog_path=compatibility_catalog_path,
+        host_config=host_config,
+        dynamic_tools=dynamic_tools,
+        read_only_review=read_only_review,
+        metadata_review_context=metadata_review_context,
+        answer_review_context=answer_review_context,
+        fork_thread_id=fork_thread_id,
+        execution_mode=execution_mode,
+        has_history_import=has_history_import,
+        requires_native_turn_options=requires_native_turn_options,
     )
+    return select_codex_chat_backend(
+        requirements,
+        resolved_binary=resolved_binary,
+        runtime_env=runtime_env,
+        oar_client=oar_client,
+        oar_scripted_turns=oar_scripted_turns,
+    ).uses_oar
 
 
 def start_oar_codex_chat_session(
@@ -220,7 +371,7 @@ def start_oar_codex_chat_session(
                     with suppress(Exception):
                         client.close_session(allocated_key, timeout=0.25)
                 raise
-    except OarHostError as exc:
+    except (OarHostError, OSError) as exc:
         raise error_cls(
             f"OAR Codex chat session could not start: {exc}",
             gate=gate_fn(
@@ -331,18 +482,17 @@ def send_oar_codex_chat_turn(
         from ..capabilities.native_chat.file_discovery import reply_image_directory
 
         image_dir = session.work_dir.resolve() / reply_image_directory(reply_image_turn_id)
-    if output_schema is None:
-        text = _turn_prompt(
-            text,
-            context_summary=session.context_summary,
-            execution_mode=session.execution_mode or native_task,
-            runtime_profile=session.runtime_profile,
-            project_work=session.project_context is not None
-            and session.sandbox == "workspace-write",
-            public_source_read_context=session._public_source_read_context,
-            reply_image_directory=image_dir,
-            reply_documents=reply_documents,
-        )
+    text = _turn_prompt(
+        text,
+        context_summary=session.context_summary,
+        execution_mode=session.execution_mode or native_task,
+        runtime_profile=session.runtime_profile,
+        project_work=session.project_context is not None
+        and session.sandbox == "workspace-write",
+        public_source_read_context=session._public_source_read_context,
+        reply_image_directory=image_dir,
+        reply_documents=reply_documents,
+    )
 
     turn_id = f"oar-turn-{uuid.uuid4().hex[:12]}"
     session.current_turn_id = turn_id
@@ -522,7 +672,7 @@ def send_oar_codex_chat_turn(
         reply_documents=reply_documents,
         envelope_intents=envelope_intents,
     )
-    if output_schema is None and on_event:
+    if on_event:
         if (
             CHAT_REVIEW_OPEN_TAG not in raw_response
             or CHAT_REVIEW_CLOSE_TAG not in raw_response
@@ -592,13 +742,33 @@ def steer_oar_codex_chat(
 
 def interrupt_oar_codex_chat(session: Any, turn_id: str | None) -> None:
     target = turn_id or session.current_turn_id
-    if not target:
+    client = session._oar_client
+    session_key = session._oar_session_key
+    if not target or client is None or not session_key:
         return
     # Chat publishes the turn ID before prompt dispatch. The control socket
     # can arrive first; retry only while the selected prompt is still in flight.
-    deadline = time.monotonic() + session.response_timeout_sec
+    deadline = time.monotonic() + max(0.5, float(session.response_timeout_sec))
     while session.current_turn_id == target:
-        reply = session._oar_client.abort(session._oar_session_key, expected_turn_id=target)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise session._runtime_error("OAR could not confirm cancellation of the selected Codex turn.")
+        try:
+            reply = client.abort(
+                session_key,
+                expected_turn_id=target,
+                timeout=max(0.25, min(5.0, remaining)),
+            )
+        except OarHostError as exc:
+            if exc.code in {"oar_turn_mismatch", "oar_session_not_found"}:
+                return
+            raise session._runtime_error(
+                f"OAR could not confirm cancellation of the selected Codex turn: {exc}",
+            ) from exc
+        except OSError as exc:
+            raise session._runtime_error(
+                f"OAR could not confirm cancellation of the selected Codex turn: {exc}",
+            ) from exc
         outcome = reply.get("outcome") or {}
         if outcome.get("kind") == "accepted":
             return
@@ -647,3 +817,134 @@ def close_oar_codex_chat(session: Any) -> None:
             session._oar_client.close_session(session_key, existing_host_only=True)
         except Exception:
             pass
+
+
+class OarCodexChatBackend:
+    """Cohesive lifecycle backend for ordinary OAR-backed Codex Chat sessions."""
+
+    def __init__(self, session: Any) -> None:
+        self.session = session
+
+    @classmethod
+    def open(
+        cls,
+        session_cls: type[Any],
+        *,
+        resolved_binary: str,
+        root: Path,
+        runtime_env: Mapping[str, str],
+        goal_id: str | None,
+        objective: str,
+        selected_sandbox: str,
+        runtime_profile: str,
+        project_context: dict[str, str] | None,
+        resume_thread_id: str | None,
+        model: str | None,
+        reasoning_effort: str | None,
+        thread_name: str | None = None,
+        response_timeout_sec: float,
+        idle_timeout_sec: float | None,
+        hard_timeout_sec: float | None,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None,
+        oar_client: OarSessionClient | None,
+        oar_runtime_id: str,
+        oar_scripted_turns: list[dict[str, Any]] | None,
+        error_cls: Callable[..., Exception],
+        gate_fn: Callable[[str, str], dict[str, str]],
+    ) -> Any:
+        session = start_oar_codex_chat_session(
+            session_cls,
+            resolved_binary=resolved_binary,
+            root=root,
+            runtime_env=runtime_env,
+            goal_id=goal_id,
+            objective=objective,
+            selected_sandbox=selected_sandbox,
+            runtime_profile=runtime_profile,
+            project_context=project_context,
+            resume_thread_id=resume_thread_id,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            thread_name=thread_name,
+            response_timeout_sec=response_timeout_sec,
+            idle_timeout_sec=idle_timeout_sec,
+            hard_timeout_sec=hard_timeout_sec,
+            launch_guard=launch_guard,
+            oar_client=oar_client,
+            oar_runtime_id=oar_runtime_id,
+            oar_scripted_turns=oar_scripted_turns,
+            error_cls=error_cls,
+            gate_fn=gate_fn,
+        )
+        session._oar_backend = cls(session)
+        return session
+
+    def send(
+        self,
+        user_message: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None,
+        output_schema: dict[str, Any] | None,
+        project_collaboration: bool,
+        on_native_item: Callable[[dict[str, Any]], None] | None,
+        turn_start_guard: Callable[[], AbstractContextManager[None]] | None,
+        check_running: Callable[[], None] | None,
+        reply_image_turn_id: str | None,
+        reply_documents: bool,
+        envelope_intents: dict[str, bool] | None = None,
+        native_task: bool,
+        sandbox_policy: dict[str, object] | None,
+        error_cls: Callable[..., Exception],
+        timeout_error_cls: Callable[..., Exception],
+        gate_fn: Callable[[str, str], dict[str, str]],
+    ) -> dict[str, Any]:
+        return send_oar_codex_chat_turn(
+            self.session,
+            user_message,
+            attachments=attachments,
+            on_event=on_event,
+            output_schema=output_schema,
+            project_collaboration=project_collaboration,
+            on_native_item=on_native_item,
+            turn_start_guard=turn_start_guard,
+            check_running=check_running,
+            reply_image_turn_id=reply_image_turn_id,
+            reply_documents=reply_documents,
+            envelope_intents=envelope_intents,
+            native_task=native_task,
+            sandbox_policy=sandbox_policy,
+            error_cls=error_cls,
+            timeout_error_cls=timeout_error_cls,
+            gate_fn=gate_fn,
+        )
+
+    def steer(
+        self,
+        user_message: str,
+        *,
+        expected_turn_id: str,
+        client_message_id: str | None,
+        error_cls: Callable[..., Exception],
+        gate_fn: Callable[[str, str], dict[str, str]],
+    ) -> str:
+        return steer_oar_codex_chat(
+            self.session,
+            user_message,
+            expected_turn_id=expected_turn_id,
+            client_message_id=client_message_id,
+            error_cls=error_cls,
+            gate_fn=gate_fn,
+        )
+
+    def interrupt(self, turn_id: str | None) -> None:
+        interrupt_oar_codex_chat(self.session, turn_id)
+
+    def compact(self, *, check: Callable[[], None] | None = None) -> int | None:
+        return compact_oar_codex_chat(self.session, check=check)
+
+    def healthcheck(self) -> bool:
+        return healthcheck_oar_codex_chat(self.session)
+
+    def close(self) -> None:
+        close_oar_codex_chat(self.session)

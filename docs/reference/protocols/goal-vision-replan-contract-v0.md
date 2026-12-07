@@ -631,6 +631,9 @@ not establish adoption or benefit; subsequent evidence must still qualify both.
 With a staged reader, read `decision_value_review` in the review stage before
 choosing work. The writeback stage carries the authoring and settlement
 contract. Both stages use the same captured decision.
+In the Complete Turn review, when every indexed acceptance gap has the same
+resolution hint, `outcome_requirements_index.shared_resolution_hint` applies to
+all its `acceptance_gaps` rows. The captured rows retain the original hints.
 
 当证据削弱当前路线时，现有 `route_distance` 指引要求先提出少量真正不同的解释或
 方法，再选择实验；可考虑表征、问题分解、搜索机制或信息来源。比较各自预测和
@@ -641,6 +644,9 @@ contract. Both stages use the same captured decision.
 
 使用分阶段读取时，在选择工作前读取 review 阶段的 `decision_value_review`。
 writeback 阶段提供编写和结算契约。两个阶段都读取同一次已捕获决定。
+Complete Turn 的 review 阶段中，如果索引里的每条验收缺口都带有相同处理指引，
+`outcome_requirements_index.shared_resolution_hint` 适用于其中每条 `acceptance_gaps`。
+原始捕获中的缺口仍保留各自的指引。
 
 When a prior accepted decision is delivered, `previous_review` references its
 exact `replan-decision-*` id and separately records:
@@ -838,11 +844,21 @@ all six match and its target cites the opening decision's `question_ref` or
 the same explicitly declared `measurement_basis.acceptance_ref`. The opening
 reference survives intermediate reviews. An ordinary Turn on that Todo uses
 the same question and profile when selecting a Yardstick cue for its opening.
-Other cues remain available in Explore.
+Other cues remain available in Explore. When a question is open, the initial
+read prioritizes general Yardstick guidance only alongside a matching cue.
+When the comparison points to a candidate whose current settled verification
+passes the original threshold, the opening prioritizes the proof. The
+comparison and its general guidance remain available from the original capture.
+A native Host with a digest-bound context reader uses that same selection.
+The original capture supplies deferred guidance, larger optional authoring
+templates and cross-Todo queries via `guidance_ref`, `template_ref` and
+`work_yardstick_command_ref` when present.
+Use `detail_ref.context_read --select` with that pointer when needed.
+Enable Yardstick on the Goal when a proxy could change candidate selection.
+
 When Explore is available, the Stride writeback contract supplies the
 `meta_goal_measurement` fields for opening a measured question. The same form
-works with Yardstick off. Enable Yardstick when a proxy could change candidate
-selection.
+works with Yardstick off.
 
 For a question that requires a passing candidate, also declare
 `measurement_basis.verification` with the evaluator's `evaluation_ref` and
@@ -853,6 +869,12 @@ candidate, result, evaluator and original comparison conditions. Reviews and Tod
 details return the measured value and the executed method. Ordinary work receives
 the newest settled verification since the question opened in
 `work_context.stride_meta_goal.latest_verification`, including a failing retest.
+For a matching Yardstick comparison, ordinary work carries the compared
+candidate's own latest passing verification under `current_passing_verification`
+when it differs from the newest verification. Without a matching comparison, a
+failing newest verification is accompanied by the most recent candidate whose
+own latest verification passes. The evidence reference opens the candidate's
+exact settlement.
 The Todo detail shows the same result even after a review that carries the question
 forward without citing it. Its evidence reference opens the exact work record.
 This read works with Yardstick off. Within the six-row preview, the review
@@ -870,16 +892,26 @@ negative conclusion.
 已绑定复盘只在六项均吻合且 Yardstick 目标引用原问题的 `question_ref` 或双方明确声明的
 `measurement_basis.acceptance_ref` 时，把排序分歧与问题一并交付。中途复盘沿用首次
 提问的引用。这个 Todo 的普通执行轮也按同一问题和测量条件选取首读的 Yardstick 提示。
-其他提示仍可从 Explore 读取。Explore 可用时，Stride 写回契约通过
-`meta_goal_measurement` 提供首次提出量化问题所需的字段。关闭 Yardstick 时也可采用这套字段。
-代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
+其他提示仍可从 Explore 读取。有未决问题时，首读仅在存在匹配提示时优先交付通用指南。
+当比较指向的候选已有符合原阈值的当前已结算核验时，首读优先交付这份证据。
+候选比较和通用指南可从原捕获按需回读。
+宿主支持按摘要读取原捕获时，内联内容使用同一选取规则。延后的通用指南、较长的可选
+写回模板和跨 Todo 查询可按需回读。看到 `guidance_ref`、`template_ref` 或
+`work_yardstick_command_ref` 时，可把该指针传给
+`detail_ref.context_read --select`。代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
+
+Explore 可用时，Stride 写回契约通过 `meta_goal_measurement` 提供首次提出量化问题所需的字段。
+关闭 Yardstick 时也可采用这套字段。
 
 如果收口条件要求至少一个候选达标，再用 `measurement_basis.verification` 声明验证评估器的
 `evaluation_ref` 和含边界的数值 `threshold`。后续已结算 Explore 写回的 `evidence_refs`
 同时引用原问题或共享验收来源以及结果。执行记录把结果绑定到候选摘要，测量记录使用同一候选、
 结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。普通工作轮通过
 `work_context.stride_meta_goal.latest_verification` 收到本次提问以来最近一次已结算核验，
-包括失败的复测。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
+包括失败的复测。当 Yardstick 对照匹配当前问题时，若对照候选的最新核验达标且不同于最近一条
+核验，普通执行会在 `current_passing_verification` 提供它。没有匹配对照且最近核验失败时，
+仍会提供达标候选中最近的一份核验。证据引用可回读候选的确切结算。中间复盘沿用问题但未再次
+引用核验时，Todo 详情仍显示同一结果，
 可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。六条预览中保留本次提问以来最近
 一次适用核验，以及仍然达标的候选中最近的一次核验。其余位置展示上次决定后的已结算工作。
 收口须引用某个候选在原验收条件下最近一次已结算的达标核验。该候选在同一验收条件下
@@ -1807,6 +1839,18 @@ priority owner 移除准确匹配的优先级格式前缀。有限样本改成�
 `todo_source` 精确核验 store、provider revision 和 cursor，并在一次有界历史读取中
 证明旧 checkpoint 与当前 owner 契约身份相同。来源缺失、不可读、异源或 owner 修改
 契约均不能借此继承 ACK；投影不改写原持久 ACK、receipt、结果或配额扣账。
+
+A Turn admitted for a mixed Vision and incoming delegation review retains the
+original delegation revision and any represented outcome checkpoint in its
+receipt. If returning the delegation result changes the frontier before
+writeback, the original Turn can recover those checkpoints and its original
+stop condition. It still needs a qualifying review outcome. A newly arrived
+delegation or a newer revision remains eligible for its own replan.
+
+Vision 与待承接委派共同触发重规划时，准入收据保留原委派 revision 和已覆盖的结果
+checkpoint。若回传委派结果先改变了 frontier，同一个 Turn 可按收据恢复原
+checkpoint 和停止条件，并继续提交符合要求的重规划结果。新委派或更新的 revision
+仍可独立触发下一次重规划。
 
 The Agent-lane claimed advancement total comes from the evaluated full-source
 frontier index, before bounded claimant/status display. Adding peer Todos or

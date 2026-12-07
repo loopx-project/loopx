@@ -12,20 +12,24 @@ import type { CoreActionProposal } from '../loopx/actions';
 import { goalOf } from '../loopx/launch';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import {
+  cleanCardDisplayText,
   cleanReadableSummary,
   filterMainDockApprovalCards,
+  recordLoopTaskSeen,
   useLoopMatterState,
   type ClassifiedLoopTask,
   type LoopMatterState,
   type LoopSupervisionOutcome,
 } from '../loopx/supervision';
 import { GoalTasks } from './GoalTasks';
+import { taskPermissionLabel, taskWorkspaceName } from './LoopInlineTaskCards';
 import { CoreActionProposalCard } from './StewardInlineCards';
-import { IconCheck, IconClose, IconPlus, IconShield } from './icons';
+import { AgentMark, IconCheck, IconClose, IconPlus, IconShield } from './icons';
 
 export { filterMainDockApprovalCards };
 
 export type MainDockTab = 'approvals' | 'dispatch' | 'done' | 'todos';
+export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null;
 
 export interface MainConversationDockProps {
   api: Api;
@@ -42,9 +46,18 @@ export interface MainConversationDockProps {
   onOpenTabChange?: (tab: MainDockTab | null) => void;
   /** When true, renders the compact dual-pill supervision dock (multi-option list, quick detail card, in-progress supervision panel) above the composer. */
   inlineDecision?: boolean;
+  /** Called whenever the active inline panel changes so the conversation stream can avoid duplicating visible task cards. */
+  onActivePanelChange?: (panel: MainDockInlinePanel) => void;
+  /** Plan IDs already rendered inline in the timeline via `TimelinePlanCard`, excluded from bottom approval rows to prevent duplicate cards. */
+  inlinePlanIds?: ReadonlySet<string> | readonly string[];
+  /** Focuses/scrolls to an inline `TimelinePlanCard` when the user clicks the bottom "Needs you" summary capsule and all pending items are inline plans. */
+  onFocusInlinePlan?: (planId: string) => void;
+  /** Opens the Dispatch Preset Selector dialog for manual task dispatch. */
+  onOpenDispatchDialog?: () => void;
   onOpenOverview?: () => void;
   onOpenGeneralSettings?: () => void;
   onOpenThread: (threadId: string) => void;
+  onFocusCurrentThread?: (turnId?: string | null) => void;
   onOpenGoal?: (goalId: string) => void;
   onChanged: () => void;
 }
@@ -149,9 +162,14 @@ export function MainConversationDock({
   openTab: controlledOpenTab,
   onOpenTabChange,
   inlineDecision = false,
+  onActivePanelChange,
+  inlinePlanIds,
+  onFocusInlinePlan,
+  onOpenDispatchDialog,
   onOpenOverview,
   onOpenGeneralSettings,
   onOpenThread,
+  onFocusCurrentThread,
   onOpenGoal,
   onChanged,
 }: MainConversationDockProps) {
@@ -172,11 +190,16 @@ export function MainConversationDock({
 
   const [uncontrolledOpenTab, setUncontrolledOpenTab] = useState<MainDockTab | null>(null);
   const openTab = controlledOpenTab !== undefined ? controlledOpenTab : uncontrolledOpenTab;
-  const setOpenTab = (next: MainDockTab | null | ((cur: MainDockTab | null) => MainDockTab | null)) => {
-    const resolved = typeof next === 'function' ? next(openTab) : next;
-    if (onOpenTabChange) onOpenTabChange(resolved);
-    else setUncontrolledOpenTab(resolved);
-  };
+  const openTabRef = useRef<MainDockTab | null>(openTab);
+  openTabRef.current = openTab;
+  const setOpenTab = useCallback(
+    (next: MainDockTab | null | ((cur: MainDockTab | null) => MainDockTab | null)) => {
+      const resolved = typeof next === 'function' ? next(openTabRef.current) : next;
+      if (onOpenTabChange) onOpenTabChange(resolved);
+      else setUncontrolledOpenTab(resolved);
+    },
+    [onOpenTabChange],
+  );
 
   const [todoRefreshKey, setTodoRefreshKey] = useState(0);
 
@@ -242,6 +265,10 @@ export function MainConversationDock({
     () => classifiedTasks.filter((item) => item.bucket === 'in_progress'),
     [classifiedTasks],
   );
+  const unseenDoneTasks = useMemo(
+    () => classifiedTasks.filter((item) => item.bucket === 'unseen_done'),
+    [classifiedTasks],
+  );
   const waitingTasks = useMemo(
     () => classifiedTasks.filter((item) => item.bucket === 'needs_you'),
     [classifiedTasks],
@@ -252,25 +279,56 @@ export function MainConversationDock({
   );
   const openTodosCount = attention ? attention.userTodos.open + attention.agentTodos.open : null;
 
-  const firstApprovalCard = approvalCards[0] ?? null;
+  const renderedInlinePlanIds = useMemo(() => {
+    if (inlinePlanIds !== undefined) {
+      return inlinePlanIds instanceof Set ? inlinePlanIds : new Set(inlinePlanIds);
+    }
+    if (!inlineDecision) return new Set<string>();
+    const ids = new Set<string>();
+    for (const item of classifiedTasks) {
+      if (item.task.status === 'awaiting_approval') {
+        ids.add(item.task.planId || item.task.id);
+      }
+    }
+    return ids;
+  }, [inlinePlanIds, inlineDecision, classifiedTasks]);
+
+  const dockApprovalCards = useMemo(
+    () =>
+      approvalCards.filter(
+        (card) => !(card.kind === 'plan_approval' && renderedInlinePlanIds.has(card.planId)),
+      ),
+    [approvalCards, renderedInlinePlanIds],
+  );
+
+  const inlinePlanApprovalCards = useMemo(
+    () =>
+      approvalCards.filter(
+        (card): card is Extract<StewardInlineCard, { kind: 'plan_approval' }> =>
+          card.kind === 'plan_approval' && renderedInlinePlanIds.has(card.planId),
+      ),
+    [approvalCards, renderedInlinePlanIds],
+  );
+
+  const firstApprovalCard = dockApprovalCards[0] ?? null;
   const firstApprovalLabel = useMemo(() => {
     if (!firstApprovalCard) return null;
     if (firstApprovalCard.kind === 'thread_approval' || firstApprovalCard.kind === 'thread_input') {
-      return `${firstApprovalCard.threadTitle}：${firstApprovalCard.title}`;
+      return `${firstApprovalCard.threadTitle}：${cleanCardDisplayText(firstApprovalCard.title)}`;
     }
     if (firstApprovalCard.kind === 'free_text_question') {
-      return `${firstApprovalCard.threadTitle}：${firstApprovalCard.question}`;
+      return `${firstApprovalCard.threadTitle}：${cleanCardDisplayText(firstApprovalCard.question)}`;
     }
     if (firstApprovalCard.kind === 'supervision_alert') {
-      return `${firstApprovalCard.threadTitle}：${firstApprovalCard.summary}`;
+      return `${firstApprovalCard.threadTitle}：${cleanCardDisplayText(firstApprovalCard.summary)}`;
     }
     if (firstApprovalCard.kind === 'core_action_proposal') {
-      return firstApprovalCard.summary;
+      return cleanCardDisplayText(firstApprovalCard.summary);
     }
     if (firstApprovalCard.kind === 'followup_due') {
-      return firstApprovalCard.prompt;
+      return cleanCardDisplayText(firstApprovalCard.prompt);
     }
-    return firstApprovalCard.title;
+    return cleanCardDisplayText(firstApprovalCard.title);
   }, [firstApprovalCard]);
 
   const toggleTab = (tab: MainDockTab) => {
@@ -415,9 +473,9 @@ export function MainConversationDock({
               <button
                 type="button"
                 className="main-dock-link-btn"
-                onClick={() => onOpenThread(task.threadId!)}
+                onClick={() => handleOpenCardThread(task.threadId!)}
               >
-                {t('mainConv.dock.openChild')} ↗
+                {task.threadId === thread.id ? t('mainConv.dock.viewInThread') : `${t('mainConv.dock.openChild')} ↗`}
               </button>
             )}
           </div>
@@ -432,7 +490,7 @@ export function MainConversationDock({
   );
 
   // Scoped supervision dock state (multi-option list, detail drill-in, dismiss memory, and in-progress panel).
-  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, 'approvals' | 'in_progress' | null | undefined>>({});
+  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null | undefined>>({});
   const [dismissedIdsByScope, setDismissedIdsByScope] = useState<Record<string, string[]>>({});
   const [selectedCardIdByScope, setSelectedCardIdByScope] = useState<Record<string, string | null>>({});
   const [showAllByScope, setShowAllByScope] = useState<Record<string, boolean>>({});
@@ -466,53 +524,108 @@ export function MainConversationDock({
   }, [scopeKey, currentPartialFailure, activePartialFailure]);
 
   const hasNewUndismissedApproval = useMemo(() => {
-    if (approvalCards.length === 0) return false;
+    if (dockApprovalCards.length === 0) return false;
     const dismissed = new Set(dismissedIdsByScope[scopeKey] ?? []);
-    return approvalCards.some((c) => !dismissed.has(c.id));
-  }, [approvalCards, dismissedIdsByScope, scopeKey]);
+    return dockApprovalCards.some((c) => !dismissed.has(c.id));
+  }, [dockApprovalCards, dismissedIdsByScope, scopeKey]);
 
   const panelChoice = panelChoiceByScope[scopeKey];
-  const activeSupPanel: 'approvals' | 'in_progress' | null = useMemo(() => {
+  const activeSupPanel: MainDockInlinePanel = useMemo(() => {
     if (!inlineDecision) return null;
     if (openTab === 'dispatch') return 'in_progress';
-    if (openTab === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure))) return 'approvals';
+    if (openTab === 'done') return 'done';
+    if (openTab === 'approvals' && (dockApprovalCards.length > 0 || Boolean(activePartialFailure))) return 'approvals';
     if (panelChoice === 'in_progress') return 'in_progress';
-    if (panelChoice === 'approvals') return approvalCards.length > 0 || Boolean(activePartialFailure) ? 'approvals' : null;
+    if (panelChoice === 'unseen_done') return unseenDoneTasks.length > 0 ? 'unseen_done' : null;
+    if (panelChoice === 'done') return doneTasks.length > 0 ? 'done' : null;
+    if (panelChoice === 'approvals') return dockApprovalCards.length > 0 || Boolean(activePartialFailure) ? 'approvals' : null;
     if (hasNewUndismissedApproval) return 'approvals';
     return null;
-  }, [inlineDecision, openTab, approvalCards.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
+  }, [inlineDecision, openTab, dockApprovalCards.length, unseenDoneTasks.length, doneTasks.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
+
+  useEffect(() => {
+    onActivePanelChange?.(activeSupPanel);
+  }, [activeSupPanel, onActivePanelChange]);
 
   const rawSelectedCardId = selectedCardIdByScope[scopeKey] ?? null;
   const activeDecisionCard = useMemo(
-    () => (rawSelectedCardId ? approvalCards.find((c) => c.id === rawSelectedCardId) ?? null : null),
-    [rawSelectedCardId, approvalCards],
+    () => (rawSelectedCardId ? dockApprovalCards.find((c) => c.id === rawSelectedCardId) ?? null : null),
+    [rawSelectedCardId, dockApprovalCards],
   );
 
   const closeSupPanel = useCallback(() => {
     setDismissedIdsByScope((prev) => ({
       ...prev,
-      [scopeKey]: approvalCards.map((c) => c.id),
+      [scopeKey]: dockApprovalCards.map((c) => c.id),
     }));
     setPanelChoiceByScope((prev) => ({ ...prev, [scopeKey]: null }));
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
-    if (openTab === 'approvals' || openTab === 'dispatch') setOpenTab(null);
-  }, [scopeKey, approvalCards, openTab]);
+    if (openTab === 'approvals' || openTab === 'dispatch' || openTab === 'done') setOpenTab(null);
+  }, [scopeKey, dockApprovalCards, openTab, setOpenTab]);
 
-  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress') => {
+  const handleOpenCardThread = useCallback(
+    (targetThreadId: string, turnId?: string | null, taskRef?: { taskId?: string | null; settledAt?: string | null }) => {
+      if (targetThreadId !== thread.id) {
+        const matched = taskRef?.taskId
+          ? null
+          : classifiedTasks.find((item) => item.task.threadId === targetThreadId)?.task ?? null;
+        const ref = {
+          taskId: taskRef?.taskId ?? matched?.id ?? null,
+          threadId: targetThreadId,
+          settledAt: taskRef?.settledAt ?? matched?.settledAt ?? matched?.updatedAt ?? null,
+        };
+        if (state.markTaskSeen) state.markTaskSeen(ref);
+        else recordLoopTaskSeen(ref);
+      }
+      if (inlineDecision) closeSupPanel();
+      else setOpenTab(null);
+      if (targetThreadId === thread.id) {
+        if (onFocusCurrentThread) {
+          onFocusCurrentThread(turnId);
+        } else if (typeof document !== 'undefined') {
+          const input = document.querySelector<HTMLTextAreaElement>('.composer-slot .composer textarea');
+          input?.focus();
+        }
+        return;
+      }
+      onOpenThread(targetThreadId);
+    },
+    [inlineDecision, closeSupPanel, setOpenTab, thread.id, onFocusCurrentThread, onOpenThread, classifiedTasks, state],
+  );
+
+  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress' | 'unseen_done' | 'done') => {
+    if (next === 'approvals' && dockApprovalCards.length === 0 && !activePartialFailure) {
+      const firstInlinePlan = inlinePlanApprovalCards[0];
+      setPanelChoiceByScope((prev) => ({ ...prev, [scopeKey]: null }));
+      setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
+      if (openTab === 'approvals' || openTab === 'dispatch' || openTab === 'done') setOpenTab(null);
+      if (firstInlinePlan) {
+        if (onFocusInlinePlan) {
+          onFocusInlinePlan(firstInlinePlan.planId);
+        } else if (typeof document !== 'undefined') {
+          const escaped = firstInlinePlan.planId.replace(/"/g, '\\"');
+          const el =
+            document.querySelector(`[data-testid="timeline-plan-card"][data-plan-id="${escaped}"]`) ??
+            document.querySelector('[data-testid="timeline-plan-card"]');
+          el?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+        }
+      }
+      return;
+    }
     if (activeSupPanel === next) {
       closeSupPanel();
       return;
     }
-    if (next === 'in_progress' && approvalCards.length > 0) {
+    if (next !== 'approvals' && dockApprovalCards.length > 0) {
       setDismissedIdsByScope((prev) => ({
         ...prev,
-        [scopeKey]: approvalCards.map((c) => c.id),
+        [scopeKey]: dockApprovalCards.map((c) => c.id),
       }));
     }
     setPanelChoiceByScope((prev) => ({ ...prev, [scopeKey]: next }));
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
-    if (openTab === 'approvals' || openTab === 'dispatch') setOpenTab(null);
-  }, [activeSupPanel, closeSupPanel, approvalCards, scopeKey, openTab]);
+    if (openTab === 'approvals' || openTab === 'dispatch' || openTab === 'done') setOpenTab(null);
+  }, [activeSupPanel, activePartialFailure, closeSupPanel, dockApprovalCards, inlinePlanApprovalCards, onFocusInlinePlan, scopeKey, openTab, setOpenTab]);
 
   const clearSelectedCard = useCallback(() => {
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
@@ -668,18 +781,19 @@ export function MainConversationDock({
       return {
         id: card.id,
         kind: card.kind,
-        title: card.title,
+        title: cleanCardDisplayText(card.title),
         subtitle: sub,
         badgeKind: 'check',
         statusTag: t('mainConv.sup.tagReview'),
       };
     }
     if (card.kind === 'thread_approval') {
+      const source = card.threadId === thread.id ? t('mainConv.decision.currentThreadSource') : card.threadTitle;
       return {
         id: card.id,
         kind: card.kind,
-        title: card.title || t('mainConv.decision.proceedTitle'),
-        subtitle: t('mainConv.sup.needApprove', card.threadTitle),
+        title: cleanCardDisplayText(card.title) || t('mainConv.decision.proceedTitle'),
+        subtitle: t('mainConv.sup.needApprove', source),
         badgeKind: 'shield',
         statusTag: t('mainConv.sup.tagApprove'),
       };
@@ -688,38 +802,41 @@ export function MainConversationDock({
       return {
         id: card.id,
         kind: card.kind,
-        title: card.title || t('mainConv.decision.proceedTitle'),
+        title: cleanCardDisplayText(card.title) || t('mainConv.decision.proceedTitle'),
         subtitle: t('mainConv.sup.needApprove', card.ownerSteps[0] ?? t('mainConv.dock.status.waiting')),
         badgeKind: 'shield',
         statusTag: t('mainConv.sup.tagApprove'),
       };
     }
     if (card.kind === 'free_text_question') {
+      const source = card.threadId === thread.id ? t('mainConv.decision.currentThreadSource') : card.threadTitle;
       return {
         id: card.id,
         kind: card.kind,
-        title: card.question,
-        subtitle: t('mainConv.sup.needAnswer', card.threadTitle),
+        title: cleanCardDisplayText(card.question),
+        subtitle: t('mainConv.sup.needAnswer', source),
         badgeKind: 'question',
         statusTag: t('mainConv.sup.tagAnswer'),
       };
     }
     if (card.kind === 'thread_input') {
+      const source = card.threadId === thread.id ? t('mainConv.decision.currentThreadSource') : card.threadTitle;
       return {
         id: card.id,
         kind: card.kind,
-        title: card.title,
-        subtitle: t('mainConv.sup.needAnswer', card.threadTitle),
+        title: cleanCardDisplayText(card.title),
+        subtitle: t('mainConv.sup.needAnswer', source),
         badgeKind: 'question',
         statusTag: t('mainConv.sup.tagAnswer'),
       };
     }
     if (card.kind === 'supervision_alert') {
+      const source = card.threadId === thread.id ? t('mainConv.decision.currentThreadSource') : card.threadTitle;
       return {
         id: card.id,
         kind: card.kind,
-        title: card.summary,
-        subtitle: t('mainConv.sup.alertSub', card.threadTitle),
+        title: cleanCardDisplayText(card.summary),
+        subtitle: t('mainConv.sup.alertSub', source),
         badgeKind: 'alert',
         statusTag: t('mainConv.sup.tagCheck'),
       };
@@ -727,22 +844,24 @@ export function MainConversationDock({
     return {
       id: card.id,
       kind: card.kind,
-      title:
+      title: cleanCardDisplayText(
         card.kind === 'core_action_proposal'
           ? card.summary
           : card.kind === 'followup_due'
             ? card.prompt
             : card.title,
+      ),
       subtitle: t('mainConv.sup.proposalSub'),
       badgeKind: 'shield',
       statusTag: t('mainConv.sup.tagApprove'),
     };
-  }, []);
+  }, [thread.id]);
 
   const inlineDecisionMeta = useMemo(() => {
     if (!inlineDecision || !activeDecisionCard) return null;
     const card = activeDecisionCard;
     if (card.kind === 'thread_approval') {
+      const isSelfThread = card.threadId === thread.id;
       const busy = approvalBusySet.has(card.approvalId);
       const allowOnce = card.options.find((o) => o.kind === 'allow_once') ?? card.options.find((o) => o.kind.startsWith('allow'));
       const allowAlways = card.options.find((o) => o.kind === 'allow_always') ?? allowOnce;
@@ -785,9 +904,11 @@ export function MainConversationDock({
         });
       }
       return {
-        title: card.title || t('mainConv.decision.proceedTitle'),
-        sourceLabel: t('mainConv.decision.subtaskSource', card.threadTitle),
-        sourceThreadId: card.threadId,
+        title: cleanCardDisplayText(card.title) || t('mainConv.decision.proceedTitle'),
+        sourceLabel: isSelfThread
+          ? t('mainConv.decision.currentThreadSource')
+          : t('mainConv.decision.subtaskSource', card.threadTitle),
+        sourceThreadId: isSelfThread ? null : card.threadId,
         preview: null as string | null,
         options: opts,
         coreProposal: null as Extract<StewardInlineCard, { kind: 'core_action_proposal' }> | null,
@@ -797,7 +918,7 @@ export function MainConversationDock({
       const busyKey = `plan:${card.planId}`;
       const busy = approvalBusySet.has(busyKey);
       return {
-        title: card.title || t('mainConv.decision.proceedTitle'),
+        title: cleanCardDisplayText(card.title) || t('mainConv.decision.proceedTitle'),
         sourceLabel: card.ownerSteps.join(' · ') || t('mainConv.dock.status.waiting'),
         sourceThreadId: null as string | null,
         preview: card.ownerSteps.length ? card.ownerSteps.join('\n') : null,
@@ -821,13 +942,14 @@ export function MainConversationDock({
       };
     }
     if (card.kind === 'review_escalated') {
+      const isSelfThread = Boolean(card.threadId && card.threadId === thread.id);
       const busyKey = `review:${card.taskId}`;
       const busy = approvalBusySet.has(busyKey);
       return {
-        title: card.title,
+        title: cleanCardDisplayText(card.title),
         sourceLabel: t('mainConv.dock.status.reviewing'),
-        sourceThreadId: card.threadId ?? null,
-        preview: card.summary || null,
+        sourceThreadId: isSelfThread ? null : (card.threadId ?? null),
+        preview: cleanReadableSummary(card.summary),
         options: [
           {
             keyNum: 1,
@@ -854,36 +976,42 @@ export function MainConversationDock({
       };
     }
     if (card.kind === 'thread_input') {
+      const isSelfThread = card.threadId === thread.id;
       return {
-        title: card.title,
-        sourceLabel: t('mainConv.decision.subtaskSource', card.threadTitle),
-        sourceThreadId: card.threadId,
+        title: cleanCardDisplayText(card.title),
+        sourceLabel: isSelfThread
+          ? t('mainConv.decision.currentThreadSource')
+          : t('mainConv.decision.subtaskSource', card.threadTitle),
+        sourceThreadId: isSelfThread ? null : card.threadId,
         preview: null,
         options: [
           {
             keyNum: 1,
-            label: `${t('mainConv.dock.goHandle')} ↗`,
+            label: isSelfThread ? t('mainConv.dock.replyInThread') : `${t('mainConv.dock.goHandle')} ↗`,
             primary: true,
-            onSelect: () => onOpenThread(card.threadId),
+            onSelect: () => handleOpenCardThread(card.threadId),
           },
         ],
         coreProposal: null,
       };
     }
     if (card.kind === 'free_text_question') {
+      const isSelfThread = card.threadId === thread.id;
       const busyKey = `question:${card.threadId}`;
       const busy = approvalBusySet.has(busyKey);
       return {
-        title: card.question,
-        sourceLabel: t('mainConv.decision.subtaskSource', card.threadTitle),
-        sourceThreadId: card.threadId,
+        title: cleanCardDisplayText(card.question),
+        sourceLabel: isSelfThread
+          ? t('mainConv.decision.currentThreadSource')
+          : t('mainConv.decision.subtaskSource', card.threadTitle),
+        sourceThreadId: isSelfThread ? null : card.threadId,
         preview: null,
         options: [
           {
             keyNum: 1,
-            label: `${t('mainConv.dock.goHandle')} ↗`,
+            label: isSelfThread ? t('mainConv.dock.replyInThread') : `${t('mainConv.dock.goHandle')} ↗`,
             primary: true,
-            onSelect: () => onOpenThread(card.threadId),
+            onSelect: () => handleOpenCardThread(card.threadId, card.turnId),
           },
           {
             keyNum: 2,
@@ -900,19 +1028,22 @@ export function MainConversationDock({
       };
     }
     if (card.kind === 'supervision_alert') {
+      const isSelfThread = card.threadId === thread.id;
       const busyKey = `alert:${card.threadId}`;
       const busy = approvalBusySet.has(busyKey);
       return {
-        title: card.summary,
-        sourceLabel: t('mainConv.decision.subtaskSource', card.threadTitle),
-        sourceThreadId: card.threadId,
-        preview: card.detail || null,
+        title: cleanCardDisplayText(card.summary),
+        sourceLabel: isSelfThread
+          ? t('mainConv.decision.currentThreadSource')
+          : t('mainConv.decision.subtaskSource', card.threadTitle),
+        sourceThreadId: isSelfThread ? null : card.threadId,
+        preview: card.detail ? cleanCardDisplayText(card.detail) : null,
         options: [
           {
             keyNum: 1,
-            label: `${t('mainConv.dock.openChild')} ↗`,
+            label: isSelfThread ? t('mainConv.dock.viewInThread') : `${t('mainConv.dock.openChild')} ↗`,
             primary: true,
-            onSelect: () => onOpenThread(card.threadId),
+            onSelect: () => handleOpenCardThread(card.threadId, card.turnId),
           },
           {
             keyNum: 2,
@@ -930,7 +1061,7 @@ export function MainConversationDock({
     }
     if (card.kind === 'core_action_proposal') {
       return {
-        title: card.summary,
+        title: cleanCardDisplayText(card.summary),
         sourceLabel: t('mainConv.dock.approvals'),
         sourceThreadId: null,
         preview: null,
@@ -939,7 +1070,7 @@ export function MainConversationDock({
       };
     }
     return null;
-  }, [inlineDecision, activeDecisionCard, approvalBusySet, api, onOpenThread, runDetailApprovalAction, runAllowAndSuperviseAction]);
+  }, [inlineDecision, activeDecisionCard, approvalBusySet, api, thread.id, handleOpenCardThread, runDetailApprovalAction, runAllowAndSuperviseAction]);
 
   const showDetailCard = Boolean(inlineDecision && activeSupPanel === 'approvals' && inlineDecisionMeta);
   const decisionOptsRef = useRef<InlineDecisionOption[]>([]);
@@ -1069,7 +1200,73 @@ export function MainConversationDock({
   const showAllApprovals = Boolean(showAllByScope[scopeKey]);
   const doneExpanded = Boolean(doneOpenByScope[scopeKey]);
   const supScopeOpen = Boolean(supScopeOpenByScope[scopeKey]);
-  const visibleApprovalCards = showAllApprovals || approvalCards.length <= 4 ? approvalCards : approvalCards.slice(0, 4);
+  const visibleApprovalCards = showAllApprovals || dockApprovalCards.length <= 4 ? dockApprovalCards : dockApprovalCards.slice(0, 4);
+
+  const renderDispatchForm = (extraClassName?: string) => (
+    <form
+      className={`main-dock-dispatch-form${extraClassName ? ` ${extraClassName}` : ''}`}
+      data-testid="main-dock-dispatch-form"
+      onSubmit={(e) => void handleDispatch(e)}
+    >
+      <div className="main-dock-dispatch-controls">
+        <select
+          className="main-dock-select"
+          aria-label={t('mainConv.dock.dispatchAgent')}
+          value={dispatchAgent}
+          onChange={(e) =>
+            updateDispatchScope(scopeKey, (prev) => ({ ...prev, agent: e.target.value }))
+          }
+          disabled={currentDispatch.busy}
+        >
+          {fallbackAgents.map((agent) => (
+            <option key={agent.id} value={agent.id}>{agent.label}</option>
+          ))}
+        </select>
+        <select
+          className="main-dock-select"
+          aria-label={t('mainConv.dock.dispatchPermission')}
+          value={dispatchPerm}
+          onChange={(e) =>
+            updateDispatchScope(scopeKey, (prev) => ({
+              ...prev,
+              perm: e.target.value as StewardTaskPermissionMode,
+            }))
+          }
+          disabled={currentDispatch.busy}
+        >
+          <option value="auto_edit">{t('mainConv.dock.permAutoEdit')}</option>
+          <option value="ask">{t('mainConv.dock.permAsk')}</option>
+          <option value="full_access">{t('mainConv.dock.permFullAccess')}</option>
+          <option value="read_only">{t('mainConv.dock.permReadOnly')}</option>
+        </select>
+      </div>
+      <div className="main-dock-dispatch-input-row">
+        <input
+          type="text"
+          className="main-dock-input"
+          aria-label={t('mainConv.dock.dispatch')}
+          placeholder={t('mainConv.dock.dispatchPlaceholder')}
+          value={currentDispatch.text}
+          onChange={(e) =>
+            updateDispatchScope(scopeKey, (prev) => ({ ...prev, text: e.target.value }))
+          }
+          disabled={currentDispatch.busy}
+        />
+        <button
+          type="submit"
+          className="main-dock-submit"
+          disabled={currentDispatch.busy || !currentDispatch.text.trim()}
+        >
+          {currentDispatch.busy ? t('mainConv.dock.dispatching') : t('mainConv.dock.dispatchSubmit')}
+        </button>
+      </div>
+      {currentDispatch.error && (
+        <p className="main-dock-error" role="alert" data-testid="main-dock-dispatch-error">
+          {currentDispatch.error}
+        </p>
+      )}
+    </form>
+  );
 
   if (inlineDecision && !hasAnySupervisionSurface) {
     return null;
@@ -1082,7 +1279,7 @@ export function MainConversationDock({
       data-thread-id={thread.id}
       aria-label={t('mainConv.dock.label')}
     >
-      {inlineDecision && activeSupPanel === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure)) && (
+      {inlineDecision && activeSupPanel === 'approvals' && (dockApprovalCards.length > 0 || Boolean(activePartialFailure)) && (
         <article
           className="wb-sup-card"
           data-testid={showDetailCard ? 'wb-inline-decision-card' : 'wb-sup-approvals-card'}
@@ -1105,15 +1302,15 @@ export function MainConversationDock({
                   onClick={clearSelectedCard}
                 >
                   <span aria-hidden="true">‹</span>
-                  <span>{t('mainConv.sup.backCount', approvalCards.length)}</span>
+                  <span>{t('mainConv.sup.backCount', dockApprovalCards.length)}</span>
                 </button>
                 <div className="wb-sup-head-actions">
-                  {inlineDecisionMeta.sourceThreadId && (
+                  {inlineDecisionMeta.sourceThreadId && inlineDecisionMeta.sourceThreadId !== thread.id && (
                     <button
                       type="button"
                       className="wb-sup-pill-btn"
                       data-testid="wb-decision-open-source"
-                      onClick={() => onOpenThread(inlineDecisionMeta.sourceThreadId!)}
+                      onClick={() => handleOpenCardThread(inlineDecisionMeta.sourceThreadId!)}
                     >
                       {t('mainConv.dock.openChild')} ↗
                     </button>
@@ -1178,7 +1375,7 @@ export function MainConversationDock({
                 </div>
               )}
             </>
-          ) : approvalCards.length > 0 ? (
+          ) : dockApprovalCards.length > 0 ? (
             <>
               <div className="wb-sup-head">
                 <span className="wb-sup-head-title">{t('mainConv.dock.approvals')}</span>
@@ -1188,7 +1385,7 @@ export function MainConversationDock({
                     className="wb-sup-pill-btn"
                     data-testid="wb-sup-all-btn"
                     onClick={() => {
-                      if (approvalCards.length > 4 && !showAllApprovals) {
+                      if (dockApprovalCards.length > 4 && !showAllApprovals) {
                         setShowAllByScope((prev) => ({ ...prev, [scopeKey]: true }));
                       } else if (onOpenOverview) {
                         onOpenOverview();
@@ -1287,22 +1484,6 @@ export function MainConversationDock({
               )}
               <button
                 type="button"
-                className={`wb-sup-pill-btn${currentDispatch.formOpen ? ' is-active' : ''}`}
-                data-testid="wb-sup-dispatch-btn"
-                aria-expanded={currentDispatch.formOpen}
-                onClick={() =>
-                  updateDispatchScope(scopeKey, (prev) => ({
-                    ...prev,
-                    formOpen: !prev.formOpen,
-                    error: null,
-                  }))
-                }
-              >
-                <IconPlus size={11} />
-                <span>{t('mainConv.sup.dispatchShort')}</span>
-              </button>
-              <button
-                type="button"
                 className="wb-sup-close"
                 data-testid="wb-sup-close"
                 aria-label={t('mainConv.dock.close')}
@@ -1354,76 +1535,15 @@ export function MainConversationDock({
             </div>
           )}
 
-          {currentDispatch.formOpen && (
-            <form
-              className="main-dock-dispatch-form wb-sup-dispatch-form"
-              data-testid="main-dock-dispatch-form"
-              onSubmit={(e) => void handleDispatch(e)}
-            >
-              <div className="main-dock-dispatch-controls">
-                <select
-                  className="main-dock-select"
-                  aria-label={t('mainConv.dock.dispatchAgent')}
-                  value={dispatchAgent}
-                  onChange={(e) =>
-                    updateDispatchScope(scopeKey, (prev) => ({ ...prev, agent: e.target.value }))
-                  }
-                  disabled={currentDispatch.busy}
-                >
-                  {fallbackAgents.map((agent) => (
-                    <option key={agent.id} value={agent.id}>{agent.label}</option>
-                  ))}
-                </select>
-                <select
-                  className="main-dock-select"
-                  aria-label={t('mainConv.dock.dispatchPermission')}
-                  value={dispatchPerm}
-                  onChange={(e) =>
-                    updateDispatchScope(scopeKey, (prev) => ({
-                      ...prev,
-                      perm: e.target.value as StewardTaskPermissionMode,
-                    }))
-                  }
-                  disabled={currentDispatch.busy}
-                >
-                  <option value="auto_edit">{t('mainConv.dock.permAutoEdit')}</option>
-                  <option value="ask">{t('mainConv.dock.permAsk')}</option>
-                  <option value="full_access">{t('mainConv.dock.permFullAccess')}</option>
-                  <option value="read_only">{t('mainConv.dock.permReadOnly')}</option>
-                </select>
-              </div>
-              <div className="main-dock-dispatch-input-row">
-                <input
-                  type="text"
-                  className="main-dock-input"
-                  aria-label={t('mainConv.dock.dispatch')}
-                  placeholder={t('mainConv.dock.dispatchPlaceholder')}
-                  value={currentDispatch.text}
-                  onChange={(e) =>
-                    updateDispatchScope(scopeKey, (prev) => ({ ...prev, text: e.target.value }))
-                  }
-                  disabled={currentDispatch.busy}
-                />
-                <button
-                  type="submit"
-                  className="main-dock-submit"
-                  disabled={currentDispatch.busy || !currentDispatch.text.trim()}
-                >
-                  {currentDispatch.busy ? t('mainConv.dock.dispatching') : t('mainConv.dock.dispatchSubmit')}
-                </button>
-              </div>
-              {currentDispatch.error && (
-                <p className="main-dock-error" role="alert">{currentDispatch.error}</p>
-              )}
-            </form>
-          )}
-
           <div className="wb-sup-list" role="list">
             {inProgressTasks.length === 0 ? (
               <p className="wb-sup-empty">{t('mainConv.dock.noInProgress')}</p>
             ) : (
               inProgressTasks.map((item) => {
-                const agentLbl = agents.find((a) => a.id === item.task.agent)?.label ?? item.task.agent;
+                const agentInfo = agents.find((a) => a.id === item.task.agent);
+                const agentLbl = agentInfo?.label ?? item.task.agent;
+                const permLbl = taskPermissionLabel(item.task);
+                const wsLbl = taskWorkspaceName(item.task);
                 return (
                   <button
                     key={item.task.id}
@@ -1433,21 +1553,43 @@ export function MainConversationDock({
                     data-testid="wb-sup-task-row"
                     data-task-id={item.task.id}
                     disabled={!item.task.threadId}
-                    onClick={() => item.task.threadId && onOpenThread(item.task.threadId)}
+                    onClick={() => item.task.threadId && handleOpenCardThread(item.task.threadId)}
                   >
                     <span className="wb-sup-task-dot" aria-hidden="true" />
                     <span className="wb-sup-row-main">
                       <span className="wb-sup-row-title">{item.task.title}</span>
                       <span className="wb-sup-row-sub">
-                        <span className="wb-sup-row-sub-text">{agentLbl}</span>
-                        {item.activeGrant && (
-                          <span className="wb-sup-grant-chip">{t('mainConv.sup.grantedBadge')}</span>
+                        <span className="wb-sup-row-agent">
+                          {agentInfo?.icon && (
+                            <span className="wb-sup-row-agent-icon" aria-hidden="true">
+                              <AgentMark path={agentInfo.icon} size={12} />
+                            </span>
+                          )}
+                          <span>{agentLbl}</span>
+                        </span>
+                        {permLbl && (
+                          <>
+                            <span className="wb-sup-row-sep" aria-hidden="true">·</span>
+                            <span className="wb-sup-row-perm">{permLbl}</span>
+                          </>
+                        )}
+                        {wsLbl && (
+                          <>
+                            <span className="wb-sup-row-sep" aria-hidden="true">·</span>
+                            <span className="wb-sup-row-sub-text">{wsLbl}</span>
+                          </>
                         )}
                       </span>
                     </span>
                     <span className="wb-sup-row-right">
                       <span className="wb-sup-row-status is-muted">{taskStatusLabel(item)}</span>
-                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">›</span>}
+                      {item.activeGrant && (
+                        <span className="wb-sup-grant-chip" data-testid="wb-sup-task-supervised">
+                          <IconCheck size={10} />
+                          <span>{t('mainConv.sup.activeShort')}</span>
+                        </span>
+                      )}
+                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">↗</span>}
                     </span>
                   </button>
                 );
@@ -1469,23 +1611,193 @@ export function MainConversationDock({
               </button>
               {doneExpanded && (
                 <div className="wb-sup-done-list">
-                  {doneTasks.map((item) => (
-                    <button
-                      key={item.task.id}
-                      type="button"
-                      className="wb-sup-done-row"
-                      disabled={!item.task.threadId}
-                      onClick={() => item.task.threadId && onOpenThread(item.task.threadId)}
-                    >
-                      <span className="wb-sup-done-dot" aria-hidden="true" />
-                      <span className="wb-sup-done-title">{item.task.title}</span>
-                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">›</span>}
-                    </button>
-                  ))}
+                  {doneTasks.map((item) => {
+                    const agentInfo = agents.find((a) => a.id === item.task.agent);
+                    const agentLbl = agentInfo?.label ?? item.task.agent;
+                    return (
+                      <button
+                        key={item.task.id}
+                        type="button"
+                        className="wb-sup-done-row"
+                        disabled={!item.task.threadId}
+                        onClick={() => item.task.threadId && handleOpenCardThread(item.task.threadId)}
+                      >
+                        <span className="wb-sup-done-dot" aria-hidden="true" />
+                        <span className="wb-sup-done-title">{item.task.title}</span>
+                        <span className="wb-sup-done-agent">
+                          {agentInfo?.icon && <AgentMark path={agentInfo.icon} size={11} />}
+                          <span>{agentLbl}</span>
+                        </span>
+                        {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">↗</span>}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
           )}
+        </article>
+      )}
+
+      {inlineDecision && activeSupPanel === 'unseen_done' && (
+        <article
+          className="wb-sup-card"
+          data-testid="wb-sup-unseen-done-card"
+          aria-label={t('mainConv.dock.unseenDone')}
+        >
+          <div className="wb-sup-head">
+            <span className="wb-sup-head-title">{t('mainConv.dock.unseenDone')}</span>
+            <div className="wb-sup-head-actions">
+              <button
+                type="button"
+                className="wb-sup-close"
+                data-testid="wb-sup-close"
+                aria-label={t('mainConv.dock.close')}
+                onClick={closeSupPanel}
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="wb-sup-list" role="list">
+            {unseenDoneTasks.length === 0 ? (
+              <p className="wb-sup-empty">{t('mainConv.dock.noUnseenDone')}</p>
+            ) : (
+              unseenDoneTasks.map((item) => {
+                const agentInfo = agents.find((a) => a.id === item.task.agent);
+                const agentLbl = agentInfo?.label ?? item.task.agent;
+                const summary = cleanReadableSummary(item.task.resultSummary);
+                return (
+                  <div
+                    key={item.task.id}
+                    role="listitem"
+                    className="wb-sup-row is-task is-unseen-done"
+                    data-testid="wb-sup-unseen-row"
+                    data-task-id={item.task.id}
+                  >
+                    <button
+                      type="button"
+                      className="wb-sup-unseen-hit"
+                      disabled={!item.task.threadId}
+                      onClick={() =>
+                        item.task.threadId &&
+                        handleOpenCardThread(item.task.threadId, null, {
+                          taskId: item.task.id,
+                          settledAt: item.task.settledAt || item.task.updatedAt,
+                        })
+                      }
+                    >
+                      <span className={`loop-inline-dot is-${item.tone}`} aria-hidden="true" />
+                      <span className="wb-sup-row-main">
+                        <span className="wb-sup-row-title">{item.task.title}</span>
+                        <span className="wb-sup-row-sub">
+                          <span className="wb-sup-row-agent">
+                            {agentInfo?.icon && (
+                              <span className="wb-sup-row-agent-icon" aria-hidden="true">
+                                <AgentMark path={agentInfo.icon} size={12} />
+                              </span>
+                            )}
+                            <span>{agentLbl}</span>
+                          </span>
+                          {summary && (
+                            <>
+                              <span className="wb-sup-row-sep" aria-hidden="true">·</span>
+                              <span className="wb-sup-row-sub-text">{summary}</span>
+                            </>
+                          )}
+                        </span>
+                      </span>
+                      <span className="wb-sup-row-right">
+                        <span className="wb-sup-row-status is-unseen">{taskStatusLabel(item)}</span>
+                        {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">↗</span>}
+                      </span>
+                    </button>
+                    {item.isReviewing && (
+                      <button
+                        type="button"
+                        className="wb-sup-pill-btn is-supervising wb-sup-unseen-accept"
+                        data-testid="wb-sup-unseen-accept"
+                        disabled={approvalBusySet.has(`accept:${item.task.id}`)}
+                        onClick={() =>
+                          void runScopedApprovalAction(`accept:${item.task.id}`, () =>
+                            api.stewardReviewTask(item.task.id, { verdict: 'accepted' }),
+                          )
+                        }
+                      >
+                        {t('mainConv.dock.acceptReview')}
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </article>
+      )}
+
+      {inlineDecision && activeSupPanel === 'done' && (
+        <article
+          className="wb-sup-card"
+          data-testid="wb-sup-done-card"
+          aria-label={t('mainConv.dock.done')}
+        >
+          <div className="wb-sup-head">
+            <span className="wb-sup-head-title">{t('mainConv.dock.done')}</span>
+            <div className="wb-sup-head-actions">
+              <button
+                type="button"
+                className="wb-sup-close"
+                data-testid="wb-sup-close"
+                aria-label={t('mainConv.dock.close')}
+                onClick={closeSupPanel}
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="wb-sup-list" role="list">
+            {doneTasks.length === 0 ? (
+              <p className="wb-sup-empty">{t('mainConv.dock.noDone')}</p>
+            ) : (
+              doneTasks.map((item) => {
+                const agentInfo = agents.find((a) => a.id === item.task.agent);
+                const agentLbl = agentInfo?.label ?? item.task.agent;
+                return (
+                  <button
+                    key={item.task.id}
+                    type="button"
+                    role="listitem"
+                    className="wb-sup-row is-task"
+                    data-testid="wb-sup-done-row"
+                    data-task-id={item.task.id}
+                    disabled={!item.task.threadId}
+                    onClick={() => item.task.threadId && handleOpenCardThread(item.task.threadId)}
+                  >
+                    <span className={`loop-inline-dot is-${item.tone}`} aria-hidden="true" />
+                    <span className="wb-sup-row-main">
+                      <span className="wb-sup-row-title">{item.task.title}</span>
+                      <span className="wb-sup-row-sub">
+                        <span className="wb-sup-row-agent">
+                          {agentInfo?.icon && (
+                            <span className="wb-sup-row-agent-icon" aria-hidden="true">
+                              <AgentMark path={agentInfo.icon} size={12} />
+                            </span>
+                          )}
+                          <span>{agentLbl}</span>
+                        </span>
+                      </span>
+                    </span>
+                    <span className="wb-sup-row-right">
+                      <span className={`wb-sup-row-status${item.tone === 'error' ? ' is-error' : ' is-muted'}`}>
+                        {taskStatusLabel(item)}
+                      </span>
+                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">↗</span>}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
         </article>
       )}
 
@@ -1520,14 +1832,39 @@ export function MainConversationDock({
                 : t('mainConv.dock.inProgress')}
             </span>
           </button>
+          {unseenDoneTasks.length > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSupPanel === 'unseen_done'}
+              className={`wb-sup-pill is-unseen${activeSupPanel === 'unseen_done' ? ' is-active' : ''}`}
+              data-testid="wb-pill-unseen-done"
+              onClick={() => selectSupPanel('unseen_done')}
+            >
+              <span className="wb-sup-unseen-dot" aria-hidden="true" />
+              <span>{t('mainConv.sup.pillUnseenDone', unseenDoneTasks.length)}</span>
+            </button>
+          )}
+          {doneTasks.length > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSupPanel === 'done'}
+              className={`wb-sup-pill is-done${activeSupPanel === 'done' ? ' is-active' : ''}`}
+              data-testid="wb-pill-done"
+              onClick={() => selectSupPanel('done')}
+            >
+              <span>{t('mainConv.sup.pillDone', doneTasks.length)}</span>
+            </button>
+          )}
         </div>
       )}
 
-      {!inlineDecision && approvalCards.length > 0 && openTab !== 'approvals' && (
+      {!inlineDecision && dockApprovalCards.length > 0 && openTab !== 'approvals' && (
         <div className="main-dock-alert" role="status" data-testid="main-dock-approval-banner">
           <span className="main-dock-alert-dot" aria-hidden="true" />
           <span className="main-dock-alert-text">
-            <strong>{t('mainConv.dock.approvalBanner', approvalCards.length)}</strong>
+            <strong>{t('mainConv.dock.approvalBanner', dockApprovalCards.length)}</strong>
             {firstApprovalLabel && (
               <span className="main-dock-alert-detail">{' · '}{firstApprovalLabel}</span>
             )}
@@ -1595,12 +1932,13 @@ export function MainConversationDock({
                 {currentApproval.error && (
                   <p className="main-dock-error" role="alert">{currentApproval.error}</p>
                 )}
-                {approvalCards.length === 0 ? (
+                {dockApprovalCards.length === 0 ? (
                   <p className="main-dock-empty">{t('mainConv.dock.noApprovals')}</p>
                 ) : (
                   <div className="main-dock-card-list">
-                    {approvalCards.map((card) => {
+                    {dockApprovalCards.map((card) => {
                       if (card.kind === 'thread_approval') {
+                        const isSelfThread = card.threadId === thread.id;
                         const busy = approvalBusySet.has(card.approvalId);
                         return (
                           <article
@@ -1610,15 +1948,17 @@ export function MainConversationDock({
                             data-child-thread-id={card.threadId}
                           >
                             <div className="main-dock-card-head">
-                              <span className="main-dock-card-title">{card.title}</span>
-                              <button
-                                type="button"
-                                className="main-dock-child-link"
-                                data-testid="main-dock-open-approval-thread"
-                                onClick={() => onOpenThread(card.threadId)}
-                              >
-                                {card.threadTitle} ↗
-                              </button>
+                              <span className="main-dock-card-title">{cleanCardDisplayText(card.title)}</span>
+                              {!isSelfThread && (
+                                <button
+                                  type="button"
+                                  className="main-dock-child-link"
+                                  data-testid="main-dock-open-approval-thread"
+                                  onClick={() => handleOpenCardThread(card.threadId)}
+                                >
+                                  {card.threadTitle} ↗
+                                </button>
+                              )}
                             </div>
                             <div className="main-dock-card-actions">
                               {card.options.map((opt) => (
@@ -1641,19 +1981,22 @@ export function MainConversationDock({
                         );
                       }
                       if (card.kind === 'thread_input') {
+                        const isSelfThread = card.threadId === thread.id;
                         return (
                           <article key={card.id} className="main-dock-card" data-child-thread-id={card.threadId}>
                             <div className="main-dock-card-head">
-                              <span className="main-dock-card-title">{card.title}</span>
-                              <span className="main-dock-pill is-waiting">{card.threadTitle}</span>
+                              <span className="main-dock-card-title">{cleanCardDisplayText(card.title)}</span>
+                              <span className="main-dock-pill is-waiting">
+                                {isSelfThread ? t('mainConv.decision.currentThreadSource') : card.threadTitle}
+                              </span>
                             </div>
                             <div className="main-dock-card-actions">
                               <button
                                 type="button"
                                 className="main-dock-action-btn is-primary"
-                                onClick={() => onOpenThread(card.threadId)}
+                                onClick={() => handleOpenCardThread(card.threadId)}
                               >
-                                {t('mainConv.dock.goHandle')} ↗
+                                {isSelfThread ? t('mainConv.dock.replyInThread') : `${t('mainConv.dock.goHandle')} ↗`}
                               </button>
                             </div>
                           </article>
@@ -1665,7 +2008,7 @@ export function MainConversationDock({
                         return (
                           <article key={card.id} className="main-dock-card">
                             <div className="main-dock-card-head">
-                              <span className="main-dock-card-title">{card.title}</span>
+                              <span className="main-dock-card-title">{cleanCardDisplayText(card.title)}</span>
                               <span className="main-dock-pill is-waiting">
                                 {card.ownerSteps.join(' · ') || t('mainConv.dock.status.waiting')}
                               </span>
@@ -1696,23 +2039,24 @@ export function MainConversationDock({
                         );
                       }
                       if (card.kind === 'review_escalated') {
+                        const isSelfThread = Boolean(card.threadId && card.threadId === thread.id);
                         const busyKey = `review:${card.taskId}`;
                         const busy = approvalBusySet.has(busyKey);
                         return (
                           <article key={card.id} className="main-dock-card" data-task-id={card.taskId}>
                             <div className="main-dock-card-head">
-                              <span className="main-dock-card-title">{card.title}</span>
-                              {card.threadId && (
+                              <span className="main-dock-card-title">{cleanCardDisplayText(card.title)}</span>
+                              {card.threadId && !isSelfThread && (
                                 <button
                                   type="button"
                                   className="main-dock-child-link"
-                                  onClick={() => onOpenThread(card.threadId!)}
+                                  onClick={() => handleOpenCardThread(card.threadId!)}
                                 >
                                   {t('mainConv.dock.openChild')} ↗
                                 </button>
                               )}
                             </div>
-                            <p className="main-dock-task-summary">{card.summary}</p>
+                            <p className="main-dock-task-summary">{cleanCardDisplayText(card.summary)}</p>
                             <div className="main-dock-card-actions">
                               <button
                                 type="button"
@@ -1743,21 +2087,24 @@ export function MainConversationDock({
                         );
                       }
                       if (card.kind === 'free_text_question') {
+                        const isSelfThread = card.threadId === thread.id;
                         const busyKey = `question:${card.threadId}`;
                         const busy = approvalBusySet.has(busyKey);
                         return (
                           <article key={card.id} className="main-dock-card" data-child-thread-id={card.threadId}>
                             <div className="main-dock-card-head">
-                              <span className="main-dock-card-title">{card.question}</span>
-                              <span className="main-dock-pill is-waiting">{card.threadTitle}</span>
+                              <span className="main-dock-card-title">{cleanCardDisplayText(card.question)}</span>
+                              <span className="main-dock-pill is-waiting">
+                                {isSelfThread ? t('mainConv.decision.currentThreadSource') : card.threadTitle}
+                              </span>
                             </div>
                             <div className="main-dock-card-actions">
                               <button
                                 type="button"
                                 className="main-dock-action-btn is-primary"
-                                onClick={() => onOpenThread(card.threadId)}
+                                onClick={() => handleOpenCardThread(card.threadId, card.turnId)}
                               >
-                                {t('mainConv.dock.goHandle')} ↗
+                                {isSelfThread ? t('mainConv.dock.replyInThread') : `${t('mainConv.dock.goHandle')} ↗`}
                               </button>
                               <button
                                 type="button"
@@ -1776,22 +2123,25 @@ export function MainConversationDock({
                         );
                       }
                       if (card.kind === 'supervision_alert') {
+                        const isSelfThread = card.threadId === thread.id;
                         const busyKey = `alert:${card.threadId}`;
                         const busy = approvalBusySet.has(busyKey);
                         return (
                           <article key={card.id} className="main-dock-card" data-child-thread-id={card.threadId}>
                             <div className="main-dock-card-head">
-                              <span className="main-dock-card-title">{card.summary}</span>
-                              <span className="main-dock-pill is-error">{card.threadTitle}</span>
+                              <span className="main-dock-card-title">{cleanCardDisplayText(card.summary)}</span>
+                              <span className="main-dock-pill is-error">
+                                {isSelfThread ? t('mainConv.decision.currentThreadSource') : card.threadTitle}
+                              </span>
                             </div>
-                            {card.detail && <p className="main-dock-task-summary">{card.detail}</p>}
+                            {card.detail && <p className="main-dock-task-summary">{cleanCardDisplayText(card.detail)}</p>}
                             <div className="main-dock-card-actions">
                               <button
                                 type="button"
                                 className="main-dock-action-btn is-primary"
-                                onClick={() => onOpenThread(card.threadId)}
+                                onClick={() => handleOpenCardThread(card.threadId, card.turnId)}
                               >
-                                {t('mainConv.dock.openChild')} ↗
+                                {isSelfThread ? t('mainConv.dock.viewInThread') : `${t('mainConv.dock.openChild')} ↗`}
                               </button>
                               <button
                                 type="button"
@@ -1834,71 +2184,7 @@ export function MainConversationDock({
 
             {openTab === 'dispatch' && (
               <div className="main-dock-dispatch">
-                {currentDispatch.formOpen && (
-                  <form
-                    className="main-dock-dispatch-form"
-                    data-testid="main-dock-dispatch-form"
-                    onSubmit={(e) => void handleDispatch(e)}
-                  >
-                    <div className="main-dock-dispatch-controls">
-                      <select
-                        className="main-dock-select"
-                        aria-label={t('mainConv.dock.dispatchAgent')}
-                        value={dispatchAgent}
-                        onChange={(e) =>
-                          updateDispatchScope(scopeKey, (prev) => ({ ...prev, agent: e.target.value }))
-                        }
-                        disabled={currentDispatch.busy}
-                      >
-                        {fallbackAgents.map((agent) => (
-                          <option key={agent.id} value={agent.id}>{agent.label}</option>
-                        ))}
-                      </select>
-                      <select
-                        className="main-dock-select"
-                        aria-label={t('mainConv.dock.dispatchPermission')}
-                        value={dispatchPerm}
-                        onChange={(e) =>
-                          updateDispatchScope(scopeKey, (prev) => ({
-                            ...prev,
-                            perm: e.target.value as StewardTaskPermissionMode,
-                          }))
-                        }
-                        disabled={currentDispatch.busy}
-                      >
-                        <option value="auto_edit">{t('mainConv.dock.permAutoEdit')}</option>
-                        <option value="ask">{t('mainConv.dock.permAsk')}</option>
-                        <option value="full_access">{t('mainConv.dock.permFullAccess')}</option>
-                        <option value="read_only">{t('mainConv.dock.permReadOnly')}</option>
-                      </select>
-                    </div>
-                    <div className="main-dock-dispatch-input-row">
-                      <input
-                        type="text"
-                        className="main-dock-input"
-                        aria-label={t('mainConv.dock.dispatch')}
-                        placeholder={t('mainConv.dock.dispatchPlaceholder')}
-                        value={currentDispatch.text}
-                        onChange={(e) =>
-                          updateDispatchScope(scopeKey, (prev) => ({ ...prev, text: e.target.value }))
-                        }
-                        disabled={currentDispatch.busy}
-                      />
-                      <button
-                        type="submit"
-                        className="main-dock-submit"
-                        disabled={currentDispatch.busy || !currentDispatch.text.trim()}
-                      >
-                        {currentDispatch.busy ? t('mainConv.dock.dispatching') : t('mainConv.dock.dispatchSubmit')}
-                      </button>
-                    </div>
-                    {currentDispatch.error && (
-                      <p className="main-dock-error" role="alert" data-testid="main-dock-dispatch-error">
-                        {currentDispatch.error}
-                      </p>
-                    )}
-                  </form>
-                )}
+                {currentDispatch.formOpen && renderDispatchForm()}
 
                 {activeTasksInDispatchTab.length === 0 ? (
                   <p className="main-dock-empty">{t('mainConv.dock.noInProgress')}</p>

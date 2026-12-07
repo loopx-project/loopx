@@ -94,7 +94,7 @@ const interrupted = (turnId: string) => ({ type: 'turn.error', turnId, data: { c
 const rejects = (p: Promise<unknown>, status: number, code?: string) =>
   assert.rejects(p, (err: any) => err.status === status && (code === undefined || err.details?.code === code));
 
-test('a directory inside LOOCHAT_WORKDIRS works with or without pre-granted --scan-path, while outside or missing dirs are rejected', async () => {
+test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-granted --scan-path, while outside or missing dirs are rejected', async () => {
   const { service } = harness();
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
   assert.equal(preview.workspace, granted);
@@ -107,7 +107,7 @@ test('a directory inside LOOCHAT_WORKDIRS works with or without pre-granted --sc
   assert.equal(proposals.get(ungrantedPreview.proposalId).normalized_parameters.workspace_path, other);
   assert.equal(proposals.get(ungrantedPreview.proposalId).normalized_parameters.workspace_ref, workspaceRef(other));
 
-  // Outside LOOCHAT_WORKDIRS or missing directories are still strictly rejected with 400.
+  // Outside LOOPX_WORKBENCH_WORKDIRS or missing directories are still strictly rejected with 400.
   const outside = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-outside-')));
   await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400);
   await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);

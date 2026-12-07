@@ -10,6 +10,7 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs, realpathSync } from "node:fs";
+import { createConnection, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +19,8 @@ import { promisify } from "node:util";
 import type { RawEvent } from "@botiverse/oar";
 import { turnEndAfter } from "@botiverse/oar/observe";
 
-import { withFileMutationLock } from "../effect_runtime_io.ts";
+import type { JsonObject } from "../effect_program.ts";
+import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import {
   normalizeOarInputId,
@@ -31,6 +33,11 @@ import type { LoopxPermissionMode } from "./session_policy.ts";
 
 const execFile = promisify(execFileCallback);
 const QUOTA_PROBE_TIMEOUT_MS = 30_000;
+const MAX_QUOTA_RESPONSE_BYTES = 4 * 1024 * 1024;
+const QUOTA_BRIDGE_HOST_ENV = "LOOPX_OAR_QUOTA_BRIDGE_HOST";
+const QUOTA_BRIDGE_PORT_ENV = "LOOPX_OAR_QUOTA_BRIDGE_PORT";
+const QUOTA_BRIDGE_TOKEN_ENV = "LOOPX_OAR_QUOTA_BRIDGE_TOKEN";
+const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 
 export const OAR_GOAL_WORKER_STATE_SCHEMA = "loopx_oar_goal_worker_v0";
 export const TERMINAL_STATE_SCHEMA_VERSION = "goal_terminal_state_v0";
@@ -146,6 +153,16 @@ export type GoalQuotaProbe = (
   options: { readonly directory: string; readonly signal?: AbortSignal },
 ) => Promise<GoalQuotaDecision>;
 
+export interface GoalQuotaBridgeConfig {
+  readonly host?: string;
+  readonly port: number;
+  readonly token: string;
+}
+
+export interface GoalQuotaProbeHandle extends GoalQuotaProbe {
+  close?(): void;
+}
+
 export interface RunOarGoalWorkerOptions {
   readonly goalId: string;
   readonly directory: string;
@@ -172,6 +189,8 @@ export interface RunOarGoalWorkerOptions {
   readonly hub?: OarSessionHub;
   readonly stateStore?: GoalWorkerStateStore;
   readonly quotaProbe?: GoalQuotaProbe;
+  readonly quotaBridge?: GoalQuotaBridgeConfig | null;
+  readonly signal?: AbortSignal;
   readonly sleepImpl?: (ms: number) => Promise<void>;
   readonly now?: () => number;
   readonly onNotice?: (notice: { readonly kind: string; readonly message: string }) => void;
@@ -360,19 +379,6 @@ export function buildGoalQuotaArgs(
   return args;
 }
 
-async function writeAtomicPrivateJson(target: string, payload: unknown): Promise<void> {
-  await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-  const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-  await fs.writeFile(temp, `${JSON.stringify(payload, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  await fs.rename(temp, target);
-  if (process.platform !== "win32") {
-    await fs.chmod(target, 0o600).catch(() => {});
-  }
-}
-
 export function createGoalWorkerStateStore(options: {
   readonly root?: string;
   readonly now?: () => number;
@@ -407,7 +413,7 @@ export function createGoalWorkerStateStore(options: {
           `goal worker state write mismatch: key '${goalId}' does not match state.goalId '${state.goalId}'`,
         );
       }
-      await writeAtomicPrivateJson(statePath(goalId), { ...state, updatedAt: now() });
+      await atomicWriteJson(statePath(goalId), { ...state, updatedAt: now() } as unknown as JsonObject);
     },
     async acquireLease(
       goalId: string,
@@ -439,13 +445,13 @@ export function createGoalWorkerStateStore(options: {
           }
         }
         const ts = now();
-        await writeAtomicPrivateJson(target, {
+        await atomicWriteJson(target, {
           goalId,
           pid: process.pid,
           ...(ownerId !== undefined ? { ownerId } : {}),
           acquiredAt: ts,
           heartbeatAt: ts,
-        });
+        } as unknown as JsonObject);
         return { acquired: true };
       });
     },
@@ -476,7 +482,7 @@ export function createGoalWorkerStateStore(options: {
           );
         }
         const ts = now();
-        await writeAtomicPrivateJson(target, {
+        await atomicWriteJson(target, {
           goalId,
           pid: process.pid,
           ...(ownerId !== undefined
@@ -486,7 +492,7 @@ export function createGoalWorkerStateStore(options: {
               : {}),
           acquiredAt: existing.acquiredAt || ts,
           heartbeatAt: ts,
-        });
+        } as unknown as JsonObject);
       });
     },
     async releaseLease(goalId: string, ownerId?: string): Promise<void> {
@@ -513,17 +519,244 @@ export function createGoalWorkerStateStore(options: {
   };
 }
 
+export function consumeGoalQuotaBridgeFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): GoalQuotaBridgeConfig | null {
+  const rawHost = env[QUOTA_BRIDGE_HOST_ENV];
+  const rawPort = env[QUOTA_BRIDGE_PORT_ENV];
+  const rawToken = env[QUOTA_BRIDGE_TOKEN_ENV];
+  delete env[QUOTA_BRIDGE_HOST_ENV];
+  delete env[QUOTA_BRIDGE_PORT_ENV];
+  delete env[QUOTA_BRIDGE_TOKEN_ENV];
+  if (rawHost === undefined && rawPort === undefined && rawToken === undefined) {
+    return null;
+  }
+  const host = (rawHost ?? "127.0.0.1").trim();
+  if (!ALLOWED_LOOPBACK_HOSTS.has(host)) {
+    throw new Error("LOOPX_OAR_QUOTA_BRIDGE_HOST must be a loopback address");
+  }
+  const port = Number(rawPort);
+  if (!rawPort || !/^[0-9]+$/.test(rawPort.trim()) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("LOOPX_OAR_QUOTA_BRIDGE_PORT must be a valid TCP port");
+  }
+  const token = (rawToken ?? "").trim();
+  if (!token) {
+    throw new Error("LOOPX_OAR_QUOTA_BRIDGE_TOKEN must be non-empty");
+  }
+  return { host, port, token };
+}
+
+export function createLoopbackQuotaProbe(
+  bridge: GoalQuotaBridgeConfig,
+  options: { readonly timeoutMs?: number } = {},
+): GoalQuotaProbeHandle {
+  const host = (bridge.host ?? "127.0.0.1").trim();
+  if (!ALLOWED_LOOPBACK_HOSTS.has(host)) {
+    throw new Error("Goal quota bridge host must be a loopback address");
+  }
+  const timeoutMs = options.timeoutMs ?? QUOTA_PROBE_TIMEOUT_MS;
+  let persistentSocket: Socket | null = null;
+  let socketBuffer = "";
+  let socketBufferBytes = 0;
+
+  const resetSocket = (): void => {
+    const current = persistentSocket;
+    persistentSocket = null;
+    socketBuffer = "";
+    socketBufferBytes = 0;
+    if (current && !current.destroyed) {
+      current.destroy();
+    }
+  };
+
+  const openSocket = (signal?: AbortSignal): Promise<Socket> => {
+    if (persistentSocket && !persistentSocket.destroyed && !persistentSocket.readableEnded && persistentSocket.writable) {
+      return Promise.resolve(persistentSocket);
+    }
+    resetSocket();
+    return new Promise<Socket>((resolve, reject) => {
+      signal?.throwIfAborted();
+      let settled = false;
+      const conn = createConnection({ host, port: bridge.port });
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        conn.destroy();
+        reject(signal?.reason ?? new Error("Goal quota probe aborted"));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        conn.destroy();
+        reject(new Error("Timed out connecting to parent goal quota bridge"));
+      }, timeoutMs);
+      timer.unref();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      conn.once("connect", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        conn.setNoDelay(true);
+        conn.setEncoding("utf8");
+        persistentSocket = conn;
+        socketBuffer = "";
+        socketBufferBytes = 0;
+        conn.once("close", () => {
+          if (persistentSocket === conn) {
+            persistentSocket = null;
+            socketBuffer = "";
+            socketBufferBytes = 0;
+          }
+        });
+        resolve(conn);
+      });
+      conn.once("error", (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        conn.destroy();
+        reject(error);
+      });
+    });
+  };
+
+  const probe: GoalQuotaProbeHandle = async (state, { directory, signal }) => {
+    signal?.throwIfAborted();
+    const conn = await openSocket(signal);
+    signal?.throwIfAborted();
+    // A host poll records a receipt. Once sent, its outcome may be unknown
+    // even when the connection drops; only the worker owns the next poll.
+    const requestId = randomUUID();
+    const wire = `${JSON.stringify({
+      request_id: requestId,
+      token: bridge.token,
+      goal_id: state.goalId,
+      directory: state.directory || directory,
+      agent_id: state.agentId,
+      registry_path: state.registryPath,
+      available_capabilities: state.availableCapabilities,
+      keep_alive: true,
+    })}\n`;
+
+    return new Promise<GoalQuotaDecision>((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        conn.off("data", onData);
+        conn.off("error", onError);
+        conn.off("end", onEnd);
+        conn.off("close", onClose);
+      };
+      const finishError = (error: unknown, dropSocket = true): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (dropSocket) resetSocket();
+        reject(error);
+      };
+      const finishSuccess = (decision: GoalQuotaDecision): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(decision);
+      };
+      const onAbort = (): void => finishError(signal?.reason ?? new Error("Goal quota probe aborted"), true);
+      const onError = (error: Error): void => finishError(error, true);
+      const onEnd = (): void => finishError(new Error("Parent goal quota bridge closed connection"), true);
+      const onClose = (): void => finishError(new Error("Parent goal quota bridge socket closed"), true);
+      const onData = (chunk: string): void => {
+        socketBuffer += chunk;
+        socketBufferBytes += Buffer.byteLength(chunk, "utf8");
+        if (socketBufferBytes > MAX_QUOTA_RESPONSE_BYTES) {
+          finishError(new Error("Parent goal quota bridge response exceeded byte limit"), true);
+          return;
+        }
+        const nl = socketBuffer.indexOf("\n");
+        if (nl < 0) return;
+        const line = socketBuffer.slice(0, nl);
+        socketBuffer = socketBuffer.slice(nl + 1);
+        socketBufferBytes = Math.max(0, socketBufferBytes - Buffer.byteLength(line, "utf8") - 1);
+        let frame: unknown;
+        try {
+          frame = JSON.parse(line);
+        } catch (error) {
+          finishError(error, true);
+          return;
+        }
+        if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
+          finishError(new Error("Parent goal quota bridge returned non-object frame"), true);
+          return;
+        }
+        const record = frame as Record<string, unknown>;
+        if (record.request_id !== requestId) {
+          finishError(new Error("Parent goal quota bridge request_id mismatch"), true);
+          return;
+        }
+        if (record.ok !== true) {
+          const err = record.error && typeof record.error === "object"
+            ? (record.error as Record<string, unknown>)
+            : {};
+          finishError(new Error(String(err.message ?? "Parent goal quota bridge request failed")), false);
+          return;
+        }
+        const decision = record.decision;
+        if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
+          finishError(new Error("Parent goal quota bridge returned non-object decision"), false);
+          return;
+        }
+        finishSuccess(decision as GoalQuotaDecision);
+      };
+
+      const timer = setTimeout(() => {
+        finishError(new Error("Parent goal quota bridge timed out"), true);
+      }, timeoutMs);
+      timer.unref();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      conn.on("data", onData);
+      conn.once("error", onError);
+      conn.once("end", onEnd);
+      conn.once("close", onClose);
+      try {
+        conn.write(wire);
+      } catch (error) {
+        finishError(error, true);
+      }
+    });
+  };
+
+  probe.close = resetSocket;
+  return probe;
+}
+
 export function createGoalQuotaProbe(options: {
   readonly bin?: string;
-} = {}): GoalQuotaProbe {
-  const bin = options.bin ?? process.env.LOOPX_BIN ?? "loopx";
+  readonly bridge?: GoalQuotaBridgeConfig | null;
+  readonly timeoutMs?: number;
+} = {}): GoalQuotaProbeHandle {
+  if (options.bridge) {
+    return createLoopbackQuotaProbe(options.bridge, { timeoutMs: options.timeoutMs });
+  }
+  const explicitBin = options.bin?.trim() || undefined;
+  const envBin = process.env.LOOPX_BIN?.trim() || undefined;
+  if (options.bridge !== null && explicitBin === undefined && envBin === undefined) {
+    const envBridge = consumeGoalQuotaBridgeFromEnv();
+    if (envBridge) {
+      return createLoopbackQuotaProbe(envBridge, { timeoutMs: options.timeoutMs });
+    }
+  }
+  const bin = explicitBin ?? envBin ?? "loopx";
   return async (state, { directory, signal }) => {
     signal?.throwIfAborted();
     const execution = execFile(bin, buildGoalQuotaArgs(state), {
       cwd: state.directory || directory,
-      timeout: QUOTA_PROBE_TIMEOUT_MS,
+      timeout: options.timeoutMs ?? QUOTA_PROBE_TIMEOUT_MS,
       killSignal: "SIGKILL",
-      maxBuffer: 4 * 1024 * 1024,
+      maxBuffer: MAX_QUOTA_RESPONSE_BYTES,
     });
     // execFile forwards AbortSignal to spawn without its configured killSignal.
     const stopProbe = () => { execution.child.kill("SIGKILL"); };
@@ -630,7 +863,10 @@ export async function runOarGoalWorker(
   const store =
     options.stateStore ??
     createGoalWorkerStateStore({ root: options.stateDir, now });
-  const quotaProbe = options.quotaProbe ?? createGoalQuotaProbe();
+  const ownedQuotaProbe = options.quotaProbe
+    ? null
+    : createGoalQuotaProbe({ bridge: options.quotaBridge });
+  const quotaProbe = options.quotaProbe ?? ownedQuotaProbe!;
   const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS;
   const maxDurationMs = options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
   const turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
@@ -668,12 +904,33 @@ export async function runOarGoalWorker(
   let openSessionKey: string | null = null;
   let lastText: string | null = null;
   let leaseLost = false;
+  let terminatedBySignal = false;
   let activeProbe: AbortController | undefined;
   let leaseLostReason: string | null = null;
   let resolveLeaseLost!: () => void;
   const leaseLostPromise = new Promise<void>((resolve) => {
     resolveLeaseLost = resolve;
   });
+  let resolveTerminated!: () => void;
+  const terminatedPromise = new Promise<void>((resolve) => {
+    resolveTerminated = resolve;
+  });
+  const onExternalAbort = (): void => {
+    if (terminatedBySignal) return;
+    terminatedBySignal = true;
+    resolveTerminated();
+    activeProbe?.abort(options.signal?.reason ?? new Error("Goal worker terminated"));
+    if (openSessionKey !== null && typeof hub.abortTurn === "function") {
+      void hub.abortTurn(openSessionKey).catch(() => {});
+    }
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      onExternalAbort();
+    } else {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   let activeRefreshPromise: Promise<boolean> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -730,6 +987,16 @@ export async function runOarGoalWorker(
       lastText,
     };
   };
+
+  const terminatedResult = (state: GoalWorkerState): RunOarGoalWorkerResult => ({
+    kind: "paused",
+    runtimeId: resolvedRuntime,
+    goalId: state.goalId,
+    sessionId: state.nativeSessionId,
+    turns: state.turns,
+    reason: "worker_terminated",
+    lastText,
+  });
 
   try {
     const existing = await store.read(options.goalId);
@@ -806,13 +1073,19 @@ export async function runOarGoalWorker(
       };
     }
 
+    if (terminatedBySignal) {
+      return terminatedResult(state);
+    }
     if (!(await refreshLeaseChecked())) {
       return leaseLostResult(state);
+    }
+    if (terminatedBySignal) {
+      return terminatedResult(state);
     }
     await store.write(state.goalId, state);
 
     const sleepWithLeaseWatch = async (requestedMs: number): Promise<boolean> => {
-      if (leaseLost) return false;
+      if (leaseLost || terminatedBySignal) return false;
       const delayMs = Math.min(requestedMs, maxDurationMs - (now() - state.startedAt));
       if (delayMs <= 0) return true;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -820,8 +1093,8 @@ export async function runOarGoalWorker(
         timer = setTimeout(resolve, delayMs);
       });
       try {
-        await Promise.race([wait, leaseLostPromise]);
-        return !leaseLost;
+        await Promise.race([wait, leaseLostPromise, terminatedPromise]);
+        return !leaseLost && !terminatedBySignal;
       } finally {
         clearTimeout(timer);
       }
@@ -848,6 +1121,9 @@ export async function runOarGoalWorker(
 
     const durationExceeded = new Error("Goal duration budget exhausted");
     const probeWithDeadline = async (remainingMs: number): Promise<GoalQuotaDecision> => {
+      if (leaseLost || terminatedBySignal) {
+        throw options.signal?.reason ?? new Error("Goal worker terminated");
+      }
       const controller = new AbortController();
       activeProbe = controller;
       const timeoutMs = Math.min(QUOTA_PROBE_TIMEOUT_MS, remainingMs);
@@ -908,6 +1184,9 @@ export async function runOarGoalWorker(
       if (leaseLost) {
         return leaseLostResult(state);
       }
+      if (terminatedBySignal) {
+        return terminatedResult(state);
+      }
       if (options.maxCycles !== undefined && cycles >= options.maxCycles) {
         return {
           kind: "cycle_limit",
@@ -922,6 +1201,9 @@ export async function runOarGoalWorker(
       cycles += 1;
       if (!(await refreshLeaseChecked())) {
         return leaseLostResult(state);
+      }
+      if (terminatedBySignal) {
+        return terminatedResult(state);
       }
 
       // The old stream can settle work even if quota has closed the Goal or the
@@ -960,6 +1242,8 @@ export async function runOarGoalWorker(
         };
       }
 
+      if (leaseLost) return leaseLostResult(state);
+      if (terminatedBySignal) return terminatedResult(state);
       const remainingProbeMs = maxDurationMs - (now() - state.startedAt);
       if (remainingProbeMs <= 0) return await pauseAtDurationLimit();
 
@@ -968,17 +1252,19 @@ export async function runOarGoalWorker(
         decision = await probeWithDeadline(remainingProbeMs);
       } catch (error) {
         if (leaseLost) return leaseLostResult(state);
+        if (terminatedBySignal) return terminatedResult(state);
         if (error === durationExceeded || now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
         const retry = computeGoalRetryPlan(state);
         state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
         if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-          return leaseLostResult(state);
+          return leaseLost ? leaseLostResult(state) : terminatedResult(state);
         }
         continue;
       }
 
       if (leaseLost) return leaseLostResult(state);
+      if (terminatedBySignal) return terminatedResult(state);
       if (now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
       state.probeRetryCount = 0;
 
@@ -1019,6 +1305,7 @@ export async function runOarGoalWorker(
           const openedNativeId = String(opened.native_session_id ?? state.nativeSessionId ?? "").trim();
           state.nativeSessionId = openedNativeId || null;
           if (leaseLost) return leaseLostResult(state);
+          if (terminatedBySignal) return terminatedResult(state);
           // Persist native session identity BEFORE any prompt dispatch so crash or
           // transport loss resumes the original thread rather than opening a second one.
           await store.write(state.goalId, state);
@@ -1085,6 +1372,9 @@ export async function runOarGoalWorker(
         if (!(await refreshLeaseChecked())) {
           return leaseLostResult(state);
         }
+        if (terminatedBySignal) {
+          return terminatedResult(state);
+        }
         state.inFlightDispatch = {
           inputId,
           isInitialTask,
@@ -1093,6 +1383,12 @@ export async function runOarGoalWorker(
           dispatchedAt: now(),
         };
         await store.write(state.goalId, state);
+        if (leaseLost) return leaseLostResult(state);
+        if (terminatedBySignal) {
+          state.inFlightDispatch = null;
+          await store.write(state.goalId, state).catch(() => {});
+          return terminatedResult(state);
+        }
 
         const promptPromise = hub.sendPrompt({
           sessionKey: openSessionKey,
@@ -1150,7 +1446,7 @@ export async function runOarGoalWorker(
           state.probeRetryCount = retry.probeRetryCount;
           await store.write(state.goalId, state);
           if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-            return leaseLostResult(state);
+            return leaseLost ? leaseLostResult(state) : terminatedResult(state);
           }
           continue;
         }
@@ -1218,6 +1514,11 @@ export async function runOarGoalWorker(
               lastText,
             };
           }
+          if (reconciled === "not_executed" && terminatedBySignal) {
+            state.inFlightDispatch = null;
+            await store.write(state.goalId, state).catch(() => {});
+            return terminatedResult(state);
+          }
         }
 
         const failureClass = String(rawOutcome?.failure ?? resultKind);
@@ -1250,7 +1551,7 @@ export async function runOarGoalWorker(
         state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
         if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-          return leaseLostResult(state);
+          return leaseLost ? leaseLostResult(state) : terminatedResult(state);
         }
         continue;
       }
@@ -1279,10 +1580,11 @@ export async function runOarGoalWorker(
       state.unchangedPolls = wait.unchangedPolls ?? state.unchangedPolls + 1;
       await store.write(state.goalId, state);
       if (!(await sleepWithLeaseWatch((wait.minutes ?? DEFAULT_RETRY_MINUTES) * 60_000))) {
-        return leaseLostResult(state);
+        return leaseLost ? leaseLostResult(state) : terminatedResult(state);
       }
     }
   } finally {
+    options.signal?.removeEventListener("abort", onExternalAbort);
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
@@ -1294,6 +1596,7 @@ export async function runOarGoalWorker(
       await hub.disposeAll().catch(() => {});
       ownedSessionStore?.close();
     }
+    ownedQuotaProbe?.close?.();
     if (!leaseLost) {
       await store.releaseLease(options.goalId, ownerId).catch(() => {});
     }
@@ -1459,6 +1762,11 @@ function isMainModule(): boolean {
 }
 
 async function main(): Promise<void> {
+  // Capture and immediately scrub parent quota bridge credentials from process.env
+  // before any OAR runtime process can be spawned. Honor an explicit LOOPX_BIN override
+  // over stale inherited bridge credentials so CLI overrides behave consistently.
+  const quotaBridge = consumeGoalQuotaBridgeFromEnv();
+  const effectiveQuotaBridge = process.env.LOOPX_BIN?.trim() ? null : quotaBridge;
   const args = parseOarGoalWorkerArgs(process.argv.slice(2));
   if (args.help || !args.goalId || !args.directory) {
     process.stdout.write(
@@ -1466,28 +1774,41 @@ async function main(): Promise<void> {
     );
     return;
   }
-  const result = await runOarGoalWorker({
-    goalId: args.goalId,
-    directory: args.directory,
-    runtimeId: args.runtimeId,
-    agentId: args.agentId,
-    registryPath: args.registryPath,
-    sessionId: args.sessionId,
-    taskBody: args.taskBody,
-    model: args.model,
-    effort: args.effort,
-    provider: args.provider,
-    availableCapabilities: args.availableCapabilities,
-    maxTurns: args.maxTurns,
-    maxDurationMs: args.maxDurationMs,
-    forceResume: args.forceResume,
-    discardUncertainDispatch: args.discardUncertainDispatch,
-    stateDir: args.stateDir,
-    sessionsDbPath: args.sessionsDbPath,
-  });
-  process.stdout.write(
-    `${JSON.stringify({ version: 1, operation: args.operation, ok: result.kind !== "error", result }, null, 2)}\n`,
-  );
+  const termination = new AbortController();
+  const handleSignal = (sig: NodeJS.Signals): void => {
+    termination.abort(new Error(`Received ${sig}`));
+  };
+  process.on("SIGTERM", handleSignal);
+  process.on("SIGINT", handleSignal);
+  try {
+    const result = await runOarGoalWorker({
+      goalId: args.goalId,
+      directory: args.directory,
+      runtimeId: args.runtimeId,
+      agentId: args.agentId,
+      registryPath: args.registryPath,
+      sessionId: args.sessionId,
+      taskBody: args.taskBody,
+      model: args.model,
+      effort: args.effort,
+      provider: args.provider,
+      availableCapabilities: args.availableCapabilities,
+      maxTurns: args.maxTurns,
+      maxDurationMs: args.maxDurationMs,
+      forceResume: args.forceResume,
+      discardUncertainDispatch: args.discardUncertainDispatch,
+      stateDir: args.stateDir,
+      sessionsDbPath: args.sessionsDbPath,
+      quotaBridge: effectiveQuotaBridge,
+      signal: termination.signal,
+    });
+    process.stdout.write(
+      `${JSON.stringify({ version: 1, operation: args.operation, ok: result.kind !== "error", result }, null, 2)}\n`,
+    );
+  } finally {
+    process.off("SIGTERM", handleSignal);
+    process.off("SIGINT", handleSignal);
+  }
 }
 
 if (isMainModule()) {

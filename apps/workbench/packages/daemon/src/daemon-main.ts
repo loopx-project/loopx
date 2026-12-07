@@ -26,6 +26,7 @@ import { SessionEnricher } from './session-enrich.js';
 import { MachineUsageMeter } from './machine-usage.js';
 import { claudeConfigDirs, codexHomes, transcriptHome } from './adapters/transcript-usage.js';
 import { sessionStoreKey } from './adapters/types.js';
+import { closeSharedCoreOarHostClients } from './adapters/oar-core.js';
 import { Scheduler } from './scheduler.js';
 import { Store } from './store.js';
 import { TerminalManager } from './terminals.js';
@@ -50,17 +51,18 @@ async function main(): Promise<void> {
   adoptLegacyEnv();
   loadDotEnv();
   adoptLegacyEnv();
-  if (process.env.LOOCHAT_LOOPX_STATUS_URL) {
-    console.warn('LOOCHAT_LOOPX_STATUS_URL is deprecated and ignored. Set LOOCHAT_LOOPX_CORE_URL for all Core routes.');
+  if (process.env.LOOPX_WORKBENCH_LOOPX_STATUS_URL || process.env.LOOCHAT_LOOPX_STATUS_URL) {
+    console.warn('LOOPX_WORKBENCH_LOOPX_STATUS_URL is deprecated and ignored. Set LOOPX_WORKBENCH_LOOPX_CORE_URL for all Core routes.');
   }
   // Launch authority belongs to this daemon, never to agent/tool children.
-  const lifecycleSocket = process.env.LOOCHAT_LIFECYCLE_SOCKET;
+  const lifecycleSocket = process.env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET ?? process.env.LOOCHAT_LIFECYCLE_SOCKET;
+  delete process.env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET;
   delete process.env.LOOCHAT_LIFECYCLE_SOCKET;
   // npm adds server dependency bins to PATH; they must not replace the user's native agents.
   process.env.PATH = (process.env.PATH ?? '').split(delimiter).filter(directory => !isWorkbenchDependency(directory)).join(delimiter);
   const config = loadConfig();
 
-  // Empty LOOCHAT_WORKDIRS means "only the directory the daemon was started in".
+  // Empty LOOPX_WORKBENCH_WORKDIRS means "only the directory the daemon was started in".
   const workdirs = config.workdirs.length > 0 ? config.workdirs : [process.cwd()];
 
   // Agent instances come from agents.json (or the built-in defaults): one adapter each, so the
@@ -79,8 +81,8 @@ async function main(): Promise<void> {
   });
   const adapters = registry.adapters;
   // Copies of known CLIs and signed-in accounts found on this machine join the list on their own
-  // (every 10 minutes); what the person removed stays out. An inline LOOCHAT_AGENTS_JSON hub (tests,
-  // scripts) owns its list outright and joins nothing, and LOOCHAT_AUTO_JOIN=off turns it off for
+  // (every 10 minutes); what the person removed stays out. An inline LOOPX_WORKBENCH_AGENTS_JSON hub (tests,
+  // scripts) owns its list outright and joins nothing, and LOOPX_WORKBENCH_AUTO_JOIN=off turns it off for
   // anyone. The page's 「发现/添加」 entries keep working alongside. dispose(), called on shutdown,
   // stops the timer.
   registry.startAutoJoin();
@@ -107,10 +109,10 @@ async function main(): Promise<void> {
   // The two subsystems that read what the agents on this machine have been doing: the sessions
   // they already have (listed for the thread list, imported on a click) and the tokens their
   // transcripts gained (the machine's usage). Neither scans on a request's say-so alone, and
-  // neither runs on a hub that owns no agent file of its own (an inline LOOCHAT_AGENTS_JSON list is
-  // a test or script machine, not the person's) or with LOOCHAT_LOCAL_SCAN=off: the machine behind
+  // neither runs on a hub that owns no agent file of its own (an inline LOOPX_WORKBENCH_AGENTS_JSON list is
+  // a test or script machine, not the person's) or with LOOPX_WORKBENCH_LOCAL_SCAN=off: the machine behind
   // a throwaway hub is not ours to read.
-  const localScan = registry.ownsFile && process.env.LOOCHAT_LOCAL_SCAN !== 'off';
+  const localScan = registry.ownsFile && process.env.LOOPX_WORKBENCH_LOCAL_SCAN !== 'off' && process.env.LOOCHAT_LOCAL_SCAN !== 'off';
   const localSessions: LocalSessions = new LocalSessions({
     adapters,
     workdirs: () => manager.allowedWorkdirs,
@@ -142,8 +144,8 @@ async function main(): Promise<void> {
       const candidates = (process.env.LOOPX_GOAL_WORKSPACES ?? '').split(',').filter(Boolean);
       discoverRoots = currentWorkbenchRoots(await workbenchCandidates(cliFromEnv(), checkout, candidates));
     }
-  } else if (process.env.LOOCHAT_WORKDIR_DISCOVERY) {
-    discoverRoots = currentWorkbenchRoots(JSON.parse(process.env.LOOCHAT_WORKDIR_DISCOVERY));
+  } else if (process.env.LOOPX_WORKBENCH_WORKDIR_DISCOVERY ?? process.env.LOOCHAT_WORKDIR_DISCOVERY) {
+    discoverRoots = currentWorkbenchRoots(JSON.parse((process.env.LOOPX_WORKBENCH_WORKDIR_DISCOVERY ?? process.env.LOOCHAT_WORKDIR_DISCOVERY)!));
   }
   const dirs = new Workdirs(discoverRoots ? [] : workdirs, join(config.dataDir, 'workdirs.json'), join(config.dataDir, 'scratch'), discoverRoots);
   const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(config.dataDir), () => registry.list().map((item) => {
@@ -160,7 +162,7 @@ async function main(): Promise<void> {
   manager.hiddenSessionDirs = config.hiddenSessionDirs;
   localSessions.start();
   machineUsage?.start();
-  manager.recoverInterrupted();
+  const interruptedTurns = manager.recoverInterrupted();
   manager.personal.proactive.recover();
   // Started after recovery: turns a restart cut off are not news from a Worker.
   const workerReports = new WorkerReports(manager);
@@ -177,7 +179,7 @@ async function main(): Promise<void> {
   // Scheduled tasks tick on their own, on the machine where their threads live.
   const scheduler = new Scheduler(store, manager, adapters, push);
   const coordination = new CoordinationManager(store, manager, coordinationPath, {
-    exchangeRoot: '/tmp/loochat-exchange',
+    exchangeRoot: '/tmp/loopx-workbench-exchange',
     resultDir: join(config.dataDir, 'coordination', 'files'),
   });
   const collaborationServer = coordinationServer(coordination);
@@ -194,10 +196,16 @@ async function main(): Promise<void> {
     loopx,
     coreUrl: loopx.coreEndpoint,
     dataDir: config.dataDir,
+    feishuBridge: feishu,
   });
   const stewardSocketServer = stewardServer(stewardLedger);
   if (!await listenPrivate(stewardSocketServer, stewardLedger.socketPath)) throw new Error('Steward socket is already in use');
   manager.mainConversationEnv = (threadId) => stewardLedger.mainConversationEnvironment(threadId);
+  // Queue and reconcile any human queries interrupted by the daemon restart so every query receives a closing reply.
+  stewardLedger.replyRecovery.enqueueInterrupted(interruptedTurns);
+  void stewardLedger.replyRecovery.reconcilePending().catch((err) => {
+    console.warn(`[steward-reply-recovery] startup reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+  });
   // Extensions start after recovery, scheduling and collaboration, and before anything is served,
   // so the first thing they hear is a machine that is ready.
   const extensions = new ExtensionHost({
@@ -244,8 +252,8 @@ async function main(): Promise<void> {
   const larkEvents = new LarkEvents(manager.lark);
   larkEvents.start();
   // Previews are served on a port of their own: the iframe needs an origin separate from the app
-  // (see preview.ts). One port past the app's is the default; LOOCHAT_PREVIEW_PORT picks another.
-  const previewPort = Number(process.env.LOOCHAT_PREVIEW_PORT) || config.port + 1;
+  // (see preview.ts). One port past the app's is the default; LOOPX_WORKBENCH_PREVIEW_PORT picks another.
+  const previewPort = Number(process.env.LOOPX_WORKBENCH_PREVIEW_PORT ?? process.env.LOOCHAT_PREVIEW_PORT) || config.port + 1;
   // Login links (wl_… tokens) live with the rest of this daemon's state, so they survive a restart.
   const linkTokens = new LinkTokens(config.dataDir);
   await linkTokens.load();
@@ -271,7 +279,7 @@ async function main(): Promise<void> {
 
   // A hub elsewhere this machine joined: connect out to it and answer its requests from the socket above.
   let relay: RelayClient | null = null;
-  if (config.hub && !config.socket) console.warn('warning: LOOCHAT_HUB_URL is set but LOOCHAT_SOCKET is off; not joining the hub');
+  if (config.hub && !config.socket) console.warn('warning: LOOPX_WORKBENCH_HUB_URL is set but LOOPX_WORKBENCH_SOCKET is off; not joining the hub');
   else if (config.hub && config.socket) {
     relay = new RelayClient({ hubUrl: config.hub.url, token: config.hub.token, socket: config.socket, version: VERSION });
     relay.start();
@@ -283,7 +291,7 @@ async function main(): Promise<void> {
       writeSync(3, 'ready\n');
       closeSync(3);
     }
-    console.log(`loochat daemon ${VERSION} listening on http://${config.host}:${config.port}`);
+    console.log(`loopx-workbench daemon ${VERSION} listening on http://${config.host}:${config.port}`);
     console.log(`workdirs: ${dirs.roots().join(', ')}`);
     if (config.host === '0.0.0.0' || config.host === '::') {
       console.warn('warning: listening on all interfaces. Bind to the VPN address instead.');
@@ -334,6 +342,7 @@ async function main(): Promise<void> {
     workerReports.stop();
     await larkEvents.dispose();
     await manager.shutdown();
+    closeSharedCoreOarHostClients();
     await manager.personal.proactive.flush();
     terminals.dispose();
     desktop.dispose();

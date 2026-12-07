@@ -43,7 +43,7 @@ _RESUME_PR_MERGED_PATTERN = re.compile(
     r"^pr_merged:(?:[a-z\d_.-]{1,80}/[a-z\d_.-]{1,100})?#[1-9]\d{0,8}$"
 )
 _RESUME_AT_PATTERN = re.compile(
-    r"^resume_at:(?P<timestamp>[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
+    r"^resume_at:(?P<timestamp>[1-9]\d{3}-\d{2}-\d{2}T(?P<hour>\d{2}):\d{2}:\d{2}"
     r"(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2}))$",
     re.IGNORECASE,
 )
@@ -102,6 +102,8 @@ def normalize_todo_resume_when(value: Any) -> str | None:
     resume_at = _RESUME_AT_PATTERN.match(candidate)
     if resume_at:
         timestamp = resume_at.group("timestamp")
+        if resume_at.group("hour") == "24":
+            return None
         if timestamp[-1].lower() != "z":
             offset_hour = int(timestamp[-5:-3])
             offset_minute = int(timestamp[-2:])
