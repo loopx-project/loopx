@@ -125,7 +125,25 @@ def _read_bundle_payload(bundle: Path, ref: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def _read_v3_shard(path: Path, wanted: set[bytes]) -> dict[bytes, dict[str, Any]]:
+def _newer_v3_shard_exists(path: Path) -> bool:
+    from ..effect_runtime import MAX_REQUEST_BYTES
+
+    number = int(path.stem)
+    scanned = 0
+    with os.scandir(path.parent) as entries:
+        for entry in entries:
+            scanned += len(os.fsencode(entry.name)) + 1
+            if scanned > MAX_REQUEST_BYTES:
+                raise ValueError("native payload shard inventory exceeds the transport limit")
+            stem, extension = os.path.splitext(entry.name)
+            if extension == ".zst" and 6 <= len(stem) <= 20 and stem.isascii() and stem.isdecimal():
+                candidate = int(stem)
+                if number < candidate < 2**64 and stem == f"{candidate:06}":
+                    return True
+    return False
+
+
+def _read_v3_shard(path: Path, wanted: set[bytes], *, require_sealed: bool) -> dict[bytes, dict[str, Any]]:
     from ..effect_runtime import MAX_REQUEST_BYTES
 
     zstd = importlib.import_module("compression.zstd")
@@ -137,7 +155,12 @@ def _read_v3_shard(path: Path, wanted: set[bytes]) -> dict[bytes, dict[str, Any]
     if len(raw) > MAX_REQUEST_BYTES or decoder.unused_data:
         raise ValueError("native payload shard exceeds its bounded frame")
 
-    # A live shard can contain complete flushed records before its frame footer.
+    # The writer finishes a shard before creating another. A newer file can
+    # establish rotation even when neither inference record points to it.
+    if not decoder.eof and (require_sealed or _newer_v3_shard_exists(path)):
+        raise ValueError("rotated native payload shard has no valid frame footer")
+
+    # The active shard can contain complete flushed records before its footer.
     header = struct.Struct("<HQ")
     offset = 0
     found: dict[bytes, dict[str, Any]] = {}
@@ -179,10 +202,11 @@ def _read_v3_inference(
         shards.setdefault(shard, set()).add(record_id)
         ids.append(record_id)
     payloads: dict[bytes, dict[str, Any]] = {}
+    latest_referenced_shard = max(shards)
     for shard, wanted in shards.items():
         path = bundle / "payloads" / f"{shard:06}.zst"
         path.resolve(strict=True).relative_to(bundle)
-        payloads.update(_read_v3_shard(path, wanted))
+        payloads.update(_read_v3_shard(path, wanted, require_sealed=shard < latest_referenced_shard))
     return payloads[ids[0]], payloads[ids[1]]
 
 

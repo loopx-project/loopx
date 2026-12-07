@@ -49,7 +49,8 @@ def fixture(root):
 
 
 @pytest.mark.parametrize("case", [
-    "sealed", "flushed", "separate_shard", "missing_page", "missing_response", "truncated_record",
+    "sealed", "flushed", "separate_shard", "sealed_then_flushed", "rotated_without_footer",
+    "unreferenced_successor", "missing_page", "missing_response", "truncated_record",
     "fragmented_ref", "omitted_ref", "duplicate_record", "wrong_kind", "foreign_version",
     "oversized_output", "decoder_unavailable",
 ])
@@ -97,24 +98,28 @@ def test_trace_v3_observation_requires_complete_current_inference(tmp_path, monk
     (bundle / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     raw = record(request_ref, request)
     returned = record(response_ref, response)
-    if case == "separate_shard":
+    def flushed(data):
+        compressor = zstd.ZstdCompressor()
+        return compressor.compress(data) + compressor.flush(compressor.FLUSH_BLOCK)
+
+    if case in {"separate_shard", "sealed_then_flushed", "rotated_without_footer"}:
         response_ref["shard"] = 2
         (bundle / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-        (payloads / "000002.zst").write_bytes(zstd.compress(returned))
+        tail = flushed(returned) if case == "sealed_then_flushed" else zstd.compress(returned)
+        (payloads / "000002.zst").write_bytes(tail)
     elif case != "missing_response":
         raw += returned[:-5] if case == "truncated_record" else returned
     if case == "duplicate_record":
         raw += returned
     if case == "oversized_output":
         raw += b" " * MAX_REQUEST_BYTES
-    if case == "flushed":
-        compressor = zstd.ZstdCompressor()
-        encoded = compressor.compress(raw) + compressor.flush(compressor.FLUSH_BLOCK)
-    else:
-        encoded = zstd.compress(raw)
-    (payloads / "000001.zst").write_bytes(encoded)
+    if case == "unreferenced_successor":
+        other = {"raw_payload_id": "raw_payload:3"}
+        (payloads / "000003.zst").write_bytes(zstd.compress(record(other, {"other": True})))
+    open_first = case in {"flushed", "rotated_without_footer", "unreferenced_successor"}
+    (payloads / "000001.zst").write_bytes(flushed(raw) if open_first else zstd.compress(raw))
 
-    expected = case in {"sealed", "flushed", "separate_shard"}
+    expected = case in {"sealed", "flushed", "separate_shard", "sealed_then_flushed"}
     assert codex_context_in_active_input(observation, baseline=baseline, session_id="session") is expected
 
 

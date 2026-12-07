@@ -1045,7 +1045,8 @@ The reader only consumes already enabled private traces, with the existing
 transport size bound. It reads a bounded event-log tail rather than the whole
 session; if the active inference is outside that window it selects full. It
 supports trace v1 and complete inline trace v3 records in bounded Zstandard
-shards. Flushed records may be read while the shard is open. A v3 record
+shards. Complete flushed records may be read from the active shard. When a later
+shard exists, an earlier shard must have a valid frame footer. A v3 record
 with fragmented or missing content, or a host without standard-library Zstandard
 support, keeps full delivery. The check uses the host's existing diagnostic
 setup and session.
