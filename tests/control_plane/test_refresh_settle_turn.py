@@ -1261,21 +1261,23 @@ def test_failed_writeback_dry_run_and_missing_binding_cannot_spend(tmp_path, mon
     base = ["refresh-state", *binding, "--classification", "verified_slice",
             "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
             "--no-global-sync", "--suppress-external-sinks", "--settle-turn"]
-    rc, rejected = _run_cli(registry, runtime, *base, "--delivery-outcome", "surface_only")
+    rc, rejected = _run_cli(registry, runtime, *base, "--delivery-outcome", "surface_only", cwd=project)
     assert rc != 0 and _spend_run_count(runtime) == 0, rejected
     rc, bad_path = _run_cli(registry, runtime, *base,
-        "--delivery-workspace-path", "~loopx-missing-fixture-user")
+        "--delivery-workspace-path", "~loopx-missing-fixture-user", cwd=project)
     assert rc != 0 and bad_path["ok"] is False and _spend_run_count(runtime) == 0, bad_path
-    rc, preview = _run_cli(registry, runtime, *base, "--delivery-boundary", "in_flight_continuation", "--dry-run")
+    rc, preview = _run_cli(
+        registry, runtime, *base, "--delivery-boundary", "in_flight_continuation", "--dry-run", cwd=project,
+    )
     assert rc == 0 and preview["dry_run"] and _spend_run_count(runtime) == 0, preview
     # Invalid vision fails before writeback; no direct-debit bypass is allowed.
     invalid = tmp_path / "invalid.json"
     invalid.write_text(json.dumps({"goal_id": GOAL_ID, "agent_id": AGENT_ID,
         "vision_patch": {"acceptance_summary": "x" * 421}}))
     rc, checkpoint = _run_cli(registry, runtime, *base, "--delivery-boundary", "semantic_closeout",
-                              "--agent-vision-json", str(invalid))
+                              "--agent-vision-json", str(invalid), cwd=project)
     assert rc != 0 and _spend_run_count(runtime) == 0, checkpoint
-    rc, missing = _run_cli(registry, runtime, "refresh-state", "--goal-id", GOAL_ID, "--settle-turn")
+    rc, missing = _run_cli(registry, runtime, "refresh-state", "--goal-id", GOAL_ID, "--settle-turn", cwd=project)
     assert rc != 0 and "exactly one" in missing["error"] and _spend_run_count(runtime) == 0
 
 
@@ -1306,7 +1308,8 @@ def test_fresh_turn_honors_the_written_route_and_keeps_unfinished_requirements(
         "--classification", "experiment_answered", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--delivery-boundary",
         "semantic_closeout",
-        "--agent-vision-json", str(vision), "--no-global-sync", "--suppress-external-sinks", "--settle-turn")
+        "--agent-vision-json", str(vision), "--no-global-sync", "--suppress-external-sinks", "--settle-turn",
+        cwd=project)
     assert rc == 0, result
     rc, next_turn = _run_cli(registry, runtime, "quota", "should-run", "--codex-app",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", "next-route")
@@ -1422,7 +1425,8 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     assert rc == 0, guard
     rc, original = _run_cli(registry, runtime, "refresh-state", *binding, "--classification", "verified",
         "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
-        "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks")
+        "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
+        cwd=project)
     assert rc == 0 and _spend_run_count(runtime) == 0, original
     def settle(payload):
         refresh_settlement.settle_refreshed_turn(payload, registry_path=registry,
