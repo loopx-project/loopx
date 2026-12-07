@@ -2194,8 +2194,9 @@ def test_cold_sqlite_import_rejects_stranded_peer_return_route(scenario, foreign
     assert route in before and reply in before
 
 
-@pytest.mark.parametrize("damage", ["receiver_entry", "result_recipient", "consumption_requester"])
-def test_cold_file_export_rejects_misattributed_sqlite_records(scenario, damage):
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
+@pytest.mark.parametrize("damage", ["receiver_entry", "receiver_scope", "result_recipient", "consumption_requester"])
+def test_cold_conversion_rejects_misattributed_sqlite_records(scenario, damage, backend):
     from contextlib import closing
     import sqlite3
 
@@ -2208,7 +2209,7 @@ def test_cold_file_export_rejects_misattributed_sqlite_records(scenario, damage)
     rid = request(root, registry, "delivery", "builder", "reviewer", "rollback-scope", brief)["request_id"]
     owner = _root(root)
     database = owner / peer_mailbox.DATABASE
-    if damage == "receiver_entry":
+    if damage in {"receiver_entry", "receiver_scope"}:
         entry_path = next((owner / "entries").glob(f"*/{rid}.json"))
         entry = peer_mailbox.receiver_entry(entry_path)
         assert entry is not None
@@ -2227,6 +2228,9 @@ def test_cold_file_export_rejects_misattributed_sqlite_records(scenario, damage)
             entry["agent_id"] = "analyst"
             db.execute("UPDATE requests SET receiver_override=? WHERE request_id=?", (json.dumps(entry), rid))
             failure = "peer receiver entry identity"
+        elif damage == "receiver_scope":
+            db.execute("UPDATE requests SET receiver_scope=? WHERE request_id=?", ("f" * 64, rid))
+            failure = "peer receiver scope disagrees with its request"
         elif damage == "result_recipient":
             body, = db.execute("SELECT body FROM results WHERE request_id=?", (rid,)).fetchone()
             result = json.loads(body)
@@ -2245,7 +2249,7 @@ def test_cold_file_export_rejects_misattributed_sqlite_records(scenario, damage)
     before = database.read_bytes()
     output = root / "converted"
     with pytest.raises(ValueError, match=failure):
-        convert(owner, output, "file")
+        convert(owner, output, backend)
     assert not output.exists()
     assert database.read_bytes() == before
 
@@ -2353,8 +2357,9 @@ def test_cold_conversion_rejects_unreadable_results(scenario, field, invalid_val
     assert database.read_bytes() == before
 
 
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
 @pytest.mark.parametrize("damage", [None, "decision", "agent_id"])
-def test_cold_reverse_export_validates_sqlite_only_receiver_decision(scenario, damage):
+def test_cold_conversion_validates_sqlite_only_receiver_decision(scenario, damage, backend):
     from contextlib import closing
     import sqlite3
 
@@ -2384,12 +2389,12 @@ def test_cold_reverse_export_validates_sqlite_only_receiver_decision(scenario, d
     restored = root / "restore" / ".local" / "manager-context"
     restored.parent.mkdir(parents=True)
     if damage is None:
-        assert convert(owner, restored, "file") == (1, 1)
+        assert convert(owner, restored, backend) == ((1, 1) if backend == "file" else (0, 0))
         assert _receipt(restored.parents[1], "decisions", row) == (decision, None)
     else:
         assert _receipt(root, "decisions", row) == ({}, "decisions_unreadable_or_conflicting")
         with pytest.raises(ValueError, match="invalid decision receipt|receipt identity conflict"):
-            convert(owner, restored, "file")
+            convert(owner, restored, backend)
         assert not restored.exists()
     assert database.read_bytes() == original
     assert not decision_path.exists()
@@ -2488,7 +2493,7 @@ def test_cold_conversion_requires_matching_delivery_and_consumption_turn(scenari
 
 
 @pytest.mark.parametrize("backend", ["file", "sqlite"])
-@pytest.mark.parametrize("source_kind", ["sqlite", "retained-file"])
+@pytest.mark.parametrize("source_kind", ["sqlite", "retained-file", "both"])
 @pytest.mark.parametrize(("field", "value", "error"), [
     ("request_id", "d" * 64, "peer delivery receipt identity conflict"),
     ("result_key", None, "peer delivery receipt identity conflict"),
@@ -2519,16 +2524,17 @@ def test_cold_conversion_validates_unconsumed_delivery(scenario, backend, source
     source = _root(root)
     database = source / DATABASE
     retained = source / "replies" / rid / "conclusion.delivery.json"
-    if source_kind == "retained-file":
+    if source_kind != "sqlite":
         with closing(sqlite3.connect(database)) as db, db:
             stored = db.execute("SELECT delivery FROM results WHERE request_id=?", (rid,)).fetchone()[0]
             receipt = json.loads(stored)
             receipt.pop("kind")  # A valid older File receipt did not require this field.
             retained.parent.mkdir(parents=True, exist_ok=True)
             retained.write_text(json.dumps(receipt), encoding="utf-8")
-            db.execute("UPDATE results SET delivery=NULL WHERE request_id=?", (rid,))
+            if source_kind == "retained-file":
+                db.execute("UPDATE results SET delivery=NULL WHERE request_id=?", (rid,))
 
-    receipt_paths = [database, retained] if source_kind == "retained-file" else [database]
+    receipt_paths = [database, retained] if source_kind != "sqlite" else [database]
     original = [path.read_bytes() for path in receipt_paths]
     restored = root / "restored-unconsumed"
     restored_owner = _root(restored)
@@ -2540,7 +2546,7 @@ def test_cold_conversion_validates_unconsumed_delivery(scenario, backend, source
     assert restored_item["request_id"] == rid and restored_item["read_token"] == offered["read_token"]
     assert [path.read_bytes() for path in receipt_paths] == original
 
-    if source_kind == "retained-file":
+    if source_kind != "sqlite":
         receipt = json.loads(retained.read_text(encoding="utf-8"))
         if field == "model_turn.read_token":
             receipt["model_turn"]["read_token"] = value
