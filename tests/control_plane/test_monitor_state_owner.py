@@ -88,6 +88,9 @@ def test_monitor_effect_replay_and_generation_are_locked_public_writer_semantics
     # Misplaced Z/z must not be rescued by a global Z replacement downstream.
     "1970-01-01ZZ", "1970-01-01Z+08:00", "1970-01-01z-05:00", "1970-W01Z+08:00",
     "1970W014ZZ", "1970-01-01T00:00:00Z:30", "1970-01-01T00:00:00z:00.1",
+    # A zone designator stranded inside the clock after splitting the terminal
+    # zone suffix must be rejected instead of rescued by a lenient reader.
+    "1970-01-01T12:34:56zZ", "1970-01-01T12:34:56z+08:00",
 ])
 def test_monitor_timestamp_input_matches_retained_python_iso_codec(value):
     request = {
@@ -102,6 +105,13 @@ def test_monitor_timestamp_input_matches_retained_python_iso_codec(value):
     else:
         result = effect_runtime_result("todo.monitor_metadata.plan", request)
         assert result["metadata"]["expires_at"] == value
+
+
+@pytest.mark.parametrize("value", [
+    "1970-01-01T12:34:56zZ", "1970-01-01T12:34:56z+08:00",
+])
+def test_timestamp_with_stranded_zone_designator_in_clock_returns_none(value):
+    assert parse_timestamp(value) is None
 
 
 @pytest.mark.parametrize(("value", "expected_utc"), [

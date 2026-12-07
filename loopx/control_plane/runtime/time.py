@@ -40,6 +40,11 @@ def _stable_iso_timestamp_text(text: str) -> str | None:
         zone_index = next((i for i, char in enumerate(clock) if i and char in "+-"), None)
         if zone_index is not None:
             clock, zone_suffix = clock[:zone_index], clock[zone_index:]
+    if "Z" in clock or "z" in clock:
+        # A zone designator stranded inside the clock means the input carried
+        # more than one zone marker. Version-specific readers may still rescue
+        # it, so reject during normalization before the lenient downstream.
+        return None
 
     def normalize_component(component: str, *, local: bool) -> str | None:
         parsed = _ISO_CLOCK.fullmatch(component)
