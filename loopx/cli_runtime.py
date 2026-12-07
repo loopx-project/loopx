@@ -66,7 +66,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack",
 	"register-agent", "bind-agent-thread",
 	"authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
-	"manager-inbox",
+	"manager-inbox", "lark-inbox",
 	"agent-context", "agent-directory", "agent-capabilities",
 	"handoff", "handoff-mode",
 	"performance-diagnosis",
@@ -561,6 +561,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.manager_inbox import register_manager_inbox
 
 		register_manager_inbox(subparsers, add_subcommand_format)
+	elif command == "lark-inbox":
+		from .cli_commands.lark_inbox import register_lark_inbox_commands
+
+		register_lark_inbox_commands(subparsers, add_subcommand_format)
 	elif command == "agent-context":
 		from .cli_commands.agent_context import register_agent_context
 
@@ -1142,6 +1146,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 		result = handle_version_command(
 			args, output_format=output_format, print_payload=print_payload,
 		)
+	elif args.command == "lark-inbox":
+		from .cli_commands.lark_inbox import handle_lark_inbox_command
+
+		result = handle_lark_inbox_command(
+			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+			output_format=output_format, print_payload=print_payload,
+		)
 	elif args.command == "capability":
 		from .cli_commands.capability import handle_capability_command
 
@@ -1566,7 +1577,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 	):
 		try:
 			args = parse_cli_args(_build_selected_parser(command), raw_argv)
-		except _SelectedParseRejected:
+		except _SelectedParseRejected as exc:
+			if command == "lark-inbox" and _standalone_core():
+				LoopXArgumentParser.error(exc.parser, str(exc))
 			return _run_full_cli(raw_argv)
 		if command == "capability" and args.capability_command == "inspect" and _standalone_core():
 			return _dispatch_selected(args, raw_argv)
