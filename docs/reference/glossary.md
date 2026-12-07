@@ -162,7 +162,6 @@ Receipt-bound phase of a Turn journal replay settlement.
 Legal scheduler cadence state transition.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`SchedulerCadenceTransition`](../../loopx/control_plane/scheduler/state_transition_rules.py).
 - typescript: [`SCHEDULER_CADENCE_TRANSITIONS`](../../loopx/control_plane/scheduler/state_transition_rules.ts).
 - Values / 值: `initial`, `identity_reset`, `retry_unacknowledged_failure`, `hold_active_initial`, `advance_after_interval`, `hold_until_interval`.
 
@@ -171,7 +170,6 @@ Legal scheduler cadence state transition.
 Legal scheduler host state transition.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`SchedulerHostTransition`](../../loopx/control_plane/scheduler/state_transition_rules.py).
 - typescript: [`SCHEDULER_HOST_TRANSITIONS`](../../loopx/control_plane/scheduler/state_transition_rules.ts).
 - Values / 值: `apply_required`, `host_match_ack_required`, `recorded_failure_suppressed`, `settled`.
 
