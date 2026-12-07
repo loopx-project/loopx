@@ -85,7 +85,16 @@ an explicit retry invokes the adapter twice in total but sends one prompt,
 appends one record and spends zero slots. The smoke
 uses the real ACP client, Turn executor and journal, with counting callbacks
 for writeback and quota. It qualifies transport loss while the adapter remains
-alive. A real host still needs to demonstrate crash-durable dispatch binding,
+alive.
+
+A second fixture, `tests/test_external_host_restart.py`, keeps the Turn driver
+alive but exits the adapter process after the peer appends and disconnects.
+On an explicit retry, a fresh adapter loads the original session using the
+fixture's persisted dispatch binding. A matching peer receipt permits one
+settlement. Missing and foreign-attempt receipts leave the Turn unsettled.
+All three cases send one prompt and produce one append across both processes.
+This exercises process loss on a local filesystem. A real host still needs to
+demonstrate crash-durable dispatch binding,
 receipt provenance and recovery under its own permissions before activation.
 
 ## Core Principle

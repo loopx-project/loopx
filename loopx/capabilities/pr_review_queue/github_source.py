@@ -52,6 +52,81 @@ PR_LIST_FIELDS = (
 )
 
 
+class GitHubPullRequestNotFoundError(RuntimeError):
+    """GitHub explicitly confirmed a pull request number does not exist in a repository."""
+
+    def __init__(
+        self,
+        *,
+        repository: str,
+        number: int | str,
+        message: str | None = None,
+    ) -> None:
+        self.repository = repository
+        self.number = str(number)
+        super().__init__(
+            message or f"pull request #{self.number} was not found in {repository}"
+        )
+
+
+class GitHubPullRequestHeadMismatchError(ValueError):
+    """GitHub returned a pull request whose head OID differs from the expected exact head."""
+
+    def __init__(
+        self,
+        *,
+        repository: str,
+        number: int | str,
+        expected_head: str,
+        actual_head: str,
+        message: str | None = None,
+    ) -> None:
+        self.repository = repository
+        self.number = str(number)
+        self.expected_head = expected_head
+        self.actual_head = actual_head
+        super().__init__(
+            message
+            or (
+                f"target PR #{self.number} head changed: expected {expected_head}, "
+                f"remote is {actual_head}"
+            )
+        )
+
+
+def _subprocess_error_text(exc: subprocess.CalledProcessError) -> str:
+    parts: list[str] = []
+    for raw in (exc.stderr, exc.stdout):
+        if isinstance(raw, bytes):
+            text = raw.decode("utf-8", errors="replace").strip()
+        elif isinstance(raw, str):
+            text = raw.strip()
+        else:
+            text = ""
+        if text:
+            parts.append(text)
+    return "\n".join(parts).casefold()
+
+
+def is_github_pull_request_not_found_error(exc: BaseException) -> bool:
+    """Return True only when GitHub explicitly confirmed a PR number is absent in an accessible repo."""
+
+    if isinstance(exc, GitHubPullRequestNotFoundError):
+        return True
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return False
+    combined = _subprocess_error_text(exc)
+    if not combined:
+        return False
+    # Missing or inaccessible repositories are read failures, never verified PR-not-found.
+    if "could not resolve to a repository" in combined:
+        return False
+    return (
+        "could not resolve to a pullrequest" in combined
+        or "no pull requests found" in combined
+    )
+
+
 def run_gh_json(args: list[str], *, cwd: Path | None = None) -> Any:
     proc = subprocess.run(
         ["gh", *args],
@@ -583,14 +658,26 @@ def scan_github_pull_request_targets(
                 cwd=cwd,
             )
         except Exception as exc:
+            if is_github_pull_request_not_found_error(exc):
+                raise GitHubPullRequestNotFoundError(
+                    repository=repository,
+                    number=number,
+                ) from exc
             raise RuntimeError(f"target PR #{number} metadata read failed") from exc
         if not isinstance(row, dict):
             raise RuntimeError(f"target PR #{number} metadata read was not an object")
         actual_head = str(row.get("headRefOid") or "").strip().lower()
-        if actual_head != expected_head:
+        if not actual_head:
             raise ValueError(
                 f"target PR #{number} head changed: expected {expected_head}, "
-                f"remote is {actual_head or 'unavailable'}"
+                "remote is unavailable"
+            )
+        if actual_head != expected_head:
+            raise GitHubPullRequestHeadMismatchError(
+                repository=repository,
+                number=number,
+                expected_head=expected_head,
+                actual_head=actual_head,
             )
         details_ok = attach_pr_review_details(
             row,

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -836,7 +837,6 @@ def test_verify_tree_unclaimed_cross_peer_blocked_successor_does_not_park_other_
     assert guard["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
 
 
-
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("policy", ["as_needed", None], ids=["explicit", "omitted"])
 @pytest.mark.parametrize("scenario", ["cooldown", "elapsed", "independent_monitor", "typed_wait", "newer_evidence"])
@@ -958,3 +958,26 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
     ) == 1
     assert _guard(call, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
+
+
+def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None:
+    """Invariant 7: executable TypeScript VerifyTree spine has zero orphan suites, ledgers, or RFC drift."""
+    smoke = REPO_ROOT / "examples" / "control_plane" / "verify-tree-drift-smoke.py"
+    env = dict(os.environ)
+    env["LOOPX_PRIVATE_VERIFY_TREES_DIR"] = ""
+    completed = subprocess.run(
+        [sys.executable, str(smoke), "--offline", "--format", "json"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["ok"] is True, report
+    assert report["packId"] == "loopx-self-host"
+    assert report["findings"] == []
+    bindings = {b["pack_id"]: b for b in report["externalPackBindings"]}
+    assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
