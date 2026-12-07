@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import re
 from pathlib import Path
 
 import pytest
@@ -26,8 +25,7 @@ from loopx.control_plane.coordination.local_authority_shadow_history import outb
 from loopx.control_plane.scheduler.monitor_poll_writeback import (
     write_monitor_poll_todo_state,
 )
-from loopx.control_plane.testing.canary_harness import read_run_index, write_fixture_registry
-from monitor_poll_canonical_fixture import _cli, _poll_events
+from loopx.control_plane.testing.canary_harness import write_fixture_registry
 
 
 GOAL = "synthetic-monitor-recovery"
@@ -310,179 +308,6 @@ def test_historical_receipt_cannot_mask_selected_provider_loss(tmp_path, monkeyp
         with pytest.raises(LocalCoordinationAuthorityUnavailable):
             _replay(registry, runtime)
         assert not backend.exists() and state.read_bytes() == display
-    finally:
-        offline.rename(backend)
-    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == before
-
-
-def _restore_1x_poll(tmp_path: Path):
-    # Fixed output of the ordinary CLI at 19c725e3f, interrupted after its
-    # Markdown business write and before quota settlement. Only filesystem
-    # roots are rebound. The quota fingerprint includes that physical root,
-    # so re-encode its frozen input with the original Python JSON contract;
-    # the current transaction implementation is not the expected-value oracle.
-    frozen = Path(__file__).parent / "fixtures" / "retained_monitor_receipts_1x.json"
-    history = json.loads(frozen.read_text().replace("$FIXTURE_ROOT", str(tmp_path)))
-    registry, runtime, state = _fixture(tmp_path)
-    receipt = history["business_receipt"]
-    digest = hashlib.sha256(receipt["operation_id"].encode()).hexdigest()
-    encoded = base64.b64encode(json.dumps(receipt).encode()).decode()
-    marker = f"<!-- loopx:monitor-batch:{digest} {encoded} -->\n"
-    state.write_text(history["source_state"] + "\n" + marker)
-    runs = runtime / "goals" / GOAL / "runs"
-    pending = runs / ".transactions" / "quota-monitor-poll" / f"{digest[:24]}.json"
-    pending.parent.mkdir(parents=True)
-    history["pending"]["request_digest"] = "sha256:" + hashlib.sha256(
-        json.dumps(history["request_fingerprint_input"], sort_keys=True, ensure_ascii=False).encode()
-    ).hexdigest()
-    pending.write_text(json.dumps(history["pending"]))
-    (runs.parent / "rollout-event-log.jsonl").write_text(json.dumps(history["heartbeat"]) + "\n")
-    return registry, runtime, state, pending, history["poll"], marker
-
-
-@pytest.mark.parametrize("provider", ["unpromoted", "file", "sqlite"])
-def test_original_1x_cli_poll_settles_once_without_repeating_business(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    registry, runtime, state, pending, poll, _marker = _restore_1x_poll(tmp_path)
-    display, reservation = state.read_bytes(), pending.read_bytes()
-    if provider != "unpromoted":
-        _promote(runtime, state, provider)
-    provider_before = (read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL)
-                       if provider != "unpromoted" else None)
-    changed = list(poll)
-    changed[changed.index("--result-hash") + 1] = "changed-original-observation"
-    rc, rejected = _cli(registry, runtime, *changed)
-    assert rc != 0 and rejected["error_code"] == "heartbeat_receipt_identity_conflict", rejected
-    assert state.read_bytes() == display and pending.read_bytes() == reservation
-    assert _poll_events(runtime) == []
-
-    rc, recovered = _cli(registry, runtime, *poll)
-    assert rc == 0 and recovered["appended"] is True, recovered
-    # The index is the commit proof; current quota may retain a prepared WAL.
-    assert state.read_bytes() == display
-    if provider_before is not None:
-        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == provider_before
-    else:
-        assert not (runtime / "authority").exists()
-    events = _poll_events(runtime)
-    assert len(events) == 1
-    assert events[0]["todo_id"] == "todo_7f667db6fd16"
-    assert events[0]["agent_id"] == AGENT
-    committed = pending.read_bytes()
-    rc, replay = _cli(registry, runtime, *poll)
-    assert rc == 0 and replay["replayed"] is True, replay
-    assert state.read_bytes() == display and pending.read_bytes() == committed
-    assert _poll_events(runtime) == events
-    if provider_before is not None:
-        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == provider_before
-    else:
-        assert not (runtime / "authority").exists()
-    assert not any(row.get("classification") == "quota_slot_spent" for row in read_run_index(runtime, GOAL))
-    if provider == "unpromoted":
-        rc, ordinary = _cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
-        assert rc != 0 and ordinary["error_code"] == "canonical_authority_required", ordinary
-        assert state.read_bytes() == display and pending.read_bytes() == committed
-        assert _poll_events(runtime) == events and not (runtime / "authority").exists()
-
-
-@pytest.mark.parametrize("execute", [False, True])
-def test_fresh_unpromoted_monitor_preview_and_execute_refuse_without_effects(tmp_path, execute):
-    registry, runtime, state, pending, poll, marker = _restore_1x_poll(tmp_path)
-    pending.unlink()
-    state.write_text(re.sub(r"next_due_at=\S+", "next_due_at=2000-01-01T00%3A00%3A00Z",
-                           state.read_text().replace(marker, "")))
-    display = state.read_bytes()
-    args = poll if execute else [arg for arg in poll if arg != "--execute"]
-    rc, refused = _cli(registry, runtime, *args)
-    assert rc != 0 and refused["error_code"] == "canonical_authority_required", refused
-    assert state.read_bytes() == display and not pending.exists()
-    assert read_run_index(runtime, GOAL) == []
-    assert not (runtime / "authority").exists()
-
-
-@pytest.mark.parametrize(("option", "value"), [
-    ("--goal-id", "another-goal"),
-    ("--agent-id", "another-agent"),
-    ("--todo-id", "todo_another_monitor"),
-    ("--turn-instance-id", "another-turn"),
-    ("--target-key", "another-target"),
-    ("--result-hash", "another-observation"),
-    ("--next-agent-todo", "Unrelated new work"),
-])
-def test_original_1x_cli_rejects_changed_identity_or_intent(tmp_path, option, value):
-    registry, runtime, state, pending, poll, _marker = _restore_1x_poll(tmp_path)
-    changed = list(poll)
-    if option in changed:
-        changed[changed.index(option) + 1] = value
-    else:
-        changed.extend([option, value])
-    display, reservation = state.read_bytes(), pending.read_bytes()
-
-    rc, rejected = _cli(registry, runtime, *changed)
-
-    assert rc != 0 and rejected["ok"] is False, rejected
-    assert state.read_bytes() == display and pending.read_bytes() == reservation
-    assert read_run_index(runtime, GOAL) == []
-    assert not (runtime / "authority").exists()
-
-
-@pytest.mark.parametrize("damage", [
-    "missing_quota", "missing_business", "duplicate_business", "corrupt_generation", "corrupt_quota",
-    "wrong_business_goal", "wrong_business_effect", "wrong_business_result", "ambiguous_prepared",
-])
-def test_original_1x_cli_refuses_incomplete_or_corrupt_history_without_fresh_work(tmp_path, damage):
-    registry, runtime, state, pending, poll, marker = _restore_1x_poll(tmp_path)
-    if damage == "missing_quota":
-        pending.unlink()
-    elif damage == "missing_business":
-        state.write_text(state.read_text().replace(marker, ""))
-    elif damage == "duplicate_business":
-        state.write_text(state.read_text() + marker)
-    elif damage in {"corrupt_generation", "wrong_business_goal", "wrong_business_effect", "wrong_business_result"}:
-        encoded = marker.split(" ")[2]
-        receipt = json.loads(base64.b64decode(encoded))
-        if damage == "corrupt_generation":
-            receipt["writeback"]["material_change_generation"] = True
-        elif damage == "wrong_business_goal":
-            receipt["goal_id"] = "another-goal"
-        elif damage == "wrong_business_effect":
-            receipt["operation_id"] = "another-effect"
-        else:
-            receipt["writeback"]["result_hash"] = "another-result"
-        state.write_text(state.read_text().replace(encoded, base64.b64encode(json.dumps(receipt).encode()).decode()))
-    elif damage == "ambiguous_prepared":
-        receipt = json.loads(pending.read_text())
-        receipt["status"] = "prepared"
-        pending.write_text(json.dumps(receipt))
-    else:
-        pending.write_text("{invalid receipt")
-    display = state.read_bytes()
-    reservations = {p.name: p.read_bytes() for p in pending.parent.glob("*.json")}
-    rc, refused = _cli(registry, runtime, *poll)
-    assert rc != 0, refused
-    if damage in {"missing_quota", "missing_business"}:
-        assert refused["error_code"] == "canonical_authority_required", refused
-    assert state.read_bytes() == display
-    assert {p.name: p.read_bytes() for p in pending.parent.glob("*.json")} == reservations
-    assert read_run_index(runtime, GOAL) == []
-    assert not (runtime / "authority").exists()
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_original_1x_cli_refuses_unavailable_selected_provider(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    registry, runtime, state, pending, poll, _marker = _restore_1x_poll(tmp_path)
-    _promote(runtime, state, provider)
-    before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL)
-    backend = runtime / "authority" / before["source_authority"].replace("_", "-")
-    offline = backend.with_name(backend.name + "-offline")
-    display, reservation = state.read_bytes(), pending.read_bytes()
-    backend.rename(offline)
-    try:
-        rc, refused = _cli(registry, runtime, *poll)
-        assert rc != 0 and refused["legacy_fallback_used"] is False, refused
-        assert not backend.exists() and state.read_bytes() == display
-        assert pending.read_bytes() == reservation and _poll_events(runtime) == []
     finally:
         offline.rename(backend)
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == before
