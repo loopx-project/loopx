@@ -701,6 +701,25 @@ def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp
                 _run(core_python, [*prefix, "--help"], tmp_path)
 
 
+def test_installed_core_agent_onboard_lists_types_and_previews_setup(core_python, tmp_path, tmp_path_factory):
+    from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+    project = tmp_path / "project"
+    project.mkdir()
+    command = ["--runtime-root", str(tmp_path / "runtime"), "--format", "json", "agent-onboard"]
+
+    catalogue = json.loads(_run(core_python, [*command, "--list-agent-types"], project).stdout)
+    assert "claude-code" in {entry["agent_type"] for entry in catalogue["canonical_agent_types"]}
+
+    with managed_module_sqlite_runtime(tmp_path_factory, "core-agent-onboard-effect"):
+        setup = json.loads(_run(core_python, [
+            *command, "--project", str(project), "--agent-type", "claude-code",
+        ], project).stdout)
+    assert setup["ok"] is True
+    assert setup["agent_type"] == "claude-code"
+    assert not (project / ".loopx" / "registry.json").exists()
+
+
 def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):
     from loopx.skill_install_readback import (
         ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,

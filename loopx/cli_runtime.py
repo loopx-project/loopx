@@ -63,7 +63,7 @@ PROJECT_LIFECYCLE_COMMANDS = {
 _REGISTRY_INSPECTION_COMMANDS = frozenset({"registry", "registry-boundary"})
 _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE_COMMANDS | _REGISTRY_INSPECTION_COMMANDS | {
 	"todo", "quota", "task-lease", "change-window", "delegation", "turn", "doctor", "commands", "version",
-	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack",
+	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack", "agent-onboard",
 	"register-agent", "bind-agent-thread",
 	"authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
 	"manager-inbox",
@@ -495,7 +495,7 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.start_goal import register_start_goal_command
 
 		register_start_goal_command(subparsers)
-	elif command == "bootstrap-command-pack":
+	elif command in {"bootstrap-command-pack", "agent-onboard"}:
 		from .cli_commands.starter_bootstrap_registration import register_starter_bootstrap_commands
 
 		register_starter_bootstrap_commands(subparsers)
