@@ -53,14 +53,14 @@ def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch, 
 
     path = PureWindowsPath(raw_path)
     database = tmp_path / peer_mailbox.DATABASE
-    native_database = SimpleNamespace(absolute=lambda: path, parents=database.parents)
+    native_database = SimpleNamespace(absolute=lambda: path, parents=database.parents, parts=database.parts)
     connect = sqlite3.connect
     addresses = []
 
-    def open_local(address, *, uri):
+    def open_local(address, *, uri, **options):
         assert uri
         addresses.append(address)
-        return connect(":memory:")
+        return connect(":memory:", **options)
 
     monkeypatch.setattr(peer_mailbox.sqlite3, "connect", open_local)
     with peer_mailbox._connection(native_database, write=True):
@@ -83,13 +83,14 @@ def test_peer_mailbox_uri_preserves_windows_verbatim_paths(tmp_path, monkeypatch
     from unittest.mock import Mock
     from loopx.control_plane.collaboration import peer_mailbox
 
-    mailbox = (tmp_path / peer_mailbox.DATABASE).parent
+    canonical = tmp_path / peer_mailbox.DATABASE
+    mailbox = canonical.parent
     mailbox.mkdir()
     monkeypatch.chdir(mailbox)
     database = mailbox / raw_path
     database.touch()
     # Only the URI spelling is synthetic. Provisioning uses the real mailbox directory.
-    path = Mock(wraps=database, parents=database.parents)
+    path = Mock(wraps=database, parents=canonical.parents, parts=canonical.parts)
     path.absolute.return_value = PureWindowsPath(raw_path)
     with peer_mailbox._connection(path, write=True) as connection:
         connection.execute("CREATE TABLE example (value TEXT)")
