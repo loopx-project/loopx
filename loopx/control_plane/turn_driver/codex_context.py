@@ -233,6 +233,8 @@ def _state(root: Path) -> dict[str, Any]:
 
 
 def _save(root: Path, state: dict[str, Any]) -> None:
+    if isinstance(prepared := state.get("host_execution_preparation"), dict):
+        prepared.pop("settlement_observed", None)  # Retire the old display journal field on its next save.
     write_decision_capture(root / "session.json", state, publish=os.replace)
 
 
@@ -646,8 +648,6 @@ def _resolve_codex_context_hook_output(
 
 def _preparation_readback(action: dict[str, Any], previous: dict[str, Any], *,
                           event_name: str) -> dict[str, Any] | None:
-    if previous.get("settlement_observed") is True:
-        return None
     if event_name != "SessionStart" and previous.get("ready_read_observed") is True:
         return None
     readback = {**action, "readback_only": True}
@@ -777,35 +777,6 @@ def native_execution_preparation_request(
             return action
     except (OSError, ValueError, TypeError, RecursionError):
         return None
-
-
-def record_native_preparation_settlement(
-    directory: str, event: Mapping[str, Any], request: Mapping[str, Any],
-) -> None:
-    """Retire preparation readback for the same source after canonical settlement."""
-    with _locked(directory) as root:
-        state = _state(root)
-        if state.get("session_id") != event.get("session_id") or state.get("cwd") != event.get("cwd"):
-            return
-        previous = state.get("host_execution_preparation")
-        if (not isinstance(previous, dict) or previous.get("state") not in {"attempted", "ready"}
-                or previous.get("todo_id") != request["todo_id"]
-                or previous.get("turn_instance_id") != request["turn_instance_id"]):
-            return
-        source, claim_source = request["source_sha256"], request["claim_source_sha256"]
-        if previous.get("source_sha256") != source and previous.get("claim_source_sha256") != claim_source:
-            return
-        recovery = state.get("recovery")
-        if isinstance(recovery, dict):
-            action = recovery.get("execution_preparation")
-            if (recovery.get("sha256") != source or not isinstance(action, dict)
-                    or action.get("claim_source_sha256") != claim_source):
-                return
-        elif not previous.get("retired_context_readback"):
-            return
-        if previous.get("settlement_observed") is not True:
-            previous["settlement_observed"] = True
-            _save(root, state)
 
 
 def record_native_execution_preparation(
