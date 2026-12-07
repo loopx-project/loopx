@@ -550,15 +550,18 @@ def consume_return(
     ):
         raise ValueError("peer return scope mismatch")
     folder = _root(root) / "replies" / request_id
-    from .inbox import result_paths, result_identity_matches
+    from .inbox import result_identity_matches
 
-    result_path = next((p for p in result_paths(folder) if p.stem == result_key and p.stem != "decision"), None)
-    if result_path is None:
+    if not peer_mailbox.is_conclusion_key(result_key):
         raise ValueError("read the peer conclusion before acknowledging it; requested result is unavailable")
+    result_path = folder / (result_key + ".json")
+    try:
+        reply = _read(result_path)
+    except FileNotFoundError as exc:
+        raise ValueError("read the peer conclusion before acknowledging it; requested result is unavailable") from exc
     delivery_path = result_path.with_name(result_key + ".delivery.json")
     if not delivery_path.exists():
         raise ValueError("read the peer conclusion before acknowledging it")
-    reply = _read(result_path)
     if not result_identity_matches(reply, row, result_path) or reply.get("phase") != "conclusion" or any(
         reply.get(k) != row.get(k)
         for k in (

@@ -1003,8 +1003,16 @@ def test_consumption_rejects_corrupt_reply_and_receipt(scenario):
             turn_instance_id=turn, disposition="accepted")
     with closing(sqlite3.connect(database)) as db, db:
         db.execute("UPDATE results SET body=? WHERE request_id=?", (original, rid))
+        db.execute("""
+            INSERT INTO results (request_id, result_key, body, sender_scope, recipient_scope, operation)
+            SELECT request_id, 'invalid-unrelated-key', body, sender_scope, recipient_scope, operation
+            FROM results WHERE request_id=? AND result_key='conclusion'
+        """, (rid,))
     consume_return(root, "delivery", "builder", rid,
         turn_instance_id=turn, disposition="accepted")
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT result_key FROM results WHERE request_id=? AND consumed IS NOT NULL",
+                          (rid,)).fetchall() == [("conclusion",)]
     consumed = folder / "conclusion.consumed.json"
     consumed.write_text(
         json.dumps({**json.loads(consumed.read_text()), "agent_id": "other"})
