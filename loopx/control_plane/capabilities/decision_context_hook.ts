@@ -446,8 +446,9 @@ export async function executeDecisionContextHook(
     throw new EffectRuntimeRequestError("decision-context hook request schema mismatch");
   }
   const scope = scopeOf(request);
-  const action = String(request.action ?? "");
+  const action = request.action;
   if (
+    typeof action !== "string" ||
     ![
       "read",
       "observe",

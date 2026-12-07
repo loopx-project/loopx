@@ -339,3 +339,24 @@ test("decision_context.hook reports invalid runtime_root as a request error", as
     });
   }
 });
+
+test("decision_context.hook rejects a non-string or unknown action as a request error", async () => {
+  const handlers = createEffectRuntimeHandlers({
+    fingerprint: "decision-context-hook-action-type",
+    requestShutdown() {},
+  });
+  // An array would coerce to "read"; an object whose toString is not callable
+  // cannot be coerced at all. Both must be rejected before dispatch.
+  for (const action of [["read"], {toString: "read"}, "write"] as JsonObject["action"][]) {
+    const failure = await dispatchEffectRuntimeMethod(handlers, "decision_context.hook", baseRequest({action})).then(
+      () => assert.fail(`action ${JSON.stringify(action)} must be rejected`),
+      (error: unknown) => error,
+    );
+    assert.ok(failure instanceof EffectRuntimeRequestError, JSON.stringify(action));
+    assert.deepEqual(effectRuntimeErrorPayload(failure), {
+      kind: "request_rejected",
+      code: "invalid_request",
+      message: "invalid decision-context hook action",
+    });
+  }
+});
