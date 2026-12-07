@@ -372,6 +372,43 @@ def test_local_managed_session_reuses_native_turn_and_declared_validation(
         service.submit(sid, agent_id=actor["agent_id"], operation_id="local-native-1", todo_id="todo_other")
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["automatic", "selected"])
+def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monkeypatch, explicit):
+    from loopx.configure_goal import configure_goal
+
+    service, session, actor, first_todo, _, capture = managed_fixture(steward, tmp_path, monkeypatch, "sqlite")
+    store, runtime, *_ = steward
+    sid = session["session_id"]
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=actor["goal_id"],
+                          execution_replan_after_turns=1, execute=True)["ok"]
+    first, _ = service.submit(sid, agent_id=actor["agent_id"], operation_id="first", todo_id=first_todo)
+    assert finish(runtime, first)["response"]["native_loopx"]["status"] == "committed"
+    next_todo = cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+                    "--text", "Check the next source.", "--action-kind", "validate",
+                    "--claimed-by", actor["agent_id"], "--execute")["todo_id"]
+
+    # The model tries to complete work while only a replan is admitted.
+    # Its completion must be rejected after a read-only invocation.
+    before = capture.stat().st_size
+    turn, _ = service.submit(sid, agent_id=actor["agent_id"], operation_id="pending-review",
+                             todo_id=next_todo if explicit else None)
+    done = finish(runtime, turn)
+    result = done["response"]["native_loopx"]
+    if explicit:
+        result = next(row["payload"] for row in store.events_after(sid, turn["turn_id"], None)
+                      if row["kind"] == "native_loopx.replan_result")
+    assert result["result_kind"] == "wait", result
+    assert result["effects"]["host_invoked"] and not result["effects"]["quota_spent"]
+    calls = [json.loads(line) for line in capture.read_bytes()[before:].splitlines()]
+    invocations = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert len(invocations) == 1
+    assert invocations[0]["sandboxPolicy"]["type"] == "readOnly"
+    text = invocations[0]["input"][0]["text"]
+    assert "Steward governance replan context" in text
+    assert "You are the execution agent for a confirmed LoopX Task" not in text
+    assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", next_todo)["todo"]["status"] == "open"
+
+
 def linked_goal_registry(source_controller, tmp_path):
     source_root, source_registry = source_controller.coordination_runtime_root, source_controller.registry_path
     source = json.loads(source_registry.read_text())
