@@ -1192,15 +1192,14 @@ raise SystemExit(1)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_late_rollout_append_after_fresh_planning_falls_back_to_resume_and_rejects_adoption(
+@pytest.mark.parametrize("changed_source", ["rollout_before_freeze", "binding_after_freeze"])
+def test_late_source_change_prevents_stale_codex_epoch_reset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    changed_source: str,
 ) -> None:
-    """If native rollout appends after initial planning selects `fresh` but before context freeze,
-    the same `turn run-once` must restore `resume` on the original session, omit the handoff,
-    and record the staged EpochReset as discarded rather than `adopted_and_settled`.
-    """
+    """Revalidate native history at freeze and the binding again before dispatch."""
     import contextlib
     import io
     from loopx.cli import main as cli_main
@@ -1324,7 +1323,9 @@ for raw in sys.stdin:
     fake_codex.chmod(0o700)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    def _run_cli_turn(instance_id: str, *, iter_ctx: str = "resume") -> dict[str, object]:
+    def _run_cli_turn(
+        instance_id: str, *, iter_ctx: str = "resume", expect_success: bool = True,
+    ) -> dict[str, object]:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cli_main(
@@ -1366,15 +1367,38 @@ for raw in sys.stdin:
                 ]
             )
         out = json.loads(buf.getvalue())
-        assert rc == 0 and out["ok"] is True, out
+        assert ((rc == 0 and out["ok"] is True) == expect_success), out
         return out
 
     # Turn 1 settles Todo 1 on `sess-native-1` and stages EpochReset for Turn 2.
     _run_cli_turn("late-t1")
 
+    orig_attach = turn_context_mod.attach_turn_context
+    if changed_source == "binding_after_freeze":
+        lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": ""}
+        original = _read_codex_cli_session_document(runtime, lineage=lineage, session_scope="agent")
+        assert original is not None
+        replacement = {}
+
+        def _replace_after_context_freeze(payload, **kwargs):
+            result = orig_attach(payload, **kwargs)
+            assert payload["context_strategy_state"]["handoff_delivered"] is True
+            replacement.update(_store_codex_cli_session(
+                runtime, lineage=lineage, session_scope="agent", session_id=original["session_id"],
+                goal_ref=original.get("goal_ref"), session_profile_digest="e" * 64,
+                expected_document=original,
+            ))
+            return result
+
+        monkeypatch.setattr(turn_context_mod, "attach_turn_context", _replace_after_context_freeze)
+        _run_cli_turn("late-t2", expect_success=False)
+        assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == 1
+        assert replacement
+        assert _read_codex_cli_session_document(runtime, lineage=lineage, session_scope="agent") == replacement
+        return
+
     # Inject a benign append to `rollout-sess-native-1.jsonl` AFTER initial planning
     # already chose `fresh`, right when `attach_turn_context` begins assembling host input!
-    orig_attach = turn_context_mod.attach_turn_context
     injected_once = {"done": False}
 
     def _late_append_before_context_freeze(payload, **kwargs):
@@ -1423,13 +1447,14 @@ for raw in sys.stdin:
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("decision", ["accept", "reject", "concurrent"])
+@pytest.mark.parametrize("decision", ["accept", "reject", "concurrent", "profile_changed_before_backup"])
 def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, decision: str,
 ) -> None:
     import contextlib
     import io
 
+    from loopx.capabilities.context_strategy import turn_hooks
     from loopx.cli import main as cli_main
     from loopx.control_plane.turn_driver import host_binding
     from loopx.control_plane.turn_driver.codex_sessions import _session_path, select_codex_cli_session
@@ -1533,6 +1558,35 @@ def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
         },
     )
     assert staged["core_adoption"]["status"] == "staged_for_next_turn", staged
+
+    if decision == "profile_changed_before_backup":
+        original_binding = read_binding()
+        original_lock = turn_hooks.exclusive_file_lock
+        replacement_profile = "c" * 64
+
+        @contextlib.contextmanager
+        def replace_binding_before_backup(path, *args, **kwargs):
+            if path == binding_file:
+                _store_codex_cli_session(
+                    runtime, lineage=lineage, host="dsh",
+                    session_id=original_binding["session_id"], session_file=DSH_SDK_SESSION_FILE,
+                    session_profile_digest=replacement_profile, goal_ref=original_binding.get("goal_ref"),
+                    expected_document=original_binding,
+                )
+            with original_lock(path, *args, **kwargs):
+                yield
+
+        monkeypatch.setattr(turn_hooks, "exclusive_file_lock", replace_binding_before_backup)
+        rc, rejected = run("dsh-epoch-changed-profile", "auto", 0)
+        assert rc != 0 and len(opens) == 1, rejected
+        assert read_binding()["session_id"] == original_binding["session_id"]
+        assert read_binding()["session_profile_digest"] == replacement_profile
+        state = read_context_strategy_state(
+            runtime, goal_id=goal, agent_id=agent, todo_id=todo, session_scope="todo",
+        )
+        assert state["last_invalidated_epoch_reset"]["discard_reason"] == "native_session_binding_changed"
+        assert "prior_session_binding_backup" not in state
+        return
 
     previous = "concurrent-session" if decision == "concurrent" else "native-session-1"
     rc, candidate = run("dsh-epoch-candidate", "auto", int(decision == "reject"), previous)
