@@ -410,6 +410,19 @@ A later trial with runtime instrumentation disabled completed all 800 hot and 75
 
 Prioritize queuing and the number of hot Goal fence acquisitions in the next comparison. Repeat without runtime instrumentation, track oldest work including prepublication waits, and retain the earlier incomplete trial. Keep eight shared places experimental and preserve the current SQLite durability profile and Goal fence while qualifying the next candidate.
 
+### One versus two shared admission places
+
+Two independent caller processes drove 15 active pairs in one 1,000-Agent Goal. A separate low-load Goal shared the same local SQLite mailbox. Four alternating runs used one installed Core 2.4.2 wheel, rollback journaling, FULL synchronization and the same 100 parked requests. Hot offers ran at six per second for 25 seconds, then 14 per second for 15 seconds. The quiet Goal offered one per second. The caller-side prototype allowed either one or two hot mailbox calls in flight across both callers. Both settings allowed at most one hot publication at a time.
+
+| Run order | Shared places | Hot end-to-end p95 | Quiet end-to-end p95 | Hot drain after arrivals | Hot offers pending before commit at arrival stop |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1 | 22.0 s | 211 ms | 22.4 s | 115 of 127 outstanding |
+| 2 | 2 | 32.7 s | 1,018 ms | 33.2 s | 173 of 183 outstanding |
+| 3 | 2 | 13.5 s | 321 ms | 13.4 s | 102 of 114 outstanding |
+| 4 | 1 | 13.6 s | 199 ms | 14.7 s | 97 of 110 outstanding |
+
+Each run completed all 360 hot and 40 quiet exchanges without timeouts. The independent SQLite audit matched 416 unique terminal receipts including warmup, preserved all 100 parked requests, and passed integrity and foreign-key checks. Most unfinished hot offers had yet to commit when arrivals stopped. Two places gave similar hot latency in the reversed comparison and worse hot latency in the first. Quiet p95 rose in both comparisons. Keep shared admission experimental. Qualification still needs a production owner that reconciles in-flight operations after caller exit and a sustained workload that meets the quiet team's latency budget.
+
 ### Growth beyond a single runtime
 
 Use one SQLite mailbox per local runtime by default, with rollback journaling and FULL synchronization. Publication, result creation and terminal consumption each require a short atomic commit. The Goal lifetime fence protects admission from racing with a stop or rebind. Bound work per pass with indexed pages and retry transient contention with the original identity. Queue order and a return receipt establish what was visible or consumed. Work ownership and takeover continue to use the canonical Todo lease. When the owning mailbox is unavailable, pause its new admissions and recover it before confirming delivery.
