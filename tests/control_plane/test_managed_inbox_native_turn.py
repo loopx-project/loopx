@@ -142,13 +142,11 @@ def test_native_inbox_source_and_effect(cart_host, monkeypatch, addressed):
     )
     assert finished["status"] == "completed", finished.get("error")
     assert managed_session_inbox._answer(finished) == answer
-    for _ in range(2):
-        assert (
-            managed_session_inbox.handle_managed_inbox(
-                ManagedSessionTurn(controller), actor, before
-            )
-            is None
-        )
+    assert managed_session_inbox.handle_managed_inbox(ManagedSessionTurn(controller), actor, before) is None
+    replay = ingest_lark_event_inbox(project=project, config_path=config, events=[event], execute=True)
+    assert replay["duplicate_count"] == 1 and replay["accepted_count"] == 0
+    # The next wake obtains a fresh decision. A settled material page is obsolete.
+    assert native_command(controller, quota)["effective_action"] == "normal_run"
     calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
     starts = [call["params"] for call in calls if call["method"] == "turn/start"]
     assert len(starts) == 1 and starts[0]["sandboxPolicy"] == {
@@ -188,7 +186,6 @@ def test_native_inbox_source_and_effect(cart_host, monkeypatch, addressed):
             == result["receipt"]["effect_ref"]
         )
         assert not replies
-    assert native_command(controller, quota)["effective_action"] == "normal_run"
 
 
 def test_original_native_plan_observes_manager_inbox(cart_host):
