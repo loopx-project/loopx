@@ -6,7 +6,7 @@ import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
-import {hasPassingVerificationForCandidate, matchesQuestionYardstick,
+import {hasCurrentPassingVerification, matchesQuestionYardstick,
   selectOrdinaryWorkYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
@@ -1390,9 +1390,9 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
   const question = jsonObject(work?.stride_meta_goal);
   const selected = selectOrdinaryWorkYardstick(work?.sources, {goalId: decision.goal_id, agentId, todoId}, question);
   if (!selected) return;
-  const {comparisonCandidateRef, ...projection} = selected;
-  const redundantCue = question && hasPassingVerificationForCandidate(question, comparisonCandidateRef);
-  return {...projection, cueIndex: redundantCue ? -1 : projection.cueIndex, hasQuestion: !!question};
+  const {sourceIndex, measurementIndex, cueIndex} = selected;
+  const passingProof = question && hasCurrentPassingVerification(question);
+  return {sourceIndex, measurementIndex, cueIndex: passingProof ? -1 : cueIndex, hasQuestion: !!question};
 }
 
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {

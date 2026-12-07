@@ -1863,7 +1863,8 @@ def test_task_view_resolves_authoring_and_explore_before_hiding_effects(_shared_
     pytest.param(True, False, False, id="different-question"),
     pytest.param(True, True, False, id="matching-question"),
     pytest.param(False, False, False, id="textual-question"),
-    pytest.param(True, True, True, id="same-candidate-already-passed"),
+    pytest.param(True, True, "same", id="same-candidate-already-passed"),
+    pytest.param(True, True, "alternate", id="alternate-candidate-already-passed"),
 ])
 def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_host_request, tmp_path, measured, matched, passing):
     from copy import deepcopy
@@ -1891,10 +1892,14 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_
     candidate = "sha256:" + "a" * 64
     if passing:
         meta_goal["measurement_basis"]["verification"] = {"evaluation_ref": "independent-verifier", "threshold": 100}
+        verified_candidate = candidate if passing == "same" else "sha256:" + "b" * 64
         work["stride_meta_goal"]["current_passing_verification"] = {
-            "evidence_ref": "history:passing", "verification_result": {"candidate_ref": candidate, "value": 95},
+            "evidence_ref": "history:passing",
+            "verification_result": {"candidate_ref": verified_candidate, "value": 95},
         }
-        work["stride_meta_goal"]["latest_verification"]["verification_result"]["value"] = 114
+        work["stride_meta_goal"]["latest_verification"]["verification_result"] = {
+            "candidate_ref": "sha256:" + "c" * 64, "value": 114,
+        }
     cue = {
         "todo_id": todo_id, "acceptance_ref": "question:different" if measured and not matched else "question:current",
         "source_finding_id": "finding:current", "authoritative": profile, "proxy_order_reversed": True,

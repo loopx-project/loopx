@@ -132,19 +132,26 @@ export function passesMetaGoalVerification(result: MetaGoalVerification, basis: 
     ? result.value >= basis.verification.threshold : result.value <= basis.verification.threshold;
 }
 
-/** The selected question's settled proof can make a comparison for the same candidate redundant. */
-export function hasPassingVerificationForCandidate(entry: JsonObject, candidate: unknown): boolean {
-  if (typeof candidate !== "string" || !ENVELOPED_SHA256_PATTERN.test(candidate)) return false;
+/** A current passing proof can answer the selected question before another comparison. */
+export function hasCurrentPassingVerification(entry: JsonObject): boolean {
   const goal = jsonObject(entry.meta_goal);
-  if (goal?.resolution !== undefined || !jsonObject(goal?.measurement_basis)) return false;
+  const measurementBasis = jsonObject(goal?.measurement_basis);
+  if (goal?.resolution !== undefined || !measurementBasis || entry.evidence_unavailable === true) return false;
   const latest = jsonObject(entry.latest_verification);
-  const row = jsonObject(latest?.verification_result)?.candidate_ref === candidate
-    ? latest : jsonObject(entry.current_passing_verification);
-  const result = jsonObject(row?.verification_result);
-  if (typeof row?.evidence_ref !== "string" || !row.evidence_ref || result?.candidate_ref !== candidate
-      || typeof result.value !== "number" || !Number.isFinite(result.value)) return false;
+  const alternate = jsonObject(entry.current_passing_verification);
+  const latestCandidate = jsonObject(latest?.verification_result)?.candidate_ref;
   try {
-    return passesMetaGoalVerification(result as MetaGoalVerification, normalizeMetaGoalMeasurementBasis(goal?.measurement_basis));
+    const basis = normalizeMetaGoalMeasurementBasis(measurementBasis);
+    for (const [index, receipt] of [latest, alternate].entries()) {
+      const result = jsonObject(receipt?.verification_result);
+      const candidate = result?.candidate_ref;
+      if (typeof receipt?.evidence_ref !== "string" || !receipt.evidence_ref
+          || typeof candidate !== "string" || !ENVELOPED_SHA256_PATTERN.test(candidate)) continue;
+      // An older result for the same candidate cannot override its latest check.
+      if (index === 1 && candidate === latestCandidate) continue;
+      if (passesMetaGoalVerification(result as MetaGoalVerification, basis)) return true;
+    }
+    return false;
   } catch (error) {
     if (!(error instanceof EffectRuntimeRequestError)) throw error;
     return false;
