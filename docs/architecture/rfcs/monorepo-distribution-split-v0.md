@@ -900,10 +900,12 @@ diaries in this RFC.
    Effect and OAR currently require Node.js 24.21.0 or newer. The Split Release
    Candidate workflow builds from an existing Python prerelease tag and uploads
    a verified artifact to GitHub Actions. The public Release Artifacts workflow
-   builds the monolithic Python distribution. The split verifier requires one
-   wheel and one sdist per distribution. Publishing a bundled runtime as
-   multiple platform wheels requires updated artifact validation and platform
-   evidence before M3.
+   builds the monolithic Python distribution. A split candidate requires one
+   sdist per distribution and one metadata-only meta wheel. Each pinned
+   companion can include multiple wheels with distinct tags. The isolated
+   install checks a compatible wheel per distribution against the release
+   checksums. A bundled runtime still requires installation evidence on each
+   supported platform before M3.
    [Runtime policy](../../../loopx/control_plane/runtime/node_version.ts),
    [candidate workflow](../../../.github/workflows/split-release-candidate.yml),
    [public release workflow](../../../.github/workflows/release-artifacts.yml),
