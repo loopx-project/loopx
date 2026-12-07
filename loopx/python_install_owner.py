@@ -7,48 +7,63 @@ string literal rather than a command; POSIX keeps shell quoting.
 
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 from dataclasses import dataclass
 from collections.abc import Callable
-from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution
+from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution, distributions
 from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 from typing import Any
 
 
-def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
-    """Select the distribution delivering the runtime for this installation.
+@dataclass(frozen=True)
+class PythonRuntimeDistribution:
+    distribution: Distribution
+    matched_meta_requirements: frozenset[str] = frozenset()
 
-    Callers still verify that its RECORD owns their actual imported file.
-    Missing metadata, redirected records and content checks keep their original
-    failure behavior.
-    """
+
+def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
+    """Select the runtime distribution whose RECORD callers can verify."""
+    return resolve_loopx_distribution(lookup).distribution
+
+
+def resolve_loopx_distribution(lookup: Callable[[str], Distribution]) -> PythonRuntimeDistribution:
+    """Resolve the runtime owner and any matching dependency-only Meta requirements."""
     try:
         installed = lookup("loopx")
     except PackageNotFoundError:
-        return lookup("loopx-core")
+        return PythonRuntimeDistribution(lookup("loopx-core"))
 
     # The split release's loopx wheel contains only metadata and pins its Core
     # owner. A full loopx wheel or an editable source install owns its own code.
     try:
-        requires = getattr(installed, "requires", None) or ()
-        if not any(requirement.replace(" ", "") == f"loopx-core=={installed.version}" for requirement in requires):
-            return installed
-        info = Path(f"loopx-{installed.version}.dist-info")
+        declared = getattr(installed, "requires", None)
+        if not declared:
+            return PythonRuntimeDistribution(installed)
+        version = installed.version
+        requirements = frozenset(requirement.replace(" ", "") for requirement in declared)
+        if f"loopx-core=={version}" not in requirements:
+            return PythonRuntimeDistribution(installed)
+        info = Path(f"loopx-{version}.dist-info")
         records = distribution_recorded_files(installed)
         if not records or any(
-            not Path(path).is_relative_to(info) or ".." in Path(path).parts or Path(path) == info / "entry_points.txt"
-            for path, _ in records
+            not path.is_relative_to(info) or ".." in path.parts or path in (info, info / "entry_points.txt")
+            for path in (Path(name) for name, _ in records)
         ):
-            return installed
+            return PythonRuntimeDistribution(installed)
         core = lookup("loopx-core")
-        return core if core.name == "loopx-core" and core.version == installed.version else installed
+        if core.name == "loopx-core" and core.version == version:
+            return PythonRuntimeDistribution(core, requirements)
     except (PackageNotFoundError, OSError, ValueError):
         # Missing dependencies or unreadable metadata cannot establish ownership.
-        return installed
+        pass
+    return PythonRuntimeDistribution(installed)
 
 
 def distribution_record_path(item: PackagePath) -> Path:
@@ -283,6 +298,84 @@ def builtin_capability_installed(
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
+
+_CORE_DEPENDENCY_CONSTRAINT = re.compile(
+    r"^\s*loopx[-_.]+core\s*(?:\[[^\]]+\]\s*)?\(?\s*(?:==|!=|<=?|>=?|~=|@)",
+    re.IGNORECASE,
+)
+
+
+def core_upgrade_requires_matched_release() -> bool:
+    """Preserve installed Core constraints that can apply to this environment."""
+    try:
+        for installed in distributions():
+            metadata = installed.metadata
+            if metadata is None or any(
+                not isinstance(value, str) or not value.strip()
+                for value in (metadata.get("Metadata-Version"), metadata.get("Name"), metadata.get("Version"))
+            ):
+                return True
+            if any(
+                _CORE_DEPENDENCY_CONSTRAINT.match(requirement) and _core_constraint_applies(requirement, installed)
+                for requirement in installed.requires or ()
+            ):
+                return True
+            if not _recorded_metadata_matches(installed):
+                return True
+        return False
+    except (OSError, ValueError, csv.Error):
+        # Unreadable peer metadata may contain a constraint on Core.
+        return True
+
+
+def _recorded_metadata_matches(installed: Distribution) -> bool:
+    # A truncated METADATA can still contain every required header. Check
+    # available wheel RECORD evidence before trusting an absent dependency.
+    record = installed.read_text("RECORD")
+    if record is None:
+        return True
+    for row in csv.reader(record.splitlines()):
+        if not row:
+            continue
+        # RECORD can use either separator on Windows.
+        name = row[0].replace("\\", "/")
+        if not name.endswith(".dist-info/METADATA"):
+            continue
+        _, checksum, size = row
+        if checksum or size:
+            content = installed.locate_file(name).read_bytes()
+            if size and len(content) != int(size):
+                return False
+            if checksum:
+                algorithm, expected = checksum.split("=", 1)
+                digest = hashlib.new(algorithm, content)
+                if not digest.digest_size:
+                    return False
+                if base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii") != expected:
+                    return False
+    return True
+
+
+def _core_constraint_applies(requirement: str, installed: Distribution) -> bool:
+    if ";" not in requirement:
+        return True
+    try:
+        from packaging.requirements import Requirement
+
+        marker = Requirement(requirement).marker
+        if marker is None:
+            return True
+        provided_extras = installed.metadata.get_all("Provides-Extra")
+        if not provided_extras:
+            # Legacy metadata can reference an extra without declaring it.
+            return marker.evaluate(context="requirement")
+        # Installed metadata records possible extras, not the selected ones.
+        return any(marker.evaluate(environment={"extra": extra}) for extra in ("", *provided_extras))
+    except (KeyError, ModuleNotFoundError, ValueError):
+        # An unreadable condition cannot justify a standalone Core upgrade.
+        return True
+
+
 @dataclass(frozen=True)
 class PythonInstallOwner:
     manager: str
@@ -354,10 +447,10 @@ def python_distribution_upgrade_command(
     python_executable: str,
     doctor_command: str,
     distribution_name: str = "loopx",
+    standalone_core_qualified: bool = False,
 ) -> str | None:
-    if distribution_name == "loopx-core":
-        # Core may share its version with installed peers that pin it exactly.
-        # An unqualified package upgrade can break that composition.
+    if distribution_name == "loopx-core" and not standalone_core_qualified:
+        # Doctor qualifies its installed Core and checks for companion constraints.
         return None
     if owner.manager == "pipx":
         package_command = f"pipx upgrade {shlex.quote(owner.environment or distribution_name)}"
