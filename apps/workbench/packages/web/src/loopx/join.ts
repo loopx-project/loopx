@@ -1,5 +1,5 @@
 /**
- * Opening a new loochat conversation on a Goal that already exists (the daemon's own
+ * Opening a new LoopX conversation on a Goal that already exists (the daemon's own
  * `/api/loopx/launch/join`). The conversation lands in the Goal's earlier workspace; a Goal with
  * no earlier conversation here names none, and the daemon's answer says what it needs instead.
  */

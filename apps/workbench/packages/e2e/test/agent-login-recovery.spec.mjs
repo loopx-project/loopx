@@ -15,9 +15,9 @@ for (const adapter of ['agy', 'claude']) for (const mobile of [false, true]) for
     const label = adapter === 'agy' ? 'Antigravity' : 'Claude Code';
     const credentials = adapter === 'agy' ? join(config, 'antigravity-oauth-token') : join(home, '.credentials.json');
     const fixture = name => fileURLToPath(new URL(`../../daemon/test/fixtures/${name}`, import.meta.url));
-    const daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id, adapter, label,
+    const daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id, adapter, label,
       command: adapter === 'agy' ? ['fake-agy'] : [process.execPath, fixture('fake-acp.mjs')],
-      env: { HOME: home, LOOCHAT_AGY_HOME: config, FAKE_AGY_LOGIN_REQUIRED: '1', CLAUDE_CONFIG_DIR: home, FAKE_LOGIN_FILE: credentials, LOOCHAT_CLAUDE_BIN: fixture('fake-claude-auth.mjs') } }] }) });
+      env: { HOME: home, LOOPX_WORKBENCH_AGY_HOME: config, FAKE_AGY_LOGIN_REQUIRED: '1', CLAUDE_CONFIG_DIR: home, FAKE_LOGIN_FILE: credentials, LOOPX_WORKBENCH_CLAUDE_BIN: fixture('fake-claude-auth.mjs') } }] }) });
     let browser;
     try {
       browser = await launchBrowser();
@@ -32,9 +32,9 @@ for (const adapter of ['agy', 'claude']) for (const mobile of [false, true]) for
       assert.equal(await page.locator('.banner').count(), 0, 'signed out is not a raw command error');
       assert.equal(starts.length, 0, 'reading a catalog never starts OAuth');
       const shot = async name => {
-        if (!process.env.LOOCHAT_E2E_SHOTS_DIR) return;
-        mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-        await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `recovery-${adapter}-${mobile ? 'phone' : 'desktop'}-${colorScheme}-${name}.png`), animations: 'disabled' });
+        if (!process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) return;
+        mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+        await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `recovery-${adapter}-${mobile ? 'phone' : 'desktop'}-${colorScheme}-${name}.png`), animations: 'disabled' });
       };
       await shot('signed-out');
       await recovery.getByRole('button', { name: '去登录', exact: true }).click();

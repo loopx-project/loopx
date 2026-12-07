@@ -207,12 +207,11 @@ test("legacy and v1 Todo identities preserve the same lane step", () => {
   const legacy = {effect_id: "goal-shared:agent-a:todo_higher_priority:turn-1",
     goal_id: "goal-shared", agent_id: "agent-a", todo_id: "todo_higher_priority",
     turn_instance_id: "turn-1"};
-  const first = resolveLaneRecommendation({...laneContext, settlement_identity: legacy,
-    write: {text: "Continue the selected Todo."}});
+  const write = {text: "Continue the selected Todo.", expected_basis: resolveLaneRecommendation(laneContext).basis};
+  const first = resolveLaneRecommendation({...laneContext, settlement_identity: legacy, write});
   const second = resolveLaneRecommendation({...laneContext,
     settlement_identity: {...legacy, schema_version: "quota_settlement_identity_v1",
-      binding_kind: "todo", binding_id: legacy.todo_id},
-    write: {text: "Continue the selected Todo."}});
+      binding_kind: "todo", binding_id: legacy.todo_id}, write});
   assert.equal(first.admitted, true);
   assert.deepEqual(second, first);
 });
@@ -293,6 +292,25 @@ test("matching settlement steps retain exact alignment; ordinary steps need no T
   const ordinary = resolveLaneRecommendation({...context, write: {text: "Inspect A's artifact."}});
   assert.equal(ordinary.admitted, true);
   assert.equal((ordinary.resolution as Record<string, unknown>).settlement_alignment, "not_applicable");
+});
+
+test("a managed step uses the admitted read basis and cannot override it with a fresher explicit basis", () => {
+  const context = {...laneContext, selected_todo: baseRequest.settlement_candidate,
+    task_facts: baseRequest.settlement_candidate, settlement_identity: baseRequest.settlement_identity};
+  const original = resolveLaneRecommendation(context);
+  const write = {text: "Test the first step.", admitted_basis: original.basis};
+  assert.equal(resolveLaneRecommendation({...context, write}).admitted, true);
+  const mutated = {...context, task_facts: {...context.task_facts, updated_at: "2026-01-02"}};
+  const current = resolveLaneRecommendation(mutated);
+  assert.notEqual(current.basis, original.basis);
+  for (const expected_basis of [undefined, current.basis]) {
+    const denied = resolveLaneRecommendation({...mutated, write: {...write, expected_basis}});
+    assert.equal(denied.error_code, "next_action_basis_conflict");
+  }
+  assert.equal(resolveLaneRecommendation({...context, write: {text: write.text}}).error_code,
+    "next_action_basis_conflict");
+  assert.equal(resolveLaneRecommendation({...context,
+    write: {text: write.text, expected_basis: original.basis}}).admitted, true);
 });
 
 test("lane write revalidates the original Goal, actor and effect identity", () => {

@@ -40,5 +40,10 @@ export function projectReportReviews(input: JsonObject): JsonObject {
       updated_at: todo.updated_at ?? null, completed_at: todo.completed_at ?? null,
       superseded_by: todo.superseded_by ?? null}];
   });
-  return {items: items.sort((a, b) => String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")))};
+  const rawQuery = input.query ?? "";
+  if (typeof rawQuery !== "string" || [...rawQuery].length > 200) throw new Error("Report search must be at most 200 characters");
+  const query = rawQuery.trim().normalize("NFKC").toLowerCase();
+  const matched = query ? items.filter(row => [row.title, row.created_by, row.bound_agent].some(value =>
+    typeof value === "string" && value.normalize("NFKC").toLowerCase().includes(query))) : items;
+  return {items: matched.sort((a, b) => String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")))};
 }

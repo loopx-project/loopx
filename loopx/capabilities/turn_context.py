@@ -41,13 +41,6 @@ def attach_turn_context(
     runtime_root: Path | None = None,
     context_strategy_config: Mapping[str, Any] | None = None,
 ) -> None:
-    resolved_runtime_root = (
-        runtime_root
-        if runtime_root is not None
-        else resolve_status_projection_cache_runtime_root(
-            registry_path=registry_path, runtime_root_override=None,
-        )
-    )
     resolved_strategy = (
         dict(context_strategy_config)
         if isinstance(context_strategy_config, Mapping)
@@ -71,18 +64,26 @@ def attach_turn_context(
         decision=decision,
         turn_instance_id=turn_instance_id,
     )
-    context_strategy = context_strategy_turn_registration(
-        payload,
-        runtime_root=resolved_runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        strategy_config=resolved_strategy,
-    )
     registrations: list[TurnContextHookRegistration] = [memory]
     if anti_entropy.readback_slots:
         registrations.append(anti_entropy)
-    if context_strategy.readback_slots:
-        registrations.append(context_strategy)
+    if resolved_strategy.get("mode") == "auto":
+        resolved_runtime_root = (
+            runtime_root
+            if runtime_root is not None
+            else resolve_status_projection_cache_runtime_root(
+                registry_path=registry_path, runtime_root_override=None,
+            )
+        )
+        context_strategy = context_strategy_turn_registration(
+            payload,
+            runtime_root=resolved_runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            strategy_config=resolved_strategy,
+        )
+        if context_strategy.readback_slots:
+            registrations.append(context_strategy)
     dispatch_turn_context_hooks(payload, tuple(registrations))
 
 
@@ -96,13 +97,6 @@ def configured_post_settlement(
     project: Path | None = None,
     context_strategy_config: Mapping[str, Any] | None = None,
 ) -> PostSettlement | None:
-    resolved_runtime_root = (
-        runtime_root
-        if runtime_root is not None
-        else resolve_status_projection_cache_runtime_root(
-            registry_path=registry_path, runtime_root_override=None,
-        )
-    )
     resolved_strategy = (
         dict(context_strategy_config)
         if isinstance(context_strategy_config, Mapping)
@@ -121,14 +115,22 @@ def configured_post_settlement(
     )
     if memory_reg is not None:
         registrations.append(memory_reg)
-    strategy_reg = context_strategy_settlement_registration(
-        payload,
-        runtime_root=resolved_runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        project=project,
-        strategy_config=resolved_strategy,
-    )
-    if strategy_reg is not None:
-        registrations.append(strategy_reg)
+    if resolved_strategy.get("mode") == "auto":
+        resolved_runtime_root = (
+            runtime_root
+            if runtime_root is not None
+            else resolve_status_projection_cache_runtime_root(
+                registry_path=registry_path, runtime_root_override=None,
+            )
+        )
+        strategy_reg = context_strategy_settlement_registration(
+            payload,
+            runtime_root=resolved_runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            project=project,
+            strategy_config=resolved_strategy,
+        )
+        if strategy_reg is not None:
+            registrations.append(strategy_reg)
     return registered_post_settlement(tuple(registrations))

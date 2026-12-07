@@ -122,6 +122,34 @@ def _bounded_dict_items(raw: object, *, limit: int) -> list[dict[str, object]]:
     return list(islice((item for item in raw if isinstance(item, dict)), limit))
 
 
+def _claimant_fair_bounded_dict_items(raw: object, *, limit: int) -> list[dict[str, object]]:
+    """Retain at least one ready deferred candidate per distinct claimant/unclaimed lane."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)) or limit <= 0:
+        return []
+    items = [item for item in raw if isinstance(item, dict)]
+    if len(items) <= limit:
+        return items
+    buckets: dict[str, list[int]] = {}
+    for index, item in enumerate(items):
+        raw_claim = item.get("claimed_by")
+        claim = raw_claim.strip() if isinstance(raw_claim, str) else ""
+        key = f"agent:{claim}" if claim else "__unclaimed__"
+        buckets.setdefault(key, []).append(index)
+    effective_limit = max(limit, len(buckets))
+    if len(items) <= effective_limit:
+        return items
+    per_bucket = max(1, effective_limit // len(buckets))
+    selected: set[int] = set()
+    for bucket in buckets.values():
+        for idx in bucket[:per_bucket]:
+            if len(selected) < effective_limit:
+                selected.add(idx)
+    for idx in range(len(items)):
+        if len(selected) < effective_limit:
+            selected.add(idx)
+    return [items[idx] for idx in range(len(items)) if idx in selected]
+
+
 def project_asset_todo_projection_metadata(
     *,
     role: str | None,
@@ -283,7 +311,9 @@ def build_project_asset_todo_summary(
     ]
     deferred_resume_candidates = [
         _project_asset_display_todo_item(compact_todo_item(item))
-        for item in _bounded_dict_items(todos.get("deferred_resume_candidates"), limit=deferred_item_limit)
+        for item in _claimant_fair_bounded_dict_items(
+            todos.get("deferred_resume_candidates"), limit=deferred_item_limit,
+        )
     ]
     if (deferred_count := todos.get("deferred_count")) is not None:
         summary["deferred_count"] = deferred_count

@@ -33,6 +33,7 @@ test('Claude gateway discovery reads account settings and capabilities without s
   assert.equal(models[1].label, 'Gateway Opus');
   assert.equal(gateway.state.requests.length, 2, 'all discovery pages are read');
   assert.ok(gateway.state.requests.every(r => r.authorization === 'Bearer gateway-test-token'));
+  assert.ok(gateway.state.requests.every(r => r.acceptEncoding === 'identity'), 'discovery asks every gateway for a plain body');
   assert.equal(await adapter.models(), models, 'reuse the discovered catalog until refreshed');
   gateway.state.models.push({ id: 'claude-gpt-6-sol', display_name: 'Gateway GPT 6' });
   assert.equal((await adapter.models(true)).length, 5, 'refresh discovers a new visible model');
@@ -57,7 +58,7 @@ test('Claude gateway discovery preserves the gateway catalog and order while hid
     { id: 'auto/balanced', display_name: 'Automatic routing' },
   ];
   const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], {
-    ANTHROPIC_BASE_URL: gateway.url, CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', LOOCHAT_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', FERRY_HOME: ferryHome,
+    ANTHROPIC_BASE_URL: gateway.url, CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', LOOPX_WORKBENCH_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', FERRY_HOME: ferryHome,
   });
   assert.deepEqual((await adapter.models()).map(m => m.id), [
     'claude-gpt-6-1-sol', 'claude-gpt-6-astra', 'claude-gpt-5-6-luna',
@@ -83,6 +84,20 @@ test('Claude gateway failures stay visible and are retried instead of caching an
   gateway.state.status = 200;
   gateway.state.models = [{ id: 'claude-openrouter-4o' }];
   assert.equal((await adapter.models())[0].id, 'claude-openrouter-4o');
+});
+
+test('Claude gateway discovery asks for a plain body, so a forwarding gateway that cannot decode compression still answers the catalog', async t => {
+  const gateway = await modelGateway();
+  t.after(() => gateway.close());
+  gateway.state.failCompressed = true;
+  gateway.state.models = [{ id: 'claude-gpt-6-1-sol', display_name: 'Gateway GPT 6.1 Sol' }, { id: 'claude-gpt-5-6-sol', display_name: 'Gateway GPT 5.6 Sol' }];
+  const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], {
+    ANTHROPIC_BASE_URL: gateway.url, ANTHROPIC_AUTH_TOKEN: 'gateway-test-token', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
+  });
+  const models = await adapter.models();
+  assert.deepEqual(models.map(m => m.id), ['claude-gpt-6-1-sol', 'claude-gpt-5-6-sol']);
+  assert.equal(gateway.state.requests.length, 1, 'the first request already succeeds');
+  assert.equal(gateway.state.requests[0].acceptEncoding, 'identity');
 });
 
 test('local Ferry models carry upstream loads without inventing queue sizes, and refresh drops failed reads', async t => {
@@ -118,7 +133,7 @@ test('local Ferry models carry upstream loads without inventing queue sizes, and
   ];
   const env = {
     CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_BASE_URL: gateway.url, ANTHROPIC_MODEL: 'claude-gpt-6-1-sol',
-    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', LOOCHAT_TRAEX_BIN: cli, FAKE_TRAEX_MODELS_FILE: file,
+    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', LOOPX_WORKBENCH_TRAEX_BIN: cli, FAKE_TRAEX_MODELS_FILE: file,
     FAKE_TRAEX_MODELS_FAIL: '0', FERRY_HOME: configDir,
   };
   const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], env);
@@ -185,7 +200,7 @@ test('remote Ferry catalogs never receive the local TRAE account status', async 
   }), { headers: { 'content-type': 'application/json' } }));
   const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], {
     ANTHROPIC_BASE_URL: 'https://gateway.test', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
-    LOOCHAT_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', FERRY_HOME: ferryHome,
+    LOOPX_WORKBENCH_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', FERRY_HOME: ferryHome,
   });
   const [model] = await adapter.models();
   assert.equal(model.loadPercent, undefined);
@@ -201,7 +216,7 @@ test('without Ferry installed, native and unrelated gateway model discovery keep
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const env = {
     HOME: home, CLAUDE_CONFIG_DIR: home, FERRY_HOME: join(home, 'not-installed'),
-    LOOCHAT_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '0',
+    LOOPX_WORKBENCH_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '0',
   };
   const fake = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
   const native = new ClaudeAcpAdapter([process.execPath, fake], env);

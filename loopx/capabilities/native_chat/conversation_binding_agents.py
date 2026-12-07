@@ -42,7 +42,7 @@ def reconcile_steward_executors_flow(
         not defaults
         or defaults.get("status") != "ready"
         or defaults.get("source") != "machine_configuration"
-        or defaults.get("selection_policy") not in {"preferred", "pinned"}
+        or defaults.get("selection_policy") not in {"preferred", "pinned", "flexible"}
         or defaults.get("executor_endpoint") not in {"antigravity", "codex"}
     ):
         return

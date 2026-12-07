@@ -86,6 +86,8 @@ def run_codex_operation_host(
     resolved_bin = shutil.which(codex_bin)
     if not resolved_bin:
         raise ValueError("Codex executable is unavailable")
+    # --codex-operation-tools selects the app-server transport. Its session
+    # and approved operations retain that identity across ordinary engine changes.
     with Path(resolved_bin).open("rb") as stream:
         binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     profile = {

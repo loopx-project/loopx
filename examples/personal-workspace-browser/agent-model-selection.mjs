@@ -10,7 +10,8 @@ export const agentModelSelectionScenario = {
     const requests = [];
     const settingsRequests = [];
     let failSave = false;
-    let discoveryCount = 0;
+    const catalogRequests = [];
+    const project = {project_ref: "a8c302bde619", title: "Catalog workspace", grant: "workspace_read"};
     const managerBinding = {
       schema_version: "manager_channel_binding_v0", executor_endpoint: "codex",
       executor_endpoint_source: "explicit_config", executor_endpoint_default_reason: "",
@@ -23,7 +24,7 @@ export const agentModelSelectionScenario = {
       apiOptions: { managerChannelBinding: managerBinding },
       collectCoverage,
       beforeGoto: async (_api, page) => {
-        await page.route("**/api/chat/agent-model-options", route => { discoveryCount += 1; return route.fulfill({ json: {
+        await page.route("**/api/chat/agent-model-options", route => { catalogRequests.push(route.request().postDataJSON()); return route.fulfill({ json: {
           ok: true, schema_version: "loopx_chat_agent_model_options_v1", agent_id: "codex", supported: true,
           model: { id: "engine", label: "Model", selected: "safe", options: [
             { value: "safe", label: "Safe", reasoning_efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
@@ -96,7 +97,7 @@ export const agentModelSelectionScenario = {
       assert.equal(await page.locator(".personal-chat-model-menu").count(), 0, "The steward has one machine-owned model entry");
       await page.setViewportSize({width: 390, height: 844});
       await assertReadableHeader();
-      assert.equal(discoveryCount, 0, "The steward binding does not start optional catalog discovery");
+      assert.equal(catalogRequests.length, 0, "The steward binding does not start optional catalog discovery");
       await managerControl.click();
       const settings = page.getByRole("region", {name: "设置", exact: true});
       await settings.getByRole("heading", {name: "管家", exact: true}).waitFor();
@@ -152,7 +153,7 @@ export const agentModelSelectionScenario = {
           "The model menu opens above the complete input, retaining the editable draft and Send");
       };
       await menu.locator(".personal-model-current").filter({hasText: "runtime-default"}).waitFor();
-      assert.equal(discoveryCount, 0, "Opening an ordinary conversation does not start optional native catalog discovery");
+      assert.equal(catalogRequests.length, 0, "Opening an ordinary conversation does not start optional native catalog discovery");
       await openSettings();
       await modelControl.filter({hasText: "runtime-default"}).waitFor();
       assert.equal(requests.at(-1).agent_model_id, undefined, "catalog order never becomes an implicit model choice");
@@ -260,6 +261,21 @@ export const agentModelSelectionScenario = {
       await page.reload({waitUntil: "networkidle"});
       await menu.locator("summary small").filter({hasText: "low"}).waitFor();
       assert.equal(createdCount, before, "Reopening retains the same Session and its saved subsequent choice");
+      assert.ok(catalogRequests.length && catalogRequests.every(request =>
+        request.goal_id === requests.find(body => body.goal_id)?.goal_id && !request.project_ref));
+      await page.route("**/api/chat/projects", route => route.fulfill({json: {ok: true, projects: [project]}}));
+      await page.setViewportSize({width: 1512, height: 982});
+      await page.reload({waitUntil: "networkidle"});
+      await page.locator(".personal-manager-link").click();
+      await page.getByRole("navigation", {name: "管家视图"}).getByRole("button", {name: /^(Chat|对话)$/}).click();
+      await page.getByRole("combobox", {name: "范围", exact: true}).click();
+      await page.getByRole("option", {name: project.title, exact: true}).click();
+      await page.getByRole("combobox", {name: "选择聊天 Runtime"}).click();
+      await page.getByRole("option", {name: "Codex", exact: true}).click();
+      await openSettings();
+      await modelControl.waitFor();
+      assert.equal(catalogRequests.at(-1).project_ref, project.project_ref);
+      assert.equal(catalogRequests.at(-1).goal_id, undefined);
       return { coverageEntries: context.coverageEntries, note: "Current-Session model/depth changes, failure retry and refresh preserve identity and draft through the compiled UI and synthetic HTTP store; native protocol adoption is qualified separately." };
     } finally {
       await context.close();

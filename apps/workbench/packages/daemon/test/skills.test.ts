@@ -90,7 +90,7 @@ before(async () => {
   const adapters = new Map<string, AgentAdapter>();
   adapters.set('claude', new ClaudeAcpAdapter([process.execPath, join(here, 'fixtures', 'fake-acp.mjs')], { ...env, CLAUDE_CONFIG_DIR: claudeHome }));
   adapters.set('pi', new PiRpcAdapter([process.execPath, join(here, 'fixtures', 'fake-pi.mjs')], { ...env, PI_CODING_AGENT_DIR: piHome }));
-  adapters.set('agy', new AgyAdapter([process.execPath, join(here, 'fixtures', 'fake-agy.mjs')], { ...env, LOOCHAT_AGY_HOME: agyHome }));
+  adapters.set('agy', new AgyAdapter([process.execPath, join(here, 'fixtures', 'fake-agy.mjs')], { ...env, LOOPX_WORKBENCH_AGY_HOME: agyHome }));
   adapters.set('codex', new CodexAppServerAdapter([process.execPath, join(here, 'fixtures', 'fake-codex.mjs')], { ...env, CODEX_HOME: codexHome }));
   const store = new Store(dataDir);
   manager = new ThreadManager(store, adapters, new Workdirs([workdir]), new AttachmentStore(dataDir));

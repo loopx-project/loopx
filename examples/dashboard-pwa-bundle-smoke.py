@@ -20,16 +20,25 @@ def assert_pwa_contract(
     index: Path,
     asset_root: Path,
     manifest_href: str,
+    favicon_href: str,
 ) -> None:
     assert index.is_file(), f"{label}: missing {index}"
     index_text = index.read_text(encoding="utf-8")
     assert f'<link rel="manifest" href="{manifest_href}" />' in index_text, (
         f"{label}: index does not reference {manifest_href}"
     )
+    assert f'href="{favicon_href}"' in index_text, (
+        f"{label}: index does not reference {favicon_href}"
+    )
 
+    favicon_path = asset_root / "favicon.svg"
     manifest_path = asset_root / "manifest.webmanifest"
     icon_192 = asset_root / "pwa" / "icon-192.png"
     icon_512 = asset_root / "pwa" / "icon-512.png"
+    assert favicon_path.is_file(), f"{label}: missing {favicon_path}"
+    assert "<svg" in favicon_path.read_text(encoding="utf-8"), (
+        f"{label}: {favicon_path} is not valid SVG"
+    )
     assert manifest_path.is_file(), f"{label}: missing {manifest_path}"
     assert icon_192.is_file(), f"{label}: missing {icon_192}"
     assert icon_512.is_file(), f"{label}: missing {icon_512}"
@@ -44,12 +53,15 @@ def assert_pwa_contract(
     ], manifest
 
 
-def assert_pwa_bundle(label: str, bundle: Path, manifest_href: str) -> None:
+def assert_pwa_bundle(
+    label: str, bundle: Path, manifest_href: str, favicon_href: str
+) -> None:
     assert_pwa_contract(
         label,
         index=bundle / "index.html",
         asset_root=bundle,
         manifest_href=manifest_href,
+        favicon_href=favicon_href,
     )
 
 
@@ -83,10 +95,28 @@ def main() -> int:
         index=ROOT_SOURCE / "index.html",
         asset_root=ROOT_SOURCE / "public",
         manifest_href="manifest.webmanifest",
+        favicon_href="favicon.svg",
+    )
+    assert_pwa_contract(
+        "chat dashboard source",
+        index=ROOT_SOURCE / "chat" / "index.html",
+        asset_root=ROOT_SOURCE / "public",
+        manifest_href="/chat/manifest.webmanifest",
+        favicon_href="/chat/favicon.svg",
     )
     if ROOT_BUNDLE.is_dir():
-        assert_pwa_bundle("root dashboard bundle", ROOT_BUNDLE, "manifest.webmanifest")
-    assert_pwa_bundle("chat dashboard", CHAT_BUNDLE, "/chat/manifest.webmanifest")
+        assert_pwa_bundle(
+            "root dashboard bundle",
+            ROOT_BUNDLE,
+            "manifest.webmanifest",
+            "favicon.svg",
+        )
+    assert_pwa_bundle(
+        "chat dashboard",
+        CHAT_BUNDLE,
+        "/chat/manifest.webmanifest",
+        "/chat/favicon.svg",
+    )
     assert_bounded_chat_assets()
     print("dashboard-pwa-bundle-smoke ok")
     return 0

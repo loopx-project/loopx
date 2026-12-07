@@ -44,8 +44,13 @@ the same registry, Goal, Agent and Turn through host-approved access; do not
 enable optional capabilities, replace authority or spend before guard success.
 A method such as `capabilities.pr_review.configuration` can be called to
 normalize stored configuration during generic collection; its name is not
-evidence that PR review ran. Failures after dispatch retain the existing
-ambiguous-response fence and require receipt recovery before replay.
+evidence that PR review ran. When this method or `explore.configuration.plan`
+loses a response, repeat the configuration calculation with current inputs.
+The calculation returns a value in memory and has no durable receipt.
+On POSIX, a read-only diagnostic can use the supported process-local
+`LOOPX_EFFECT_RUNTIME_TRANSPORT=stdio` transport if the shared runtime
+times out. Check any enclosing command for its own effects. For operations
+that may have written state, recover the original receipt before replay.
 
 In v0.1, quota means **compute quota only**.
 
@@ -1747,13 +1752,19 @@ The basis binds the complete registered roster, source Goal identity/lifecycle/
 routing and narrative facts, the selected task's semantic facts, and the actor's
 latest bound step. It is a source-facts fence, **not a canonical Goal intent
 revision**. Ordinary peer Todo edits and peer step receipts do not change this
-actor's basis. Same-actor concurrent writers using one basis cannot both commit;
-`next_action_basis_conflict` returns the current basis and selected task for
-reread and rejudgment. The writer rechecks the source under existing locks before
-appending the receipt. This does not CAS or lock the canonical Todo transaction;
-a concurrent provider commit may leave an obsolete historical step, which the
-next read discards. Without the optional flag, it captures a fresh invocation
-basis; it cannot detect a model's older planning read outside that invocation.
+actor's basis. Same-actor concurrent writers using one basis cannot both commit.
+A Todo-bound managed Turn retains the basis in its work admission receipt, even
+when this is the first step on the lane. `refresh-state --turn-instance-id`
+checks that basis against current facts. A conflict returns
+`next_action_basis_conflict`; settle the original Turn without a step update and
+start the next step from a fresh guard. The complete captured lane remains
+available for inspection. Historical receipts without an admission basis can
+use a fresh explicit `--next-action-basis`. Outside a Turn, omitting the flag
+checks the facts read during the command invocation.
+
+The writer rechecks the source under existing locks before appending the
+receipt. The canonical Todo transaction commits separately. If it commits
+concurrently, the next read discards any obsolete historical step.
 
 **Default behavior change:** `refresh-state --next-action` now requires a
 registered `--agent-id` and an eligible selected advancement Todo, for both
