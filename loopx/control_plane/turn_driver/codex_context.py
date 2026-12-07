@@ -955,7 +955,7 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
             from .native_heartbeat_wake import verified_wake_receipt, wake_output_anchor
 
             if not selected_only and (receipt := verified_wake_receipt(state, page)):
-                if anchor := wake_output_anchor(event):
+                if anchor := wake_output_anchor(event, state):
                     result.append({**receipt, "output_anchor": anchor})
             continue
         # These observations originate only below, after byte/source checks.
