@@ -415,13 +415,21 @@ export class HistoryStore {
   }
   /** Page boundaries: voice-only conversations have no task turns, so each committed utterance is one too. */
   private starts(thread: string, end: number, after: number, order: 'ASC' | 'DESC'): { seq: number; turn_id: string | null }[] {
-    return this.db.prepare(`SELECT e.seq, e.turn_id FROM events e
-      WHERE e.thread_id=? AND e.seq<? AND e.seq>? AND e.type IN ('turn.started', 'voice.message', 'voice.closed') AND ${visibleVoice('e')} AND (
-        (e.type='turn.started' AND ${notSilentTurn('e')}) OR e.type='voice.closed' OR e.type='voice.message' AND COALESCE((
-          SELECT b.type FROM events b WHERE b.thread_id=e.thread_id AND b.seq<e.seq
-          AND b.type IN ('turn.started', 'turn.done', 'turn.error') ORDER BY b.seq DESC LIMIT 1
-        ), '')<>'turn.started')
-      ORDER BY e.seq ${order} LIMIT 9`).all(thread, end, after) as { seq: number; turn_id: string | null }[];
+    // Merge the first nine from each existing partial index. Combining their event types
+    // in one scan makes SQLite visit unrelated payloads between conversation boundaries.
+    return this.db.prepare(`WITH starts AS (
+      SELECT e.seq, e.turn_id FROM events e
+        WHERE e.thread_id=? AND e.seq<? AND e.seq>? AND e.type IN ('turn.started', 'voice.message') AND ${visibleVoice('e')} AND (
+          (e.type='turn.started' AND ${notSilentTurn('e')}) OR e.type='voice.message' AND COALESCE((
+            SELECT b.type FROM events b WHERE b.thread_id=e.thread_id AND b.seq<e.seq
+            AND b.type IN ('turn.started', 'turn.done', 'turn.error') ORDER BY b.seq DESC LIMIT 1
+          ), '')<>'turn.started')
+        ORDER BY e.seq ${order} LIMIT 9
+    ), closed AS (
+      SELECT seq, turn_id FROM events WHERE thread_id=?1 AND seq<?2 AND seq>?3 AND type='voice.closed'
+        ORDER BY seq ${order} LIMIT 9
+    ) SELECT seq, turn_id FROM starts UNION ALL SELECT seq, turn_id FROM closed
+      ORDER BY seq ${order} LIMIT 9`).all(thread, end, after) as { seq: number; turn_id: string | null }[];
   }
 
   private usageBefore(thread: string, before: number, snapshotSeq: number): Promise<Row | undefined> {

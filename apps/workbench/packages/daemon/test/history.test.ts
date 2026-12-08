@@ -78,11 +78,16 @@ test('history checks the requested thread’s indexed terminal events once per p
     assert.deepEqual(page.turnIds, ['shared']);
     assert.equal(historyQueries.length, 2);
     for (const query of historyQueries) {
-      const args: [string, number, ...number[]] = query.includes('SELECT e.seq')
+      const isPageBoundary = query.includes('SELECT e.seq');
+      const args: [string, number, ...number[]] = isPageBoundary
         ? ['thread', page.snapshotSeq + 1, 0] : ['thread', page.snapshotSeq];
       const plan = prepare('EXPLAIN QUERY PLAN ' + query).all(...args).map(row => String(row.detail));
       assert.ok(plan.some(line => /SEARCH done USING INDEX idx_events_turn_lifecycle/.test(line)), plan.join('\n'));
       assert.ok(plan.some(line => line.startsWith('LIST SUBQUERY')), plan.join('\n'));
+      if (isPageBoundary) {
+        assert.ok(plan.some(line => line.includes('SEARCH e USING INDEX idx_events_conversation_starts')), plan.join('\n'));
+        assert.ok(plan.some(line => line.includes('SEARCH events USING INDEX events_voice_closed')), plan.join('\n'));
+      }
     }
   } finally { f.close(); }
 });
