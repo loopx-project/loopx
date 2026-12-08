@@ -8,10 +8,14 @@ import { GoalsPage } from '../src/components/GoalsPage.js';
 import {
   buildGoalsDirectory,
   countGoalsByFilter,
+  countNeedsYouGoals,
   duplicateGoalDisambiguators,
   filterGoalsDirectory,
+  goalReaderHash,
+  resolveGoalDirectoryDestination,
   type GoalsDirectoryItem,
 } from '../src/loopx/goals-page.js';
+import { legacyGoalRoute } from '../src/loopx/goal-navigation.js';
 import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -113,6 +117,42 @@ test('buildGoalsDirectory sorts needs_you -> live -> active -> paused and comput
   assert.deepEqual(filterGoalsDirectory(items, 'paused', '').map((i) => i.goal.goalId), ['g-paused']);
   assert.deepEqual(filterGoalsDirectory(items, 'all', 'chaos-verifier').map((i) => i.goal.goalId), ['g-needs']);
   assert.deepEqual(filterGoalsDirectory(items, 'all', 'g-live').map((i) => i.goal.goalId), ['g-live']);
+  assert.deepEqual(filterGoalsDirectory(items, 'all', 'workspace/demo').map((i) => i.goal.goalId), ['g-needs'], 'search indexes bound workspace path');
+  assert.equal(countNeedsYouGoals(goals, attention), counts.needs_you, 'sidebar needs-you count matches GoalsPage filter count');
+});
+
+test('needs-you parity, reload-safe reader hashes, and directory click destinations stay typed and consistent', () => {
+  const gateOnly = sampleGoal({ goalId: 'g-gate-no-att', title: 'Gate without attention row', status: 'active_state_user_gate' });
+  const stoppedWithStaleAtt = sampleGoal({ goalId: 'g-stopped-status', title: 'Stopped by status', status: 'stopped', activationState: 'active' });
+  const staleAttention = sampleAttention({ goalId: 'g-stopped-status', waitingOn: 'user', userTodos: { open: 1, done: 0, total: 1 } });
+
+  const items = buildGoalsDirectory([gateOnly, stoppedWithStaleAtt], [staleAttention], []);
+  const counts = countGoalsByFilter(items);
+  assert.equal(counts.needs_you, 1);
+  assert.equal(counts.paused, 1);
+  assert.equal(countNeedsYouGoals([gateOnly, stoppedWithStaleAtt], [staleAttention]), 1);
+
+  const hash = goalReaderHash('goal/alpha 1', 'overview');
+  assert.equal(hash, '#/goals/goal%2Falpha%201/overview');
+  assert.deepEqual(legacyGoalRoute(hash), { goalId: 'goal/alpha 1', section: 'overview' });
+
+  const thread = sampleThread('t-1', 'g-1');
+  assert.deepEqual(
+    resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: ['worker-a'] }, thread, true),
+    { kind: 'reader', section: 'conversations' },
+  );
+  assert.deepEqual(
+    resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: [] }, thread, true),
+    { kind: 'thread', thread },
+  );
+  assert.deepEqual(
+    resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: [] }, null, true),
+    { kind: 'reader', section: 'overview' },
+  );
+  assert.deepEqual(
+    resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: ['worker-a'] }, null, false),
+    { kind: 'fallback' },
+  );
 });
 
 test('duplicateGoalDisambiguators only annotates colliding titles without exposing UUIDs on unique rows', () => {
@@ -149,6 +189,11 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
       registeredAgents: ['edge-auditor'],
     }),
     sampleGoal({
+      goalId: '55b801cf-1a23-419b-904d-5e1a8b63c299',
+      title: 'Local thread without employees',
+      registeredAgents: [],
+    }),
+    sampleGoal({
       goalId: '77c901af-8e23-419b-904d-5e1a8b63c204',
       title: 'Cold archive lifecycle study',
       status: 'stopped',
@@ -171,7 +216,7 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
     renderer = TestRenderer.create(createElement(GoalsPage, {
       goals,
       attention,
-      threads: [sampleThread('t-pay', goals[0]!.goalId)],
+      threads: [sampleThread('t-pay', goals[0]!.goalId), sampleThread('t-local-only', goals[2]!.goalId)],
       pending: false,
       failure: null,
       onRetry() { retries += 1; },
@@ -190,8 +235,11 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
     return '';
   };
   const visibleText = collectText(renderer.toJSON());
-  assert.doesNotMatch(visibleText, /a7c4e912-3b08|3e9b71c4-8a12|77c901af-8e23/);
-  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 3);
+  assert.doesNotMatch(visibleText, /a7c4e912-3b08|3e9b71c4-8a12|77c901af-8e23|55b801cf-1a23/);
+  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 4);
+  // Quick Main-chat button renders ONLY when a Goal has both a bound thread AND managed employees.
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': `goals-row-main-${goals[0]!.goalId}` }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': `goals-row-main-${goals[2]!.goalId}` }).length, 0);
 
   // Clicking the row opens the Goal; clicking the sibling main-chat button opens the bound thread.
   await act(async () => {
@@ -209,15 +257,16 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
   });
   assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 1);
 
-  // Search box filters and empty state offers clear-filters recovery.
+  // Search box filters and empty state offers clear-filters recovery without explanatory prose walls.
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'goals-search-input' }).props.onChange({ target: { value: 'nonexistent' } });
   });
-  assert.ok(renderer.root.findByProps({ 'data-testid': 'goals-empty' }));
+  const emptyBox = renderer.root.findByProps({ 'data-testid': 'goals-empty' });
+  assert.equal(emptyBox.findAllByType('p').length, 0);
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'goals-clear-filters' }).props.onClick();
   });
-  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 3);
+  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 4);
 
   // Error state shows explicit alert + retry without claiming empty.
   await act(async () => {

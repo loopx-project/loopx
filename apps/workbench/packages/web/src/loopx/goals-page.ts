@@ -1,5 +1,5 @@
 import type { Thread } from '../api';
-import { goalConversation } from './goal-navigation';
+import { goalConversation, type GoalSection } from './goal-navigation';
 import { goalStatusInfo, goalTodoProgress, selectGoalSummary, type GoalStatusBadge, type GoalTodoProgress } from './goal-summary';
 import { needsYouGoalIds, sortGoalTree, type LoopxAttention, type LoopxGoal } from './status';
 
@@ -26,6 +26,71 @@ export interface GoalsFilterCounts {
   active: number;
   managed: number;
   paused: number;
+}
+
+/** Reload-safe hash address for a Goal opened inside the dedicated Goals reader. */
+export function goalReaderHash(goalId: string, section: GoalSection = 'conversations'): string {
+  return `#/goals/${encodeURIComponent(goalId)}/${section}`;
+}
+
+/** Shared typed paused predicate so sidebar badges and GoalsPage buckets never diverge. */
+export function isGoalPaused(goal: Pick<LoopxGoal, 'activationState'> & { status?: string | null }): boolean {
+  return goal.activationState === 'stopped' || goal.status === 'stopped';
+}
+
+/** Shared typed attention predicate combining attention rows and Goal status tone. */
+export function isGoalNeedsYou(
+  goal: LoopxGoal,
+  attention: LoopxAttention | null,
+  needsIds?: ReadonlySet<string>,
+  status: GoalStatusBadge | null = goalStatusInfo({ goal, attention }),
+): boolean {
+  if (isGoalPaused(goal)) return false;
+  const inAttention = needsIds
+    ? needsIds.has(goal.goalId)
+    : Boolean(attention && (attention.userTodos.open > 0 || attention.waitingOn === 'user' || attention.waitingOn === 'owner'));
+  return inAttention || status?.tone === 'attention';
+}
+
+/** Count non-paused Goals waiting on the owner, shared between Sidebar entry and GoalsPage. */
+export function countNeedsYouGoals(goals: readonly LoopxGoal[], attention: readonly LoopxAttention[]): number {
+  const attentionById = new Map(attention.map((item) => [item.goalId, item]));
+  const needsIds = needsYouGoalIds([...attention]);
+  let count = 0;
+  for (const goal of goals) {
+    if (isGoalNeedsYou(goal, attentionById.get(goal.goalId) ?? null, needsIds)) count += 1;
+  }
+  return count;
+}
+
+/** Fallback count when only slim sidebar Goal rows and precomputed needsYou IDs are available. */
+export function countSidebarNeedsYou(
+  goals: readonly (Pick<LoopxGoal, 'goalId' | 'activationState'> & { status?: string | null })[],
+  needsYouIds: ReadonlySet<string>,
+): number {
+  let count = 0;
+  for (const goal of goals) {
+    if (!isGoalPaused(goal) && needsYouIds.has(goal.goalId)) count += 1;
+  }
+  return count;
+}
+
+/** Preferred click destination for a Goal row from either the Goals page or sidebar search. */
+export function resolveGoalDirectoryDestination(
+  goal: Pick<LoopxGoal, 'goalId' | 'registeredAgents'>,
+  boundThread: Thread | null,
+  localCoreAvailable: boolean,
+): { kind: 'reader'; section: 'conversations' | 'overview' } | { kind: 'thread'; thread: Thread } | { kind: 'fallback' } {
+  if ((goal.registeredAgents?.length ?? 0) > 0 && localCoreAvailable) {
+    return { kind: 'reader', section: 'conversations' };
+  }
+  if (boundThread) {
+    return { kind: 'thread', thread: boundThread };
+  }
+  if (localCoreAvailable) {
+    return { kind: 'reader', section: 'overview' };
+  }
+  return { kind: 'fallback' };
 }
 
 function newestTimestamp(values: ReadonlyArray<string | null | undefined>): string | null {
@@ -70,8 +135,8 @@ export function buildGoalsDirectory(
     const progress = goalTodoProgress(null, att);
     const title = goal.title.trim() || goal.goalId;
     const summary = selectGoalSummary(title, [att?.topTodo?.text, att?.nextAction, goal.objective]);
-    const isPaused = goal.activationState === 'stopped' || goal.status === 'stopped';
-    const needsYou = !isPaused && (needsIds.has(goal.goalId) || status?.tone === 'attention');
+    const isPaused = isGoalPaused(goal);
+    const needsYou = isGoalNeedsYou(goal, att, needsIds, status);
     const registeredAgents = goal.registeredAgents ?? [];
     const updatedAt = newestTimestamp([att?.lastActivityAt, boundThread?.updatedAt, goal.updatedAt]);
 
@@ -139,6 +204,7 @@ export function filterGoalsDirectory(
       item.goal.goalId,
       item.summary ?? '',
       item.goal.objective ?? '',
+      item.boundThread?.cwd ?? '',
       ...item.registeredAgents,
     ]
       .join(' ')

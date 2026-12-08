@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 const EMPTY_SET: Set<string> = new Set();
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
 import type { LoopxGoal } from '../loopx/status';
+import { countSidebarNeedsYou } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
@@ -80,11 +81,13 @@ interface Props {
   coreDirectory?: {
     active?: boolean;
     selectedGoalId?: string | null;
-    goals: readonly Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents'>[];
+    goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents'> & { status?: string | null })[];
+    needsCount?: number;
     pending: boolean;
     failure: string | null;
     retry: () => void;
     openPage?: () => void;
+    leave?: () => void;
     open: (goalId: string) => void;
   };
   onOpenSteward?: () => void;
@@ -286,6 +289,9 @@ export function Sidebar({
   const selectTab = (next: SidebarTabKind) => {
     chooseKindFilter(next);
     if (stewardActive) onLeaveSteward?.();
+    else if (next === 'ordinary' && (coreDirectory?.active || coreDirectory?.selectedGoalId)) {
+      coreDirectory.leave?.();
+    }
   };
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingRevealRef = useRef<string | null>(null);
@@ -878,7 +884,7 @@ export function Sidebar({
   const showGoalsEntry = Boolean(directory && !query && effectiveKind === 'main');
   const goalsEntryTotal = directory?.goals.length ?? 0;
   const goalsEntryNeeds = directory
-    ? directory.goals.filter(goal => goal.activationState !== 'stopped' && needsYouGoals.has(goal.goalId)).length
+    ? (directory.needsCount ?? countSidebarNeedsYou(directory.goals, needsYouGoals))
     : 0;
   const goalsEntryActive = Boolean(directory?.active || directory?.selectedGoalId);
   const searchedCoreGoals = query && directory
@@ -1234,6 +1240,50 @@ export function Sidebar({
                 </button>
               )}
             </div>
+            {showGoalsEntry && directory && (
+              <div className="loop-goals-nav-wrap">
+                <button
+                  type="button"
+                  className={`loop-goals-nav${goalsEntryActive ? ' active' : ''}`}
+                  data-testid="sidebar-goals-entry"
+                  aria-current={goalsEntryActive ? 'page' : undefined}
+                  aria-label={
+                    directory.pending && goalsEntryTotal === 0
+                      ? t('loopx.goalsPage.entryAriaLoading')
+                      : directory.failure && goalsEntryTotal === 0
+                        ? t('loopx.goalsPage.entryAriaFailed')
+                        : t('loopx.goalsPage.entryAria', goalsEntryTotal, goalsEntryNeeds)
+                  }
+                  onClick={() => (directory.openPage ? directory.openPage() : directory.goals[0] && directory.open(directory.goals[0].goalId))}
+                >
+                  <span className="loop-goals-nav-ico" aria-hidden="true">
+                    <LooMark size={14} />
+                  </span>
+                  <span className="loop-goals-nav-label">{t('loopx.goalsPage.title')}</span>
+                  <span className="loop-goals-nav-trail">
+                    {goalsEntryNeeds > 0 && (
+                      <span
+                        className="loop-goals-nav-needs"
+                        title={t('loopx.goalsPage.needsYouBadge', goalsEntryNeeds)}
+                      >
+                        <span className="loop-goals-nav-dot" aria-hidden="true" />
+                        <span>{goalsEntryNeeds}</span>
+                      </span>
+                    )}
+                    {directory.pending && goalsEntryTotal === 0 ? (
+                      <span className="loop-goals-nav-count" aria-hidden="true">…</span>
+                    ) : directory.failure && goalsEntryTotal === 0 ? (
+                      <span className="loop-goals-nav-err" title={directory.failure} aria-hidden="true">!</span>
+                    ) : (
+                      <span className="loop-goals-nav-count">{goalsEntryTotal}</span>
+                    )}
+                    <span className="loop-goals-nav-chevron" aria-hidden="true">
+                      <IconChevron size={12} />
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
             {showWsChips && (
               <div className="sidebar-ws-block" data-no-list-swipe="true" role="group" aria-label={t('sidebar.workspaces')}>
                 <div className="sidebar-ws-strip" data-testid="sidebar-ws-strip">
@@ -1365,50 +1415,6 @@ export function Sidebar({
                 )}
               </div>
             )}
-          </div>
-        )}
-        {showGoalsEntry && directory && (
-          <div className="loop-goals-nav-wrap">
-            <button
-              type="button"
-              className={`loop-goals-nav${goalsEntryActive ? ' active' : ''}`}
-              data-testid="sidebar-goals-entry"
-              aria-current={goalsEntryActive ? 'page' : undefined}
-              aria-label={
-                directory.pending && goalsEntryTotal === 0
-                  ? t('loopx.goalsPage.entryAriaLoading')
-                  : directory.failure && goalsEntryTotal === 0
-                    ? t('loopx.goalsPage.entryAriaFailed')
-                    : t('loopx.goalsPage.entryAria', goalsEntryTotal, goalsEntryNeeds)
-              }
-              onClick={() => (directory.openPage ? directory.openPage() : directory.goals[0] && directory.open(directory.goals[0].goalId))}
-            >
-              <span className="loop-goals-nav-ico" aria-hidden="true">
-                <LooMark size={14} />
-              </span>
-              <span className="loop-goals-nav-label">{t('loopx.goalsPage.title')}</span>
-              <span className="loop-goals-nav-trail">
-                {goalsEntryNeeds > 0 && (
-                  <span
-                    className="loop-goals-nav-needs"
-                    title={t('loopx.goalsPage.needsYouBadge', goalsEntryNeeds)}
-                  >
-                    <span className="loop-goals-nav-dot" aria-hidden="true" />
-                    <span>{goalsEntryNeeds}</span>
-                  </span>
-                )}
-                {directory.pending && goalsEntryTotal === 0 ? (
-                  <span className="loop-goals-nav-count" aria-hidden="true">…</span>
-                ) : directory.failure && goalsEntryTotal === 0 ? (
-                  <span className="loop-goals-nav-err" title={directory.failure} aria-hidden="true">!</span>
-                ) : (
-                  <span className="loop-goals-nav-count">{goalsEntryTotal}</span>
-                )}
-                <span className="loop-goals-nav-chevron" aria-hidden="true">
-                  <IconChevron size={12} />
-                </span>
-              </span>
-            </button>
           </div>
         )}
         {searchedCoreGoals.length > 0 && directory && (

@@ -707,6 +707,7 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     // Plan A: the loop tab exposes one compact Goals navigation row at top (no UUID card stack),
     // shows honest pending/error states without turning unknown into zero, and opens the dedicated Goals page.
     let pageOpens = 0;
+    let goalsLeaves = 0;
     const opened: string[] = [];
     const coreDirectory = {
       active: false,
@@ -718,6 +719,7 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       failure: null as string | null,
       retry() {},
       openPage() { pageOpens += 1; },
+      leave() { goalsLeaves += 1; },
       open(id: string) { opened.push(id); },
     };
     await act(async () => {
@@ -752,6 +754,10 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     });
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-goals-entry' }).props['aria-current'], 'page');
+    // Switching back to Chat while Goals is active invokes leave() so the main pane exits GoalsPage cleanly.
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
+    assert.equal(goalsLeaves, 1);
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick(); });
 
     // Local Loop threads remain visible directly below the single Goals entry row without duplicate Core boxes.
     const bound = { ...loopThread, loopxInfo: { ...loopThread.loopxInfo!, goalId: 'g-managed' } };

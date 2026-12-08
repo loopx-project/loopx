@@ -85,7 +85,7 @@ export function GoalsPage({
       {failure && items.length > 0 && (
         <div className="goals-page-alert" role="alert">
           <span>{failure}</span>
-          <button type="button" className="ghost" onClick={onRetry}>
+          <button type="button" className="ghost goals-action-btn" onClick={onRetry}>
             {t('common.retry')}
           </button>
         </div>
@@ -153,7 +153,7 @@ export function GoalsPage({
       ) : showHardFailure ? (
         <div className="goals-empty" role="alert" data-testid="goals-error">
           <p>{failure}</p>
-          <button type="button" className="ghost" onClick={onRetry}>
+          <button type="button" className="ghost goals-action-btn" onClick={onRetry}>
             {t('common.retry')}
           </button>
         </div>
@@ -163,11 +163,10 @@ export function GoalsPage({
             <IconTarget size={22} />
           </span>
           <h2>{hasFilters ? t('loopx.goalsPage.emptyFilteredTitle') : t('loopx.goalsPage.emptyTitle')}</h2>
-          <p>{hasFilters ? t('loopx.goalsPage.emptyFilteredBody') : t('loopx.goalsPage.emptyBody')}</p>
           {hasFilters ? (
             <button
               type="button"
-              className="goals-empty-btn"
+              className="ghost goals-action-btn"
               data-testid="goals-clear-filters"
               onClick={() => {
                 setFilter('all');
@@ -178,7 +177,7 @@ export function GoalsPage({
             </button>
           ) : (
             onNewGoal && (
-              <button type="button" className="goals-empty-btn is-primary" onClick={onNewGoal}>
+              <button type="button" className="primary goals-action-btn" onClick={onNewGoal}>
                 <IconPlus size={14} />
                 <span>{t('loopx.goalsPage.newGoal')}</span>
               </button>
@@ -192,6 +191,8 @@ export function GoalsPage({
             const live = Boolean(item.status?.live);
             const disambiguator = duplicateSuffixes.get(item.goal.goalId);
             const relTime = item.updatedAt ? timeAgo(item.updatedAt, now) : '';
+            // Only offer the quick Main-chat shortcut when row click opens the employee reader instead of the bound thread.
+            const showMainShortcut = Boolean(item.boundThread && item.registeredAgents.length > 0);
 
             return (
               <li
@@ -199,7 +200,10 @@ export function GoalsPage({
                 className={`goals-list-item${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}`}
                 data-goal-row={item.goal.goalId}
               >
-                <div className={`goals-row${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}`}>
+                <div
+                  className={`goals-row${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}`}
+                  data-tone={tone}
+                >
                   <button
                     type="button"
                     className="goals-row-trigger"
@@ -207,7 +211,7 @@ export function GoalsPage({
                     onClick={() => onOpenGoal(item)}
                   >
                     <span
-                      className={`goals-status-dot is-${tone}${live ? ' is-live' : ''}`}
+                      className={`goals-status-dot${live ? ' is-live' : ''}`}
                       aria-hidden="true"
                     />
                     <span className="goals-row-body">
@@ -222,45 +226,45 @@ export function GoalsPage({
                         )}
                       </span>
                       <span className="goals-row-meta">
-                        {item.status && (
-                          <span className={`goals-meta-status is-${tone}`}>{item.status.label}</span>
-                        )}
-                        {item.summary && (
-                          <>
-                            {item.status && <span className="goals-meta-sep" aria-hidden="true">·</span>}
-                            <span className="goals-meta-summary" title={item.summary}>
-                              {item.summary}
-                            </span>
-                          </>
-                        )}
-                        {item.progress && item.progress.total > 0 && (
-                          <>
-                            <span className="goals-meta-sep" aria-hidden="true">·</span>
-                            <span
-                              className="goals-meta-progress"
-                              aria-label={t('loopx.overview.todoProgress', item.progress.done, item.progress.total)}
-                            >
-                              <span className="goals-progress-track" aria-hidden="true">
-                                <span
-                                  className={`goals-progress-fill${item.progress.percent >= 100 ? ' is-done' : ''}${item.needsYou ? ' is-attention' : ''}`}
-                                  style={{ width: `${item.progress.percent}%` }}
-                                />
+                        <span className="goals-meta-lead">
+                          {item.status && (
+                            <span className="goals-meta-status">{item.status.label}</span>
+                          )}
+                          {item.summary && (
+                            <>
+                              {item.status && <span className="goals-meta-sep" aria-hidden="true">·</span>}
+                              <span className="goals-meta-summary" title={item.summary}>
+                                {item.summary}
                               </span>
-                              <span className="goals-progress-count">
-                                {item.progress.done}/{item.progress.total}
+                            </>
+                          )}
+                        </span>
+                        {(item.progress && item.progress.total > 0) || item.registeredAgents.length > 0 ? (
+                          <span className="goals-meta-stats">
+                            {item.progress && item.progress.total > 0 && (
+                              <span
+                                className="goals-meta-progress"
+                                aria-label={t('loopx.overview.todoProgress', item.progress.done, item.progress.total)}
+                              >
+                                <span className="loopx-card-progress-track" aria-hidden="true">
+                                  <span
+                                    className={`loopx-card-progress-fill${item.progress.percent >= 100 ? ' is-complete' : ''}${item.needsYou ? ' is-attention' : ''}`}
+                                    style={{ width: `${item.progress.percent}%` }}
+                                  />
+                                </span>
+                                <span>
+                                  {item.progress.done}/{item.progress.total}
+                                </span>
                               </span>
-                            </span>
-                          </>
-                        )}
-                        {item.registeredAgents.length > 0 && (
-                          <span className="goals-meta-chip" title={item.registeredAgents.join(', ')}>
-                            <IconAgents size={11} />
-                            <span>{t('loopx.goalsPage.employeesCount', item.registeredAgents.length)}</span>
+                            )}
+                            {item.registeredAgents.length > 0 && (
+                              <span className="goals-meta-chip" title={item.registeredAgents.join(', ')}>
+                                <IconAgents size={12} />
+                                <span>{t('loopx.goalsPage.employeesCount', item.registeredAgents.length)}</span>
+                              </span>
+                            )}
                           </span>
-                        )}
-                        {!item.boundThread && item.registeredAgents.length > 0 && (
-                          <span className="goals-meta-tag">{t('loopx.goalsPage.coreOnly')}</span>
-                        )}
+                        ) : null}
                       </span>
                     </span>
                     <span className="goals-row-trail">
@@ -274,10 +278,10 @@ export function GoalsPage({
                       </span>
                     </span>
                   </button>
-                  {item.boundThread && (
+                  {showMainShortcut && (
                     <button
                       type="button"
-                      className="goals-row-chat-btn"
+                      className="ghost goals-row-chat-btn"
                       data-testid={`goals-row-main-${item.goal.goalId}`}
                       onClick={() => onOpenMainChat(item)}
                     >
