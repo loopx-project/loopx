@@ -398,22 +398,35 @@ class StewardManagedMode:
                     or goal["workspace_path"] != str(self._workspace(session))):
                 raise ValueError("native steward identity unavailable")
             from .steward_monitor import StewardMonitor
+            from .steward_monitor_config import authorized_goals_for_steward_presets
             from ...control_plane.scheduler.monitor_todo import monitor_cadence_delta
-            monitor = StewardMonitor(self.controller).current(actor)
+            monitor_svc = StewardMonitor(self.controller)
+            todos = monitor_svc.todos(actor)
+            monitor = monitor_svc.current(actor, todos=todos)
+            authorized_goals = authorized_goals_for_steward_presets(
+                self.controller, session=session, actor_goal_id=actor["goal_id"]
+            )
+            presets_projection = self.bindings._core(
+                "collaboration.steward.monitor.presets.project",
+                {"actor": actor, "todos": todos, "authorized_goals": authorized_goals},
+            )
+            presets = presets_projection.get("presets", []) if isinstance(presets_projection, Mapping) else []
             native_goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
             active = bool(native_goal and native_goal.get("status") == "active" and not goal_is_stopped(native_goal))
             cadence = monitor_cadence_delta(monitor.get("cadence")) if monitor else None
+            any_preset_open = any(isinstance(row, Mapping) and row.get("status") == "open" for row in presets)
             from .steward_reports import StewardReports
             return {"available": True, "prepared": True,
                     **(self.bindings._core("collaboration.steward.managed_mode.executor", {
                         "binding": binding, "session": session})
                        if binding["executor_endpoint_id"] != "codex" or session.get("agent_id") != "codex" else {}),
-                    "scheduling_enabled": bool(active and monitor and monitor.get("status") == "open"),
+                    "scheduling_enabled": bool(active and ((monitor and monitor.get("status") == "open") or any_preset_open)),
                     "goal_active": active, "report": StewardReports(self.controller).health(binding_id),
                     "monitor": ({"todo_id": monitor["todo_id"], "status": monitor["status"],
                         "cadence_minutes": int(cadence.total_seconds() / 60) if cadence else None,
                         "next_due_at": monitor.get("next_due_at"), "last_checked_at": monitor.get("last_checked_at")}
                         if monitor else None),
+                    "presets": presets,
                     "goal_id": actor["goal_id"], "agent_id": actor["agent_id"], "session_id": actor["session_id"]}
         except (KeyError, StopIteration, OSError, ValueError):
             return {"available": False, "error_code": "managed_steward_identity_unavailable"}
