@@ -251,7 +251,7 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const label = typeof payload.label === 'string' ? payload.label : '';
 
       // The core announces each step at least twice (started, completed); consecutive repeats are one step.
-      const steps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label];
+      const steps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label].slice(-80);
       return { ...turn, steps, workSteps: mergeManagerWorkStep(turn.workSteps, payload.step) };
     }
     case 'answer.delta': {

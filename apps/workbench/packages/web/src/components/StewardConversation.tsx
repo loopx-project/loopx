@@ -258,7 +258,7 @@ export function StewardConversation({
   useEffect(() => {
     measureComposerClearance();
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [messages?.length, turn?.steps.length, turn?.answer, composerUnavailable, streamCardCount]);
+  }, [messages?.length, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
     const observer = new ResizeObserver(() => {
@@ -668,10 +668,15 @@ export function StewardConversation({
                 />
               </div>)}
       {turn ? <>
-        {turn.steps.length ? <ul className="steward-steps" aria-label={t('loopx.stewardSteps')}>
-          {turn.steps.map((step, index) => <li key={index}>{step}</li>)}
-        </ul> : null}
-        {turn.workSteps?.length ? <StewardWorkSteps key={turn.turnId} steps={turn.workSteps} live={turn.state === 'streaming' || turn.state === 'stopping'} /> : null}
+        {turn.steps.length || turn.workSteps?.length ? (
+          <StewardWorkSteps
+            key={turn.turnId}
+            statusSteps={turn.steps}
+            steps={turn.workSteps ?? []}
+            live={turn.state === 'streaming' || turn.state === 'stopping'}
+            stopping={turn.state === 'stopping'}
+          />
+        ) : null}
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>
           <EntityMarkdown
             text={turn.answer}
