@@ -1119,3 +1119,147 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.equal(items.length, 2);
   assert.match(textOf(items[0]), /Final persisted output/);
 });
+
+test('OriginalConversations resets canceled controlBusy on session switch so the next available session stays operable', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  Object.assign(globalThis, { React });
+
+  const sessions = [
+    {
+      session_id: 'sess-one',
+      goal_id: 'goal-switch',
+      managed_agent_id: 'writer',
+      goal_instance_id: null,
+      channel_id: 'agent.writer',
+      session_mode: 'managed_runtime',
+      updated_at: '2026-12-08T01:00:00Z',
+      transcript_revision: 'rev-s1',
+      status: 'idle',
+    },
+    {
+      session_id: 'sess-two',
+      goal_id: 'goal-switch',
+      managed_agent_id: 'writer',
+      goal_instance_id: null,
+      channel_id: 'agent.writer',
+      session_mode: 'managed_runtime',
+      updated_at: '2026-12-08T02:00:00Z',
+      transcript_revision: 'rev-s2',
+      status: 'idle',
+    },
+  ];
+  let abortedFirstAdvance = false;
+  let secondContinuePosts = 0;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.includes('/api/chat/sessions?goal_id=goal-switch')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'goal-switch',
+        managed_agent_id: 'writer',
+        goal_instance_id: null,
+        sessions,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/api/chat/sessions/sess-one/native-turn') && method === 'POST') {
+      return await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal) {
+          signal.addEventListener('abort', () => {
+            abortedFirstAdvance = true;
+            reject(new DOMException('aborted', 'AbortError'));
+          });
+        }
+      });
+    }
+    if (url.includes('/api/chat/sessions/sess-two/native-turn') && method === 'POST') {
+      secondContinuePosts += 1;
+      return new Response(JSON.stringify({
+        ok: true,
+        continue_goal: true,
+        reply_routes: [],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/native-turn?')) {
+      const sid = url.includes('sess-two') ? 'sess-two' : 'sess-one';
+      return new Response(JSON.stringify({
+        ok: true,
+        session_id: sid,
+        available: true,
+        continue_goal: false,
+        reply_routes: [],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/api/chat/sessions/sess-one')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessions[0],
+        messages: [{ role: 'agent', text: 'First session reply', message_id: 'm1', turn_id: 't1', created_at: '2026-12-08T01:00:00Z' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/api/chat/sessions/sess-two')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessions[1],
+        messages: [{ role: 'agent', text: 'Second session reply', message_id: 'm2', turn_id: 't2', created_at: '2026-12-08T02:00:00Z' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, tasks: [], observation: null }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const ui = create(React.createElement(OriginalConversations, {
+    goalId: 'goal-switch',
+    agents: ['writer'],
+    token: 'tok',
+    directReader: true,
+  }));
+  ctx.after(async () => {
+    await act(async () => { ui.unmount(); });
+    globalThis.fetch = originalFetch;
+  });
+
+  // 1. Directory shows both sessions; select sess-one.
+  await act(async () => { await flush(); await flush(); });
+  const listButtons = ui.root.findAllByProps({ className: 'goal-files-row' });
+  assert.equal(listButtons.length, 2);
+  await act(async () => { listButtons[0]!.props.onClick(); await flush(); await flush(); });
+
+  // 2. Trigger delayed advance on sess-one -> controls become busy while in-flight.
+  await act(async () => {
+    ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
+    await flush();
+  });
+  assert.equal(ui.root.findByProps({ 'data-managed-advance': 'true' }).props.disabled, true);
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, true);
+
+  // 3. Click Back and switch to sess-two while sess-one's advance is still pending.
+  const backButton = ui.root.findByProps({ className: 'original-selection' }).findByType('button');
+  await act(async () => { backButton.props.onClick(); await flush(); await flush(); });
+  assert.equal(abortedFirstAdvance, true, 'switching back must abort in-flight sess-one request');
+
+  const secondRow = ui.root.findAllByProps({ className: 'goal-files-row' })[1]!;
+  await act(async () => { secondRow.props.onClick(); await flush(); await flush(); });
+
+  // 4. sess-two loads available=true with advance and auto-continue immediately enabled & operable.
+  const secondAdvance = ui.root.findByProps({ 'data-managed-advance': 'true' });
+  const secondContinue = ui.root.findByProps({ 'data-managed-continue': 'true' });
+  assert.equal(secondAdvance.props.disabled, false, 'sess-two advance must not inherit canceled sess-one controlBusy');
+  assert.equal(secondContinue.props.disabled, false, 'sess-two auto-continue must not inherit canceled sess-one controlBusy');
+
+  // Trigger auto-continue on sess-two and verify it succeeds cleanly.
+  await act(async () => { secondContinue.props.onClick(); await flush(); });
+  assert.equal(secondContinuePosts, 1);
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+});
