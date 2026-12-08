@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { UserQuestion } from './adapters/types.js';
+import { mergeQuestionCompanions } from './adapters/questions.js';
 import { coreJson } from './adapters/loopx/core.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
@@ -1129,7 +1130,7 @@ export class StewardInboxService {
         inputKind: pending.request.kind ?? 'question',
         title: pending.request.title,
         ...(pending.request.plan ? { plan: pending.request.plan } : {}),
-        questions: pending.request.questions,
+        questions: mergeQuestionCompanions(pending.request.questions, true),
       });
     }
 

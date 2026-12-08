@@ -5,6 +5,7 @@ import { createElement } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { Popover } from '../src/components/Popover.js';
 import { GoalLifecycle } from '../src/components/GoalLifecycle.js';
+import { GoalDetailPanel } from '../src/components/GoalDetailPanel.js';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
 import { StewardOverview } from '../src/components/StewardOverview.js';
 import type { Thread } from '../src/api.js';
@@ -251,7 +252,7 @@ test('GoalLifecycle applies reversible stop in one click and keeps confirmation 
   }
 });
 
-test('opening a Goal files link expands LoopxGoalGroup and reads files once even after a prior manual collapse', async () => {
+test('opening a Goal files link opens the Goal detail sidebar and reads files once even after a prior manual close', async () => {
   const saved = globalThis.fetch;
   let fileRequests = 0;
   const g = goal('g');
@@ -286,24 +287,43 @@ test('opening a Goal files link expands LoopxGoalGroup and reads files once even
   let focusSeq = 0;
   let remembered: { threadId: string; expanded: boolean; focusSeq: number } | null = { threadId: 't1', expanded: false, focusSeq: 0 };
   let focus: { threadId: string | null; goalId: string | null; section?: GoalSection | null; seq: number } | null = null;
-  const renderGroup = async () => {
-    const initiallyExpanded = resolveGoalDetailsExpanded({
+  const renderPair = async () => {
+    const detailOpen = resolveGoalDetailsExpanded({
       threadId: 't1',
       goalId: 'g',
       remembered,
       focus,
     });
-    const el = createElement(LoopxGoalGroup, {
-      token: undefined,
-      thread,
-      goal: g,
-      onChanged() {},
-      initiallyExpanded,
-      section: focus?.section ?? null,
-      onExpandedChange(threadId, expanded) {
-        remembered = { threadId, expanded, focusSeq };
-      },
-    });
+    const el = createElement(
+      React.Fragment,
+      null,
+      createElement(LoopxGoalGroup, {
+        token: undefined,
+        thread,
+        goal: g,
+        onChanged() {},
+        detailOpen,
+        onOpenDetail() {
+          remembered = { threadId: 't1', expanded: !detailOpen, focusSeq };
+        },
+      }),
+      detailOpen
+        ? createElement(GoalDetailPanel, {
+            token: undefined,
+            goalId: 'g',
+            title: g.title,
+            goal: g,
+            threads: [thread],
+            docked: true,
+            section: focus?.section ?? null,
+            onClose() {
+              remembered = { threadId: 't1', expanded: false, focusSeq };
+            },
+            onBrowseFiles() {},
+            onChanged() {},
+          })
+        : null,
+    );
     if (!renderer) {
       await act(async () => { renderer = create(el); await tick(); });
     } else {
@@ -313,14 +333,16 @@ test('opening a Goal files link expands LoopxGoalGroup and reads files once even
 
   try {
     // 1. Starts collapsed with remembered false: zero GoalDetails, zero file requests.
-    await renderGroup();
+    await renderPair();
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
     assert.equal(fileRequests, 0);
 
-    // 2. User opens and manually collapses -> remembered false stays intact.
-    await act(async () => { renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick(); await tick(); });
+    // 2. User opens sidebar and manually closes -> remembered false stays intact.
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' }).props.onClick(); await tick(); });
+    await renderPair();
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 1);
-    await act(async () => { renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick(); await tick(); });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-sidebar-close' }).props.onClick(); await tick(); });
+    await renderPair();
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
     assert.equal(remembered?.expanded, false);
     const beforeFiles = fileRequests;
@@ -329,14 +351,14 @@ test('opening a Goal files link expands LoopxGoalGroup and reads files once even
     const req = goalOverviewRequest('#/steward?goal=g&section=files')!;
     const dest = goalDestination(req.goalId, [thread]);
     focus = { threadId: dest.threadId, goalId: req.goalId, section: req.section, seq: ++focusSeq };
-    await renderGroup();
+    await renderPair();
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 1);
     assert.equal(renderer!.root.findByType(GoalDetails).props.section, 'files');
     assert.equal(fileRequests, beforeFiles + 1);
 
-    // 4. Subsequent manual collapse works again and remembers collapse for current focusSeq.
-    await act(async () => { renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick(); await tick(); });
-    await renderGroup();
+    // 4. Subsequent manual close works again and remembers collapse for current focusSeq.
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-sidebar-close' }).props.onClick(); await tick(); });
+    await renderPair();
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
     assert.deepEqual(remembered, { threadId: 't1', expanded: false, focusSeq: 1 });
   } finally {
@@ -345,7 +367,7 @@ test('opening a Goal files link expands LoopxGoalGroup and reads files once even
   }
 });
 
-test('switching from thread A files link to thread B and manually expanding B keeps files collapsed until clicked', async () => {
+test('switching from thread A files link to thread B and manually opening B sidebar keeps files collapsed until clicked', async () => {
   const saved = globalThis.fetch;
   const goalResultsGoals: string[] = [];
   const makeBinding = (goalId: string) => ({ goalId, goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null, workspace: '/workspace', permission: 'read_only' });
@@ -398,21 +420,40 @@ test('switching from thread A files link to thread B and manually expanding B ke
   const renderFor = async (threadId: 'tA' | 'tB') => {
     const thread = threadsById[threadId]!;
     const goalId = thread.loopxInfo!.goalId;
-    const initiallyExpanded = resolveGoalDetailsExpanded({ threadId, goalId, remembered, focus });
+    const detailOpen = resolveGoalDetailsExpanded({ threadId, goalId, remembered, focus });
     const section = resolveGoalDetailsSection({ threadId, goalId, focus });
-    const el = createElement(LoopxGoalGroup, {
-      key: threadId,
-      token: undefined,
-      thread,
-      goal: goalsById[goalId],
-      threads,
-      onChanged() {},
-      initiallyExpanded,
-      section,
-      onExpandedChange(id, expanded) {
-        remembered = { threadId: id, expanded, focusSeq };
-      },
-    });
+    const el = createElement(
+      React.Fragment,
+      null,
+      createElement(LoopxGoalGroup, {
+        key: threadId,
+        token: undefined,
+        thread,
+        goal: goalsById[goalId],
+        onChanged() {},
+        detailOpen,
+        onOpenDetail() {
+          remembered = { threadId, expanded: !detailOpen, focusSeq };
+        },
+      }),
+      detailOpen
+        ? createElement(GoalDetailPanel, {
+            key: `panel-${threadId}`,
+            token: undefined,
+            goalId,
+            title: goalsById[goalId]!.title,
+            goal: goalsById[goalId],
+            threads,
+            docked: true,
+            section,
+            onClose() {
+              remembered = { threadId, expanded: false, focusSeq };
+            },
+            onBrowseFiles() {},
+            onChanged() {},
+          })
+        : null,
+    );
     if (!renderer) {
       await act(async () => { renderer = create(el); await tick(); });
     } else {
@@ -429,13 +470,14 @@ test('switching from thread A files link to thread B and manually expanding B ke
     assert.equal(renderer!.root.findByType(GoalDetails).props.section, 'files');
     assert.deepEqual(goalResultsGoals, ['gA']);
 
-    // 2. Switch sidebar to Thread B while focus still points to Thread A -> B stays collapsed.
+    // 2. Switch sidebar to Thread B while focus still points to Thread A -> B sidebar stays closed.
     await renderFor('tB');
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
     assert.deepEqual(goalResultsGoals, ['gA']);
 
-    // 3. Manually expand Thread B -> files section stays collapsed with zero goal-results fetch for gB.
-    await act(async () => { renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick(); await tick(); });
+    // 3. Manually open Thread B sidebar -> files section stays collapsed with zero goal-results fetch for gB.
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' }).props.onClick(); await tick(); });
+    await renderFor('tB');
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 1);
     assert.equal(renderer!.root.findByType(GoalDetails).props.section, null);
     const filesToggle = renderer!.root

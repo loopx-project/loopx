@@ -210,7 +210,6 @@ CONSUMER_MODULES = (
     "loopx.control_plane.effect_runtime",
     "loopx.control_plane.goals.activation_service",
     "loopx.control_plane.goals.deletion_service",
-    "loopx.control_plane.goals.goal_amendment_proposal",
     "loopx.control_plane.projects.registry_codec",
     "loopx.control_plane.quota.heartbeat_receipt",
     "loopx.control_plane.quota.turn_envelope",

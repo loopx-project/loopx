@@ -25,7 +25,10 @@ SCOPE_BOUNDED_WORK_RULE = (
 )
 
 HEARTBEAT_QUIET_COMPLETION_RULE = (
-    "DONT_NOTIFY: no chat text. Return any required host quiet result in full."
+    "DONT_NOTIFY: no chat text when silent completion exists; return any "
+    "required host quiet result in full, never bare DONT_NOTIFY as chat. "
+    "In visible chat requiring a reply, post 1-3 concise progress lines "
+    "(or 1 idle line), no user ask."
 )
 USER_TODO_FINAL_MESSAGE_RULE = (
     f"{OPERATOR_LANGUAGE_RULE} "

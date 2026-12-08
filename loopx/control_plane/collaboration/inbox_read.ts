@@ -7,7 +7,8 @@ import {basename, dirname, isAbsolute, join, resolve, toNamespacedPath} from "no
 import {setImmediate as yieldToRuntime} from "node:timers/promises";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {atomicWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
+import {atomicWriteJson, claimFileMutationLock, mutationLockOwner,
+  releaseFileMutationLockClaim, withFileMutationLock} from "../effect_runtime_io.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {normalizeManagerReturnDeliveryAttempt, returnReconciliationMode} from "./return_delivery.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
@@ -475,7 +476,7 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   let unavailable = 0;
   const folder = join(source.root, "peer-operations", digest(target(source)));
   for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
+    if (index > 0 && index % 16 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
     const path = join(folder, name);
@@ -669,7 +670,7 @@ async function returnReconciliation(source: InboxSource, params: JsonObject): Pr
   const rows: JsonObject[] = [];
   let open = 0, unknownAge = 0, unreadable = 0, due = 0, oldestKnown: number | null = null;
   for (const [i, name] of files.entries()) {
-    if (i > 0 && i % 128 === 0) await yieldToRuntime();
+    if (i > 0 && i % 16 === 0) await yieldToRuntime();
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5))) continue;
     try {
       const row = entry(source, name.slice(0, -5));
@@ -752,9 +753,10 @@ function agendaEntry(source: InboxSource, direction: "incoming" | "outgoing", pa
 }
 
 function observeDelegation(source: InboxSource, direction: "incoming" | "outgoing", row: JsonObject): JsonObject {
-  const state = receiptState(source.root, row), links = linksReceipt(source.root, row);
+  const reads: ResultReads = {replies: new Map()};
+  const state = receiptState(source.root, row, reads), links = linksReceipt(source.root, row);
   let results: JsonObject[] = [], evidenceUnavailable = links.unavailable;
-  try { results = agendaResults(source.root, row); }
+  try { results = agendaResults(source.root, row, undefined, reads); }
   catch (error) { if (!recordFailure(error)) throw error; evidenceUnavailable = true; }
   return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
 }
@@ -763,7 +765,7 @@ async function outgoingSummaryPage(source: InboxSource, scope: string, after: st
   const folder = join(source.root, "peer-operations", digest(target(source))), items: JsonObject[] = [];
   let unavailableCount = 0, cursorAfter = after;
   for (const [index, name] of names(folder).entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
+    if (index > 0 && index % 16 === 0) await yieldToRuntime();
     const key = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(key) || key <= after) continue;
     let row: JsonObject | null;
@@ -795,7 +797,7 @@ async function turnContext(source: InboxSource, params: JsonObject): Promise<Jso
     const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
     complete &&= paths.length <= 2000;
     for (const [index, name] of paths.slice(0, 2000).entries()) {
-      if (index > 0 && index % 128 === 0) await yieldToRuntime();
+      if (index > 0 && index % 16 === 0) await yieldToRuntime();
       let row: JsonObject | null;
       try { row = agendaEntry(source, direction, join(folder, name)); }
       catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
@@ -911,6 +913,31 @@ function receiverWork(source: InboxSource, items: JsonObject[]): {observations: 
 }
 
 export async function readCollaborationInbox(params: JsonObject): Promise<JsonObject> {
+  if (params.goal_lock_witness === undefined) return readInboxWithMailbox(params);
+  if (!(params.operation === "record_read" || params.operation === "receiver_read"
+      || params.operation === "returns" && params.mark_read === true)) fail("invalid Inbox Goal lock handoff operation");
+  const lock = requireJsonObject(params.goal_lock_witness, "final Inbox Goal lock");
+  const registry = requireNonEmptyString(lock.registry_path, "registry path");
+  const goal = requireNonEmptyString(params.goal_id, "Goal");
+  const token = requireNonEmptyString(lock.token, "Goal lock token");
+  const pid = requireInteger(lock.pid, "Goal lock owner");
+  const target = join(dirname(registry), ".loopx", "lifecycle", "goal-instance", "guards",
+    createHash("sha256").update(goal).digest("hex") + ".guard");
+  if (resolve(registry) !== registry || target !== lock.target || pid <= 0) fail("invalid Inbox Goal lock handoff");
+  const claim = await claimFileMutationLock(target, token);
+  if (!claim) fail("Inbox Goal lock changed; repeat the read");
+  try {
+    const owner = await mutationLockOwner(target);
+    if (owner?.token !== token || owner.pid !== pid) fail("Inbox Goal lock changed; repeat the read");
+    return await readInboxWithMailbox(params);
+  } finally {
+    // Python still owns the guard, including any work after this response.
+    // If it has exited, the next acquirer can reclaim the marker after this claim.
+    await releaseFileMutationLockClaim(claim).catch(() => {});
+  }
+}
+
+async function readInboxWithMailbox(params: JsonObject): Promise<JsonObject> {
   const runtime = requireNonEmptyString(params.runtime_root, "runtime root");
   if (!isAbsolute(runtime)) fail("inbox runtime root must be absolute");
   const root = toNamespacedPath(join(runtime, ".local", "manager-context"));

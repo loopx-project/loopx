@@ -26,7 +26,7 @@ CanonicalSnapshotCacheKey = tuple[
     tuple[str, ...] | None,
     str | None,
 ]
-SharedWorkSourceCacheKey = tuple[str, str, str]
+SharedWorkSourceCacheKey = tuple[str, str]
 
 
 class PortfolioReadCache:
@@ -36,7 +36,7 @@ class PortfolioReadCache:
         self._lock = Lock()
         self._closed = False
         self._canonical_snapshots: dict[CanonicalSnapshotCacheKey, dict[str, Any]] = {}
-        self._shared_work_sources: dict[SharedWorkSourceCacheKey, Any] = {}
+        self._shared_work_sources: dict[SharedWorkSourceCacheKey, dict[str, Any]] = {}
 
     def get_canonical_snapshot(
         self, key: CanonicalSnapshotCacheKey
@@ -55,18 +55,22 @@ class PortfolioReadCache:
             if not self._closed:
                 self._canonical_snapshots[key] = stored
 
-    def get_shared_work_source(self, key: SharedWorkSourceCacheKey) -> Any | None:
+    def get_shared_work_source(
+        self, key: SharedWorkSourceCacheKey
+    ) -> dict[str, Any] | None:
         with self._lock:
             if self._closed:
                 return None
-            return self._shared_work_sources.get(key)
+            cached = self._shared_work_sources.get(key)
+        return copy.deepcopy(cached) if cached is not None else None
 
     def put_shared_work_source(
-        self, key: SharedWorkSourceCacheKey, value: Any
+        self, key: SharedWorkSourceCacheKey, value: dict[str, Any]
     ) -> None:
+        stored = copy.deepcopy(value)
         with self._lock:
             if not self._closed:
-                self._shared_work_sources[key] = value
+                self._shared_work_sources[key] = stored
 
     def clear(self) -> None:
         with self._lock:
@@ -137,12 +141,10 @@ def canonical_snapshot_cache_key(
 def shared_work_source_cache_key(
     *,
     goal_id: str,
-    state_path: Path,
     runtime_root: Path,
 ) -> SharedWorkSourceCacheKey:
-    """Build a deterministic cache key for ``read_shared_goal_work_source``."""
+    """Build a deterministic cache key for ``goal.shared_goal_work_source.read``."""
     return (
         goal_id,
-        str(state_path),
         str(runtime_root.expanduser().resolve(strict=False)),
     )

@@ -12,13 +12,20 @@ from typing import Any
 
 from ...file_lock import exclusive_file_lock
 from ...paths import registry_project_root
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_projection_result,
+    effect_runtime_result,
+)
 from ..quota.decision_summary import quota_decision_agent_id
 from ..quota.effective_action import EffectiveAction
 from ..quota.effect_program import ReceiptBoundReplayPhase
 from ..quota.goal_boundary import registry_goal_by_id
+from ..runtime.read_scope_cache import (
+    active_portfolio_read_cache,
+    shared_work_source_cache_key,
+)
 from ..todos.contract import normalize_todo_claimed_by
-from .shared_goal_work_source import SharedGoalWorkSource, read_shared_goal_work_source
 
 PEER_COORDINATION_DIGEST_EFFECT_METHOD = "goal.peer_coordination_digest.project"
 PEER_COORDINATION_DIGEST_REQUEST_SCHEMA = "peer_coordination_digest_request_v0"
@@ -245,6 +252,38 @@ def resolve_goal_project_root(
     return None
 
 
+def _read_shared_goal_work_source(
+    *,
+    goal_id: str,
+    runtime_root: Path,
+) -> Mapping[str, Any] | None:
+    scope_cache = active_portfolio_read_cache()
+    scope_key = (
+        shared_work_source_cache_key(goal_id=goal_id, runtime_root=runtime_root)
+        if scope_cache is not None
+        else None
+    )
+    if scope_cache is not None and scope_key is not None:
+        cached = scope_cache.get_shared_work_source(scope_key)
+        if cached is not None:
+            return cached
+    try:
+        raw_source = effect_runtime_result(
+            "goal.shared_goal_work_source.read",
+            {
+                "goal_id": goal_id,
+                "runtime_root": str(runtime_root),
+            },
+        )
+    except (EffectRuntimeRejected, OSError, ValueError, FileNotFoundError):
+        return None
+    if not isinstance(raw_source, Mapping) or raw_source.get("ok") is not True:
+        return None
+    if scope_cache is not None and scope_key is not None:
+        scope_cache.put_shared_work_source(scope_key, dict(raw_source))
+    return raw_source
+
+
 def project_turn_peer_coordination_digest(
     *,
     registry_goal: Mapping[str, Any] | None,
@@ -253,7 +292,7 @@ def project_turn_peer_coordination_digest(
     goal_id: str,
     agent_id: str | None,
     registered_agent_ids: Sequence[str],
-    work_source: SharedGoalWorkSource | None = None,
+    work_source: Any | None = None,
     turn_instance_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Compute bounded M1 peer digest for a Turn; returns ``(None, [])`` when inactive."""
@@ -278,15 +317,21 @@ def project_turn_peer_coordination_digest(
     ):
         return None, []
 
-    try:
-        source = work_source or read_shared_goal_work_source(
-            goal=dict(registry_goal),
-            project=project,
+    if work_source is not None:
+        source_goal_id = getattr(work_source, "goal_id", None)
+        source_items = getattr(work_source, "items", None)
+        source_observed_at = getattr(work_source, "observed_at", None)
+    else:
+        raw_source = _read_shared_goal_work_source(
+            goal_id=normalized_goal_id,
             runtime_root=runtime_root,
         )
-    except (OSError, ValueError, FileNotFoundError):
-        return None, []
-    if source.goal_id != normalized_goal_id:
+        if raw_source is None:
+            return None, []
+        source_goal_id = raw_source.get("goal_id")
+        source_items = list(raw_source.get("items") or [])
+        source_observed_at = str(raw_source.get("observed_at") or "")
+    if source_goal_id != normalized_goal_id or not isinstance(source_items, Sequence):
         return None, []
 
     seen_ids, delivered_turn_ids = read_peer_coordination_cursor_state(
@@ -303,8 +348,8 @@ def project_turn_peer_coordination_digest(
             "agent_id": normalized_agent_id,
             "registered_agent_count": len(set(normalized_agents)),
             "seen_opportunity_ids": seen_ids,
-            "work_items": source.items,
-            "observed_at": source.observed_at,
+            "work_items": list(source_items),
+            "observed_at": source_observed_at,
         }
         try:
             result = effect_runtime_projection_result(
@@ -321,8 +366,8 @@ def project_turn_peer_coordination_digest(
         "agent_id": normalized_agent_id,
         "registered_agent_count": len(set(normalized_agents)),
         "seen_opportunity_ids": seen_ids,
-        "work_items": source.items,
-        "observed_at": source.observed_at,
+        "work_items": list(source_items),
+        "observed_at": source_observed_at,
     }
     try:
         result = effect_runtime_projection_result(

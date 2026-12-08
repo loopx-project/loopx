@@ -534,11 +534,15 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "manager_executor_allocation", "agent_model_id", "agent_reasoning_effort", "agent_service_tier",
                 "requested_agent_model_id", "requested_agent_reasoning_effort", "goal_id",
                 "agent_id", "executor_endpoint_id", "adapter_kind", "manager_quota_block",
-                "answer_review", "parked_native_working", "native_working_checkpoint",
+                "answer_review", "parked_native_working", "native_working_checkpoint", "continue_goal",
+                "continuation_reply_route", "continuation_reply_routes",
             }
             unknown = set(changes) - allowed
             if unknown:
                 raise ValueError(f"unsupported chat session fields: {sorted(unknown)}")
+            if "continue_goal" in changes and (type(changes["continue_goal"]) is not bool
+                    or not payload.get("managed_agent_id") or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED):
+                raise ValueError("Goal continuation requires an original registered managed Session")
             if "answer_review" in changes and (type(changes["answer_review"]) is not bool
                     or changes["answer_review"] and payload.get("steward_context") is None):
                 raise ValueError("answer review requires a bound steward and a boolean adapter marker")
@@ -1750,7 +1754,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "active_turn_id", "last_error_code", "created_at", "updated_at", "last_activity_at",
             )
         } | {
-            **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id")}
+            **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id"),
+                **({"continue_goal": True} if payload.get("continue_goal") is True else {})}
                if payload.get("managed_agent_id") is not None else {}),
             "transcript_revision": (
                 hashlib.sha256(str(revision).encode("ascii")).hexdigest()

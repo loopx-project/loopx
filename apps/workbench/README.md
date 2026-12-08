@@ -41,6 +41,12 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 
 <img src="docs/images/steward-work-steps-390.png" alt="手机上的执行详情、失败状态和退出码" width="390" />
 
+## 保存战报原文
+
+在管家中打开目标的「战报审阅」，选中报告后点击「下载 Markdown」，保存这一已读版本的原文。文件名包含报告标题和版本前缀。仅有 HTML、未读成功或正在切换版本时不提供可用的 Markdown 下载；下载失败可直接重试。下载不代表接受报告，也不会更新目标、重新生成报告或读取其他版本。
+
+验证此入口（仅临时合成 SQLite 数据）需先在仓库根目录运行 `uv sync --extra test` 和 `npm ci --ignore-scripts`，再在 `apps/workbench` 运行 `npm ci`、`npm run build` 与 `node scripts/report-download-smoke.mjs`。该检查使用真实 Core 报告读回和打包 Workbench；不依赖模型或用户配置。
+
 ## 已支持
 
 | Agent | 接入方式 | 审批 | 发图片 | 导入历史 / 分叉 |

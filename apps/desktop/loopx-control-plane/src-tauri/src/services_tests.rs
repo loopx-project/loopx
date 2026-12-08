@@ -868,11 +868,19 @@ fn older_system_node_does_not_shadow_qualifying_node24_or_nvm() {
 
     // Direct promotion test (isolated from any real /opt/homebrew/bin on the host):
     // 1. Older 22.22.3 ahead of node@24 24.21.0 -> node@24 promoted right before 22.22.3.
-    let mut paths = vec![local_bin.clone(), old_homebrew_bin.clone(), node24_bin.clone()];
+    let mut paths = vec![
+        local_bin.clone(),
+        old_homebrew_bin.clone(),
+        node24_bin.clone(),
+    ];
     promote_qualified_node_directory(&mut paths);
     assert_eq!(
         paths,
-        vec![local_bin.clone(), node24_bin.clone(), old_homebrew_bin.clone()],
+        vec![
+            local_bin.clone(),
+            node24_bin.clone(),
+            old_homebrew_bin.clone()
+        ],
         "qualifying node@24 must be prepended ahead of older 22.22.3 binary"
     );
 
@@ -890,7 +898,11 @@ fn older_system_node_does_not_shadow_qualifying_node24_or_nvm() {
     );
 
     // 3. Prerelease at exact floor (24.21.0-rc.1) does not qualify -> 24.21.0 promoted ahead.
-    let mut prerelease = vec![local_bin.clone(), prerelease_bin.clone(), node24_bin.clone()];
+    let mut prerelease = vec![
+        local_bin.clone(),
+        prerelease_bin.clone(),
+        node24_bin.clone(),
+    ];
     promote_qualified_node_directory(&mut prerelease);
     assert_eq!(
         prerelease[1], node24_bin,
@@ -898,11 +910,19 @@ fn older_system_node_does_not_shadow_qualifying_node24_or_nvm() {
     );
 
     // 4. First node already qualifies -> order is preserved untouched.
-    let mut already_ok = vec![local_bin.clone(), node24_bin.clone(), nvm_v24_higher.clone()];
+    let mut already_ok = vec![
+        local_bin.clone(),
+        node24_bin.clone(),
+        nvm_v24_higher.clone(),
+    ];
     promote_qualified_node_directory(&mut already_ok);
     assert_eq!(
         already_ok,
-        vec![local_bin.clone(), node24_bin.clone(), nvm_v24_higher.clone()],
+        vec![
+            local_bin.clone(),
+            node24_bin.clone(),
+            nvm_v24_higher.clone()
+        ],
         "an already-qualifying leading Node must not be displaced"
     );
 
@@ -938,7 +958,10 @@ fn older_system_node_does_not_shadow_qualifying_node24_or_nvm() {
         Some(&nvm_root),
         None,
     );
-    assert_eq!(again, nvm_search, "promoted search path must remain idempotent");
+    assert_eq!(
+        again, nvm_search,
+        "promoted search path must remain idempotent"
+    );
 }
 
 #[test]
@@ -951,7 +974,11 @@ fn discovers_and_promotes_fnm_volta_mise_and_asdf_node24_over_older_system_node(
             "24.22.0",
         ),
         ("volta", ".volta/tools/image/node/24.21.0/bin", "24.21.0"),
-        ("mise", ".local/share/mise/installs/node/24.23.0/bin", "24.23.0"),
+        (
+            "mise",
+            ".local/share/mise/installs/node/24.23.0/bin",
+            "24.23.0",
+        ),
         ("asdf", ".asdf/installs/nodejs/24.21.0/bin", "24.21.0"),
     ] {
         let home = tempfile::tempdir().expect("home fixture");
@@ -1207,7 +1234,10 @@ fn owned_children_ignore_host_node_options_only_with_the_bundled_sidecar() {
             ])
             .env(CASE, case)
             .env("NODE_OPTIONS", HOST_OPTIONS)
-            .env(BUNDLED_NODE_ENV_VAR, root.path().join("stale-node-override"))
+            .env(
+                BUNDLED_NODE_ENV_VAR,
+                root.path().join("stale-node-override"),
+            )
             .env("HOME", root.path())
             .env("XDG_CACHE_HOME", root.path().join("cache"))
             .env("PATH", &host)
@@ -1327,11 +1357,8 @@ fn symlinked_app_executable_resolves_bundled_node_beside_canonical_binary() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let root = tempfile::tempdir().expect("symlink app fixture");
     let real_dir = root.path().join("real-bundle/Contents/MacOS");
-    let (real_exe, sidecar) = bundled_node_fixture(
-        &real_dir,
-        "#!/bin/sh\nprintf 'v24.23.0\\n'\n",
-        0o755,
-    );
+    let (real_exe, sidecar) =
+        bundled_node_fixture(&real_dir, "#!/bin/sh\nprintf 'v24.23.0\\n'\n", 0o755);
     let link_dir = root.path().join("launcher-bin");
     fs::create_dir_all(&link_dir).expect("launcher dir");
     let link_exe = link_dir.join("loopx-control-plane");
@@ -1430,11 +1457,8 @@ fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
     symlink(&external_target, symlink_bundle.join("loopx-node")).expect("symlink sidecar");
 
     let valid_bundle = root.path().join("bundle-valid");
-    let (valid_app, valid_sidecar) = bundled_node_fixture(
-        &valid_bundle,
-        "#!/bin/sh\nprintf 'v24.23.0\\n'\n",
-        0o755,
-    );
+    let (valid_app, valid_sidecar) =
+        bundled_node_fixture(&valid_bundle, "#!/bin/sh\nprintf 'v24.23.0\\n'\n", 0o755);
     let canonical_valid_sidecar = fs::canonicalize(&valid_sidecar).expect("canonical sidecar");
 
     let sidecar_states: [(&str, &Path, bool); 5] = [
@@ -1643,7 +1667,10 @@ fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
                     mgr.nvm_root.as_deref(),
                     None,
                 );
-                assert_eq!(again.path, environment.path, "{case}: PATH must be idempotent");
+                assert_eq!(
+                    again.path, environment.path,
+                    "{case}: PATH must be idempotent"
+                );
                 assert_eq!(
                     again.bundled_node, environment.bundled_node,
                     "{case}: bundled_node must be idempotent"
@@ -2803,5 +2830,18 @@ fn workbench_launch_url_parser_validates_loopback_origin_and_errors() {
         "not-json".to_string(),
     ] {
         assert!(parse_workbench_launch_url(&bad, 8796).is_err(), "{bad}");
+    }
+
+    for code in ["workbench_not_installed", "workbench_build_required"] {
+        let error = parse_workbench_launch_url(
+            &serde_json::json!({"ok": false, "error_code": code, "error": "human detail"})
+                .to_string(),
+            8796,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), code);
+        assert_eq!(activation_error_code(&error.to_string()), Some(code));
+        assert!(terminal_service_error(code));
+        assert!(!runtime_alignment_error(code));
     }
 }

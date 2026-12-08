@@ -43,6 +43,65 @@ test("a managed work identity is registration-bound and never chosen from the ex
   assert.throws(() => admitManagedSessionTurn({...params, request: {...request, monitor_deadline: watch.next_due_at}}));
 });
 
+test("managed OAR agy-cli sessions admit oar host and reject unsupported runtimes or host mismatch", () => {
+  const goal = {goal_id: "project", goal_instance_id: "original", registered_agents: ["writer"], workspace_path: "/workspace"};
+  const identity = admitManagedSessionIdentity({goal, goal_active: true, workspace_path: "/workspace", managed_agent_id: "writer"});
+  const oarSession = {
+    ...identity,
+    goal_id: goal.goal_id,
+    session_id: "c".repeat(32),
+    session_mode: "managed_runtime",
+    agent_id: "agy-cli",
+    executor_endpoint_id: "agy-cli",
+    adapter_kind: "oar_runtime",
+    managed_workspace_path: "/workspace",
+  };
+  assert.deepEqual(
+    admitManagedSessionIdentity({goal, goal_active: true, workspace_path: "/workspace", managed_agent_id: "writer", session: oarSession}),
+    identity,
+  );
+  for (const invalidSession of [
+    {...oarSession, agent_id: "kimi", executor_endpoint_id: "kimi"},
+    {...oarSession, agent_id: "grok", executor_endpoint_id: "grok"},
+    {...oarSession, executor_endpoint_id: "codex"},
+    {...oarSession, adapter_kind: "codex_app_server"},
+    {...oarSession, agent_id: "codex", executor_endpoint_id: "codex", adapter_kind: "oar_runtime"},
+  ]) {
+    assert.throws(() => admitManagedSessionIdentity({
+      goal, goal_active: true, workspace_path: "/workspace", managed_agent_id: "writer", session: invalidSession,
+    }));
+  }
+  const actor = {
+    schema_version: "loopx_managed_session_actor_v0",
+    goal_id: goal.goal_id,
+    goal_instance_id: "original",
+    agent_id: "writer",
+    session_id: oarSession.session_id,
+    workspace_path: "/workspace",
+  };
+  const oarRequest = {
+    operation: "native_turn",
+    host: "oar",
+    work_kind: "native_turn",
+    turn_instance_id: "managed-session.oar-1",
+    todo_id: null,
+    validation_command: null,
+    actor,
+  };
+  const admitted = admitManagedSessionTurn({goal, goal_active: true, session: oarSession, request: oarRequest, queued_turn_count: 0});
+  assert.equal(admitted.host, "oar");
+  assert.deepEqual(admitted.actor, actor);
+  assert.equal(admitted.observation_only, false);
+  // Fail-closed: OAR session rejects codex-app-server host and Codex session rejects oar host.
+  assert.throws(() => admitManagedSessionTurn({
+    goal, goal_active: true, session: oarSession, request: {...oarRequest, host: "codex-app-server"}, queued_turn_count: 0,
+  }));
+  const codexSession = {...oarSession, agent_id: "codex", executor_endpoint_id: "codex", adapter_kind: "codex_app_server"};
+  assert.throws(() => admitManagedSessionTurn({
+    goal, goal_active: true, session: codexSession, request: oarRequest, queued_turn_count: 0,
+  }));
+});
+
 test("local native work observation excludes watch bookkeeping and retains real work changes", () => {
   const goal = {goal_id: "project", goal_instance_id: "original"};
   const task = {todo_id: "todo_work", task_class: "advancement_task", status: "open", title: "Useful work"};

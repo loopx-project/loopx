@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-import loopx.control_plane.goals.shared_goal_work_source as work_source_module
+import loopx.control_plane.goals.peer_coordination_digest_source as peer_digest_module
 import loopx.goal_portfolio as portfolio
 from loopx.control_plane.coordination.canonical_snapshot import read_canonical_snapshot
 from loopx.control_plane.coordination.coordination_state_contract_generated import (
@@ -20,10 +20,6 @@ from loopx.control_plane.coordination.coordination_state_contract_generated impo
 from loopx.control_plane.effect_runtime import (
     _REQUEST_RUNTIME_REVISION,
     effect_runtime_request_scope,
-)
-from loopx.control_plane.goals.shared_goal_work_source import (
-    SharedGoalWorkSource,
-    read_shared_goal_work_source,
 )
 from loopx.control_plane.runtime.index_snapshot_cache import clear_index_snapshot_cache
 from loopx.control_plane.runtime.read_scope_cache import (
@@ -354,65 +350,93 @@ def test_portfolio_read_cache_scope_deduplicates_canonical_snapshot_and_isolates
 def test_portfolio_read_cache_scope_deduplicates_shared_goal_work_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state_file = tmp_path / "STATE.md"
-    state_file.write_text("# State\n", encoding="utf-8")
     runtime_root = tmp_path / "runtime"
-    goal = {"id": "alpha", "state_file": "STATE.md"}
-
     calls = {"n": 0}
+    fail_mode = {"active": False}
 
-    def fake_read_canonical(*, runtime_root: Path, goal_id: str, include_leases: bool) -> dict[str, Any]:
+    def fake_effect_runtime_result(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        assert method == "goal.shared_goal_work_source.read"
         calls["n"] += 1
+        if fail_mode["active"]:
+            return {"ok": False, "reason_code": "transient_err"}
         return {
-            "source_authority": "local_sqlite",
-            "provider_revision": f"rev-{calls['n']}",
-            "todo_read_model": {"records_sha256": "c" * 64},
-            "todos": [
+            "ok": True,
+            "goal_id": payload["goal_id"],
+            "observed_at": "2026-09-10T05:00:00Z",
+            "canonical_basis": {
+                "source_authority": "local_sqlite",
+                "provider_revision": f"rev-{calls['n']}",
+                "records_sha256": "c" * 64,
+            },
+            "items": [
                 {
                     "todo_id": "t1",
                     "status": "open",
                     "claimed_by": "worker",
                     "priority": "P1",
-                    "text": "P1 work",
+                    "lease": {"todo_id": "t1", "holder": {"agent": "worker"}},
                 }
             ],
-            "leases": [{"todo_id": "t1", "holder": {"agent": "worker"}}],
         }
 
-    def fake_summary(todos: list[dict[str, Any]]) -> dict[str, Any]:
-        return {"agent_todos": {"items": todos}}
-
     monkeypatch.setattr(
-        work_source_module, "read_canonical_todos_if_promoted", fake_read_canonical
+        peer_digest_module, "effect_runtime_result", fake_effect_runtime_result
     )
-    monkeypatch.setattr(work_source_module, "canonical_todo_summary_fields", fake_summary)
 
     with portfolio_read_cache_scope():
-        first = read_shared_goal_work_source(
-            goal=goal, project=tmp_path, runtime_root=runtime_root
+        first = peer_digest_module._read_shared_goal_work_source(
+            goal_id="alpha", runtime_root=runtime_root
         )
-        assert isinstance(first, SharedGoalWorkSource)
+        assert isinstance(first, dict)
         assert calls["n"] == 1
-        # Mutate returned items & canonical_basis deeply.
-        first.items[0]["lease"]["holder"]["agent"] = "mutated"
-        first.items.append({"todo_id": "injected"})
-        first.canonical_basis["provider_revision"] = "corrupted"
+        # Mutate returned items & canonical_basis deeply on cache-miss read.
+        first["items"][0]["lease"]["holder"]["agent"] = "mutated"
+        first["items"].append({"todo_id": "injected"})
+        first["canonical_basis"]["provider_revision"] = "corrupted"
 
-        second = read_shared_goal_work_source(
-            goal=goal, project=tmp_path, runtime_root=runtime_root
+        second = peer_digest_module._read_shared_goal_work_source(
+            goal_id="alpha", runtime_root=runtime_root
         )
+        assert isinstance(second, dict)
         assert calls["n"] == 1
         assert second is not first
-        assert len(second.items) == 1
-        assert second.items[0]["lease"]["holder"]["agent"] == "worker"
-        assert second.canonical_basis["provider_revision"] == "rev-1"
+        assert len(second["items"]) == 1
+        assert second["items"][0]["lease"]["holder"]["agent"] == "worker"
+        assert second["canonical_basis"]["provider_revision"] == "rev-1"
+
+        # Mutate cache-hit read and verify third hit stays clean.
+        second["items"][0]["lease"]["holder"]["agent"] = "mutated-hit"
+        second_repeat = peer_digest_module._read_shared_goal_work_source(
+            goal_id="alpha", runtime_root=runtime_root
+        )
+        assert isinstance(second_repeat, dict)
+        assert calls["n"] == 1
+        assert second_repeat["items"][0]["lease"]["holder"]["agent"] == "worker"
+
+        # Non-ok responses are never cached.
+        fail_mode["active"] = True
+        assert (
+            peer_digest_module._read_shared_goal_work_source(
+                goal_id="beta", runtime_root=runtime_root
+            )
+            is None
+        )
+        assert (
+            peer_digest_module._read_shared_goal_work_source(
+                goal_id="beta", runtime_root=runtime_root
+            )
+            is None
+        )
+        assert calls["n"] == 3
+        fail_mode["active"] = False
 
     # After context exit, a fresh read occurs.
-    third = read_shared_goal_work_source(
-        goal=goal, project=tmp_path, runtime_root=runtime_root
+    third = peer_digest_module._read_shared_goal_work_source(
+        goal_id="alpha", runtime_root=runtime_root
     )
-    assert calls["n"] == 2
-    assert third.canonical_basis["provider_revision"] == "rev-2"
+    assert isinstance(third, dict)
+    assert calls["n"] == 4
+    assert third["canonical_basis"]["provider_revision"] == "rev-4"
 
 
 def test_build_goal_portfolio_parallel_parity_ordering_and_scope_isolation(
