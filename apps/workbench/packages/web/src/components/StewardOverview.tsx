@@ -2,7 +2,14 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread, Todo } from '../api';
 import { formatDateTime, t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
-import { fetchLarkBridgeSnapshot, isBridgeListenerLive, isStandardStewardMonitor, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
+import {
+  fetchLarkBridgeSnapshot,
+  isBridgeListenerLive,
+  isStandardStewardMonitor,
+  resolveBoundStewardGoalId,
+  summarizeStewardMonitorSchedule,
+  type LarkBridgeSnapshot,
+} from '../loopx/lark-bridge';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
 import { selectGoalSummary } from '../loopx/goal-summary';
 import { needsYouGoalIds, countHostTurnStates, resolveStewardMonitorGoal, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
@@ -858,7 +865,8 @@ function StewardBridgeStrip({
   const stewardConn = snap.connections.find(c => c.bindingId === snap.appStewardBindingId)
     ?? snap.connections.find(c => c.contextKind === 'steward')
     ?? null;
-  const monitor = stewardConn?.managedSteward?.monitor ?? null;
+  const steward = stewardConn?.managedSteward;
+  const nextDueAt = steward ? summarizeStewardMonitorSchedule(steward).nextDueAt : null;
   const ownerAttn = stewardConn?.ownerAttention ?? null;
   const ownerAttnEnabled = ownerAttn?.available ? ownerAttn.enabled : stewardConn?.ownerAttentionEnabled ?? null;
   const ownerAttnWarn = Boolean(
@@ -904,10 +912,9 @@ function StewardBridgeStrip({
             </span>
           )
         )}
-        {/* Only a running monitor has a next wakeup. */}
-        {stewardConn?.managedSteward?.schedulingEnabled && monitor?.nextDueAt && Number.isFinite(Date.parse(monitor.nextDueAt)) && (
+        {nextDueAt !== null && (
           <span className="steward-bridge-strip-sub">
-            {t('loopx.bridge.nextWakeup', formatDateTime(monitor.nextDueAt))}
+            {t('loopx.bridge.nextWakeup', formatDateTime(nextDueAt))}
           </span>
         )}
         {snap.stopRecoveries.length > 0 && (

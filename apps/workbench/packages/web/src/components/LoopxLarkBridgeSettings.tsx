@@ -7,6 +7,7 @@ import {
   fetchLarkBridgeSnapshot,
   isBridgeListenerLive,
   selectAppSteward,
+  summarizeStewardMonitorSchedule,
   type GoalTopicConnection,
   type LarkBridgeConnection,
   type LarkBridgeOptions,
@@ -24,11 +25,6 @@ function listenerTone(status: LarkListenerStatus): 'live' | 'warn' | 'muted' {
   if (status === 'listening') return 'live';
   if (status === 'starting' || status === 'retrying') return 'warn';
   return 'muted';
-}
-
-function formatTimestamp(iso: string | null): string {
-  if (!iso || !Number.isFinite(Date.parse(iso))) return '—';
-  return formatDateTime(iso);
 }
 
 function ListenerStatusGlyph({ status }: { status: LarkListenerStatus }) {
@@ -64,7 +60,6 @@ function PrivateConnectionRow({
 }) {
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const steward = conn.managedSteward;
-  const monitor = steward?.monitor ?? null;
   const report = steward?.report ?? null;
   const attn = conn.ownerAttention;
   const isOwnerSteward = conn.contextKind === 'steward' && conn.audience === 'owner';
@@ -104,6 +99,9 @@ function PrivateConnectionRow({
   const ownerNotify = stewardOwnerNotifySummary(attn);
   // A prepared steward has monitor and report settings worth a line; any other state says why it has none.
   const scheduledSteward = steward?.available && steward.prepared ? steward : null;
+  const legacyWakeup = scheduledSteward?.presets === null
+    ? summarizeStewardMonitorSchedule(scheduledSteward).nextDueAt
+    : null;
 
   return (
     <li className="loopx-bridge-row" data-bridge-binding={conn.bindingId}>
@@ -133,9 +131,8 @@ function PrivateConnectionRow({
           ) : (
             <>
               <span>{stewardMonitorStatusText(scheduledSteward)}</span>
-              {/* Only a running monitor has a next wakeup. */}
-              {scheduledSteward.presets === null && scheduledSteward.schedulingEnabled && monitor?.nextDueAt && (
-                <span>{t('loopx.bridge.nextWakeup', formatTimestamp(monitor.nextDueAt))}</span>
+              {legacyWakeup !== null && (
+                <span>{t('loopx.bridge.nextWakeup', formatDateTime(legacyWakeup))}</span>
               )}
               {report && <span>{stewardReportStatusText(report)}</span>}
             </>

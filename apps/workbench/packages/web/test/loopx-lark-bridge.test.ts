@@ -17,6 +17,7 @@ import {
   configureLarkStewardPresets,
   isStewardMonitorCadence,
   parsePrivateConnections,
+  type LarkBridgeSnapshot,
 } from '../src/loopx/lark-bridge';
 import { LoopxLarkBridgeSettings } from '../src/components/LoopxLarkBridgeSettings';
 import { NotificationsSettings } from '../src/components/NotificationsSettings';
@@ -1044,7 +1045,7 @@ test('the bridge page states how a steward binding stands and points at its noti
   }
 });
 
-test('StewardOverview bridge strip shows owner auto-notify state, clicks through to notifications/steward, and names no wakeup for a paused monitor', async () => {
+test('StewardOverview bridge strip links to notifications and shows only the next active wakeup', async () => {
   const saved = globalThis.fetch;
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   let renderer: ReactTestRenderer | undefined;
@@ -1053,11 +1054,10 @@ test('StewardOverview bridge strip shows owner auto-notify state, clicks through
   try {
     globalThis.fetch = core.fetch;
     core.state.ownerEnabled = true;
-    const snap = await fetchLarkBridgeSnapshot('tok');
     let opened = '';
-    await act(async () => {
-      renderer = create(
-        React.createElement(StewardOverview, {
+    const render = async (snap: LarkBridgeSnapshot) => {
+      await act(async () => {
+        const view = React.createElement(StewardOverview, {
           token: 'tok',
           goals: [],
           attention: [],
@@ -1073,42 +1073,55 @@ test('StewardOverview bridge strip shows owner auto-notify state, clicks through
           onOpenStewardNotify: () => {
             opened = 'notifications/steward';
           },
-        }),
-      );
-      await tick();
-    });
+        });
+        if (renderer) renderer.update(view);
+        else renderer = create(view);
+        await tick();
+      });
+      return textOf(renderer!.root.findByProps({ 'data-testid': 'steward-bridge-strip' }));
+    };
+    const legacyPaused = await render(await fetchLarkBridgeSnapshot('tok'));
     const notifyChip = renderer!.root.find((n) => n.props['data-testid'] === 'steward-bridge-owner-notify');
     assert.ok(textOf(notifyChip).includes(t('loopx.bridge.stripOwnerNotifyOn')));
     notifyChip.props.onClick();
     assert.equal(opened, 'notifications/steward');
     // The mock monitor is paused and still carries a due time: the strip says nothing about a next wakeup.
     const wakeup = t('loopx.bridge.nextWakeup', 'x').slice(0, 4);
-    assert.equal(textOf(renderer!.root.find((n) => n.props['data-testid'] === 'steward-bridge-strip')).includes(wakeup), false);
-    renderer!.unmount();
+    assert.equal(legacyPaused.includes(wakeup), false);
 
     core.state.monitorEnabled = true;
     const running = await fetchLarkBridgeSnapshot('tok');
-    await act(async () => {
-      renderer = create(
-        React.createElement(StewardOverview, {
-          token: 'tok',
-          goals: [],
-          attention: [],
-          failure: null,
-          loading: false,
-          onChanged: () => {},
-          onRetry: () => {},
-          threads: [],
-          onOpenThread: () => {},
-          defaultAgent: 'codex',
-          bridgeSnap: running,
-          onOpenLarkBridge: () => {},
-        }),
-      );
-      await tick();
+    const legacyTime = t('loopx.bridge.nextWakeup', formatDateTime('2026-12-09T02:00:00Z'));
+    assert.ok((await render(running)).includes(legacyTime));
+
+    const upcoming = '2026-12-09T03:00:00Z';
+    const native = parsePrivateConnections({ revision: running.revision, connections: [{
+      binding_id: BINDING, app_ref: 'bot', project_ref: 'steward',
+      managed_steward: {
+        available: true, prepared: true, goal_active: true, scheduling_enabled: true,
+        monitor: { todo_id: 'portfolio', status: 'blocked', next_due_at: '2026-12-09T02:00:00Z' },
+        presets: [
+          { preset_id: 'steward-portfolio-watch', available: true, enabled: false,
+            status: 'blocked', next_due_at: '2026-12-09T02:00:00Z' },
+          { preset_id: 'steward-stalled-pr-followthrough', available: true, enabled: true,
+            status: 'open', next_due_at: '2026-12-09T04:00:00Z' },
+          { preset_id: 'steward-delegation-followthrough', available: true, enabled: true,
+            status: 'open', next_due_at: upcoming },
+        ],
+      },
+    }] }).connections[0]!.managedSteward!;
+    const [connection, ...others] = running.connections;
+    const withSteward = (managedSteward: typeof native) => ({
+      ...running,
+      connections: [{ ...connection!, managedSteward }, ...others],
     });
-    const strip = textOf(renderer!.root.find((n) => n.props['data-testid'] === 'steward-bridge-strip'));
-    assert.ok(strip.includes(t('loopx.bridge.nextWakeup', formatDateTime('2026-12-09T02:00:00Z'))), strip);
+    const mixed = await render(withSteward(native));
+    assert.ok(mixed.includes(t('loopx.bridge.nextWakeup', formatDateTime(upcoming))), mixed);
+    assert.equal(mixed.includes(legacyTime), false, mixed);
+    const inactive = await render(withSteward({ ...native, goalActive: false }));
+    assert.equal(inactive.includes(wakeup), false, inactive);
+    const empty = await render(withSteward({ ...native, presets: [] }));
+    assert.equal(empty.includes(wakeup), false, empty);
   } finally {
     renderer?.unmount();
     globalThis.fetch = saved;

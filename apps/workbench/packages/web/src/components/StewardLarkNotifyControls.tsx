@@ -15,6 +15,7 @@ import {
   setStewardOwnerNotifications,
   STEWARD_REPORT_WEEKDAYS,
   stewardReportScheduleText,
+  summarizeStewardMonitorSchedule,
   type GoalTopicConnection,
   type LarkBridgeConnection,
   type LarkBridgeSnapshot,
@@ -78,16 +79,11 @@ export function stewardScheduleStateText(steward: LarkManagedStewardHealth | nul
 }
 
 export function stewardMonitorStatusText(steward: LarkManagedStewardHealth): string {
+  const { runningPresetCount, nextDueAt } = summarizeStewardMonitorSchedule(steward);
   if (steward.presets !== null) {
-    const running = steward.goalActive
-      ? steward.presets.filter(preset => preset.available === true && preset.enabled === true && preset.status === 'open')
-      : [];
-    if (running.length === 0) return steward.presets.length ? t('loopx.monitors.empty') : t('common.unknown');
-    const due = running.reduce<number>((soonest, preset) => {
-      const next = preset.nextDueAt ? Date.parse(preset.nextDueAt) : NaN;
-      return Number.isFinite(next) ? Math.min(soonest, next) : soonest;
-    }, Infinity);
-    return t('loopx.monitors.summaryLine', running.length, Number.isFinite(due) ? formatDateTime(due) : t('loopx.monitors.unscheduled'));
+    if (!runningPresetCount) return steward.presets.length ? t('loopx.monitors.empty') : t('common.unknown');
+    return t('loopx.monitors.summaryLine', runningPresetCount,
+      nextDueAt === null ? t('loopx.monitors.unscheduled') : formatDateTime(nextDueAt));
   }
   if (steward.schedulingEnabled) return t('loopx.bridge.stewardMonitor', formatCadenceMinutes(steward.monitor?.cadenceMinutes ?? null));
   return steward.monitor ? t('loopx.bridge.stewardMonitorPaused') : `${t('loopx.bridge.monitorControl.label')} · ${t('loopx.bridge.monitorControl.notEnabled')}`;

@@ -118,6 +118,24 @@ export interface LarkManagedStewardHealth {
   report: LarkStewardReportHealth | null;
 }
 
+export function summarizeStewardMonitorSchedule(steward: LarkManagedStewardHealth): {
+  runningPresetCount: number | null;
+  nextDueAt: number | null;
+} {
+  if (steward.presets === null) {
+    const due = steward.schedulingEnabled ? Date.parse(steward.monitor?.nextDueAt ?? '') : NaN;
+    return { runningPresetCount: null, nextDueAt: Number.isFinite(due) ? due : null };
+  }
+  const running = steward.goalActive
+    ? steward.presets.filter(preset => preset.available === true && preset.enabled === true && preset.status === 'open')
+    : [];
+  const earliest = running.reduce((soonest, preset) => {
+    const due = Date.parse(preset.nextDueAt ?? '');
+    return Number.isFinite(due) ? Math.min(soonest, due) : soonest;
+  }, Infinity);
+  return { runningPresetCount: running.length, nextDueAt: Number.isFinite(earliest) ? earliest : null };
+}
+
 export interface LarkBridgeConnection {
   bindingId: string;
   appRef: string;
