@@ -5,12 +5,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ...file_lock import exclusive_run_index_lock
-from ...history import append_run_index_record, load_index, reserve_unique_run_paths
+from ...history import (
+    _observe_run_artifacts,
+    append_run_index_record,
+    reserve_unique_run_paths,
+)
 from .run_artifacts import create_exclusive_markdown
+from .run_index_duplicates import index_identity
 from .time import now_local_iso
 
 
-def _matches_complete_projection(
+def _matches_projection_identity(
     item: dict[str, Any],
     *,
     marker_field: str,
@@ -21,8 +26,109 @@ def _matches_complete_projection(
     return (
         isinstance(marker, dict)
         and tuple(marker.get(field) for field in identity_fields) == identity
+    )
+
+
+def _matches_complete_projection(
+    item: dict[str, Any],
+    *,
+    marker_field: str,
+    identity_fields: tuple[str, ...],
+    identity: tuple[Any, ...],
+) -> bool:
+    return (
+        _matches_projection_identity(
+            item,
+            marker_field=marker_field,
+            identity_fields=identity_fields,
+            identity=identity,
+        )
         and item.get("json_exists") is True
         and item.get("markdown_exists") is True
+    )
+
+
+def has_complete_runtime_projection(
+    index_path: Path,
+    *,
+    runs_dir: Path,
+    goal_id: str,
+    marker_field: str,
+    identity_fields: tuple[str, ...],
+    identity: tuple[Any, ...],
+) -> bool:
+    """Stream ``index.jsonl`` and stat artifacts only for matching projection rows."""
+    try:
+        stream = index_path.open("rb")
+    except FileNotFoundError:
+        return False
+
+    candidates: dict[tuple[str, str, str], dict[str, object]] = {}
+    tracked_generated_at: set[str] = set()
+    tracks_empty_generated_at = False
+
+    with stream:
+        for encoded_line in stream:
+            line = encoded_line.decode("utf-8")
+            if not line.strip():
+                continue
+            needs_parse = (
+                marker_field in line
+                or "\\u" in line
+                or (
+                    bool(candidates)
+                    and (
+                        tracks_empty_generated_at
+                        or any(ts in line for ts in tracked_generated_at)
+                    )
+                )
+            )
+            if not needs_parse:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            item.pop("json_exists", None)
+            item.pop("markdown_exists", None)
+            key = index_identity(item)
+            if key in candidates:
+                candidates[key].update(item)
+            elif _matches_projection_identity(
+                item,
+                marker_field=marker_field,
+                identity_fields=identity_fields,
+                identity=identity,
+            ):
+                candidates[key] = item
+                if key[0]:
+                    tracked_generated_at.add(key[0])
+                else:
+                    tracks_empty_generated_at = True
+
+    matching = [
+        item
+        for item in candidates.values()
+        if _matches_projection_identity(
+            item,
+            marker_field=marker_field,
+            identity_fields=identity_fields,
+            identity=identity,
+        )
+    ]
+    if not matching:
+        return False
+    _observe_run_artifacts(
+        matching,
+        artifact_root=None,
+        runs_dir=runs_dir,
+        goal_id=goal_id,
+    )
+    return any(
+        item.get("json_exists") is True and item.get("markdown_exists") is True
+        for item in matching
     )
 
 
@@ -62,22 +168,22 @@ def write_compact_runtime_projection(
     runs_dir = target_runtime_root / "goals" / goal_id / "runs"
     index_path = runs_dir / "index.jsonl"
     with exclusive_run_index_lock(index_path, operation="runtime_projection_append"):
-        existing, _ = load_index(index_path)
-        for item in existing:
-            if _matches_complete_projection(
-                item,
-                marker_field=marker_field,
-                identity_fields=identity_fields,
-                identity=identity,
-            ):
-                result.update(
-                    {
-                        "status": "already_current",
-                        "index_path": str(index_path),
-                        "readback_verified": True,
-                    }
-                )
-                return result
+        if has_complete_runtime_projection(
+            index_path,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            marker_field=marker_field,
+            identity_fields=identity_fields,
+            identity=identity,
+        ):
+            result.update(
+                {
+                    "status": "already_current",
+                    "index_path": str(index_path),
+                    "readback_verified": True,
+                }
+            )
+            return result
 
         json_path, markdown_path = reserve_unique_run_paths(
             runs_dir,
@@ -92,15 +198,13 @@ def write_compact_runtime_projection(
         create_exclusive_markdown(markdown_path, markdown_renderer(record) + "\n")
         append_run_index_record(index_path, index_record)
 
-        rows, _ = load_index(index_path)
-        readback_verified = any(
-            _matches_complete_projection(
-                item,
-                marker_field=marker_field,
-                identity_fields=identity_fields,
-                identity=identity,
-            )
-            for item in rows
+        readback_verified = has_complete_runtime_projection(
+            index_path,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            marker_field=marker_field,
+            identity_fields=identity_fields,
+            identity=identity,
         )
         if not readback_verified:
             raise OSError("runtime projection append did not pass index readback")
