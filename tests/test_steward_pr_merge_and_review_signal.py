@@ -666,8 +666,14 @@ def _steward_with_repo(steward_comp, tmp_path):
     return steward_comp
 
 
-@pytest.mark.parametrize("decision", ["confirm", "cancel"])
-def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_path, monkeypatch, decision) -> None:  # noqa: F811
+@pytest.mark.parametrize(("decision", "request_text"), [
+    ("confirm", "解决冲突、评审并合并 https://github.com/org/repo/pull/42"),
+    ("cancel", "解决冲突、评审并合并 https://github.com/org/repo/pull/42"),
+    ("confirm", "https://github.com/org/repo/pull/42 自合并"),
+])
+def test_steward_protected_merge_confirm_and_private_chat_report(
+    steward, tmp_path, monkeypatch, decision, request_text,  # noqa: F811
+) -> None:
     store, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
     head = "e" * 40
     merge_commit = "f" * 40
@@ -732,7 +738,7 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
         "gate": None,
     }
     monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
-    event = provider.event("steward-app", "ask-merge", "解决冲突、评审并合并 https://github.com/org/repo/pull/42")
+    event = provider.event("steward-app", "ask-merge", request_text)
     transport.admit("steward-app", event)
     original = transport.core.pending()[0]
     assert finish(runtime, original)["status"] == "completed"
@@ -747,6 +753,7 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
     assert preview["action_kind"] == "pr.merge"
     assert preview["permission_classification"] == "protected"
     assert preview["status"] == "preview_ready"
+    assert preview["normalized_parameters"]["admin_bypass"] is True
     assert any(
         profile == "steward-app"
         and "待确认受保护合并：https://github.com/org/repo/pull/42" in text

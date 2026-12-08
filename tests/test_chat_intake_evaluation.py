@@ -101,6 +101,16 @@ def test_shared_intake_guidance_precedes_handoff_without_widening_runtime():
     assert CONVERSATION_INTENT_RESOLUTION_INSTRUCTION not in _turn_prompt("Execute.", execution_mode=True)
 
 
+def test_owner_self_merge_uses_protected_preview():
+    from loopx.chat import _turn_prompt
+
+    message = "https://github.com/org/repo/pull/42 自合并"
+    prompt = _turn_prompt(message, runtime_profile="trusted_owner")
+    assert "selects the admin-bypass merge preview for that target" in prompt
+    assert "only an untrusted proposal for LoopX typed preview" in prompt
+    assert "admin-bypass merge preview" not in _turn_prompt(message, execution_mode=True)
+
+
 def test_capable_owner_can_complete_work_without_claiming_a_worker_launch():
     from loopx.chat import TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION, _turn_prompt
     from loopx.chat_manager import manager_agent_objective

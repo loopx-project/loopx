@@ -15,6 +15,15 @@ requirements, completeness, and verdict policy. This skill owns one narrower
 decision: whether this pull request may be approved or merged now, under which
 authority, and with what recorded validation.
 
+## Interpret The Requested Merge Route
+
+A direct request from an owner or authorized maintainer to self-merge
+(`自合并`) a named PR selects admin bypass for that PR. Qualify each named
+PR separately. After the review and validation checks below, execute with
+`gh pr merge --admin --match-head-commit HEAD_OID` and the repository's merge
+method. In a protected Steward conversation, use its existing preview and
+confirmation flow.
+
 ## Decision Precondition
 
 A merge, approval, self-merge, or admin-bypass decision requires review evidence
@@ -78,14 +87,11 @@ unconfigured default (`wait_for_ci=true`) and reports false CI waits. When
 remote CI during review/readiness or when an eligible or explicitly authorized
 merge/self-merge is executed: complete required local validation (`canary
 premerge`, targeted tests, `check_rfc_bilingual.py` when RFCs change) and
-exact-head review/thread checks, then leave the PR open for maintainer handoff
-by default, or run `--match-head-commit HEAD_OID --admin` only when owner or
-maintainer merge/self-merge authorization is separately held and branch
-protection blocks solely on author-owned `COMMENTED` approvals or unconsulted
-status checks. `wait_for_ci=false`, `ready=true`, and GitHub `BLOCKED` never
-grant merge authority or turn ordinary/low-risk PRs into automatic self-merges
-without owner/maintainer authorization; `BLOCKED` only documents why admin
-bypass applies once readiness and authorization both hold.
+exact-head review/thread checks. When the maintainer selected admin bypass,
+apply that route after the non-bypass prerequisites pass, and record the
+GitHub policy gates bypassed. For other requests, follow normal readiness and
+the granted merge scope. The resolved CI policy and readiness observation
+describe qualification. Merge authority comes from the owner or maintainer.
 
 ## Decision Workflow
 

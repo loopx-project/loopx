@@ -143,7 +143,9 @@ verdict. Low-risk self-merge requires all self-merge conditions plus
 (or equivalent risk-based validation). Admin bypass requires explicit maintainer
 authority and never overrides missing exact-head review, required validation,
 unresolved findings or threads, a changed head, merge conflicts, or absent merge
-authority. After merging, sync local `main` and preserve unrelated untracked
+authority. A direct maintainer request to self-merge a named PR (`自合并`)
+selects the admin-bypass route in the merge workflow. After merging, sync local
+`main` and preserve unrelated untracked
 artifacts.
 
 ### Bounded Future-Facing Refactoring
