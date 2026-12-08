@@ -69,6 +69,14 @@ fn boot_failure_message(error: &str) -> String {
         return "请选择继续使用已安装的运行时，或更新 App；选择后同一个窗口会继续打开工作区。"
             .to_string();
     }
+    if error == "workbench_not_installed" {
+        return "当前运行时未安装 LoopX Workbench；请按 apps/workbench/docs/install-agent.md 安装 Workbench 后点击重试。"
+            .to_string();
+    }
+    if error == "workbench_build_required" {
+        return "LoopX Workbench 构建缺失或版本过旧，请在 Workbench 目录重新构建后点击重试。"
+            .to_string();
+    }
     let is_stable_code = !error.is_empty()
         && error.chars().all(|character| {
             character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
@@ -349,6 +357,8 @@ pub fn run() {
                                     | "runtime_pairing_required"
                                     | "runtime_selection_invalid"
                                     | "runtime_selection_unavailable"
+                                    | "workbench_not_installed"
+                                    | "workbench_build_required"
                             ) {
                                 150
                             } else {

@@ -201,8 +201,6 @@ def handle_update_command(
         )
         if upgrade and not any((args.update_action, args.check, args.dry_run, args.execute, args.rollback)):
             update_action = UpdateAction.APPLY
-        if update_action is UpdateAction.APPLY:
-            progress.report("Checking installation owner and update source")
         if args.timeout_seconds <= 0:
             raise ValueError("--timeout-seconds must be positive")
         if getattr(args, "operation_id", None):
@@ -227,7 +225,6 @@ def handle_update_command(
             and os.environ.get("LOOPX_UPDATE_WORKER") != "1" and not windows_console
         ):
             from .update_operation import start_or_observe, observe
-            progress.report("Starting or reconnecting to update")
             operation = start_or_observe(args, registry_path, registry_was_supplied=registry_was_supplied)
             progress.operation_id = operation["operation_id"]
             progress.stop()
@@ -243,6 +240,8 @@ def handle_update_command(
                 renderer = render_update_plan_markdown
             print_payload(payload, output_format(args), renderer)
             return 0 if payload.get("ok") else 1
+        if update_action is UpdateAction.APPLY:
+            progress.report("Checking installation owner and update source")
         if args.rollback:
             selected_registry, selected_runtime = _selected_runtime_route(
                 registry_path, args.runtime_root, registry_was_supplied=registry_was_supplied,

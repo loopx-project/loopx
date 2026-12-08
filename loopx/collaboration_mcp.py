@@ -32,7 +32,8 @@ from .file_lock import (
     exclusive_file_lock, lock_holder_host_label, lock_holder_liveness,
 )
 from .control_plane.effect_runtime import (
-    EffectRuntimeRemoteError, effect_runtime_request_scope, effect_runtime_result,
+    EffectRuntimeRemoteError, _runtime_fingerprint_for_request,
+    effect_runtime_request_scope, effect_runtime_result,
 )
 from .control_plane.runtime.validation_command import noninteractive_validation
 from .control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
@@ -220,16 +221,20 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         _goal(registry, goal_id, agent_id)
 
     @mailbox_tool(server)
-    def read_context(cursor: str | None = None) -> dict:
+    def read_context(cursor: str | None = None, *, request_id: str | None = None) -> dict:
         """Read pending requests, material version checks and unconsumed peer results.
 
-        Follow next_cursor for requests or native_child_results.next_cursor for host results.
+        With a known request_id, read that addressed request and its current receipts in one call.
+        Choose either request_id or cursor.
+        Follow next_cursor for requests, peer_returns.next_cursor for peer results, or native_child_results.next_cursor for host results.
         Omit cursor to start a fresh scan.
         Pages are live; reading all pages does not complete outstanding work.
+        In a bound Turn, use consume_peer_result for evaluated peer results on this page.
+        Include read_token when the result supplies it.
         """
         result = read_inbox(
             root, registry, goal_id, agent_id, workspace=workspace, cursor=cursor,
-            turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref,
+            request_id=request_id, turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref,
         )
         result["instruction"] += " " + collaboration_answer_instruction()
         return result
@@ -370,6 +375,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             operation=operation, parameters=parameters, chat_url=chat_url, caller_goal_ref=caller_goal_ref)
 
     @mailbox_tool(server)
+    @effect_runtime_request_scope()
     def consume_peer_result(
         request_id: str,
         disposition: Literal["accepted", "deferred", "rejected"],
@@ -384,6 +390,9 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         check_scope()
         if turn_instance_id is None:
             raise ValueError("peer result acknowledgement requires a host-bound work Turn")
+        if caller_goal_ref is not None:
+            # Resolve the revision before consume_return takes the Goal guard.
+            _runtime_fingerprint_for_request()
         return consume_return(
             root, goal_id, agent_id, request_id, result_key=result_key,
             turn_instance_id=turn_instance_id, disposition=disposition, read_token=read_token,

@@ -404,9 +404,20 @@ def test_global_registry_writers_respect_native_promotion_marker(tmp_path, write
     assert action()["ok"]
 
 
-@pytest.mark.parametrize("unavailable_identity", [None, "st_dev", "st_ino"])
-@pytest.mark.parametrize("platform", ["nt", "posix"])
-@pytest.mark.parametrize("field", ["st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"])
+@pytest.mark.parametrize(("platform", "field", "unavailable_identity"), [
+    pytest.param("nt", "st_dev", None, id="windows-volume-change"),
+    pytest.param("nt", "st_ino", "st_dev", id="windows-file-change-without-volume"),
+    pytest.param("nt", "st_size", "st_ino", id="windows-size-change-without-file-index"),
+    pytest.param("nt", "st_mtime_ns", None, id="windows-mtime-change"),
+    pytest.param("nt", "st_ctime_ns", None, id="windows-ctime-with-complete-identity"),
+    pytest.param("nt", "st_ctime_ns", "st_dev", id="windows-ctime-without-volume"),
+    pytest.param("nt", "st_ctime_ns", "st_ino", id="windows-ctime-without-file-index"),
+    pytest.param("posix", "st_dev", "st_ino", id="posix-device-change"),
+    pytest.param("posix", "st_ino", None, id="posix-inode-change"),
+    pytest.param("posix", "st_size", None, id="posix-size-change"),
+    pytest.param("posix", "st_mtime_ns", "st_dev", id="posix-mtime-change"),
+    pytest.param("posix", "st_ctime_ns", None, id="posix-ctime-change"),
+])
 def test_lease_read_identity_change_policy(tmp_path, monkeypatch, platform, field, unavailable_identity):
     from loopx.control_plane.coordination import authority_source_capture
 

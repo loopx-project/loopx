@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -27,6 +28,7 @@ from loopx.hosts.agy import (
     launchd_watchdog,
 )
 from loopx.capabilities.native_chat.antigravity_contracts import AntigravityEndpointDict
+from loopx.hosts.agy.thread_activity import PendingInboxAttentionProbe
 
 
 def _isolate_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -84,6 +86,18 @@ def _install_fake_ls(
         "last_modified_epoch": last_modified_epoch,
         "admitted": admitted,
     }
+
+    def resolved_route(args: Namespace) -> host_runtime._WatchdogRoute:
+        root = Path(args.state_dir).parent
+        return host_runtime._WatchdogRoute(root / "registry.json", root / "runtime", None)
+
+    # The scheduler cases start with a resolved route and an empty Inbox. The
+    # real-daemon case exercises route discovery and binding separately.
+    monkeypatch.setattr(host_runtime, "_watchdog_route", resolved_route)
+    monkeypatch.setattr(
+        host_runtime, "_probe_pending_inbox_attention",
+        lambda _args, _route: PendingInboxAttentionProbe(status="empty"),
+    )
     monkeypatch.setattr(
         host_runtime,
         "_discover_endpoint",
@@ -351,7 +365,7 @@ def test_heartbeat_tick_real_daemon_ls_ps_lstart_and_core_quota_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from examples.control_plane.quota_plan_fixtures import SCOPED_AGENT_ID, write_cli_fixture
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.thread_agent_binding import bind_thread_agent_in_registry
 
     _isolate_runtime(tmp_path, monkeypatch)
     registry, runtime_root, _ = write_cli_fixture(
@@ -360,10 +374,8 @@ def test_heartbeat_tick_real_daemon_ls_ps_lstart_and_core_quota_gate(
     ls_started = 1_764_100_100.0
     last_turn = ls_started - 60.0
     lstart_str = datetime.fromtimestamp(ls_started).strftime("%a %b %e %H:%M:%S %Y")
-    monkeypatch.setenv("ANTIGRAVITY_LS_URL", "http://127.0.0.1:4242")
-    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok-synth")
     monkeypatch.setattr(
-        provider,
+        host_runtime,
         "discover_antigravity_language_server",
         lambda **_k: AntigravityEndpointDict(
             url="http://127.0.0.1:4242",
@@ -390,7 +402,8 @@ def test_heartbeat_tick_real_daemon_ls_ps_lstart_and_core_quota_gate(
             return {}
         raise AssertionError(f"unexpected rpc: {method}")
 
-    monkeypatch.setattr(provider, "_rpc_post", fake_rpc)
+    monkeypatch.setattr(host_runtime, "_probe_conversation_service", lambda *_: None)
+    monkeypatch.setattr(host_runtime, "_rpc_post", fake_rpc)
 
     real_run = subprocess.run
 
@@ -428,6 +441,21 @@ def test_heartbeat_tick_real_daemon_ls_ps_lstart_and_core_quota_gate(
         agent_id=SCOPED_AGENT_ID,
         conversation_id="conv-real-1",
     )
+    unbound = host_runtime.heartbeat_tick(args)
+    assert unbound["action"] == "skipped"
+    assert unbound["reason"] == "conversation_not_bound"
+    assert sent_payloads == []
+
+    bound = bind_thread_agent_in_registry(
+        registry_path=registry,
+        goal_id=args.goal_id,
+        host_surface="agy",
+        thread_id=args.conversation_id,
+        agent_id=args.agent_id,
+        execute=True,
+    )
+    assert bound["ok"] and bound["written"], bound
+
     woken = host_runtime.heartbeat_tick(args)
     assert woken["ok"] is True
     assert woken["action"] == "woken"
@@ -2799,18 +2827,12 @@ def _make_pre_consolidation_release_snapshot(
     legacy_dir.mkdir(parents=True)
     for name in ("__init__.py", "host_runtime.py", "launchd_watchdog.py"):
         src = (source_pkg / "hosts" / "agy" / name).read_text(encoding="utf-8")
+        # The fixture moves up one package level. Preserve imports of both host
+        # siblings and LoopX modules as the real implementation acquires new readers.
+        src = re.sub(r"^([ 	]*from )\.\.(?=[A-Za-z_])", r"\g<1>..hosts.", src, flags=re.MULTILINE)
+        src = re.sub(r"^([ 	]*from )\.\.\.(?=[A-Za-z_])", r"\g<1>..", src, flags=re.MULTILINE)
         converted = (
-            src.replace("from ...command_invocation", "from ..command_invocation")
-            .replace("from ...entrypoint", "from ..entrypoint")
-            .replace("from ...file_lock", "from ..file_lock")
-            .replace("from ...chat_agent", "from ..chat_agent")
-            .replace(
-                "from ...capabilities.native_chat.antigravity_adapter",
-                "from ..capabilities.native_chat.antigravity_adapter",
-            )
-            .replace("from ..capabilities import (", "from ..hosts.capabilities import (")
-            .replace("loopx.hosts.agy.host_runtime", "loopx.agy_goal_mode.host_runtime")
-            .replace("loopx.hosts.agy", "loopx.agy_goal_mode")
+            src.replace("loopx.hosts.agy", "loopx.agy_goal_mode")
             .replace("loopx/hosts/agy", "loopx/agy_goal_mode")
             .replace('"hosts" / "agy"', '"agy_goal_mode"')
             .replace('"hosts"/"agy"', '"agy_goal_mode"')
@@ -3069,9 +3091,6 @@ def test_probe_cascade_summary_prefers_conversation_service_and_falls_back(
 ) -> None:
     import io
     import urllib.error
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.capabilities.native_chat import antigravity_discovery as discovery
-
     calls: list[str] = []
     next_response: dict[str, object] = {}
 
@@ -3115,8 +3134,8 @@ def test_probe_cascade_summary_prefers_conversation_service_and_falls_back(
             }
         }
 
-    monkeypatch.setattr(discovery._NO_PROXY_OPENER, "open", fake_open)
-    monkeypatch.setattr(provider, "_rpc_post", fake_rpc_post)
+    monkeypatch.setattr(host_runtime._NO_PROXY_OPENER, "open", fake_open)
+    monkeypatch.setattr(host_runtime, "_rpc_post", fake_rpc_post)
 
     # 1. Fast path hits ConversationService and avoids GetAllCascadeTrajectories completely.
     for run_state, expected_status in (

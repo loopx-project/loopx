@@ -18,7 +18,7 @@ from ..goals.first_party_host_admission import (
     capture_first_party_host_goal_ref,
 )
 from ..projects.registry_codec import project_registry_transaction
-from .driver import session_identity_fields, turn_host_lineage
+from .driver import SessionBindingScope, session_identity_fields, turn_host_lineage
 from .journal_store import load_turn_journal, turn_journal_path
 from .turn_journal_runtime import interpret_turn_journal_projection
 
@@ -91,7 +91,8 @@ def require_original_controller_attachment(
 
 
 def _scope(source: Mapping[str, Any]) -> str:
-    return str(source["session"]["context_policy"]["binding_scope"])
+    policy = source["session"]["context_policy"]
+    return SessionBindingScope(policy.get("binding_scope", SessionBindingScope.TODO)).value
 
 
 def native_role_input_sha256(observation: Mapping[str, Any], role: str) -> str | None:

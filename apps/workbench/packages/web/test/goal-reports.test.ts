@@ -14,6 +14,61 @@ const flush = async () => { for (let i = 0; i < 6; i++) await tick(); };
 
 const SHA = 'c'.repeat(64);
 
+test('GoalReports uses the current feedback route to show availability', async () => {
+  const saved = globalThis.fetch;
+  const sessionId = 'd'.repeat(32);
+  const variants = [
+    { name: 'Managed', source: null, route: { kind: 'managed', session_id: sessionId }, unavailable: false, canSend: false },
+    { name: 'Unavailable', source: sessionId, route: null, unavailable: true, canSend: false },
+    { name: 'Steward', source: null, route: { kind: 'bound', session_id: sessionId, binding_id: 'b'.repeat(24) }, unavailable: false, canSend: true },
+    { name: 'Historical', source: sessionId, route: undefined, unavailable: false, canSend: false },
+    { name: 'Invalid', source: null, route: { kind: 'managed', session_id: 'invalid' }, unavailable: true, canSend: false },
+  ];
+  const rows = variants.map(({ name }) => ({
+    todo_id: `todo_${name.toLowerCase()}`, bundle_sha256: SHA, title: name, status: 'open',
+  }));
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/loopx/api/chat/report-reviews') {
+      return Response.json({ ok: true, items: rows, total: rows.length, next_cursor: null });
+    }
+    const index = rows.findIndex(row => path.endsWith(`/${row.todo_id}`));
+    assert.notEqual(index, -1, path);
+    const { source, route } = variants[index];
+    return Response.json({
+      ok: true, goal_id: 'g', review: rows[index], source_session_id: source, feedback_route: route,
+      artifacts: [{ artifact_id: 'md', renderer_id: 'markdown_v0', renderer_kind: 'markdown', content: '# Report' }],
+    });
+  };
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalReports, { token: 'tok', goalId: 'g', readOnly: true }));
+      await flush();
+    });
+    for (const [index, { name, unavailable, canSend }] of variants.entries()) {
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-report-row': rows[index].todo_id }).props.onClick();
+        await flush();
+      });
+      const warnings = renderer!.root.findAll(n =>
+        n.type === 'p' && n.children.includes(t('loopx.reports.feedbackRouteUnavailable')));
+      const sendButtons = renderer!.root.findAll(n =>
+        n.type === 'button' && n.children.includes(t('loopx.reports.sendStewardFeedback')));
+      assert.equal(warnings.length, unavailable ? 1 : 0, name);
+      assert.equal(sendButtons.length, canSend ? 1 : 0, name);
+      await act(async () => {
+        renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.back')))[0].props.onClick();
+        await flush();
+      });
+    }
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
 test('GoalReports viewing stays strictly passive, falls back to Markdown on 503, and requires explicit confirmation for reject & accept', async () => {
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;

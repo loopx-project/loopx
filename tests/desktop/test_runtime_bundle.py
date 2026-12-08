@@ -241,6 +241,48 @@ class RuntimeBundleBuildTests(unittest.TestCase):
         self.assertEqual(identity.read_bytes(), committed_identity)
         self.assertEqual(set(archive.parent.iterdir()), {archive, identity})
 
+    def test_workbench_is_bundled_without_visual_evidence_and_materializes_bin_symlinks(self):
+        from loopx.cli_commands.update_artifact import PUBLIC_DEFAULT_CONTRACT
+
+        wb = self.root / "apps/workbench"
+        (wb / "packages/daemon/bin").mkdir(parents=True)
+        (wb / "visual-evidence").mkdir(parents=True)
+        (wb / "package-lock.json").write_text('{"name":"wb"}\n', encoding="utf-8")
+        (wb / "packages/daemon/package.json").write_text('{"name":"@loopx/workbench-daemon"}\n', encoding="utf-8")
+        target = wb / "packages/daemon/bin/loopx-context"
+        target.write_text("#!/usr/bin/env node\nconsole.log('ok')\n", encoding="utf-8")
+        target.chmod(0o755)
+        (wb / "packages/daemon/bin/limi").symlink_to("loopx-context")
+        (wb / "visual-evidence/shot.png").write_bytes(b"fake-png")
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Fixture Author",
+            "GIT_COMMITTER_NAME": "Fixture Author",
+            "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        }
+        for args in (
+            ("add", "--", "apps/workbench"),
+            ("-c", "commit.gpgSign=false", "commit", "--quiet", "-m", "Add workbench"),
+        ):
+            subprocess.run(["git", *args], cwd=self.root, env=env, check=True, capture_output=True)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        (self.root / "loopx/web/chat/bundle-manifest.json").write_text(
+            json.dumps({"source_revision": revision, "source_files": {}}), encoding="utf-8"
+        )
+        with patch.object(bundle, "observe_default_contract", return_value=PUBLIC_DEFAULT_CONTRACT):
+            bundle.build(self.root)
+        archive = self.root / "apps/desktop/loopx-control-plane/runtime/runtime-source.tar.gz"
+        self.assertGreaterEqual(bundle.qualify_archive(archive), 1)
+        with tarfile.open(archive, "r:gz") as packed:
+            names = set(packed.getnames())
+            self.assertIn("apps/workbench/package-lock.json", names)
+            self.assertIn("apps/workbench/packages/daemon/bin/limi", names)
+            self.assertFalse(any(name.startswith("apps/workbench/visual-evidence") for name in names))
+            limi = packed.getmember("apps/workbench/packages/daemon/bin/limi")
+            self.assertTrue(limi.isfile())
+            self.assertEqual(packed.extractfile(limi).read(), target.read_bytes())
+
 
 class ArchiveQualificationTests(unittest.TestCase):
     def setUp(self):

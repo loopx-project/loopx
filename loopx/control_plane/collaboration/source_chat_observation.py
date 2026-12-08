@@ -48,6 +48,28 @@ def is_source_chat_host(coordination_root: Path, route: dict[str, Any], store: C
     return _source_chat_root(coordination_root, route) == store.root.parent.resolve()
 
 
+def _source_session_dir(coordination_root: Path, route: dict[str, Any]) -> Path:
+    session_id = _opaque_id(route.get("session_id"), field="session_id")
+    if session_id in {".", ".."}:
+        raise ValueError("original source Chat session identity is invalid")
+    return _source_chat_root(coordination_root, route) / "chat" / "sessions" / session_id
+
+
+def original_return_message_anchor(coordination_root: Path, route: dict[str, Any]) -> str | None:
+    """Observe a committed source message before first exposing the request."""
+    from ...chat_store import CHAT_MESSAGE_SCHEMA_VERSION, _read_jsonl
+
+    turn_id = _opaque_id(route["turn_id"], field="turn_id")
+    journal = _source_session_dir(coordination_root, route) / "messages.jsonl"
+    try:
+        rows = _read_jsonl(journal, strict=True, raise_on_error=True)
+    except (OSError, ValueError):
+        return None  # The return can still use verified archive replay.
+    return next((row["message_id"] for row in rows if row.get("schema_version") == CHAT_MESSAGE_SCHEMA_VERSION
+                 and row.get("role") == "user" and row.get("turn_id") == turn_id
+                 and isinstance(row.get("message_id"), str) and _OPAQUE_ID.fullmatch(row["message_id"])), None)
+
+
 def original_turn_reader(store: ChatSessionStore, session_id: str) -> Callable[[str], dict[str, Any] | None]:
     """Locate a batch within one read; reread each original Turn on use.
 
@@ -82,13 +104,11 @@ def original_turn_reader(store: ChatSessionStore, session_id: str) -> Callable[[
 
 
 def observe_source_chat(coordination_root: Path, route: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    source_root = _source_chat_root(coordination_root, route)
-    session_id = _opaque_id(route.get("session_id"), field="session_id")
+    session_dir = _source_session_dir(coordination_root, route)
+    session_id = session_dir.name
     client_turn_id = _opaque_id(route.get("client_turn_id"), field="client_turn_id")
-    if session_id in {".", ".."}:
-        raise ValueError("original source Chat session identity is invalid")
-    session_dir = source_root / "chat" / "sessions" / session_id
     session = _read_json(session_dir / "session.json")
+    turn_id = route.get("turn_id")
     turns = [value for path in sorted((session_dir / "turns").glob("*.json"))
              if not path.name.endswith(".events.json")
              and (value := _read_json(path)).get("schema_version") == CHAT_TURN_SCHEMA_VERSION
@@ -96,7 +116,8 @@ def observe_source_chat(coordination_root: Path, route: dict[str, Any]) -> tuple
     if (session.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION
             or session.get("session_id") != session_id or session.get("status") == "closed"
             or session.get("channel_id") != route.get("channel_id") or len(turns) != 1
-            or turns[0].get("session_id") != session_id):
+            or turns[0].get("session_id") != session_id
+            or (turn_id is not None and turns[0].get("turn_id") != turn_id)):
         raise ValueError(
             "original source conversation unavailable for peer context forwarding; "
             "recover its provenance through the original Chat host, then retry"
@@ -121,6 +142,7 @@ def original_delivery_facts(row: dict[str, Any], route: dict[str, Any], turn: di
         "route": route,
         "authorized_source_id": source_id,
         "turn": {
+            "turn_id": turn.get("turn_id"),
             "client_turn_id": turn.get("client_turn_id"),
             "status": turn.get("status"),
             "context_handoff_receipt": (turn.get("response") or {}).get("context_handoff_receipt"),

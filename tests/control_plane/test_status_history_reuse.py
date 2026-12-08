@@ -308,6 +308,11 @@ def test_contract_rejects_a_history_audit_from_another_runtime(
         "monitor_event": {"event_type": ["quota_monitor_poll"]},
     }, "work"),
     ({"classification": "delivery_ranker_implementation"}, "work"),
+    ({"classification": "artifact_panel_implementation"}, "work"),
+    ({
+        "classification": "artifact_panel_implementation",
+        "artifact": {"kind": "result"},
+    }, "evidence"),
     ({"classification": "inspect_result"}, "evidence"),
     ({"classification": "scheduled_observation", "waiting_on": "external_evidence"}, "evidence"),
     ({"classification": "quota_slot_spent"}, "accounting"),

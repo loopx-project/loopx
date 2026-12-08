@@ -22,6 +22,7 @@ from .event_inbox import (
     _event_attention_kind,
     ingest_lark_event_inbox,
 )
+from .identity_shapes import observed_direct_parent
 from .goal_channel_operation import (
     handle_goal_channel_operation_callback,
     recover_goal_channel_operation_results,
@@ -462,7 +463,15 @@ def enrich_lark_event_reply_context(
 
     # The CLI's formatted mget can omit ancestry present in the authenticated
     # event. Missing projection fields must not erase that exact event lineage.
-    parent_id = str(current.get("parent_id") or event.get("parent_id") or "").strip()
+    try:
+        observed = observed_direct_parent(current)
+        captured = observed_direct_parent({"message_id": message_id, "parent_id": event.get("parent_id")})
+        if observed and captured and observed != captured:
+            raise ValueError("Lark direct parent changed")
+    except ValueError:
+        enriched["message_context_status"] = "message_context_unavailable"
+        return enriched
+    parent_id = observed or captured or ""
     root_id = str(current.get("root_id") or event.get("root_id") or "").strip()
     thread_id = str(current.get("thread_id") or "").strip()
     if thread_id:
@@ -1077,6 +1086,7 @@ def run_lark_event_collector(
         message_lines = () if process is None else process.stdout
         assert message_lines is not None
         for line in message_lines:
+            received_at_ms = time.time_ns() // 1_000_000
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError:
@@ -1155,6 +1165,7 @@ def run_lark_event_collector(
                         "route_key": route["route_key"],
                     }
                 ],
+                live_received_at_ms=received_at_ms,
                 execute=True,
             )
             if int(result.get("accepted_count") or 0) == 0:
