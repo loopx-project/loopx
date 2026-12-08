@@ -481,38 +481,41 @@ def materialize_loopx_entry_skill(
         )
         if item["name"] == "loopx"
     )
-    if host_surface == "deepseek-harness-native":
-        spec = {
-            **spec,
-            "command": "loopx",
-            "title": "LoopX CLI Workflow",
-            "description": (
-                "Use the authoritative LoopX CLI for the current DSH task or "
-                "continuation."
+    if host_surface in {"agy", "antigravity-app"}:
+        content = skill_facade_content(spec)
+    else:
+        if host_surface == "deepseek-harness-native":
+            spec = {
+                **spec,
+                "command": "loopx",
+                "title": "LoopX CLI Workflow",
+                "description": (
+                    "Use the authoritative LoopX CLI for the current DSH task or "
+                    "continuation."
+                ),
+                "argument_hint": "[task text]",
+                "instructions": _dsh_native_loopx_instructions(cli_bin=cli_bin),
+            }
+        elif host_surface:
+            instructions = list(spec["instructions"])
+            instructions[1] = (
+                "This entry skill is installed for the exact current host "
+                f"`{host_surface}`; do not infer or substitute another host surface."
+            )
+            instructions[2] = _loopx_start_goal_arguments_instruction(
+                cli_bin=cli_bin,
+                host_surface=host_surface,
+            )
+            spec = {**spec, "instructions": instructions}
+        content = _command_skill_content(
+            spec,
+            surface=(
+                "dsh-skills"
+                if host_surface == "deepseek-harness-native"
+                else "codex-skills"
             ),
-            "argument_hint": "[task text]",
-            "instructions": _dsh_native_loopx_instructions(cli_bin=cli_bin),
-        }
-    elif host_surface:
-        instructions = list(spec["instructions"])
-        instructions[1] = (
-            "This entry skill is installed for the exact current host "
-            f"`{host_surface}`; do not infer or substitute another host surface."
         )
-        instructions[2] = _loopx_start_goal_arguments_instruction(
-            cli_bin=cli_bin,
-            host_surface=host_surface,
-        )
-        spec = {**spec, "instructions": instructions}
     skill_path = skills_dir / "loopx" / "SKILL.md"
-    content = _command_skill_content(
-        spec,
-        surface=(
-            "dsh-skills"
-            if host_surface == "deepseek-harness-native"
-            else "codex-skills"
-        ),
-    )
     status = _target_status(skill_path, content, execute=execute)
     result = {"skill_id": "loopx", "path": str(skill_path), "status": status}
     # Workflow installs can generate this entry without slash-commands. Keep
@@ -546,7 +549,7 @@ def _opencode_home(value: str | None = None) -> Path:
 
 
 _SURFACE_ALIASES: dict[str, tuple[str, ...]] = {
-    "all": ("codex", "claude-code", "opencode"),
+    "all": ("codex", "claude-code", "opencode", "antigravity-app"),
     "codex": ("codex",),
     "codex-app": ("codex",),
     "codex-app-ssh": ("codex",),
@@ -781,6 +784,8 @@ _MARKDOWN_SUMMARY_FIELDS: tuple[tuple[str, str], ...] = (
     ("gemini_skill_dir", "gemini skills"),
     ("cursor_skill_dir", "cursor skills"),
     ("zcode_skill_dir", "zcode skills"),
+    ("antigravity_app_skill_dir", "antigravity skills"),
+    ("agy_skill_dir", "agy skills"),
     ("kiro_cli_skill_dir", "kiro-cli skills"),
     ("opencode_command_dir", "opencode commands"),
     ("opencode_plugin_path", "opencode bridge"),
@@ -1222,7 +1227,8 @@ def install_slash_commands(
             "Gemini CLI discovers user skills from GEMINI_HOME/skills with the same SKILL.md front matter; files are written directly because `gemini skills install` copies from a git URL or an existing local path and hands the copy to the host, which would lose the managed marker, per-file status and dry-run reporting every other surface has.",
             "Cursor discovers skills from CURSOR_HOME/skills and has no user-defined slash commands, so the cursor surface installs the skill facade and registers the LoopX MCP server in CURSOR_HOME/mcp.json; run `cursor-agent mcp enable loopx` once to approve it.",
             "ZCode discovers user skills from ZCODE_HOME/skills (default ~/.zcode/skills) and exposes each skill for invocation via `$skill-name` or Settings -> Skills.",
-            "Antigravity CLI discovers global skills from the fixed ~/.gemini/antigravity-cli/skills root using the documented flat layout (one <name>.md per skill); the agy surface is opt-in and offers no home override because the host documents none.",
+            "Antigravity 2.0 / App discovers global skills from ~/.gemini/config/skills/<name>/SKILL.md (or AGY_HOME/skills); the default all surface installs these static command facades without modifying mcp_config.json or hooks.json unless --with-agy-mcp or --with-agy-hooks is requested.",
+            "Antigravity CLI discovers global skills from the fixed ~/.gemini/antigravity-cli/skills root using the documented flat layout (one <name>.md per skill); the legacy agy surface is opt-in and offers no home override because the host documents none.",
             f"Kiro CLI discovers global skills from {_KIRO_SKILLS_ROOT_LABEL}/<name>/SKILL.md (default ~/.kiro/skills) and exposes each as a `/<skill-name>` slash command; the kiro-cli surface is opt-in and resolves KIRO_HOME so install and uninstall target the profile the running host reads. Kiro resolves .kiro/prompts and KIRO_HOME/prompts before skills, so a same-named user prompt shadows the managed skill. The kiro-cli surface also registers the LoopX MCP server in KIRO_HOME/settings/mcp.json; it acts only for a session whose KIRO_SESSION_ID start-goal bound to a registered agent.",
             "OpenCode discovers global skills from OPENCODE_CONFIG_DIR/skills in addition to the static command facade; a command is typed by the user, a skill can be reached by the model itself.",
             "The default all surface installs only OpenCode's static command facade; the executable goal bridge requires --with-goal-bridge.",

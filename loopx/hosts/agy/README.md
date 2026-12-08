@@ -55,6 +55,17 @@ Two honest limits, stated in the activation packet:
 
 ## Install
 
+Antigravity 2.0 / App (`~/.gemini/config/skills/<name>/SKILL.md`) is installed
+by default through `scripts/install-local.sh` and `loopx slash-commands --install`.
+To refresh Antigravity App alone (or add MCP / Stop recovery hooks):
+
+```bash
+loopx workflow-skills --install --host-surface antigravity-app
+loopx slash-commands --install --surface antigravity-app
+```
+
+For legacy Antigravity CLI (`agy` 1.x):
+
 ```bash
 loopx slash-commands --install --surface agy
 ```

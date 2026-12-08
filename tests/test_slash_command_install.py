@@ -301,21 +301,32 @@ def test_default_and_all_surfaces_install_only_static_opencode_commands(
     tmp_path: Path,
 ) -> None:
     for surfaces in (None, ["all"]):
-        opencode_home = tmp_path / ("default" if surfaces is None else "all")
+        label = "default" if surfaces is None else "all"
+        opencode_home = tmp_path / label
+        agy_home = tmp_path / f"agy-{label}"
         payload = install_slash_commands(
             execute=True,
             surfaces=surfaces,
             codex_home=str(tmp_path / "codex"),
             claude_home=str(tmp_path / "claude"),
             opencode_home=str(opencode_home),
+            agy_home=str(agy_home),
         )
 
-        assert payload["effective_surfaces"] == ["codex", "claude-code", "opencode"]
+        assert payload["effective_surfaces"] == [
+            "codex",
+            "claude-code",
+            "opencode",
+            "antigravity-app",
+        ]
         assert payload["with_goal_bridge"] is False
         assert (opencode_home / "commands" / "loopx.md").exists()
         assert not (opencode_home / "plugins" / "loopx-goal.js").exists()
         assert not (opencode_home / "loopx" / "goal-bridge-runtime.mjs").exists()
         assert not (opencode_home / "package.json").exists()
+        assert (agy_home / "skills" / "loopx" / "SKILL.md").is_file()
+        assert not (agy_home / "mcp_config.json").exists()
+        assert not (agy_home / "hooks.json").exists()
 
 
 def test_claude_install_routes_global_risks_to_focused_cli(tmp_path: Path) -> None:
@@ -918,10 +929,17 @@ def test_pi_install_does_not_touch_default_all_surfaces(tmp_path: Path) -> None:
         surfaces=["all"],
         codex_home=str(tmp_path / "codex"),
         claude_home=str(tmp_path / "claude"),
+        opencode_home=str(tmp_path / "opencode"),
+        agy_home=str(tmp_path / "agy"),
         pi_project=str(tmp_path),
     )
 
-    assert payload["effective_surfaces"] == ["codex", "claude-code", "opencode"]
+    assert payload["effective_surfaces"] == [
+        "codex",
+        "claude-code",
+        "opencode",
+        "antigravity-app",
+    ]
     assert payload["summary"]["pi_extension_path"] is None
     assert payload["summary"]["pi_runtime_path"] is None
     assert not (tmp_path / ".pi" / "extensions" / "loopx-goal.ts").exists()
@@ -1362,3 +1380,136 @@ def test_antigravity_resident_guidance_is_isolated_to_antigravity_surfaces(tmp_p
     codex_text = (codex_home / "skills" / "loopx" / "SKILL.md").read_text(encoding="utf-8")
     assert "Antigravity App fixed resident session" not in codex_text
     assert "--with-agy-hooks" not in codex_text
+
+
+def test_default_all_surfaces_install_antigravity_skills_into_default_config_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("AGY_HOME", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_HOME", raising=False)
+
+    payload = install_slash_commands(
+        execute=True,
+        codex_home=str(tmp_path / "codex"),
+        claude_home=str(tmp_path / "claude"),
+        opencode_home=str(tmp_path / "opencode"),
+    )
+
+    agy_skills = home / ".gemini" / "config" / "skills"
+    assert payload["ok"] is True
+    assert payload["effective_surfaces"] == [
+        "codex",
+        "claude-code",
+        "opencode",
+        "antigravity-app",
+    ]
+    assert payload["summary"]["antigravity_app_skill_dir"] == str(agy_skills)
+    assert payload["summary"]["antigravity_mcp_path"] is None
+    assert payload["summary"]["antigravity_hooks_path"] is None
+    for skill_name in (
+        "loopx",
+        "loopx-global-summary",
+        "loopx-global-gates",
+        "loopx-global-todos",
+        "loopx-global-risks",
+        "loopx-pr-review",
+        "loopx-deepresearch",
+    ):
+        assert (agy_skills / skill_name / "SKILL.md").is_file()
+    assert not (home / ".gemini" / "config" / "mcp_config.json").exists()
+    assert not (home / ".gemini" / "config" / "hooks.json").exists()
+    assert not (home / ".gemini" / "antigravity-cli").exists()
+    markdown = slash_command_install.render_slash_command_install_markdown(payload)
+    assert f"- antigravity skills: `{agy_skills}`" in markdown
+
+    # User-owned loopx/SKILL.md in ~/.gemini/config/skills is preserved on default install.
+    user_agy_home = tmp_path / "user-agy"
+    user_skill = user_agy_home / "skills" / "loopx" / "SKILL.md"
+    user_skill.parent.mkdir(parents=True)
+    user_skill.write_text("# Custom user loopx skill\n", encoding="utf-8")
+    preserved = install_slash_commands(
+        execute=True,
+        codex_home=str(tmp_path / "codex2"),
+        claude_home=str(tmp_path / "claude2"),
+        opencode_home=str(tmp_path / "opencode2"),
+        agy_home=str(user_agy_home),
+    )
+    agy_loopx_row = next(
+        item
+        for item in preserved["installed"]
+        if item["surface"] == "antigravity-app" and item["command"] == "/loopx"
+    )
+    assert agy_loopx_row["status"] == "skipped_user_file"
+    assert user_skill.read_text(encoding="utf-8") == "# Custom user loopx skill\n"
+
+
+def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
+    tmp_path: Path,
+) -> None:
+    from loopx.skill_install_readback import (
+        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        inspect_skill_install_readback,
+    )
+    from loopx.workflow_skill_install import workflow_skill_install
+
+    # Order 1: workflow-skills first, then default slash-commands (same order as install-local.sh).
+    agy_first = tmp_path / "agy-wf-first"
+    wf_first = workflow_skill_install(
+        execute=True,
+        host_surface="antigravity-app",
+        agy_home=str(agy_first),
+    )
+    assert wf_first["ok"] is True
+    sc_after_wf = install_slash_commands(
+        execute=True,
+        codex_home=str(tmp_path / "codex1"),
+        claude_home=str(tmp_path / "claude1"),
+        opencode_home=str(tmp_path / "opencode1"),
+        agy_home=str(agy_first),
+    )
+    agy_rows_1 = {
+        row["command"]: row["status"]
+        for row in sc_after_wf["installed"]
+        if row["surface"] == "antigravity-app"
+    }
+    assert agy_rows_1["/loopx"] == "unchanged"
+    assert agy_rows_1["/loopx-pr-review"] == "preserved_existing_loopx_skill"
+    readback_1 = inspect_skill_install_readback(
+        skills_dir=agy_first / "skills",
+        required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+    )
+    assert readback_1["ready"] is True
+    assert readback_1["integrity_ok"] is True
+    assert readback_1["digest_mismatches"] == []
+    facades_1 = slash_command_install.inspect_skill_facades(
+        agy_first / "skills",
+        host_surface="antigravity-app",
+    )
+    assert facades_1["loopx"]["readback_status"] == "ready"
+
+    # Order 2: default slash-commands first, then workflow-skills.
+    agy_second = tmp_path / "agy-sc-first"
+    sc_first = install_slash_commands(
+        execute=True,
+        codex_home=str(tmp_path / "codex2"),
+        claude_home=str(tmp_path / "claude2"),
+        opencode_home=str(tmp_path / "opencode2"),
+        agy_home=str(agy_second),
+    )
+    assert sc_first["ok"] is True
+    wf_after_sc = workflow_skill_install(
+        execute=True,
+        host_surface="antigravity-app",
+        agy_home=str(agy_second),
+    )
+    assert wf_after_sc["ok"] is True
+    assert wf_after_sc["entry"]["status"] == "unchanged"
+    assert wf_after_sc["after"]["ready"] is True
+    facades_2 = slash_command_install.inspect_skill_facades(
+        agy_second / "skills",
+        host_surface="antigravity-app",
+    )
+    assert facades_2["loopx"]["readback_status"] == "ready"

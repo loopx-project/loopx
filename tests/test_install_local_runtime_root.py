@@ -202,3 +202,134 @@ def test_install_local_dual_default_registries_conflict_and_runtime_root_overrid
         f"stdout:\n{canary_succeeded.stdout}\nstderr:\n{canary_succeeded.stderr}"
     )
     assert "loopx checkout installed as canary only" in canary_succeeded.stdout, canary_succeeded.stdout
+
+
+def _stage_offline_installer_checkout(tmp_path: Path) -> Path:
+    checkout = tmp_path / "offline-checkout"
+    checkout.mkdir()
+    for name in (
+        "skills",
+        "docs",
+        "man",
+        "examples",
+        ".github",
+        "README.md",
+        "LICENSE",
+        "NOTICE",
+        "LICENSE-MIT",
+        "pyproject.toml",
+        "setup.py",
+        "MANIFEST.in",
+    ):
+        source = REPO_ROOT / name
+        if source.exists():
+            (checkout / name).symlink_to(source)
+    loopx_dir = checkout / "loopx"
+    loopx_dir.mkdir()
+    for entry in (REPO_ROOT / "loopx").iterdir():
+        if entry.name == "hosts":
+            hosts_dir = loopx_dir / "hosts"
+            hosts_dir.mkdir()
+            for host_entry in entry.iterdir():
+                if host_entry.name == "oar_distribution.py":
+                    (hosts_dir / "oar_distribution.py").write_text(
+                        "import sys\nsys.exit(0)\n", encoding="utf-8"
+                    )
+                else:
+                    (hosts_dir / host_entry.name).symlink_to(host_entry)
+        else:
+            (loopx_dir / entry.name).symlink_to(entry)
+    (checkout / "apps").mkdir()
+    scripts = checkout / "scripts"
+    scripts.mkdir()
+    for script in (REPO_ROOT / "scripts").iterdir():
+        if script.name == "chat_bundle.py":
+            continue
+        (scripts / script.name).symlink_to(script)
+    (scripts / "chat_bundle.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    return checkout / "scripts" / "install-local.sh"
+
+
+def test_install_local_installs_antigravity_skills_by_default_and_respects_explicit_skills_dir(
+    tmp_path: Path,
+) -> None:
+    from loopx.skill_install_readback import (
+        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        inspect_skill_install_readback,
+    )
+    from loopx.slash_command_install import inspect_skill_facades
+
+    installer = _stage_offline_installer_checkout(tmp_path)
+    home = tmp_path / "home"
+    empty_cwd = tmp_path / "clean-cwd"
+    empty_cwd.mkdir()
+    base_env = _clean_install_env(home)
+    base_env.pop("AGY_HOME", None)
+    base_env.pop("ANTIGRAVITY_HOME", None)
+
+    result = subprocess.run(
+        ["bash", str(installer)],
+        cwd=empty_cwd,
+        env={
+            **base_env,
+            "LOOPX_PREBUILT_RUNTIME": "1",
+            "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
+            "LOOPX_PROMOTE_DEFAULT": "1",
+            "LOOPX_INSTALL_CANARY": "0",
+            "LOOPX_INSTALL_SKILL": "1",
+            "LOOPX_INSTALL_SLASH_COMMANDS": "1",
+            "LOOPX_INSTALL_REVALIDATE_EXTENSIONS": "0",
+            "LOOPX_RELEASE_ID": "antigravity-default-skills",
+        },
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    agy_skills = home / ".gemini" / "config" / "skills"
+    assert (agy_skills / "loopx" / "SKILL.md").is_file()
+    assert (agy_skills / "loopx-project" / "SKILL.md").is_file()
+    assert (agy_skills / "loopx-global-summary" / "SKILL.md").is_file()
+    assert not (home / ".gemini" / "config" / "mcp_config.json").exists()
+    assert not (home / ".gemini" / "config" / "hooks.json").exists()
+    assert f"- antigravity skills: {agy_skills}" in result.stdout, result.stdout
+    assert f"antigravity skills: {agy_skills}" in result.stdout, result.stdout
+
+    readback = inspect_skill_install_readback(
+        skills_dir=agy_skills,
+        required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+    )
+    assert readback["ready"] is True, readback
+    assert readback["integrity_ok"] is True, readback
+    assert readback["digest_mismatches"] == []
+    facades = inspect_skill_facades(agy_skills, host_surface="antigravity-app")
+    assert facades["loopx"]["readback_status"] == "ready", facades["loopx"]
+
+    # Explicit LOOPX_SKILLS_DIR with slash commands skipped keeps workflow writes scoped.
+    scoped_home = tmp_path / "scoped-home"
+    scoped_skills = tmp_path / "custom-skills"
+    scoped_env = _clean_install_env(scoped_home)
+    scoped_env.pop("AGY_HOME", None)
+    scoped_env.pop("ANTIGRAVITY_HOME", None)
+    scoped = subprocess.run(
+        ["bash", str(installer)],
+        cwd=empty_cwd,
+        env={
+            **scoped_env,
+            "LOOPX_PREBUILT_RUNTIME": "1",
+            "LOOPX_RUNTIME_ROOT": str(scoped_home / ".loopx"),
+            "LOOPX_PROMOTE_DEFAULT": "1",
+            "LOOPX_INSTALL_CANARY": "0",
+            "LOOPX_INSTALL_SKILL": "1",
+            "LOOPX_SKILLS_DIR": str(scoped_skills),
+            "LOOPX_INSTALL_SLASH_COMMANDS": "0",
+            "LOOPX_INSTALL_REVALIDATE_EXTENSIONS": "0",
+            "LOOPX_RELEASE_ID": "antigravity-scoped-skills",
+        },
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert scoped.returncode == 0, f"stdout:\n{scoped.stdout}\nstderr:\n{scoped.stderr}"
+    assert (scoped_skills / "loopx" / "SKILL.md").is_file()
+    assert not (scoped_home / ".gemini" / "config" / "skills").exists()
