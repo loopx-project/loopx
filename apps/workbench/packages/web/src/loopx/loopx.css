@@ -277,7 +277,7 @@
 
 /* Steward S1 unified entry: calm 2-row composer, @ session popover, and frameless local rows. */
 .steward-composer .composer-anchor { position: relative; }
-.steward-composer .composer-box:focus-within { border-color: var(--loop-kbd-focus); }
+.steward-composer .composer-box:focus-within { border-color: var(--border-strong); }
 .steward-mention-btn { font-weight: 500; }
 .steward-mention-btn:disabled { opacity: 0.45; cursor: default; }
 .steward-mention-at { font-weight: 600; font-size: 13px; line-height: 1; }
@@ -2642,7 +2642,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 34px;
+  height: 32px;
   padding: 0 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);

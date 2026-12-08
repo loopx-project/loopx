@@ -2972,7 +2972,8 @@ html.list-open body {
 }
 
 .composer-box.collapsed .composer-bar > .pop,
-.composer-box.collapsed .composer-bar > .composer-add {
+.composer-box.collapsed .composer-bar > .composer-add,
+.composer-box.collapsed .composer-bar > .steward-mention-btn {
   order: -1;
 }
 
@@ -15975,13 +15976,13 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   bottom: 0;
   z-index: 6;
   pointer-events: none;
-  padding: 0 16px calc(12px + var(--safe-bottom));
+  padding: 8px 16px calc(14px + var(--safe-bottom));
 }
 .steward-composer-slot::before {
   content: '';
   position: absolute;
-  inset: -40px 0 0;
-  background: linear-gradient(transparent, var(--bg) 40px);
+  inset: -20px 0 0;
+  background: linear-gradient(transparent, var(--bg) 20px);
   pointer-events: none;
 }
 .steward-composer-inner {
@@ -15997,9 +15998,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   margin-inline: auto;
   padding: 0;
   pointer-events: auto;
-}
-.steward-composer textarea {
-  max-height: 180px;
 }
 /* Pending Goals float as a quiet frosted thumb chip above the steward composer until tapped. */
 .steward-asks {
@@ -16138,12 +16136,10 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 @media (max-width: 640px) {
   .overview-goal-actions .overview-more,
   .overview-goal-actions .goal-lifecycle { min-height: 32px; }
-  .steward-composer-slot { padding: 0 12px calc(8px + var(--safe-bottom)); }
   .steward-ask-orb { min-height: 36px; padding: 0 10px; font-size: 12.5px; }
   .steward-tray { max-height: min(44dvh, 360px); display: flex; flex-direction: column; }
   .steward-tray-body { max-height: min(38dvh, 310px); flex: 1 1 auto; min-height: 0; }
   .steward-tray .main-dock-close { width: 44px; height: 44px; }
-  .steward-mention-btn { min-height: 36px; }
   .steward-tray-row, .steward-tray-more { min-height: 42px; }
 }
 
@@ -16188,7 +16184,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   gap: 10px;
   width: min(560px, calc(100% - 40px));
   margin: 0 auto;
-  padding: 64px 0 calc(116px + 6vh);
+  padding: 24px 0 calc(96px + 6vh);
   text-align: center;
 }
 .steward-greeting-mark { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 2px; }
@@ -16214,20 +16210,25 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   overflow-y: auto;
   overscroll-behavior: contain;
   /* The column is centred by padding, not by narrowing the box, so the scrollbar is the pane's own.
-     Top & bottom clearances let messages sit cleanly below the floating glass topbar and above the composer. */
-  padding: calc(70px + var(--safe-top, 0px)) max(16px, calc((100% - var(--content-w)) / 2)) var(--steward-composer-clearance, calc(136px + var(--safe-bottom, 0px)));
-  scroll-padding-bottom: var(--steward-composer-clearance, calc(136px + var(--safe-bottom, 0px)));
+     Top & bottom clearances match regular chat's 24px rhythm and dynamically clear the composer. */
+  padding: 24px max(16px, calc((100% - var(--content-w)) / 2)) var(--steward-composer-clearance, calc(96px + var(--safe-bottom, 0px)));
+  scroll-padding-bottom: var(--steward-composer-clearance, calc(96px + var(--safe-bottom, 0px)));
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 16px;
 }
 
-/* Align assistant action row cleanly beneath Steward answers (same rhythm as ThreadView). */
-.steward-chat .steward-message-actions {
-  margin-top: -6px;
+@media (min-width: 900px) {
+  .steward-composer-slot {
+    padding: 8px 24px 18px;
+  }
+  .steward-messages {
+    padding-left: max(24px, calc((100% - var(--content-w)) / 2));
+    padding-right: max(24px, calc((100% - var(--content-w)) / 2));
+  }
 }
 
 /* The greeting replaces the pane; flex above would otherwise out-shout [hidden]. */
