@@ -8,6 +8,7 @@ import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { TODO_COMPLETION_RECOVERIES } from "../todos/completion_state.ts";
 import { id as todoId, readResume, taskClass } from "../todos/read_codec.ts";
 import { indexInferredSuccessors } from "../todos/succession.ts";
+import { readBlockedReviewRevision, UNCONDITIONED_BLOCKED_BACKLOG } from "../todos/backlog_hygiene.ts";
 import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
 import { projectProgressDelta } from "./progress_delta.ts";
 
@@ -40,7 +41,6 @@ const ACCEPTANCE_HOLD_TRIGGERS = new Set(["goal_acceptance_stale", "goal_accepta
 // A vision gap dominates the ordinary outcome gap's discharge policy, so the
 // same scalar receipt can retain a mixed review after its work links change.
 const SCALAR_REVIEW_KINDS = new Set(["goal_outcome_uncovered", "vision_acceptance_gap", "monitor_no_change_streak"]);
-const UNCONDITIONED_BLOCKED_BACKLOG = "unconditioned_blocked_backlog";
 const RECONSTRUCTIBLE_REVIEW_KINDS = new Set([
   ...SCALAR_REVIEW_KINDS, "periodic_review_due", UNCONDITIONED_BLOCKED_BACKLOG,
 ]);
@@ -150,6 +150,14 @@ export function parseDelegationReviewCheckpoints(value: unknown): JsonObject[] |
   }
   if (!kinds.has(INCOMING_DELEGATION_REVIEW_KIND)) return null;
   return kinds.size === 1 || kinds.has("vision_acceptance_gap") ? checkpoints : null;
+}
+
+export function parseReceiptReviewCheckpoints(kind: unknown, value: unknown): JsonObject[] | null {
+  if (kind === INCOMING_DELEGATION_REVIEW_KIND) return parseDelegationReviewCheckpoints(value);
+  if (kind === UNCONDITIONED_BLOCKED_BACKLOG && readBlockedReviewRevision(value)) {
+    return [{kind, frontier_revision: value}];
+  }
+  return null;
 }
 
 function packDelegationReviewCheckpoints(triggers: unknown[]): string | null {
@@ -495,10 +503,10 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
       BARE_SHA256_PATTERN.test(reviewDigest) &&
       createHash("sha256").update(AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION, "utf8").digest("hex") === reviewDigest
     ? AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION : null;
-  const checkpoints = parseDelegationReviewCheckpoints(review.trigger_checkpoints);
+  const checkpoints = parseReceiptReviewCheckpoints(reviewKind, review.trigger_checkpoints);
   const checkpointStop = reviewContractStop ?? (reviewStop && reviewStop.length <= 240 &&
       reviewStop !== AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION ? reviewStop : null);
-  if (request.guard_scoped && reviewKind === INCOMING_DELEGATION_REVIEW_KIND &&
+  if (request.guard_scoped &&
       checkpoints !== null && (checkpoints.length > 1 || reviewStop !== null) &&
       checkpointStop !== null && typeof request.agent_id === "string" && request.agent_id.trim()) {
     return {obligation: {schema_version: "autonomous_replan_obligation_v0",
@@ -512,6 +520,7 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
   // A newer request or revision may produce the same kind and stop clause.
   // Its frontier must never be borrowed to close this admitted review.
   if (request.guard_scoped && current !== null && reviewKind !== INCOMING_DELEGATION_REVIEW_KIND &&
+      reviewKind !== UNCONDITIONED_BLOCKED_BACKLOG &&
       currentReviewKind === reviewKind &&
       currentStop !== null && (currentStop === reviewStop ||
         (BARE_SHA256_PATTERN.test(reviewDigest) &&
@@ -544,7 +553,7 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
       stop_condition: reviewStop, triggers: [{kind: reviewKind}],
       selection_binding: "heartbeat_receipt"}};
   }
-  if (request.guard_scoped && current === null &&
+  if (request.guard_scoped && (current === null || reviewKind === UNCONDITIONED_BLOCKED_BACKLOG) &&
       RECONSTRUCTIBLE_REVIEW_KINDS.has(reviewKind) && reviewContractStop !== null &&
       typeof request.agent_id === "string" && request.agent_id.trim()) {
     return {obligation: {schema_version: "autonomous_replan_obligation_v0",
@@ -779,8 +788,11 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   if (request.operation === "receipt_review_source") {
     const triggers = Array.isArray(obligation.triggers) ? obligation.triggers : [];
     const stop = obligation.stop_condition;
-    const checkpoints = packDelegationReviewCheckpoints(triggers);
-    const kind = checkpoints === null ? receiptReviewKind(obligation) : INCOMING_DELEGATION_REVIEW_KIND;
+    const delegationCheckpoints = packDelegationReviewCheckpoints(triggers);
+    const kind = delegationCheckpoints === null ? receiptReviewKind(obligation) : INCOMING_DELEGATION_REVIEW_KIND;
+    const blockedRevision = kind === UNCONDITIONED_BLOCKED_BACKLOG ? object(triggers[0]).frontier_revision : null;
+    const checkpoints = typeof blockedRevision === "string" && readBlockedReviewRevision(blockedRevision)
+      ? blockedRevision : delegationCheckpoints;
     // A simple review stores only its kind and complete stop contract. Other
     // mixed, restricted, lifecycle and capability obligations must retain
     // source-specific evidence and discharge rules through their own owners.

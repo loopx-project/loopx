@@ -901,7 +901,7 @@ def build_goal_frontier_projection_context_from_status(
         from ...work_items.replan_context_codec import project_blocked_backlog_trigger
 
         trigger = project_blocked_backlog_trigger(
-            agent_id=agent_id, source_status=status_payload, todo_items=agent_todo_source_items,
+            goal_id=goal_id, agent_id=agent_id, source_status=status_payload, todo_items=agent_todo_source_items,
         )
         if trigger is not None:
             frontier_replan_obligation = build_autonomous_replan_obligation_payload(

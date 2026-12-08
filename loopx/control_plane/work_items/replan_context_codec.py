@@ -193,16 +193,36 @@ def _backlog_observed_at(status: Mapping[str, Any] | None) -> str | None:
 
 
 def project_blocked_backlog_trigger(
-    *, agent_id: str, source_status: Mapping[str, Any], todo_items: Iterable[Mapping[str, Any]],
+    *, goal_id: str, agent_id: str, source_status: Mapping[str, Any], todo_items: Iterable[Mapping[str, Any]],
 ) -> dict[str, Any] | None:
     from .replan_history_codec import project_replan_request
 
     observed_at = _backlog_observed_at(source_status)
-    if observed_at is None:
+    if observed_at is None or not isinstance(source_status.get("run_history"), Mapping):
         return None
+    goal_ref = source_status.get("goal_ref")
+    if goal_ref is None and source_status.get("registry"):
+        from ...agent_registry import load_goal_from_registry
+
+        goal = load_goal_from_registry(Path(str(source_status["registry"])), goal_id)
+        if goal and goal.get("goal_instance_id"):
+            goal_ref = {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}
+    # The idle fallback needs coverage beyond the latest displayed ACK. Keep
+    # this evidence read off the normal admission path.
+    runs = replan_history_from_status(source_status, goal_id)
+    fields = (
+        "goal_id", "agent_id", "generated_at", "goal_ref", "todo_id", "turn_instance_id",
+        "settlement_identity", "replan_obligation_id", "autonomous_replan_ack",
+    )
+    rows = replan_evidence_rows(
+        ({key: run[key] for key in fields if key in run}
+         for run in runs if "autonomous_replan_ack" in run and "settlement_identity" in run),
+        goal_id=goal_id, agent_id=agent_id, include_decisions=True,
+    )
     try:
         return cast(dict[str, Any] | None, project_replan_request({
-            "operation": "blocked_backlog_review", "agent_id": agent_id,
+            "operation": "blocked_backlog_review", "goal_id": goal_id, "agent_id": agent_id,
+            "goal_ref": goal_ref, "rows": rows,
             "todo_items": [{key: item[key] for key in _BACKLOG_TODO_FIELDS if key in item} for item in todo_items],
             "backlog_observed_at": observed_at,
         }, method="work_item.replan_context")["trigger"])

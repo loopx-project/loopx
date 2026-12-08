@@ -18,7 +18,8 @@ import {passesMetaGoalVerification, selectOrdinaryWorkYardstick, settledMetaGoal
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
-import {projectUnconditionedBlockedReview} from "../todos/backlog_hygiene.ts";
+import {projectUnconditionedBlockedReview, readBlockedReviewRevision,
+  UNCONDITIONED_BLOCKED_BACKLOG} from "../todos/backlog_hygiene.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
@@ -291,6 +292,32 @@ function inGoalScope(current: JsonObject | null, recorded: unknown): boolean {
   const ref = objectOrNull(recorded);
   return current ? ref?.goal_id === current.goal_id && ref?.goal_instance_id === current.goal_instance_id
     : recorded == null;
+}
+
+function acknowledgedBlockedReviewRevisions(request: JsonObject, agent: string): Set<string> {
+  const revisions = new Set<string>();
+  const goalRef = objectOrNull(request.goal_ref);
+  for (const row of objects(request.rows, "blocked review history")) {
+    const source = objectOrNull(row._source_facts);
+    const ack = objectOrNull(source?.autonomous_replan_ack);
+    const delta = objectOrNull(ack?.semantic_delta);
+    if (row.agent_id !== agent || row.goal_id !== request.goal_id || !source ||
+        !inGoalScope(goalRef, source.goal_ref) ||
+        objectOrNull(source.settlement_identity)?.binding_kind !== "autonomous_replan" ||
+        !recordedDecisionBindingMatches(row, source, delta) ||
+        ack?.schema_version !== "autonomous_replan_ack_v0" || ack.recorded !== true ||
+        delta?.schema_version !== "replan_semantic_delta_v0" || delta.accepted !== true ||
+        !Array.isArray(delta.satisfying_outcomes) || !delta.satisfying_outcomes.length ||
+        !Array.isArray(delta.trigger_checkpoints)) continue;
+    for (const raw of delta.trigger_checkpoints) {
+      const checkpoint = objectOrNull(raw);
+      if (checkpoint?.kind !== UNCONDITIONED_BLOCKED_BACKLOG) continue;
+      for (const revision of readBlockedReviewRevision(checkpoint.frontier_revision) ?? []) {
+        revisions.add(revision);
+      }
+    }
+  }
+  return revisions;
 }
 
 function plannedTodoIds(source: JsonObject): string[] {
@@ -1095,14 +1122,17 @@ export function projectReplanContext(
   const settled = read ? {read, readExecutedMeasurements: measurements?.executedCandidateMeasurements} : undefined;
   if (request.operation === "validate") return validateReplanContext(request.context);
   if (request.operation === "blocked_backlog_review") {
+    const agent = identifier(request.agent_id, "agent_id");
     const review = projectUnconditionedBlockedReview(
-      objects(request.todo_items, "Todo source"), identifier(request.agent_id, "agent_id"),
+      objects(request.todo_items, "Todo source"), agent,
       requireNonEmptyString(request.backlog_observed_at, "backlog_observed_at"),
+      acknowledgedBlockedReviewRevisions(request, agent),
     );
     return {trigger: review ? {
-      kind: "unconditioned_blocked_backlog",
+      kind: UNCONDITIONED_BLOCKED_BACKLOG,
       frontier_revision: review.frontier_revision,
       todo_ids: review.findings.map(finding => finding.todo_id),
+      truncated_finding_count: review.truncated_finding_count,
     } : null};
   }
   if (request.operation !== "project" && request.operation !== "resolve" && request.operation !== "review_evidence" &&
@@ -1257,9 +1287,14 @@ export function projectReplanContext(
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
   const todoMetaGoals = agent && request.todo_items != null
     ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements) : [];
+  const reviewTrigger = Array.isArray(obligation?.triggers) ? obligation.triggers.map(objectOrNull)
+    .find(trigger => trigger?.kind === UNCONDITIONED_BLOCKED_BACKLOG) : null;
+  const reviewRevision = typeof reviewTrigger?.frontier_revision === "string"
+    ? reviewTrigger.frontier_revision : undefined;
   const backlogReview = obligation && agent && Array.isArray(request.todo_items) &&
-    typeof request.backlog_observed_at === "string"
-    ? projectUnconditionedBlockedReview(request.todo_items, agent, request.backlog_observed_at)
+    typeof request.backlog_observed_at === "string" && (!reviewTrigger || reviewRevision)
+    ? projectUnconditionedBlockedReview(request.todo_items, agent, request.backlog_observed_at,
+      new Set(), reviewRevision)
     : null;
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
@@ -1269,6 +1304,7 @@ export function projectReplanContext(
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     stride_strategy: strideStrategy,
     ...(followthrough ? {decision_followthrough: followthrough} : {}),
+    ...(backlogReview && reviewRevision ? {backlog_review_revision: backlogReview.frontier_revision} : {}),
     ...(metaGoalBasis.length ? {todo_meta_goals: metaGoalBasis} : {}),
     ...(exploreBasis ? {explore_basis: exploreBasis} : {})});
   const context: JsonObject = {
@@ -1285,7 +1321,10 @@ export function projectReplanContext(
   context.stride_strategy = strideStrategy;
   if (followthrough) context.decision_followthrough = followthrough;
   if (todoMetaGoals.length) context.todo_meta_goals = todoMetaGoals;
-  if (backlogReview) context.backlog_hygiene = backlogReview;
+  if (backlogReview) context.backlog_hygiene = {
+    ...backlogReview,
+    truncated_finding_count: reviewTrigger?.truncated_finding_count ?? backlogReview.truncated_finding_count,
+  };
   if (exploreBasis) context.explore_basis = exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission
   // context. They must not change the original context or bounded basis IDs.

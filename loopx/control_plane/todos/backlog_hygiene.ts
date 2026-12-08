@@ -677,9 +677,24 @@ export function triageTodoBacklogHygiene(
   };
 }
 
+export const UNCONDITIONED_BLOCKED_BACKLOG = "unconditioned_blocked_backlog";
+const BLOCKED_REVIEW_BATCH_SIZE = 5;
+const BLOCKED_REVIEW_REVISION_PREFIX = "blocked.";
+
+/** An opaque bounded set of Todo revisions, in canonical order. The same
+ * value binds the candidate batch, guard receipt and accepted checkpoint. */
+export function readBlockedReviewRevision(value: unknown): string[] | null {
+  if (typeof value !== "string" || !value.startsWith(BLOCKED_REVIEW_REVISION_PREFIX)) return null;
+  const revisions = value.slice(BLOCKED_REVIEW_REVISION_PREFIX.length).split(".");
+  return revisions.length <= BLOCKED_REVIEW_BATCH_SIZE &&
+    revisions.every((revision, index) => /^[a-f0-9]{24}$/.test(revision) &&
+      (index === 0 || revisions[index - 1] < revision)) ? revisions : null;
+}
+
 /** Read-only evidence for an admitted Agent review, before the display cap. */
 export function projectUnconditionedBlockedReview(
   todos: readonly unknown[], agent: string, observedAt: string,
+  acknowledged: ReadonlySet<string>, admittedRevision?: string,
 ) {
   const candidates = new Map<string, Record<string, unknown>>();
   for (const raw of todos) {
@@ -693,19 +708,28 @@ export function projectUnconditionedBlockedReview(
   }
   if (!candidates.size) return null;
 
+  const admitted = admittedRevision === undefined ? null : readBlockedReviewRevision(admittedRevision);
+  if (admittedRevision !== undefined && admitted === null) return null;
+  const revisions = new Map<string, string>();
   const report = triageTodoBacklogHygiene(
-    {todos, options: {agent_id: agent, observed_at: observedAt, max_findings: 5}},
-    finding => candidates.has(finding.todo_id) && finding.severity === "high",
+    {todos, options: {agent_id: agent, observed_at: observedAt, max_findings: BLOCKED_REVIEW_BATCH_SIZE}},
+    finding => {
+      const source = candidates.get(finding.todo_id);
+      if (!source || finding.severity !== "high") return false;
+      const revision = sha256Hex(canonicalJson({
+        todo_id: finding.todo_id, finding_code: finding.finding_code,
+        claimed_by: finding.claimed_by, priority: finding.priority,
+        updated_at: source.updated_at ?? source.created_at ?? null,
+        reason: source.reason ?? null,
+      })).slice(0, 24);
+      revisions.set(finding.todo_id, revision);
+      return admitted ? admitted.includes(revision) : !acknowledged.has(revision);
+    },
   );
   if (!report.findings.length) return null;
-  const frontierRevision = sha256Hex(canonicalJson(report.findings.map(finding => {
-    const source = candidates.get(finding.todo_id)!;
-    return {
-      todo_id: finding.todo_id, finding_code: finding.finding_code,
-      claimed_by: finding.claimed_by, priority: finding.priority,
-      updated_at: source.updated_at ?? source.created_at ?? null,
-    };
-  }).sort((a, b) => a.todo_id.localeCompare(b.todo_id))));
+  const frontierRevision = BLOCKED_REVIEW_REVISION_PREFIX +
+    report.findings.map(finding => revisions.get(finding.todo_id)!).sort().join(".");
+  if (admittedRevision !== undefined && frontierRevision !== admittedRevision) return null;
   return {
     observed_at: report.observed_at,
     frontier_revision: frontierRevision,
