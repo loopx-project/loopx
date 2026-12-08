@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -71,7 +72,7 @@ def _collector_routes(
 
 
 def inspect_routed_lark_event_inbox(
-    *, project: str | Path, config_path: str | Path, limit: int = 20
+    *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
     """Drain one inbox or a collector's isolated route inboxes as one lane."""
 
@@ -81,6 +82,7 @@ def inspect_routed_lark_event_inbox(
             project=project,
             config_path=config_path,
             limit=limit,
+            material_only=material_only,
         )
     root, routes = _collector_routes(project=project, config_path=config_path)
     items: list[dict[str, Any]] = []
@@ -91,6 +93,7 @@ def inspect_routed_lark_event_inbox(
             project=root,
             config_path=route["event_inbox_config_ref"],
             limit=100,
+            material_only=material_only,
         )
         statuses.append(status)
         guidance = status.get("reply_guidance")
@@ -151,25 +154,136 @@ def inspect_routed_lark_event_inbox(
     }
 
 
+def _material_page_ref(project: str | Path, config_path: str | Path, page: Mapping[str, Any]) -> str:
+    config = (Path(project).expanduser() / Path(config_path).expanduser()).resolve()
+    scope = [str(config), page["items"], page.get("reply_guidance")]
+    encoded = json.dumps(scope, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def material_review_page(
+    *, project: str | Path, config_path: str | Path, limit: int, expected: str | None = None,
+) -> dict[str, Any]:
+    """Bind the bounded, ordered material read to its local inbox configuration."""
+    if not 1 <= limit <= 100:
+        raise ValueError("material review limit must be between 1 and 100")
+    page = inspect_routed_lark_event_inbox(
+        project=project, config_path=config_path, limit=limit, material_only=True,
+    )
+    ref = _material_page_ref(project, config_path, page)
+    if expected is not None and ref != expected:
+        raise ValueError("material review page changed; read a fresh quota decision")
+    return {**page, "material_review_page_ref": ref}
+
+
+def verify_material_review_page(
+    *, project: str | Path, config_path: str | Path, page: object, expected: str,
+) -> dict[str, Any]:
+    """Check dispositions against the original private drain, even after it leaves the queue."""
+    if not isinstance(page, dict) or not isinstance(page.get("items"), list) or not 1 <= len(page["items"]) <= 100:
+        raise ValueError("expected a nonempty original material page")
+    if page.get("material_review_page_ref") != expected or _material_page_ref(project, config_path, page) != expected:
+        raise ValueError("original material page does not match the expected reference")
+
+    routed = lark_inbox_config_kind(project=project, config_path=config_path) != "inbox"
+    if routed:
+        _, routes = _collector_routes(project=project, config_path=config_path)
+        configs = {r["route_key"]: r["inbox"] for r in routes}
+    else:
+        configs = {None: load_lark_event_inbox_config(project=project, config_path=config_path)}
+
+    settled = 0
+    for item in page["items"]:
+        if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
+            raise ValueError("invalid event in the original material page")
+        route = item.get("route_key") if routed else None
+        if routed and not isinstance(route, str):
+            raise ValueError("invalid route in the original material page")
+        config = configs.get(route)
+        if config is None or not config["enabled"]:
+            continue
+        event = {k: v for k, v in item.items() if k != "reply_guidance"} if routed else item
+        observation = read_material_review(config, item["message_id"], reviewed_event=event)
+        if observation.get("status") == "committed" and observation.get("acknowledged") is True:
+            settled += 1
+    return {
+        "ok": settled == len(page["items"]),
+        "schema_version": "lark_material_review_page_verification_v0",
+        "material_review_page_ref": expected,
+        "item_count": len(page["items"]),
+        "settled_count": settled,
+        "write_performed": False,
+    }
+
+
 def project_routed_lark_event_inbox_urgency(
-    *, project: str | Path, config_path: str | Path
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    allowed_reply_routes: Sequence[str] | None = None,
+    defer_material_review_preemption: bool = False,
 ) -> dict[str, Any]:
     """Aggregate route urgency without returning messages or route identities."""
 
+    result = _routed_urgency(
+        project=project,
+        config_path=config_path,
+        allowed_reply_routes=allowed_reply_routes,
+        defer_material_review_preemption=defer_material_review_preemption,
+    )
+    if result.get("material_review_due"):
+        page = material_review_page(
+            project=project, config_path=config_path, limit=result["material_review_drain_limit"],
+        )
+        if page["items"]:
+            result["material_review_page_ref"] = page["material_review_page_ref"]
+        else:
+            result["material_review_due"] = False
+    return result
+
+
+def _routed_urgency(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    allowed_reply_routes: Sequence[str] | None = None,
+    defer_material_review_preemption: bool = False,
+) -> dict[str, Any]:
+    allowed_reply_set = (
+        {str(route) for route in allowed_reply_routes}
+        if allowed_reply_routes is not None
+        else None
+    )
     kind = lark_inbox_config_kind(project=project, config_path=config_path)
     if kind == "inbox":
-        return project_lark_event_inbox_urgency(
+        projection = project_lark_event_inbox_urgency(
             project=project,
             config_path=config_path,
         )
+        if allowed_reply_set is not None:
+            route_key = str(
+                load_lark_event_inbox_config(
+                    project=project, config_path=config_path
+                ).get("route_key")
+                or "default"
+            )
+            if route_key not in allowed_reply_set:
+                projection["reply_due"] = False
+        if defer_material_review_preemption:
+            projection["material_review_due"] = False
+        return projection
     root, routes = _collector_routes(project=project, config_path=config_path)
-    projections = [
-        project_lark_event_inbox_urgency(
-            project=root,
-            config_path=route["event_inbox_config_ref"],
+    route_projections = [
+        (
+            str(route["route_key"]),
+            project_lark_event_inbox_urgency(
+                project=root,
+                config_path=route["event_inbox_config_ref"],
+            ),
         )
         for route in routes
     ]
+    projections = [projection for _, projection in route_projections]
     oldest_values = [
         str(projection.get("oldest_pending_at"))
         for projection in projections
@@ -189,6 +303,18 @@ def project_routed_lark_event_inbox_urgency(
         "material_review_count",
         "material_attachment_count",
     )
+    reply_due = any(
+        projection.get("reply_due") is True
+        and (allowed_reply_set is None or route_key in allowed_reply_set)
+        for route_key, projection in route_projections
+    )
+    material_review_due = (
+        False
+        if defer_material_review_preemption
+        else any(
+            projection.get("material_review_due") is True for projection in projections
+        )
+    )
     result: dict[str, Any] = {
         "schema_version": "lark_event_inbox_urgency_v1",
         "enabled": all(projection.get("enabled") is True for projection in projections),
@@ -201,12 +327,8 @@ def project_routed_lark_event_inbox_urgency(
         ),
         "oldest_pending_at": min(oldest_values) if oldest_values else None,
         "oldest_pending_age_seconds": max(age_values) if age_values else None,
-        "reply_due": any(
-            projection.get("reply_due") is True for projection in projections
-        ),
-        "material_review_due": any(
-            projection.get("material_review_due") is True for projection in projections
-        ),
+        "reply_due": reply_due,
+        "material_review_due": material_review_due,
         "material_review_drain_limit": min(
             (
                 int(projection.get("material_review_drain_limit") or 20)
@@ -418,6 +540,9 @@ def ingest_routed_lark_event_inbox(
     config_path: str | Path,
     events: Sequence[object],
     execute: bool = False,
+    recover_history_parent: bool = False,
+    verified_create_times: Mapping[str, str] | None = None,
+    verified_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Backfill collector events by configured chat without cross-route fallback."""
 
@@ -428,6 +553,9 @@ def ingest_routed_lark_event_inbox(
             config_path=config_path,
             events=events,
             execute=execute,
+            recover_history_parent=recover_history_parent,
+            verified_create_times=verified_create_times,
+            verified_identities=verified_identities,
         )
     _, routes = _collector_routes(project=project, config_path=config_path)
     by_chat = {str(route["chat_id"]): route for route in routes}
@@ -452,9 +580,19 @@ def ingest_routed_lark_event_inbox(
             config_path=route_config,
             events=values,
             execute=execute,
+            recover_history_parent=recover_history_parent,
+            verified_create_times=verified_create_times,
+            verified_identities=verified_identities,
         )
         for route_config, values in grouped.items()
     ]
+    verified_times_out: dict[str, str] = {}
+    verified_identities_out: dict[str, dict[str, str]] = {}
+    if recover_history_parent:
+        for receipt in receipts:
+            verified_times_out.update(receipt.get("verified_create_times") or {})
+            for mid, fields in (receipt.get("verified_identities") or {}).items():
+                verified_identities_out.setdefault(mid, {}).update(fields)
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v1",
@@ -470,6 +608,14 @@ def ingest_routed_lark_event_inbox(
         ),
         "write_performed": any(
             receipt.get("write_performed") is True for receipt in receipts
+        ),
+        **(
+            {
+                "verified_create_times": verified_times_out,
+                "verified_identities": verified_identities_out,
+            }
+            if recover_history_parent
+            else {}
         ),
         "route_count": len(grouped),
         "local_private_content_returned": False,

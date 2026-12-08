@@ -532,6 +532,83 @@ def _full_review_body(
     return fallback + (Path(__file__).parents[1] / "examples/fixtures/pr-review.body.md").read_text().replace("HEAD_OID", head).replace("VERDICT", verdict)
 
 
+@pytest.mark.parametrize("failures", [1, 2])
+@pytest.mark.parametrize("exact_target", [False, True])
+@pytest.mark.parametrize("approved", [False, True])
+def test_required_review_history_recovers_without_inventing_coverage(
+    monkeypatch, failures: int, exact_target: bool, approved: bool,
+) -> None:
+    author = "automation"
+    verdict = "APPROVE" if approved else "REQUEST_CHANGES"
+    existing = _full_review_body(HEAD_1, verdict=verdict, author_fallback=True)
+    body = "Reviewer: model_agent · gpt-6.2-sol · OpenAI · runtime_reported\n\n" + existing
+    listed = _rows()[0] | {"author": {"login": author}, "reviewDecision": "REVIEW_REQUIRED"}
+    review = {
+        "author": {"login": author}, "commit": {"oid": HEAD_1},
+        "state": "COMMENTED", "body": body, "submittedAt": "2026-08-12T01:00:00Z",
+    }
+    history_attempts = 0
+
+    def github(args, *, cwd=None):
+        nonlocal history_attempts
+        assert "statusCheckRollup" not in ",".join(args)
+        if args[:2] == ["pr", "list"]:
+            return [dict(listed)]
+        if args[:3] == ["api", "--paginate", "--slurp"]:
+            assert args[-1] == "repos/owner/repo/pulls/1/reviews?per_page=100"
+            history_attempts += 1
+            if history_attempts <= failures:
+                raise OSError("review history unavailable")
+            return [[{
+                "id": 19, "commit_id": HEAD_1, "state": "COMMENTED", "body": body,
+                "submitted_at": review["submittedAt"],
+                "user": {"login": author, "type": "User"},
+                "html_url": "https://github.com/owner/repo/pull/1#pullrequestreview-19",
+            }]]
+        if "reviews" in args[args.index("--json") + 1].split(","):
+            return _fake_run_gh_json(args, cwd=cwd) | {"reviews": [review]}
+        return dict(listed)
+
+    if exact_target:
+        def read():
+            return github_source_module.scan_github_pull_request_targets(
+                repository="owner/repo", exact_heads=[f"1@{HEAD_1}"],
+                run_gh_json=github, wait_for_ci=False, model_review_coverage=True,
+            )
+
+        if failures == 2:
+            with pytest.raises(RuntimeError, match="detail read was incomplete"):
+                read()
+            assert history_attempts == 2
+            return
+        scan = read()
+    else:
+        monkeypatch.setattr(pr_review_module, "_run_gh_json", github)
+        scan = pr_review_module.scan_github_pull_requests(
+            repo="owner/repo", limit=10, wait_for_ci=False, model_review_coverage=True,
+        )
+
+    recovered = failures == 1
+    assert history_attempts == 2
+    assert scan["complete"] is recovered
+    assert scan["states"][0]["detail_read_failures"] == (0 if recovered else 1)
+    packet = pr_review_module.build_pr_review_packet(
+        pull_requests=scan["pull_requests"], repository="owner/repo", limit=10,
+        source="fixture", source_scan=scan, reviewer_login=author,
+        reviewer_model_family="gpt", wait_for_ci=False,
+    )
+    item = packet["pull_requests"][0]
+    assert item["review_conclusion"]["verdict"] == verdict
+    assert packet["result_completeness"]["complete"] is recovered
+    if recovered:
+        expected = "qualify_pull_request_merge_readiness" if approved else "rereview_pull_request_exact_head"
+        assert item["review_action_kind"] == expected
+    else:
+        assert item["review_action_kind"] is None
+        assert item["review_plan"] is None
+        assert "retry" in item["review_goal"]
+
+
 
 def _merge_ready_pr(
     *,

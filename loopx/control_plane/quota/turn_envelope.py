@@ -13,7 +13,7 @@ from typing import Any, cast
 import zlib
 
 from ..content_digest import BARE_SHA256_PATTERN
-from ..effect_runtime import effect_runtime_projection_result
+from ..effect_runtime import effect_runtime_projection_result, effect_runtime_result
 from ..runtime.tcp_pool import encode_rpc_json, source_number_tokens
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
@@ -171,7 +171,14 @@ def _turn_envelope_result(
         if transport is not None:
             del request[source_field]
             request["source_transport"] = transport
-    result = effect_runtime_projection_result("quota.turn_envelope.evaluate", request)
+    # Planning returns both the work projection and its action signature. Their
+    # combined size can exceed the response limit even for an inline request.
+    if operation == "planning_facts":
+        result = effect_runtime_result(
+            "quota.turn_envelope.evaluate", request, large_local_snapshot=True,
+        )
+    else:
+        result = effect_runtime_projection_result("quota.turn_envelope.evaluate", request)
     if not isinstance(result, Mapping):
         raise RuntimeError("TypeScript Turn envelope result must be an object")
     if operation == "replan_view" and "source_number_tokens" in request:
@@ -1078,6 +1085,13 @@ def evaluate_semantic_unit_verifier_gate(
     if goal_id is not None:
         payload["goal_id"] = goal_id
     return _turn_envelope_result("verifier_fold_gate_evaluate", **payload)
+
+
+def work_lane_obligation_id_for_decision(decision: Mapping[str, Any]) -> str | None:
+    """Derive the canonical work-lane obligation id through the single TS owner."""
+    result = _turn_envelope_result("work_lane_obligation_id", decision=dict(decision))
+    value = result.get("work_lane_obligation_id")
+    return value if isinstance(value, str) and value else None
 
 
 def validate_replayed_semantic_unit_verifier_gate(

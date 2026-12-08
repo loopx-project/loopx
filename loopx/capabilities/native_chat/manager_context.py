@@ -30,6 +30,13 @@ NATIVE_MANAGER_READ_INSTRUCTION = (
     "report that exact unread coverage; do not infer no progress or expand permissions.\n\n"
 )
 
+NATIVE_ON_DEMAND_MANAGER_GUIDANCE = (
+    "Goal evidence can be loaded on demand. Sections marked not_read or remote_read=on_demand "
+    "are unread coverage. If the current task depends on it, use the host's permitted shell to "
+    "read the relevant Goal before answering, for example with `loopx status --goal-id <id>` "
+    "or `loopx todo list --goal-id <id>`. If reading is unavailable, report the missing coverage."
+)
+
 NATIVE_MANAGER_READ_PRIMED_REMINDER = (
     "Active context_read contract applies: use read_reference.command or recovery_command "
     "for not_read/unchanged sections; never infer no progress.\n\n"
@@ -77,6 +84,43 @@ class PendingManagerContextDelta:
     baseline: ManagerContextDeltaBaseline
     delta_applied: bool
     read_instruction_was_primed: bool
+
+
+def _antigravity_context_settings(runtime_root: Path) -> dict[str, Any]:
+    from ..machine_configuration.builtins import build_builtin_machine_configuration_registry
+    from ..machine_configuration.store import read_machine_configuration
+
+    registry = build_builtin_machine_configuration_registry()
+    configuration = read_machine_configuration(
+        runtime_root, registry=registry, namespace_ids=("context_delivery",),
+    )
+    namespaces = configuration.get("namespaces") if isinstance(configuration, dict) else None
+    setting = namespaces.get("context_delivery") if isinstance(namespaces, dict) else None
+    if not isinstance(setting, dict):
+        descriptor = registry.resolve("context_delivery")
+        template = (
+            descriptor.public_descriptor().get("configuration_template")
+            if descriptor is not None
+            else None
+        )
+        setting = template if isinstance(template, dict) else {}
+    return setting
+
+
+def antigravity_on_demand_context_enabled(adapter: object, *, runtime_root: Path) -> bool:
+    from .antigravity_adapter import AntigravityAdapter
+
+    if (
+        not isinstance(adapter, AntigravityAdapter)
+        or adapter.runtime_profile != "trusted_owner"
+        or getattr(adapter, "_read_only_review", False)
+        or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off"
+    ):
+        return False
+    try:
+        return bool(_antigravity_context_settings(runtime_root).get("antigravity_mode", "on") != "off")
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _evidence_bytes(value: object) -> int:
@@ -312,8 +356,6 @@ def native_manager_context(
     if not isinstance(goals, list) or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off":
         return context
 
-    from ..machine_configuration.builtins import build_builtin_machine_configuration_registry
-    from ..machine_configuration.store import read_machine_configuration
     from ...control_plane.turn_driver.decision_capture import (
         capture_context_projection,
         context_capture_read_command,
@@ -323,20 +365,7 @@ def native_manager_context(
 
     directory = None
     try:
-        registry = build_builtin_machine_configuration_registry()
-        configuration = read_machine_configuration(
-            runtime_root, registry=registry, namespace_ids=("context_delivery",),
-        )
-        namespaces = configuration.get("namespaces") if isinstance(configuration, dict) else None
-        setting = namespaces.get("context_delivery") if isinstance(namespaces, dict) else None
-        if not isinstance(setting, dict):
-            descriptor = registry.resolve("context_delivery")
-            template = (
-                descriptor.public_descriptor().get("configuration_template")
-                if descriptor is not None
-                else None
-            )
-            setting = template if isinstance(template, dict) else {}
+        setting = _antigravity_context_settings(runtime_root)
         if setting.get("antigravity_mode", "on") == "off":
             return context
 
@@ -535,7 +564,10 @@ def native_manager_context(
         # project's checkout. Do not change another directory's permissions.
         directory = Path(tempfile.mkdtemp(prefix="manager-context-", dir=capture_root))
         recovery = capture_context_projection(context, directory=directory)
-        path, digest = Path(recovery["path"]), recovery["sha256"]
+        recovered_path, digest = recovery["path"], recovery["sha256"]
+        if not isinstance(recovered_path, str) or not isinstance(digest, str):
+            raise ValueError("manager context capture returned an invalid reference")
+        path = Path(recovered_path)
         reference = write_context_read_reference(path, digest)
 
         # Step 1: Build the complete Turn-1 / full offloaded view (used directly on

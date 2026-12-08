@@ -71,6 +71,24 @@ test('messages take their values, and English counts in the plural', () => {
   inLocale('ja', () => assert.equal(t('time.minutesAgo', 3), '3 分前'));
 });
 
+test('escalation approval copy is localized across zh, en, and ja', () => {
+  assert.equal(t('loopx.stewardCard.escalation.reason.cwd_outside_goal_workspace'), '单次跨目录授权');
+  assert.equal(t('loopx.stewardCard.escalation.reason.permission_escalation'), '单次提权审批');
+  assert.equal(t('loopx.stewardCard.escalation.approve'), '批准本次并执行');
+  assert.equal(t('loopx.stewardCard.escalation.validMinutes', 30), '30 分钟内有效');
+  inLocale('en', () => {
+    assert.equal(t('loopx.stewardCard.escalation.reason.cwd_outside_goal_workspace'), 'One-time cross-dir grant');
+    assert.equal(t('loopx.stewardCard.escalation.approve'), 'Approve once & run');
+    assert.equal(t('loopx.stewardCard.escalation.validMinutes', 1), 'Valid for 1 min');
+    assert.equal(t('loopx.stewardCard.escalation.validMinutes', 30), 'Valid for 30 min');
+  });
+  inLocale('ja', () => {
+    assert.equal(t('loopx.stewardCard.escalation.reason.permission_escalation'), '単発権限昇格承認');
+    assert.equal(t('loopx.stewardCard.escalation.approve'), '今回のみ承認して実行');
+    assert.equal(t('loopx.stewardCard.escalation.validMinutes', 30), 'あと 30 分有効');
+  });
+});
+
 test('helpers that build sentences follow the language on screen', () => {
   const now = Date.parse('2026-10-17T12:00:00Z');
   const twoHoursAgo = new Date(now - 2 * 3_600_000).toISOString();
@@ -98,7 +116,7 @@ test('no Chinese is written into the interface outside the dictionaries', () => 
     /^i18n\//,
     /^demo\/data\.ts$/,
   ];
-  const parsed = /来自 |状态：|注释|评论：|文件：|来源：|交接前的会话|（接手）|〔补〕|【待补|\[进度\]|'失败'|'结果'|进行中|待验收|需要你|keywords: \[|^const (?:NEXT_STEP_HEADING|PERSONAL_CONFIRMATION_TEXT|LEGACY_ACCOUNT_QUOTA_SCOPE|SYSTEM_ANSWERS|NOTE_ELSEWHERE)\b/;
+  const parsed = /来自 |状态：|注释|评论：|文件：|来源：|交接前的会话|（接手）|〔补〕|【待补|\[进度\]|'失败'|'结果'|进行中|待验收|需要你|keywords: \[|^const (?:NEXT_STEP_HEADING|PERSONAL_CONFIRMATION_TEXT|LEGACY_ACCOUNT_QUOTA_SCOPE|SYSTEM_ANSWERS|NOTE_ELSEWHERE|GOAL_SUMMARY_PREFIX)\b/;
   const offenders: string[] = [];
   const walk = (dir: string, rel = ''): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {

@@ -34,7 +34,8 @@ from ...hosts.codex_capabilities import (
 )
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
+    from ...chat_runtime import ChatRuntimeAdapter, ChatRuntimeController
+    from ...extensions.lark.private_ingress import NativeReplyContext
     from .external_conversations import ChatExternalConversations
 
 JsonDict = dict[str, object]
@@ -928,6 +929,8 @@ class CodexAppServerAdapter:
     goal_driver: CodexGoalDriver | None = None
     _managed_read_turn_guard: Callable[[], None] | None = field(default=None, repr=False)
 
+    _native_reply_context: tuple[str, int, NativeReplyContext] | None = field(default=None, repr=False)
+
     @property
     def team_plan_context(self) -> JsonMap | None:
         return self.session.team_plan_context
@@ -1240,6 +1243,28 @@ def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, mes
     if not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError("attachments currently require the Codex or Antigravity Agent endpoint")
     return adapter.start_turn_with_attachments(message, event_sink, attachments)
+
+
+def start_external_turn(store: object, adapter: ChatRuntimeAdapter, session: JsonDict, turn: JsonDict,
+                        message: str, event_sink: EventSink) -> JsonDict:
+    """Compact verified Lark excerpts only in the direct Codex dispatch path."""
+    if (not isinstance(adapter, CodexAppServerAdapter) or adapter.uses_oar_backend
+            or adapter.session.read_only_review or turn.get("origin") != "lark"):
+        return adapter.start_turn(message, event_sink)
+    from ...extensions.lark.private_ingress import native_reply_context
+
+    native = adapter.session
+    previous, adapter._native_reply_context = adapter._native_reply_context, None
+    context = native_reply_context(store, session, turn, message)
+    # The native request position excludes intervening sends or host requests.
+    # A recreated adapter and a compacted native prompt both lack live proof.
+    if (context is not None and previous is not None and native._primed_turn_prompt_mode is not None
+            and (native.thread_id, native.next_request_id) == previous[:2]):
+        message = context.compact(message, previous[2])
+    response = adapter.start_turn(message, event_sink)
+    if context is not None and native._primed_turn_prompt_mode is not None:
+        adapter._native_reply_context = (native.thread_id, native.next_request_id, context)
+    return response
 
 
 def start_bound_project_turn(external: ChatExternalConversations, adapter: object, session: JsonDict,

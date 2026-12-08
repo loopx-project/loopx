@@ -8,6 +8,7 @@ import {tmpdir} from "node:os";
 import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
+import {acquireFileMutationLock, mutationLockOwner, releaseFileMutationLock} from "../../loopx/control_plane/effect_runtime_io.ts";
 import {peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
@@ -49,6 +50,56 @@ function deliveredMessage(requestId: string, key: string): JsonObject {
   return {status: "delivered",
     message_id: "handoff." + createHash("sha256").update(`["${requestId}", "${key}"]`).digest("hex")};
 }
+
+test("the native Inbox claims the guard for its effect without retiring the Python scope", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  const registry_path = join(f.root, "registry.json");
+  const target = join(f.root, ".loopx", "lifecycle", "goal-instance", "guards",
+    createHash("sha256").update("research").digest("hex") + ".guard");
+  const current = await acquireFileMutationLock(target);
+  const handoff = {registry_path, target, pid: process.pid, token: current.token};
+  await f.call("receiver_read", {goal_lock_witness: handoff});
+  assert.equal((await mutationLockOwner(target))?.token, current.token);
+  await assert.rejects(acquireFileMutationLock(target, process.pid, 0), /lock/i);
+  // A deferral hint can still reach a native receipt-writing continuation.
+  // Validate its witness before routing the request.
+  await assert.rejects(f.call("receiver_read", {defer_recording: true,
+    goal_lock_witness: {...handoff, token: "changed"}}), /Inbox Goal lock changed/);
+  await releaseFileMutationLock(target, current.token);
+  const before = sourceBytes(join(f.base, "reads"));
+
+  const replacement = await acquireFileMutationLock(target);
+  try {
+    await assert.rejects(f.call("receiver_read", {goal_lock_witness: handoff}), /Inbox Goal lock changed/);
+    assert.equal((await mutationLockOwner(target))?.token, replacement.token);
+    assert.deepEqual(sourceBytes(join(f.base, "reads")), before);
+  } finally {
+    await releaseFileMutationLock(target, replacement.token);
+  }
+});
+
+test("the native acquirer recovers an abandoned guard only after its claimant exits", async t => {
+  const {root} = fixture(t);
+  const target = join(root, "goal.guard");
+  const current = await acquireFileMutationLock(target);
+  const digest = createHash("sha256").update(current.token).digest("hex");
+  const claim = `${current.lockPath}.claim.${digest}`;
+  const abandonment = `${current.lockPath}.abandoned.${digest}`;
+  writeFileSync(abandonment, "");
+  writeFileSync(claim, JSON.stringify({pid: process.pid, token: current.token}));
+  await assert.rejects(acquireFileMutationLock(target, process.pid, 0), /lock/i);
+
+  writeFileSync(claim, JSON.stringify({pid: 2_147_483_647, token: current.token}));
+  const replacement = await acquireFileMutationLock(target, process.pid, 0);
+  try {
+    assert.notEqual(replacement.token, current.token);
+    assert.equal(existsSync(claim), false);
+    assert.equal(existsSync(abandonment), false);
+  } finally {
+    await releaseFileMutationLock(target, replacement.token);
+  }
+});
 
 for (const profile of ["legacy", "exact"] as const) {
   test(`${profile}: Turn observation retains full counts without writing or exposing long source`, async t => {

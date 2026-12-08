@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { imagePathNote } from '../src/attachments.js';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
 import { HttpError } from '../src/errors.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
@@ -31,6 +32,21 @@ before(async () => {
     if (url === '/api/chat/projects') return send(200, { ok: true, projects: [{ project_ref: 'p', title: 'a', grant: 'workspace_read', goal_workspace_ref: workspaceRef(granted) }] });
     if (url === '/api/actions/preview') {
       const p = body.normalized_parameters;
+      const assertCoreText = (value: unknown, field: string, limit: number) => {
+        const text = String(value ?? '').trim().replace(/\s+/g, ' ');
+        if (!text || Array.from(text).length > limit || /[\u0000-\u001F\u007F]/.test(String(value ?? ''))) {
+          return `${field} must be bounded visible text`;
+        }
+        return null;
+      };
+      const textError =
+        assertCoreText(body.summary, 'summary', 600)
+        ?? assertCoreText(p.title, 'title', 200)
+        ?? (p.objective ? assertCoreText(p.objective, 'objective', 1000) : null)
+        ?? (p.completion_criteria ? assertCoreText(p.completion_criteria, 'completion_criteria', 1000) : null)
+        ?? (p.execution_boundary ? assertCoreText(p.execution_boundary, 'execution_boundary', 1000) : null)
+        ?? (Array.isArray(p.initial_todos) ? p.initial_todos.map((item: unknown) => assertCoreText(item, 'initial_todos', 400)).find(Boolean) ?? null : null);
+      if (textError) return send(400, { error: textError });
       if (!['read_only', 'workspace_write_on_confirmation'].includes(p.permission)) return send(400, { error: 'permission must select the existing Goal creation read or workspace-write review' });
       const id = `prop-${proposals.size + 1}`;
       proposals.set(id, { proposal_id: id, action_kind: 'goal.create', status: 'pending', normalized_parameters: p });
@@ -51,7 +67,7 @@ after(() => server.close());
 
 type Manager = { threads: { id: string; cwd: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
 
-function fakeManager(fail: Manager['fail'] = 'none'): Manager & { api: unknown } {
+function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Manager & { api: unknown } {
   const m: Manager = { threads: [], turns: [], events: new Map(), fail };
   const api = {
     // Slow enough that two confirmations of one proposal overlap here.
@@ -65,6 +81,7 @@ function fakeManager(fail: Manager['fail'] = 'none'): Manager & { api: unknown }
       if (m.fail === 'after') { m.fail = 'none'; throw new Error('daemon stopped'); }
       return { turnId };
     },
+    threadView: () => ({ agent: activeAgent }),
     listEvents: (id: string) => m.events.get(id) ?? [],
     announceLoopx: () => {},
     autoHandover: { setOverride: () => {} },
@@ -72,14 +89,17 @@ function fakeManager(fail: Manager['fail'] = 'none'): Manager & { api: unknown }
   return Object.assign(m, { api });
 }
 
-function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manager?: ReturnType<typeof fakeManager> } = {}) {
+function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean } = {}) {
   const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), 'registry.json');
-  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted }] }));
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+    ...(opts.automaticContext ? { policy: { context_strategy: { mode: 'auto' } } } : {}) }] }));
   const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
   const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), 'loopx-data-'));
   const service = new LoopxService({
     dataDir, core,
-    adapters: new Map([['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }], ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
+    adapters: new Map([['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+      ['codex-custom', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+      ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
     dirs: { all: () => [root] } as never,
     cli: { command: [process.execPath, fake], registry },
   });
@@ -178,6 +198,39 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   assert.equal(joined.permission, 'read_only');
   assert.equal(threads.at(-1)!.cwd, granted);
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
+});
+
+test('Controller profile checks use the bound Goal without granting execution or widening the validator scope', async () => {
+  const projectSubdir = 'scoped-output';
+  mkdirSync(join(granted, projectSubdir));
+  const checker = 'independent-checker';
+  writeFileSync(join(granted, checker), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  writeFileSync(join(granted, projectSubdir, checker), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-profile-'));
+  const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  const scope = { goalId: 'g-a', goalAgentId: 'codex', managedAgentId: 'registered-agent',
+    goalInstanceId: null, workspace: granted };
+  bindings.set('write', { ...scope, permission: 'workspace_auto' });
+  bindings.set('read', { ...scope, permission: 'read_only' });
+  const { service, turns } = harness('none', { dataDir, manager: fakeManager('none', 'codex-custom') });
+  const profile = { workspace: projectSubdir, validator: checker, deadline: 30 };
+  assert.deepEqual(await service.controllerProfile('write', profile), {
+    iterationContext: 'fresh', operatorInput: false, workSelected: true,
+  });
+  await rejects(service.controllerProfile('read', profile), 409, 'controller_profile_read_only');
+  await rejects(service.controllerProfile('unbound', profile), 404, 'controller_profile_unavailable');
+  await rejects(service.controllerProfile('write', { ...profile, workspace: '..' }), 400, 'controller_profile_invalid');
+  await rejects(service.controllerProfile('write', { ...profile, validator: `${projectSubdir}/${checker}` }), 400, 'controller_profile_invalid');
+  assert.deepEqual(turns, []);
+  const automatic = harness('none', { dataDir, automaticContext: true, manager: fakeManager('none', 'codex-custom') });
+  await rejects(automatic.service.controllerProfile('write', profile), 409, 'codex_role_context_strategy_incompatible');
+  await rejects(automatic.service.controllerProfile('write', { ...profile, contextStrategy: 'auto' }), 400, 'controller_profile_invalid');
+  await rejects(automatic.service.controllerProfile('read', { ...profile, contextStrategy: 'off' }), 409, 'controller_profile_read_only');
+  assert.deepEqual(await automatic.service.controllerProfile('write', { ...profile, contextStrategy: 'off' }), {
+    iterationContext: 'fresh', operatorInput: false, workSelected: true,
+  });
+  await rejects(automatic.service.controllerProfile('write', profile), 409, 'codex_role_context_strategy_incompatible');
+  assert.deepEqual(automatic.turns, []);
 });
 
 test('two confirmations of one proposal at once open one thread and send one first message', async () => {
@@ -279,4 +332,38 @@ test('capabilities say whose writing a sandbox holds to the workspace, and writi
   const write = (agent: string) => rows.find((r) => r.agent === agent)!.permissions.find((p) => p.id === 'workspace_auto')!;
   assert.deepEqual([write('codex').sandboxed, write('codex').isDefault], [true, true]);
   assert.deepEqual([write('claude').sandboxed, write('claude').isDefault], [false, true], 'claude writes on instruction alone, and says so');
+});
+
+test('a long multiline prompt passes Core bounded-text validation while keeping the full verbatim prompt in the first turn', async () => {
+  const manager = fakeManager();
+  const sent: Array<{ text: string; images: unknown }> = [];
+  Object.assign(manager.api, {
+    startTurn: async (_id: string, input: { text: string; images: unknown }) => { sent.push(input); return { turnId: 'turn-1' }; },
+  });
+  const { service } = harness('none', { manager });
+  const tailMarker = '【末尾关键验收条款：所有 1500 字必须完整送达主对话，绝不截断】';
+  const longPrompt = `${'第一段：梳理移动端新建 loop 表单与核心校验对齐🚀\r\n\t第二段：核对控制字符\u0007清洗与错误提示。\n'.repeat(30)}${tailMarker}`;
+  assert.ok(longPrompt.length > 1500);
+
+  const preview = await service.preview({ agent: 'codex', cwd: granted, permission: 'workspace_auto', objective: longPrompt }, 'zh-CN');
+  assert.ok(preview.title.length <= 80);
+  const storedProposal = proposals.get(preview.proposalId);
+  assert.ok(storedProposal.normalized_parameters.initial_todos[0].length <= 400);
+  assert.ok(storedProposal.normalized_parameters.objective.length <= 1000);
+  assert.ok(storedProposal.normalized_parameters.title.length <= 200);
+
+  await service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.text.startsWith(`开始推进 Goal「${preview.title}」。`), 'keeps Goal framing');
+  assert.ok(sent[0]!.text.includes(longPrompt.trim()), 'full multiline prompt must arrive verbatim in the first turn');
+  assert.ok(sent[0]!.text.endsWith(tailMarker), 'tail of long prompt must not be lost');
+
+  // Explicit apply text also stays completely intact without truncation.
+  const previewExplicit = await service.preview({ agent: 'codex', cwd: granted, permission: 'workspace_auto', objective: longPrompt }, 'zh-CN');
+  const explicitText = `自定义首轮长指令：\n${longPrompt}`;
+  await service.apply({ proposalId: previewExplicit.proposalId, agent: 'codex', permission: 'workspace_auto', text: explicitText });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.text, explicitText.trim());
+
+  await rejects(service.preview({ agent: 'codex', cwd: granted, permission: 'read_only', objective: '\u0007\u0000\r\n\t' }), 400);
 });
