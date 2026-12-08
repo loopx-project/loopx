@@ -3205,6 +3205,8 @@ export const en: Messages = {
   'loopx.research.exportedNotice': (count: number) => `Exported ${count} canonical record(s) as JSON.`,
   'loopx.research.exportError': (detail: string) => `Unable to export research snapshot: ${detail}`,
   'loopx.tabReports': 'Report reviews',
+  'loopx.reports.downloadMarkdown': 'Download Markdown',
+  'loopx.reports.downloadFailed': 'The download could not start. Please retry.',
   'loopx.reports.title': 'Report reviews',
   'loopx.reports.refresh': 'Refresh',
   'loopx.reports.loading': 'Loading report review queue…',

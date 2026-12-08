@@ -3201,6 +3201,8 @@ export const ja: Messages = {
   'loopx.research.exportedNotice': (count: number) => `${count} 件の正規記録を JSON スナップショットとして書き出しました。`,
   'loopx.research.exportError': (detail: string) => `研究スナップショットの書き出しに失敗しました：${detail}`,
   'loopx.tabReports': 'レポートレビュー',
+  'loopx.reports.downloadMarkdown': 'Markdown をダウンロード',
+  'loopx.reports.downloadFailed': 'ダウンロードを開始できませんでした。再試行してください。',
   'loopx.reports.title': 'レポートレビュー',
   'loopx.reports.refresh': '更新',
   'loopx.reports.loading': 'レポートレビュー一覧を読み込み中…',
