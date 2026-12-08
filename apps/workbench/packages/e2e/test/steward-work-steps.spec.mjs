@@ -138,7 +138,7 @@ test('packaged Steward live details yield to terminal and reopened history', asy
         emit(response, 'agent.phase', { label: 'Reading fixture', step });
         const toggle = page.locator('[data-steward-progress-bar="steps"]');
         await toggle.waitFor({ timeout: 10000 });
-        assert.equal((await toggle.textContent())?.trim(), 'Reading fixture · 已执行 1 步');
+        assert.match((await toggle.textContent())?.trim() ?? '', /^处理中 · \d+ 秒\s*· 运行中：Read synthetic fixture$/);
         assert.equal(await page.locator('.steward-steps').count(), 0);
         assert.equal(await page.getByText(step.detail, { exact: true }).count(), 0);
         await toggle.focus(); await page.keyboard.press('Enter');
@@ -149,22 +149,37 @@ test('packaged Steward live details yield to terminal and reopened history', asy
         await page.locator('[data-work-step="fixture-read"] button').click();
         await page.getByText(step.detail, { exact: true }).waitFor();
         emit(response, 'agent.phase', { label: 'Reading fixture', step: { ...step, state: 'failed', exit_code: 7 } });
-        await page.locator('[data-work-step="fixture-read"]').getByText('失败 · 退出码 7').waitFor();
+        await page.locator('[data-work-step="fixture-read"]').getByText('退出码 7').waitFor();
         assert.equal(await page.locator('[data-work-step]').count(), 1);
-        assert.equal((await toggle.textContent())?.trim(), 'Reading fixture · 已执行 1 步 · 1 步失败');
+        assert.match((await toggle.textContent())?.trim() ?? '', /^处理中 · \d+ 秒\s*· 1 步\s*· 1 步失败$/);
         emit(response, 'agent.phase', { label: 'Processing', step: { id: 'reason', kind: 'reasoning', state: 'running', title: 'UNQUALIFIED_REASON', detail: 'UNQUALIFIED_REASON' } });
         emit(response, 'agent.phase', { label: 'Processing', step });
-        await page.locator('[data-work-step="fixture-read"]').getByText('失败 · 退出码 7').waitFor();
+        await page.locator('[data-work-step="fixture-read"]').getByText('退出码 7').waitFor();
         assert.equal(await page.getByText('UNQUALIFIED_REASON').count(), 0);
         assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
         assert.ok(await page.locator('.steward-work-steps pre').evaluate(el => {
           const box = el.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth;
         }), 'the complete detail wraps inside the visible panel');
-        messages.push({ message_id: `answer-${sequence}`, role: 'agent', text: 'Stored authoritative answer', turn_id: `turn-${sequence}` });
+        messages.push({
+          message_id: `answer-${sequence}`,
+          role: 'agent',
+          text: 'Stored authoritative answer',
+          created_at: '2026-12-08T01:12:00.000Z',
+          turn_id: `turn-${sequence}`,
+        });
         emit(response, 'turn.completed', { response: { message: 'Temporary streamed answer' } }); response.end();
         await page.locator('.steward-chat .row.assistant').getByText('Stored authoritative answer').waitFor();
         assert.equal(await page.locator('.steward-work-steps').count(), 0);
+        // Stored assistant message exposes ThreadView-style Copy / Quote / More / Timestamp actions.
+        const actionRow = page.locator('.steward-message-actions').last();
+        await actionRow.waitFor();
+        assert.equal(await actionRow.locator('button').count(), 3);
+        assert.equal(await actionRow.locator('time.message-time').count(), 1);
+        await actionRow.locator('button').nth(1).click();
+        await page.locator('.steward-composer .notes .note-strip').waitFor();
+        await page.locator('.steward-composer .notes .quote-remove').click();
+        assert.equal(await page.locator('.steward-composer .notes').count(), 0);
         const dropped = await send('Observe an interrupted transport');
         emit(dropped, 'agent.phase', { label: 'Reading fixture', step });
         await page.locator('[data-steward-progress-bar="steps"]').click();
@@ -222,13 +237,63 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
 
     for (const [width, height] of [[390, 844], [1280, 800]]) {
       for (const theme of ['light', 'dark']) {
-        messages = [];
+        messages = [
+          {
+            message_id: 'hist-u1',
+            role: 'user',
+            text: '先看下最近一轮验收摘要',
+            created_at: '2026-12-08T01:08:00.000Z',
+            turn_id: 'hist-t1',
+          },
+          {
+            message_id: 'hist-a1',
+            role: 'agent',
+            text: '已完成 `task_0669f0e2-df9` 的核心检查：工作区无阻塞冲突，待验收项已归档到右上角「事项」。',
+            created_at: '2026-12-08T01:08:23.000Z',
+            turn_id: 'hist-t1',
+          },
+        ];
         const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme });
         try {
           const page = await context.newPage();
           await page.addInitScript(theme => localStorage.setItem('calli.appearance', JSON.stringify({ mode: theme, palette: 'codex' })), theme);
           await openUi(page, hub);
           await page.goto(hub.base + '/#/steward');
+
+          // Verify prior stored assistant message shows ThreadView-aligned action bar (Copy / Quote / More / Time).
+          const histActions = page.locator('.steward-message-actions').first();
+          await histActions.waitFor({ timeout: 10000 });
+          assert.equal(await histActions.locator('button').count(), 3);
+          assert.equal(await histActions.locator('time.message-time').count(), 1);
+
+          // Verify real text selection inside .steward-messages opens SelectionMenu -> 注释 -> NoteMarks + composer .notes tray -> SentNotes.
+          await page.evaluate(() => {
+            const codeEl = document.querySelector('.steward-messages .row.assistant code');
+            if (!codeEl?.firstChild) throw new Error('missing inline code node');
+            const range = document.createRange();
+            range.selectNodeContents(codeEl.firstChild);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            document.dispatchEvent(new Event('selectionchange'));
+          });
+          const noteActionBtn = page.locator('.selection-menu button', { hasText: '注释' });
+          await noteActionBtn.waitFor({ timeout: 5000 });
+          await noteActionBtn.click();
+          const commentInput = page.locator('.selection-menu .selection-comment');
+          await commentInput.waitFor({ timeout: 5000 });
+          await commentInput.fill('需要补充端到端验证结果');
+          await commentInput.press('Enter');
+          const composerNote = page.locator('.steward-composer .notes .note-strip');
+          await composerNote.waitFor({ timeout: 5000 });
+          assert.match(await composerNote.innerText(), /task_0669f0e2-df9/);
+          assert.match(await composerNote.innerText(), /需要补充端到端验证结果/);
+          await page.locator('.note-mark').first().waitFor({ timeout: 5000 });
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'zero horizontal overflow with note active');
+          assert.deepEqual(await findSub12pxText(page), [], `zero < 12px UI text with note active on ${width}px ${theme}`);
+          if (shotDir) {
+            await page.screenshot({ path: join(shotDir, `after-${width}-${theme}-notes.png`) });
+          }
 
           const box = page.locator('.steward-composer textarea');
           const expected = sequence + 1;
@@ -239,18 +304,29 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           const stream = streams.get(`turn-${expected}`);
           assert.ok(stream, 'SSE stream opened');
 
-          // 1) Status-only phase: protocol-ack noise filtered, only 1 concise status line rendered.
+          // Sent message with note renders collapsible ThreadView SentNotes chip ("1 条注释") cleanly above the user bubble.
+          const sentChip = page.locator('.steward-messages .row.user .notes-chip').last();
+          await sentChip.waitFor({ timeout: 5000 });
+          assert.match(await sentChip.innerText(), /1 条注释/);
+          assert.equal(await page.locator('.steward-composer .notes').count(), 0, 'composer notes cleared after send');
+          await sentChip.click();
+          const sentNotesList = page.locator('.steward-messages .row.user .sent-notes').last();
+          await sentNotesList.waitFor({ timeout: 5000 });
+          assert.match(await sentNotesList.innerText(), /需要补充端到端验证结果/);
+          await sentChip.click();
+
+          // 1) Status-only phase: protocol-ack noise filtered, only 1 concise borderless ThreadView line.
           for (const label of STATUS_SPAM_16.slice(0, 5)) {
             emit(stream, 'agent.phase', { label });
           }
           const statusOnly = page.locator('[data-steward-progress-bar="status-only"]');
           await statusOnly.waitFor({ timeout: 10000 });
-          assert.equal(await statusOnly.innerText(), '正在读取授权范围内的 Goal 状态');
+          assert.match(await statusOnly.innerText(), /处理中 · \d+ 秒\s*· 正在读取授权范围内的 Goal 状态/);
           assert.equal(await page.locator('.steward-steps').count(), 0);
           const statusOnlyHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
           assert.ok(statusOnlyHeight < 52, `status-only bar height ${statusOnlyHeight}px must stay < 52px`);
 
-          // 2) Full 16 status spam + 24 realistic steps (collapsed state).
+          // 2) Full 16 status spam + 24 realistic steps (collapsed ThreadView state).
           for (const label of STATUS_SPAM_16.slice(5)) {
             emit(stream, 'agent.phase', { label });
           }
@@ -262,21 +338,28 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           const trigger = page.locator('[data-steward-progress-bar="steps"]');
           await trigger.waitFor({ timeout: 10000 });
           await page.waitForFunction(() =>
-            document.querySelector('[data-steward-progress-bar="steps"]')?.textContent?.includes('已执行 24 步'),
+            document.querySelector('[data-steward-progress-bar="steps"]')?.textContent?.includes('构建与类型检查'),
           );
 
           const collapsedAudit = await page.evaluate(() => {
             const section = document.querySelector('.steward-work-steps');
             const bar = document.querySelector('[data-steward-progress-bar="steps"]');
+            const cs = bar ? getComputedStyle(bar) : null;
             return {
               sectionHeight: section?.getBoundingClientRect().height ?? 999,
               barText: bar?.textContent?.trim() ?? '',
+              barBg: cs?.backgroundColor ?? '',
+              barBorderTop: cs?.borderTopWidth ?? '',
+              breathDotCount: document.querySelectorAll('.steward-work-breath-dot').length,
               waterfallCount: document.querySelectorAll('.steward-steps').length,
               overflow: document.documentElement.scrollWidth - innerWidth,
             };
           });
           assert.equal(collapsedAudit.waterfallCount, 0, 'zero vertical status waterfall list');
-          assert.equal(collapsedAudit.barText, '正在执行命令 · 已执行 24 步 · 1 步失败');
+          assert.equal(collapsedAudit.breathDotCount, 1, 'live borderless bar renders subtle breathing dot');
+          assert.equal(collapsedAudit.barBg, 'rgba(0, 0, 0, 0)', 'collapsed progress bar is borderless transparent text');
+          assert.equal(collapsedAudit.barBorderTop, '0px', 'collapsed progress bar has zero outer card border');
+          assert.match(collapsedAudit.barText, /^处理中 · \d+ 秒\s*· 运行中：构建与类型检查\s*· 1 步失败$/);
           assert.ok(collapsedAudit.sectionHeight < 52, `collapsed progress height ${collapsedAudit.sectionHeight}px must be < 52px on ${width}px`);
           assert.ok(collapsedAudit.overflow <= 0, `zero horizontal overflow collapsed on ${width}px (${collapsedAudit.overflow}px)`);
           assert.deepEqual(await findSub12pxText(page), [], `zero < 12px UI text collapsed on ${width}px ${theme}`);
@@ -285,22 +368,29 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
             await page.screenshot({ path: join(shotDir, `after-${width}-${theme}-collapsed.png`) });
           }
 
-          // 3) Expanded compact timeline state.
+          // 3) Expanded ThreadView hairline timeline state (zero card box).
           await trigger.click();
           const panel = page.locator('[data-steward-steps-panel="true"]');
           await panel.waitFor();
 
           const expandedAudit = await page.evaluate((longFile) => {
+            const bar = document.querySelector('[data-steward-progress-bar="steps"]');
             const panelEl = document.querySelector('[data-steward-steps-panel="true"]');
+            const panelCs = panelEl ? getComputedStyle(panelEl) : null;
             const longRow = document.querySelector('[data-work-step="s6"] .steward-work-step-row');
             const failRow = document.querySelector('[data-work-step="s7"]');
             const mgrGroups = [...document.querySelectorAll('[data-work-step-group="tool:manager_read"]')].map(
               el => Number(el.getAttribute('data-work-step-count')),
             );
             return {
+              expandedBarText: bar?.textContent?.trim() ?? '',
               panelHeight: panelEl?.getBoundingClientRect().height ?? 999,
               panelScrollHeight: panelEl?.scrollHeight ?? 0,
+              panelBg: panelCs?.backgroundColor ?? '',
+              panelBorderTop: panelCs?.borderTopWidth ?? '',
+              panelBorderLeft: panelCs?.borderLeftWidth ?? '',
               panelText: panelEl?.innerText ?? '',
+              iconCount: panelEl?.querySelectorAll('.steward-step-ico svg').length ?? 0,
               olCount: panelEl?.querySelectorAll('ol').length ?? -1,
               codeCount: panelEl?.querySelectorAll('pre').length ?? -1,
               longRowHeight: longRow?.getBoundingClientRect().height ?? 999,
@@ -311,6 +401,11 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
             };
           }, LONG_MD_FILE);
 
+          assert.match(expandedAudit.expandedBarText, /^处理中 · \d+ 秒\s*· 24 步\s*· 1 步失败$/);
+          assert.equal(expandedAudit.panelBg, 'rgba(0, 0, 0, 0)', 'expanded timeline uses transparent ThreadView hairline layout');
+          assert.equal(expandedAudit.panelBorderTop, '0px', 'expanded timeline has zero outer card top border');
+          assert.notEqual(expandedAudit.panelBorderLeft, '0px', 'expanded timeline has ThreadView left hairline');
+          assert.ok(expandedAudit.iconCount >= 18, `renders real ActivityIcon SVGs for grouped rows (${expandedAudit.iconCount})`);
           assert.ok(expandedAudit.panelHeight <= 284, `expanded panel height ${expandedAudit.panelHeight}px capped at <= 280px`);
           assert.ok(expandedAudit.panelScrollHeight > expandedAudit.panelHeight, '24-step panel scrolls internally');
           assert.equal(expandedAudit.olCount, 0, 'no numbered <ol> list');
@@ -325,7 +420,8 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           assert.match(expandedAudit.panelText, /检查工作区状态/);
           assert.deepEqual(expandedAudit.mgrGroups, [3, 2], 'consecutive loopx_manager_read calls folded as ×3 and ×2');
           assert.ok(expandedAudit.longRowHeight <= 44, `long filename row stays single-line (${expandedAudit.longRowHeight}px)`);
-          assert.match(expandedAudit.failText, /失败 · 退出码 1/, 'failed step displays red exit code');
+          assert.match(expandedAudit.failText, /退出码 1/, 'failed step displays restrained red exit code');
+          assert.doesNotMatch(expandedAudit.failText, /失败 · 退出码 1/, 'no redundant 失败 prefix beside exit code');
           assert.ok(expandedAudit.overflow <= 0, `zero horizontal overflow expanded on ${width}px (${expandedAudit.overflow}px)`);
           assert.deepEqual(await findSub12pxText(page), [], `zero < 12px UI text expanded on ${width}px ${theme}`);
 
@@ -335,8 +431,8 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
 
           // 4) Single-step command expansion (visible in viewport) + grouped tool expansion.
           await page.locator('[data-work-step="s5"] button').click();
-          await page.locator('[data-work-step="s5"] pre code').waitFor();
-          const rgCode = await page.locator('[data-work-step="s5"] pre code').innerText();
+          await page.locator('[data-work-step="s5"] pre.step-command code').waitFor();
+          const rgCode = await page.locator('[data-work-step="s5"] pre.step-command code').innerText();
           assert.equal(rgCode, "rg -n 'Goal|完成|阻塞|待验收' [local-path]");
 
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'zero horizontal overflow with command expanded');

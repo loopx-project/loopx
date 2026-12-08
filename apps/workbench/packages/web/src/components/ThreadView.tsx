@@ -3,6 +3,7 @@ import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { SentNotes } from './NoteMarks';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { ApiError, type AgentInfo, type Api, type ModelOption, type StewardSupervisionEventRecord } from '../api';
 import type { DispatchPresetSettings } from '../../../daemon/src/dispatch-presets';
@@ -1997,34 +1998,6 @@ export function optionLabel(option: ApprovalOption): string {
     default:
       return option.name;
   }
-}
-
-/** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
-function SentNotes({ notes }: { notes: Note[] }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <IconQuote size={12} />
-        {t('composer.notes', notes.length)}
-        <IconChevron size={12} open={open} />
-      </button>
-      {open && (
-        <ol className="sent-notes">
-          {notes.map((n, i) => (
-            <li key={i} className="note-strip">
-              <span className="note-num">{i + 1}</span>
-              <span className="note-body">
-                {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                <span className="note-quote">{n.quote}</span>
-                {n.comment && <span className="note-comment">{n.comment}</span>}
-              </span>
-            </li>
-          ))}
-        </ol>
-      )}
-    </>
-  );
 }
 
 /** A turn the user stopped, said the way Codex says it. */

@@ -3010,7 +3010,7 @@ export const zh = {
   'loopx.workSteps.title': (n: number) => `执行详情（${n}）`,
   'loopx.workSteps.executedCount': (n: number) => `已执行 ${n} 步`,
   'loopx.workSteps.failures': (n: number) => `${n} 步失败`,
-  'loopx.workSteps.working': '正在处理',
+  'loopx.workSteps.working': '处理中',
   'loopx.workSteps.runningCommand': '正在执行命令',
   'loopx.workSteps.runningTool': '正在调用工具',
   'loopx.workSteps.runningSearch': '正在检索',

@@ -3654,7 +3654,8 @@ a.pop-item {
    piles up under our own menu. The callout is turned off wherever text can be picked; selection
    itself — handles, highlighting — is untouched, and our menu still follows it. */
 .thread,
-.thread * {
+.thread *,
+.steward-messages * {
   -webkit-touch-callout: none;
 }
 
@@ -16213,7 +16214,12 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   scrollbar-color: var(--border-strong) transparent;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 10px;
+}
+
+/* Align assistant action row cleanly beneath Steward answers (same rhythm as ThreadView). */
+.steward-chat .steward-message-actions {
+  margin-top: -6px;
 }
 
 /* The greeting replaces the pane; flex above would otherwise out-shout [hidden]. */
