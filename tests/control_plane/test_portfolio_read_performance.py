@@ -187,6 +187,126 @@ def test_load_index_snapshot_cache_hit_invalidation_mutation_and_bypass(
     assert updated.digest != first.digest
 
 
+def test_load_index_snapshot_isolates_nested_dict_and_list_mutations_on_miss_and_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clear_index_snapshot_cache()
+    index_path = tmp_path / "goals" / "nested" / "runs" / "index.jsonl"
+    original_row: dict[str, Any] = {
+        "generated_at": "2026-09-10T05:00:00Z",
+        "run_id": "run-nested-1",
+        "classification": "progress",
+        "agent_id": "worker",
+        "ack_outcomes": {
+            "todo_ack": {
+                "status": "accepted",
+                "tags": ["canonical", "verified"],
+                "details": {"attempt": 1},
+            },
+            "events": [
+                {"channel": "receipt", "state": "ok", "codes": [200, 201]},
+            ],
+        },
+        "progress_observation": {
+            "result_class": "advanced",
+            "evidence_ids": ["ev-1", "ev-2"],
+        },
+    }
+    _write_index(index_path, [original_row])
+
+    loads_calls = 0
+    real_loads = json.loads
+
+    def counting_loads(text: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "loopx.control_plane.runtime.index_snapshot_cache.json.loads",
+        counting_loads,
+    )
+
+    # First read (cache miss): mutate nested dicts, nested lists, and dicts inside lists.
+    first = load_index_snapshot(index_path, include_artifact_status=False)
+    assert loads_calls == 1
+    first_rec: dict[str, Any] = first.records[0]
+    first_rec["ack_outcomes"]["todo_ack"]["status"] = "mutated_miss"
+    first_rec["ack_outcomes"]["todo_ack"]["tags"].append("mutated_miss_tag")
+    first_rec["ack_outcomes"]["todo_ack"]["details"]["attempt"] = 99
+    first_rec["ack_outcomes"]["events"][0]["state"] = "mutated_miss_event"
+    first_rec["ack_outcomes"]["events"][0]["codes"].append(500)
+    first_rec["ack_outcomes"]["events"].append({"channel": "injected"})
+    first_rec["progress_observation"]["evidence_ids"].clear()
+
+    # Second read (cache hit): must match original disk row; then mutate nested containers again.
+    second = load_index_snapshot(index_path, include_artifact_status=False)
+    assert loads_calls == 1
+    assert second.digest == first.digest
+    assert second.records[0] == original_row
+
+    second_rec: dict[str, Any] = second.records[0]
+    second_rec["ack_outcomes"]["todo_ack"]["status"] = "mutated_hit"
+    second_rec["ack_outcomes"]["todo_ack"]["tags"][0] = "mutated_hit_tag"
+    second_rec["ack_outcomes"]["todo_ack"]["details"]["extra"] = True
+    second_rec["ack_outcomes"]["events"][0]["state"] = "mutated_hit_event"
+    second_rec["ack_outcomes"]["events"][0]["codes"].clear()
+    second_rec["progress_observation"]["evidence_ids"].append("ev-injected")
+
+    # Third read (cache hit): must still match original disk row and uncached disk read.
+    third = load_index_snapshot(index_path, include_artifact_status=False)
+    assert loads_calls == 1
+    assert third.digest == first.digest
+    assert third.records[0] == original_row
+
+    direct = load_index_snapshot(index_path, include_artifact_status=True)
+    assert loads_calls == 2
+    assert direct.digest == first.digest
+    direct_clean = {
+        k: v
+        for k, v in direct.records[0].items()
+        if k not in ("json_exists", "markdown_exists")
+    }
+    assert third.records[0] == direct_clean
+
+
+def test_load_index_snapshot_isolates_duplicate_merged_nested_records(
+    tmp_path: Path,
+) -> None:
+    clear_index_snapshot_cache()
+    index_path = tmp_path / "goals" / "merged" / "runs" / "index.jsonl"
+    row_initial: dict[str, Any] = {
+        "generated_at": "2026-09-10T05:00:00Z",
+        "run_id": "run-dup-1",
+        "agent_id": "worker",
+        "ack_outcomes": {"todo_ack": {"status": "pending", "tags": ["v1"]}},
+    }
+    row_update: dict[str, Any] = {
+        "generated_at": "2026-09-10T05:00:00Z",
+        "run_id": "run-dup-1",
+        "agent_id": "worker",
+        "ack_outcomes": {"todo_ack": {"status": "accepted", "tags": ["v2"]}},
+    }
+    _write_index(index_path, [row_initial, row_update])
+
+    miss = load_index_snapshot(index_path, include_artifact_status=False)
+    assert len(miss.records) == 1
+    miss_rec: dict[str, Any] = miss.records[0]
+    miss_rec["ack_outcomes"]["todo_ack"]["tags"].append("corrupted")
+
+    hit = load_index_snapshot(index_path, include_artifact_status=False)
+    hit_rec: dict[str, Any] = hit.records[0]
+    assert hit_rec["ack_outcomes"] == {
+        "todo_ack": {"status": "accepted", "tags": ["v2"]}
+    }
+    hit_rec["ack_outcomes"]["todo_ack"]["status"] = "corrupted-hit"
+
+    hit_again = load_index_snapshot(index_path, include_artifact_status=False)
+    assert hit_again.records[0]["ack_outcomes"] == {
+        "todo_ack": {"status": "accepted", "tags": ["v2"]}
+    }
+
+
 def test_load_index_snapshot_preserves_strict_unicode_error_and_never_caches_damage(
     tmp_path: Path,
 ) -> None:

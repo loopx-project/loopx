@@ -3,12 +3,14 @@
 Only ``include_artifact_status=False`` reads enter this cache, because artifact
 availability (``json_exists`` / ``markdown_exists``) observes external files on
 disk that can change without touching ``index.jsonl``. Callers always receive a
-fresh list of shallow-copied record dicts so in-place mutations never corrupt
-cached entries, and missing files or decode errors are never cached.
+fresh list of deep-isolated record dicts at both cache-miss and cache-hit
+boundaries so in-place mutations to top-level or nested dicts/lists never
+corrupt cached entries, and missing files or decode errors are never cached.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -17,12 +19,34 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
+from typing import Union
 
 from .run_index_duplicates import index_identity
 
 _MAX_CACHE_ENTRIES = 64
 _StatIdentity = tuple[int, int, int, int]
 _IndexCacheKey = tuple[str, int, int, int, int, bool, bool]
+_IMMUTABLE_JSON_TYPES = frozenset((str, int, float, bool, type(None)))
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedDictTemplate:
+    base: dict[str, object]
+    children: tuple[tuple[str, _CachedNode], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedListTemplate:
+    base: list[object]
+    children: tuple[tuple[int, _CachedNode], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedFallbackValue:
+    value: object
+
+
+_CachedNode = Union[_CachedDictTemplate, _CachedListTemplate, _CachedFallbackValue]
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +60,7 @@ class DecodedIndexSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class _CachedIndexEntry:
-    records: tuple[dict[str, object], ...]
+    records: tuple[_CachedDictTemplate, ...]
     raw_count: int
     digest: str
     invalid_count: int
@@ -45,6 +69,69 @@ class _CachedIndexEntry:
 
 _CACHE_LOCK = Lock()
 _CACHE: OrderedDict[_IndexCacheKey, _CachedIndexEntry] = OrderedDict()
+
+
+def _compile_cached_dict(mapping: dict[str, object]) -> _CachedDictTemplate:
+    """Snapshot a JSON dict into a reusable template sharing zero mutable refs."""
+    base = mapping.copy()
+    children: list[tuple[str, _CachedNode]] = []
+    for key, value in mapping.items():
+        value_type = type(value)
+        if value_type in _IMMUTABLE_JSON_TYPES:
+            continue
+        if value_type is dict:
+            assert isinstance(value, dict)
+            child: _CachedNode = _compile_cached_dict(value)
+        elif value_type is list:
+            assert isinstance(value, list)
+            child = _compile_cached_list(value)
+        else:
+            child = _CachedFallbackValue(copy.deepcopy(value))
+        children.append((key, child))
+        base[key] = None
+    return _CachedDictTemplate(base=base, children=tuple(children))
+
+
+def _compile_cached_list(items: list[object]) -> _CachedListTemplate:
+    """Snapshot a JSON list into a reusable template sharing zero mutable refs."""
+    base = items.copy()
+    children: list[tuple[int, _CachedNode]] = []
+    for index, value in enumerate(items):
+        value_type = type(value)
+        if value_type in _IMMUTABLE_JSON_TYPES:
+            continue
+        if value_type is dict:
+            assert isinstance(value, dict)
+            child: _CachedNode = _compile_cached_dict(value)
+        elif value_type is list:
+            assert isinstance(value, list)
+            child = _compile_cached_list(value)
+        else:
+            child = _CachedFallbackValue(copy.deepcopy(value))
+        children.append((index, child))
+        base[index] = None
+    return _CachedListTemplate(base=base, children=tuple(children))
+
+
+def _materialize_node(node: _CachedNode) -> object:
+    if isinstance(node, _CachedDictTemplate):
+        out_dict = node.base.copy()
+        for key, child in node.children:
+            out_dict[key] = _materialize_node(child)
+        return out_dict
+    if isinstance(node, _CachedListTemplate):
+        out_list = node.base.copy()
+        for index, child in node.children:
+            out_list[index] = _materialize_node(child)
+        return out_list
+    return copy.deepcopy(node.value)
+
+
+def _materialize_dict(template: _CachedDictTemplate) -> dict[str, object]:
+    out = template.base.copy()
+    for key, child in template.children:
+        out[key] = _materialize_node(child)
+    return out
 
 
 def _stat_identity(info: os.stat_result) -> _StatIdentity:
@@ -62,7 +149,7 @@ def _lookup_cached(key: _IndexCacheKey) -> DecodedIndexSnapshot | None:
             return None
         _CACHE.move_to_end(key)
     return DecodedIndexSnapshot(
-        records=[dict(record) for record in entry.records],
+        records=[_materialize_dict(template) for template in entry.records],
         raw_count=entry.raw_count,
         digest=entry.digest,
         invalid_count=entry.invalid_count,
@@ -191,7 +278,7 @@ def load_decoded_index_snapshot(
                 _store_cached(
                     store_key,
                     _CachedIndexEntry(
-                        records=tuple(dict(record) for record in records),
+                        records=tuple(_compile_cached_dict(record) for record in records),
                         raw_count=raw_count,
                         digest=digest_value,
                         invalid_count=invalid_count,
