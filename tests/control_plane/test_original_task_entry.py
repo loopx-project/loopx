@@ -155,6 +155,7 @@ def test_original_http_task_reuses_requested_checker_and_session(environment, ca
     sid, todo = ids["session_id"], ids["todo_ids"][0]
     session, history = controller.store.load_session(sid), controller.store.messages(sid)
     checker_hash = hashlib.sha256((project / "checks.py").read_bytes()).hexdigest()
+    original_cart = (project / "cart.py").read_bytes()
     proposals = actions.list(goal_id="cart-repair", context_kind="goal")
     checks = [row for row in proposals if row["action_kind"] == "goal.acceptance.check"]
     assert len(checks) == 1, {"first": first, "proposals": proposals}
@@ -200,13 +201,20 @@ def test_original_http_task_reuses_requested_checker_and_session(environment, ca
     assert next(row for row in authority["todos"] if row["todo_id"] == todo)["status"] == ("done" if mode == "valid" else "open")
     calls = [json.loads(line) for line in capture.read_bytes()[len(calls_before):].splitlines()]
     native_calls = [row for row in calls if row.get("method") == "turn/start"]
-    assert len(native_calls) == (1 if mode in {"valid", "failed", "read-only"} else 0)
+    assert len(native_calls) == (0 if mode == "changed-source" else 1)
     if native_calls:
-        assert native_calls[0]["params"]["sandboxPolicy"]["type"] == ("readOnly" if mode == "read-only" else "workspaceWrite")
-        if mode == "read-only":
-            assert "runtimeWorkspaceRoots" not in native_calls[0]["params"]
+        policy = native_calls[0]["params"]
+        if mode in {"unconfirmed", "read-only"}:
+            assert policy["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+            assert "runtimeWorkspaceRoots" not in policy
         else:
-            assert native_calls[0]["params"]["runtimeWorkspaceRoots"] == [str(project.resolve())]
+            assert policy["sandboxPolicy"]["type"] == "workspaceWrite"
+            assert policy["runtimeWorkspaceRoots"] == [str(project.resolve())]
+    if mode == "unconfirmed":
+        assert result["result_kind"] == "wait"
+        assert result["effects"]["host_invoked"] is True
+        assert actions.load(check["proposal_id"])["status"] == "preview_ready"
+        assert (project / "cart.py").read_bytes() == original_cart
     assert controller.adapters[sid].session.sandbox == "read-only"
     assert controller.adapters[sid].session.execution_mode is False
     assert not any(row.get("method") == "thread/start" for row in calls)
