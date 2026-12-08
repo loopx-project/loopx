@@ -27,9 +27,11 @@ import {
 import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import {
-  applyManagerEvent, interruptManagerTurn, openManagerSession, readManagerCapabilities, readManagerHistory,
+  applyManagerEvent, buildManagerTurnEventsPath, interruptManagerTurn, openManagerSession,
+  readManagerCapabilities, readManagerHistory, readManagerSessionSnapshot,
   restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
-  ManagerError, TRUSTED_OWNER_ENDPOINTS, type ManagerCapabilities, type ManagerEvent, type ManagerMessage, type ManagerTurn,
+  ManagerError, TRUSTED_OWNER_ENDPOINTS,
+  type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent, type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
 
@@ -49,6 +51,26 @@ const GREETING_ASKS = () => [
 
 function folderTail(cwd: string): string {
   return formatScopeFolderTail(cwd) || cwd;
+}
+
+const FOREGROUND_SYNC_THROTTLE_MS = 1000;
+
+function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly ManagerMessage[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.id !== right.id ||
+      left.role !== right.role ||
+      left.text !== right.text ||
+      left.turnId !== right.turnId ||
+      left.createdAt !== right.createdAt
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function phaseLabel(phase: StewardLedgerPhase): string {
@@ -241,12 +263,17 @@ export function StewardConversation({
   }, [draft]);
   const sessionRef = useRef<string | null>(null);
   const selectedAgentRef = useRef<string | undefined>(undefined);
+  const messagesStateRef = useRef<ManagerMessage[] | null>(messages);
+  messagesStateRef.current = messages;
   const turnRef = useRef<ManagerTurn | null>(null);
   const attemptRef = useRef(0);
   const cursorRef = useRef<string>('');
   const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string } | null>(null);
   const sendAbort = useRef<AbortController | null>(null);
   const streamAbort = useRef<AbortController | null>(null);
+  const foregroundSyncAbort = useRef<AbortController | null>(null);
+  const lastForegroundSyncAt = useRef(0);
+  const attachActiveTurnRef = useRef<(id: string, activeTurn: ManagerActiveTurn) => void>(() => undefined);
   const scrollAnchor = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const composerSlotRef = useRef<HTMLDivElement>(null);
@@ -320,6 +347,9 @@ export function StewardConversation({
       attemptRef.current++;
       sendAbort.current?.abort();
       streamAbort.current?.abort();
+      foregroundSyncAbort.current?.abort();
+      foregroundSyncAbort.current = null;
+      lastForegroundSyncAt.current = 0;
       sessionRef.current = null;
       openedFor.current = null;
       setSessionId(null);
@@ -339,12 +369,13 @@ export function StewardConversation({
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
     openManagerSession(token, controller.signal, selectedAgentRef.current)
-      .then(({ sessionId: id, messages: history }) => {
+      .then(({ sessionId: id, messages: history, activeTurn }) => {
         if (!alive) return;
         sessionRef.current = id;
         openedFor.current = token;
         setSessionId(id);
         setMessages(history);
+        if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
       })
       .catch(cause => {
         if (!alive || controller.signal.aborted) return;
@@ -368,7 +399,7 @@ export function StewardConversation({
   useEffect(() => {
     measureComposerClearance();
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [messages?.length, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
+  }, [messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
     const observer = new ResizeObserver(() => {
@@ -390,7 +421,67 @@ export function StewardConversation({
     attemptRef.current++;
     sendAbort.current?.abort();
     streamAbort.current?.abort();
+    foregroundSyncAbort.current?.abort();
   }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' && typeof window === 'undefined') return;
+    const syncOnForeground = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (coreDown || openingSession.current) return;
+      const id = sessionRef.current;
+      if (!id) return;
+      const active = turnRef.current;
+      if (active && active.state !== 'idle') return;
+      if (foregroundSyncAbort.current) return;
+      const now = Date.now();
+      if (now - lastForegroundSyncAt.current < FOREGROUND_SYNC_THROTTLE_MS) return;
+      lastForegroundSyncAt.current = now;
+      const controller = new AbortController();
+      foregroundSyncAbort.current = controller;
+      void readManagerSessionSnapshot(token, id, controller.signal)
+        .then(snapshot => {
+          if (controller.signal.aborted || sessionRef.current !== id) return;
+          const currentTurn = turnRef.current;
+          if (currentTurn && currentTurn.state !== 'idle') return;
+          if (!sameManagerMessages(messagesStateRef.current, snapshot.messages)) {
+            setMessages(snapshot.messages);
+            if (!snapshot.activeTurn && currentTurn?.state === 'idle') {
+              showTurn(null);
+            }
+            refreshSurface();
+          }
+          if (snapshot.activeTurn) {
+            attachActiveTurnRef.current(id, snapshot.activeTurn);
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (foregroundSyncAbort.current === controller) foregroundSyncAbort.current = null;
+        });
+    };
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        syncOnForeground();
+      }
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', syncOnForeground);
+    }
+    return () => {
+      foregroundSyncAbort.current?.abort();
+      foregroundSyncAbort.current = null;
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', syncOnForeground);
+      }
+    };
+  }, [token, coreDown, refreshSurface]);
 
   const canLookupSessions = Boolean(api && ledgerCapture !== false);
   const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
@@ -531,6 +622,28 @@ export function StewardConversation({
     }
   };
 
+  const attachActiveTurn = (id: string, activeTurn: ManagerActiveTurn) => {
+    if (sessionRef.current !== id) return;
+    const current = turnRef.current;
+    if (current && current.state !== 'idle') return;
+    const attempt = ++attemptRef.current;
+    sendAbort.current?.abort();
+    streamAbort.current?.abort();
+    setError(null);
+    const nextState = activeTurn.status === 'interrupting' ? 'stopping' : 'streaming';
+    showTurn({
+      turnId: activeTurn.turnId,
+      eventsPath: activeTurn.eventsPath,
+      state: nextState,
+      startedAt: activeTurn.startedAt ?? new Date(Date.now()).toISOString(),
+      steps: [],
+      answer: '',
+      error: null,
+    });
+    void runStream(id, activeTurn.turnId, activeTurn.eventsPath, attempt);
+  };
+  attachActiveTurnRef.current = attachActiveTurn;
+
   const sendInSession = async (text: string) => {
     const trimmed = text.trim();
     const pendingNotes = notesRef.current;
@@ -544,18 +657,21 @@ export function StewardConversation({
     const attempt = ++attemptRef.current;
     sendAbort.current?.abort();
     streamAbort.current?.abort();
+    foregroundSyncAbort.current?.abort();
+    foregroundSyncAbort.current = null;
     const ownsAttempt = () => attemptRef.current === attempt && (sessionRef.current ?? sessionId) === id;
     if (active) {
       if (active.answer) setMessages(current => [...(current ?? []), { id: `turn-${active.turnId}`, role: 'agent', text: active.answer, createdAt: null, turnId: active.turnId }]);
     }
     setError(null);
-    const localId = `local-${Date.now()}-${attempt}`;
+    const startedAtMs = Date.now();
+    const localId = `local-${startedAtMs}-${attempt}`;
     const previous = unconfirmedPost.current;
     const retry = previous?.sessionId === id && previous.message === body ? previous : null;
     // Rejecting a retry does not resolve the original POST whose receipt was lost.
     unconfirmedPost.current = retry;
-    const clientTurnId = retry?.clientTurnId ?? (crypto.randomUUID?.() ?? `${Date.now()}-${attempt}`);
-    const startedAt = new Date().toISOString();
+    const clientTurnId = retry?.clientTurnId ?? (crypto.randomUUID?.() ?? `${startedAtMs}-${attempt}`);
+    const startedAt = new Date(startedAtMs).toISOString();
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', startedAt, steps: [], answer: '', error: null });
     setDraft('');
     updateNotes([]);
@@ -577,8 +693,8 @@ export function StewardConversation({
         setDraft(trimmed);
         updateNotes(pendingNotes);
         const turnId = cause.body.active_turn_id;
-        const eventsPath = `/api/loopx/api/chat/sessions/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/events`;
-        showTurn({ turnId, eventsPath, state: 'streaming', startedAt, steps: [], answer: '', error: null });
+        const eventsPath = buildManagerTurnEventsPath(id, turnId);
+        showTurn({ turnId, eventsPath, state: 'streaming', startedAt: new Date(Date.now()).toISOString(), steps: [], answer: '', error: null });
         await runStream(id, turnId, eventsPath, attempt);
         return;
       }
@@ -615,6 +731,11 @@ export function StewardConversation({
       openedFor.current = token;
       setSessionId(opened.sessionId);
       setMessages(opened.messages);
+      if (opened.activeTurn) {
+        if (text.trim()) setDraft(text.trim());
+        attachActiveTurn(opened.sessionId, opened.activeTurn);
+        return;
+      }
       await sendInSession(text);
     } catch (cause) {
       if (!controller.signal.aborted) recordOpenFailure(cause, controller.signal);
@@ -625,9 +746,10 @@ export function StewardConversation({
 
   const stop = () => {
     const current = turnRef.current;
-    if (!current || !sessionId || current.state !== 'streaming') return;
+    const id = sessionRef.current ?? sessionId;
+    if (!current || !id || current.state !== 'streaming') return;
     showTurn({ ...current, state: 'stopping' });
-    void interruptManagerTurn(token, sessionId, current.turnId).catch(() => {
+    void interruptManagerTurn(token, id, current.turnId).catch(() => {
       // The stream closing below ends the turn even when the interrupt request itself fails.
     });
   };
@@ -682,7 +804,13 @@ export function StewardConversation({
         <button type="button" disabled={switchingAgent !== null} onClick={() => {
           setError(null); setMessages(null); setCapabilities(null);
           openManagerSession(token, undefined, selectedAgentRef.current)
-            .then(({ sessionId: id, messages: history }) => { sessionRef.current = id; openedFor.current = token; setSessionId(id); setMessages(history); })
+            .then(({ sessionId: id, messages: history, activeTurn }) => {
+              sessionRef.current = id;
+              openedFor.current = token;
+              setSessionId(id);
+              setMessages(history);
+              if (activeTurn) attachActiveTurn(id, activeTurn);
+            })
             .catch(cause => recordOpenFailure(cause));
         }}>{t('common.retry')}</button>
         {isRestricted && (
@@ -701,13 +829,14 @@ export function StewardConversation({
             <button key={alt.agentId} type="button" disabled={switchingAgent !== null} onClick={() => {
               setSwitchingAgent(alt.agentId); setError(null); setMessages(null);
               switchManagerAgent(token, alt.agentId, capabilities)
-                .then(({ sessionId: id, messages: history }) => {
+                .then(({ sessionId: id, messages: history, activeTurn }) => {
                   selectedAgentRef.current = alt.agentId;
                   sessionRef.current = id;
                   openedFor.current = token;
                   setCapabilities(null);
                   setSessionId(id);
                   setMessages(history);
+                  if (activeTurn) attachActiveTurn(id, activeTurn);
                 })
                 .catch(cause => recordOpenFailure(cause))
                 .finally(() => setSwitchingAgent(null));
@@ -835,12 +964,13 @@ export function StewardConversation({
                 />
               </Fragment>)}
       {turn ? <>
-        {turn.steps.length || turn.workSteps?.length ? (
+        {turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping' || turn.steps.length > 0 || (turn.workSteps?.length ?? 0) > 0 ? (
           <StewardWorkSteps
             key={turn.turnId}
             statusSteps={turn.steps}
             steps={turn.workSteps ?? []}
-            live={turn.state === 'streaming' || turn.state === 'stopping'}
+            turnState={turn.state}
+            live={turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping'}
             stopping={turn.state === 'stopping'}
             startedAt={turn.startedAt}
             endedAt={turn.endedAt}
