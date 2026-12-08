@@ -42,8 +42,14 @@ pub(crate) fn activation_error_code(code: &str) -> Option<&'static str> {
         "service_runtime_alignment_failed" => Some("service_runtime_alignment_failed"),
         "service_runtime_route_unverified" => Some("service_runtime_route_unverified"),
         "service_runtime_rollback_failed" => Some("service_runtime_rollback_failed"),
+        "workbench_not_installed" => Some("workbench_not_installed"),
+        "workbench_build_required" => Some("workbench_build_required"),
         _ => None,
     }
+}
+
+pub(crate) fn terminal_service_error(code: &str) -> bool {
+    matches!(code, "workbench_not_installed" | "workbench_build_required")
 }
 
 pub(crate) fn runtime_alignment_error(code: &str) -> bool {
@@ -227,6 +233,15 @@ impl ServiceSet {
         endpoints: &ServiceEndpoints,
         progress: impl Fn(&[ServiceKind]) + Sync,
     ) -> Result<Self, ServiceError> {
+        Self::start_with_workbench(runtime, endpoints, None, progress)
+    }
+
+    pub(crate) fn start_with_workbench(
+        runtime: &SelectedRuntime,
+        endpoints: &ServiceEndpoints,
+        workbench_dir: Option<&Path>,
+        progress: impl Fn(&[ServiceKind]) + Sync,
+    ) -> Result<Self, ServiceError> {
         #[cfg(target_os = "macos")]
         if !endpoints.isolated {
             align_managed_runtime(runtime, endpoints)?;
@@ -250,7 +265,7 @@ impl ServiceSet {
             )?,
         };
         if endpoints.surface == WorkspaceSurface::Workbench {
-            match start_workbench(runtime, endpoints) {
+            match start_workbench(runtime, endpoints, workbench_dir) {
                 Ok((launch_url, isolated_state)) => {
                     services.workspace_launch_url = Some(launch_url);
                     services.isolated_workbench_state = isolated_state;
@@ -366,6 +381,7 @@ impl ServiceSet {
 fn start_workbench(
     runtime: &SelectedRuntime,
     endpoints: &ServiceEndpoints,
+    workbench_dir: Option<&Path>,
 ) -> Result<(tauri::Url, Option<tempfile::TempDir>), ServiceError> {
     let mut command = Command::new(&runtime.executable);
     configure_runtime_environment(&mut command);
@@ -378,6 +394,9 @@ fn start_workbench(
         }
     }
     command.args(["--format", "json", "workbench", "start"]);
+    if let Some(dir) = workbench_dir {
+        command.arg("--workbench-dir").arg(dir);
+    }
     let isolated_state = if endpoints.isolated {
         let state_dir = tempfile::tempdir().map_err(|error| {
             ServiceError(format!(
@@ -413,6 +432,12 @@ pub(crate) fn parse_workbench_launch_url(
         ServiceError("LoopX Workbench returned an unreadable start response".to_string())
     })?;
     if payload["ok"] != serde_json::Value::Bool(true) {
+        if let Some(code) = payload["error_code"]
+            .as_str()
+            .and_then(activation_error_code)
+        {
+            return Err(ServiceError(code.to_string()));
+        }
         let reason = payload["error"]
             .as_str()
             .filter(|value| !value.trim().is_empty())
@@ -422,7 +447,9 @@ pub(crate) fn parse_workbench_launch_url(
     let raw = payload["access_url"]
         .as_str()
         .or_else(|| payload["url"].as_str())
-        .ok_or_else(|| ServiceError("LoopX Workbench start response omitted its URL".to_string()))?;
+        .ok_or_else(|| {
+            ServiceError("LoopX Workbench start response omitted its URL".to_string())
+        })?;
     let parsed: tauri::Url = raw
         .parse()
         .map_err(|_| ServiceError("LoopX Workbench returned an invalid URL".to_string()))?;
@@ -1344,7 +1371,8 @@ fn bundled_node_filename(is_windows: bool) -> &'static str {
 
 fn bundled_node_candidate_for_app(app_executable: &Path, is_windows: bool) -> Option<PathBuf> {
     let filename = bundled_node_filename(is_windows);
-    let resolved = fs::canonicalize(app_executable).unwrap_or_else(|_| app_executable.to_path_buf());
+    let resolved =
+        fs::canonicalize(app_executable).unwrap_or_else(|_| app_executable.to_path_buf());
     resolved.parent().map(|dir| dir.join(filename))
 }
 

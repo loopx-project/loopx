@@ -20,7 +20,15 @@ type CoreSummary = { url: string; reachable: boolean; managed: boolean };
 type CoreRecord = { pid: number; url: string; port: number; started_at: string; log: string; managed: true };
 type Report = { ok: boolean; state?: string; service?: string; instance_id?: string; pid?: number;
   parent_pid?: number; url?: string; app_dir?: string; data_dir?: string; error?: string;
-  core?: CoreSummary; [key: string]: unknown };
+  error_code?: string; core?: CoreSummary; [key: string]: unknown };
+export class WorkbenchError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'WorkbenchError';
+    this.code = code;
+  }
+}
 const DEFAULT_CORE_PORT = 8767;
 const DEFAULT_CORE_URL = `http://127.0.0.1:${DEFAULT_CORE_PORT}`;
 const CORE_CLI_MODULE = 'loopx.entrypoint';
@@ -337,7 +345,12 @@ function appDirectory(options: Options, saved: SavedLaunch) {
     join(homedir(), '.local/share/loochat/apps/workbench'),
   ];
   const app = candidates.find(path => existsSync(join(path, 'packages/daemon/package.json')));
-  if (!app) throw new Error('Workbench is installed separately. Follow apps/workbench/docs/install-agent.md, then pass --workbench-dir.');
+  if (!app) {
+    throw new WorkbenchError(
+      'workbench_not_installed',
+      'Workbench is installed separately. Follow apps/workbench/docs/install-agent.md, then pass --workbench-dir.',
+    );
+  }
   return { app: realpathSync(app), appDirPinned: Boolean(explicit) };
 }
 
@@ -444,16 +457,16 @@ async function builtEntry(app: string, sourceRoot: string, hostEnv: NodeJS.Proce
   const entry = join(app, 'packages/daemon/dist/index.js');
   const rebuild = `Workbench build is missing or predates shared Core OAR support. Run npm ci && npm run build in ${app}, then retry.`;
   if (!existsSync(entry) || !existsSync(join(app, 'packages/daemon/dist/workbench-lifecycle.js')) || !existsSync(join(app, 'packages/web/dist/index.html')))
-    throw new Error(rebuild);
+    throw new WorkbenchError('workbench_build_required', rebuild);
   if (!existsSync(join(app, 'node_modules')))
-    throw new Error(`Workbench dependencies are missing. Run npm ci && npm run build in ${app}.`);
+    throw new WorkbenchError('workbench_build_required', `Workbench dependencies are missing. Run npm ci && npm run build in ${app}.`);
   // This module was built by older releases too. An obsolete rebuild can
   // leave newer adapter files in dist even when the running daemon ignores them.
   // The older Python bridge exports the same function but rejects the Node host configuration.
   const owner = await import(pathToFileURL(join(app, 'packages/daemon/dist/workbench-lifecycle.js')).href)
     .then(lifecycle => lifecycle.configuredOarSessionOwner(coreOarLaunchEnvironment(sourceRoot, hostEnv)))
     .catch(() => undefined);
-  if (owner !== 'core') throw new Error(rebuild);
+  if (owner !== 'core') throw new WorkbenchError('workbench_build_required', rebuild);
   return entry;
 }
 
@@ -790,7 +803,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(JSON.stringify(result));
     process.exitCode = result.ok ? 0 : 1;
   } catch (error) {
-    console.log(JSON.stringify({ ok: false, error: (error as Error).message }));
+    const code = error instanceof WorkbenchError ? error.code : undefined;
+    console.log(JSON.stringify(
+      code
+        ? { ok: false, error_code: code, error: error.message }
+        : { ok: false, error: (error as Error).message },
+    ));
     process.exitCode = 1;
   }
 }

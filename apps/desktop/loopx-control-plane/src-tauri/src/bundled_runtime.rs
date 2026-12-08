@@ -168,6 +168,170 @@ pub(crate) fn install_private(
     Ok(executable.to_string_lossy().into_owned())
 }
 
+fn workbench_built_ready(app_dir: &Path) -> bool {
+    app_dir.join("packages/daemon/package.json").is_file()
+        && app_dir.join("packages/daemon/dist/index.js").is_file()
+        && app_dir
+            .join("packages/daemon/dist/workbench-lifecycle.js")
+            .is_file()
+        && app_dir.join("packages/web/dist/index.html").is_file()
+        && app_dir.join("node_modules").is_dir()
+}
+
+pub(crate) fn prepared_workbench_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    let metadata = identity(app).ok()?;
+    let revision = metadata["source_revision"].as_str()?;
+    let root = app.path().app_local_data_dir().ok()?.join("workbench");
+    prepared_workbench_dir_at(&root, revision)
+}
+
+fn prepared_workbench_dir_at(root: &Path, revision: &str) -> Option<std::path::PathBuf> {
+    let candidate = root.join("releases").join(revision).join("apps/workbench");
+    workbench_built_ready(&candidate).then_some(candidate)
+}
+
+pub(crate) fn prepare_bundled_workbench(
+    app: &AppHandle,
+    selected_executable: &str,
+) -> Result<std::path::PathBuf, String> {
+    let metadata = identity(app)?;
+    let archive = app
+        .path()
+        .resource_dir()
+        .map_err(|_| "workbench_not_installed")?
+        .join("runtime/runtime-source.tar.gz");
+    let bytes = fs::read(archive).map_err(|_| "workbench_not_installed")?;
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "runtime_selection_unavailable")?
+        .join("workbench");
+    let private_exec = private_executable(app)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    prepare_bundled_workbench_at(
+        &bytes,
+        &metadata,
+        &root,
+        selected_executable,
+        private_exec.as_deref(),
+    )
+}
+
+fn prepare_bundled_workbench_at(
+    bytes: &[u8],
+    metadata: &Value,
+    workbench_root: &Path,
+    selected_executable: &str,
+    private_executable: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let revision = metadata["source_revision"]
+        .as_str()
+        .ok_or("runtime_bundle_invalid")?;
+    if let Some(existing) = prepared_workbench_dir_at(workbench_root, revision) {
+        return Ok(existing);
+    }
+    let digest: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if digest != metadata["sha256"].as_str().unwrap_or("") {
+        return Err("runtime_bundle_invalid".into());
+    }
+    let releases = workbench_root.join("releases");
+    fs::create_dir_all(&releases).map_err(|_| "runtime_staging_failed")?;
+    let staging = tempfile::Builder::new()
+        .prefix(".workbench-candidate-")
+        .tempdir_in(&releases)
+        .map_err(|_| "runtime_staging_failed")?;
+    extract(bytes, staging.path())?;
+    let staged_app = staging.path().join("apps/workbench");
+    let builder_script = staging.path().join("scripts/workbench_bundle.py");
+    if !staged_app.join("package-lock.json").is_file() || !builder_script.is_file() {
+        return Err("workbench_not_installed".into());
+    }
+    let previous = fs::read_dir(&releases).ok().and_then(|entries| {
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name_str = name.to_str()?;
+                if name_str.starts_with('.') || name_str == revision {
+                    return None;
+                }
+                let candidate = entry.path().join("apps/workbench");
+                workbench_built_ready(&candidate).then_some(candidate)
+            })
+            .next()
+    });
+    let managed_python = |executable: &str| {
+        let executable = fs::canonicalize(executable).ok()?;
+        let release = executable.parent()?.parent()?;
+        let path = fs::read_to_string(release.join(".loopx-python")).ok()?;
+        let trimmed = path.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+    let python = managed_python(selected_executable)
+        .or_else(|| private_executable.and_then(managed_python))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "python".to_string()
+            } else {
+                "python3".to_string()
+            }
+        });
+    let mut command = Command::new(python);
+    crate::services::configure_runtime_environment(&mut command);
+    command.arg(&builder_script).arg(&staged_app);
+    if let Some(prev) = previous {
+        command.arg("--previous").arg(prev);
+    }
+    command
+        .current_dir(staging.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(test)]
+    command.stderr(Stdio::inherit());
+    let mut child = command
+        .group_spawn()
+        .map_err(|_| "workbench_build_required")?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() || !workbench_built_ready(&staged_app) {
+                    return Err("workbench_build_required".into());
+                }
+                break;
+            }
+            Ok(None) if started.elapsed() < Duration::from_secs(600) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("workbench_build_required".into());
+            }
+        }
+    }
+    let destination = releases.join(revision);
+    if destination.exists() {
+        let _ = fs::remove_dir_all(&destination);
+    }
+    let staged_root = staging.keep();
+    if fs::rename(&staged_root, &destination).is_err() {
+        let _ = fs::remove_dir_all(&staged_root);
+        return Err("runtime_staging_failed".into());
+    }
+    let final_app = destination.join("apps/workbench");
+    if workbench_built_ready(&final_app) {
+        Ok(final_app)
+    } else {
+        Err("workbench_build_required".into())
+    }
+}
+
 fn install_snapshot(
     bytes: &[u8],
     metadata: &Value,
@@ -532,6 +696,56 @@ mod tests {
         assert_eq!(
             resolve_journal(&dir.path().join("desktop-update.json"), "1.2.3"),
             Ok(JournalResolution::Absent)
+        );
+    }
+    #[test]
+    fn prepare_bundled_workbench_fails_closed_when_archive_omits_workbench_and_reuses_ready_build()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let revision = "b".repeat(40);
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "loopx/cli.py", &b"pass"[..])
+            .unwrap();
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let metadata = json!({
+            "schema_version": "desktop_runtime_bundle_v1",
+            "source_revision": revision,
+            "sha256": digest,
+        });
+        assert_eq!(
+            prepare_bundled_workbench_at(&bytes, &metadata, dir.path(), "/nonexistent/loopx", None),
+            Err("workbench_not_installed".into())
+        );
+        let app = dir
+            .path()
+            .join("releases")
+            .join(&revision)
+            .join("apps/workbench");
+        fs::create_dir_all(app.join("packages/daemon/dist")).unwrap();
+        fs::create_dir_all(app.join("packages/web/dist")).unwrap();
+        fs::create_dir_all(app.join("node_modules")).unwrap();
+        fs::write(app.join("packages/daemon/package.json"), "{}").unwrap();
+        fs::write(app.join("packages/daemon/dist/index.js"), "").unwrap();
+        fs::write(app.join("packages/daemon/dist/workbench-lifecycle.js"), "").unwrap();
+        fs::write(app.join("packages/web/dist/index.html"), "").unwrap();
+        assert_eq!(
+            prepared_workbench_dir_at(dir.path(), &revision),
+            Some(app.clone())
+        );
+        assert_eq!(
+            prepare_bundled_workbench_at(&bytes, &metadata, dir.path(), "/nonexistent/loopx", None),
+            Ok(app)
         );
     }
 }
