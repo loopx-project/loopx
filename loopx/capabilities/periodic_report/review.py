@@ -92,28 +92,33 @@ def resolve_default_report_feedback_route(goal_id: str, bindings: ChatConversati
         return None
 
 
-def resolve_report_feedback_route(*, registry_path: Path, goal_id: str, agent_id: str,
+def project_report_feedback_route(*, registry_path: Path, goal_id: str, agent_id: str,
                                   source_session_id: str | None,
                                   session_store: ChatSessionStore | None,
-                                  bindings: ChatConversationBindings | None) -> dict[str, str] | None:
-    """Resolve a current destination for one Goal and reporter without sending anything."""
+                                  bindings: ChatConversationBindings | None) -> dict[str, dict[str, str] | None]:
+    """Project the authorized destination, explicit unavailability, or a manual draft."""
     from ...agent_registry import load_goal_from_registry
     from .goal_configuration import configuration_summary, managed_session_report_destination
 
-    configured = configuration_summary(load_goal_from_registry(registry_path, goal_id) or {}) or {}
+    goal = load_goal_from_registry(registry_path, goal_id)
+    if goal is None:
+        return {"feedback_route": None}
+    configured = configuration_summary(goal) or {}
     try:
         if source_session_id is not None or configured.get("route_ref"):
             # An explicit but unavailable route never changes the audience.
             session_id = source_session_id or managed_session_report_destination(configured)
             if session_id is None or session_store is None:
-                return None
+                return {"feedback_route": None}
             _validate_managed_feedback_session(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
                                                session_id=session_id, store=session_store)
-            return {"kind": "managed", "session_id": session_id}
-        return resolve_default_report_feedback_route(goal_id, bindings)
+            return {"feedback_route": {"kind": "managed", "session_id": session_id}}
+        route = resolve_default_report_feedback_route(goal_id, bindings)
+        # The existing Dashboard contract uses absence for a user-selected draft.
+        return {"feedback_route": route} if route is not None else {}
     except (ValueError, OSError, RuntimeError):
         # A missing grant affects feedback only. Keep the verified material readable.
-        return None
+        return {"feedback_route": None}
 
 
 def _review_window_ref(window: dict[str, Any]) -> dict[str, str]:
@@ -212,11 +217,12 @@ def read_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str,
     if session_id is not None and not re.fullmatch(r"[a-f0-9]{32}", session_id):
         raise ValueError("Invalid original report Session")
     owner = row.get("bound_agent") or row.get("created_by")
-    route = (resolve_report_feedback_route(registry_path=registry_path, goal_id=goal_id, agent_id=owner,
-                                          source_session_id=session_id, session_store=session_store, bindings=bindings)
-             if isinstance(owner, str) and owner and (session_store is not None or bindings is not None) else None)
+    feedback_route: dict[str, dict[str, str] | None] = {"feedback_route": None}
+    if isinstance(owner, str) and owner and (session_store is not None or bindings is not None):
+        feedback_route = project_report_feedback_route(registry_path=registry_path, goal_id=goal_id, agent_id=owner,
+            source_session_id=session_id, session_store=session_store, bindings=bindings)
     return {"ok": True, "goal_id": goal_id, "review": row, "todo": todo,
-        "source_session_id": session_id, "feedback_route": route,
+        "source_session_id": session_id, **feedback_route,
         **({"cadence_window": material["cadence_window"]} if "cadence_window" in material else {}),
         "document": bundle["document"], "artifacts": bundle["artifacts"],
         "generation_id": bundle["generation_receipt"]["generation_id"]}
@@ -275,7 +281,7 @@ def deliver_report_review(*, registry_path: Path, runtime_root: Path, requester:
                     or _review_window_ref(journal["window"]) != cadence_window
                     or journal.get("retirement") is not None or journal.get("task_completion") is not None):
                 raise ValueError("The scheduled Steward review authorization changed")
-        route = result["feedback_route"]
+        route = result.get("feedback_route")
         if route is None:
             raise ValueError("An authorized report conversation is unavailable")
         if route["kind"] == "managed":

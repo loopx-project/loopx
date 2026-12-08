@@ -774,7 +774,7 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
 
 
 def test_report_feedback_checks_current_app_steward_scope(steward):  # noqa: F811
-    from loopx.capabilities.periodic_report.review import resolve_report_feedback_route
+    from loopx.capabilities.periodic_report.review import project_report_feedback_route
 
     store, runtime, provider, transport, binding, capture, workspace = steward
     registry = json.loads(runtime.registry_path.read_text())
@@ -793,20 +793,21 @@ def test_report_feedback_checks_current_app_steward_scope(steward):  # noqa: F81
     before = capture.read_bytes(), store.messages(sid)
     args = {"registry_path": runtime.registry_path, "goal_id": "review", "agent_id": "writer",
             "source_session_id": None, "session_store": store, "bindings": bindings}
-    assert resolve_report_feedback_route(**args) == {"kind": "bound", "session_id": sid,
-                                                     "binding_id": binding["binding_id"]}
-    assert resolve_report_feedback_route(**{**args, "goal_id": "outside"}) is None
-    assert resolve_report_feedback_route(**{**args, "source_session_id": "a" * 32}) is None
+    assert project_report_feedback_route(**args)["feedback_route"] == {
+        "kind": "bound", "session_id": sid, "binding_id": binding["binding_id"],
+    }
+    assert project_report_feedback_route(**{**args, "goal_id": "outside"})["feedback_route"] is None
+    assert project_report_feedback_route(**{**args, "source_session_id": "a" * 32})["feedback_route"] is None
 
     registry["goals"][0]["control_plane"] = {"periodic_report": {"route_ref": "another-channel"}}
     runtime.registry_path.write_text(json.dumps(registry))
-    assert resolve_report_feedback_route(**args) is None
+    assert project_report_feedback_route(**args)["feedback_route"] is None
     registry["goals"][0].pop("control_plane")
     runtime.registry_path.write_text(json.dumps(registry))
 
     bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
                        executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
-    assert resolve_report_feedback_route(**args) is None
+    assert project_report_feedback_route(**args) == {}
     assert capture.read_bytes() == before[0] and store.messages(sid) == before[1]
 
 
@@ -876,7 +877,15 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
             assert response.status == 202
             return json.load(response)
 
+    def read_feedback_route():
+        url = f"http://127.0.0.1:{server.server_port}/api/chat/report-reviews/{first['todo_id']}?goal_id=research"
+        with urlopen(url, timeout=10) as response:
+            return json.load(response)
+
     try:
+        assert read_feedback_route()["feedback_route"] == {
+            "kind": "bound", "binding_id": binding["binding_id"], "session_id": sid,
+        }
         with pytest.raises(ValueError, match="edition or its producer changed"):
             deliver(agent_id="another-writer")
         with pytest.raises(ValueError, match="edition or its producer changed"):
@@ -918,6 +927,12 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
         with pytest.raises(HTTPError) as revoked:
             feedback(text="A new message after the grant changes")
         assert revoked.value.code == 409 and store.messages(sid) == messages
+        assert "feedback_route" not in read_feedback_route()
+
+        registry["goals"][0]["control_plane"] = {"periodic_report": {"route_ref": "another-channel"}}
+        runtime.registry_path.write_text(json.dumps(registry))
+        assert read_feedback_route()["feedback_route"] is None
+        assert store.messages(sid) == messages
     finally:
         server.shutdown()
         server.server_close()

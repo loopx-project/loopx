@@ -58,7 +58,7 @@ class ReportReviewsRequestMixin:
                 row = item["review"]
                 route = {"kind": "bound", "binding_id": payload["binding_id"], "session_id": payload["session_id"]}
                 agent = row.get("bound_agent") or row.get("created_by")
-                if (item["feedback_route"] != route or row["bundle_sha256"] != payload["bundle_sha256"]
+                if (item.get("feedback_route") != route or row["bundle_sha256"] != payload["bundle_sha256"]
                         or row.get("superseded_by") or not agent):
                     raise ValueError("The feedback conversation or edition changed. Refresh the report.")
                 digest = row["bundle_sha256"]
