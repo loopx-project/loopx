@@ -184,12 +184,66 @@ export function canonicalAuthorityObjectList(
   return objects;
 }
 
+/** Single-pass zero-allocation check proving `JSON.stringify(value)` is
+ * byte-identical to `JSON.stringify(canonicalAuthorityJson(value))`. */
+export function isCanonicalAuthorityJson(value: unknown, stack?: Set<object>): boolean {
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return true;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value);
+  }
+  if (typeof value !== "object") {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    const seen = stack ?? new Set<object>();
+    if (seen.has(value)) return false;
+    seen.add(value);
+    try {
+      for (let index = 0; index < value.length; index++) {
+        if (!(index in value)) return false;
+        if (!isCanonicalAuthorityJson(value[index], seen)) return false;
+      }
+      return true;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (Object.getPrototypeOf(value) !== Object.prototype) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.toJSON === "function") {
+    return false;
+  }
+  const seen = stack ?? new Set<object>();
+  if (seen.has(value)) return false;
+  seen.add(value);
+  try {
+    const keys = Object.keys(record);
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index]!;
+      if (key === "__proto__") return false;
+      if (index > 0 && authorityUnicodeCompare(keys[index - 1]!, key) > 0) {
+        return false;
+      }
+      if (!isCanonicalAuthorityJson(record[key], seen)) return false;
+    }
+    return true;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 export function canonicalAuthorityBytes(value: unknown): Buffer {
-  return Buffer.from(JSON.stringify(canonicalAuthorityJson(value)), "utf8");
+  const canonical = isCanonicalAuthorityJson(value) ? value : canonicalAuthorityJson(value);
+  return Buffer.from(JSON.stringify(canonical), "utf8");
 }
 
 export function canonicalAuthoritySha256(value: unknown): string {
-  return createHash("sha256").update(canonicalAuthorityBytes(value)).digest("hex");
+  const canonical = isCanonicalAuthorityJson(value) ? value : canonicalAuthorityJson(value);
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
 }
 
 /**
