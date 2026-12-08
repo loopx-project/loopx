@@ -14,7 +14,13 @@ import time
 import zipfile
 
 import pytest
-from loopx.presentation.chat_bundle import MANIFEST, runtime_source_root, validate_bundle
+from loopx.presentation.chat_bundle import (
+    MANIFEST,
+    legacy_dashboard_relpath,
+    runtime_source_root,
+    source_inputs,
+    validate_bundle,
+)
 
 spec = importlib.util.spec_from_file_location(
     "chat_builder", Path(__file__).resolve().parents[2] / "scripts/chat_bundle.py"
@@ -618,3 +624,219 @@ def test_release_build_exhausts_bounded_gh_download_retries(monkeypatch):
 
     assert download_attempts == 4
     assert sleeps == [1.0, 2.0, 4.0]
+
+
+def test_chat_bundle_resolves_deprecated_dashboard_location(tmp_path, monkeypatch):
+    deprecated = tmp_path / "deprecated/dashboard"
+    (deprecated / "src").mkdir(parents=True)
+    (deprecated / "package.json").write_text("{}")
+    (deprecated / "src/entry.ts").write_text("export const v = 1;\n")
+    assert legacy_dashboard_relpath(tmp_path) == "deprecated/dashboard"
+    inputs = source_inputs(tmp_path)
+    assert "deprecated/dashboard/package.json" in inputs
+    assert "deprecated/dashboard/src/entry.ts" in inputs
+
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    monkeypatch.setattr(builder, "OUTPUT", tmp_path / "loopx/web/chat")
+    monkeypatch.setattr(builder.shutil, "which", lambda _: "npm")
+    real_run = subprocess.run
+    seen_cwds = []
+
+    def run(command, **kwargs):
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 0, stdout="a" * 40 + "\n")
+        if command[0] != "npm":
+            return real_run(command, **kwargs)
+        seen_cwds.append(Path(kwargs["cwd"]))
+        output = Path(kwargs["env"]["LOOPX_CHAT_OUT_DIR"])
+        (output / "assets").mkdir(parents=True)
+        (output / "assets/app.js").write_text("export const ok = true;")
+        (output / "index.html").write_text('<script type="module" src="/chat/assets/app.js"></script>')
+        (output / "manifest.webmanifest").write_text("{}")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    builder.build(None)
+    assert seen_cwds == [deprecated]
+    manifest = validate_bundle(tmp_path / "loopx/web/chat", source_root=tmp_path)
+    assert "deprecated/dashboard/src/entry.ts" in manifest["source_files"]
+
+    (deprecated / "src/entry.ts").write_text("export const v = 2;\n")
+    with pytest.raises(RuntimeError, match="frontend source changed"):
+        validate_bundle(tmp_path / "loopx/web/chat", source_root=tmp_path)
+
+
+def test_repo_root_anchor_resolves_shared_modules_across_dashboard_depths(tmp_path):
+    anchor_src = (
+        Path(__file__).resolve().parents[2]
+        / "apps/presentation/dashboard/repo-root-anchor.mjs"
+    )
+    # Place a decoy sibling checkout one directory above repo_root so naive
+    # relative traversal from deprecated/dashboard would escape into it.
+    decoy = tmp_path / "loopx/control_plane"
+    decoy.mkdir(parents=True)
+    (decoy / "shared.ts").write_text("export const marker = 'decoy';\n")
+
+    repo_root = tmp_path / "checkout"
+    repo_root.mkdir(parents=True)
+    (repo_root / "pyproject.toml").write_text("[project]\nname='loopx'\n")
+    (repo_root / "loopx/control_plane").mkdir(parents=True)
+    (repo_root / "loopx/control_plane/shared.ts").write_text("export const marker = 'real';\n")
+    (repo_root / "examples").mkdir(parents=True)
+    (repo_root / "examples/status.example.json").write_text("{}\n")
+
+    deprecated = repo_root / "deprecated/dashboard"
+    (deprecated / "src/views").mkdir(parents=True)
+    (deprecated / "package.json").write_text('{"type":"module"}\n')
+    (deprecated / "repo-root-anchor.mjs").write_text(anchor_src.read_text(encoding="utf-8"))
+
+    probe = (
+        "import assert from 'node:assert/strict';"
+        "import path from 'node:path';"
+        "import { findLoopxRepoRoot, rewriteRepoAnchoredSpecifier } from './repo-root-anchor.mjs';"
+        "const root = findLoopxRepoRoot(process.cwd());"
+        "assert.equal(root, path.resolve(process.cwd(), '../..'));"
+        "const importer = path.join(process.cwd(), 'src/views/page.tsx');"
+        "const rewritten = rewriteRepoAnchoredSpecifier('../../../../../loopx/control_plane/shared.js', importer, process.cwd(), root);"
+        "assert.equal(rewritten, '../../../../loopx/control_plane/shared.js');"
+        "const exRewritten = rewriteRepoAnchoredSpecifier('../../../../../examples/status.example.json', importer, process.cwd(), root);"
+        "assert.equal(exRewritten, '../../../../examples/status.example.json');"
+        "assert.equal(rewriteRepoAnchoredSpecifier('./local.ts', importer, process.cwd(), root), null);"
+        "console.log('OK');"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", probe],
+        cwd=deprecated,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None or shutil.which("npm") is None or os.name == "nt",
+    reason="POSIX Node/npm required for anchored npm script smoke",
+)
+def test_repo_root_anchor_runs_npm_dev_and_css_scripts_across_layouts(tmp_path):
+    repo_source = Path(__file__).resolve().parents[2]
+    source_dashboard = repo_source / legacy_dashboard_relpath(repo_source)
+
+    # Decoy scripts one directory above checkout would be hit by naive ../../../scripts.
+    decoy_scripts = tmp_path / "scripts"
+    decoy_scripts.mkdir(parents=True)
+    for name in (
+        "dashboard-dev.sh",
+        "check-css-custom-properties.test.mjs",
+        "check-css-custom-properties.mjs",
+        "loopx-python.sh",
+    ):
+        (decoy_scripts / name).write_text("echo DECOY >&2; exit 99\n", encoding="utf-8")
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "LOOPX_REPO_ROOT"
+    }
+
+    for layout in ("apps/presentation/dashboard", "deprecated/dashboard"):
+        case_root = tmp_path / f"case_{layout.replace('/', '_')}" / "checkout"
+        (case_root / "loopx/control_plane").mkdir(parents=True)
+        (case_root / "pyproject.toml").write_text("[project]\nname='loopx'\n", encoding="utf-8")
+        scripts_dir = case_root / "scripts"
+        scripts_dir.mkdir(parents=True)
+        (case_root / "examples").mkdir(parents=True)
+
+        (scripts_dir / "dashboard-dev.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "echo \"DEV_SCRIPT:${BASH_SOURCE[0]}\"\n"
+            "echo \"DEV_REPO_ROOT:${LOOPX_REPO_ROOT}\"\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "check-css-custom-properties.test.mjs").write_text(
+            "console.log(`CSS_TEST:${import.meta.filename}`);\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "check-css-custom-properties.mjs").write_text(
+            "console.log(`CSS_CHECK:${import.meta.filename}:${process.argv.slice(2).join(',')}`);\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "loopx-python.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "echo \"DEMO_CWD:$(pwd)\"\n"
+            "echo \"DEMO_ARGS:$*\"\n",
+            encoding="utf-8",
+        )
+        (case_root / "examples/dashboard-demo-readiness-smoke.py").write_text(
+            "print('ok')\n",
+            encoding="utf-8",
+        )
+
+        dashboard_dir = case_root / layout
+        dashboard_dir.mkdir(parents=True)
+        shutil.copyfile(source_dashboard / "package.json", dashboard_dir / "package.json")
+        shutil.copyfile(
+            source_dashboard / "repo-root-anchor.mjs",
+            dashboard_dir / "repo-root-anchor.mjs",
+        )
+
+        expected_root = str(case_root.resolve())
+
+        dev_proc = subprocess.run(
+            ["npm", "run", "dev"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dev_proc.returncode == 0, dev_proc.stderr
+        assert f"DEV_SCRIPT:{(scripts_dir / 'dashboard-dev.sh').resolve()}" in dev_proc.stdout
+        assert f"DEV_REPO_ROOT:{expected_root}" in dev_proc.stdout
+
+        css_proc = subprocess.run(
+            ["npm", "run", "check:css-custom-properties"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert css_proc.returncode == 0, css_proc.stderr
+        assert f"CSS_TEST:{(scripts_dir / 'check-css-custom-properties.test.mjs').resolve()}" in css_proc.stdout
+        assert f"CSS_CHECK:{(scripts_dir / 'check-css-custom-properties.mjs').resolve()}:dashboard" in css_proc.stdout
+
+        demo_proc = subprocess.run(
+            ["npm", "run", "smoke:demo-readiness"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert demo_proc.returncode == 0, demo_proc.stderr
+        assert f"DEMO_CWD:{expected_root}" in demo_proc.stdout
+        assert "DEMO_ARGS:--exec examples/dashboard-demo-readiness-smoke.py" in demo_proc.stdout
+
+        # Negative cases: path traversal and missing target fail closed.
+        escape_proc = subprocess.run(
+            ["node", "repo-root-anchor.mjs", "run-bash", "../scripts/dashboard-dev.sh"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert escape_proc.returncode != 0
+        assert "escapes LoopX repository root" in escape_proc.stderr
+
+        missing_proc = subprocess.run(
+            ["node", "repo-root-anchor.mjs", "run-bash", "scripts/does-not-exist.sh"],
+            cwd=dashboard_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert missing_proc.returncode == 127
+        assert "Anchored script not found" in missing_proc.stderr
