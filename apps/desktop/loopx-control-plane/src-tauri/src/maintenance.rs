@@ -1674,7 +1674,7 @@ pub fn start_services(
         match crate::services::ServiceSet::start(&runtime, endpoints, connect_progress) {
             Ok(services) => Ok(services),
             Err(error)
-                if error.to_string() == "workbench_not_installed"
+                if crate::services::terminal_service_error(&error.to_string())
                     && endpoints.surface
                         == crate::service_endpoints::WorkspaceSurface::Workbench =>
             {

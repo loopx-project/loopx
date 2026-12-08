@@ -395,7 +395,8 @@ fn start_workbench(
     }
     command.args(["--format", "json", "workbench", "start"]);
     if let Some(dir) = workbench_dir {
-        command.arg("--workbench-dir").arg(dir);
+        // The App's recovery bundle is a candidate, not an operator pin.
+        command.env("LOOPX_WORKBENCH_BUNDLED_DIR", dir);
     }
     let isolated_state = if endpoints.isolated {
         let state_dir = tempfile::tempdir().map_err(|error| {

@@ -517,7 +517,7 @@ def finish_upgrade(
         }
     payload["desktop_upgrade"] = desktop
     payload["changes_applied"] = bool(
-        payload.get("changes_applied") or desktop.get("changes_applied")
+        payload.get("changes_applied") or workbench.get("changes_applied") or desktop.get("changes_applied")
     )
     payload["upgrade_complete"] = (
         payload.get("upgrade_complete", payload.get("ok")) and desktop["ok"]

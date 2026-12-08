@@ -338,6 +338,7 @@ function appDirectory(options: Options, saved: SavedLaunch) {
   const keepSaved = saved.appDirPinned ?? !legacyBundle;
   const explicit = options.appDir || process.env.LOOPX_WORKBENCH_DIR || (keepSaved ? saved.appDir : undefined);
   const candidates = explicit ? [explicit] : [
+    ...(process.env.LOOPX_WORKBENCH_BUNDLED_DIR ? [process.env.LOOPX_WORKBENCH_BUNDLED_DIR] : []),
     ...(process.env.LOOPX_WORKBENCH_HOME ? [join(process.env.LOOPX_WORKBENCH_HOME, 'apps/workbench')] : []),
     ...(process.env.LOOCHAT_HOME ? [join(process.env.LOOCHAT_HOME, 'apps/workbench')] : []),
     join(options.sourceRoot, 'apps/workbench'),

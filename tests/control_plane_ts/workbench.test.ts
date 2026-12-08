@@ -32,6 +32,31 @@ function workbenchBuild(dir: string, lifecycle = nodeHostLifecycle) {
   return app;
 }
 
+test('a Desktop recovery bundle stays subordinate to an operator pin', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-desktop-bundle-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, 'state');
+  mkdirSync(state);
+  writeFileSync(join(state, '.env'), '');
+  const older = workbenchBuild(join(root, 'old'));
+  const bundled = workbenchBuild(join(root, 'current'));
+  const missing = join(root, 'explicit-missing');
+  const options = { action: 'start' as const, sourceRoot: root, pythonExecutable: '/core/bin/python' };
+  const previous = process.env.LOOPX_WORKBENCH_BUNDLED_DIR;
+  process.env.LOOPX_WORKBENCH_BUNDLED_DIR = bundled;
+  try {
+    assert.equal((await prepareLaunch(state, options)).app, realpathSync(bundled));
+    writeFileSync(join(state, 'launch.json'), JSON.stringify({ appDir: older, appDirPinned: false }));
+    assert.equal((await prepareLaunch(state, options)).app, realpathSync(bundled));
+    writeFileSync(join(state, 'launch.json'), JSON.stringify({ appDir: older, appDirPinned: true }));
+    assert.equal((await prepareLaunch(state, options)).app, realpathSync(older));
+    await assert.rejects(prepareLaunch(state, { ...options, appDir: missing }), /installed separately/);
+  } finally {
+    if (previous === undefined) delete process.env.LOOPX_WORKBENCH_BUNDLED_DIR;
+    else process.env.LOOPX_WORKBENCH_BUNDLED_DIR = previous;
+  }
+});
+
 test('a new daemon does not inherit its enclosing Workbench identity or relay authority', () => {
   const before = { ...process.env };
   try {
