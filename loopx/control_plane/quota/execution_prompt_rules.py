@@ -11,8 +11,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from ..goals.goal_vision import (
+    GOAL_PATH_DELTA_LIST_LIMITS,
+    GOAL_PATH_DELTA_SCALAR_LIMITS,
+    GOAL_VISION_FIELD_LIMITS,
+    GOAL_VISION_TOTAL_LIMIT,
+)
 from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
 from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
+from ..work_items.progress_result import (
+    PROGRESS_OBSERVATION_SCHEMA_VERSION,
+    ProgressResultClass,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Execution, Scope & Safety Rules (shared by quota, turn_driver & heartbeat)
@@ -211,6 +221,10 @@ def replan_prompt_instruction(
     )
 
 
+_PROGRESS_RESULT_CLASS_CHOICES = " | ".join(
+    choice.value for choice in ProgressResultClass
+)
+
 HOST_RESULT_VISION_DELTA_GUIDANCE = (
     "If the Goal path is unchanged and no Vision update is needed, use vision_unchanged_reason "
     "and leave agent_vision_json empty. For a nonempty agent_vision_json, include a supported, "
@@ -218,7 +232,16 @@ HOST_RESULT_VISION_DELTA_GUIDANCE = (
     "vision_patch. path_delta must contain outcome, "
     "nonempty prior_assumption and observed_reality, and at least one nonempty item "
     "in retained, changed or stopped. When path_delta_mode is unchanged, "
-    "path_delta.outcome must be continue or no_change."
+    "path_delta.outcome must be continue or no_change. "
+    f"Keep agent_vision_json within UTF-16 budgets (total <={GOAL_VISION_TOTAL_LIMIT}; "
+    f"vision_patch.last_patch_summary/replan_trigger_summary/dreaming_policy <={GOAL_VISION_FIELD_LIMITS['last_patch_summary']}, "
+    f"role_scope <={GOAL_VISION_FIELD_LIMITS['role_scope']}, "
+    f"vision_summary/acceptance_summary <={GOAL_VISION_FIELD_LIMITS['vision_summary']}; "
+    f"path_delta.prior_assumption/observed_reality <={GOAL_PATH_DELTA_SCALAR_LIMITS['prior_assumption']}, "
+    f"reentry_condition <={GOAL_PATH_DELTA_SCALAR_LIMITS['reentry_condition']}; "
+    f"retained/changed/stopped <={GOAL_PATH_DELTA_LIST_LIMITS['retained'][0]} items of <={GOAL_PATH_DELTA_LIST_LIMITS['retained'][1]} chars, "
+    f"unresolved_questions <={GOAL_PATH_DELTA_LIST_LIMITS['unresolved_questions'][0]}x<={GOAL_PATH_DELTA_LIST_LIMITS['unresolved_questions'][1]}, "
+    f"evidence_refs <={GOAL_PATH_DELTA_LIST_LIMITS['evidence_refs'][0]}x<={GOAL_PATH_DELTA_LIST_LIMITS['evidence_refs'][1]})."
 )
 
 MATERIAL_PATH_DELTA_MODE_RULE = (
@@ -261,11 +284,12 @@ AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
 
 PROGRESS_OBSERVATION_RULE = (
     "When replan_action_packet requires a semantic delta, return "
-    "progress_observation_json as a JSON-encoded typed_progress_observation_v0 with "
-    "result_class, the observed surface_id/hypothesis_id/probe_kind or blocker/coverage "
-    "fields, and opaque evidence_ids. Report only independently checked evidence; a plan "
-    "summary or a vision change alone cannot substitute for the required observation. "
-    "Otherwise leave this field empty."
+    f"progress_observation_json as a JSON-encoded {PROGRESS_OBSERVATION_SCHEMA_VERSION} with "
+    f"result_class ({_PROGRESS_RESULT_CLASS_CHOICES}), the observed surface_id/hypothesis_id/"
+    "probe_kind or blocker_id/coverage_scope_id fields, and 1-12 opaque evidence_ids "
+    "(1-128 char [A-Za-z0-9._:/-] identifiers without spaces). Report only independently "
+    "checked evidence; a plan summary or a vision change alone cannot substitute for the "
+    "required observation. Otherwise leave this field empty."
 )
 
 EXECUTION_PROFILE_EVIDENCE_RULE = (

@@ -17,7 +17,6 @@ from loopx.configure_goal import configure_goal
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
-from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
@@ -252,7 +251,7 @@ def test_single_goal_managed_employee_prompt_strips_portfolio_evidence():
     assert "manager_turn_context_v1" in steward_prompt
 
 
-from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
+from tests.test_native_steward_private import finish, steward as steward  # noqa: E402, F401
 
 
 @pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])
@@ -350,3 +349,15 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
     assert canonical_rules.PROGRESS_OBSERVATION_RULE in structured
     assert canonical_rules.SHARED_PUBLIC_SAFE_EVIDENCE_SHORT_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
     assert canonical_rules.SHARED_GATE_INDEPENDENT_WORK_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
+
+    from loopx.control_plane.work_items.progress_result import ProgressResultClass
+
+    for rendered in (
+        "\n".join((*codex_cli._CODEX_MATERIAL_RESULT_INSTRUCTIONS, canonical_rules.HOST_RESULT_VISION_DELTA_GUIDANCE)),
+        structured,
+    ):
+        assert "total <=1800" in rendered
+        assert "last_patch_summary/replan_trigger_summary/dreaming_policy <=240" in rendered
+        assert "retained/changed/stopped <=3 items of <=120 chars" in rendered
+        for choice in ProgressResultClass:
+            assert choice.value in rendered
