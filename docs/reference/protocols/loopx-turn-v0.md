@@ -1517,8 +1517,10 @@ Host invocation. Use a fresh instance ID for a new admission.
 A scoped role resume preview with `--validation-from-task` resolves the validator
 from the original Todo using either journal address. The preview is read-only.
 After settlement, an exact `--execute` resume can return the retained receipt
-even if the validator has been removed. An unfinished resume still requires
-the original Todo's validator before it can validate and settle.
+even if the validator has been removed. With an explicit role workspace, the
+current native profile must match the original; omit role launch options to
+read only the retained receipt. An unfinished resume still requires the
+original Todo's validator before it can validate and settle.
 
 Resending an executing CLI command that includes the original Turn instance ID
 can return its recorded terminal result through the same recovery path. The
@@ -1535,6 +1537,7 @@ for an unfinished dispatched Turn.
 
 双角色恢复预览使用 `--validation-from-task` 时，按任一原轮次地址解析原待办的校验程序，
 并以只读方式返回预览。已结算的轮次可用精确地址执行 `--execute` 回读原回执，即使原校验程序已移除。
+显式指定角色工作目录时，当前原生配置须与原轮次一致；只需取回已保留的回执时，可省略角色启动参数。
 未完成的轮次仍需使用原待办的校验程序，才能继续校验与结算。
 
 带原轮次 ID 的执行命令按原参数重发时，可沿同一恢复路径取回已终结结果。派发回执、

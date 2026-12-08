@@ -387,6 +387,12 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         assert receipt["resume_turn_key"] == completed["resume_turn_key"]
         by_key_code, by_key = smoke["_run_cli"]([*retry, "--validation-from-task"])
         by_id_code, by_id = smoke["_run_cli"]([*by_instance, "--validation-from-task"])
+        for address in (retry, by_instance):
+            directory_at = address.index("--codex-controller-worker-preview") + 1
+            different_workspace = [*address[:directory_at], "work/docs", *address[directory_at + 1:]]
+            code, rejected = smoke["_run_cli"]([*different_workspace, "--validation-from-task"])
+            assert code == 1 and "differ from the original Turn" in rejected.get("error", ""), rejected
+            assert not any(rejected["effects"].values()), rejected
         with monkeypatch.context() as missing:
             missing.setattr(executor, "_load_journal", lambda _path: None)
             missing_code, missing_result = smoke["_run_cli"]([*retry, "--validation-from-task"])
