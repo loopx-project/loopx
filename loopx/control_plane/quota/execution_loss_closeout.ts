@@ -1,8 +1,9 @@
 /** Explicit administrative closeout. The immutable Run is its durable intent;
  * original admission and the current provider head stay fenced through append. */
 import {createHash, randomUUID} from "node:crypto";
-import {closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync} from "node:fs";
+import {closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync} from "node:fs";
 import {dirname, join, resolve} from "node:path";
+import {StringDecoder} from "node:string_decoder";
 import {isDeepStrictEqual} from "node:util";
 import {settlementIdentity, settlementIdentityPayload, type JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
@@ -202,20 +203,76 @@ export const EXECUTION_LOSS_COMMIT_RESULT_SCHEMA = "quota_execution_loss_closeou
 function reject(message: string, code = "refresh_task_lease_unavailable"): never {
   throw new EffectRuntimeRequestError(`execution-loss closeout ${message}`, code);
 }
+const STREAM_CHUNK_BYTES = 256 * 1024;
+const EMPTY_SHA256 = createHash("sha256").digest("hex");
 const digest = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 function optionalBytes(path: string): Buffer | null {
   try {return readFileSync(path);}
   catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
 }
-const bytes = (path: string): Buffer => optionalBytes(path) ?? Buffer.alloc(0);
-function rows(path: string): JsonObject[] {
-  const content = bytes(path);
-  if (content.length && content[content.length - 1] !== 10)
-    reject("has an incomplete history tail; retain the immutable Run for inspection", "execution_loss_commit_unknown");
-  return content.toString("utf8").split(/\r?\n/u).filter(line => line.trim()).map(line => {
-    try {return requireJsonObject(JSON.parse(line), "closeout history row");}
+export function streamHistoryDigestSync(path: string): string {
+  let fd: number;
+  try {fd = openSync(path, "r");}
+  catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return EMPTY_SHA256; throw error;}
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  try {
+    while (true) {
+      const read = readSync(fd, buffer, 0, STREAM_CHUNK_BYTES, null);
+      if (read <= 0) break;
+      hash.update(read === STREAM_CHUNK_BYTES ? buffer : buffer.subarray(0, read));
+    }
+  } finally {closeSync(fd);}
+  return hash.digest("hex");
+}
+export function scanHistoryJsonlSync(
+  path: string,
+  predicate?: (row: JsonObject) => boolean,
+): {digest: string; matches: JsonObject[]} {
+  let fd: number;
+  try {fd = openSync(path, "r");}
+  catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return {digest: EMPTY_SHA256, matches: []}; throw error;}
+  const hash = createHash("sha256");
+  const decoder = new StringDecoder("utf8");
+  const buffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  const matches: JsonObject[] = [];
+  let carry = "";
+  const inspectLine = (rawLine: string): void => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!line.trim()) return;
+    let parsed: JsonObject;
+    try {parsed = requireJsonObject(JSON.parse(line), "closeout history row");}
     catch {reject("has malformed history", "execution_loss_commit_unknown");}
-  });
+    if (predicate?.(parsed)) matches.push(parsed);
+  };
+  try {
+    const size = fstatSync(fd).size;
+    if (size > 0) {
+      const tailByte = Buffer.allocUnsafe(1);
+      if (readSync(fd, tailByte, 0, 1, size - 1) !== 1 || tailByte[0] !== 10)
+        reject("has an incomplete history tail; retain the immutable Run for inspection", "execution_loss_commit_unknown");
+    }
+    let offset = 0;
+    while (true) {
+      const read = readSync(fd, buffer, 0, STREAM_CHUNK_BYTES, offset);
+      if (read <= 0) break;
+      offset += read;
+      const chunk = read === STREAM_CHUNK_BYTES ? buffer : buffer.subarray(0, read);
+      hash.update(chunk);
+      const text = carry + decoder.write(chunk);
+      let start = 0;
+      let nl = text.indexOf("\n");
+      while (nl !== -1) {
+        inspectLine(text.slice(start, nl));
+        start = nl + 1;
+        nl = text.indexOf("\n", start);
+      }
+      carry = start === 0 ? text : text.slice(start);
+    }
+    const tail = carry + decoder.end();
+    if (tail) inspectLine(tail);
+  } finally {closeSync(fd);}
+  return {digest: hash.digest("hex"), matches};
 }
 function immutableText(path: string, content: string): void {
   const existing = optionalBytes(path);
@@ -281,6 +338,7 @@ export interface AdministrativeCloseoutSpec {
   rawLocks: unknown;
   dryRun: boolean;
   includeOriginalPreparedReceipt: boolean;
+  expectedEventId?: string;
   onReplaySettled: (params: {
     readback: JsonObject;
     existing: JsonObject;
@@ -382,8 +440,15 @@ export async function runAdministrativeCloseoutTransaction(spec: AdministrativeC
             || (sourceGoal[0]?.activation != null && jsonObject(sourceGoal[0].activation)?.state !== "active"))
           reject("legacy source Goal is unavailable or stopped");
       }
-      rows(indexPath); rows(eventPath);
-      const indexDigest = digest(bytes(indexPath)), eventDigest = digest(bytes(eventPath));
+      const indexScan = scanHistoryJsonlSync(
+        indexPath,
+        row => jsonObject(row.settlement_identity)?.effect_id === identity.effect_id,
+      );
+      const eventScan = scanHistoryJsonlSync(
+        eventPath,
+        spec.expectedEventId ? row => row.event_id === spec.expectedEventId : undefined,
+      );
+      const indexDigest = indexScan.digest, eventDigest = eventScan.digest;
       const snapshot = await readQuotaSettlementSnapshot(root, identity.goal_id);
       const readbackArgs: JsonObject = {
         schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA, runtime_root: root,
@@ -410,7 +475,8 @@ export async function runAdministrativeCloseoutTransaction(spec: AdministrativeC
         snapshot, readback, existing, prior, jsonPath, markdownPath, registrySha256, registry,
         reverifySources: () => {
           if (digest(readFileSync(registryPath)) !== registrySource.sha256
-              || digest(bytes(indexPath)) !== indexDigest || digest(bytes(eventPath)) !== eventDigest)
+              || streamHistoryDigestSync(indexPath) !== indexDigest
+              || streamHistoryDigestSync(eventPath) !== eventDigest)
             reject("sources changed before administrative commit");
           if (upstream.some(source => digest(readFileSync(String(source.path))) !== source.sha256))
             reject("legacy source changed before administrative commit");
@@ -425,10 +491,12 @@ export async function runAdministrativeCloseoutTransaction(spec: AdministrativeC
         immutableText(jsonPath, JSON.stringify(artifacts.record, null, 2) + "\n");
       }
       immutableText(markdownPath, artifacts.markdownBody);
-      const indexed = rows(indexPath).filter(row => jsonObject(row.settlement_identity)?.effect_id === identity.effect_id);
+      const indexed = indexScan.matches;
       if (indexed.length > 1 || (indexed.length === 1 && !isDeepStrictEqual(indexed[0], artifacts.record)))
         reject("indexed writeback differs", `${spec.operation}_commit_unknown`);
-      const recorded = rows(eventPath).filter(row => row.event_id === artifacts.event.event_id);
+      const recorded = spec.expectedEventId && artifacts.event.event_id === spec.expectedEventId
+        ? eventScan.matches
+        : scanHistoryJsonlSync(eventPath, row => row.event_id === artifacts.event.event_id).matches;
       if (recorded.length > 1 || (recorded.length === 1 && !isDeepStrictEqual(recorded[0], artifacts.event)))
         reject("refresh receipt differs", `${spec.operation}_commit_unknown`);
       if (!indexed.length) appendJsonLineSync(indexPath, artifacts.record);
@@ -473,6 +541,7 @@ export async function commitExecutionLossCloseout(value: unknown): Promise<JsonO
     rawLocks: request.locks,
     dryRun: request.dry_run === true,
     includeOriginalPreparedReceipt: true,
+    expectedEventId: createHash("sha256").update(`${identity.effect_id}#execution-loss-closeout`).digest("hex"),
     artifactPath: (runsDir, effectDigestHex) => join(runsDir, `execution-loss-${effectDigestHex}`),
     onReplaySettled: ({readback, existing, prior, owner: settledOwner}) => {
       if (jsonObject(existing.execution_loss_commit)?.request_sha256 !== requestDigest)

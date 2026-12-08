@@ -461,3 +461,140 @@ def test_default_history_markdown_distinguishes_a_torn_row_from_a_healthy_duplic
     assert "unreadable_index_rows=`1`" in torn_text
     assert "WARNING" not in healthy_text and "unreadable_index_rows" not in healthy_text
     assert torn_text != healthy_text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "\n",
+        '{"a": 1}\n',
+        '{"a": 1}',
+        f'{{"a": "nel{NEL}value"}}\n',
+        '{"a": 1}\n\n{"b": 2}\n',
+        '{"a": 1}\n{"b": 2}',
+        '{"a": 1}\n\n',
+    ],
+)
+def test_iter_physical_index_lines_with_offsets_matches_split_index_lines(
+    tmp_path: Path, text: str
+) -> None:
+    index_path = tmp_path / "index.jsonl"
+    index_path.write_bytes(text.encode("utf-8"))
+
+    streamed = [
+        raw.decode("utf-8")
+        for _, _, _, raw in run_index_rebuild.iter_physical_index_lines_with_offsets(
+            index_path
+        )
+    ]
+    assert streamed == run_index_rebuild.split_index_lines(text)
+
+
+def test_streamed_duplicate_inspect_repair_and_collision_rebuild_preserve_nel_framing(
+    tmp_path: Path,
+) -> None:
+    goal_id = "stream-framing-goal"
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"goals": [{"id": goal_id, "status": "active"}]}), encoding="utf-8"
+    )
+    runs_dir = tmp_path / "runtime" / "goals" / goal_id / "runs"
+    runs_dir.mkdir(parents=True)
+    index_path = runs_dir / "index.jsonl"
+
+    unique_nel_row = {
+        "goal_id": goal_id,
+        "generated_at": "2026-09-14T00:00:00+00:00",
+        "json_path": str(runs_dir / "unique.json"),
+        "markdown_path": str(runs_dir / "unique.md"),
+        "classification": "validated_progress",
+        "summary": f"keep{NEL}intact",
+    }
+    exact_dup_row = {
+        "goal_id": goal_id,
+        "generated_at": "2026-09-15T00:00:00+00:00",
+        "json_path": str(runs_dir / "dup.json"),
+        "markdown_path": str(runs_dir / "dup.md"),
+        "classification": "validated_progress",
+    }
+    collision_a = {
+        "goal_id": goal_id,
+        "generated_at": "2026-09-16T00:00:00+00:00",
+        "json_path": str(runs_dir / "col.json"),
+        "markdown_path": str(runs_dir / "col.md"),
+        "classification": "kind_a",
+        "todo_id": "todo_a",
+    }
+    collision_b = {
+        "goal_id": goal_id,
+        "generated_at": "2026-09-16T00:00:00+00:00",
+        "json_path": str(runs_dir / "col.json"),
+        "markdown_path": str(runs_dir / "col.md"),
+        "classification": "kind_b",
+        "todo_id": "todo_b",
+    }
+    rows = [unique_nel_row, exact_dup_row, exact_dup_row, collision_a, collision_b]
+    index_path.write_bytes(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
+    )
+
+    inspected = history.inspect_index_duplicates(
+        registry_path=registry_path,
+        runtime_root_override=str(tmp_path / "runtime"),
+        goal_id=goal_id,
+        limit=20,
+    )
+    assert inspected["raw_index_records"] == 5
+    assert inspected["duplicate_group_count"] == 2
+
+    repaired = history.repair_index_duplicates(
+        registry_path=registry_path,
+        runtime_root_override=str(tmp_path / "runtime"),
+        goal_id=goal_id,
+        limit=20,
+        execute=True,
+    )
+    assert repaired["removed_row_count"] == 1
+    assert repaired["unrepaired_group_count"] == 1
+
+    # Verify the NEL row remained a single intact physical row after streamed rewrite
+    remaining = [
+        json.loads(raw.decode("utf-8"))
+        for _, _, _, raw in run_index_rebuild.iter_physical_index_lines_with_offsets(
+            index_path
+        )
+    ]
+    assert len(remaining) == 4
+    assert remaining[0] == unique_nel_row
+
+    # Verify streamed collision rebuild & mismatched backup rejection
+    groups = run_index_rebuild.collision_review_groups(index_path, goal_id)
+    assert len(groups) == 1
+    plan = run_index_rebuild.build_collision_rebuild_plan(
+        groups,
+        goal_filter=goal_id,
+        total_collision_group_count=1,
+        truncated=False,
+    )
+    plan_sha = str(plan["plan_sha256"])
+    bad_backup = index_path.with_name(f"index.pre-collision-rebuild-{plan_sha[:16]}.jsonl")
+    bad_backup.write_bytes(b"corrupted-backup\n")
+    with pytest.raises(ValueError, match="different content"):
+        run_index_rebuild.apply_reviewed_collision_rebuild(plan, plan_sha256=plan_sha)
+
+    bad_backup.unlink()
+    rebuilt = run_index_rebuild.apply_reviewed_collision_rebuild(
+        plan, plan_sha256=plan_sha
+    )
+    assert len(rebuilt) == 1
+    assert rebuilt[0]["preserved_row_count"] == 2
+    assert run_index_rebuild.collision_review_groups(index_path, goal_id) == []
+    after_rebuild = [
+        json.loads(raw.decode("utf-8"))
+        for _, _, _, raw in run_index_rebuild.iter_physical_index_lines_with_offsets(
+            index_path
+        )
+    ]
+    assert len(after_rebuild) == 4
+    assert after_rebuild[0] == unique_nel_row
