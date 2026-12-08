@@ -413,7 +413,9 @@ async function tryWarmStreamRead(
   }
   try {
     const fdStat = await handle.stat({ bigint: true });
-    if (fdStat.size < BigInt(prior.bytes)) return WARM_FALLBACK;
+    if (fdStat.size > BigInt(Number.MAX_SAFE_INTEGER)) return WARM_FALLBACK;
+    const targetEnd = Number(fdStat.size);
+    if (targetEnd < prior.bytes) return WARM_FALLBACK;
 
     const hash = createHash("sha256");
     const chunkBuf = Buffer.allocUnsafe(Math.min(WARM_STREAM_CHUNK_BYTES, prior.bytes));
@@ -437,14 +439,15 @@ async function tryWarmStreamRead(
     let tailBytes = 0;
     let pos = prior.bytes;
     let yieldAt = WARM_STREAM_CHUNK_BYTES;
-    for (;;) {
-      const buf = Buffer.allocUnsafe(64 * 1024);
-      const { bytesRead } = await handle.read(buf, 0, buf.length, pos);
-      if (bytesRead === 0) break;
+    while (pos < targetEnd) {
+      const toRead = Math.min(64 * 1024, targetEnd - pos);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, pos);
+      if (bytesRead === 0) return WARM_FALLBACK;
       tailChunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
       tailBytes += bytesRead;
       pos += bytesRead;
-      if (tailBytes >= yieldAt) {
+      if (pos < targetEnd && tailBytes >= yieldAt) {
         await setImmediate();
         yieldAt += WARM_STREAM_CHUNK_BYTES;
       }

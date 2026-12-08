@@ -479,3 +479,60 @@ test("warm streaming fast path avoids fs.readFile while preserving incremental a
     }
   });
 });
+
+test("warm streaming bounds tail reads strictly to fdStat.size under concurrent appends", async (t) => {
+  await fixture(async (path) => {
+    const opts = { warmStreamThresholdBytes: 1 };
+    const initial = '{"turn":"t1","pad":"' + "a".repeat(256) + '"}\n';
+    await writeFile(path, initial);
+    const cold = await readWithStat(path, undefined, [], opts);
+    assert.equal(cold.stable, true);
+    const prefixBytes = Buffer.byteLength(initial, "utf8");
+
+    // Append a >64KiB tail so the tail loop performs multiple reads and clamps the final chunk to fdStat.size.
+    const multiChunkTail = '{"turn":"t2","pad":"' + "b".repeat(70 * 1024) + '"}\n';
+    await appendFile(path, multiChunkTail);
+    const probeHandle = await open(path, "r");
+    const fileHandleProto = Object.getPrototypeOf(probeHandle) as {
+      read: (...args: unknown[]) => Promise<{ bytesRead: number }>;
+    };
+    await probeHandle.close();
+
+    const originalProtoRead = fileHandleProto.read;
+    let injectedConcurrentAppends = false;
+    let tailReadCount = 0;
+    const readHook = t.mock.method(
+      fileHandleProto,
+      "read",
+      async function (this: unknown, buffer: Buffer, offset: number, length: number, position: number | null) {
+        if (typeof position === "number" && position >= prefixBytes) {
+          tailReadCount += 1;
+          if (!injectedConcurrentAppends) {
+            injectedConcurrentAppends = true;
+            const concurrentRows = Array.from({ length: 24 }, (_, idx) =>
+              JSON.stringify({ turn: `concurrent-${idx}` }) + "\n"
+            ).join("");
+            await appendFile(path, concurrentRows);
+          }
+        }
+        return originalProtoRead.call(this, buffer, offset, length, position);
+      },
+    );
+    try {
+      const result = await readWithStat(path, undefined, [], opts);
+      assert.equal(injectedConcurrentAppends, true);
+      assert.equal(tailReadCount, 2);
+      assert.equal(result.stable, false);
+      assert.deepEqual(
+        result.snapshot!.records.map((r) => r.turn),
+        ["t1", "t2"],
+      );
+      // Following full read observes the concurrently appended records cleanly.
+      const settled = await readWithStat(path, undefined, [], opts);
+      assert.equal(settled.stable, true);
+      assert.equal(settled.snapshot!.records.length, 26);
+    } finally {
+      readHook.mock.restore();
+    }
+  });
+});
