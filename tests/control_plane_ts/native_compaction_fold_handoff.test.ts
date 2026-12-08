@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {updateNativeContextLifecycle} from "../../loopx/control_plane/quota/native_context_lifecycle.ts";
 
 test("PreCompact captures verified FoldToReceipt entries across epoch rotation and survives PostCompact -> SessionStart(compact)", () => {
@@ -100,7 +101,7 @@ test("progressive-read same-epoch compaction captures handoff and only stages un
   assert.equal(h1.delivered, false);
 
   // Mark delivered; a second PreCompact with no new folds keeps delivered=true.
-  const deliveredState = {
+  const deliveredState: JsonObject = {
     ...s1,
     compaction_fold_handoff: {...h1, delivered: true},
   };
