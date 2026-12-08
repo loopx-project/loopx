@@ -400,6 +400,43 @@ def test_tty_human_progress_uses_inplace_bar_and_seals_on_stage_change():
     assert "Done succeeded (4.0s)" in raw
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX terminal")
+def test_tty_progress_redraw_fits_the_actual_stderr_terminal(monkeypatch):
+    import fcntl
+    import pty
+    import re
+    import struct
+    import termios
+
+    from loopx.cli_commands.support_control_update_progress import ProgressEmitter
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 48, 0, 0))
+        clock = [0.0]
+        with os.fdopen(slave, "w", closefd=False) as stream:
+            emitter = ProgressEmitter(stream=stream, monotonic=lambda: clock[0])
+            for received in (4, 6):
+                emitter.emit({
+                    "stage": "download", "status": "running", "received": received * 1024 * 1024,
+                    "total": 10 * 1024 * 1024, "bytes_per_second": 1024 * 1024,
+                })
+                clock[0] += 0.5
+            emitter.emit({"stage": "verify", "status": "running"})
+            emitter.finish({"stage": "verify", "status": "succeeded"})
+        raw = os.read(master, 4096).decode()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+    frames = re.findall(r"\r\x1b\[K([^\r\n]+)", raw)
+    assert len(frames) == 3
+    assert all(len(frame) < 48 for frame in frames)
+    assert "40%" in frames[0] and "60%" in frames[1]
+    assert "Verifying" in frames[2] and raw.endswith("\r\n")
+
+
 def test_json_progress_stream_throttles_and_omits_repeated_static_bloat():
     import io
     from loopx.cli_commands.support_control_update_progress import ProgressEmitter

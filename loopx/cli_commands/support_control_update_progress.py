@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+import unicodedata
 from typing import Any, Callable, TextIO
 from uuid import uuid4
 
@@ -136,6 +137,27 @@ def _compact_json_event(state: dict[str, Any], *, include_target: bool, include_
     return event
 
 
+def _stderr_columns(stream: TextIO) -> int:
+    try:
+        return os.get_terminal_size(stream.fileno()).columns or 80
+    except (AttributeError, OSError, ValueError):
+        return 80
+
+
+def _fit_terminal_line(text: str, width: int) -> str:
+    """Reserve the terminal's final column so carriage return clears one row."""
+    result: list[str] = []
+    remaining = max(0, width - 1)
+    for char in text:
+        char = char if char.isprintable() else " "
+        columns = 2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1
+        if columns > remaining:
+            break
+        result.append(char)
+        remaining -= columns
+    return "".join(result).rstrip()
+
+
 class ProgressEmitter:
     """Rate-limited, TTY-aware stderr renderer for update progress snapshots."""
 
@@ -225,7 +247,9 @@ class ProgressEmitter:
         interval = JSON_HEARTBEAT_INTERVAL_SECONDS if self.json_output else NON_TTY_HEARTBEAT_INTERVAL_SECONDS
         return since >= interval
 
-    def _format_human_line(self, state: dict[str, Any], *, tty: bool) -> str:
+    def _format_human_line(
+        self, state: dict[str, Any], *, tty: bool, width: int | None = None,
+    ) -> str:
         status = state.get("status")
         stage = str(state.get("stage") or status or "running")
         elapsed = format_duration(state.get("elapsed_seconds"))
@@ -244,18 +268,21 @@ class ProgressEmitter:
             parts: list[str] = []
             if isinstance(total, int) and total > 0:
                 pct = int(min(100, round((received / total) * 100)))
-                if tty:
-                    parts.append(_progress_bar(received, total))
                 parts.append(f"{pct:3d}%")
                 parts.append(f"{format_bytes(received)} / {format_bytes(total)}")
             else:
                 parts.append(format_bytes(received))
             if rate and not (isinstance(total, int) and total > 0 and received >= total):
-                parts.append(rate)
+                if width is None or len(f"{verb:>12} {'  '.join([*parts, rate])}") < width:
+                    parts.append(rate)
             if stalled:
                 parts.append("stalled >=10s")
             elif elapsed and not tty:
                 parts.append(f"({elapsed})")
+            if tty and isinstance(total, int) and total > 0 and width is not None:
+                available = width - 1 - len(f"{verb:>12} {'  '.join(parts)}") - 4
+                if available >= 4:
+                    parts.insert(0, _progress_bar(received, total, width=min(20, available)))
             return f"{verb:>12} {'  '.join(parts)}"
 
         body = f"{verb:>12} {detail}" if detail else f"{verb:>12}"
@@ -292,11 +319,17 @@ class ProgressEmitter:
                 )
                 print(json.dumps(compact), file=stream, flush=True)
             else:
+                width = _stderr_columns(stream) if tty else None
                 op_id = state.get("operation_id")
                 if not self._header_written and isinstance(op_id, str) and op_id:
-                    print(f"loopx update [{op_id[:8]}]", file=stream, flush=True)
+                    header = f"loopx update [{op_id[:8]}]"
+                    print(_fit_terminal_line(header, width) if width is not None else header,
+                          file=stream, flush=True)
                     self._header_written = True
-                line = self._format_human_line(state, tty=tty)
+                line = self._format_human_line(state, tty=tty, width=width)
+                if width is not None:
+                    # Prefer the stage and progress over padding and transfer-rate detail.
+                    line = _fit_terminal_line(line if len(line) < width else line.lstrip(), width)
                 if tty and not terminal:
                     if self._inline_active and stage != self._last_stage:
                         stream.write("\n")
