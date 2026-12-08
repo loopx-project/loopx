@@ -23,10 +23,10 @@ from .inbox_reactions import (
     mark_lark_event_inbox_processing,
     mark_lark_event_inbox_received,
 )
+from . import inbox_reply as _inbox_reply
 from .inbox_reply import (
     CommandRunner,
     SourceAuthorityVerifier,
-    _default_runner,
     reply_lark_event_inbox,
     update_lark_inbox_reply,
 )
@@ -51,7 +51,7 @@ def emit_received_feedback(
     fail_open: bool = True,
 ) -> dict[str, Any]:
     """Emit the configured received (`Get`) reaction for a captured message."""
-    effective_runner = runner if runner is not None else _default_runner
+    effective_runner = runner if runner is not None else _inbox_reply._default_runner
     try:
         return mark_lark_event_inbox_received(
             project=project,
@@ -79,7 +79,7 @@ def emit_processing_feedback(
     fail_open: bool = True,
 ) -> dict[str, Any]:
     """Transition a captured message reaction to processing (`OnIt`)."""
-    effective_runner = runner if runner is not None else _default_runner
+    effective_runner = runner if runner is not None else _inbox_reply._default_runner
     try:
         return mark_lark_event_inbox_processing(
             project=project,
@@ -108,7 +108,7 @@ def finalize_feedback(
     fail_open: bool = True,
 ) -> dict[str, Any]:
     """Clear the active processing (`OnIt`) reaction once work settles."""
-    effective_runner = runner if runner is not None else _default_runner
+    effective_runner = runner if runner is not None else _inbox_reply._default_runner
     try:
         return complete_lark_event_inbox_reactions(
             project=project,
@@ -176,7 +176,7 @@ def deliver_lark_markdown_reply(
     fail_open: bool = False,
 ) -> dict[str, Any]:
     """Format and deliver a Markdown `post` reply, optionally ACKing after verification."""
-    effective_runner = runner if runner is not None else _default_runner
+    effective_runner = runner if runner is not None else _inbox_reply._default_runner
     try:
         formatted_text, repairs = format_lark_markdown_reply(text)
         result = reply_lark_event_inbox(
@@ -257,7 +257,7 @@ def update_lark_progress_reply(
     fail_open: bool = False,
 ) -> dict[str, Any]:
     """Update an existing Markdown `post` progress reply in place."""
-    effective_runner = runner if runner is not None else _default_runner
+    effective_runner = runner if runner is not None else _inbox_reply._default_runner
     try:
         formatted_text, repairs = format_lark_markdown_reply(text)
         result = update_lark_inbox_reply(

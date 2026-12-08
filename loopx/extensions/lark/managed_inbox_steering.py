@@ -4,8 +4,11 @@ Reuses the shared Lark conversation interaction layer (`conversation_interaction
 so managed group steering delivers the same product-layer experience as LoopX 管家:
 - `Get` -> `OnIt` reaction feedback on admission/processing;
 - immediate Chinese steering receipt (`finalize_reactions=False`) on live steering;
-- formatted Markdown `post` final answer delivery + verified ACK + `OnIt` cleanup
-  on Turn completion (with strict no-double-reply idempotency);
+- durable per-turn delivery binding recorded immediately after native steering /
+  enqueue succeeds (before sending the immediate receipt) and guarded by a
+  per-turn lock so completion-first races and post-crash recovery always settle
+  the final Markdown `post` answer, verified ACK, and `OnIt` cleanup without
+  duplicate steers or double replies;
 - multi-route continuation support across all authorized reply-enabled routes.
 """
 
@@ -23,6 +26,7 @@ from typing import Any
 from ...capabilities.native_chat.steward_commands import native_goal_source
 from ...cli_commands.lark_inbox import _resolve_lark_activation
 from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
+from ...file_lock import exclusive_file_lock
 from . import goal_inbox_config
 from .conversation_interaction import (
     authorized_continuation_reply_routes,
@@ -43,6 +47,7 @@ from .private_json import write_private_json_atomic
 from .routed_inbox import resolve_routed_lark_inbox_route
 
 _DELIVERY_BINDING_SCHEMA_VERSION = "lark_managed_steering_delivery_v0"
+_FAILED_TURN_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
 
 
 def _enrolled(service: Any, actor: Mapping[str, Any], route: str) -> dict[str, Any]:
@@ -127,9 +132,22 @@ def _managed_delivery_root(
     return fallback_runtime
 
 
+def _delivery_bindings_dir(runtime_root: Path) -> Path:
+    return runtime_root / "lark" / "managed-steering-deliveries"
+
+
+def _session_binding_prefix(session_id: str) -> str:
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
+
+
 def _delivery_binding_path(runtime_root: Path, session_id: str, turn_id: str) -> Path:
-    digest = hashlib.sha256(f"{session_id}\0{turn_id}".encode("utf-8")).hexdigest()
-    return runtime_root / "lark" / "managed-steering-deliveries" / f"{digest}.json"
+    session_prefix = _session_binding_prefix(session_id)
+    turn_digest = hashlib.sha256(f"{session_id}\0{turn_id}".encode("utf-8")).hexdigest()[:32]
+    return _delivery_bindings_dir(runtime_root) / f"{session_prefix}__{turn_digest}.json"
+
+
+def _delivery_binding_lock_path(path: Path) -> Path:
+    return path.with_suffix(".lock")
 
 
 def _load_delivery_binding(path: Path) -> dict[str, Any] | None:
@@ -155,19 +173,12 @@ def _record_managed_delivery_binding(
     route: str,
     message_id: str,
     client_ingress_id: str,
-    project: Path,
-    config_path: Path,
+    project: str | Path,
+    config_path: str | Path,
 ) -> Path | None:
     if runtime_root is None or not session_id or not turn_id:
         return None
     path = _delivery_binding_path(runtime_root, session_id, turn_id)
-    existing = _load_delivery_binding(path)
-    entries: list[dict[str, Any]] = []
-    if existing and isinstance(existing.get("entries"), list):
-        entries = [dict(row) for row in existing["entries"] if isinstance(row, Mapping)]
-    for row in entries:
-        if row.get("route") == route and row.get("message_id") == message_id:
-            return path
     resolved_project = Path(project).expanduser().resolve()
     raw_config = Path(config_path).expanduser()
     resolved_config = (
@@ -175,32 +186,92 @@ def _record_managed_delivery_binding(
         if raw_config.is_absolute()
         else (resolved_project / raw_config).resolve()
     )
-    entries.append(
-        {
-            "kind": kind,
-            "route": route,
-            "message_id": message_id,
-            "client_ingress_id": client_ingress_id,
-            "project": str(resolved_project),
-            "config_path": str(resolved_config),
-            "status": "pending",
-            "delivered_at": None,
-            "source_acknowledged": False,
-        }
-    )
-    payload = {
-        "schema_version": _DELIVERY_BINDING_SCHEMA_VERSION,
-        "session_id": session_id,
-        "turn_id": turn_id,
-        "goal_id": goal_id,
-        "agent_id": agent_id,
-        "entries": entries,
-    }
     try:
-        write_private_json_atomic(path, payload)
+        with exclusive_file_lock(
+            _delivery_binding_lock_path(path),
+            operation="managed_steering_delivery_binding",
+        ):
+            existing = _load_delivery_binding(path)
+            entries: list[dict[str, Any]] = []
+            if existing and isinstance(existing.get("entries"), list):
+                entries = [dict(row) for row in existing["entries"] if isinstance(row, Mapping)]
+            for row in entries:
+                if row.get("route") == route and row.get("message_id") == message_id:
+                    return path
+            entries.append(
+                {
+                    "kind": kind,
+                    "route": route,
+                    "message_id": message_id,
+                    "client_ingress_id": client_ingress_id,
+                    "project": str(resolved_project),
+                    "config_path": str(resolved_config),
+                    "status": "pending",
+                    "delivered_at": None,
+                    "source_acknowledged": False,
+                }
+            )
+            payload = {
+                "schema_version": _DELIVERY_BINDING_SCHEMA_VERSION,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "entries": entries,
+            }
+            write_private_json_atomic(path, payload)
     except OSError:
         return None
     return path
+
+
+def _reconcile_turn_binding_if_terminal(
+    controller: Any,
+    *,
+    session_id: str,
+    turn_id: str,
+    fallback_session: Mapping[str, Any] | None = None,
+    runner: CommandRunner | None = None,
+) -> list[dict[str, Any]]:
+    store = getattr(controller, "store", None)
+    load_turn = getattr(store, "load_turn", None)
+    if not callable(load_turn) or not session_id or not turn_id:
+        return []
+    try:
+        latest_turn = load_turn(session_id, turn_id)
+    except (OSError, KeyError, ValueError, RuntimeError):
+        return []
+    if not isinstance(latest_turn, Mapping):
+        return []
+    status = str(latest_turn.get("status") or "")
+    load_session = getattr(store, "load_session", None)
+    latest_session: Mapping[str, Any] | None = None
+    if callable(load_session):
+        try:
+            loaded = load_session(session_id)
+            if isinstance(loaded, Mapping):
+                latest_session = loaded
+        except (OSError, KeyError, ValueError, RuntimeError):
+            latest_session = None
+    effective_session = latest_session or fallback_session
+    if not isinstance(effective_session, Mapping):
+        return []
+    if status == "completed":
+        return finalize_managed_inbox_mention_turn(
+            controller,
+            session=effective_session,
+            turn=latest_turn,
+            response=str(latest_turn.get("response") or ""),
+            runner=runner,
+        )
+    if status in _FAILED_TURN_STATUSES:
+        return cleanup_failed_managed_inbox_mention_turn(
+            controller,
+            session=effective_session,
+            turn=latest_turn,
+            runner=runner,
+        )
+    return []
 
 
 def format_mention_steering_message(
@@ -298,6 +369,64 @@ def _running_turn_actor(
     return None
 
 
+def _reconcile_existing_ingress_if_settled(
+    service: Any,
+    *,
+    delivery_root: Path | None,
+    session: Mapping[str, Any],
+    actor: Mapping[str, Any],
+    route: str,
+    message_id: str,
+    ingress: str,
+    project: Path,
+    config_path: str | Path,
+    existing_turn: Mapping[str, Any] | None,
+    existing_receipt: Mapping[str, Any] | None,
+    runner: CommandRunner | None = None,
+) -> None:
+    """Recover delivery/cleanup when Core already persisted steering or turn admission."""
+    if is_lark_event_inbox_processed(
+        project=project,
+        config_path=config_path,
+        message_id=message_id,
+    ):
+        return
+    target_turn_id = ""
+    kind = ""
+    if (
+        isinstance(existing_receipt, Mapping)
+        and existing_receipt.get("status") == "delivered"
+        and existing_receipt.get("active_turn_id")
+    ):
+        target_turn_id = str(existing_receipt["active_turn_id"])
+        kind = "live_steer"
+    elif isinstance(existing_turn, Mapping) and existing_turn.get("turn_id"):
+        target_turn_id = str(existing_turn["turn_id"])
+        kind = "idle_mention"
+    if not target_turn_id:
+        return
+    _record_managed_delivery_binding(
+        runtime_root=delivery_root,
+        session_id=str(actor["session_id"]),
+        turn_id=target_turn_id,
+        goal_id=str(actor["goal_id"]),
+        agent_id=str(actor["agent_id"]),
+        kind=kind,
+        route=route,
+        message_id=message_id,
+        client_ingress_id=ingress,
+        project=project,
+        config_path=config_path,
+    )
+    _reconcile_turn_binding_if_terminal(
+        service.controller,
+        session_id=str(actor["session_id"]),
+        turn_id=target_turn_id,
+        fallback_session=session,
+        runner=runner,
+    )
+
+
 def steer_running_inbox(
     service: Any,
     session: Mapping[str, Any],
@@ -366,10 +495,23 @@ def steer_running_inbox(
                 service.admit(service._request(sid, str(actor["agent_id"]), "inbox-steer"))
             message_id = str(item["message_id"])
             ingress = _mention_ingress_id(route, message_id)
-            if (
-                service.store.turn_for_client(sid, ingress) is not None
-                or service.store.steering_receipt(sid, ingress) is not None
-            ):
+            existing_turn = service.store.turn_for_client(sid, ingress)
+            existing_receipt = service.store.steering_receipt(sid, ingress)
+            if existing_turn is not None or existing_receipt is not None:
+                _reconcile_existing_ingress_if_settled(
+                    service,
+                    delivery_root=delivery_root,
+                    session=current,
+                    actor=actor,
+                    route=route,
+                    message_id=message_id,
+                    ingress=ingress,
+                    project=project,
+                    config_path=ref,
+                    existing_turn=existing_turn if isinstance(existing_turn, Mapping) else None,
+                    existing_receipt=existing_receipt if isinstance(existing_receipt, Mapping) else None,
+                    runner=runner,
+                )
                 continue
             emit_received_feedback(
                 project=project,
@@ -412,6 +554,29 @@ def steer_running_inbox(
                 )
                 raise
             created = bool(steered[1]) if isinstance(steered, tuple) and len(steered) == 2 else True
+            steered_turn = steered[0] if isinstance(steered, tuple) and len(steered) == 2 else steered
+            target_turn_id = (
+                str(steered_turn.get("turn_id") or tid)
+                if isinstance(steered_turn, Mapping)
+                else tid
+            )
+            # Persist the durable pending binding BEFORE sending the immediate
+            # receipt so a Turn completing while the immediate `post` is in
+            # flight still sees the binding and settles the final answer, ACK,
+            # and `OnIt` cleanup.
+            _record_managed_delivery_binding(
+                runtime_root=delivery_root,
+                session_id=sid,
+                turn_id=target_turn_id,
+                goal_id=str(actor["goal_id"]),
+                agent_id=str(actor["agent_id"]),
+                kind="live_steer",
+                route=route,
+                message_id=message_id,
+                client_ingress_id=ingress,
+                project=project,
+                config_path=ref,
+            )
             if created:
                 deliver_lark_markdown_reply(
                     project=project,
@@ -424,19 +589,15 @@ def steer_running_inbox(
                     runner=runner,
                     fail_open=True,
                 )
-                _record_managed_delivery_binding(
-                    runtime_root=delivery_root,
-                    session_id=sid,
-                    turn_id=tid,
-                    goal_id=str(actor["goal_id"]),
-                    agent_id=str(actor["agent_id"]),
-                    kind="live_steer",
-                    route=route,
-                    message_id=message_id,
-                    client_ingress_id=ingress,
-                    project=project,
-                    config_path=ref,
-                )
+            # Reconcile immediately if the Turn finished before binding write or
+            # while the immediate `post` was in flight (idempotent under lock).
+            _reconcile_turn_binding_if_terminal(
+                service.controller,
+                session_id=sid,
+                turn_id=target_turn_id,
+                fallback_session=current,
+                runner=runner,
+            )
     observations[sid] = (tid, tick + 5, snapshot)
 
 
@@ -450,6 +611,14 @@ def deliver_idle_mention(
     """Convert one pending bound-route @mention into a native same-session Turn."""
     sid = str(actor["session_id"])
     current = _enrolled(service, actor, route)
+    try:
+        reconcile_pending_managed_inbox_deliveries(
+            service.controller,
+            session=current,
+            runner=runner,
+        )
+    except Exception:  # noqa: BLE001 - recovery reconcile must fail open.
+        pass
     if current.get("active_turn_id") or service.store.queued_turns(sid):
         return None
     resolved = _resolve_route_inbox(service, actor, route)
@@ -465,10 +634,23 @@ def deliver_idle_mention(
             continue
         message_id = str(item["message_id"])
         ingress = _mention_ingress_id(route, message_id)
-        if (
-            service.store.turn_for_client(sid, ingress) is not None
-            or service.store.steering_receipt(sid, ingress) is not None
-        ):
+        existing_turn = service.store.turn_for_client(sid, ingress)
+        existing_receipt = service.store.steering_receipt(sid, ingress)
+        if existing_turn is not None or existing_receipt is not None:
+            _reconcile_existing_ingress_if_settled(
+                service,
+                delivery_root=delivery_root,
+                session=current,
+                actor=actor,
+                route=route,
+                message_id=message_id,
+                ingress=ingress,
+                project=project,
+                config_path=ref,
+                existing_turn=existing_turn if isinstance(existing_turn, Mapping) else None,
+                existing_receipt=existing_receipt if isinstance(existing_receipt, Mapping) else None,
+                runner=runner,
+            )
             continue
         current = _enrolled(service, actor, route)
         if current.get("active_turn_id") or service.store.queued_turns(sid):
@@ -516,10 +698,11 @@ def deliver_idle_mention(
             )
             raise
         if created:
+            turn_id = str(turn.get("turn_id") or "")
             _record_managed_delivery_binding(
                 runtime_root=delivery_root,
                 session_id=sid,
-                turn_id=str(turn.get("turn_id") or ""),
+                turn_id=turn_id,
                 goal_id=str(actor["goal_id"]),
                 agent_id=str(actor["agent_id"]),
                 kind="idle_mention",
@@ -528,6 +711,13 @@ def deliver_idle_mention(
                 client_ingress_id=ingress,
                 project=project,
                 config_path=ref,
+            )
+            _reconcile_turn_binding_if_terminal(
+                service.controller,
+                session_id=sid,
+                turn_id=turn_id,
+                fallback_session=current,
+                runner=runner,
             )
             return turn
     return None
@@ -548,112 +738,118 @@ def finalize_managed_inbox_mention_turn(
     if runtime_root is None or not session_id or not turn_id:
         return []
     path = _delivery_binding_path(runtime_root, session_id, turn_id)
-    binding = _load_delivery_binding(path)
-    if binding is None:
+    if not path.is_file():
         return []
-    if (
-        binding.get("session_id") != session_id
-        or binding.get("turn_id") != turn_id
-        or session.get("continue_goal") is not True
+    with exclusive_file_lock(
+        _delivery_binding_lock_path(path),
+        operation="managed_steering_delivery_binding",
     ):
-        return []
-    authorized_routes = set(authorized_continuation_reply_routes(session))
-    entries = binding.get("entries")
-    if not isinstance(entries, list):
-        return []
-
-    results: list[dict[str, Any]] = []
-    mutated = False
-    answer_text = str(response or "").strip()
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get("status") != "pending":
-            continue
-        route = str(entry.get("route") or "")
-        message_id = str(entry.get("message_id") or "")
-        if not route or route not in authorized_routes or not message_id:
-            continue
-        project = Path(str(entry.get("project") or ""))
-        config_path = Path(str(entry.get("config_path") or ""))
-        try:
-            config = load_lark_event_inbox_config(project=project, config_path=config_path)
-        except (OSError, ValueError):
-            continue
-        reply_cfg = config.get("reply")
-        if not isinstance(reply_cfg, Mapping) or reply_cfg.get("enabled") is not True:
-            continue
-        if is_lark_event_inbox_processed(
-            project=project,
-            config_path=config_path,
-            message_id=message_id,
+        binding = _load_delivery_binding(path)
+        if binding is None:
+            return []
+        if (
+            binding.get("session_id") != session_id
+            or binding.get("turn_id") != turn_id
+            or session.get("continue_goal") is not True
         ):
-            finalize_feedback(
+            return []
+        authorized_routes = set(authorized_continuation_reply_routes(session))
+        entries = binding.get("entries")
+        if not isinstance(entries, list):
+            return []
+
+        results: list[dict[str, Any]] = []
+        mutated = False
+        answer_text = str(response or "").strip()
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("status") != "pending":
+                continue
+            route = str(entry.get("route") or "")
+            message_id = str(entry.get("message_id") or "")
+            if not route or route not in authorized_routes or not message_id:
+                continue
+            project = Path(str(entry.get("project") or ""))
+            config_path = Path(str(entry.get("config_path") or ""))
+            try:
+                config = load_lark_event_inbox_config(project=project, config_path=config_path)
+            except (OSError, ValueError):
+                continue
+            reply_cfg = config.get("reply")
+            if not isinstance(reply_cfg, Mapping) or reply_cfg.get("enabled") is not True:
+                continue
+            if is_lark_event_inbox_processed(
                 project=project,
                 config_path=config_path,
                 message_id=message_id,
+            ):
+                finalize_feedback(
+                    project=project,
+                    config_path=config_path,
+                    message_id=message_id,
+                    runner=runner,
+                    fail_open=True,
+                )
+                entry["status"] = "already_processed"
+                entry["source_acknowledged"] = True
+                mutated = True
+                results.append(
+                    {
+                        "route": route,
+                        "message_id": message_id,
+                        "status": "already_processed",
+                        "delivered": False,
+                    }
+                )
+                continue
+            if not answer_text:
+                finalize_feedback(
+                    project=project,
+                    config_path=config_path,
+                    message_id=message_id,
+                    runner=runner,
+                    fail_open=True,
+                )
+                results.append(
+                    {
+                        "route": route,
+                        "message_id": message_id,
+                        "status": "answer_empty",
+                        "delivered": False,
+                    }
+                )
+                continue
+            delivery = deliver_lark_markdown_reply(
+                project=project,
+                config_path=config_path,
+                message_id=message_id,
+                text=answer_text,
+                finalize_reactions=True,
+                acknowledge=True,
+                delivery_id=f"managed-answer:{entry.get('client_ingress_id') or message_id}",
                 runner=runner,
                 fail_open=True,
             )
-            entry["status"] = "already_processed"
-            entry["source_acknowledged"] = True
-            mutated = True
+            delivered = bool(delivery.get("ok") is True and delivery.get("reply_verified") is True)
+            if delivered:
+                entry["status"] = "delivered"
+                entry["delivered_at"] = datetime.now(timezone.utc).isoformat()
+                entry["source_acknowledged"] = bool(delivery.get("source_acknowledged"))
+                mutated = True
             results.append(
                 {
                     "route": route,
                     "message_id": message_id,
-                    "status": "already_processed",
-                    "delivered": False,
+                    "status": entry["status"],
+                    "delivered": delivered,
+                    "delivery": delivery,
                 }
             )
-            continue
-        if not answer_text:
-            finalize_feedback(
-                project=project,
-                config_path=config_path,
-                message_id=message_id,
-                runner=runner,
-                fail_open=True,
-            )
-            results.append(
-                {
-                    "route": route,
-                    "message_id": message_id,
-                    "status": "answer_empty",
-                    "delivered": False,
-                }
-            )
-            continue
-        delivery = deliver_lark_markdown_reply(
-            project=project,
-            config_path=config_path,
-            message_id=message_id,
-            text=answer_text,
-            finalize_reactions=True,
-            acknowledge=True,
-            delivery_id=f"managed-answer:{entry.get('client_ingress_id') or message_id}",
-            runner=runner,
-            fail_open=True,
-        )
-        delivered = bool(delivery.get("ok") is True and delivery.get("reply_verified") is True)
-        if delivered:
-            entry["status"] = "delivered"
-            entry["delivered_at"] = datetime.now(timezone.utc).isoformat()
-            entry["source_acknowledged"] = bool(delivery.get("source_acknowledged"))
-            mutated = True
-        results.append(
-            {
-                "route": route,
-                "message_id": message_id,
-                "status": entry["status"],
-                "delivered": delivered,
-                "delivery": delivery,
-            }
-        )
-    if mutated:
-        try:
-            write_private_json_atomic(path, binding)
-        except OSError:
-            pass
-    return results
+        if mutated:
+            try:
+                write_private_json_atomic(path, binding)
+            except OSError:
+                pass
+        return results
 
 
 def cleanup_failed_managed_inbox_mention_turn(
@@ -670,43 +866,89 @@ def cleanup_failed_managed_inbox_mention_turn(
     if runtime_root is None or not session_id or not turn_id:
         return []
     path = _delivery_binding_path(runtime_root, session_id, turn_id)
-    binding = _load_delivery_binding(path)
-    if binding is None:
+    if not path.is_file():
         return []
-    entries = binding.get("entries")
-    if not isinstance(entries, list):
-        return []
+    with exclusive_file_lock(
+        _delivery_binding_lock_path(path),
+        operation="managed_steering_delivery_binding",
+    ):
+        binding = _load_delivery_binding(path)
+        if binding is None:
+            return []
+        entries = binding.get("entries")
+        if not isinstance(entries, list):
+            return []
 
-    results: list[dict[str, Any]] = []
-    mutated = False
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get("status") != "pending":
+        results: list[dict[str, Any]] = []
+        mutated = False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("status") != "pending":
+                continue
+            message_id = str(entry.get("message_id") or "")
+            if not message_id:
+                continue
+            project = Path(str(entry.get("project") or ""))
+            config_path = Path(str(entry.get("config_path") or ""))
+            cleanup = finalize_feedback(
+                project=project,
+                config_path=config_path,
+                message_id=message_id,
+                runner=runner,
+                fail_open=True,
+            )
+            entry["status"] = "failed_cleaned"
+            mutated = True
+            results.append(
+                {
+                    "route": str(entry.get("route") or ""),
+                    "message_id": message_id,
+                    "status": "failed_cleaned",
+                    "cleanup": cleanup,
+                }
+            )
+        if mutated:
+            try:
+                write_private_json_atomic(path, binding)
+            except OSError:
+                pass
+        return results
+
+
+def reconcile_pending_managed_inbox_deliveries(
+    controller: Any,
+    *,
+    session: Mapping[str, Any],
+    runner: CommandRunner | None = None,
+) -> list[dict[str, Any]]:
+    """Recover pending delivery bindings for already-terminal Turns on this session."""
+    runtime_root = _managed_delivery_root(controller)
+    session_id = str(session.get("session_id") or "")
+    if runtime_root is None or not session_id or session.get("continue_goal") is not True:
+        return []
+    bindings_dir = _delivery_bindings_dir(runtime_root)
+    if not bindings_dir.is_dir():
+        return []
+    prefix = _session_binding_prefix(session_id)
+    settled: list[dict[str, Any]] = []
+    for path in sorted(bindings_dir.glob(f"{prefix}__*.json")):
+        binding = _load_delivery_binding(path)
+        if binding is None or binding.get("session_id") != session_id:
             continue
-        message_id = str(entry.get("message_id") or "")
-        if not message_id:
+        entries = binding.get("entries")
+        if not isinstance(entries, list) or not any(
+            isinstance(row, Mapping) and row.get("status") == "pending" for row in entries
+        ):
             continue
-        project = Path(str(entry.get("project") or ""))
-        config_path = Path(str(entry.get("config_path") or ""))
-        cleanup = finalize_feedback(
-            project=project,
-            config_path=config_path,
-            message_id=message_id,
-            runner=runner,
-            fail_open=True,
+        turn_id = str(binding.get("turn_id") or "")
+        if not turn_id:
+            continue
+        settled.extend(
+            _reconcile_turn_binding_if_terminal(
+                controller,
+                session_id=session_id,
+                turn_id=turn_id,
+                fallback_session=session,
+                runner=runner,
+            )
         )
-        entry["status"] = "failed_cleaned"
-        mutated = True
-        results.append(
-            {
-                "route": str(entry.get("route") or ""),
-                "message_id": message_id,
-                "status": "failed_cleaned",
-                "cleanup": cleanup,
-            }
-        )
-    if mutated:
-        try:
-            write_private_json_atomic(path, binding)
-        except OSError:
-            pass
-    return results
+    return settled

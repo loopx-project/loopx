@@ -553,17 +553,31 @@ def _process_managed_session(
         if turn is not None and scheduled_task_completion_request(turn) is not None:
             controller.recover_exited_turn(session_id, active_turn_id)
         elif turn and session.get("continue_goal") is True:
-            from ...extensions.lark.managed_inbox_steering import steer_running_inbox
+            from ...extensions.lark.managed_inbox_steering import (
+                reconcile_pending_managed_inbox_deliveries,
+                steer_running_inbox,
+            )
 
             observations = _ensure_dict_cache(controller, "_managed_inbox_live_observations")
             try:
                 # list_sessions deliberately omits the private reply route.
                 enrolled = controller.store.load_session(session_id) or {}
+                reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
                 steer_running_inbox(ManagedSessionTurn(controller), enrolled, turn, observations)
             except (OSError, RuntimeError, ValueError) as exc:
                 # The original receipt and the idle Inbox path remain authoritative.
                 _LOG.debug("Managed Inbox steer deferred (%s)", type(exc).__name__)
         return
+    if session.get("continue_goal") is True:
+        from ...extensions.lark.managed_inbox_steering import (
+            reconcile_pending_managed_inbox_deliveries,
+        )
+
+        try:
+            enrolled = controller.store.load_session(session_id) or {}
+            reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
+        except (OSError, RuntimeError, ValueError) as exc:
+            _LOG.debug("Managed Inbox delivery reconcile deferred (%s)", type(exc).__name__)
     if controller.store.queued_turns(session_id):
         return
     now_mono = time.monotonic()

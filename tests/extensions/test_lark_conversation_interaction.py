@@ -701,3 +701,91 @@ def test_deliver_lark_markdown_reply_verifies_and_acknowledges(tmp_path: Path):
     assert len(runner.sent_replies) == 1
     assert "\n- 项目一" in runner.sent_replies[0]["text"]
     assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_direct_1") is True
+
+
+def test_reconcile_recovers_after_crash_from_binding_or_core_steering_receipt(
+    tmp_path: Path, monkeypatch
+):
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    runtime.mkdir()
+    collector, inbox_a, _, _ = _write_multi_route_collector(project)
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_a,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_recover_1",
+                "message_id": "om_recover_1",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_rec_1",
+                "content": "@Context Bot crash after steer",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            }
+        ],
+        execute=True,
+    )
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (tmp_path / "reg.json", runtime))
+    monkeypatch.setattr(
+        steering,
+        "resolve_goal_project_route",
+        lambda **_kw: (
+            {"control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(collector)}}},
+            project,
+            None,
+        ),
+    )
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+
+    session = {
+        "session_id": "sess-recover",
+        "continue_goal": True,
+        "managed_agent_id": "codex",
+        "goal_id": "demo",
+        "active_turn_id": None,
+        "continuation_reply_routes": ["group_a"],
+    }
+    actor = {
+        "session_id": "sess-recover",
+        "agent_id": "codex",
+        "goal_id": "demo",
+        "workspace_path": str(project),
+    }
+    completed_turn = {
+        "turn_id": "turn-crashed-before-binding",
+        "status": "completed",
+        "response": "已恢复并补投最终结果。",
+    }
+    ingress = steering._mention_ingress_id("group_a", "om_recover_1")
+
+    service = Mock()
+    service.store.load_session.return_value = session
+    service.store.queued_turns.return_value = []
+    service.store.turn_for_client.return_value = None
+    service.store.steering_receipt.side_effect = lambda _sid, cid: (
+        {"status": "delivered", "active_turn_id": "turn-crashed-before-binding"}
+        if cid == ingress
+        else None
+    )
+    service.controller.coordination_runtime_root = runtime
+    service.controller.store.load_session.return_value = session
+    service.controller.store.load_turn.return_value = completed_turn
+
+    runner = _FakeLarkRunner()
+    # Even if process crashed after Core persisted steering_receipt and before
+    # any binding file existed, deliver_idle_mention recovers delivery using the
+    # completed Turn's response without enqueuing a duplicate Turn.
+    assert steering.deliver_idle_mention(service, actor, "group_a", runner=runner) is None
+    assert service.controller.enqueue_turn.call_count == 0
+    assert len(runner.sent_replies) == 1
+    assert runner.sent_replies[0]["text"] == "已恢复并补投最终结果。"
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_recover_1") is True
+
+    # Calling reconcile again is idempotent (no duplicate replies).
+    assert steering.reconcile_pending_managed_inbox_deliveries(
+        service.controller, session=session, runner=runner
+    ) == []
+    assert len(runner.sent_replies) == 1
