@@ -314,38 +314,31 @@ def test_scheduler_guidance_does_not_freeze_bootstrap_cadence() -> None:
         assert "automation_update" in rule and "ack" in rule
 
 
-def test_heartbeat_quiet_rule_forbids_bare_token_and_antigravity_summarizes_work() -> None:
+def test_heartbeat_quiet_rule_is_host_neutral_and_forbids_bare_token() -> None:
     import argparse
 
     from loopx.hosts.agy.host_runtime import bootstrap_prompt
 
-    codex_body = build_heartbeat_prompt(
-        goal_id="quiet-token-guard",
-        agent_id="worker-a",
-        registered_agents=["worker-a"],
-        runtime_profile="codex_app_heartbeat",
-        thin=True,
-    )["task_body"]
-    assert "DONT_NOTIFY: no chat text" in codex_body
-    assert "never emit bare DONT_NOTIFY as user chat" in codex_body
-
-    for mode in ("full", "compact", "brief", "thin"):
-        payload = build_heartbeat_prompt(
-            goal_id="antigravity-visible-session",
-            agent_id="antigravity",
-            registered_agents=["antigravity"],
-            runtime_profile="antigravity_app",
-            **{mode: True},
-        )
-        body = payload["task_body"]
-        assert "never emit bare DONT_NOTIFY as chat" in body, mode
-        assert "1-3 line concise user-language progress summary" in body, mode
-        assert "no user action needed" in body, mode
-        if mode in {"brief", "thin"}:
-            assert "execution_obligation.must_attempt_work" in body, mode
-            assert "under DONT_NOTIFY repair internally" in body, mode
-        if mode == "thin":
-            assert payload["interface_budget"]["within_budget"] is True
+    for profile, agent in (
+        ("codex_app_heartbeat", "worker-a"),
+        ("antigravity_app", "antigravity"),
+    ):
+        for mode in ("full", "compact", "brief", "thin"):
+            payload = build_heartbeat_prompt(
+                goal_id="unified-quiet-rule",
+                agent_id=agent,
+                registered_agents=[agent],
+                runtime_profile=profile,
+                **{mode: True},
+            )
+            body = payload["task_body"]
+            assert "DONT_NOTIFY: no chat text" in body, (profile, mode)
+            assert "required host quiet result in full" in body, (profile, mode)
+            assert "never bare DONT_NOTIFY as chat" in body, (profile, mode)
+            assert "1-3 concise progress lines" in body, (profile, mode)
+            if mode == "thin":
+                assert payload["interface_budget"]["within_budget"] is True, profile
+                assert payload["interface_budget"]["budget_char_count"] <= 5100, profile
 
     wake_prompt = bootstrap_prompt(
         argparse.Namespace(
@@ -356,5 +349,5 @@ def test_heartbeat_quiet_rule_forbids_bare_token_and_antigravity_summarizes_work
             runtime_root="/tmp/runtime",
         )
     )
-    assert "never echo the literal token DONT_NOTIFY" in wake_prompt
-    assert "1-3 line concise progress summary if real work landed" in wake_prompt
+    assert "never echo bare DONT_NOTIFY" in wake_prompt
+    assert "1-3 concise progress lines" in wake_prompt

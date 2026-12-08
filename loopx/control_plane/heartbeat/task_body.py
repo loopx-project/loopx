@@ -6,12 +6,9 @@ from typing import Any
 
 from ...project_prompt import render_turn_bootstrap
 from .rules import (
-    ANTIGRAVITY_NOTIFICATION_RULE_SHORT,
-    ANTIGRAVITY_QUIET_COMPLETION_RULE,
     ANTIGRAVITY_SCHEDULER_HINT_APPLICATION_RULE,
     ANTIGRAVITY_SCHEDULER_HINT_COMPACT_RULE,
     ANTIGRAVITY_SCHEDULER_HINT_THIN_RULE,
-    ANTIGRAVITY_USER_TODO_FINAL_MESSAGE_RULE,
     CODEX_NATIVE_GOAL_UNCHANGED_WAIT_RULE,
     DEFAULT_MATERIAL_QUEUE_RULE,
     DEFAULT_PERMISSION_RULE,
@@ -116,11 +113,6 @@ def render_heartbeat_task_body(
         if antigravity_app
         else SCHEDULER_HINT_APPLICATION_RULE
     )
-    user_todo_rule = (
-        ANTIGRAVITY_USER_TODO_FINAL_MESSAGE_RULE
-        if antigravity_app
-        else USER_TODO_FINAL_MESSAGE_RULE
-    )
     return f"""Advance `{goal_id}` using `{active_state}`.
 
 {scope_block}
@@ -138,7 +130,7 @@ If that preflight still fails: no work/spend; quiet `DONT_NOTIFY`.
 
 `agent_read_required`: drain/read/triage before work; settle/ACK.
 
-{user_todo_rule}
+{USER_TODO_FINAL_MESSAGE_RULE}
 {HOST_LOOP_QUOTA_DISPATCH_RULE}
 {HEARTBEAT_VISION_WRITEBACK_RULE_SHORT}
 {scheduler_rule} Scheduling grants no delivery permission.
@@ -295,11 +287,6 @@ def render_brief_heartbeat_task_body(
         if antigravity_app
         else SCHEDULER_HINT_THIN_RULE
     )
-    notification_rule = (
-        ANTIGRAVITY_NOTIFICATION_RULE_SHORT
-        if antigravity_app
-        else HEARTBEAT_NOTIFICATION_RULE_SHORT
-    )
     return f"""Advance `{goal_id}` from `{active_state}`.
 
 Brief detail:
@@ -316,7 +303,7 @@ Brief detail:
 
 Fail:quiet.
 
-{notification_rule}
+{HEARTBEAT_NOTIFICATION_RULE_SHORT}
 {SCOPE_BOUNDED_WORK_RULE}
 {HEARTBEAT_VISION_WRITEBACK_RULE_SHORT}
 {scheduler_rule}
@@ -375,11 +362,6 @@ def render_compact_heartbeat_task_body(
         if antigravity_app
         else SCHEDULER_HINT_COMPACT_RULE
     )
-    quiet_rule = (
-        ANTIGRAVITY_QUIET_COMPLETION_RULE
-        if antigravity_app
-        else HEARTBEAT_QUIET_COMPLETION_RULE
-    )
     return f"""Advance `{goal_id}` using `{active_state}`.
 
 Detail: `{expanded_prompt_command}`.
@@ -404,7 +386,7 @@ Preflight fail: quiet; no work/spend.
 
 Output policy: authority=`interaction_contract.user_channel.notify`;
 external=`NOTIFY`; quiet_missing_action=`internal_repair`.
-{quiet_rule}
+{HEARTBEAT_QUIET_COMPLETION_RULE}
 
 If `should_run=false`: `monitor_quiet_skip` -> receipt/stall; quiet unless
 replan; failed write -> retry id; no edits/spend; receipts do not self-stop.
@@ -703,11 +685,6 @@ def render_thin_heartbeat_task_body(
         if antigravity_app
         else SCHEDULER_HINT_THIN_RULE
     )
-    notification_rule = (
-        ANTIGRAVITY_NOTIFICATION_RULE_SHORT
-        if antigravity_app
-        else HEARTBEAT_NOTIFICATION_RULE_SHORT
-    )
     policy_sections = "".join(
         f"\n\n{section}" for section in (reward_memory_rule, policy_tail) if section
     )
@@ -723,7 +700,7 @@ Read this capture's `interaction_contract`, `agent_channel.work_context` and req
 
 {HOST_LOOP_SAFETY_RULE}
 Size and validate work by evidence, risk and the active Goal. Preserve cumulative acceptance, use loopx-project for material Goal or acceptance changes, and checkpoint evidenced progress with the original Turn.
-{notification_rule}
+{HEARTBEAT_NOTIFICATION_RULE_SHORT}
 {HEARTBEAT_VISION_WRITEBACK_RULE_SHORT}
 `agent_read_required`: drain, read and triage before work, then settle or ACK. Todo completion still owes settlement. Read back uncertain effects before retrying. Preserve progress and yield at a projected wait, with fresh admission on resume. No spend for waiting alone.{policy_sections}"""
     return f"""Advance `{goal_id}` from {active_state}.
@@ -738,7 +715,7 @@ Size and validate work by evidence, risk and the active Goal. Preserve cumulativ
 {render_turn_bootstrap()}
 {pr_review_pre_quota_instruction}{quota_guard_command}
 ```
-{notification_rule}
+{HEARTBEAT_NOTIFICATION_RULE_SHORT}
 {SCOPE_BOUNDED_WORK_RULE}
 {RUNTIME_CAPABILITY_PROJECTION_THIN_RULE}
 {scheduler_rule}

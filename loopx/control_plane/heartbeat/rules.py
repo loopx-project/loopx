@@ -25,48 +25,31 @@ SCOPE_BOUNDED_WORK_RULE = (
 )
 
 HEARTBEAT_QUIET_COMPLETION_RULE = (
-    "DONT_NOTIFY: no chat text. Return any required host quiet result in full; "
-    "never emit bare DONT_NOTIFY as user chat."
+    "DONT_NOTIFY: no chat text when silent completion exists; return any "
+    "required host quiet result in full, never bare DONT_NOTIFY as chat. "
+    "In visible chat requiring a reply, post 1-3 concise progress lines "
+    "(or 1 idle line), no user ask."
 )
-ANTIGRAVITY_QUIET_COMPLETION_RULE = (
-    "DONT_NOTIFY (visible session): never emit bare DONT_NOTIFY as chat; "
-    "if real work landed, post a 1-3 line concise user-language progress summary "
-    "(noting no user action needed), else a single-line idle status with next wake."
+USER_TODO_FINAL_MESSAGE_RULE = (
+    f"{OPERATOR_LANGUAGE_RULE} "
+    "`interaction_contract.user_channel.notify` controls output: "
+    "NOTIFY=concrete action. "
+    f"{HEARTBEAT_QUIET_COMPLETION_RULE} "
+    "`should_run`/due monitor/other-agent todos are not user prompts. "
+    "Only under NOTIFY, `action_required` without an action: say the specific "
+    "user Todo is not projected and repair LoopX state projection. Under "
+    "DONT_NOTIFY, repair the projection internally and stay quiet."
 )
-
-
-def _user_todo_final_message_rule(quiet_completion_rule: str) -> str:
-    return (
-        f"{OPERATOR_LANGUAGE_RULE} "
-        "`interaction_contract.user_channel.notify` controls output: "
-        "NOTIFY=concrete action. "
-        f"{quiet_completion_rule} "
-        "`should_run`/due monitor/other-agent todos are not user prompts. "
-        "Only under NOTIFY, `action_required` without an action: say the specific "
-        "user Todo is not projected and repair LoopX state projection. Under "
-        "DONT_NOTIFY, repair the projection internally and stay quiet."
-    )
-
-
-def _notification_rule_short(quiet_completion_rule: str) -> str:
-    return (
-        f"{OPERATOR_LANGUAGE_RULE_THIN} "
-        "`user_channel.notify` controls OUTPUT only: NOTIFY=show; "
-        f"{quiet_completion_rule} "
-        "`heartbeat_recommendation.agent_must_attempt`/"
-        "`execution_obligation.must_attempt_work`: true=work+writeback; only "
-        "false permits no-op. Due/peer work is not a user prompt. Missing NOTIFY "
-        "action: user Todo unprojected; repair LoopX state projection; under "
-        "DONT_NOTIFY repair internally."
-    )
-
-
-USER_TODO_FINAL_MESSAGE_RULE = _user_todo_final_message_rule(HEARTBEAT_QUIET_COMPLETION_RULE)
-ANTIGRAVITY_USER_TODO_FINAL_MESSAGE_RULE = _user_todo_final_message_rule(
-    ANTIGRAVITY_QUIET_COMPLETION_RULE
+HEARTBEAT_NOTIFICATION_RULE_SHORT = (
+    f"{OPERATOR_LANGUAGE_RULE_THIN} "
+    "`user_channel.notify` controls OUTPUT only: NOTIFY=show; "
+    f"{HEARTBEAT_QUIET_COMPLETION_RULE} "
+    "`heartbeat_recommendation.agent_must_attempt`/"
+    "`execution_obligation.must_attempt_work`: true=work+writeback; only "
+    "false permits no-op. Due/peer work is not a user prompt. Missing NOTIFY "
+    "action: user Todo unprojected; repair LoopX state projection; under "
+    "DONT_NOTIFY repair internally."
 )
-HEARTBEAT_NOTIFICATION_RULE_SHORT = _notification_rule_short(HEARTBEAT_QUIET_COMPLETION_RULE)
-ANTIGRAVITY_NOTIFICATION_RULE_SHORT = _notification_rule_short(ANTIGRAVITY_QUIET_COMPLETION_RULE)
 HEARTBEAT_VISION_WRITEBACK_RULE_SHORT = (
     "Exact monitor settlement=no refresh/spend; auxiliary poll: continue work. "
     "Admitted work: settlement_plan even if artifacts unchanged. "
