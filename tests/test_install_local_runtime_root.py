@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -224,29 +225,14 @@ def _stage_offline_installer_checkout(tmp_path: Path) -> Path:
         source = REPO_ROOT / name
         if source.exists():
             (checkout / name).symlink_to(source)
-    loopx_dir = checkout / "loopx"
-    loopx_dir.mkdir()
-    for entry in (REPO_ROOT / "loopx").iterdir():
-        if entry.name == "hosts":
-            hosts_dir = loopx_dir / "hosts"
-            hosts_dir.mkdir()
-            for host_entry in entry.iterdir():
-                if host_entry.name == "oar_distribution.py":
-                    (hosts_dir / "oar_distribution.py").write_text(
-                        "import sys\nsys.exit(0)\n", encoding="utf-8"
-                    )
-                else:
-                    (hosts_dir / host_entry.name).symlink_to(host_entry)
-        else:
-            (loopx_dir / entry.name).symlink_to(entry)
+    # Candidate doctor verifies that the launcher and package belong to the
+    # same self-contained release. Symlinks into the real checkout hide it.
+    ignore_cache = shutil.ignore_patterns("__pycache__", "*.pyc")
+    shutil.copytree(REPO_ROOT / "loopx", checkout / "loopx", ignore=ignore_cache)
+    shutil.copytree(REPO_ROOT / "scripts", checkout / "scripts", ignore=ignore_cache)
     (checkout / "apps").mkdir()
-    scripts = checkout / "scripts"
-    scripts.mkdir()
-    for script in (REPO_ROOT / "scripts").iterdir():
-        if script.name == "chat_bundle.py":
-            continue
-        (scripts / script.name).symlink_to(script)
-    (scripts / "chat_bundle.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    for name in ("loopx/hosts/oar_distribution.py", "scripts/chat_bundle.py"):
+        (checkout / name).write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
     return checkout / "scripts" / "install-local.sh"
 
 
