@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -2826,18 +2827,12 @@ def _make_pre_consolidation_release_snapshot(
     legacy_dir.mkdir(parents=True)
     for name in ("__init__.py", "host_runtime.py", "launchd_watchdog.py"):
         src = (source_pkg / "hosts" / "agy" / name).read_text(encoding="utf-8")
+        # The fixture moves up one package level. Preserve imports of both host
+        # siblings and LoopX modules as the real implementation acquires new readers.
+        src = re.sub(r"^([ 	]*from )\.\.(?=[A-Za-z_])", r"\g<1>..hosts.", src, flags=re.MULTILINE)
+        src = re.sub(r"^([ 	]*from )\.\.\.(?=[A-Za-z_])", r"\g<1>..", src, flags=re.MULTILINE)
         converted = (
-            src.replace("from ...command_invocation", "from ..command_invocation")
-            .replace("from ...entrypoint", "from ..entrypoint")
-            .replace("from ...file_lock", "from ..file_lock")
-            .replace("from ...chat_agent", "from ..chat_agent")
-            .replace(
-                "from ...capabilities.native_chat.antigravity_adapter",
-                "from ..capabilities.native_chat.antigravity_adapter",
-            )
-            .replace("from ..capabilities import (", "from ..hosts.capabilities import (")
-            .replace("loopx.hosts.agy.host_runtime", "loopx.agy_goal_mode.host_runtime")
-            .replace("loopx.hosts.agy", "loopx.agy_goal_mode")
+            src.replace("loopx.hosts.agy", "loopx.agy_goal_mode")
             .replace("loopx/hosts/agy", "loopx/agy_goal_mode")
             .replace('"hosts" / "agy"', '"agy_goal_mode"')
             .replace('"hosts"/"agy"', '"agy_goal_mode"')
