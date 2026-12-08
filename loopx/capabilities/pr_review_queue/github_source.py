@@ -716,6 +716,7 @@ def scan_github_pull_request_targets(
     run_gh_json: GitHubJsonRunner = run_gh_json,
     wait_for_ci: bool = True,
     model_review_coverage: bool = False,
+    load_base_profiles: bool = False,
 ) -> dict[str, Any]:
     """Read only explicitly requested exact heads, without scanning a queue."""
 
@@ -780,6 +781,15 @@ def scan_github_pull_request_targets(
             row["merge_comparison"] = comparison
         row["repository"] = repository
         pull_requests.append(row)
+
+    if load_base_profiles:
+        from .repository_profile import attach_base_review_profiles_from_github
+        attach_base_review_profiles_from_github(
+            pull_requests,
+            repository=repository,
+            cwd=cwd,
+            run_gh_json=run_gh_json,
+        )
 
     return {
         "schema_version": "pr_review_source_scan_v0",
