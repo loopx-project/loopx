@@ -81,7 +81,6 @@ __all__ = [
     "ANTIGRAVITY_DEFAULT_MODEL",
     "ANTIGRAVITY_DEFAULT_REASONING_EFFORT",
     "ANTIGRAVITY_IDLE_TIMEOUT_SEC",
-    "ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC",
     "ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD",
     "ANTIGRAVITY_MAX_CASCADE_STEPS",
     "ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES",
@@ -158,10 +157,6 @@ def probe_cascade_running(cascade_id: str, *, timeout: float = 1.5) -> bool:
     )
 
 
-def _discovered_model_configs(discovered: JsonMap) -> list[JsonDict]:
-    return _discovery._discovered_model_configs(discovered, rpc_post_fn=_rpc_post)
-
-
 def offered_antigravity_model_options(
     *, discovered: JsonMap | None = None,
 ) -> list[AntigravityModelOptionDict]:
@@ -173,15 +168,6 @@ def offered_antigravity_model_options(
 
 def _start_cascade(ls_url: str, csrf_token: str, work_dir: Path) -> str:
     return _cascade._start_cascade(ls_url, csrf_token, work_dir, rpc_post_fn=_rpc_post)
-
-
-def _parse_native_final_response(
-    raw: str, *, work_dir: Path, team_plan_context: JsonMap | None = None,
-) -> JsonDict:
-    return _cascade._parse_native_final_response(
-        raw, work_dir=work_dir, team_plan_context=team_plan_context,
-        parse_response_fn=parse_agent_response,
-    )
 
 
 class AntigravityAdapter:
@@ -413,7 +399,8 @@ class AntigravityAdapter:
             )
         ls_url, csrf_token = str(discovered["url"]), str(discovered["csrf_token"])
         model_id, model_placeholder = resolve_antigravity_model_placeholder(
-            req_model, req_effort, dynamic_configs=_discovered_model_configs(discovered),
+            req_model, req_effort,
+            dynamic_configs=_discovery._discovered_model_configs(discovered, rpc_post_fn=_rpc_post),
         )
 
         max_steps = _max_cascade_steps(env)
@@ -807,6 +794,9 @@ class AntigravityAdapter:
                 if traj is None:
                     continue
             status = str(traj.get("status") or "")
+            if status == "CASCADE_RUN_STATUS_RUNNING":
+                # A steps-page reconnect below invalidates this status sample.
+                reconnected_at = None
             total_steps = _as_int(traj.get("numTotalSteps"))
             if _obs._awaiting_transient_continuation(
                 retry_state, status=status, total_steps=total_steps, final_read_deadline=final_read_deadline,
@@ -884,8 +874,6 @@ class AntigravityAdapter:
                     idle_status_since = now
             else:
                 idle_status_since = None
-                if status == "CASCADE_RUN_STATUS_RUNNING":
-                    reconnected_at = None
             self._check_interrupted()
             if deadline is not None and now >= deadline:
                 timeout("hard")
@@ -908,14 +896,11 @@ class AntigravityAdapter:
                         emitted_text_by_step.clear()
                     idle_status_since, last_summary_key, last_progress_at = None, None, time.monotonic()
                     continue
-                cancel_grace_active = (
-                    reconnected_at is not None
-                    and (now - reconnected_at) < ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC
-                )
                 if _cascade._verify_idle_terminal(
                     current_steps, full_prompt=full_prompt, read_only_review=self._read_only_review,
                     idle_expired=idle_expired, timeout_fn=timeout, on_retire_active_turn=self._retire_active_turn,
-                    cancel_grace_active=cancel_grace_active,
+                    cancel_grace_active=reconnected_at is not None
+                    and now - reconnected_at < ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC,
                 ):
                     break
             elif idle_expired:
@@ -939,8 +924,9 @@ class AntigravityAdapter:
             )
         if self._read_only_review:
             _validate_review_envelope(latest_response_text)
-        parsed = _parse_native_final_response(
+        parsed = _cascade._parse_native_final_response(
             latest_response_text, work_dir=self.work_dir, team_plan_context=self.team_plan_context,
+            parse_response_fn=parse_agent_response,
         )
         if not isolated_cascade and not self._read_only_review:
             self._primed_turn_prompt_mode = self.runtime_profile

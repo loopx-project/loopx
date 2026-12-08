@@ -500,10 +500,12 @@ def test_idle_canceled_step_with_corrupt_payload_retires_turn_without_cancel_rpc
 
 
 @pytest.mark.parametrize("reconnect_mode", ["transport_retry", "endpoint_refresh"])
+@pytest.mark.parametrize("drop_method", ["GetCascadeTrajectory", "GetCascadeTrajectorySteps"])
 def test_antigravity_reconnect_grace_tolerates_transient_canceled_step_then_resumes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reconnect_mode: str,
+    drop_method: str,
 ) -> None:
     """After an LS restart reconnect, a brief IDLE cancelled step must wait for auto-resume."""
     import loopx.capabilities.native_chat.antigravity_adapter as agy_mod
@@ -525,7 +527,7 @@ def test_antigravity_reconnect_grace_tolerates_transient_canceled_step_then_resu
                 "userInput": {"items": [{"text": sent_prompts[-1]}]},
             },
         ]
-        if poll == 1:
+        if poll == 1 or (poll == 2 and drop_method == "GetCascadeTrajectorySteps"):
             base.append({
                 "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
                 "status": "CORTEX_STEP_STATUS_RUNNING",
@@ -588,14 +590,18 @@ def test_antigravity_reconnect_grace_tolerates_transient_canceled_step_then_resu
         if method == "GetCascadeTrajectory":
             if not sent_prompts:
                 return {"trajectory": {"cascadeId": "cascade-restart-resume"}, "numTotalSteps": 0, "status": "CASCADE_RUN_STATUS_IDLE"}
-            if traj_polls == 1 and not injected_drop:
+            if drop_method == method and traj_polls == 1 and not injected_drop:
                 injected_drop = True
                 raise CodexChatAgentError("connection reset", gate=None, error_code="antigravity_transport_error")
             traj_polls += 1
             steps = _steps_for_poll(traj_polls)
-            status = "CASCADE_RUN_STATUS_RUNNING" if traj_polls in {1, 4} else "CASCADE_RUN_STATUS_IDLE"
+            running_polls = {1, 2, 4} if drop_method == "GetCascadeTrajectorySteps" else {1, 4}
+            status = "CASCADE_RUN_STATUS_RUNNING" if traj_polls in running_polls else "CASCADE_RUN_STATUS_IDLE"
             return {"trajectory": {"cascadeId": "cascade-restart-resume"}, "numTotalSteps": len(steps), "status": status}
         if method == "GetCascadeTrajectorySteps":
+            if drop_method == method and traj_polls == 2 and not injected_drop:
+                injected_drop = True
+                raise CodexChatAgentError("connection reset", gate=None, error_code="antigravity_transport_error")
             steps = _steps_for_poll(traj_polls)
             raw_start, raw_end = payload.get("startIndex"), payload.get("endIndex")
             start_idx = raw_start if isinstance(raw_start, int) else 0
@@ -626,6 +632,7 @@ def test_antigravity_reconnect_grace_tolerates_transient_canceled_step_then_resu
 
     result = adapter.start_turn("resume after restart")
     assert result["message"] == "Completed cleanly after server restart."
+    assert len(sent_prompts) == 1
     assert cancel_calls == 0
     assert traj_polls >= 5
     if reconnect_mode == "endpoint_refresh":
