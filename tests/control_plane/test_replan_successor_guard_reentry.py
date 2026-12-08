@@ -132,7 +132,8 @@ def test_settled_successor_decision_links_its_delivery_in_the_next_review(
     created = call(
         "todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
         "--text", "Verify an independent source", "--task-class", "advancement_task",
-        "--action-kind", "validate", "--target-key", "independent-source-result",
+        "--action-kind", "verify", "--required-capability", "filesystem_read",
+        "--target-key", "independent-source-result",
         "--operation-id", "source-result-successor", "--replan-obligation-id", obligation,
         "--turn-instance-id", TURN,
     )
@@ -186,9 +187,11 @@ def test_settled_successor_decision_links_its_delivery_in_the_next_review(
         "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(work),
         "--progress-result-class", "advanced", "--progress-evidence-id", "evidence:verified-independent-source",
+        "--delivery-workspace-path", str(tmp_path / "project"),
         "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
     )
     assert delivery["settlement_progress"]["state"] == "settled"
+    assert delivery["delivery_workspace"]["workspace_kind"] == "local_goal_workspace"
     original_reentry = _guard(call)
     assert original_reentry["heartbeat_receipt"]["settlement_identity"] == original["heartbeat_receipt"]["settlement_identity"]
     assert original_reentry["effective_action"] == "heartbeat_settled_skip"
