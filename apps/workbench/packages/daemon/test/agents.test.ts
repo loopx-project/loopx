@@ -422,18 +422,18 @@ test('AgentRegistry.fromEnv supports an explicitly empty agents array', () => {
   assert.deepEqual(registry.list(), []);
 });
 
-/** A machine with only what the test put there: PATH holds one bin directory plus the system's
- *  own (shell stubs need coreutils; agent CLIs live elsewhere, so discovery sees only the test's),
- *  HOME is empty, and the claude CLI is a stub that does not exist, so accounts find nothing. */
+/** Only fixture CLIs and the shell utilities their stubs need are discoverable.
+ *  System bin directories can contain real agent CLIs, so they must not enter this fake machine. */
 function isolatedMachine(): { dataDir: string; bin: string; restore: () => void } {
   const dataDir = mkdtempSync(join(tmpdir(), 'loochat-autojoin-'));
   const home = mkdtempSync(join(tmpdir(), 'loochat-autojoin-home-'));
   const bin = join(dataDir, 'bin');
   mkdirSync(bin);
+  for (const command of ['basename', 'tr']) symlinkSync(`/usr/bin/${command}`, join(bin, command));
   const oldPath = process.env.PATH;
   const oldHome = process.env.HOME;
   const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
-  process.env.PATH = `${bin}:/usr/bin:/bin`;
+  process.env.PATH = bin;
   process.env.HOME = home;
   process.env.LOOPX_WORKBENCH_CLAUDE_BIN = join(home, 'no-such-claude');
   return {
