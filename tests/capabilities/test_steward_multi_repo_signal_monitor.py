@@ -172,7 +172,7 @@ def test_collect_signal_monitor_aggregates_three_repos_without_pr_number_collisi
     assert obs2["result_hash"] == obs1["result_hash"]
     assert follow2 == []
 
-    # Private-repo-only change in loopx-cloud triggers material_change=True.
+    # Secondary-repo-only change in example-org/beta-cloud triggers material_change=True.
     repo_items["example-org/beta-cloud"] = [_approved_pr(5, "cloud-head-2")]
     obs3, follow3 = collect_signal_monitor(
         controller,
@@ -249,3 +249,138 @@ def test_read_repository_snapshot_falls_back_to_single_task_repository_when_unco
     )
     assert calls == [("example-org/alpha-core", True)]
     assert snap == {"status": "ok", "truncated": False, "items": [{"number": 42}]}
+
+
+def test_collect_signal_monitor_enforces_gpt_openai_approver_declarations_across_repos(tmp_path: Path) -> None:
+    goal_id = "steward-goal"
+    target_key = "steward-gpt-mergeable-pr-monitor"
+    written = write_steward_monitor_scope(
+        tmp_path,
+        goal_id,
+        target_key,
+        {
+            "schema_version": "steward_signal_monitor_scope_v0",
+            "include_portfolio": False,
+            "include_inbox": False,
+            "repositories": [
+                "example-org/alpha-core",
+                "example-org/beta-cloud",
+                "example-org/gamma-verify",
+            ],
+            "pr_filter": {
+                "exclude_drafts": True,
+                "exclude_conflicting": False,
+                "effective_verdicts": ["APPROVE"],
+                "required_approver_declarations": ["gpt", "openai"],
+            },
+        },
+    )
+    assert written["pr_filter"] == {
+        "exclude_drafts": True,
+        "exclude_conflicting": False,
+        "effective_verdicts": ["APPROVE"],
+        "required_approver_declarations": ["gpt", "openai"],
+    }
+    controller = _fake_controller(tmp_path)
+    actor = {"goal_id": goal_id, "agent_id": "steward"}
+    todo = {
+        "todo_id": "todo_monitor_gpt_only",
+        "target_key": target_key,
+        "priority": "P0",
+        "text": "[P0] multi-repo gpt-only monitor",
+        "task_repository": "git:github.com/example-org/alpha-core",
+        "result_hash": None,
+    }
+
+    gemini_formal = {
+        "number": 11,
+        "title": "PR #11 gemini formal",
+        "headRefOid": "gem-11-a",
+        "isDraft": False,
+        "mergeable": "MERGEABLE",
+        "author": {"login": "contributor-a"},
+        "review_summary": {
+            "effective_verdict": "APPROVE",
+            "has_review_conflict": False,
+            "exact_head_reviews": [
+                {
+                    "id": "rev-11",
+                    "state": "APPROVED",
+                    "verdict": "APPROVE",
+                    "valid_verdict_review": True,
+                    "reviewer_declaration": "model_agent · gemini-4-pro · Antigravity",
+                    "author_login": "reviewer-gem",
+                    "author_is_pr_author": False,
+                    "author_association": "COLLABORATOR",
+                }
+            ],
+        },
+    }
+    legacy_undeclared = {
+        **_approved_pr(12, "leg-12-a"),
+        "review_summary": {
+            "effective_verdict": "APPROVE",
+            "has_review_conflict": False,
+            "exact_head_reviews": [
+                {
+                    "id": "rev-12",
+                    "state": "COMMENTED",
+                    "verdict": "APPROVE",
+                    "valid_verdict_review": True,
+                    "reviewer_declaration": "",
+                    "author_login": "loopx-agent",
+                    "author_is_pr_author": True,
+                }
+            ],
+        },
+    }
+
+    repo_items: dict[str, list[dict[str, object]]] = {
+        "example-org/alpha-core": [_approved_pr(2, "pub-gpt-1"), legacy_undeclared],
+        "example-org/gamma-verify": [_approved_pr(3, "vt-gpt-1"), gemini_formal],
+        "example-org/beta-cloud": [],
+    }
+
+    def fake_observe(repo_slug: str, **_kwargs: object) -> dict[str, object]:
+        return {"status": "ok", "truncated": False, "items": list(repo_items[repo_slug])}
+
+    obs1, follow1 = collect_signal_monitor(
+        controller,
+        actor=actor,
+        context={},
+        todo=todo,
+        session_scope_for_actor=lambda _a: [],
+        read_todos=lambda _a: [],
+        observe_github_prs=fake_observe,
+    )
+    assert obs1["material_change"] is True
+    assert follow1
+    persisted = json.loads(
+        steward_monitor_snapshot_path(tmp_path, goal_id, "todo_monitor_gpt_only").read_text(encoding="utf-8")
+    )
+    assert [(i["repository"], i["number"]) for i in persisted["repository_snapshot"]["items"]] == [
+        ("example-org/alpha-core", 2),
+        ("example-org/gamma-verify", 3),
+    ]
+
+    # Updating only Gemini-only and legacy-undeclared PRs must NOT trigger material_change.
+    repo_items["example-org/alpha-core"] = [
+        _approved_pr(2, "pub-gpt-1"),
+        {**legacy_undeclared, "headRefOid": "leg-12-b"},
+    ]
+    repo_items["example-org/gamma-verify"] = [
+        _approved_pr(3, "vt-gpt-1"),
+        {**gemini_formal, "headRefOid": "gem-11-b"},
+    ]
+    obs2, follow2 = collect_signal_monitor(
+        controller,
+        actor=actor,
+        context={},
+        todo={**todo, "result_hash": obs1["result_hash"]},
+        session_scope_for_actor=lambda _a: [],
+        read_todos=lambda _a: [],
+        observe_github_prs=fake_observe,
+    )
+    assert obs2["material_change"] is False
+    assert obs2["result_hash"] == obs1["result_hash"]
+    assert follow2 == []

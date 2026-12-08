@@ -233,3 +233,188 @@ test("observeStewardSignalMonitor fails closed when aggregated multi-repo snapsh
     assert.equal(obs.result_hash, "sha256:prev");
   }
 });
+
+test("observeStewardSignalMonitor enforces required_approver_declarations=['gpt','openai'] across multiple repos and rejects Gemini-only and undeclared legacy approvals", () => {
+  const scope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    repositories: [
+      "example-org/alpha-core",
+      "example-org/beta-cloud",
+      "example-org/gamma-verify",
+    ],
+    pr_filter: {
+      exclude_drafts: true,
+      exclude_conflicting: false,
+      effective_verdicts: ["APPROVE"],
+      required_approver_declarations: ["gpt", "openai"],
+    },
+  };
+
+  // Admitted: GPT/OpenAI independent formal APPROVED in alpha-core.
+  const gptIndependent = {
+    repository: "example-org/alpha-core",
+    number: 101,
+    title: "GPT independent formal approval",
+    headRefOid: "gpt-ind-101",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "contributor-a" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          id: "rev-101",
+          state: "APPROVED",
+          verdict: "APPROVE",
+          valid_verdict_review: true,
+          reviewer_declaration: "model_agent · gpt-6.2-sol · OpenAI",
+          author_login: "reviewer-bot",
+          author_is_pr_author: false,
+          author_association: "COLLABORATOR",
+        },
+      ],
+    },
+  };
+
+  // Admitted: GPT/OpenAI author_owned_fallback even when CONFLICTING (exclude_conflicting=false).
+  const gptConflicting = {
+    ...makeApprovedPr(202, "gpt-conf-202", {
+      repository: "example-org/gamma-verify",
+      declaration: "model_agent · gpt-6.2-sol · OpenAI",
+    }),
+    mergeable: "CONFLICTING",
+  };
+
+  // Excluded: non-author formal APPROVED with Gemini/Antigravity declaration.
+  const geminiFormalIndependent = {
+    repository: "example-org/gamma-verify",
+    number: 303,
+    title: "Gemini formal independent approval",
+    headRefOid: "gem-ind-303",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "contributor-b" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          id: "rev-303",
+          state: "APPROVED",
+          verdict: "APPROVE",
+          valid_verdict_review: true,
+          reviewer_declaration: "model_agent · gemini-4-pro · Antigravity",
+          author_login: "reviewer-gemini",
+          author_is_pr_author: false,
+          author_association: "COLLABORATOR",
+        },
+      ],
+    },
+  };
+
+  // Excluded: legacy bilingual COMMENTED approval with no model declaration.
+  const legacyUndeclared = makeApprovedPr(404, "leg-404", {
+    repository: "example-org/beta-cloud",
+    declaration: "",
+  });
+
+  // Excluded: GPT approval shadowed by active same-head REQUEST_CHANGES conflict.
+  const gptWithRequestChanges = {
+    repository: "example-org/alpha-core",
+    number: 505,
+    title: "GPT approval with active request changes",
+    headRefOid: "gpt-rc-505",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "loopx-agent" },
+    review_summary: {
+      effective_verdict: "REQUEST_CHANGES",
+      has_review_conflict: true,
+      exact_head_reviews: [
+        {
+          id: "rev-505-a",
+          state: "COMMENTED",
+          verdict: "APPROVE",
+          valid_verdict_review: true,
+          reviewer_declaration: "model_agent · gpt-6.2-sol · OpenAI",
+          author_login: "loopx-agent",
+          author_is_pr_author: true,
+        },
+        {
+          id: "rev-505-b",
+          state: "CHANGES_REQUESTED",
+          verdict: "REQUEST_CHANGES",
+          valid_verdict_review: true,
+          reviewer_declaration: "model_agent · gpt-6.2-sol · OpenAI",
+          author_login: "maintainer-x",
+          author_is_pr_author: false,
+        },
+      ],
+    },
+  };
+
+  const baseline = observeStewardSignalMonitor({
+    signal_scope: scope,
+    previous_hash: null,
+    repository_snapshot: {
+      status: "ok",
+      truncated: false,
+      repositories: [
+        "example-org/alpha-core",
+        "example-org/beta-cloud",
+        "example-org/gamma-verify",
+      ],
+      items: [
+        gptIndependent,
+        gptConflicting,
+        geminiFormalIndependent,
+        legacyUndeclared,
+        gptWithRequestChanges,
+      ],
+    },
+  });
+
+  assert.equal(baseline.observation_incomplete, false);
+  assert.deepEqual(
+    (baseline.scoped_repository_items as Array<{ repository: string; number: number }>).map(
+      (item) => `${item.repository}#${item.number}`,
+    ),
+    [
+      "example-org/alpha-core#101",
+      "example-org/gamma-verify#202",
+    ],
+  );
+
+  // Churn on excluded Gemini-only or undeclared legacy PRs must NOT change result_hash or trigger material_change.
+  const nonGptChurn = observeStewardSignalMonitor({
+    signal_scope: scope,
+    previous_hash: baseline.result_hash,
+    repository_snapshot: {
+      status: "ok",
+      truncated: false,
+      repositories: [
+        "example-org/alpha-core",
+        "example-org/beta-cloud",
+        "example-org/gamma-verify",
+      ],
+      items: [
+        gptIndependent,
+        gptConflicting,
+        { ...geminiFormalIndependent, headRefOid: "gem-ind-303-v2" },
+        makeApprovedPr(404, "leg-404-v2", {
+          repository: "example-org/beta-cloud",
+          declaration: "",
+        }),
+        makeApprovedPr(606, "gem-self-606", {
+          repository: "example-org/alpha-core",
+          declaration: "model_agent · gemini-4 · Antigravity",
+        }),
+      ],
+    },
+  });
+  assert.equal(nonGptChurn.result_hash, baseline.result_hash);
+  assert.equal(nonGptChurn.material_change, false);
+});
