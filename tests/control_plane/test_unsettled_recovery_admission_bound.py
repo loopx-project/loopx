@@ -232,7 +232,10 @@ def test_recovery_attention_keeps_inbox_read_without_admitting_work(
     )
     assert rc == 0 and capture["ok"], json.dumps(capture)
     _, opening = read_selection(capture["first_read_command"])
-    assert opening["/interaction_contract/agent_channel/required_reads"] == [read]
+    assert opening["/interaction_contract/agent_channel/required_reads"] == [{
+        **read,
+        "command": f"{read['command']} --turn-instance-id recovery-wait",
+    }]
     assert opening["/interaction_contract/agent_channel/must_attempt"] is False
     assert opening["/interaction_contract/cli_channel/spend_allowed_now"] is False
     assert _spend_run_count(runtime) == 0
