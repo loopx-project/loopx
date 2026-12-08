@@ -302,7 +302,12 @@ COMPATIBILITY_ASSESSMENT = {
         "Check implicit null/absent/version-selected modes for a named typed alternative. "
         "Re-review this tradeoff even after the previous correctness bug is fixed. "
         "Retain compatibility for evidenced independent consumers or persisted obligations, "
-        "with its retirement/migration condition in reason. If a materially cheaper equivalent "
+        "with its retirement/migration condition in reason. When a `co_deployed` local upgrade "
+        "retires a legacy runtime writer, preserve persisted data/journal format compatibility "
+        "and same-version writer exclusion, but do not require a native writer to mirror a "
+        "retired runtime's transient lock family when the repository enforces a single-track "
+        "native lock convention and no evidenced high-frequency concurrent mixed-version "
+        "writer path exists. If a materially cheaper equivalent "
         "design is required in this PR, choose simplify_now and request that bounded repair; "
         "for a non-blocking improvement choose follow_up and name the concrete suggestion "
         "and why deferral is safe. Do not require a new tracking task or delete versions "
@@ -1524,6 +1529,22 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
             ),
             "open_pr_non_blocking_finding": "APPROVE",
             "open_pr_no_finding": "APPROVE",
+            "finding_proportionality": (
+                "Reproducible != blocking: constructing a synthetic or transient counterexample "
+                "does not automatically justify REQUEST_CHANGES. Before blocking, verify the "
+                "trigger falls inside the real deployment boundary and that minimum_repair "
+                "neither violates an established repository architecture convention nor adds "
+                "higher long-term maintenance debt than the risk itself; otherwise record it "
+                "as non-blocking residual risk and APPROVE."
+            ),
+            "author_wont_fix_dispute": (
+                "When an author replies on an unchanged exact head citing concrete repository "
+                "architecture constraints, active caller evidence, and residual-risk bounds for "
+                "a won't-fix disposition, evaluate that evidence directly on re-review: "
+                "downgrade to non-blocking residual risk and APPROVE if justified, or supply "
+                "concrete counterevidence and mark for maintainer decision instead of repeating "
+                "the same demand."
+            ),
             "author_owned_no_blocker_fallback": (
                 f"COMMENTED review titled '{AUTHOR_OWNED_APPROVAL_FALLBACK_TITLE}'"
             ),
