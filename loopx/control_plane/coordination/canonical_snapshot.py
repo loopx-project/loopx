@@ -9,12 +9,41 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from ..runtime.read_scope_cache import (
+    CanonicalSnapshotCacheKey,
+    PortfolioReadCache,
+    active_portfolio_read_cache,
+    canonical_snapshot_cache_key,
+)
 from .coordination_state_contract_generated import (
     LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA,
     LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_REQUEST_SCHEMA as REQUEST_SCHEMA,
     LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_RESULT_SCHEMA as RESULT_SCHEMA,
 )
 METHOD = "coordination.local_authority.todo_snapshot"
+
+
+def _resolve_scope_cache(
+    *,
+    runtime_root: str,
+    goal_id: str,
+    include_leases: bool,
+    lease_todo_ids: set[str] | None,
+    projection_readback: Mapping[str, Any] | None,
+) -> tuple[PortfolioReadCache | None, CanonicalSnapshotCacheKey | None, dict[str, Any] | None]:
+    cache = active_portfolio_read_cache()
+    if cache is None:
+        return None, None, None
+    key = canonical_snapshot_cache_key(
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        include_leases=include_leases,
+        lease_todo_ids=lease_todo_ids,
+        projection_readback=projection_readback,
+    )
+    if key is None:
+        return None, None, None
+    return cache, key, cache.get_canonical_snapshot(key)
 
 
 def read_canonical_snapshot(
@@ -28,6 +57,15 @@ def read_canonical_snapshot(
     lease_todo_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Read all pages at one revision, or return a typed failure without rows."""
+    scope_cache, scope_key, cached = _resolve_scope_cache(
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        include_leases=include_leases,
+        lease_todo_ids=lease_todo_ids,
+        projection_readback=projection_readback,
+    )
+    if cached is not None:
+        return cached
     lease_selection = (
         {} if lease_todo_ids is None else {"lease_todo_ids": sorted(lease_todo_ids)}
     )
@@ -237,7 +275,7 @@ def read_canonical_snapshot(
                 "snapshot continuation made no progress or passed its end",
             )
         assert snapshot is not None and metadata is not None
-        return {
+        loaded = {
             "schema_version": LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA,
             **metadata,
             "status": "loaded",
@@ -256,6 +294,9 @@ def read_canonical_snapshot(
             "decision_read_from_provider": True,
             "legacy_fallback_used": False,
         }
+        if scope_cache is not None and scope_key is not None:
+            scope_cache.put_canonical_snapshot(scope_key, loaded)
+        return loaded
     except ValueError as error:
         return {
             "schema_version": LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA,

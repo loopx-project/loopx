@@ -35,6 +35,7 @@ from .control_plane.projects.registry_codec import (
     decode_registry_snapshot as decode_registry_snapshot,
     load_registry as load_registry,
 )
+from .control_plane.runtime.index_snapshot_cache import load_decoded_index_snapshot
 from .control_plane.runtime.run_artifacts import (
     create_exclusive_markdown,
     next_run_artifact_paths,
@@ -556,55 +557,14 @@ def load_index_snapshot(
     ``skip_invalid_encoding=True`` and consume ``invalid_count``. Strict readers
     still receive the decoding error.
     """
-    try:
-        stream = path.open("rb")
-    except FileNotFoundError:
-        return RunIndexSnapshot(records=[], raw_count=0, digest=None)
-
-    records: list[dict[str, object]] = []
-    positions: dict[tuple[str, str, str], int] = {}
-    raw_count = 0
-    invalid_count = 0
-    undecodable_count = 0
-    digest = hashlib.sha256()
-
-    with stream:
-        for encoded_line in stream:
-            digest.update(encoded_line)
-            try:
-                line = encoded_line.decode("utf-8")
-            except UnicodeDecodeError:
-                if not (tolerate_undecodable or skip_invalid_encoding):
-                    raise
-                # A write torn inside a multibyte character leaves bytes that
-                # are not text. The caller asked to see the damage as a count.
-                raw_count += 1
-                invalid_count += 1
-                if tolerate_undecodable:
-                    undecodable_count += 1
-                continue
-            if not line.strip():
-                continue
-            raw_count += 1
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                invalid_count += 1
-                continue
-            if not isinstance(item, dict):
-                invalid_count += 1
-                continue
-
-            key = index_identity(item)
-            # These are observations, never persisted index authority.
-            item.pop("json_exists", None)
-            item.pop("markdown_exists", None)
-            if key in positions:
-                records[positions[key]].update(item)
-            else:
-                positions[key] = len(records)
-                records.append(item)
-    if include_artifact_status:
+    decoded = load_decoded_index_snapshot(
+        path,
+        use_cache=not include_artifact_status,
+        tolerate_undecodable=tolerate_undecodable,
+        skip_invalid_encoding=skip_invalid_encoding,
+    )
+    records = decoded.records
+    if include_artifact_status and decoded.digest is not None:
         observed_runs = runs_dir
         observed_goal = goal_id
         if observed_runs is None or not observed_goal:
@@ -622,10 +582,10 @@ def load_index_snapshot(
         )
     return RunIndexSnapshot(
         records=records,
-        raw_count=raw_count,
-        digest=f"sha256:{digest.hexdigest()}",
-        invalid_count=invalid_count,
-        undecodable_count=undecodable_count,
+        raw_count=decoded.raw_count,
+        digest=decoded.digest,
+        invalid_count=decoded.invalid_count,
+        undecodable_count=decoded.undecodable_count,
     )
 
 
