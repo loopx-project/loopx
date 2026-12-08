@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
-from ..control_plane.turn_driver.executor import JournaledRoleHostRunner, LaunchFinalizingHostRunner
+from ..control_plane.turn_driver.executor import (
+    JournaledRoleHostRunner, LaunchFinalizingHostRunner, RoleReceiptRemediation,
+)
 from ..control_plane.turn_driver.host_process_transport import HostRequestFinalizer
 
 
@@ -339,11 +341,11 @@ def build_codex_role_host_runner(
             workspace=options["workspace"], home=home, profile=options["profile_digest"],
             creation_binding=options["creation_binding"])
 
-    def run(request, record_observation):
+    def run(request, record_observation, receipt_remediation: RoleReceiptRemediation):
         if predecessor is not None and inherited_sessions is None:
             raise ValueError("The original native role pair was not qualified for this Turn")
         return run_codex_roles(request, admission=admission, record_observation=record_observation,
-            inherited_sessions=inherited_sessions,
+            receipt_remediation=receipt_remediation, inherited_sessions=inherited_sessions,
             **{key: value for key, value in options.items() if key not in {"digest", "predecessor", "creation_binding"}})
 
     def recover(request, observation):

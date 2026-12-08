@@ -31,6 +31,7 @@ def project_codex_role_observation(journal: Mapping[str, Any], plan: Mapping[str
             native_calls[role] = {
                 "sequence": call["sequence"],
                 "returned": call["returned"] or (role == "controller" and "typed_result" in (journal.get("completed_phases") or [])),
+                **({"receipt_correction": True} if role == "controller" and call.get("receipt_correction") is True else {}),
             }
     return {"codex_role_preview": {
         "attempt": observation.get("attempt"),

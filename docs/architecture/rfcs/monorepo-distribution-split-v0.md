@@ -249,6 +249,8 @@ Runtime composition audit on `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`:
 | `loopx-capability-<name>` (in `packages/`) | one capability's contract, providers, CLI subcommands, docs | Capability owner from CODEOWNERS | `loopx-core`; optionally other capability packages |
 | `loopx` (meta) | no code | Release owner | all of the above, pinned to one release train |
 
+The split metapackage also pins `loopx-cli-compat` on the same release train. This transitional distribution carries the existing full parser and its canary modules. Core retains the console entrypoint and checks the installed assembly before using the fallback. Standalone Core and independently installed companions keep their existing installation and activation boundaries.
+
 This is an installation layout. CLI handlers and host facilities inside
 `loopx-core` are not thereby part of every startup dependency closure. Optional
 provider distributions keep the existing `packages/<package-id>/` convention;
@@ -921,10 +923,12 @@ diaries in this RFC.
    Effect and OAR currently require Node.js 24.21.0 or newer. The Split Release
    Candidate workflow builds from an existing Python prerelease tag and uploads
    a verified artifact to GitHub Actions. The public Release Artifacts workflow
-   builds the monolithic Python distribution. The split verifier requires one
-   wheel and one sdist per distribution. Publishing a bundled runtime as
-   multiple platform wheels requires updated artifact validation and platform
-   evidence before M3.
+   builds the monolithic Python distribution. A split candidate requires one
+   sdist per distribution and one metadata-only meta wheel. Each pinned
+   companion can include multiple wheels with distinct tags. The isolated
+   install checks a compatible wheel per distribution against the release
+   checksums. A bundled runtime still requires installation evidence on each
+   supported platform before M3.
    [Runtime policy](../../../loopx/control_plane/runtime/node_version.ts),
    [candidate workflow](../../../.github/workflows/split-release-candidate.yml),
    [public release workflow](../../../.github/workflows/release-artifacts.yml),

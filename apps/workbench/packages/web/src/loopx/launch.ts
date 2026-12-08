@@ -41,6 +41,45 @@ export interface GoalPreview {
   permission: GoalPermission; objective: string; completion: string; boundary: string;
 }
 
+const BOUNDED_VISIBLE_TEXT_RE = /^([A-Za-z0-9_.\[\]-]+)\s+must be bounded visible text\.?$/i;
+const BOUNDED_PUBLIC_TEXT_RE = /^([A-Za-z0-9_.\[\]-]+)\s+must contain bounded public-safe text\.?$/i;
+const SENSITIVE_MATERIAL_RE = /^([A-Za-z0-9_.\[\]-]+)\s+contains sensitive material\.?$/i;
+
+/**
+ * Translates raw LoopX Core / daemon schema validation messages (such as `<field> must be bounded visible text`)
+ * into localized user-facing copy without exposing internal field names, while keeping readable messages intact.
+ */
+export function formatLoopxErrorMessage(raw: string, code?: string): string {
+  const text = raw.trim();
+  if (!text) return code === 'loopx_core_unavailable' ? t('loopx.goal.coreDown') : raw;
+  const boundedMatch = BOUNDED_VISIBLE_TEXT_RE.exec(text);
+  if (boundedMatch) {
+    switch (boundedMatch[1]!.toLowerCase()) {
+      case 'initial_todos': return t('loopx.goal.error.bounded.initialTodos');
+      case 'title': return t('loopx.goal.error.bounded.title');
+      case 'summary': return t('loopx.goal.error.bounded.summary');
+      case 'objective': return t('loopx.goal.error.bounded.objective');
+      case 'completion_criteria': return t('loopx.goal.error.bounded.completionCriteria');
+      case 'execution_boundary': return t('loopx.goal.error.bounded.executionBoundary');
+      case 'stop_condition': return t('loopx.goal.error.bounded.stopCondition');
+      default: return t('loopx.goal.error.bounded.generic');
+    }
+  }
+  if (BOUNDED_PUBLIC_TEXT_RE.test(text)) return t('loopx.goal.error.bounded.generic');
+  if (SENSITIVE_MATERIAL_RE.test(text)) return t('loopx.goal.error.sensitiveMaterial');
+  if (/^objective is required\.?$/i.test(text)) return t('loopx.goal.error.objectiveRequired');
+  if (/^objective is too long\.?$/i.test(text)) return t('loopx.goal.error.objectiveTooLong');
+  if (/^(?:cwd is required|cwd does not exist|workspace_path does not exist|workspace_path must be an existing(?: absolute)? directory)\.?$/i.test(text)) {
+    return t('loopx.goal.error.workspaceMissing');
+  }
+  if (/^(?:cwd is not in the allowed workdirs|workspace_path must lie within a server-configured workspace root.*)$/i.test(text)) {
+    return t('loopx.goal.error.workspaceOutside');
+  }
+  if (/^goal_id already exists in the active LoopX registry\.?$/i.test(text)) return t('loopx.goal.error.goalExists');
+  if (/^completion_criteria require the Goal's selected Agent\.?$/i.test(text)) return t('loopx.goal.error.agentRequired');
+  return raw;
+}
+
 /** The daemon refused or the core was unreachable. `code` names the case the card handles itself. */
 export class LoopxError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string, readonly candidates?: { title: string }[]) { super(message); }
@@ -53,7 +92,7 @@ async function call<T>(token: string | undefined, path: string, body?: unknown, 
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const json = await res.json().catch(() => ({})) as { error?: string; code?: string; candidates?: { title: string }[] };
-  if (!res.ok) throw new LoopxError(json.error ?? `HTTP ${res.status}`, res.status, json.code, json.candidates);
+  if (!res.ok) throw new LoopxError(formatLoopxErrorMessage(json.error ?? `HTTP ${res.status}`, json.code), res.status, json.code, json.candidates);
   return json as T;
 }
 

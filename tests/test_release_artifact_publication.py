@@ -208,14 +208,45 @@ def test_split_artifacts_allow_same_release_pins_with_extras_and_markers(split_a
     assert result.returncode == 0, result.stderr
 
 
+def test_split_manifest_validates_every_platform_wheel(split_artifacts):
+    packages, checksums, command = split_artifacts
+    core = f"loopx_core-{SPLIT_VERSION}"
+    (packages / f"{core}-py3-none-any.whl").unlink()
+    platforms = ("macosx_11_0_arm64", "manylinux_2_17_x86_64.manylinux2014_x86_64", "win_amd64")
+    variants = [packages / f"{core}-py3-none-{platform}.whl" for platform in platforms]
+    for wheel in variants:
+        _write_split_artifact(wheel, "loopx-core")
+
+    normalized = command("normalize-sdist", "--source-date-epoch", 1_700_000_000)
+    assert normalized.returncode == 0, normalized.stderr
+    written = command("write-checksums", "--output", checksums)
+    assert written.returncode == 0, written.stderr
+    assert checksums.read_text(encoding="ascii").splitlines() == [
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in sorted(packages.iterdir())
+    ]
+    verified = command("verify-checksums", "--checksum-file", checksums)
+    assert verified.returncode == 0, verified.stderr
+
+    with ZipFile(variants[-1], "a") as archive:
+        archive.writestr("loopx/platform_payload.txt", b"changed")
+    changed = command("verify-checksums", "--checksum-file", checksums)
+    assert changed.returncode == 2 and "does not match release distributions" in changed.stderr
+
+    _write_split_artifact(variants[-1], "loopx-core", version="1.2.2")
+    invalid = command("write-checksums", "--output", checksums)
+    assert invalid.returncode == 2 and variants[-1].name in invalid.stderr
+    assert "metadata identity does not match loopx-core" in invalid.stderr
+
+
 @pytest.mark.parametrize(
     ("case", "diagnostic"),
     [
-        ("missing", "expected exactly one wheel and one sdist for loopx-workspace"),
-        ("missing_companion", "expected exactly one wheel and one sdist for loopx-capability-research"),
-        ("mixed", "expected exactly one wheel and one sdist for loopx-core"),
+        ("missing", "expected at least one wheel and one sdist for loopx-workspace"),
+        ("missing_companion", "expected at least one wheel and one sdist for loopx-capability-research"),
+        ("mixed", "expected at least one wheel and one sdist for loopx-core"),
         ("extra", "unexpected files"),
-        ("duplicate", "expected exactly one wheel and one sdist for loopx-core"),
+        ("duplicate", "overlapping wheel tags"),
+        ("duplicate_meta", "expected exactly one wheel and one sdist for loopx"),
     ],
 )
 def test_split_artifacts_require_the_exact_inventory(split_artifacts, case, diagnostic):
@@ -229,8 +260,10 @@ def test_split_artifacts_require_the_exact_inventory(split_artifacts, case, diag
         (packages / "loopx_core-1.2.3rc1.tar.gz").rename(packages / "loopx_core-1.2.2.tar.gz")
     elif case == "extra":
         (packages / "unlisted-1.2.3rc1.tar.gz").write_bytes(b"unexpected")
+    elif case == "duplicate":
+        _write_split_artifact(packages / "loopx_core-1.2.3rc1-1-py2.py3-none-any.whl", "loopx-core")
     else:
-        (packages / "loopx_core-1.2.3rc1-1-py3-none-any.whl").write_bytes(b"duplicate")
+        _write_split_artifact(packages / "loopx-1.2.3rc1-py3-none-win_amd64.whl", "loopx", pins=SPLIT_PINS)
     result = command("write-checksums", "--output", checksums)
     assert result.returncode == 2 and diagnostic in result.stderr
     assert not checksums.exists()

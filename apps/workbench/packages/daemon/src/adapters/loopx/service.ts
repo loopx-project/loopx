@@ -10,7 +10,7 @@ import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import type { LoopxLookup, SessionLoopx } from '../../session-enrich.js';
@@ -125,7 +125,7 @@ export class LoopxService implements LoopxHooks {
    * the confirmation request says. Held in memory: after a restart the person previews again.
    */
   private readonly launching = new Map<string, Promise<unknown>>();
-  private readonly previews = new Map<string, { agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean }>();
+  private readonly previews = new Map<string, { agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean; fullObjective?: string }>();
   private readonly runningControllerLaunches = new Set<string>();
 
   constructor(private readonly deps: LoopxDeps) {
@@ -316,21 +316,26 @@ export class LoopxService implements LoopxHooks {
   async preview(input: any, acceptLanguage?: unknown) {
     const { goalAgentId, permission } = this.pick(input.agent, input.permission);
     const ws = await this.workspace(input.cwd);
-    const objective = asText(input.objective, 'objective');
+    const objective = asText(input.objective, 'objective', 32000);
+    if (!boundedVisibleText(objective, 1)) throw new HttpError(400, 'objective must be bounded visible text');
     const completion = typeof input.completion === 'string' ? input.completion.trim() : '';
     const boundary = typeof input.boundary === 'string' ? input.boundary.trim() : '';
     const operationId = randomUUID();
+    const title = (typeof input.title === 'string' ? boundedVisibleText(input.title, 200) : '') || boundedVisibleText(objective, 80);
     const draft: GoalDraft = {
       goalId: `goal-${operationId}`,
-      title: (typeof input.title === 'string' && input.title.trim() ? input.title.trim() : Array.from(objective).slice(0, 80).join('')),
+      title,
       objective, completion, boundary, goalAgentId, workspaceRef: ws.ref,
       ...(ws.granted ? {} : { workspacePath: ws.path }),
       permission: corePermission(permission), operationId, locale: goalLocale(acceptLanguage),
     };
     try {
       const { proposal } = await previewGoalCreate(draft, this.core);
-      this.previews.set(proposal.proposal_id, { agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted });
-      return { proposalId: proposal.proposal_id as string, goalId: draft.goalId, title: draft.title, workspace: ws.path, agent: input.agent, goalAgent: goalAgentId, permission, objective, completion, boundary, status: proposal.status };
+      const resolvedTitle = typeof proposal.normalized_parameters?.title === 'string' && proposal.normalized_parameters.title.trim()
+        ? proposal.normalized_parameters.title.trim()
+        : draft.title;
+      this.previews.set(proposal.proposal_id, { agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted, fullObjective: objective });
+      return { proposalId: proposal.proposal_id as string, goalId: draft.goalId, title: resolvedTitle, workspace: ws.path, agent: input.agent, goalAgent: goalAgentId, permission, objective, completion, boundary, status: proposal.status };
     } catch (err) { return this.fail(err); }
   }
 
@@ -384,7 +389,13 @@ export class LoopxService implements LoopxHooks {
         ...(typeof input.model === 'string' && input.model ? { model: input.model } : {}),
         ...(typeof input.effort === 'string' && input.effort ? { effort: input.effort } : {}),
       });
-      const text = typeof input.text === 'string' && input.text.trim() ? input.text.trim() : `开始推进 Goal「${params.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`;
+      const defaultPrompt = `开始推进 Goal「${params.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`;
+      const fullObjective = asked.fullObjective?.trim();
+      const text = typeof input.text === 'string' && input.text.trim()
+        ? input.text.trim()
+        : fullObjective && fullObjective !== String(params.title ?? '').trim()
+          ? `${defaultPrompt}\n\n${fullObjective}`
+          : defaultPrompt;
       this.bindings.set(thread.id, {
         goalId, goalAgentId: asked.goalAgentId, managedAgentId: typeof ids.managed_agent_id === 'string' ? ids.managed_agent_id : null,
         goalInstanceId: typeof ids.goal_instance_id === 'string' ? ids.goal_instance_id : null,
@@ -845,8 +856,9 @@ export class LoopxService implements LoopxHooks {
         });
       }
     }
-    const objective = asText(input.objective, 'objective');
-    const title = (input.title ?? '').trim() || Array.from(objective).slice(0, 80).join('');
+    const objective = asText(input.objective, 'objective', 32000);
+    if (!boundedVisibleText(objective, 1)) throw new HttpError(400, 'objective must be bounded visible text');
+    const title = boundedVisibleText(input.title ?? '', 200) || boundedVisibleText(objective, 80);
     const completion = (input.completion ?? '').trim();
     const boundary = (input.boundary ?? '').trim();
     const operationId = randomUUID();

@@ -535,6 +535,58 @@
   font-weight: 600;
   color: var(--text);
 }
+.steward-card.is-question .steward-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.steward-card-original {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.steward-card-original-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  padding: 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.steward-card-original-toggle::-webkit-details-marker {
+  display: none;
+}
+.steward-card-original-toggle:hover {
+  color: var(--text);
+}
+.steward-card-original-toggle:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.steward-card-original-text {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow-y: auto;
+}
 .steward-card-body,
 .steward-card-meta {
   margin: 0;
@@ -588,31 +640,112 @@
 }
 .steward-card-inline-reply {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  flex: 1 1 200px;
+  flex: 1 1 100%;
+  min-width: 0;
 }
 .steward-card-inline-reply input {
-  flex: 1;
-  min-width: 120px;
-  padding: 4px 8px;
+  flex: 1 1 150px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 10px;
   border: 1px solid var(--border);
-  border-radius: 7px;
-  background: transparent;
+  border-radius: 6px;
+  background: var(--surface);
   color: var(--text);
-  font-size: 12px;
+  font: inherit;
+  font-size: 13px;
+}
+.steward-card-inline-reply input:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 1px;
 }
 .steward-card-btn:hover:not(:disabled) { background: var(--loop-pill-hover); }
 .steward-card-btn.is-primary:hover:not(:disabled) { background: var(--loop-pill-mist-on-bg); }
+.steward-tray-section-note {
+  margin: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
 .steward-tray-with-action {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding-right: 12px;
 }
-.steward-tray-supervision { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 0 10px 14px; }
+.steward-tray-with-action .steward-tray-title {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.38;
+}
+.steward-tray-supervision-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.steward-tray-supervision-toggle:hover,
+.steward-tray-supervision-toggle.is-open {
+  background: var(--hover);
+  color: var(--text);
+}
+.steward-tray-supervision-toggle.is-abnormal {
+  border-color: color-mix(in srgb, var(--warn) 34%, var(--border));
+  color: var(--warn);
+}
+.steward-tray-supervision-toggle:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-tray-supervision-hint {
+  font-size: 12px;
+  opacity: 0.92;
+}
+.steward-tray-supervision-chevron {
+  display: inline-flex;
+  align-items: center;
+  transition: transform 0.14s ease;
+}
+.steward-tray-supervision-toggle.is-open .steward-tray-supervision-chevron {
+  transform: rotate(90deg);
+}
+.steward-tray-supervision {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px 14px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
 .steward-tray-supervision .steward-tray-sub { flex: 1 1 180px; white-space: normal; overflow-wrap: anywhere; }
 .steward-tray-supervision .steward-card-err { flex-basis: 100%; }
+.steward-tray-expand-more {
+  border-top: 1px solid var(--border);
+  font-weight: 500;
+  color: var(--text);
+}
 .steward-tray-review-note,
 .steward-tray-row-err {
   flex-basis: 100%;
@@ -670,6 +803,12 @@
 }
 @media (max-width: 640px) {
   .steward-card-btn, .steward-tray-stop { min-height: 36px; }
+  .steward-tray-supervision-toggle { min-height: 32px; }
+  .steward-tray-with-action { padding: 8px 12px; gap: 6px; }
+  .steward-tray-with-action > .steward-tray-row { padding: 2px 0; min-height: 0; }
+  .steward-tray-actions { padding-left: 0; }
+  .steward-tray-supervision { margin: 2px 0 2px; }
+  .steward-tray-review-note, .steward-tray-row-err { padding: 2px 0 0; }
   .steward-mention-head { flex-wrap: wrap; }
   .steward-mention-filter { flex-basis: calc(100% - 48px); order: 2; }
 }
@@ -767,6 +906,8 @@
   padding: 10px 12px;
   margin-bottom: 0;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
   border-bottom: 1px solid var(--border);
 }
 .steward-tier-filters.is-compact .steward-tier-filter {
@@ -797,14 +938,14 @@
   font-weight: 600;
 }
 .steward-tier-filter-count {
-  font-size: 11px;
+  font-size: 12px;
   opacity: 0.78;
 }
 .steward-tier-badge {
   flex: none;
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
 }
 .steward-tier-badge.is-goal {
@@ -1572,26 +1713,87 @@
   flex: none;
   transition: background-color 0.12s ease, color 0.12s ease;
 }
-.main-dock-capsule:hover { background: var(--loop-pill-hover); }
+@media (hover: hover) {
+  .main-dock-capsule:hover { background: var(--loop-pill-hover); }
+}
 .main-dock-capsule:focus-visible {
   outline: 2px solid var(--loop-kbd-focus);
   outline-offset: 2px;
 }
-/* Plan A Mist Blue: attention uses light mist blue; selected uses deeper mist blue; both stay borderless */
+/* Plan A Mist Blue (Loop conversation dock): attention uses light mist blue; selected uses deeper mist blue; both stay borderless */
 .main-dock-capsule.has-attention:not(.active) {
   border: 0;
   background: var(--loop-pill-mist-bg);
   color: var(--loop-pill-mist-fg);
   font-weight: 500;
 }
-.main-dock-capsule.has-attention:not(.active):hover {
-  background: var(--loop-pill-mist-on-bg);
+@media (hover: hover) {
+  .main-dock-capsule.has-attention:not(.active):hover {
+    background: var(--loop-pill-mist-on-bg);
+  }
 }
 .main-dock-capsule.active {
   border: 0;
   background: var(--loop-pill-mist-on-bg);
   color: var(--loop-pill-mist-on-fg);
   font-weight: 600;
+}
+/* Steward status dock capsules: decouple passive attention (restrained hairline + warm dot)
+   from expanded active selection (high-contrast monochrome ink per docs/development/design.md). */
+.steward-asks .steward-ask-orb.main-dock-capsule {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.has-attention:not(.active) {
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--border));
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.has-attention:not(.active) .main-dock-cap-dot.is-att {
+  background: var(--warn);
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active,
+.steward-asks .steward-ask-orb.main-dock-capsule.has-attention.active,
+.steward-asks .steward-ask-orb.main-dock-capsule[aria-expanded='true'] {
+  border: 1px solid var(--text);
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active .main-dock-cap-dot.is-idle {
+  background: color-mix(in srgb, var(--bg) 68%, transparent);
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active .main-dock-cap-dot.is-att {
+  background: var(--bg);
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active .main-dock-cap-arc {
+  color: var(--bg);
+}
+.steward-asks .steward-ask-orb.main-dock-capsule.active .main-dock-count {
+  color: var(--bg);
+  opacity: 0.92;
+  font-weight: 600;
+}
+@media (hover: hover) {
+  .steward-asks .steward-ask-orb.main-dock-capsule:not(.active):hover {
+    background: var(--loop-pill-hover);
+    border-color: var(--border-strong, var(--border));
+    color: var(--text);
+  }
+  .steward-asks .steward-ask-orb.main-dock-capsule.has-attention:not(.active):hover {
+    background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+    border-color: color-mix(in srgb, var(--warn) 58%, var(--border));
+    color: var(--text);
+  }
+  .steward-asks .steward-ask-orb.main-dock-capsule.active:hover,
+  .steward-asks .steward-ask-orb.main-dock-capsule.has-attention.active:hover {
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--bg);
+  }
 }
 .main-dock-cap-dot {
   width: 6px;
@@ -2096,11 +2298,1371 @@
   .main-dock-tray-body { max-height: 48vh; }
 }
 
-.steward-work-steps { min-width: 0; margin: 8px 0; }
-.steward-work-steps > button { min-height: 44px; }
-.steward-work-steps-note { color: var(--muted); font-size: 12px; }
-.steward-work-steps ol { margin: 0; padding-left: 22px; }
-.steward-work-steps li { margin: 10px 0; min-width: 0; }
-.steward-work-step-head { display: flex; flex-wrap: wrap; gap: 6px 12px; overflow-wrap: anywhere; }
-.steward-work-step-head small { color: var(--muted); }
-.steward-work-steps pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 240px; overflow-y: auto; }
+/* ==========================================================================
+   Slice 5: ThreadView-aligned borderless Steward execution row & hairline
+   compact tool timeline (zero card shell, zero status waterfall, >= 12px).
+   ========================================================================== */
+.steward-work-steps {
+  min-width: 0;
+  max-width: 100%;
+  margin: 2px 0;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.steward-work-steps-bar,
+.steward-work-steps-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.steward-work-steps-trigger {
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+@media (hover: hover) {
+  .steward-work-steps-trigger:hover {
+    color: var(--text);
+  }
+}
+
+.steward-work-steps-trigger.is-open {
+  color: var(--text);
+}
+
+.steward-work-steps-trigger:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+
+.steward-work-steps-count {
+  flex: none;
+  color: inherit;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.steward-work-steps-failures {
+  flex: none;
+  color: var(--danger);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Subtle breathing dot while live; never renders a heavy card or spinning ring */
+.steward-work-breath-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+  animation: steward-work-breathe 1.8s ease-in-out infinite;
+}
+
+@keyframes steward-work-breathe {
+  0%, 100% { opacity: 0.92; transform: scale(1); }
+  50% { opacity: 0.34; transform: scale(0.84); }
+}
+
+/* ThreadView hairline expanded tool body: borderless rows beside a light vertical rule */
+.steward-work-steps .steward-work-steps-panel {
+  margin: 2px 0 4px 4px;
+  padding: 2px 0 2px 12px;
+  border: 0;
+  border-left: 1.5px solid var(--border-strong);
+  border-radius: 0;
+  background: transparent;
+  max-height: min(38dvh, 280px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.steward-work-steps-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.steward-work-step-item {
+  min-width: 0;
+}
+
+.steward-work-steps .steward-work-step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 6px 2px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+}
+
+.steward-work-steps .steward-work-step-row.is-expandable {
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.steward-work-steps .steward-work-step-row.is-expandable:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.steward-work-steps .steward-work-step-row.is-expandable:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: -2px;
+}
+
+.steward-step-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--faint);
+}
+
+.steward-work-step-row.is-expandable:hover .steward-step-ico {
+  color: var(--muted);
+}
+
+.steward-step-ico.is-running {
+  color: var(--text);
+}
+
+.steward-step-ico.is-failed {
+  color: var(--danger);
+}
+
+.steward-step-ico.is-unknown {
+  color: var(--muted);
+}
+
+.steward-work-step-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 450;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.steward-work-step-mult {
+  flex: none;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.steward-work-step-badge {
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.steward-work-step-badge.is-failed {
+  color: var(--danger);
+}
+
+.steward-work-step-badge.is-unknown,
+.steward-work-step-badge.is-running {
+  color: var(--muted);
+}
+
+/* On-demand expanded command/detail preview matching ThreadView .step-detail */
+.steward-work-steps .steward-work-step-detail {
+  min-width: 0;
+  margin: 3px 0 8px 23px;
+}
+
+.steward-work-step-target {
+  margin: 0;
+  padding: 7px 10px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.steward-work-steps .steward-work-step-detail pre.steward-work-step-code {
+  margin: 0;
+  padding: 8px 10px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 160px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+}
+
+.steward-work-step-code code {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  padding: 0;
+}
+
+.steward-work-step-sublist {
+  margin: 0;
+  padding: 6px 10px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.steward-work-step-subitem {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.steward-work-step-subhead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.steward-work-step-sublabel {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.steward-work-step-subidx {
+  flex: none;
+  color: var(--faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.steward-work-step-detail.is-group .steward-work-step-code {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+/* Keep composer/sent note numbering strictly >= 12px inside Steward views */
+.steward-chat .note-num {
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .steward-work-steps-bar,
+  .steward-work-steps-trigger {
+    min-height: 34px;
+  }
+  .steward-work-steps .steward-work-step-row {
+    min-height: 32px;
+    padding: 3px 6px 3px 2px;
+  }
+  .steward-work-steps .steward-work-step-detail {
+    margin-left: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .steward-work-breath-dot { animation: none; opacity: 0.72; }
+  .steward-work-steps-trigger,
+  .steward-work-step-row.is-expandable { transition: none; }
+}
+
+/* ==========================================================================
+   Slice 3: Quiet Steward composer strip, DecisionPager, unified 4-lane
+   StewardBoard (desktop right dock & mobile full-screen sheet) & topbar entry.
+   All UI text strictly >= 12px per docs/development/design.md.
+   ========================================================================== */
+
+/* Topbar Steward Board entry button (desktop & mobile) */
+.steward-board-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.steward-board-entry:hover {
+  background: var(--hover);
+  border-color: var(--border-strong, var(--border));
+}
+.steward-board-entry.active,
+.steward-board-entry[aria-expanded='true'] {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+}
+.steward-board-entry:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-board-entry-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--faint);
+}
+.steward-board-entry-dot.is-attention { background: var(--warn); }
+.steward-board-entry-dot.is-live { background: var(--loopx-blue); }
+.steward-board-entry-dot.is-neutral { background: var(--muted); }
+.steward-board-entry-dot.is-muted { background: var(--faint); }
+.steward-board-entry.active .steward-board-entry-dot,
+.steward-board-entry[aria-expanded='true'] .steward-board-entry-dot {
+  background: var(--bg);
+}
+.steward-board-entry-count {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.steward-board-entry.is-attention .steward-board-entry-count {
+  color: var(--warn);
+}
+.steward-board-entry.is-live .steward-board-entry-count {
+  color: var(--loopx-blue);
+}
+.steward-board-entry.active .steward-board-entry-count,
+.steward-board-entry[aria-expanded='true'] .steward-board-entry-count {
+  color: var(--bg);
+}
+@media (max-width: 899.98px) {
+  .steward-board-entry {
+    min-height: 34px;
+    padding: 0 11px;
+  }
+}
+
+/* Quiet status entry strip above the Steward composer (max 2 pills, 0px when empty) */
+.steward-quiet-bar {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px 8px;
+  pointer-events: none;
+}
+.steward-quiet-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--loop-pill-bg);
+  color: var(--loop-pill-fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.steward-quiet-pill.is-attention {
+  background: var(--loop-pill-mist-bg);
+  color: var(--loop-pill-mist-fg);
+  border-color: color-mix(in srgb, var(--loop-pill-mist-dot) 18%, transparent);
+}
+.steward-quiet-pill.is-live {
+  background: var(--positive-bg);
+  color: var(--positive);
+  border-color: color-mix(in srgb, var(--positive) 20%, transparent);
+}
+.steward-quiet-pill:hover {
+  background: var(--loop-pill-hover);
+}
+.steward-quiet-pill.is-attention:hover {
+  background: var(--loop-pill-mist-on-bg);
+  color: var(--loop-pill-mist-on-fg);
+}
+.steward-quiet-pill.is-live:hover {
+  background: color-mix(in srgb, var(--positive) 18%, var(--bg));
+}
+.steward-quiet-pill:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-quiet-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--faint);
+}
+.steward-quiet-dot.is-attention { background: var(--loop-pill-mist-dot); }
+.steward-quiet-dot.is-live { background: var(--positive); }
+.steward-quiet-dot.is-neutral { background: var(--muted); }
+.steward-quiet-pill-count {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: currentColor;
+  opacity: 0.9;
+}
+.steward-quiet-pill.is-attention .steward-quiet-pill-count {
+  color: currentColor;
+}
+.steward-quiet-pill.is-live .main-dock-cap-arc {
+  color: var(--positive);
+}
+@media (max-width: 640px) {
+  .steward-quiet-pill {
+    min-height: 34px;
+    padding: 0 11px;
+  }
+}
+
+/* Compact Persona DecisionPager for in-stream Steward cards */
+.steward-decision-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 2px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.steward-decision-pager-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.steward-decision-pager-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.steward-decision-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.steward-decision-pager-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+.steward-decision-pager-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.steward-decision-pager-btn:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-decision-pager-fraction {
+  min-width: 34px;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+/* Unified 4-lane StewardBoard (Desktop Right Dock + Mobile Full-Screen Sheet) */
+.steward-board {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
+}
+.steward-board.is-dock {
+  position: relative;
+  flex: 0 0 auto;
+  width: min(444px, 44%);
+  min-width: 340px;
+  max-width: 448px;
+  margin: 8px 10px 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+}
+.steward-board.is-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  width: 100%;
+  height: 100%;
+  padding-top: var(--safe-top, env(safe-area-inset-top, 0px));
+  padding-bottom: var(--safe-bottom, env(safe-area-inset-bottom, 0px));
+  background: var(--bg);
+}
+@media (min-width: 1240px) {
+  .shell:has(> .wb-right-rail:not(.is-collapsed)) > .steward-board.is-dock {
+    margin-right: 56px;
+  }
+  .shell:has(> .wb-right-rail.is-collapsed) > .steward-board.is-dock {
+    margin-right: 26px;
+  }
+}
+
+.steward-board-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 6px 10px 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.steward-board.is-sheet .steward-board-head {
+  min-height: 50px;
+  padding: 6px 12px;
+  background: var(--bg);
+}
+.steward-board-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 0 8px 0 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.steward-board-back:hover { background: var(--hover); }
+.steward-board-back:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-board-title {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.steward-board-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.steward-board-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--muted);
+}
+.steward-board-icon-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.steward-board-nav {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.steward-board.is-sheet .steward-board-nav {
+  background: var(--bg);
+}
+.steward-board-nav::-webkit-scrollbar { display: none; }
+.steward-board-nav-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.steward-board-nav-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.steward-board-nav-btn.is-active {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+}
+.steward-board-nav-btn:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-board-nav-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+.steward-board-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.steward-board-empty {
+  margin: 0;
+  padding: 36px 18px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+.steward-board-lanes {
+  display: flex;
+  flex-direction: column;
+}
+.steward-board-lane {
+  border-bottom: 1px solid var(--border);
+}
+.steward-board-lane:last-child {
+  border-bottom: 0;
+}
+.steward-board-lane-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 12px 14px 8px;
+}
+.steward-board-lane-dot,
+.steward-board-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--faint);
+}
+.steward-board-lane-dot.is-attention,
+.steward-board-dot.is-attention { background: var(--warn); }
+.steward-board-lane-dot.is-live,
+.steward-board-dot.is-live { background: var(--loopx-blue); }
+.steward-board-lane-dot.is-review,
+.steward-board-dot.is-review { background: var(--loop-pill-amber); }
+.steward-board-dot.is-muted { background: var(--faint); }
+
+.steward-board-lane-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.steward-board-lane-count {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.steward-board-section-note {
+  margin: 0;
+  padding: 6px 14px 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.steward-board-lane-list {
+  display: flex;
+  flex-direction: column;
+}
+.steward-board-card-wrap {
+  padding: 6px 12px 10px;
+  border-top: 1px solid var(--border);
+}
+.steward-board-card-wrap:first-child {
+  border-top: 0;
+}
+
+/* Persona compact 2-line rows: hairline separators, zero nested raised cards */
+.steward-board-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px 9px 14px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+.steward-board-row:first-child {
+  border-top: 0;
+}
+.steward-board-row.is-stackable {
+  flex-wrap: wrap;
+}
+.steward-board-row-main {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.steward-board-row-main.is-static {
+  cursor: default;
+}
+.steward-board-row-main:not(.is-static):hover .steward-board-row-title {
+  color: var(--loopx-blue);
+}
+.steward-board-row-main:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.steward-board-row-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.steward-board-row-top > .steward-board-dot {
+  margin-top: 6px;
+}
+.steward-board-row-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.steward-board-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 15px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.steward-board-row-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.steward-board-meta-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.steward-board-row-action {
+  flex: none;
+  min-height: 30px;
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.steward-board-row-action:hover:not(:disabled) {
+  background: var(--hover);
+}
+.steward-board-row-action.is-primary {
+  background: var(--loop-pill-mist-bg);
+  border-color: transparent;
+  color: var(--loop-pill-mist-fg);
+  font-weight: 600;
+}
+.steward-board-row-action.is-primary:hover:not(:disabled) {
+  background: var(--loop-pill-mist-on-bg);
+}
+.steward-board-row-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.steward-board-row-action:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-board-row-err {
+  flex-basis: 100%;
+  margin: 0;
+  padding-left: 15px;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.steward-board-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 14px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.steward-board-more:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Stale review backlog disclosure & batch action bar */
+.steward-board-backlog {
+  border-top: 1px solid var(--border);
+}
+.steward-board-disclosure-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 42px;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+.steward-board-disclosure-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.steward-board-disclosure-btn:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: -2px;
+}
+.steward-board-disclosure-chevron {
+  display: inline-flex;
+  align-items: center;
+  transition: transform 0.14s ease;
+}
+.steward-board-disclosure-btn.is-open .steward-board-disclosure-chevron {
+  transform: rotate(90deg);
+}
+.steward-board-backlog-body {
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+}
+.steward-board-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.steward-board-batch-btn {
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.steward-board-batch-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+.steward-board-batch-btn.is-primary {
+  background: var(--loop-pill-mist-bg);
+  border-color: transparent;
+  color: var(--loop-pill-mist-fg);
+  font-weight: 600;
+}
+.steward-board-batch-btn.is-primary:hover:not(:disabled) {
+  background: var(--loop-pill-mist-on-bg);
+}
+.steward-board-batch-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.steward-board-batch-notice {
+  margin: 0;
+  padding: 8px 14px;
+  font-size: 12.5px;
+  color: var(--positive, #2e8b57);
+  border-bottom: 1px solid var(--border);
+}
+.steward-board-batch-err {
+  margin: 0;
+  padding: 8px 14px;
+  font-size: 12.5px;
+  color: var(--danger);
+  border-bottom: 1px solid var(--border);
+}
+
+/* Ledger & Monitors inside StewardBoard: enforce >= 12px and unconstrained height */
+.steward-board-ledger-pane,
+.steward-board-ledger-inline {
+  padding: 8px 10px 14px;
+}
+.steward-board .steward-overview {
+  max-height: none;
+}
+.steward-board .overview-summary,
+.steward-board .overview-state,
+.steward-board .overview-dir,
+.steward-board .overview-tag,
+.steward-board .overview-gone,
+.steward-board .overview-foot,
+.steward-board .overview-trace,
+.steward-board .overview-missing-line,
+.steward-board .overview-add,
+.steward-board .overview-del {
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .steward-board-row-action,
+  .steward-board-batch-btn {
+    min-height: 36px;
+  }
+  .steward-card.is-escalation .steward-card-btn {
+    min-height: 38px;
+  }
+}
+
+/* Slice 4B: One-time cross-directory / privilege escalation approval card */
+.steward-card.is-escalation {
+  border-color: color-mix(in srgb, var(--warn) 36%, var(--border));
+  gap: 10px;
+}
+.steward-card.is-escalation.is-conflict {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+}
+.steward-card.is-escalation .steward-card-title {
+  font-size: 15px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.steward-escalation-expiry.is-expired {
+  color: var(--danger);
+  font-weight: 600;
+}
+.steward-escalation-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 12px;
+  line-height: 1.45;
+  min-width: 0;
+}
+.steward-escalation-fact {
+  display: contents;
+}
+.steward-escalation-fact dt {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.steward-escalation-fact dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text);
+  font-size: 12px;
+}
+.steward-escalation-path-dd {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.steward-escalation-path-short {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.steward-escalation-path-short.is-muted {
+  color: var(--muted);
+}
+.steward-escalation-path-toggle {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.steward-escalation-path-toggle:hover {
+  color: var(--text);
+}
+.steward-escalation-path-toggle:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.steward-escalation-perm-val {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.steward-escalation-full-path {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 12px;
+  line-height: 1.45;
+  min-width: 0;
+}
+.steward-escalation-full-path-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.steward-escalation-full-path-key {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.steward-escalation-full-path code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.steward-escalation-impact {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+  min-width: 0;
+}
+.steward-escalation-impact-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+}
+.steward-escalation-impact-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.steward-escalation-impact-label {
+  font-weight: 600;
+}
+.steward-escalation-caret {
+  display: inline-block;
+  width: 12px;
+  font-size: 12px;
+}
+.steward-escalation-objective-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.steward-escalation-objective-body .steward-card-original-text {
+  margin-top: 0;
+}
+.steward-escalation-executor-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+.steward-escalation-error-row {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.steward-escalation-error-row .steward-card-err {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.steward-card.is-escalation .steward-card-btn {
+  border-radius: 6px;
+  min-height: 34px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.steward-card.is-escalation .steward-card-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+.steward-card-btn.is-primary.is-ink,
+.steward-card.is-escalation .steward-card-btn.is-primary.is-ink {
+  border-radius: 6px;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+  font-size: 13px;
+}
+.steward-card-btn.is-primary.is-ink:hover:not(:disabled),
+.steward-card.is-escalation .steward-card-btn.is-primary.is-ink:hover:not(:disabled) {
+  background: var(--accent);
+  opacity: 0.88;
+}
+.steward-escalation-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 13px;
+}
+.steward-escalation-receipt.is-approved {
+  border-color: color-mix(in srgb, var(--positive) 35%, var(--border));
+  background: color-mix(in srgb, var(--positive) 9%, var(--surface));
+}
+.steward-escalation-receipt.is-rejected {
+  color: var(--muted);
+}
+.steward-escalation-receipt-status {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--positive);
+}
+.steward-escalation-receipt.is-rejected .steward-escalation-receipt-status {
+  color: var(--muted);
+}
+.steward-escalation-retained-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--positive) 35%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--positive) 8%, var(--surface));
+  min-width: 0;
+}
+.steward-escalation-retained-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.steward-escalation-retained-title {
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.steward-escalation-retained-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.steward-escalation-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.steward-escalation-dismiss-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.steward-escalation-dismiss-btn:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.steward-board-retained-receipts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 12px 4px;
+}
+.steward-chat-retained-receipts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.wb-sup-detail-body > .steward-card.is-escalation {
+  border: 0;
+  border-radius: 0;
+  padding: 4px 0 0;
+  background: transparent;
+}
+@media (prefers-reduced-motion: reduce) {
+  .steward-board-disclosure-chevron { transition: none; }
+}

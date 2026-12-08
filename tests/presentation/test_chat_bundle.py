@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,12 +29,19 @@ def source(tmp_path, monkeypatch):
     (tmp_path / "apps/presentation/dashboard/package.json").write_text("{}")
     monkeypatch.setattr(builder, "ROOT", tmp_path)
     monkeypatch.setattr(builder, "OUTPUT", tmp_path / "loopx/web/chat")
-    monkeypatch.setattr(builder.shutil, "which", lambda _: "npm")
+    resolve_executable = builder.shutil.which
+    monkeypatch.setattr(
+        builder.shutil, "which",
+        lambda name: "npm" if name in {"npm", "npm.cmd"} else resolve_executable(name),
+    )
     generation = {"name": "one", "fail": False}
+    run_process = subprocess.run
 
     def run(command, **kwargs):
         if command[0] == "git":
             return subprocess.CompletedProcess(command, 0, stdout="a" * 40 + "\n")
+        if command[0] != "npm":
+            return run_process(command, **kwargs)
         if command[1] == "ci":
             return subprocess.CompletedProcess(command, 0)
         output = Path(kwargs["env"]["LOOPX_CHAT_OUT_DIR"])
@@ -190,13 +199,57 @@ def test_explicit_installed_predecessor_overrides_local_history(source, tmp_path
     shutil.copytree(builder.OUTPUT, installed)
     source["name"] = "two"
     builder.build(None)
+    uninstalled = tmp_path / "uninstalled"
+    shutil.copytree(builder.OUTPUT, uninstalled)
     source["name"] = "three"
-    builder.build(None)
+    builder.build(uninstalled)
     builder.ensure(installed)
     assert {p.name for p in (builder.OUTPUT / "assets").iterdir()} == {
         "one.js",
         "three.js",
     }
+
+
+@pytest.mark.parametrize("retain_previous", [False, True], ids=["same-generation", "retained-generation"])
+def test_ensure_reuses_delivery_when_predecessor_is_already_represented(
+    source, tmp_path, retain_previous
+):
+    builder.build(None)
+    installed = tmp_path / "installed"
+    shutil.copytree(builder.OUTPUT, installed)
+    if retain_previous:
+        source["name"] = "two"
+        builder.build(installed)
+
+    retention = builder.OUTPUT / "asset-retention.json"
+    os.utime(retention, (946684800, 946684800))
+    original_mtime = retention.stat().st_mtime_ns
+    original = validate_bundle(builder.OUTPUT, source_root=tmp_path)
+    builder.ensure(installed)
+    assert validate_bundle(builder.OUTPUT, source_root=tmp_path) == original
+    assert retention.stat().st_mtime_ns == original_mtime
+
+    (installed / "assets/one.js").write_text("corrupt")
+    with pytest.raises(RuntimeError, match="bundle file changed"):
+        builder.ensure(installed)
+    assert validate_bundle(builder.OUTPUT, source_root=tmp_path) == original
+
+
+def test_ensure_rejects_conflicting_asset_in_a_valid_predecessor(source, tmp_path):
+    builder.build(None)
+    original = validate_bundle(builder.OUTPUT)
+    installed = tmp_path / "installed"
+    shutil.copytree(builder.OUTPUT, installed)
+    conflicting_content = b"previous version with the same asset name"
+    (installed / "assets/one.js").write_bytes(conflicting_content)
+    recorded = json.loads((installed / MANIFEST).read_text())
+    recorded["files"]["assets/one.js"] = hashlib.sha256(conflicting_content).hexdigest()
+    (installed / MANIFEST).write_text(json.dumps(recorded))
+    validate_bundle(installed)
+
+    with pytest.raises(RuntimeError, match="same asset name has different content"):
+        builder.ensure(installed)
+    assert validate_bundle(builder.OUTPUT) == original
 
 
 @pytest.mark.parametrize(

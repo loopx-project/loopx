@@ -35,7 +35,7 @@ const TAG_KEYS = ['delete', 'todo', 'why', 'example', 'keep'] as const;
  */
 function selectable(node: Node | null): boolean {
   const el = node instanceof Element ? node : node?.parentElement ?? null;
-  if (!el?.closest('.thread, .files-panel')) return false;
+  if (!el?.closest('.thread, .files-panel, .steward-messages')) return false;
   return !el.closest('textarea, input, [contenteditable="true"], .side-chat, .lightbox, .dialog-scrim');
 }
 

@@ -662,6 +662,17 @@ def _checked_prompt_context(
     return checked
 
 
+_CODEX_MATERIAL_RESULT_INSTRUCTIONS = (
+    "Return only the schema-constrained result. Use validated_completion when the selected Todo's full requirements are met; the adapter runs its declared completion validation and durably completes it before accountable writeback. Use validated_progress for partial work; progress alone never completes a Todo. Neither result proves Goal closure. For validated_progress, validated_completion, repair_required, or replan_required, fill every material field with public-safe evidence.",
+    "For those material results, preserve the actual delivery_batch_scale and delivery_outcome selected from the signed execution_profile's work and outcome requirements. Return work_evidence and validation_evidence as separate non-empty arrays of short public-safe strings; name the artifact or observed work in the first and the independent command or readback in the second. For legacy requests without execution_profile, use null when evidence is not supplied. For stop results, set both evidence fields to null.",
+    PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
+    "For those material results, set path_delta_mode=material_replan and result_kind=replan_required only when this Turn changes a prior assumption, route, scope, acceptance rule, or stops prior work; then provide a complete bounded agent vision packet with goal_path_delta_v0 in agent_vision_json and leave vision_unchanged_reason empty.",
+    "For routine continuation, retry, successor creation, or no-change replanning, explicitly set path_delta_mode=unchanged. Reuse the current checkpoint with vision_unchanged_reason and empty agent_vision_json, or record new progress/completion evidence in a fresh agent_vision_json packet with path_delta.outcome continue or no_change and empty vision_unchanged_reason.",
+    "On a Todo-less autonomous_replan Turn, material results MUST set result_kind=replan_required (which may use path_delta_mode=unchanged when continuing the same Goal path via a successor, or path_delta_mode=material_replan when changing direction). When autonomous_replan_obligation or replan_action_packet requires new_runnable_successor (or resolution_mode=todo_lifecycle_settlement), supply replan_successor_json as JSON {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"create_successor\",\"text\":\"...\",\"priority\":\"P1\",\"action_kind\":\"implement|validate|research|submit|repair\",\"target_key\":\"<kebab-key>\"} (with optional \"outcome_id\" to link an uncovered Goal outcome) when useful in-scope work remains, OR {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"settle_no_followup\"} paired with path_delta_mode=material_replan, agent_vision.state=\"no_followup\", and path_delta.outcome=\"stop\" only when all Goal acceptance requirements are satisfied or exhausted; otherwise leave replan_successor_json=\"\". Keep replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field (vision_summary, role_scope, success_bar, non_goals), include path_delta with schema_version=\"goal_path_delta_v0\" and outcome=\"replan\" (or omit agent_vision_json and set vision_unchanged_reason when vision is unchanged).",
+    "When replan_action_packet requires a semantic delta, return progress_observation_json as a JSON-encoded typed_progress_observation_v0 with result_class, the observed surface_id/hypothesis_id/probe_kind or blocker/coverage fields, and opaque evidence_ids. Report only independently checked evidence; a plan summary or a vision change alone cannot substitute for the required observation. Otherwise leave this field empty.",
+)
+
+
 def prepare_codex_cli_input(
     request: Mapping[str, Any], *, required_write_scope: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -674,6 +685,23 @@ def prepare_codex_cli_input(
     """
     checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
     return _render_prompt(request, checked=checked), _result_schema(request, checked=checked)
+
+
+def prepare_codex_controller_input(
+    request: Mapping[str, Any], *, required_write_scope: str | None = None,
+) -> tuple[str, dict[str, Any], str]:
+    """Prepare the first dispatch and the later material assessment from one source."""
+    checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
+    return (
+        _render_prompt(request, checked=checked, controller_dispatch=True),
+        _result_schema(request, checked=checked),
+        "\n".join((
+            *_CODEX_MATERIAL_RESULT_INSTRUCTIONS,
+            "Reuse the current checkpoint when the observed work leaves it valid. "
+            "If writing agent_vision_json, include outcome, prior_assumption, and observed_reality "
+            "in path_delta, with a non-empty retained, changed, or stopped list.",
+        )),
+    )
 
 
 def _prepare_codex_cli_schema(
@@ -692,7 +720,9 @@ def _prepare_codex_cli_prompt(
     return _render_prompt(request, checked=checked)
 
 
-def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | None) -> str:
+def _render_prompt(
+    request: Mapping[str, Any], *, checked: Mapping[str, Any] | None, controller_dispatch: bool = False,
+) -> str:
     from ..quota.turn_envelope import assert_turn_envelope_consumer_version
     from ..quota.turn_envelope import projected_host_model_input
 
@@ -741,20 +771,18 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         model_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     instructions = [
-        "Execute exactly one bounded LoopX Turn in the current workspace.",
+        ("Dispatch eligible work for this bounded LoopX Turn in the current workspace."
+         if controller_dispatch else "Execute exactly one bounded LoopX Turn in the current workspace."),
         ("Use task_context for the admitted work. Its interaction_contract.agent_channel carries work_context, required_reads and primary_action; the outer adapter retains the complete original source and Core effect instructions. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
         + "Read work_context and remaining required_reads before primary_action; do not repeat fulfilled reads; perform work only when its contract allows it. The selected Todo summary is not its full requirements, and completing that work does not prove Goal completion.",
         "Do not write LoopX state, spend quota, or apply scheduler changes; the adapter owns those effects.",
-        "Return only the schema-constrained result. Use validated_completion when the selected Todo's full requirements are met; the adapter runs its declared completion validation and durably completes it before accountable writeback. Use validated_progress for partial work; progress alone never completes a Todo. Neither result proves Goal closure. For validated_progress, validated_completion, repair_required, or replan_required, fill every material field with public-safe evidence.",
-        "For those material results, preserve the actual delivery_batch_scale and delivery_outcome selected from the signed execution_profile's work and outcome requirements. Return work_evidence and validation_evidence as separate non-empty arrays of short public-safe strings; name the artifact or observed work in the first and the independent command or readback in the second. For legacy requests without execution_profile, use null when evidence is not supplied. For stop results, set both evidence fields to null.",
-        PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
-        "For those material results, set path_delta_mode=material_replan and result_kind=replan_required only when this Turn changes a prior assumption, route, scope, acceptance rule, or stops prior work; then provide a complete bounded agent vision packet with goal_path_delta_v0 in agent_vision_json and leave vision_unchanged_reason empty.",
-        "For routine continuation, retry, successor creation, or no-change replanning, explicitly set path_delta_mode=unchanged. Reuse the current checkpoint with vision_unchanged_reason and empty agent_vision_json, or record new progress/completion evidence in a fresh agent_vision_json packet with path_delta.outcome continue or no_change and empty vision_unchanged_reason.",
-        "On a Todo-less autonomous_replan Turn, material results MUST set result_kind=replan_required (which may use path_delta_mode=unchanged when continuing the same Goal path via a successor, or path_delta_mode=material_replan when changing direction). When autonomous_replan_obligation or replan_action_packet requires new_runnable_successor (or resolution_mode=todo_lifecycle_settlement), supply replan_successor_json as JSON {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"create_successor\",\"text\":\"...\",\"priority\":\"P1\",\"action_kind\":\"implement|validate|research|submit|repair\",\"target_key\":\"<kebab-key>\"} (with optional \"outcome_id\" to link an uncovered Goal outcome) when useful in-scope work remains, OR {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"settle_no_followup\"} paired with path_delta_mode=material_replan, agent_vision.state=\"no_followup\", and path_delta.outcome=\"stop\" only when all Goal acceptance requirements are satisfied or exhausted; otherwise leave replan_successor_json=\"\". Keep replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field (vision_summary, role_scope, success_bar, non_goals), include path_delta with schema_version=\"goal_path_delta_v0\" and outcome=\"replan\" (or omit agent_vision_json and set vision_unchanged_reason when vision is unchanged).",
-        "When replan_action_packet requires a semantic delta, return progress_observation_json as a JSON-encoded typed_progress_observation_v0 with result_class, the observed surface_id/hypothesis_id/probe_kind or blocker/coverage fields, and opaque evidence_ids. Report only independently checked evidence; a plan summary or a vision change alone cannot substitute for the required observation. Otherwise leave this field empty.",
+    ]
+    if not controller_dispatch:
+        instructions.extend(_CODEX_MATERIAL_RESULT_INSTRUCTIONS)
+    instructions.extend([
         "For user_action_required, wait, or iteration_failed, leave material-only fields empty and explain the stop in summary. iteration_failed ends only this iteration and never requests a retry or successor.",
         'completed_phases must be exactly ["host_execute","typed_result"], and turn_key must match the request.',
-    ]
+    ])
     if complete:
         from ..todos.write_hint import worker_owner_blocker_instruction
         from .host_candidate import (
@@ -772,7 +800,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         work_segment = ordinary_work_segment_instruction(
             checked is not None and checked.get("ordinary_work_segment_guidance") is True
         )
-        if work_segment:
+        if work_segment and not controller_dispatch:
             instructions.insert(2, work_segment)
         detail_read = captured_context_read_instruction(detail) or (
             "Use detail_ref.full_decision only for original context missing after compaction. "
@@ -808,7 +836,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
             "only within its active_write_scope. It satisfies the write approval requirement "
             "for those scopes; other scopes, publish, and production actions retain their gates."
         )
-    if _has_subagent_topology(request):
+    if not controller_dispatch and _has_subagent_topology(request):
         instructions.extend([
             "When subagent_execution_topology is present, return one compact child_execution_receipts item for each observed child, including the actual context_mode. Never copy prompts, transcripts, tool output, credentials, private links, or local absolute paths into a receipt. If no child was observed, return an empty list.",
             "Launch a child only from its complete child_execution_task_packet_v0. Keep the child inside its objective, acceptance, capability, write-scope, effect, workspace, and execution-budget boundaries, and copy the exact task_packet_digest into its receipt.",

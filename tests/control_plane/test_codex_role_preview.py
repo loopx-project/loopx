@@ -48,7 +48,8 @@ def test_codex_role_fingerprint_resolves_default_home_before_reading_config(tmp_
 
 
 def _codex_fixture(root: Path, *, marker: str, expected: str, collide: bool, reset_usage: bool,
-                   queue_probe: Path | None = None, complete: bool = False) -> Path:
+                   queue_probe: Path | None = None, complete: bool = False,
+                   correction: str | None = None) -> Path:
     source = r'''
 import json
 import os
@@ -95,13 +96,28 @@ elif prompt.startswith("The project owner supplied the following input"):
     wait_for_release("release-reply")
     tokens = {"input_tokens": 72, "output_tokens": 26, "cached_input_tokens": 3}
     result = {"answer": "The original draft is under review."}
-elif prompt.startswith("Worker return:"):
+elif prompt.startswith(("Worker return:", "Correct the original Turn receipt.")):
+    correcting = prompt.startswith("Correct the original Turn receipt.")
     tokens = {"input_tokens": 20 if __RESET_USAGE__ else 120, "output_tokens": 45, "cached_input_tokens": 5}
     assert "resume" in args and args[-2] == controller_session
-    packet = json.loads(prompt.rsplit("\n", 1)[1])
-    assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
     schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
-    final = {key: "" for key in schema["properties"]["result"]["anyOf"][0]["properties"]}
+    fields = schema["properties"]["result"]
+    if correcting:
+        assert __CORRECTION__
+        assert 'default_permissions="loopx_workspace_only_read"' in args
+        assert schema["properties"]["instruction"] == {"type": "null"}
+        assert "unchanged goal_path_delta_v0 outcome must be continue or no_change" in prompt
+        assert "agent_vision.path_delta.retained has 4 items; limit is 3" in prompt
+        assert Path(__MARKER__).read_text(encoding="utf-8") == __EXPECTED__
+        tokens = {"input_tokens": 150, "output_tokens": 54, "cached_input_tokens": 6}
+    else:
+        packet = json.loads(prompt.rsplit("\n", 1)[1])
+        assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
+        Path(__CONTROLLER_SCHEMA_DIR__, "assessment.json").write_text(json.dumps(schema))
+        assert "Use validated_completion when" in prompt
+        assert "prior_assumption" in prompt and "observed_reality" in prompt
+        fields = fields["anyOf"][0]
+    final = {key: "" for key in fields["properties"]}
     final.update(schema_version="loopx_turn_result_v0", turn_key=Path(__TURN_KEY__).read_text(),
         result_kind="validated_completion" if __COMPLETE__ else "validated_progress",
         completed_phases=["host_execute", "typed_result"],
@@ -110,12 +126,29 @@ elif prompt.startswith("Worker return:"):
         delivery_batch_scale="single_surface", delivery_outcome="outcome_progress",
         vision_unchanged_reason="The original fixture objective remains",
         work_evidence=["artifact:marker"], validation_evidence=["check:independent-marker"])
+    if __CORRECTION__ and (not correcting or __CORRECTION__ == "rejected"):
+        final["vision_unchanged_reason"] = ""
+        final["agent_vision_json"] = json.dumps({
+            "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+            "vision_patch": {"acceptance_summary": "The Worker delivered the independently checked fixture result."},
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0", "outcome": "replan",
+                "prior_assumption": "The fixture can deliver the marker",
+                "observed_reality": "The Worker delivered the marker",
+                "retained": ["Keep the admitted fixture scope"] if correcting else
+                    ["Keep the admitted fixture scope", "Keep the owner context", "Keep the independent check", "Keep the receipt"],
+            },
+        })
     result = {"instruction": None, "result": final}
 else:
     tokens = {"input_tokens": 60, "output_tokens": 15, "cached_input_tokens": 3}
     turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
     Path(__TURN_KEY__).write_text(turn_key)
     assert "You are the Controller" in prompt
+    assert "Execute exactly one bounded LoopX Turn" not in prompt
+    assert "Use validated_completion when" not in prompt
+    schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
+    Path(__CONTROLLER_SCHEMA_DIR__, "initial.json").write_text(json.dumps(schema))
     result = {"instruction": "Prepare the artifact in the shared workspace.", "result": None}
 
 home = Path(os.environ["CODEX_HOME"])
@@ -142,11 +175,13 @@ print(json.dumps({"type": "turn.completed", "usage": tokens}), flush=True)
         "__COLLIDE__": collide,
         "__RESET_USAGE__": reset_usage,
         "__COMPLETE__": complete,
+        "__CORRECTION__": correction,
         "__ACTIVITY__": str(root / "native-actions.jsonl"),
         "__MARKER__": marker,
         "__QUEUE_PROBE__": str(queue_probe) if queue_probe else "",
         "__EXPECTED__": expected,
         "__TURN_KEY__": str(root / "fixture-turn-key.txt"),
+        "__CONTROLLER_SCHEMA_DIR__": str(root),
     }
     for name, value in replacements.items():
         source = source.replace(name, repr(value))
@@ -157,6 +192,7 @@ print(json.dumps({"type": "turn.completed", "usage": tokens}), flush=True)
 @pytest.mark.parametrize("case", [
     "accepted", "rejected", "aliased_session", "scope_mismatch", "recovered", "usage_reset",
     "no_selected_work", "validator_workspace", "invalid_before_preparation", "canonical_validator",
+    "corrected", "correction_rejected", "recover_correction",
 ])
 def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider, case):
     smoke = runpy.run_path(str(Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
@@ -175,8 +211,10 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     registry.write_text(registry.read_text().replace('"docs/**"', '"work/**"'))
     smoke["initialize_canonical_source_fixture"](runtime, goal, state_path=goal_state, provider=provider)
     native_marker = smoke["_marker_value"](1)
+    correction = {"corrected": "accepted", "correction_rejected": "rejected",
+                  "recover_correction": "accepted"}.get(case)
     executable = _codex_fixture(tmp_path, marker=marker, expected=native_marker, collide=case == "aliased_session",
-        reset_usage=case == "usage_reset", complete=case == "canonical_validator")
+        reset_usage=case == "usage_reset", complete=case == "canonical_validator", correction=correction)
     validator_marker = smoke["_marker_value"](2) if case == "rejected" else native_marker
     argv = smoke["_base_argv"](registry=registry, runtime=runtime, workspace=workspace, codex_bin=executable,
         model=None, timeout_seconds=25, expected_marker=validator_marker, turn_instance_id="first-party-roles")
@@ -371,7 +409,7 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         assert smoke["_quota_spend_count"](runtime) == 0
     if case == "rejected":
         preview += ["--iteration-context", "fresh"]
-    if case == "recovered":
+    if case in {"recovered", "recover_correction"}:
         run_host = executor._run_host_runner
 
         def interrupt_after_host(*args, **kwargs):
@@ -407,7 +445,9 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     assert "codex_role_observation" in json.loads(first), completed
     observed = json.loads(first)["codex_role_observation"]
     scenarios = {"accepted": ("committed", 0, 1), "rejected": ("failed", 1, 0),
-        "aliased_session": ("failed", 1, 0), "recovered": ("committed", 0, 1), "usage_reset": ("committed", 0, 1)}
+        "aliased_session": ("failed", 1, 0), "recovered": ("committed", 0, 1), "usage_reset": ("committed", 0, 1),
+        "corrected": ("committed", 0, 1), "recover_correction": ("committed", 0, 1),
+        "correction_rejected": ("failed", 1, 0)}
     status, exit_code, spent = scenarios[case]
     assert code == exit_code and completed["status"] == status, completed
     assert observed["attempt"] == 1 and smoke["_quota_spend_count"](runtime) == spent
@@ -432,7 +472,9 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         assert observed["sessions"] == {"controller": "controller-session", "worker": "worker-session"}
         assert completed["codex_role_preview"]["observed_roles"] == ["controller", "worker"]
         expected_usage = {"worker": {"input_tokens": 30, "output_tokens": 12}}
-        if case != "usage_reset":
+        if correction:
+            expected_usage["controller"] = {"input_tokens": 150, "output_tokens": 54, "cached_input_tokens": 6}
+        elif case != "usage_reset":
             expected_usage["controller"] = {"input_tokens": 120, "output_tokens": 45, "cached_input_tokens": 5}
         assert observed["token_usage"] == completed["codex_role_preview"]["token_usage"] == expected_usage
         assert completed["codex_role_preview"]["unobserved_usage_roles"] == (["controller"] if case == "usage_reset" else [])
@@ -443,13 +485,32 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
             if case == "usage_reset":
                 assert "- unobserved_usage_roles: controller" in rendered
             assert all(native_id not in rendered for native_id in observed["sessions"].values())
-        assert calls == [["controller-session", False], ["worker-session", False], ["controller-session", True]]
+        expected_calls = [["controller-session", False], ["worker-session", False], ["controller-session", True]]
+        if correction:
+            expected_calls.append(["controller-session", True])
+            assert observed["native_calls"]["worker"]["sequence"] == 1
+            assert observed["native_calls"]["controller"]["sequence"] == 3
+            assert observed["native_calls"]["controller"]["receipt_correction"] is True
+            assert inspection["codex_role_preview"]["native_calls"]["controller"]["receipt_correction"] is True
+            assert "(returned, receipt correction)" in render_loopx_turn_journal_inspection_markdown(inspection)
+        assert calls == expected_calls
+        if correction == "rejected":
+            assert completed["validation_stage"] == "host_result_contract"
+            assert not completed["effects"]["quota_spent"]
     index = argv.index("--turn-instance-id")
     replay_code, replay = smoke["_run_cli"]([*argv[:index], *argv[index+2:], "--resume-turn-key", key, "--execute"])
     assert replay_code == exit_code and replay["status"] == status, replay
     assert not replay["effects"]["host_invoked"] and journal.read_bytes() == first
     assert [json.loads(line) for line in activity.read_text().splitlines()] == calls
     if case == "accepted":
+        from loopx.control_plane.turn_driver.executor import MATERIAL_HOST_RESULT_KINDS, STOP_HOST_RESULT_KINDS
+
+        def kinds(phase):
+            schema = json.loads((tmp_path / (phase + ".json")).read_bytes())
+            return set(schema["properties"]["result"]["anyOf"][0]["properties"]["result_kind"]["enum"])
+
+        assert kinds("initial") == STOP_HOST_RESULT_KINDS
+        assert kinds("assessment") == STOP_HOST_RESULT_KINDS | MATERIAL_HOST_RESULT_KINDS
         identical_code, identical = smoke["_run_cli"]([
             *argv, *preview, "--iteration-context", "fresh", "--execute",
         ])
@@ -775,3 +836,56 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
         assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 2
     finally:
         current.write_bytes(settled_journal)
+
+
+@pytest.mark.parametrize(("scope", "next_todo", "allowed"), [
+    ("todo", "first", True),
+    ("todo", "second", False),
+    ("agent", "second", True),
+])
+def test_codex_role_predecessor_respects_projected_session_binding_scope(
+    tmp_path, monkeypatch, scope, next_todo, allowed,
+):
+    from loopx.control_plane.turn_driver import codex_role_continuity as continuity
+    from loopx.control_plane.turn_driver.driver import LoopXTurnRoute, _session_plan
+
+    def source(todo, mode):
+        lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": todo, "action_hash": "action"}
+        session, error = _session_plan(
+            route=LoopXTurnRoute.READY_FOR_HOST, lineage=lineage,
+            session_binding=None, iteration_context_policy=mode, session_scope=scope,
+        )
+        assert error is None
+        assert ("binding_scope" in session["context_policy"]) is (scope == "agent")
+        return {"lineage": lineage, "session": session, "goal_ref": {"goal_id": "goal"},
+                "host": {"codex_role_native_profile": "profile"}}
+
+    roles = {"controller": "controller-session", "worker": "worker-session"}
+    original = {"status": "committed", "plan": source("first", "fresh"),
+                "codex_role_observation": {"sessions": roles, "controller_input_sha256": "controller-input",
+                                           "worker_input_sha256": "worker-input"}}
+    reads = []
+    monkeypatch.setattr(continuity, "turn_host_lineage", lambda source: source["lineage"])
+    monkeypatch.setattr(continuity, "load_turn_journal", lambda _path: original)
+    monkeypatch.setattr(continuity, "interpret_turn_journal_projection", lambda *_args, **_kwargs: {"journal_consistent": True})
+
+    def native_rollout(_home, session):
+        reads.append(session)
+        return tmp_path / session
+
+    monkeypatch.setattr(continuity, "indexed_active_codex_rollout", native_rollout)
+    monkeypatch.setattr(continuity, "read_completed_exec_turn_message", lambda *_args, **_kwargs: "return")
+
+    def continue_from_original():
+        return continuity.resolve_role_predecessor(
+            source(next_todo, "resume"), runtime_root=tmp_path, turn_key="sha256:" + "0" * 64,
+            workspace=tmp_path, home=tmp_path, profile="profile", creation_binding=None,
+        )
+
+    if allowed:
+        assert continue_from_original() == roles
+        assert reads == list(roles.values())
+    else:
+        with pytest.raises(ValueError, match="differs in Goal creation, profile or binding scope"):
+            continue_from_original()
+        assert reads == []

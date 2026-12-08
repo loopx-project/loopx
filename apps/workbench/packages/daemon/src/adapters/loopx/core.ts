@@ -161,23 +161,71 @@ const WORDS = {
   en: { create: (title: string) => `Create Goal: ${title}`, completion: 'Completion', boundary: 'Boundary', advanceUntil: (c: string) => `Advance the goal until it is met: ${c}`, advance: (o: string) => `Advance the goal: ${o}` },
 } as const;
 
+const CORE_GOAL_TITLE_MAX = 200;
+const CORE_GOAL_SUMMARY_MAX = 200;
+const CORE_GOAL_TEXT_MAX = 1000;
+const CORE_GOAL_INITIAL_TODO_MAX = 400;
+
+const LINE_BREAK_OR_SPACE_CTRL = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
+const NON_VISIBLE_CTRL = /[\u0000-\u001F\u007F-\u009F]/g;
+const LONE_SURROGATE = /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/g;
+
+/**
+ * Normalizes arbitrary user text into single-line visible text safe for LoopX Core metadata:
+ * strips lone UTF-16 surrogates and non-visible control characters, collapses whitespace, and
+ * truncates at a Unicode code-point boundary so both UTF-16 and Python code-point lengths stay <= maxLen.
+ */
+export function boundedVisibleText(value: string, maxLen: number): string {
+  if (maxLen <= 0 || typeof value !== 'string') return '';
+  const cleaned = value
+    .replace(LONE_SURROGATE, '')
+    .replace(LINE_BREAK_OR_SPACE_CTRL, ' ')
+    .replace(NON_VISIBLE_CTRL, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length <= maxLen) return cleaned;
+  if (maxLen === 1) {
+    for (const ch of cleaned) return ch.length <= 1 ? ch : '…';
+    return '…';
+  }
+  const limit = maxLen - 1;
+  let out = '';
+  let len = 0;
+  for (const ch of cleaned) {
+    if (len + ch.length > limit) break;
+    out += ch;
+    len += ch.length;
+  }
+  return `${out.trimEnd()}…`;
+}
+
 /** The goal.create review request, shaped as the dashboard shapes it, plus open_session:false (workbench opens the thread). */
 export function goalCreateRequest(d: GoalDraft) {
-  const compact = (s: string) => s.replace(/\s+/g, ' ').trim();
   const words = WORDS[d.locale ?? 'zh'], sep = d.locale === 'en' ? ': ' : '：';
-  const objective = compact(d.objective), completion = compact(d.completion), boundary = compact(d.boundary);
+  const title = boundedVisibleText(d.title, CORE_GOAL_TITLE_MAX);
+  const objective = boundedVisibleText(d.objective, CORE_GOAL_TEXT_MAX);
+  const completion = boundedVisibleText(d.completion, CORE_GOAL_TEXT_MAX);
+  const boundary = boundedVisibleText(d.boundary, CORE_GOAL_TEXT_MAX);
+  const combinedObjective = boundedVisibleText(
+    [objective, completion ? `${words.completion}${sep}${completion}` : '', boundary ? `${words.boundary}${sep}${boundary}` : ''].filter(Boolean).join(' '),
+    CORE_GOAL_TEXT_MAX,
+  );
+  const initialTodo = boundedVisibleText(
+    completion ? words.advanceUntil(completion) : words.advance(objective),
+    CORE_GOAL_INITIAL_TODO_MAX,
+  );
   return {
     action_kind: 'goal.create',
     context: { kind: 'manager', goal_id: null },
     idempotency_key: `workbench-goal.create-${d.operationId}`,
-    summary: words.create(d.title),
+    summary: boundedVisibleText(words.create(title), CORE_GOAL_SUMMARY_MAX),
     normalized_parameters: {
       goal_id: d.goalId,
-      title: d.title,
-      objective: compact([objective, completion ? `${words.completion}${sep}${completion}` : '', boundary ? `${words.boundary}${sep}${boundary}` : ''].filter(Boolean).join('\n')),
+      title,
+      objective: combinedObjective,
       ...(completion ? { completion_criteria: completion } : {}),
       ...(boundary ? { execution_boundary: boundary } : {}),
-      initial_todos: [(completion ? words.advanceUntil(completion) : words.advance(objective)).slice(0, 1000)],
+      initial_todos: [initialTodo],
       agent_id: d.goalAgentId,
       permission: d.permission,
       workspace_ref: d.workspaceRef,
