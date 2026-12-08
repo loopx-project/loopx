@@ -71,7 +71,7 @@ test('history checks the requested thread’s indexed terminal events once per p
     const prepare = f.store.db.prepare.bind(f.store.db);
     const historyQueries: string[] = [];
     f.store.db.prepare = (sql) => {
-      if (sql.includes("done.type='turn.done'")) historyQueries.push(sql);
+      if (sql.includes('AS silent') || sql.includes('WITH starts AS')) historyQueries.push(sql);
       return prepare(sql);
     };
     const page = await f.store.history.page('thread');
@@ -79,16 +79,46 @@ test('history checks the requested thread’s indexed terminal events once per p
     assert.equal(historyQueries.length, 2);
     for (const query of historyQueries) {
       const isPageBoundary = query.includes('SELECT e.seq');
-      const args: [string, number, ...number[]] = isPageBoundary
-        ? ['thread', page.snapshotSeq + 1, 0] : ['thread', page.snapshotSeq];
+      const args: [string, number, number, ...string[]] = isPageBoundary
+        ? ['thread', page.snapshotSeq + 1, 0, '["hidden"]'] : ['thread', 0, page.snapshotSeq];
       const plan = prepare('EXPLAIN QUERY PLAN ' + query).all(...args).map(row => String(row.detail));
-      assert.ok(plan.some(line => /SEARCH done USING INDEX idx_events_turn_lifecycle/.test(line)), plan.join('\n'));
-      assert.ok(plan.some(line => line.startsWith('LIST SUBQUERY')), plan.join('\n'));
       if (isPageBoundary) {
         assert.ok(plan.some(line => line.includes('SEARCH e USING INDEX idx_events_conversation_starts')), plan.join('\n'));
         assert.ok(plan.some(line => line.includes('SEARCH events USING INDEX events_voice_closed')), plan.join('\n'));
+      } else {
+        assert.ok(plan.some(line => line.includes('SEARCH events USING INDEX idx_events_turn_lifecycle')), plan.join('\n'));
       }
     }
+  } finally { f.close(); }
+});
+
+test('cold turn boundaries yield and two readers share their captured snapshot', async () => {
+  const f = fixture();
+  try {
+    for (let i = 0; i < 80; i++) {
+      f.add(`turn-${i}`, 'turn.started', { text: `question ${i}` });
+      if (i !== 79) f.add(`turn-${i}`, 'turn.done', { silent: i % 2 === 0 });
+    }
+    const prepare = f.store.db.prepare.bind(f.store.db);
+    let scans = 0;
+    f.store.db.prepare = (sql) => {
+      if (sql.includes('AS silent')) scans++;
+      return prepare(sql);
+    };
+    const committing = new Promise<void>(resolve => setImmediate(() => {
+      f.add('turn-79', 'turn.done', { silent: true });
+      resolve();
+    }));
+    const [first, second] = await Promise.all([f.store.history.page('thread'), f.store.history.page('thread')]);
+    await committing;
+    assert.equal(scans, 1);
+    assert.equal(first.turnIds?.at(-1), 'turn-79');
+    assert.equal(first.snapshotSeq, 159);
+    assert.deepEqual(second, first);
+    const next = await f.store.history.page('thread');
+    assert.equal(scans, 2);
+    assert.equal(next.turnIds?.at(-1), 'turn-77');
+    assert.equal(next.snapshotSeq, 160);
   } finally { f.close(); }
 });
 
