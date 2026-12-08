@@ -890,6 +890,76 @@ function spendResult(
   )]);
 }
 
+/** Historical completions recorded under a non-delivery successor_replan_required
+ * Turn (closeout_required=false) never owed writeback or quota spend receipts.
+ * Fail closed for any delivery-admitted, closeout-required, dispatched,
+ * partially accounted, or unverified Turn so normal spend gates stay strict. */
+export function isHistoricalNonCloseoutSuccessorReplanCompletion(
+  turnEvents: readonly JsonObject[],
+  identity: SettlementIdentity,
+  heartbeatReceipt: JsonObject | null,
+  completionEvent: JsonObject | null,
+  writebackEvent: JsonObject | null,
+  spendEvent: JsonObject | null,
+  writebackRun: JsonObject | null,
+  spendRun: JsonObject | null,
+): boolean {
+  if (identity.binding_kind !== "todo" || identity.todo_id === null) return false;
+  const hbDetails = jsonObject(heartbeatReceipt?.details);
+  if (
+    heartbeatReceipt === null ||
+    hbDetails === null ||
+    heartbeatReceipt.status !== "successor_replan_required" ||
+    (hbDetails.interaction_mode != null && hbDetails.interaction_mode !== "successor_replan_required") ||
+    hbDetails.delivery_allowed !== false ||
+    hbDetails.closeout_required === true ||
+    hbDetails.host_dispatch_turn_key != null
+  ) {
+    return false;
+  }
+  for (const ev of turnEvents) {
+    if (
+      ev.event_kind !== "quota_should_run" ||
+      optionalString(ev.goal_id) !== identity.goal_id ||
+      optionalString(ev.agent_id) !== identity.agent_id ||
+      optionalString(ev.run_id) !== identity.turn_instance_id
+    ) {
+      continue;
+    }
+    const evDetails = jsonObject(ev.details);
+    if (
+      evDetails === null ||
+      ev.status === "normal_run" ||
+      evDetails.delivery_allowed === true ||
+      evDetails.closeout_required === true ||
+      evDetails.host_dispatch_turn_key != null
+    ) {
+      return false;
+    }
+  }
+  if (
+    writebackEvent !== null ||
+    spendEvent !== null ||
+    writebackRun !== null ||
+    spendRun !== null
+  ) {
+    return false;
+  }
+  const completionDetails = jsonObject(completionEvent?.details);
+  const validCompletionStatus =
+    completionEvent?.status === "done" ||
+    (completionEvent?.status === "terminal_no_followup" && completionDetails?.no_followup === true);
+  return (
+    completionEvent !== null &&
+    completionEvent.event_kind === "todo_complete" &&
+    validCompletionStatus &&
+    optionalString(completionEvent.todo_id) === identity.todo_id &&
+    optionalString(completionEvent.agent_id) === identity.agent_id &&
+    optionalString(completionEvent.run_id) === identity.turn_instance_id &&
+    optionalString(completionDetails?.settlement_effect_id) === identity.effect_id
+  );
+}
+
 function terminalResult(
   identity: SettlementIdentity,
   event: JsonObject | null,
@@ -1630,7 +1700,19 @@ function readQuotaSettlementFromRequest(
   const terminalCloseout = terminalResult(identity, completionEvent);
   const withWriteback = settlementBindReduce(identityResult, writeback);
   const settled = noSpendKind ? withWriteback : settlementBindReduce(withWriteback, spend);
-  const terminalSettlement = settlementBindReduce(settled, terminalCloseout);
+  const historicalNonCloseoutSuccessorReplan = isHistoricalNonCloseoutSuccessorReplanCompletion(
+    events,
+    identity,
+    heartbeatReceipt,
+    completionEvent,
+    writebackEvent,
+    spendEvent,
+    writebackRun,
+    spendRun,
+  );
+  const terminalSettlement = historicalNonCloseoutSuccessorReplan
+    ? settlementBindReduce(identityResult, terminalCloseout)
+    : settlementBindReduce(settled, terminalCloseout);
   const monitorPoll = committedMonitorPollFromSnapshot(
     snapshot,
     identity,
