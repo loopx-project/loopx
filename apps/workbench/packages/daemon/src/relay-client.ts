@@ -46,7 +46,8 @@ export class RelayClient {
   constructor(private readonly opts: RelayClientOptions) {
     this.base = new URL(opts.hubUrl);
     this.delay = opts.retryMs ?? 1_000;
-    const agentOpts = { keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 16, maxFreeSockets: 4 };
+    // Keep active sockets unbounded so concurrent requests or long streams never starve poll/body/replies.
+    const agentOpts = { keepAlive: true, keepAliveMsecs: 15_000, maxFreeSockets: 8 };
     this.agent = this.base.protocol === 'https:' ? new HttpsAgent(agentOpts) : new HttpAgent(agentOpts);
   }
 
@@ -179,11 +180,15 @@ export class RelayClient {
     if (!task.path.startsWith('/api/')) throw new Error('only /api/ is relayed');
     const local = httpRequest({ socketPath: this.opts.socket, method: task.method, path: task.path, headers: task.headers, agent: false });
     local.on('response', (up) => {
+      const contentType = Array.isArray(up.headers['content-type'])
+        ? up.headers['content-type'].join(',')
+        : String(up.headers['content-type'] ?? '');
+      const isEventStream = contentType.toLowerCase().includes('text/event-stream');
       const post = this.hub('POST', `/api/relay/tasks/${task.id}/result`, {
         'Content-Type': 'application/octet-stream',
         'x-relay-status': String(up.statusCode ?? 502),
         'x-relay-headers': Buffer.from(JSON.stringify(relayForwardable(up.headers))).toString('base64'),
-      });
+      }, { unpooled: isEventStream });
       // Streams pass as they come: no buffering of an event stream into one late chunk.
       post.flushHeaders();
       up.pipe(post);
@@ -241,7 +246,7 @@ export class RelayClient {
   /** Opens a tunnel to the hub and joins it to this daemon's socket, replaying the page's upgrade request. */
   private runUpgrade(task: Extract<RelayTaskSpec, { kind: 'upgrade' }>): void {
     if (!task.path.startsWith('/api/')) throw new Error('only /api/ is relayed');
-    const req = this.hub('GET', `/api/relay/tasks/${task.id}/tunnel`, { Connection: 'Upgrade', Upgrade: 'loopx-relay' }, { upgrade: true });
+    const req = this.hub('GET', `/api/relay/tasks/${task.id}/tunnel`, { Connection: 'Upgrade', Upgrade: 'loopx-relay' }, { unpooled: true });
     req.on('upgrade', (_res, hub, head) => {
       const local = connect(this.opts.socket);
       local.write([`${task.method} ${task.path} HTTP/1.1`, 'host: localhost', ...task.headers, '', ''].join('\r\n'));
@@ -287,12 +292,12 @@ export class RelayClient {
     });
   }
 
-  private hub(method: string, path: string, headers: OutgoingHttpHeaders, opts?: { upgrade?: boolean }): ClientRequest {
+  private hub(method: string, path: string, headers: OutgoingHttpHeaders, opts?: { unpooled?: boolean }): ClientRequest {
     const url = new URL(path, this.base);
     const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
     return send(url, {
       method,
-      agent: opts?.upgrade ? false : this.agent,
+      agent: opts?.unpooled ? false : this.agent,
       headers: { ...headers, Authorization: `Bearer ${this.opts.token}` },
     });
   }
