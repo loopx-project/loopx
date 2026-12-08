@@ -587,3 +587,81 @@ def test_post_install_identity_is_separate_from_the_pre_update_plan():
         "## Plan (before execution)"
     )
     assert "b" * 40 in text
+
+
+def _make_built_workbench(app_dir: Path) -> None:
+    (app_dir / "packages/daemon/dist").mkdir(parents=True, exist_ok=True)
+    (app_dir / "packages/web/dist").mkdir(parents=True, exist_ok=True)
+    (app_dir / "node_modules").mkdir(parents=True, exist_ok=True)
+    (app_dir / "packages/daemon/package.json").write_text("{}", encoding="utf-8")
+    (app_dir / "packages/daemon/dist/index.js").write_text("", encoding="utf-8")
+    (app_dir / "packages/daemon/dist/workbench-lifecycle.js").write_text("", encoding="utf-8")
+    (app_dir / "packages/web/dist/index.html").write_text("", encoding="utf-8")
+
+
+def test_upgrade_syncs_workbench_using_pinned_sha_and_respects_bundled_and_local_edits(
+    tmp_path: Path, monkeypatch
+):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    revision = "a" * 40
+    monkeypatch.delenv("LOOPX_WORKBENCH_DIR", raising=False)
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(tmp_path / "releases"))
+    monkeypatch.setenv("LOOPX_WORKBENCH_HOME", str(tmp_path / "wb-home"))
+
+    # 1. Release already ships built apps/workbench -> bundled no-op.
+    bundled_release = tmp_path / "releases/20261208T000000Z"
+    _make_built_workbench(bundled_release / "apps/workbench")
+    payload = {
+        "execution": {
+            "installed_runtime_identity": {
+                "package_version": "2.4.2",
+                "release_id": "20261208T000000Z",
+                "source_revision": revision,
+            }
+        },
+        "source": {"repo": "loopx-project/loopx"},
+    }
+    res_bundled = upgrade_mod._sync_workbench_for_upgrade(payload, timeout_seconds=30)
+    assert res_bundled["ok"] is True and res_bundled["status"] == "bundled"
+
+    # 2. Prebuilt CLI snapshot without bundled Workbench -> downloads exact pinned SHA install.sh and builds.
+    payload["execution"]["installed_runtime_identity"]["release_id"] = "20261208T000001Z"
+    (tmp_path / "releases/20261208T000001Z").mkdir(parents=True)
+    seen = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self):
+            return b"#!/usr/bin/env bash\nexit 0\n"
+
+    def fake_urlopen(req, timeout=30):
+        seen["url"] = req.full_url
+        return _FakeResp()
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["env_ref"] = kwargs["env"]["LOOPX_WORKBENCH_REF"]
+        _make_built_workbench(tmp_path / "wb-home/apps/workbench")
+        return upgrade_mod.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(upgrade_mod, "urlopen", fake_urlopen)
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    res_updated = upgrade_mod._sync_workbench_for_upgrade(payload, timeout_seconds=30)
+    assert res_updated["ok"] is True and res_updated["status"] == "updated"
+    assert seen["url"] == f"https://raw.githubusercontent.com/loopx-project/loopx/{revision}/apps/workbench/install.sh"
+    assert seen["env_ref"] == revision
+    assert "--no-service" in seen["cmd"]
+
+    # 3. Explicit LOOPX_WORKBENCH_DIR is never overwritten.
+    explicit_dir = tmp_path / "custom-wb"
+    _make_built_workbench(explicit_dir)
+    monkeypatch.setenv("LOOPX_WORKBENCH_DIR", str(explicit_dir))
+    res_explicit = upgrade_mod._sync_workbench_for_upgrade(payload, timeout_seconds=30)
+    assert res_explicit["ok"] is True and res_explicit["status"] == "explicit_ready"

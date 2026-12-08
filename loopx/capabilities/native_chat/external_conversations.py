@@ -1239,7 +1239,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
     def execute_turn(controller: Any, adapter: Any, session: dict[str, Any], turn: dict[str, Any],
                      message: str, event_sink: Callable) -> dict[str, Any]:
         """Narrow a reserved format review; preserve ordinary adapter dispatch."""
-        from .codex_adapter import CodexAppServerAdapter, start_bound_project_turn
+        from .codex_adapter import CodexAppServerAdapter, start_bound_project_turn, start_external_turn
 
         if session.get("project_context") and controller.project_contexts.conversation_bindings is not None:
             response = start_bound_project_turn(ChatExternalConversations(controller), adapter, session, turn,
@@ -1248,7 +1248,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 return response
         if (session.get("agent_id") not in {"antigravity", "codex"} or session.get("steward_context") is None
                 or controller.project_contexts.conversation_bindings is None):
-            return adapter.start_turn(message, event_sink)
+            return start_external_turn(controller.store, adapter, session, turn, message, event_sink)
         external = ChatExternalConversations(controller)
         answer_review = external._checked_answer_review(session, turn, observe_native=True)
         if answer_review is not None:
@@ -1294,7 +1294,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             return response
         review_input = external.prepare_metadata_review_input(session, turn)
         if review_input is None:
-            return adapter.start_turn(message, event_sink)
+            return start_external_turn(controller.store, adapter, session, turn, message, event_sink)
         from .antigravity_adapter import AntigravityAdapter
         continuation = external._checked_metadata_review(session, turn)
         codex_format = continuation.get("metadata_executor") == "codex"

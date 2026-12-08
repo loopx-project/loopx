@@ -132,6 +132,7 @@ enters an Agent semantic-triage lane rather than being synchronized and ignored:
 
 Each completed poll opens a new forward window from the previous end with a
 small overlap. Inbox `message_id` deduplication makes the overlap replay-safe.
+
 When a page reports `has_more`, later turns resume the same private page token
 before opening a new window. The initial lookback is bounded to seven days,
 the overlap to five minutes, and each route reads at most one 50-message page
@@ -141,6 +142,13 @@ and capture scope. Two Agent-scoped collectors may therefore reuse a semantic
 route key without sharing progress or permanently rejecting each other's
 source binding, while duplicate registrations for the same source still share
 one single-flight boundary.
+
+A fresh history page retains the direct reply parent from either the formatted
+CLI field `reply_to` or the raw field `parent_id`. The topic root can differ
+from the direct parent. On an executed overlapping page, a matching older
+capture can gain its previously missing parent. The original message, review
+receipt, acknowledgment and Bot-addressing flags keep their recorded values.
+Conflicting parent evidence holds the cursor for inspection.
 
 Use `addressed_only` only when direct bot mentions are the entire feedback
 contract. A review or collaboration inbox that accepts non-mention replies to
@@ -250,6 +258,27 @@ attachments that do not require a Bot reply produce `material_review_due`.
 `drain_limit` is bounded to 1–100 and defaults to 20. Direct questions,
 mentions, and verified Bot replies continue to use `reply_due` and take
 precedence, so material review never grants outbound reply authority.
+
+The material-review lane supplies a drain command with `--expect-material-page`
+and a limit. Run that command to read the same ordered page of reviewable
+events observed by the guard. A changed page requires a fresh decision. Reading
+a matching page leaves every event pending until its individual disposition is
+recorded. Ordinary inbox drains continue to include addressed messages.
+
+To verify the original batch after review, keep its JSON drain in private
+storage. Pass the reference from the original quota decision and pipe that
+saved drain into the read-only verifier.
+
+```sh
+loopx --format json lark-inbox material-verify --goal-id "$goal" --agent-id "$agent" \
+  --expect-material-page "$page_ref" < "$private_drain"
+```
+
+A zero exit status means each original event still matches its capture and
+has both a committed disposition and an inbox acknowledgment. The result
+contains counts and the page reference. Later arrivals stay in their own
+batch. The verifier observes existing records and grants no Turn authority.
+
 
 Optional source-thread replies are a separate, default-off boundary. Bind an
 explicit non-default bot profile to the same local-private chat. An
