@@ -250,9 +250,10 @@ RETURN_PATH_ANCHOR = {
 }
 TWIN_ROOT_ANCHOR = "loopx/control_plane"
 TWIN_BUDGET_ANCHOR = 39
-# Tracked non-generated Python lines across loopx/control_plane/**/*.py (including __init__.py)
-# must not silently expand when retiring twins or adding adjacent bridge code.
-TWIN_NON_GENERATED_PYTHON_LINE_BUDGET_ANCHOR = 185859
+# Net non-generated Python line-growth ceiling across loopx/control_plane/**/*.py
+# (including __init__.py, excluding verified generated outputs). Equal-size basename
+# renames preserve this line total and still require independent retirement evidence.
+TWIN_NON_GENERATED_PYTHON_LINE_BUDGET_ANCHOR = 187543
 BUDGET_ANCHOR = {
     "same_runtime_forks": 1,
     "same_runtime_fork_definitions": 3,

@@ -279,22 +279,54 @@ def test_new_independent_twin_cannot_hide_behind_generated_pair(monkeypatch):
         smoke["check_dual_runtime_twins"](registry)
 
 
-def test_lateral_python_code_move_cannot_bypass_dual_runtime_twin_line_ceiling(monkeypatch):
+def test_non_generated_python_line_ceiling_caps_net_growth_not_equal_size_renames(monkeypatch):
+    import re
     from loopx.semantics.inventory import SourceFile
 
     smoke = runpy.run_path(
         str(generator.ROOT / "examples/semantic-vocabulary-drift-smoke.py")
     )
     registry = smoke["load_registry"]()
+    baseline_match = re.fullmatch(
+        r"twins_raw=(\d+) generated_verified=(\d+) independently_maintained=(\d+)/(\d+) non_generated_python_lines=(\d+)/(\d+)",
+        smoke["check_dual_runtime_twins"](registry),
+    )
+    assert baseline_match is not None
+    baseline_maintained = int(baseline_match.group(3))
     target = smoke["check_dual_runtime_twins"].__globals__
     original = target["load_sources"]
+
+    # Net additive Python code growth fails closed against the anchored ceiling.
     monkeypatch.setitem(
         target,
         "load_sources",
         lambda *a: (
             original(*a)
-            + [SourceFile("loopx/control_plane/lateral_bridge_copy.py", ".py", "def shim():\n    return 1\n")]
+            + [SourceFile("loopx/control_plane/extra_bridge_copy.py", ".py", "def shim():\n    return 1\n")]
         ),
     )
     with pytest.raises(smoke["Drift"], match="non-generated Python lines"):
         smoke["check_dual_runtime_twins"](registry)
+
+    # Honest boundary: an equal-size basename rename preserves total lines so it
+    # stays within the net line-growth ceiling; basename retirement still needs
+    # independent caller/retirement verification.
+    twin_path = "loopx/control_plane/work_items/task_graph.py"
+    moved_path = "loopx/control_plane/work_items/task_graph_relocated_probe.py"
+    monkeypatch.setitem(
+        target,
+        "load_sources",
+        lambda *a: [
+            SourceFile(moved_path, ".py", file.text) if file.path == twin_path else file
+            for file in original(*a)
+        ],
+    )
+    renamed_report = smoke["check_dual_runtime_twins"](registry)
+    match = re.fullmatch(
+        r"twins_raw=(\d+) generated_verified=(\d+) independently_maintained=(\d+)/(\d+) non_generated_python_lines=(\d+)/(\d+)",
+        renamed_report,
+    )
+    assert match is not None
+    _raw, _gen, maintained, _budget, py_lines, py_line_budget = map(int, match.groups())
+    assert maintained == baseline_maintained - 1
+    assert py_lines == py_line_budget

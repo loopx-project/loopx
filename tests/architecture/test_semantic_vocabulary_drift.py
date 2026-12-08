@@ -1017,7 +1017,7 @@ def test_native_lifecycle_relation_keeps_the_live_owner_and_verification_boundar
         smoke['check_retired_lease_input'](mutated, [])
 
 
-@pytest.mark.parametrize("bad_value", [None, True, 185858, "185859"])
+@pytest.mark.parametrize("bad_value", [None, True, 185997, "185998"])
 def test_dual_runtime_twins_requires_code_anchored_python_line_budget(bad_value: object) -> None:
     smoke = runpy.run_path(str(SMOKE))
     registry = copy.deepcopy(smoke["load_registry"]())

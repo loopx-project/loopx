@@ -626,7 +626,7 @@ F3 消费者定义域和 F6 持久化 reader 兼容工作保持既有范围与�
 | `projections.<name>.mapping` | 源值到目标值或 `null` | 键等于源词表；映射值与 owner 函数一致；`null` 路由抛出（I4） |
 | `schema_versions.<name>` | 常量名、值、owner 模块 | 唯一的定义模块就是列出的 owner 且都携带该值（I1） |
 | `retirement_ledger.<group>.fields` | 每字段在两种指标下的 Python 与 TypeScript 预算：`*_module_budget` 统计携带该字段 token 的模块，`*_migration_surface` 统计真正读、写或以形参/局部名承载它的模块 | 两个实测值都不超过各自预算；字段集合与每个 token 预算与 `RETIREMENT_ANCHOR` 一致，每个迁移面预算与 `MIGRATION_SURFACE_ANCHOR` 一致，且五种句法角色恰好划分 token 计数（I5） |
-| `dual_runtime_twins` | 根目录、模块预算与非生成 Python 总行数上限 | 同名 `.py`/`.ts` 对数不超过 `module_budget`，受控范围内非生成 `loopx/control_plane/**/*.py` 总行数（含 `__init__.py`、剔除已校验生成文件）不超过 `non_generated_python_line_budget`，且根目录与两项预算均等于各自的代码锚点（I5） |
+| `dual_runtime_twins` | 根目录、模块预算与非生成 Python 净增长上限 | 同名 `.py`/`.ts` 对数不超过 `module_budget`（同名计数下降仍需独立退役证据，因为等行数改名搬移不会减少总行数），受控范围内非生成 `loopx/control_plane/**/*.py` 总行数（含 `__init__.py`、剔除已校验生成文件）不超过净增长上限 `non_generated_python_line_budget`，且根目录与两项预算均等于各自的代码锚点（I5） |
 | `inventory_ratchets` | 同运行时分叉的名字数与定义数、冲突的名字数与定义数、schema 版本分叉数、多值孪生与分叉数，以及共享词表冲突与分叉子集的预算 | 清单摘要计数不超过预算，且每个预算必须等于其 `BUDGET_ANCHOR` 条目（I5、I9） |
 
 清单保留 `schema_version=loopx_semantic_inventory_v0`。守卫每次从完整的
