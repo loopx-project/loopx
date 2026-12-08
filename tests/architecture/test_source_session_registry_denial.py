@@ -55,6 +55,7 @@ DIRECT_LOADER_ALLOWLIST = {
     "loopx/control_plane/turn_driver/codex_sessions.py",
     "loopx/kunluncode_goal_mode/cli.py",
     "loopx/state_migration.py",
+    "loopx/hosts/agy/host_runtime.py",
     "loopx/hosts/managed_service_runtime.py",
 }
 
@@ -67,6 +68,8 @@ METADATA_READER_FUNCTIONS = {
     "loopx/capabilities/native_chat/steward_commands.py": {"native_goal_source"},
     "loopx/control_plane/goals/source_session_recreation.py": {"_canonical_runtime_root"},
     "loopx/capabilities/issue_fix/correction_settlement.py": {"_require_origin_registry"},
+    # The watchdog reads the bound route. Core quota still owns wake admission.
+    "loopx/hosts/agy/host_runtime.py": {"_watchdog_route"},
     "loopx/hosts/managed_service_runtime.py": {"_chat_account_root"},
     "loopx/cli_commands/registry_authority_read.py": {"list_authority_sources"},
 }

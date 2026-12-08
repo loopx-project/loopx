@@ -560,6 +560,22 @@ class ManagedSessionTurn:
             **StewardTurnHost(self.controller).monitor_restart_basis(request),
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
+    def configure_continuation(self, session_id: str, *, agent_id: str, continue_goal: bool,
+                               reply_route: str | None = None) -> dict[str, Any]:
+        if reply_route is not None and (not isinstance(reply_route, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", reply_route) or not continue_goal):
+            raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
+        if type(continue_goal) is not bool:
+            raise ValueError("continue_goal must be a boolean")
+        with self.controller._session_adapter_lock(session_id):
+            row = self.store.load_session(session_id)
+            if not row or not agent_id or row.get("managed_agent_id") != agent_id:
+                raise ValueError("the original managed Agent Session is required")
+            if continue_goal and (row.get("continue_goal") is not True or row.get("continuation_reply_route") != reply_route):
+                self.admit(self._request(session_id, agent_id, "continuation"))
+            self.store.update_session(session_id, continue_goal=continue_goal, continuation_reply_route=reply_route)
+        return {"ok": True, "session_id": session_id, "managed_agent_id": agent_id, "continue_goal": continue_goal, "reply_route": reply_route}
+
     def inspect(self, session_id: str, *, agent_id: str | None = None,
                 operation_id: str | None = None, include_calendar_task_sources: bool = False,
                 include_original_task: bool = False) -> dict[str, Any]:
@@ -570,6 +586,8 @@ class ManagedSessionTurn:
         agents = goal["registered_agents"] if goal else []
         result: dict[str, Any] = {"ok": True, "session_id": session_id, "registered_agents": agents,
             "managed_agent_id": session.get("managed_agent_id"), "available": False, "turn": None}
+        if session.get("continue_goal") is True and agent_id == session.get("managed_agent_id"):
+            result.update(continue_goal=True, reply_route=session.get("continuation_reply_route"))
         if operation_id is not None:
             if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
                 raise ValueError("invalid operation identity")
@@ -673,12 +691,16 @@ class ManagedSessionTurn:
                todo_id: str | None = None, monitor_deadline: str | None = None,
                report_window: dict[str, Any] | None = None,
                scheduled_window: dict[str, Any] | None = None,
-               _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
+               _automatic: bool = False, _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
         controller = self.controller
         with controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
+            if _automatic:
+                row = self.store.load_session(session_id)
+                if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
+                    raise ValueError("the original managed Session is unavailable for automatic continuation")
             if _creation_request is not None:
                 request["creation_request"] = _creation_request
             if scheduled_window is not None:
@@ -860,43 +882,20 @@ class ManagedSessionTurn:
             agent_delivery_allowed=agent.get("delivery_allowed"))
         return admitted
 
-    def _validation_source(self, request: dict[str, Any], todo_id: str, *, allow_observation: bool = False) -> dict[str, Any]:
-        from ...control_plane.effect_runtime import (
-            effect_runtime_request_scope,
-            effect_runtime_result,
-        )
-        from ...control_plane.goals.acceptance import inspect_goal_acceptance, validation_effect_files_current
-        from ...control_plane.todos.completion_validation import resolve_private_completion_validation_declaration
-        from ...materials import goal_state_path
+    def _validation_source(
+        self, request: dict[str, Any], todo_id: str, *, allow_observation: bool = False,
+    ) -> dict[str, Any]:
+        from ...control_plane.goals.acceptance import TaskValidationUnavailable, read_task_validation_source
         from .steward_commands import native_goal_source
-        with effect_runtime_request_scope():
-            actor = request["actor"]
-            workspace = Path(actor["workspace_path"])
-            registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
-            basis = inspect_goal_acceptance(registry_path=registry_path,
-                runtime_root=str(runtime_root), goal_id=actor["goal_id"],
-                agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
-            todo = basis.get("todo")
-            goal = load_goal_from_registry(registry_path, actor["goal_id"])
-            if not isinstance(todo, dict) or goal is None:
-                raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
-            declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
-                state_file=goal_state_path(goal), runtime_root=runtime_root,
-                registry_path=registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
-                role=todo.get("role"), persist_if_resolved=False)
-            # Only the existing owner can resolve acceptance to explicit null.
-            # Applicable unbound/stale checks and failed reads must never fall back.
-            plan = effect_runtime_result("goal.task.validation_plan", {
-                "todo_id": todo_id, "basis": basis, "declaration": declaration})
-            if allow_observation and plan.get("reason") == "no_declaration" and plan["state"] == "unbound":
-                return {**todo, "plan": plan}
-            if plan["state"] != "ready":
-                raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
-            if not validation_effect_files_current(effects=plan["effects"],
-                    registry_path=registry_path, goal_id=actor["goal_id"],
-                    validation_workspace_path=workspace):
-                raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
-            return {**todo, "plan": plan}
+
+        actor = request["actor"]
+        registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+        try:
+            return read_task_validation_source(registry_path=registry_path, runtime_root=runtime_root,
+                goal_id=actor["goal_id"], agent_id=actor["agent_id"], todo_id=todo_id,
+                workspace=Path(actor["workspace_path"]), allow_observation=allow_observation)
+        except TaskValidationUnavailable as exc:
+            raise ManagedTaskValidationUnavailable(str(exc)) from exc
 
     def prepare_validation(self, request: dict[str, Any], native_request: dict[str, Any], *,
                            _checked_work_identity: dict[str, str] | None = None) -> None:

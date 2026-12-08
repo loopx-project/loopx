@@ -2,11 +2,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { dirname, isAbsolute } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
-import type { Agent, AgentStatus, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentStatus, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
-import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import {
   LoopXCliError,
   cliErrorFields,
@@ -14,6 +14,7 @@ import {
   resolveLoopXCommand,
   runFile,
   runJsonCommand,
+  runJsonMutationCommand,
   supportedLoopXVersion,
 } from './cli.ts'
 import type { FileRunner, JsonCommandOptions, LoopXCommand } from './cli.ts'
@@ -59,15 +60,35 @@ import type {
   TodoUnitReceiptMu,
   TodoUnitSourceRef,
 } from './todo-unit-fold.ts'
+import {
+  buildCounterfactualActivationMessage,
+  evaluateSettledTodoUnitMetaDecision,
+} from './todo-unit-meta-decision.ts'
+import type {
+  TodoUnitCounterfactualForkBrief,
+  TodoUnitCounterfactualForkRequest,
+  TodoUnitCounterfactualForkResult,
+  TodoUnitMetaDecisionHost,
+  TodoUnitMetaDecisionOutcome,
+  TodoUnitMetaDecisionPolicy,
+} from './todo-unit-meta-decision.ts'
 
+export {
+  buildCounterfactualActivationMessage,
+}
 export type {
   LoopXTodoFoldMessageSource,
   TodoUnitAnchor,
   TodoUnitAnchorInput,
   TodoUnitCompletionReceipt,
+  TodoUnitCounterfactualForkBrief,
+  TodoUnitCounterfactualForkRequest,
+  TodoUnitCounterfactualForkResult,
   TodoUnitFoldOutcome,
   TodoUnitFoldPolicy,
   TodoUnitFoldRequest,
+  TodoUnitMetaDecisionOutcome,
+  TodoUnitMetaDecisionPolicy,
   TodoUnitObsNextCommand,
   TodoUnitObsRunner,
   TodoUnitReceiptMu,
@@ -247,6 +268,8 @@ export interface LoopXDriverOptions {
   readonly onAdmissionChange?: ((session: Agent['session']) => void) | undefined
   /** Strictly default-off Todo semantic-unit context folding & prefetch policy. */
   readonly todoUnitFold?: TodoUnitFoldPolicy | undefined
+  /** Strictly default-off 5-stage H2 checkpoint ratchet & counterfactual session-fork policy. */
+  readonly todoUnitMetaDecision?: TodoUnitMetaDecisionPolicy | undefined
   /** Optional bounded reader for Todo-unit Obs(next_cmd) verification commands. */
   readonly runObsCommand?: TodoUnitObsRunner | undefined
 }
@@ -882,7 +905,9 @@ export class LoopXContinuationDriver {
   private readonly warn: (message: string) => void
   private readonly onAdmissionChange: ((session: Agent['session']) => void) | undefined
   private readonly todoUnitFold: TodoUnitFoldPolicy | undefined
+  private readonly todoUnitMetaDecision: TodoUnitMetaDecisionPolicy | undefined
   private readonly runObsCommand: TodoUnitObsRunner | undefined
+  private readonly forkCounters = new Map<string, number>()
   private command?: LoopXCommand | undefined
   private disposed = false
 
@@ -903,10 +928,31 @@ export class LoopXContinuationDriver {
     }
     this.onAdmissionChange = options.onAdmissionChange
     this.todoUnitFold = options.todoUnitFold
+    this.todoUnitMetaDecision = options.todoUnitMetaDecision
     this.runObsCommand = options.runObsCommand
       ?? (options.todoUnitFold?.enabled === true
         ? createDefaultDshObsRunner(options.runner ?? runFile)
         : undefined)
+  }
+
+  private get tracksSettledTodoUnits(): boolean {
+    return this.todoUnitFold?.enabled === true || this.todoUnitMetaDecision?.enabled === true
+  }
+
+  private todoUnitMetaDecisionHost(state: DriverState): TodoUnitMetaDecisionHost {
+    return {
+      policy: this.todoUnitMetaDecision,
+      runner: this.runner,
+      isDisposed: () => this.disposed,
+      warn: message => this.warn(message),
+      ensureReady: (signal, session) => this.ensureReady(state, signal, session),
+      nextForkIndex: (goalId, agentId) => {
+        const key = `${goalId}:${agentId}`
+        const next = (this.forkCounters.get(key) ?? 1) + 1
+        this.forkCounters.set(key, next)
+        return next
+      },
+    }
   }
 
   private todoUnitCoordinatorHost(state: DriverState): TodoUnitFoldCoordinatorHost {
@@ -1324,6 +1370,7 @@ export class LoopXContinuationDriver {
       && state.activation.session === state.agent.session
       && state.activation.activated
       && !retainedState(state.agent, state.activation.session).goalBarPaused
+      && !retainedState(state.agent, state.activation.session).counterfactualSessionRetired
       && !state.pauseAfterTurnError
       && !state.competing
       && state.commands.size === 0
@@ -1446,6 +1493,7 @@ export class LoopXContinuationDriver {
       agent: state.agent,
       retained: retainedState(state.agent, plan.session),
       policy: this.todoUnitFold,
+      trackActiveUnit: this.tracksSettledTodoUnits,
       goalId: plan.goalId,
       agentId: plan.agentId,
       turnInstanceId: plan.turnInstanceId,
@@ -1466,7 +1514,7 @@ export class LoopXContinuationDriver {
     try {
       state.agent.followup(message)
     } catch (error: unknown) {
-      if (this.todoUnitFold?.enabled === true) {
+      if (this.tracksSettledTodoUnits) {
         rollbackQueuedTodoUnitAnchor(retainedState(state.agent, plan.session), plan.turnInstanceId)
       }
       this.retireReservation(state)
@@ -1537,7 +1585,7 @@ export class LoopXContinuationDriver {
       state.agent,
       binding,
       turnInstanceId,
-      { signal, includeSelectedTodo: this.todoUnitFold?.enabled === true },
+      { signal, includeSelectedTodo: this.tracksSettledTodoUnits },
     )
     this.ensureReady(state, signal, session)
     if (quota.ok !== true) {
@@ -1554,6 +1602,19 @@ export class LoopXContinuationDriver {
         'LoopX quota response did not match the bound Goal and Agent',
         false,
       )
+    }
+    if (this.todoUnitMetaDecision?.enabled === true) {
+      const metaOutcome = await this.tryEvaluateSettledTodoUnitMetaDecision(
+        command,
+        state,
+        binding,
+        quota,
+        signal,
+      )
+      if (metaOutcome.forkedNewSession) {
+        return { kind: 'wait', schedulerToken: '', unchangedPolls: 0 }
+      }
+      this.ensureReady(state, signal, session)
     }
     if (this.todoUnitFold?.enabled === true) {
       await this.tryFoldSettledActiveTodoUnit(command, state, binding, quota, signal)
@@ -1596,7 +1657,7 @@ export class LoopXContinuationDriver {
       )
     }
     const receipt = record(quota.heartbeat_receipt)
-    const todoId = this.todoUnitFold?.enabled === true
+    const todoId = this.tracksSettledTodoUnits
       ? extractTodoIdFromQuotaAndHeartbeat(quota, heartbeat)
       : undefined
     return {
@@ -1773,6 +1834,26 @@ export class LoopXContinuationDriver {
       throw new LoopXCliError('invalid_schema', 'LoopX quota capture did not match the bound Goal', false)
     }
     return decision
+  }
+
+  private async tryEvaluateSettledTodoUnitMetaDecision(
+    command: LoopXCommand,
+    state: DriverState,
+    binding: Binding,
+    quota: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<TodoUnitMetaDecisionOutcome> {
+    return evaluateSettledTodoUnitMetaDecision({
+      host: this.todoUnitMetaDecisionHost(state),
+      command,
+      agent: state.agent,
+      state,
+      retained: retainedState(state.agent, state.activation.session),
+      binding,
+      quota,
+      clearActiveUnitOnFinish: this.todoUnitFold?.enabled !== true,
+      signal,
+    })
   }
 
   private async tryFoldSettledActiveTodoUnit(
@@ -2006,8 +2087,58 @@ function watchReplacementUnload(ctx: Context): () => boolean {
 
 export function apply(
   ctx: Context,
-  config?: { readonly todoUnitFold?: TodoUnitFoldPolicy | undefined },
+  config?: {
+    readonly todoUnitFold?: TodoUnitFoldPolicy | undefined
+    readonly todoUnitMetaDecision?: TodoUnitMetaDecisionPolicy | undefined
+  },
 ): void {
+  const forkedHandles = new Map<SessionId, AgentHandle>()
+  const resolvedMetaDecision: TodoUnitMetaDecisionPolicy | undefined =
+    config?.todoUnitMetaDecision !== undefined
+      ? {
+          ...config.todoUnitMetaDecision,
+          forkCleanSession: config.todoUnitMetaDecision.forkCleanSession ?? (async req => {
+            if (req.signal.aborted) {
+              throw new LoopXCliError('aborted', 'counterfactual fork cancelled', false)
+            }
+            await runJsonMutationCommand(
+              req.command,
+              [
+                '--registry', '.loopx/registry.json',
+                '--format', 'json',
+                ...coreRouteArgs(req.command),
+                'bind-agent-thread',
+                '--goal-id', req.goalId,
+                '--thread-id', req.proposedSessionId,
+                '--host-surface', HOST_SURFACE,
+                '--agent-id', req.agentId,
+                '--execute',
+              ],
+              {
+                cwd: req.cwd,
+              },
+            )
+            const newHandle = await ctx.agents.withoutInitiator(() => ctx.agents.create({
+              sessionId: req.proposedSessionId as SessionId,
+              meta: { cwd: req.cwd },
+              ...(req.inheritedAgentOptions !== undefined ? { agentOptions: req.inheritedAgentOptions } : {}),
+            }))
+            forkedHandles.set(newHandle.agent.id, newHandle)
+            newHandle.agent.followup(buildCounterfactualActivationMessage({
+              goalId: req.goalId,
+              agentId: req.agentId,
+              brief: req.brief,
+            }))
+            const prevHandle = forkedHandles.get(req.retiringAgent.id)
+            if (prevHandle !== undefined) {
+              forkedHandles.delete(req.retiringAgent.id)
+              void ctx.agents.withoutInitiator(() => prevHandle.dispose()).catch(() => {})
+            }
+            return { forked: true, newSessionId: String(newHandle.agent.id) }
+          }),
+        }
+      : undefined
+
   const driver = new LoopXContinuationDriver({
     isLiveAgent: agent => ctx.agents.get(agent.id) === agent,
     resolveCommand: signal => resolvePluginLoopXCommand({ signal }),
@@ -2015,6 +2146,7 @@ export function apply(
     warn: message => { ctx.logger.warn(message) },
     onAdmissionChange: session => { goalBarCoordinator.publishAdmissionChange(session) },
     ...(config?.todoUnitFold !== undefined ? { todoUnitFold: config.todoUnitFold } : {}),
+    ...(resolvedMetaDecision !== undefined ? { todoUnitMetaDecision: resolvedMetaDecision } : {}),
   })
   const replacementUnload = watchReplacementUnload(ctx)
 
@@ -2060,6 +2192,9 @@ export function apply(
     yield async () => {
       unregisterDriverBridge()
       await driver.dispose(replacementUnload() ? 'replacement' : 'removal')
+      const remaining = [...forkedHandles.values()]
+      forkedHandles.clear()
+      await Promise.allSettled(remaining.map(h => h.dispose()))
     }
   }, 'dsh-loopx-driver lifecycle')
 }

@@ -4,6 +4,7 @@ import type { UserInputAnswer, UserQuestion } from '../api';
 import { shortenPaths } from '../paths';
 import type { Item } from '../timeline';
 import { approvalContent } from '../approval';
+import { normalizeUserQuestions } from '../user-questions';
 import { DiffView, optionLabel, Stats } from './ThreadView';
 import { IconArrowLeft, IconArrowUp, IconCheck, IconChevron, IconEdit } from './icons';
 
@@ -145,7 +146,7 @@ function QuestionSheet({ item, index, total, onAnswer }: {
   total: number;
   onAnswer: Props['onAnswer'];
 }) {
-  const questions = item.questions;
+  const questions = normalizeUserQuestions(item.questions, true);
   const [qi, setQi] = useState(0);
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [custom, setCustom] = useState<Record<string, string>>({});
@@ -154,15 +155,18 @@ function QuestionSheet({ item, index, total, onAnswer }: {
   const q: UserQuestion | undefined = questions[qi];
   const last = qi >= questions.length - 1;
 
-  const values = Object.fromEntries(questions.map((question) => [
-    question.id,
-    custom[question.id]?.trim()
-      ? question.multiple
-        ? [...(picked[question.id] ?? []), custom[question.id].trim()]
-        : [custom[question.id].trim()]
-      : picked[question.id] ?? [],
-  ]));
-  const ready = questions.every((question) => question.required === false || values[question.id].length);
+  const values = Object.fromEntries(questions.flatMap((question) => {
+    const text = custom[question.id]?.trim();
+    const selected = picked[question.id] ?? [];
+    if (question.customFieldId) {
+      return [...(selected.length && (question.multiple || !text) ? [[question.id, selected]] : []), ...(text ? [[question.customFieldId, [text]]] : [])];
+    }
+    return [[question.id, text ? question.multiple ? [...selected, text] : [text] : selected]];
+  }));
+  const isAnswered = (question: UserQuestion, answers = values) =>
+    question.required === false || answers[question.id]?.length
+    || (question.customFieldId && answers[question.customFieldId]?.length);
+  const ready = questions.every((question) => isAnswered(question));
 
   const submit = async (answer: UserInputAnswer) => {
     if (busy) return;
@@ -209,13 +213,14 @@ function QuestionSheet({ item, index, total, onAnswer }: {
       return;
     }
     const withThis = { ...values, [q.id]: [value] };
-    if (questions.every((question) => question.required === false || withThis[question.id].length)) {
+    if (q.customFieldId) delete withThis[q.customFieldId];
+    if (questions.every((question) => isAnswered(question, withThis))) {
       void submit({ answers: withThis });
     }
   };
 
   const typed = custom[q.id] ?? '';
-  const answeredHere = (values[q.id] ?? []).length > 0;
+  const answeredHere = isAnswered(q);
   // Writing instead of picking answers this question; on the last one it sends everything.
   const sendTyped = () => {
     if (!typed.trim()) return;
@@ -242,6 +247,7 @@ function QuestionSheet({ item, index, total, onAnswer }: {
             key={o.value}
             name={o.label}
             description={o.description}
+            disabled={busy}
             role={q.multiple ? 'checkbox' : 'radio'}
             ariaChecked={q.multiple ? (picked[q.id] ?? []).includes(o.value) : (picked[q.id] ?? [])[0] === o.value && !typed.trim()}
             checked={q.multiple ? (picked[q.id] ?? []).includes(o.value) : undefined}
@@ -249,7 +255,7 @@ function QuestionSheet({ item, index, total, onAnswer }: {
           />
         ))}
       </div>
-      {(q.multiple || !q.options.length) && (
+      {(q.multiple || !q.options.length || q.required === false) && (
         <div className="sheet-next">
           <button
             type="button"

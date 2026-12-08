@@ -499,6 +499,240 @@ def test_idle_canceled_step_with_corrupt_payload_retires_turn_without_cancel_rpc
         thread.join(timeout=2)
 
 
+@pytest.mark.parametrize("reconnect_mode", ["transport_retry", "endpoint_refresh"])
+@pytest.mark.parametrize("drop_method", ["GetCascadeTrajectory", "GetCascadeTrajectorySteps"])
+def test_antigravity_reconnect_grace_tolerates_transient_canceled_step_then_resumes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reconnect_mode: str,
+    drop_method: str,
+) -> None:
+    """After an LS restart reconnect, a brief IDLE cancelled step must wait for auto-resume."""
+    import loopx.capabilities.native_chat.antigravity_adapter as agy_mod
+    from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
+    from loopx.chat_agent import CodexChatAgentError
+
+    sent_prompts: list[str] = []
+    cancel_calls = 0
+    traj_polls = 0
+    injected_drop = False
+    refreshed = False
+
+    def _steps_for_poll(poll: int) -> list[dict[str, object]]:
+        base: list[dict[str, object]] = [
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": "2026-12-05T10:35:00Z", "executionId": "exec-r1"},
+                "userInput": {"items": [{"text": sent_prompts[-1]}]},
+            },
+        ]
+        if poll == 1 or (poll == 2 and drop_method == "GetCascadeTrajectorySteps"):
+            base.append({
+                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                "status": "CORTEX_STEP_STATUS_RUNNING",
+                "metadata": {"createdAt": "2026-12-05T10:36:00Z", "executionId": "exec-r1"},
+                "runCommand": {"commandLine": "echo working"},
+            })
+            return base
+        base.append({
+            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+            "status": "CORTEX_STEP_STATUS_CANCELED",
+            "metadata": {"createdAt": "2026-12-05T10:36:00Z", "executionId": "exec-r1"},
+            "runCommand": {"commandLine": "echo working"},
+        })
+        if poll in {2, 3}:
+            return base
+        base.append({
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T10:38:31Z",
+                "executionId": "exec-r1",
+                "source": "CORTEX_STEP_SOURCE_SYSTEM",
+            },
+        })
+        if poll == 4:
+            base.append({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_GENERATING",
+                "metadata": {"createdAt": "2026-12-05T10:38:32Z", "executionId": "exec-r1"},
+                "plannerResponse": {"response": "Resuming after server restart..."},
+            })
+            return base
+        base.append({
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"createdAt": "2026-12-05T10:38:40Z", "executionId": "exec-r1"},
+            "plannerResponse": {
+                "response": "Completed cleanly after server restart.",
+                "stopReason": "STOP_REASON_STOP_PATTERN",
+            },
+        })
+        return base
+
+    def _fake_rpc(url: str, token: str, method: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+        nonlocal cancel_calls, traj_polls, injected_drop
+        if method == "GetCascadeModelConfigData":
+            return {
+                "clientModelConfigs": [{
+                    "modelId": "gemini-4-argon-high",
+                    "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"},
+                }]
+            }
+        if method == "StartCascade":
+            return {"cascadeId": "cascade-restart-resume"}
+        if method == "SendUserCascadeMessage":
+            items = payload.get("items")
+            assert isinstance(items, list) and items and isinstance(items[0], dict)
+            sent_prompts.append(str(items[0].get("text") or ""))
+            return {}
+        if method == "GetCascadeTrajectory":
+            if not sent_prompts:
+                return {"trajectory": {"cascadeId": "cascade-restart-resume"}, "numTotalSteps": 0, "status": "CASCADE_RUN_STATUS_IDLE"}
+            if drop_method == method and traj_polls == 1 and not injected_drop:
+                injected_drop = True
+                raise CodexChatAgentError("connection reset", gate=None, error_code="antigravity_transport_error")
+            traj_polls += 1
+            steps = _steps_for_poll(traj_polls)
+            running_polls = {1, 2, 4} if drop_method == "GetCascadeTrajectorySteps" else {1, 4}
+            status = "CASCADE_RUN_STATUS_RUNNING" if traj_polls in running_polls else "CASCADE_RUN_STATUS_IDLE"
+            return {"trajectory": {"cascadeId": "cascade-restart-resume"}, "numTotalSteps": len(steps), "status": status}
+        if method == "GetCascadeTrajectorySteps":
+            if drop_method == method and traj_polls == 2 and not injected_drop:
+                injected_drop = True
+                raise CodexChatAgentError("connection reset", gate=None, error_code="antigravity_transport_error")
+            steps = _steps_for_poll(traj_polls)
+            raw_start, raw_end = payload.get("startIndex"), payload.get("endIndex")
+            start_idx = raw_start if isinstance(raw_start, int) else 0
+            end_idx = raw_end if isinstance(raw_end, int) else len(steps)
+            return {"steps": steps[start_idx:end_idx]}
+        if method == "CancelCascadeInvocation":
+            cancel_calls += 1
+            return {}
+        raise AssertionError(f"unexpected RPC method: {method}")
+
+    monkeypatch.setattr(agy_mod, "_rpc_post", _fake_rpc)
+    monkeypatch.setenv("ANTIGRAVITY_LS_URL", "http://127.0.0.1:49999")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-csrf-token")
+    adapter = AntigravityAdapter.start(
+        work_dir=tmp_path,
+        objective="Test server-restart cancelled-step grace window.",
+    )
+    monkeypatch.setattr(adapter._interrupted, "wait", lambda _sec=None: False)
+    if reconnect_mode == "endpoint_refresh":
+        def _refresh(*_args: object, **_kwargs: object) -> bool:
+            nonlocal refreshed
+            refreshed = True
+            return True
+
+        monkeypatch.setattr(adapter, "_refresh_endpoint", _refresh)
+    else:
+        monkeypatch.setattr(adapter, "_refresh_endpoint", lambda *_a, **_kw: False)
+
+    result = adapter.start_turn("resume after restart")
+    assert result["message"] == "Completed cleanly after server restart."
+    assert len(sent_prompts) == 1
+    assert cancel_calls == 0
+    assert traj_polls >= 5
+    if reconnect_mode == "endpoint_refresh":
+        assert refreshed is True
+
+
+def test_antigravity_reconnect_grace_fails_once_grace_expires_on_persistent_canceled_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a post-reconnect cancelled cascade never resumes before grace expires, fail truthfully."""
+    import loopx.capabilities.native_chat.antigravity_adapter as agy_mod
+    from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
+    from loopx.chat_agent import CodexChatAgentError
+
+    sent_prompts: list[str] = []
+    cancel_calls = 0
+    traj_polls = 0
+    idle_canceled_polls = 0
+    injected_drop = False
+    fake_now = [100.0]
+
+    def _fake_rpc(url: str, token: str, method: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+        nonlocal cancel_calls, traj_polls, idle_canceled_polls, injected_drop
+        if method == "GetCascadeModelConfigData":
+            return {
+                "clientModelConfigs": [{
+                    "modelId": "gemini-4-argon-high",
+                    "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"},
+                }]
+            }
+        if method == "StartCascade":
+            return {"cascadeId": "cascade-restart-dead"}
+        if method == "SendUserCascadeMessage":
+            items = payload.get("items")
+            assert isinstance(items, list) and items and isinstance(items[0], dict)
+            sent_prompts.append(str(items[0].get("text") or ""))
+            return {}
+        if method == "GetCascadeTrajectory":
+            if not sent_prompts:
+                return {"trajectory": {"cascadeId": "cascade-restart-dead"}, "numTotalSteps": 0, "status": "CASCADE_RUN_STATUS_IDLE"}
+            if traj_polls == 1 and not injected_drop:
+                injected_drop = True
+                raise CodexChatAgentError("connection reset", gate=None, error_code="antigravity_transport_error")
+            traj_polls += 1
+            if traj_polls == 1:
+                return {"trajectory": {"cascadeId": "cascade-restart-dead"}, "numTotalSteps": 2, "status": "CASCADE_RUN_STATUS_RUNNING"}
+            idle_canceled_polls += 1
+            return {"trajectory": {"cascadeId": "cascade-restart-dead"}, "numTotalSteps": 2, "status": "CASCADE_RUN_STATUS_IDLE"}
+        if method == "GetCascadeTrajectorySteps":
+            step_status = "CORTEX_STEP_STATUS_RUNNING" if traj_polls == 1 else "CORTEX_STEP_STATUS_CANCELED"
+            steps = [
+                {
+                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "metadata": {"createdAt": "2026-12-05T10:35:00Z", "executionId": "exec-r2"},
+                    "userInput": {"items": [{"text": sent_prompts[-1]}]},
+                },
+                {
+                    "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                    "status": step_status,
+                    "metadata": {"createdAt": "2026-12-05T10:36:00Z", "executionId": "exec-r2"},
+                    "runCommand": {"commandLine": "echo dead"},
+                },
+            ]
+            raw_start, raw_end = payload.get("startIndex"), payload.get("endIndex")
+            start_idx = raw_start if isinstance(raw_start, int) else 0
+            end_idx = raw_end if isinstance(raw_end, int) else len(steps)
+            return {"steps": steps[start_idx:end_idx]}
+        if method == "CancelCascadeInvocation":
+            cancel_calls += 1
+            return {}
+        raise AssertionError(f"unexpected RPC method: {method}")
+
+    import time
+
+    monkeypatch.setattr(agy_mod, "_rpc_post", _fake_rpc)
+    monkeypatch.setattr(agy_mod, "ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC", 2.0)
+    monkeypatch.setattr(time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setenv("ANTIGRAVITY_LS_URL", "http://127.0.0.1:49999")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-csrf-token")
+    adapter = AntigravityAdapter.start(
+        work_dir=tmp_path,
+        objective="Test server-restart grace expiry on permanent cancellation.",
+    )
+    monkeypatch.setattr(adapter, "_refresh_endpoint", lambda *_a, **_kw: False)
+
+    def _advance_wait(sec: float | None = None) -> bool:
+        fake_now[0] += float(sec or 0.5)
+        return False
+
+    monkeypatch.setattr(adapter._interrupted, "wait", _advance_wait)
+    with pytest.raises(CodexChatAgentError, match="cancelled step") as exc_info:
+        adapter.start_turn("permanent cancel after restart")
+    assert exc_info.value.error_code == "upstream_transport_failure"
+    assert cancel_calls == 0
+    assert adapter._active_turn_id is None
+    assert idle_canceled_polls >= 2
+
+
 def test_chat_store_reexports_preserve_caller_imports_and_mypy_contracts() -> None:
     from loopx import chat_store
     from loopx.control_plane.collaboration import source_chat_observation

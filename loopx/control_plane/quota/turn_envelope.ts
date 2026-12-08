@@ -49,11 +49,13 @@ import {
 } from "./context_strategy_decision.ts";
 import {
   contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectQuotaDiagnostics,
-  referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
+  quotaSummaryReferences, referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
+  TODO_CONTEXT_REFERENCE_INSTRUCTION,
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
 import { compactRoutineSettlementPlan, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
 import {
+  deriveWorkLaneObligationId,
   interpretQuotaShouldRunPacket, assertSupportedQuotaPacket,
   settlementIdentityFromPlan, settlementIdentityPayload, type JsonObject,
 } from "../effect_program.ts";
@@ -920,7 +922,7 @@ function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
     writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
 }
 
-function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean): JsonObject {
+function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean, numberTokens?: unknown): JsonObject {
   const context = {...decision};
   // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
@@ -986,10 +988,20 @@ function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean)
     context.replan_action_packet = {...packet, writeback_contract: replanAuthoringContract(decision)};
   delete interaction.cli_channel;
   context.interaction_contract = interaction;
-  // The work is already selected. Keep every candidate and unknown fact,
-  // while omitting the empty diagnostic lanes of known Todo summaries.
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
-  return contextProjectionChanges(decision, ordinary ? omitEmptyTaskTodoLanes(context) : context);
+  const view = ordinary ? omitEmptyTaskTodoLanes(context) : context;
+  const projection = contextProjectionChanges(decision, view);
+  if (!ordinary || Object.hasOwn(view, "context_reference_instruction")) return projection;
+  // Use the same in-view references as the attached reader. The complete
+  // checked source and the original literal row retain all work facts.
+  const guidance = {context_reference_instruction: TODO_CONTEXT_REFERENCE_INSTRUCTION};
+  const rows = quotaSummaryReferences(view, Buffer.byteLength(JSON.stringify(guidance), "utf8"),
+    contextSourceIdentity(decision, numberTokens));
+  if (rows.length) projection.changes.push(
+    ...rows.map(({path, value}) => ({path, value})),
+    {path: ["context_reference_instruction"], value: TODO_CONTEXT_REFERENCE_INSTRUCTION},
+  );
+  return projection;
 }
 
 /** A current private plan stores its one admitted source and transport header.
@@ -1053,6 +1065,38 @@ function admittedDriverLineage(work: JsonObject, decision: JsonObject | null,
   };
 }
 
+/** This projection identifies the captured input for inspection. A source
+ * page cannot authorize host invocation, durable writeback or quota spend. */
+function materialReviewPreview(decision: JsonObject): JsonObject | null {
+  const lane = object(decision.work_lane_contract);
+  const agent = object(decision.agent_identity);
+  const inbox = object(object(object(decision.goal_boundary).capabilities).lark_event_inbox);
+  const binding = object(inbox.binding);
+  const urgency = object(inbox.urgency);
+  const interaction = object(decision.interaction_contract);
+  const channel = object(interaction.agent_channel);
+  const page = lane.material_review_page_ref;
+  if (decision.effective_action !== EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE ||
+      decision.should_run !== true || decision.normal_delivery_allowed !== true ||
+      decision.requires_user_action !== false || object(interaction.user_channel).action_required !== false ||
+      channel.must_attempt !== true || channel.delivery_allowed !== true || selectedWorkTodoId(decision) ||
+      typeof decision.goal_id !== "string" || !decision.goal_id.trim() ||
+      typeof agent.agent_id !== "string" || !agent.agent_id.trim() || agent.registered !== true ||
+      (decision.agent_id != null && decision.agent_id !== agent.agent_id) ||
+      lane.schema_version !== "work_lane_contract_v1" || lane.lane !== "operator_inbox_material_review" ||
+      lane.obligation !== "drain_operator_inbox_material_review_due" || lane.must_attempt_work !== true ||
+      inbox.enabled !== true || binding.status !== "verified" || binding.binding_verified !== true ||
+      binding.config_available !== true || binding.digest_recorded !== true ||
+      urgency.material_review_due !== true || urgency.reply_due !== false ||
+      !Number.isSafeInteger(lane.material_review_count) || Number(lane.material_review_count) < 1 ||
+      lane.material_review_count !== urgency.material_review_count ||
+      typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page) || page !== urgency.material_review_page_ref) {
+    return null;
+  }
+  return {goal_id: decision.goal_id, agent_id: agent.agent_id, material_review_page_ref: page,
+    material_review_count: lane.material_review_count};
+}
+
 export function completePlanningFacts(request: JsonObject): JsonObject {
   if (Object.hasOwn(request, "envelope")) {
     throw new EffectRuntimeRequestError("complete planning requires one source without an executor adapter");
@@ -1068,7 +1112,10 @@ export function completePlanningFacts(request: JsonObject): JsonObject {
       identityError = error.message;
     }
   }
-  return {...lineage, work, source_decision_hash: decisionSourceHash(decision),
+  const material = request.inspect_material === true && lineage.route === "ready_for_host" &&
+    !lineage.todo_id && !scopedIdentity && !identityError ? materialReviewPreview(decision) : null;
+  return {...lineage, ...(material ? {route: "blocked", material_review_source: material} : {}),
+    work, source_decision_hash: decisionSourceHash(decision),
     action_source_hash: canonicalHash(turnEnvelopeActionSignatureDocument(work)),
     scoped_settlement_identity: scopedIdentity, scoped_identity_error: identityError,
     ...(request.include_selected_work_basis === true ? {selected_work_basis: selectedWorkLaunchBasis(decision)} : {}),
@@ -1899,7 +1946,8 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
       ...(request.include_model_context === true
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null)} : {}),
+          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null,
+            request.source_number_tokens)} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
   }
@@ -2069,9 +2117,98 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "replan_settlement_identity") return {identity: turnEnvelopeReplanSettlementIdentity(
     requireJsonObject(request.envelope, "turn_envelope"), request.turn_instance_id,
   )};
+  if (operation === "work_lane_obligation_id") return {
+    work_lane_obligation_id: workLaneObligationIdFromDecision(
+      requireJsonObject(request.decision, "decision"),
+    ),
+  };
   if (operation === "envelope_signature") return turnEnvelopeActionSignatureDocument(request.envelope);
   if (operation === "quota_signature") return quotaActionSignatureDocument(request.payload, request.source_number_tokens);
   throw new EffectRuntimeRequestError("turn envelope operation is unsupported");
+}
+
+const SCOPED_WORK_LANE_ACTIONS: Readonly<Record<string, { lane: string; obligation: string }>> = {
+  [EffectiveAction.LARK_INBOX_REPLY_DUE]: {
+    lane: "lark_event_inbox",
+    obligation: "drain_lark_inbox_reply_due",
+  },
+  [EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE]: {
+    lane: "operator_inbox_material_review",
+    obligation: "drain_operator_inbox_material_review_due",
+  },
+};
+
+function workLaneObligationIdFromParts(parts: {
+  effectiveAction: unknown;
+  shouldRun: unknown;
+  mustAttempt: unknown;
+  deliveryAllowed: unknown;
+  goalId: unknown;
+  agentId: unknown;
+  lane: JsonObject;
+}): string | null {
+  const effectiveAction = typeof parts.effectiveAction === "string" ? parts.effectiveAction : "";
+  const spec = SCOPED_WORK_LANE_ACTIONS[effectiveAction];
+  if (!spec || parts.shouldRun !== true || parts.mustAttempt !== true || parts.deliveryAllowed !== true) {
+    return null;
+  }
+  const goalId = typeof parts.goalId === "string" ? parts.goalId.trim() : "";
+  const agentId = typeof parts.agentId === "string" ? parts.agentId.trim() : "";
+  if (!goalId || !agentId) return null;
+  if (
+    parts.lane.schema_version !== "work_lane_contract_v1" ||
+    parts.lane.lane !== spec.lane ||
+    parts.lane.obligation !== spec.obligation ||
+    parts.lane.must_attempt_work !== true
+  ) {
+    return null;
+  }
+  let materialPageRef: string | null = null;
+  if (effectiveAction === EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE) {
+    const rawPage = parts.lane.material_review_page_ref;
+    if (rawPage !== undefined && rawPage !== null) {
+      if (typeof rawPage !== "string" || !ENVELOPED_SHA256_PATTERN.test(rawPage)) {
+        return null;
+      }
+      materialPageRef = rawPage;
+    }
+  }
+  return deriveWorkLaneObligationId({
+    goal_id: goalId,
+    agent_id: agentId,
+    effective_action: effectiveAction,
+    lane: spec.lane,
+    obligation: spec.obligation,
+    material_review_page_ref: materialPageRef,
+  });
+}
+
+export function workLaneObligationIdFromDecision(decision: JsonObject): string | null {
+  if (selectedWorkTodoId(decision) !== null) return null;
+  const agentChannel = object(object(decision.interaction_contract).agent_channel);
+  const agentId = decision.agent_id ?? object(decision.agent_identity).agent_id;
+  return workLaneObligationIdFromParts({
+    effectiveAction: decision.effective_action,
+    shouldRun: decision.should_run,
+    mustAttempt: agentChannel.must_attempt,
+    deliveryAllowed: agentChannel.delivery_allowed,
+    goalId: decision.goal_id,
+    agentId,
+    lane: object(decision.work_lane_contract),
+  });
+}
+
+function expectedWorkLaneObligationId(work: JsonObject): string | null {
+  const action = object(work.action);
+  return workLaneObligationIdFromParts({
+    effectiveAction: work.effective_action,
+    shouldRun: work.should_run,
+    mustAttempt: action.must_attempt,
+    deliveryAllowed: action.delivery_allowed,
+    goalId: work.goal_id,
+    agentId: work.agent_id,
+    lane: object(object(work.contract_capsule).work_lane_contract),
+  });
 }
 
 /** A scoped planning identity comes from the signed quota plan, never a Host
@@ -2089,19 +2226,38 @@ function scopedTurnSettlementIdentity(work: JsonObject, turnInstanceId?: unknown
   const plan = Object.keys(object(writeback.settlement_plan)).length ? object(writeback.settlement_plan)
     : {identity: writeback.settlement_identity};
   const raw = object(plan.identity);
-  if (raw.replan_obligation_id == null && raw.request_subject == null && raw.binding_kind !== "autonomous_replan") return null;
+  if (
+    raw.replan_obligation_id == null &&
+    raw.request_subject == null &&
+    raw.work_lane_obligation_id == null &&
+    raw.binding_kind !== "autonomous_replan" &&
+    raw.binding_kind !== "work_lane"
+  ) {
+    return null;
+  }
   const parsed = settlementIdentityFromPlan({settlement_plan: plan});
   if (parsed.failure !== null) throw new EffectRuntimeRequestError(parsed.failure.reason);
   const identity = parsed.value;
-  if ((identity.binding_kind === "request" ? work.effective_action !== EffectiveAction.NORMAL_RUN
-        : work.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED)
+  const expectedWorkLane = identity.binding_kind === "work_lane"
+    ? expectedWorkLaneObligationId(work)
+    : null;
+  const actionMatches = identity.binding_kind === "request"
+    ? work.effective_action === EffectiveAction.NORMAL_RUN
+    : identity.binding_kind === "work_lane"
+      ? expectedWorkLane !== null && identity.work_lane_obligation_id === expectedWorkLane
+      : work.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
+  if (!actionMatches
       || selectedWorkTodoId({selected_todo: object(work.action).selected_todo,
         task_orchestration_contract: work.task_orchestration_contract}) !== null
-      || !["autonomous_replan", "request"].includes(identity.binding_kind)
+      || !["autonomous_replan", "request", "work_lane"].includes(identity.binding_kind)
       || identity.goal_id !== work.goal_id || identity.agent_id !== work.agent_id
       || turnInstanceId != null && identity.turn_instance_id !== turnInstanceId
       || identity.binding_kind === "autonomous_replan" && identity.replan_obligation_id !== object(work.replan_action_packet).obligation_id) {
-    throw new EffectRuntimeRequestError("Turn replan settlement identity does not match its signed quota admission");
+    throw new EffectRuntimeRequestError(
+      identity.binding_kind === "work_lane"
+        ? "Turn work lane settlement identity does not match its signed quota admission"
+        : "Turn replan settlement identity does not match its signed quota admission",
+    );
   }
   return settlementIdentityPayload(identity);
 }

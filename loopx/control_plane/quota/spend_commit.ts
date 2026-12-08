@@ -581,6 +581,11 @@ function buildSpendRecord(
     if (todoId) record.todo_id = todoId;
     if (replanId) record.replan_obligation_id = replanId;
     const identity = jsonObject(request.preview.settlement_identity);
+    const workLaneId = optionalString(
+      request.preview.work_lane_obligation_id ?? identity?.work_lane_obligation_id,
+      "preview.work_lane_obligation_id",
+    );
+    if (workLaneId) record.work_lane_obligation_id = workLaneId;
     if (identity) record.settlement_identity = identity;
   }
   return record;
@@ -742,6 +747,7 @@ function indexRecordFor(
     "turn_instance_id",
     "todo_id",
     "replan_obligation_id",
+    "work_lane_obligation_id",
     "settlement_identity",
   ]) {
     if (record[field] !== undefined && record[field] !== null && record[field] !== "") {

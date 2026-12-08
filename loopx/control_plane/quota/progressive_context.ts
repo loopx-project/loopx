@@ -14,10 +14,11 @@ import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier} from "../goals/outcome_re
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboundActionSelection, selectedWorkTodoId}
   from "../work_items/interaction_contract.ts";
 import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
-  type ProjectionSourceValues} from "./diagnostic_projection.ts";
+  TODO_CONTEXT_REFERENCE_INSTRUCTION, type ProjectionSourceValues} from "./diagnostic_projection.ts";
 import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
+import {quotaTurnContextInputPaths} from "../turn_driver/capability_context.ts";
 import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
 import {capturedSuggestedOutcomeIds, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
@@ -117,6 +118,9 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
       agent.next_task_action != null || work?.complete !== true || work.selected_todo_text_verified !== true ||
       work.selected_todo_ref !== "selected_todo" || work.unavailable_context != null || user?.action_required !== false ||
       scheduler?.action !== "run_now") return undefined;
+  // Inline work can run before its reader is opened. Keep the ordinary
+  // capture reader when it carries additional validated model input.
+  if (selectedTurnContextPaths(context).length) return undefined;
   const plan = jsonObject(cli?.settlement_plan), identity = readySettlementIdentity(context, interaction, plan);
   if (!identity || plan?.schema_version !== "quota_settlement_plan_v2") return undefined;
   const app = jsonObject(scheduler.app_automation);
@@ -930,10 +934,7 @@ export function progressiveContextPlan(request: JsonObject,
     if (scope.marker_path) instructions.push({path: scope.marker_path, value: pointer(scope.path)});
   }
   if (!deferred.length && !references.length) return unchanged;
-  if (references.length) instructions.push({path: ["context_reference_instruction"], value:
-    "A Todo row with context_ref is exactly the complete row at that JSON pointer in THIS required view. "
-    + "Use that row for every referenced lane; all constraints, evidence, ownership and order still apply. "
-    + "No detail read or older baseline is needed. Missing target content requires recovery of this same capture before dependent work."});
+  if (references.length) instructions.push({path: ["context_reference_instruction"], value: TODO_CONTEXT_REFERENCE_INSTRUCTION});
   return {deferred, instructions, ...(references.length ? {references} : {})};
 }
 
@@ -1142,12 +1143,15 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
   const openingBudget = typeof firstReadBytes === "number" && Number.isSafeInteger(firstReadBytes) && firstReadBytes > 0
     ? firstReadBytes : undefined;
   const withReader = request.include_initial_read_plan === true;
+  const contributionPaths = withReader || request.observe_first_read === true
+    ? selectedTurnContextPaths(requireJsonObject(request.context, "captured contribution source")) : [];
   const prepare = (projection: JsonObject) => {
     const sourceValues: ProjectionSourceValues = new WeakMap();
     const required = requiredNativeContext(request, sourceValues, projection);
     const observe = request.observe_first_read === true && !!jsonObject(required.context.selected_todo)?.todo_id;
     const groups = observe || withReader
-      ? initialContextReadGroups(required.context, decisionFields, openingBudget, request.include_vision_detail === true)
+      ? initialContextReadGroups(required.context, decisionFields, openingBudget, request.include_vision_detail === true,
+        contributionPaths)
       : undefined;
     const openingSplit = withReader && groups ? prepareInitialOpening(required.context, groups, exactBody?.path) : undefined;
     const pointers = groups ? [...groups.opening, ...groups.remaining] : [];
@@ -1494,8 +1498,27 @@ function managerReturnAttention(agenda: JsonObject | undefined): JsonObject | un
   return attention;
 }
 
+function selectedTurnContextPaths(context: JsonObject): Path[] {
+  if (context.schema_version !== COMPLETE_TURN_DECISION_VERSION || context.ok !== true ||
+      context.should_run !== true || !normalWorkReadContext(context) ||
+      !Array.isArray(context.turn_context_contributions) || !context.turn_context_contributions.length) return [];
+  const cli = jsonObject(jsonObject(context.interaction_contract)?.cli_channel);
+  const identity = jsonObject(jsonObject(cli?.settlement_plan)?.identity);
+  const receipt = jsonObject(context.heartbeat_receipt);
+  const selected = jsonObject(context.selected_todo);
+  const prepared = jsonObject(cli?.execution_preparation);
+  const agentId = jsonObject(context.agent_identity)?.agent_id;
+  if (cli?.selection_required === true || cli?.turn_binding_required === true ||
+      (prepared && (prepared.state !== "ready" || prepared.todo_id !== selected?.todo_id)) ||
+      receipt?.settlement_binding_owed === true || !identity || typeof agentId !== "string" ||
+      identity.agent_id !== agentId || identity.goal_id !== context.goal_id ||
+      typeof identity.todo_id !== "string" || identity.todo_id !== selected?.todo_id ||
+      !isDeepStrictEqual(identity, receipt?.settlement_identity)) return [];
+  return quotaTurnContextInputPaths(context, agentId);
+}
+
 function initialContextReadGroups(context: JsonObject, decisionFields: readonly string[], openingBudget?: number,
-    includeVisionDetail = false): {
+    includeVisionDetail = false, contributionPaths: Path[] = selectedTurnContextPaths(context)): {
   opening: string[]; remaining: string[]; deferredSuggestedOutcomes?: string[];
 } {
   const object = (value: unknown): JsonObject | undefined =>
@@ -1673,6 +1696,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   // its read obligations in one independently readable opening. The rest is
   // still required under the original ordering and authority.
   const opening = pointers.splice(0);
+  for (const path of contributionPaths) include(...path);
   include(...work, "user_todos");
   // A complete scoped preference can be larger than a reader page. Visit
   // current narrative sources first, with their availability and provenance,

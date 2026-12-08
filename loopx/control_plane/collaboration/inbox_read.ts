@@ -7,7 +7,8 @@ import {basename, dirname, isAbsolute, join, resolve, toNamespacedPath} from "no
 import {setImmediate as yieldToRuntime} from "node:timers/promises";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {atomicWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
+import {atomicWriteJson, claimFileMutationLock, mutationLockOwner,
+  releaseFileMutationLockClaim, withFileMutationLock} from "../effect_runtime_io.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {normalizeManagerReturnDeliveryAttempt, returnReconciliationMode} from "./return_delivery.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
@@ -456,16 +457,11 @@ function outgoingEntry(source: InboxSource, operation: JsonObject): JsonObject {
 }
 const PEER_RETURN_CURSOR = /^1:([a-f0-9]{64}):([a-f0-9]{64}):(conclusion(?:-[0-9]{8})?)$/u;
 
-function peerReturnPage(source: InboxSource, params: JsonObject): PeerReturnPage | null {
-  if (params.turn_instance_id == null && params.cursor == null) return null;
-  const turn = requireNonEmptyString(params.turn_instance_id, "work Turn identity");
-  if (!TURN_INSTANCE_ID.test(turn)) fail("work Turn identity is invalid");
-  if (params.mark_read !== true) fail("a bound peer result read is required");
-  const scope = digest(["peer_returns_v1", source.root, target(source), turn]);
-  if (params.cursor == null) return {scope, afterOperation: "", afterResult: ""};
-  const match = typeof params.cursor === "string"
-    ? PEER_RETURN_CURSOR.exec(params.cursor)
-    : null;
+function peerReturnPage(source: InboxSource, cursor: unknown, turn: unknown): PeerReturnPage {
+  if (turn != null && (typeof turn !== "string" || !TURN_INSTANCE_ID.test(turn))) fail("work Turn identity is invalid");
+  const scope = digest(["peer_returns_v1", source.root, target(source), turn ?? null]);
+  if (cursor == null) return {scope, afterOperation: "", afterResult: ""};
+  const match = typeof cursor === "string" ? PEER_RETURN_CURSOR.exec(cursor) : null;
   if (!match) fail("invalid peer result cursor");
   const [, suppliedScope, afterOperation, afterResult] = match;
   if (suppliedScope !== scope) fail("peer result cursor scope mismatch");
@@ -916,6 +912,31 @@ function receiverWork(source: InboxSource, items: JsonObject[]): {observations: 
 }
 
 export async function readCollaborationInbox(params: JsonObject): Promise<JsonObject> {
+  if (params.goal_lock_witness === undefined) return readInboxWithMailbox(params);
+  if (!(params.operation === "record_read" || params.operation === "receiver_read"
+      || params.operation === "returns" && params.mark_read === true)) fail("invalid Inbox Goal lock handoff operation");
+  const lock = requireJsonObject(params.goal_lock_witness, "final Inbox Goal lock");
+  const registry = requireNonEmptyString(lock.registry_path, "registry path");
+  const goal = requireNonEmptyString(params.goal_id, "Goal");
+  const token = requireNonEmptyString(lock.token, "Goal lock token");
+  const pid = requireInteger(lock.pid, "Goal lock owner");
+  const target = join(dirname(registry), ".loopx", "lifecycle", "goal-instance", "guards",
+    createHash("sha256").update(goal).digest("hex") + ".guard");
+  if (resolve(registry) !== registry || target !== lock.target || pid <= 0) fail("invalid Inbox Goal lock handoff");
+  const claim = await claimFileMutationLock(target, token);
+  if (!claim) fail("Inbox Goal lock changed; repeat the read");
+  try {
+    const owner = await mutationLockOwner(target);
+    if (owner?.token !== token || owner.pid !== pid) fail("Inbox Goal lock changed; repeat the read");
+    return await readInboxWithMailbox(params);
+  } finally {
+    // Python still owns the guard, including any work after this response.
+    // If it has exited, the next acquirer can reclaim the marker after this claim.
+    await releaseFileMutationLockClaim(claim).catch(() => {});
+  }
+}
+
+async function readInboxWithMailbox(params: JsonObject): Promise<JsonObject> {
   const runtime = requireNonEmptyString(params.runtime_root, "runtime root");
   if (!isAbsolute(runtime)) fail("inbox runtime root must be absolute");
   const root = toNamespacedPath(join(runtime, ".local", "manager-context"));
@@ -994,7 +1015,12 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   }
   if (operation === "returns" || peerContinuation) {
     const query = peerContinuation ? {...params, operation: "returns", mark_read: true} : params;
-    const offered = await collectReturns(source, peerReturnPage(source, query), query.mark_read === true);
+    const scoped = peerContinuation || query.turn_instance_id != null || query.cursor != null;
+    if (!peerContinuation && scoped && (query.turn_instance_id == null || query.mark_read !== true)) {
+      fail("a bound peer result read is required");
+    }
+    const page = scoped ? peerReturnPage(source, query.cursor, query.turn_instance_id) : null;
+    const offered = await collectReturns(source, page, query.mark_read === true);
     if (query.mark_read === true) {
       const recorded = await recordReads(source, {...query, items: [], deliveries: offered.deliveries});
       omitUnavailablePeerReads(offered.view, recorded);
@@ -1033,7 +1059,7 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   const includeReturns = params.request_id == null && !nativeCursor
     && (params.attention_only !== true || params.cursor == null);
   const returns = includeReturns ? await collectReturns(source,
-    boundReader ? peerReturnPage(source, {...params, cursor: null, mark_read: true}) : null,
+    operation === "receiver_read" && !conversation ? peerReturnPage(source, null, params.turn_instance_id) : null,
     allowPartialReturns) : {view: {items: []}, deliveries: []};
   if ((returns.view.items as unknown[]).length || returns.view.unavailable_count) page.peer_returns = returns.view;
   const nativeResults = params.request_id == null && !conversation

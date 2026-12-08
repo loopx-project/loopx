@@ -25,12 +25,12 @@ from .codex_cli import (
     _run_codex_exec,
     codex_cli_event_session_id,
     normalize_codex_result,
-    prepare_codex_cli_input,
+    prepare_codex_controller_input,
 )
 from .decision_capture import open_regular_capture
 from .codex_sessions import codex_session_profile_digest
 from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
-from .executor import MATERIAL_HOST_RESULT_KINDS
+from .executor import MATERIAL_HOST_RESULT_KINDS, STOP_HOST_RESULT_KINDS, RoleReceiptRemediation
 from .host_failure import BuiltInHostError
 from .host_process_transport import HostOutputLines
 from .journal_store import remember_controller_turn, turn_journal_path, turn_runtime_artifact_mutation
@@ -38,6 +38,13 @@ from .journal_store import remember_controller_turn, turn_journal_path, turn_run
 
 def _object_schema(fields: dict[str, Any]) -> dict[str, Any]:
     return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+
+def _controller_decision_schema(result: dict[str, Any]) -> dict[str, Any]:
+    return _object_schema({
+        "instruction": {"type": ["string", "null"]},
+        "result": {"anyOf": [result, {"type": "null"}]},
+    })
 
 
 _WORKER_RESULT = _object_schema({"finding": {"type": "string"},
@@ -149,6 +156,7 @@ def run_codex_roles(
     model: str | None, reasoning_effort: str | None, timeout_seconds: float, write_scope: str,
     profile_digest: str,
     admission: FirstPartyHostGoalAdmission, record_observation: Callable[[Mapping[str, Any]], None],
+    receipt_remediation: RoleReceiptRemediation,
     inherited_sessions: Mapping[str, str] | None = None,
     operator_input_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -168,10 +176,19 @@ def run_codex_roles(
             raise BuiltInHostError("codex_role_deadline", failure_kind="executor_timeout")
         return seconds
 
-    prompt, result_schema = prepare_codex_cli_input(request, required_write_scope=write_scope)
+    prompt, result_schema, assessment_instructions = prepare_codex_controller_input(
+        request, required_write_scope=write_scope,
+    )
     options = _role_options(workspace, binary, remaining())
-    decision_schema = _object_schema({"instruction": {"type": ["string", "null"]},
-        "result": {"anyOf": [result_schema, {"type": "null"}]}})
+    # The model-facing schema follows the existing Worker-return requirement.
+    before_worker_schema = _controller_decision_schema({
+        **result_schema,
+        "properties": {
+            **result_schema["properties"],
+            "result_kind": {"type": "string", "enum": sorted(kind.value for kind in STOP_HOST_RESULT_KINDS)},
+        },
+    })
+    assessment_schema = _controller_decision_schema(result_schema)
     sessions = dict(inherited_sessions or {})
     observed_sessions: dict[str, str] = {}
     native_calls: dict[str, dict[str, Any]] = {}
@@ -210,8 +227,10 @@ def run_codex_roles(
             })
         return True
 
-    def send(role: str, message: str, schema: dict[str, Any], *, foreground: bool = False,
-             running_check: Callable[[], None] = check_running) -> dict[str, Any]:
+    def send(
+        role: str, message: str, schema: dict[str, Any], *, foreground: bool = False,
+        read_only: bool = False, running_check: Callable[[], None] = check_running,
+    ) -> dict[str, Any]:
         current_profile = codex_session_profile_digest(project=workspace, codex_bin=binary,
             home=Path(os.environ.get("CODEX_HOME") or "~/.codex"), model=model,
             reasoning_effort=reasoning_effort, sandbox="workspace_only")
@@ -222,8 +241,10 @@ def run_codex_roles(
             "input_sha256": hashlib.sha256(message.encode()).hexdigest(),
             "returned": False,
         }
+        if read_only:
+            call["receipt_correction"] = True
         previous = sessions.get(role)
-        if foreground and previous is None:
+        if (foreground or read_only) and previous is None:
             raise BuiltInHostError("original_controller_session_unavailable")
         # A foreground reply must match its known Controller. The Worker can
         # discover its identity concurrently, so only the main path snapshots peers.
@@ -281,10 +302,13 @@ def run_codex_roles(
         with tempfile.TemporaryDirectory(prefix="loopx-codex-role-") as directory:
             schema_path, output = Path(directory) / "schema.json", Path(directory) / "result.json"
             schema_path.write_text(json.dumps(schema), encoding="utf-8")
+            config_arguments = (
+                _role_options(workspace, binary, remaining(), read_only=True) if foreground or read_only else options
+            )
             command = _codex_command(codex_bin=binary, project=workspace, schema_path=schema_path,
                 output_path=output, sandbox=None, model=model, reasoning_effort=reasoning_effort,
                 session_id=previous, mcp_server=None, mcp_turn_environment={},
-                config_arguments=_role_options(workspace, binary, remaining(), read_only=True) if foreground else options)
+                config_arguments=config_arguments)
             if foreground:
                 running_check()
             else:
@@ -365,23 +389,45 @@ def run_codex_roles(
             pass
         return returned
 
-    message = prompt + (
-        "\nYou are the Controller for this admitted Turn. Inspect the workspace and delegate its work "
-        "to the isolated Worker through instruction. Give the Worker the task and relevant success criteria, "
-        "with no private Core data, Turn credentials, or authority. Check the returned artifacts and direct "
-        "corrections if needed. Return only the typed result to close the Turn, or a scoped instruction "
-        "to continue. Set the unused field to null. Core independently validates and settles the result."
-    )
+    message = (
+        "You are the Controller for this admitted Turn. Use the following complete Turn request as "
+        "the authority for the role pair. Inspect the workspace as needed. Before a Worker return, "
+        "return a scoped instruction through the instruction field so the Host can start the isolated Worker. "
+        "Delegate the admitted delivery work even when an existing artifact only needs verification. "
+        "Use a typed stop only when the contract requires stopping before dispatch. Include task and "
+        "success criteria without private Core data, Turn credentials, or authority. After a Worker return, verify its "
+        "artifacts and choose a further scoped instruction or the typed Turn result. Set the unused "
+        "field to null. Core independently validates and settles the result.\n\n"
+    ) + prompt
     while True:
-        decision = send("controller", message, decision_schema)
+        schema = assessment_schema if "worker" in native_calls else before_worker_schema
+        decision = send("controller", message, schema)
         instruction, result = decision.get("instruction"), decision.get("result")
         if result is not None:
             if instruction is not None or not isinstance(result, dict):
                 raise ValueError("Controller returned an ambiguous decision")
             if "worker" not in native_calls and result.get("result_kind") in MATERIAL_HOST_RESULT_KINDS:
                 raise ValueError("Controller material result requires a Worker return")
+            normalized = normalize_codex_result(request, result)
+            if "worker" in native_calls and (remediation := receipt_remediation(normalized)):
+                # A rejected receipt grants no new work. Resume only its original
+                # Controller with the existing deadline and a read-only profile.
+                correction = send(
+                    "controller",
+                    "Correct the original Turn receipt. Use the Worker result already delivered. "
+                    "Keep the original evidence and correct its contract fields. "
+                    "Do not change artifacts or request more work. When the admitted Goal path remains valid, "
+                    "reuse the current checkpoint with vision_unchanged_reason and leave agent_vision_json empty. "
+                    "Return only the corrected result.\n\n"
+                    + remediation + f"\n\nDelivery reference: {uuid.uuid4().hex}",
+                    _object_schema({"instruction": {"type": "null"}, "result": result_schema}),
+                    read_only=True,
+                )
+                if (correction.keys() == {"instruction", "result"} and correction["instruction"] is None
+                        and isinstance(correction["result"], dict)):
+                    normalized = normalize_codex_result(request, correction["result"])
             record_observation({"token_usage": {role: tokens for role, tokens in role_tokens.items() if tokens is not None}})
-            return normalize_codex_result(request, result)
+            return normalized
         if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 16000:
             raise ValueError("Controller returned an invalid scoped instruction")
         worker_input = (instruction + "\nReturn a finding and workspace-relative artifact references."
@@ -390,7 +436,10 @@ def run_codex_roles(
         report = _worker_report(returned, workspace)
         # The exact native user message identifies this delivery even when
         # successive Worker reports have identical content.
-        message = f"Worker return:\nDelivery reference: {uuid.uuid4().hex}\n{report}"
+        message = f"Worker return:\nDelivery reference: {uuid.uuid4().hex}\n"
+        if schema is before_worker_schema:
+            message += assessment_instructions + "\n\n"
+        message += report
 
 
 def recover_codex_role_result(
@@ -402,7 +451,11 @@ def recover_codex_role_result(
     calls = observation.get("native_calls")
     if isinstance(calls, Mapping):
         worker = calls.get("worker", {})
-        if not worker.get("returned") or calls["controller"]["sequence"] != worker["sequence"] + 1:
+        controller_call = calls.get("controller", {})
+        if not worker.get("returned"):
+            return None
+        expected_offset = 2 if controller_call.get("receipt_correction") is True else 1
+        if controller_call.get("sequence") != worker["sequence"] + expected_offset:
             return None
     digest = native_role_input_sha256(observation, "controller")
     controller = observation["sessions"].get("controller")

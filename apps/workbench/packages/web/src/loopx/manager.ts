@@ -9,6 +9,7 @@ import { mergeManagerWorkStep, type ManagerWorkStep } from './manager-steps';
 
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
+  origin?: 'native_loopx';
   id: string;
   role: 'user' | 'agent';
   text: string;
@@ -26,10 +27,27 @@ export interface ManagerEvent {
 
 export type ManagerTurnState = 'idle' | 'sending' | 'streaming' | 'stopping';
 
+/** An in-flight turn reported by `GET /api/chat/sessions/:id`, used to reattach SSE on reload/foreground. */
+export interface ManagerActiveTurn {
+  turnId: string;
+  status: string;
+  eventsPath: string;
+  startedAt: string | null;
+}
+
+export interface ManagerSessionSnapshot {
+  messages: ManagerMessage[];
+  activeTurn: ManagerActiveTurn | null;
+}
+
 export interface ManagerTurn {
   turnId: string;
   eventsPath: string;
   state: ManagerTurnState;
+  /** ISO timestamp when the turn began (from Core `started_at`/`created_at` or local send time). */
+  startedAt?: string;
+  /** Local ISO timestamp when the turn reached a terminal or idle state. */
+  endedAt?: string | null;
   /** Activity step labels in arrival order; the last one may still be running. */
   steps: string[];
   /** Bounded live-only Core step details; stored history remains authoritative. */
@@ -79,12 +97,17 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
 }
 
 /** Resume (or create) the person's manager session. Idempotent on the core. */
-export async function openManagerSession(token: string | undefined, signal?: AbortSignal, agentId?: string): Promise<{ sessionId: string; messages: ManagerMessage[] }> {
+export async function openManagerSession(
+  token: string | undefined,
+  signal?: AbortSignal,
+  agentId?: string,
+): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null }> {
   const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST', body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }), signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
-  return { sessionId: created.session_id, messages: await readManagerHistory(token, created.session_id, signal) };
+  const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
+  return { sessionId: created.session_id, messages: snapshot.messages, activeTurn: snapshot.activeTurn };
 }
 
 /** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
@@ -173,7 +196,7 @@ export async function switchManagerAgent(
   agentId: string,
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
-): Promise<{ sessionId: string; messages: ManagerMessage[] }> {
+): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null }> {
   const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
 
@@ -197,10 +220,87 @@ export async function switchManagerAgent(
   }
 }
 
+const TERMINAL_TURN_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'timed_out']);
+
+/** Canonical proxy path for one manager turn's SSE event stream. */
+export function buildManagerTurnEventsPath(sessionId: string, turnId: string): string {
+  return `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/events`;
+}
+
+function parseTimestampIso(raw: unknown): string | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return new Date(raw).toISOString();
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  return null;
+}
+
+/**
+ * Derive an attachable active turn from a Core session snapshot (`active_turn` and/or
+ * `session.active_turn_id`), excluding terminal turn statuses.
+ */
+export function parseManagerActiveTurn(sessionId: string, raw: unknown): ManagerActiveTurn | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const snapshot = raw as Record<string, unknown>;
+  const rawActive = typeof snapshot.active_turn === 'object' && snapshot.active_turn !== null
+    ? snapshot.active_turn as Record<string, unknown>
+    : null;
+  const rawSession = typeof snapshot.session === 'object' && snapshot.session !== null
+    ? snapshot.session as Record<string, unknown>
+    : null;
+
+  if (rawActive) {
+    const turnId = typeof rawActive.turn_id === 'string' ? rawActive.turn_id.trim() : '';
+    if (turnId) {
+      const status = typeof rawActive.status === 'string' && rawActive.status.trim()
+        ? rawActive.status.trim().toLowerCase()
+        : 'running';
+      if (TERMINAL_TURN_STATUSES.has(status)) return null;
+      const rawEvents = typeof rawActive.events_path === 'string' && rawActive.events_path.trim()
+        ? rawActive.events_path.trim()
+        : typeof rawActive.events_url === 'string' && rawActive.events_url.trim()
+          ? rawActive.events_url.trim()
+          : '';
+      const eventsPath = rawEvents ? proxyPathOfCorePath(rawEvents) : buildManagerTurnEventsPath(sessionId, turnId);
+      const startedAt = parseTimestampIso(rawActive.started_at) ?? parseTimestampIso(rawActive.created_at);
+      return { turnId, status, eventsPath, startedAt };
+    }
+  }
+
+  if (rawSession) {
+    const turnId = typeof rawSession.active_turn_id === 'string' ? rawSession.active_turn_id.trim() : '';
+    if (turnId) {
+      const sessionStatus = typeof rawSession.status === 'string' ? rawSession.status.trim().toLowerCase() : '';
+      if (TERMINAL_TURN_STATUSES.has(sessionStatus)) return null;
+      return {
+        turnId,
+        status: sessionStatus === 'interrupting' ? 'interrupting' : 'running',
+        eventsPath: buildManagerTurnEventsPath(sessionId, turnId),
+        startedAt: null,
+      };
+    }
+  }
+
+  return null;
+}
+
+/** Read the stored conversation and any currently running turn from `GET /api/chat/sessions/:id`. */
+export async function readManagerSessionSnapshot(
+  token: string | undefined,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<ManagerSessionSnapshot> {
+  const snapshot = await call<Record<string, unknown>>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`, { signal });
+  return {
+    messages: parseManagerHistory(snapshot.messages),
+    activeTurn: parseManagerActiveTurn(sessionId, snapshot),
+  };
+}
+
 /** The stored conversation, oldest first, ready to render before any new turn runs. */
 export async function readManagerHistory(token: string | undefined, sessionId: string, signal?: AbortSignal): Promise<ManagerMessage[]> {
-  const snapshot = await call<{ messages?: unknown[] }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`, { signal });
-  return parseManagerHistory(snapshot.messages);
+  return (await readManagerSessionSnapshot(token, sessionId, signal)).messages;
 }
 
 export function parseManagerHistory(raw: unknown): ManagerMessage[] {
@@ -215,6 +315,7 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
     });
@@ -251,7 +352,7 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const label = typeof payload.label === 'string' ? payload.label : '';
 
       // The core announces each step at least twice (started, completed); consecutive repeats are one step.
-      const steps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label];
+      const steps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label].slice(-80);
       return { ...turn, steps, workSteps: mergeManagerWorkStep(turn.workSteps, payload.step) };
     }
     case 'answer.delta': {
@@ -262,12 +363,14 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
     case 'turn.completed': {
       const response = payload.response as { message?: unknown } | undefined;
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
-      return event.kind === 'turn.completed' ? { ...turn, state: 'idle', steps: [], workSteps: [], answer } : { ...turn, answer };
+      return event.kind === 'turn.completed'
+        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], answer }
+        : { ...turn, answer };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', steps: [], workSteps: [] };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [] };
     case 'turn.failed':
-      return { ...turn, state: 'idle', steps: [], workSteps: [], error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }

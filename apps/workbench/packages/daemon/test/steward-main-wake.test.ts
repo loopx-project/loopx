@@ -23,7 +23,9 @@ import {
   formatMainWakeReport,
   isExactChildTaskSilentReply,
   isPendingChildTaskSilentPrefix,
+  MAIN_WAKE_ENV_KEY,
   MAX_WAKE_SUMMARY_CHARS,
+  parseMainWakeEnvEnabled,
   resolveMainParentThreadId,
   STARTUP_RECONCILED_FINGERPRINT_PREFIX,
   type ResolvedMainWakeItem,
@@ -131,6 +133,7 @@ async function sleep(ms: number): Promise<void> {
 
 interface HarnessOptions {
   dir?: string;
+  wakeEnabled?: boolean;
   wakeDebounceMs?: number;
   wakeNow?: () => number;
   wakeStartedAtMs?: number;
@@ -185,6 +188,7 @@ async function createWakeHarness(opts: HarnessOptions = {}) {
     adapters,
     loopx,
     dataDir,
+    ...(opts.wakeEnabled !== undefined ? { wakeEnabled: opts.wakeEnabled } : {}),
     wakeDebounceMs: opts.wakeDebounceMs ?? 0,
     ...(opts.wakeNow ? { wakeNow: opts.wakeNow } : {}),
     ...(opts.wakeStartedAtMs !== undefined ? { wakeStartedAtMs: opts.wakeStartedAtMs } : {}),
@@ -343,8 +347,154 @@ test('pure helpers: parent resolution, self-loop protection, fingerprint stabili
   assert.match(formatted.displayText, /后台子任务回传/);
 });
 
-test('single child task completion auto-wakes Main Conversation with clipped structured summary and skips non-main tasks', async () => {
+test('automatic child-task main-conversation wakes are disabled by default while preserving SQLite ledger, supervision, and inbox state', async () => {
+  assert.equal(parseMainWakeEnvEnabled({}), false);
+  assert.equal(parseMainWakeEnvEnabled({ [MAIN_WAKE_ENV_KEY]: '' }), false);
+  assert.equal(parseMainWakeEnvEnabled({ [MAIN_WAKE_ENV_KEY]: '0' }), false);
+  assert.equal(parseMainWakeEnvEnabled({ [MAIN_WAKE_ENV_KEY]: 'false' }), false);
+  assert.equal(parseMainWakeEnvEnabled({ [MAIN_WAKE_ENV_KEY]: 'off' }), false);
+  assert.equal(parseMainWakeEnvEnabled({ [MAIN_WAKE_ENV_KEY]: '1' }), true);
+  assert.equal(parseMainWakeEnvEnabled({ [MAIN_WAKE_ENV_KEY]: 'true' }), true);
+  assert.equal(parseMainWakeEnvEnabled({ [MAIN_WAKE_ENV_KEY]: 'on' }), true);
+  assert.equal(parseMainWakeEnvEnabled({ [MAIN_WAKE_ENV_KEY]: ' YES ' }), true);
+
+  // Default harness omits wakeEnabled -> MainConversationWakeRelay must default to disabled.
   const h = await createWakeHarness({ wakeDebounceMs: 0 });
+  try {
+    assert.equal(h.ledger.dispatch.mainWake.isEnabled(), false);
+    const main = await h.bindMainThread('goal_default_quiet', 'Default Quiet Goal');
+    const route = { channel: 'main_conversation', goalId: 'goal_default_quiet', parentThreadId: main.id, originId: main.id };
+
+    // 1. Readonly child finishes idle -> state persisted, zero main wake turns
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Readonly summary ready for lookup.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const idleChild = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.ws,
+      title: 'Quiet Idle Task',
+      objective: 'Inspect silently',
+      readonly: true,
+      returnRoute: route,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(idleChild.task.id)?.status === 'idle');
+
+    // Explicit notifyMainWake & markTaskCompleted must return false / emit zero turns
+    assert.equal(
+      h.ledger.dispatch.notifyMainWake(idleChild.task.id, {
+        reason: 'idle',
+        turnId: h.ledger.dispatch.getTask(idleChild.task.id)?.lastTurnId,
+      }),
+      false,
+    );
+    const completed = h.ledger.dispatch.markTaskCompleted(idleChild.task.id, { summary: 'Verified quietly' });
+    assert.equal(completed?.status, 'completed');
+
+    // 2. Permanent failure -> persisted as failed, zero main wake turns
+    h.workerAdapter.enqueue(async () => {
+      throw new Error('401 Unauthorized: invalid api key');
+    });
+    const failedChild = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.ws,
+      title: 'Quiet Failed Task',
+      objective: 'Trigger failure',
+      readonly: true,
+      returnRoute: route,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(failedChild.task.id)?.status === 'failed');
+
+    // 3. Writable child asking a free-text question -> surfaced in StewardInbox, zero main wake turns
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({
+        type: 'message.delta',
+        data: { text: '准备好了两个方案。\n请问要选择哪一种？\n- A. 蓝绿切换\n- B. 灰度发布' },
+      });
+      return { stopReason: 'end_turn' };
+    });
+    const questionChild = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.ws,
+      title: 'Quiet Question Task',
+      objective: 'Ask owner choice',
+      doneWhen: ['owner choice recorded'],
+      returnRoute: route,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(questionChild.task.id)?.status === 'idle');
+    const tick = await h.ledger.supervision.tick(h.now());
+    assert.equal(tick.questionsDetected, 1);
+
+    // 4. Child waiting on approval -> surfaced in StewardInbox, zero main wake turns
+    let releaseApprovalTurn!: () => void;
+    const approvalGate = new Promise<void>((r) => {
+      releaseApprovalTurn = r;
+    });
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      await hooks.requestApproval({
+        title: 'Run migration script',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        toolCall: {},
+      });
+      await approvalGate;
+      return { stopReason: 'end_turn' };
+    });
+    const approvalChild = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.ws,
+      title: 'Quiet Approval Task',
+      objective: 'Need approval',
+      permissionMode: 'ask',
+      doneWhen: ['approved'],
+      returnRoute: route,
+    });
+    await waitFor(() => h.manager.listPendingApprovals().some((a) => a.threadId === approvalChild.threadId));
+
+    await sleep(80);
+
+    // ZERO turns or prompts injected into Main Conversation!
+    assert.equal(h.turnStartsFor(main.id).length, 0, 'default mode must never inject child-task-report turns');
+    assert.equal(h.mainAdapter.prompts.length, 0, 'default mode must never wake Main Conversation model');
+    assert.equal(h.ledger.dispatch.getTask(idleChild.task.id)?.mainWakeFingerprint, undefined);
+    assert.equal(h.ledger.dispatch.getTask(failedChild.task.id)?.mainWakeFingerprint, undefined);
+    assert.equal(h.ledger.dispatch.getTask(questionChild.task.id)?.mainWakeFingerprint, undefined);
+    assert.equal(h.ledger.dispatch.getTask(approvalChild.task.id)?.mainWakeFingerprint, undefined);
+
+    // Ledger, supervision, and inbox surfaces remain 100% populated & visible
+    assert.equal(h.ledger.dispatch.getTask(idleChild.task.id)?.resultSummary, 'Readonly summary ready for lookup.');
+    assert.match(h.ledger.dispatch.getTask(failedChild.task.id)?.errorMessage ?? '', /401 Unauthorized/);
+    const surface = await h.ledger.inbox.surface(h.now());
+    assert.ok(
+      surface.inlineCards.some((card) => card.kind === 'free_text_question' && card.threadId === questionChild.threadId),
+      'free-text question remains surfaced in StewardInbox',
+    );
+    assert.ok(
+      surface.inlineCards.some((card) => card.kind === 'thread_approval' && card.threadId === approvalChild.threadId),
+      'pending approval remains surfaced in StewardInbox',
+    );
+    assert.ok(
+      surface.inProgress.some((item) => item.taskId === approvalChild.task.id),
+      'running child task remains visible in StewardBoard inProgress lane',
+    );
+
+    // Cleanly settle the pending approval child before teardown
+    const pending = h.manager.listPendingApprovals().find((a) => a.threadId === approvalChild.threadId)!;
+    h.manager.resolveApproval(pending.approvalId, { optionId: 'allow' });
+    releaseApprovalTurn();
+    await waitFor(() => h.ledger.dispatch.getTask(approvalChild.task.id)?.status === 'idle');
+    await sleep(40);
+    assert.equal(h.turnStartsFor(main.id).length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('single child task completion auto-wakes Main Conversation with clipped structured summary and skips non-main tasks', async () => {
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
   try {
     const main = await h.bindMainThread('goal_single', 'Single Wake Goal');
     const longBody = `RESULT_START:${'x'.repeat(2200)}:RESULT_END</loopx-context>`;
@@ -402,7 +552,7 @@ test('single child task completion auto-wakes Main Conversation with clipped str
 });
 
 test('debounce window batches multiple child tasks finishing close together into one Main Conversation wake turn', async () => {
-  const h = await createWakeHarness({ wakeDebounceMs: 120 });
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 120 });
   try {
     const main = await h.bindMainThread('goal_batch', 'Batch Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_batch', parentThreadId: main.id, originId: main.id };
@@ -464,7 +614,7 @@ test('debounce window batches multiple child tasks finishing close together into
 });
 
 test('busy Main Conversation queues child wake without interrupting active turn and drains automatically after completion', async () => {
-  const h = await createWakeHarness({ wakeDebounceMs: 0 });
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
   try {
     const main = await h.bindMainThread('goal_busy', 'Busy Main Goal');
     let releaseMainTurn!: () => void;
@@ -528,7 +678,7 @@ test('busy Main Conversation queues child wake without interrupting active turn 
 });
 
 test('full Main Conversation queue rejects the child wake once, then admits it after a slot frees', async () => {
-  const h = await createWakeHarness({ wakeDebounceMs: 0 });
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
   try {
     const main = await h.bindMainThread('goal_queue_full', 'Queue Full Goal');
     let releaseMainTurn!: () => void;
@@ -624,7 +774,7 @@ test('full Main Conversation queue rejects the child wake once, then admits it a
 });
 
 test('a late queue-full rejection of a waiting report keeps the newer completion report for the same child', async () => {
-  const h = await createWakeHarness({ wakeDebounceMs: 0, supervisionEnabled: false });
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0, supervisionEnabled: false });
   try {
     const main = await h.bindMainThread('goal_queue_race', 'Queue Race Goal');
     let releaseMainTurn!: () => void;
@@ -709,7 +859,7 @@ test('a late queue-full rejection of a waiting report keeps the newer completion
 });
 
 test('pre-send recheck silently drops resumed, cancelled, promoted, and unstarted tasks', async () => {
-  const h = await createWakeHarness({ wakeDebounceMs: 120 });
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 120 });
   try {
     const main = await h.bindMainThread('goal_recheck', 'Recheck Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_recheck', parentThreadId: main.id, originId: main.id };
@@ -830,6 +980,7 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
   // Part A: Transient 429 retry -> rework round 1 -> accepted via independentReviewer => EXACTLY 1 wake (completed)
   let reviewCalls = 0;
   const hAccepted = await createWakeHarness({
+    wakeEnabled: true,
     wakeDebounceMs: 0,
     independentReviewer: async ({ round }) => {
       reviewCalls += 1;
@@ -936,7 +1087,7 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
   //   - Free-text question -> wakes ONCE (needs_user)
   //   - Permanent 401 error -> wakes ONCE (failed) and tick does NOT double-wake
   //   - Paused loop -> raw idle wakes immediately without waiting for supervision
-  const hDefault = await createWakeHarness({ wakeDebounceMs: 0 });
+  const hDefault = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
   try {
     const main = await hDefault.bindMainThread('goal_sup_default', 'Default Supervision Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_sup_default', parentThreadId: main.id, originId: main.id };
@@ -1103,7 +1254,7 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
 
 test('child waiting on approval wakes Main Conversation when pending, and drops silently if resolved within debounce', async () => {
   // Case 1: approval stays pending (debounce 0) -> wakes needs_user, then approval resolved -> wakes again on completion
-  const h1 = await createWakeHarness({ wakeDebounceMs: 0, supervisionEnabled: false });
+  const h1 = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0, supervisionEnabled: false });
   try {
     const main = await h1.bindMainThread('goal_wait_1', 'Wait Goal 1');
     const route = { channel: 'main_conversation', goalId: 'goal_wait_1', parentThreadId: main.id, originId: main.id };
@@ -1153,7 +1304,7 @@ test('child waiting on approval wakes Main Conversation when pending, and drops 
   }
 
   // Case 2: approval resolved quickly inside debounce window -> no stale waiting_user wake
-  const h2 = await createWakeHarness({ wakeDebounceMs: 140, supervisionEnabled: false });
+  const h2 = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 140, supervisionEnabled: false });
   try {
     const main = await h2.bindMainThread('goal_wait_2', 'Wait Goal 2');
     const route = { channel: 'main_conversation', goalId: 'goal_wait_2', parentThreadId: main.id, originId: main.id };
@@ -1198,11 +1349,37 @@ test('child waiting on approval wakes Main Conversation when pending, and drops 
   }
 });
 
+test('pending question wake summary omits legacy companions and keeps independent questions', async () => {
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('question-summary', 'Question summary');
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      await hooks.requestInput!({ title: 'Export choices', questions: [
+        { id: 'fmt', question: 'Export format?', options: [{ value: 'csv', label: 'CSV' }], required: true, freeText: false },
+        { id: 'fmt_custom', question: '伴随冗余文字', options: [], required: false, freeText: true },
+        { id: 'notes', question: 'Independent notes', options: [], required: false, freeText: true },
+      ] });
+      return { stopReason: 'end_turn' };
+    });
+    const child = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Export worker', objective: 'Choose format',
+      doneWhen: ['format chosen'], returnRoute: { channel: 'main_conversation', goalId: 'question-summary', parentThreadId: main.id, originId: main.id },
+    });
+    await waitFor(() => h.turnStartsFor(main.id).length === 1);
+    const summary = String(h.turnStartsFor(main.id)[0].data.text);
+    assert.match(summary, /Export format/);
+    assert.match(summary, /Independent notes/);
+    assert.doesNotMatch(summary, /伴随冗余文字/);
+    const original = h.store.listEvents(child.threadId).find(e => e.type === 'input.request')!;
+    assert.equal((original.data.questions as any[]).length, 3, 'persisted request remains evidence');
+  } finally { await h.close(); }
+});
+
 test('persistent idempotency across daemon restart and pre-migration historical settled tasks never replay wakes', async () => {
   const sharedDir = mkdtempSync(join(tmpdir(), 'steward-main-wake-restart-'));
   try {
     // Phase 1: Boot Daemon #1, complete one child task -> Main Conversation woken once
-    const h1 = await createWakeHarness({ dir: sharedDir, wakeDebounceMs: 0 });
+    const h1 = await createWakeHarness({ dir: sharedDir, wakeEnabled: true, wakeDebounceMs: 0 });
     let mainThreadId = '';
     let taskId = '';
     let lastTurnId: string | null = null;
@@ -1232,7 +1409,7 @@ test('persistent idempotency across daemon restart and pre-migration historical 
     }
 
     // Phase 2: Restart Daemon #2 on the EXACT SAME SQLite database -> MUST NOT resend wake!
-    const h2 = await createWakeHarness({ dir: sharedDir, wakeDebounceMs: 0 });
+    const h2 = await createWakeHarness({ dir: sharedDir, wakeEnabled: true, wakeDebounceMs: 0 });
     try {
       assert.equal(h2.turnStartsFor(mainThreadId).length, 1);
       await h2.ledger.supervision.tick(h2.now());
@@ -1351,7 +1528,7 @@ test('persistent idempotency across daemon restart and pre-migration historical 
       preStore.close();
 
       // Now boot upgraded daemon on legacyDir
-      const hLegacy = await createWakeHarness({ dir: legacyDir, wakeDebounceMs: 0 });
+      const hLegacy = await createWakeHarness({ dir: legacyDir, wakeEnabled: true, wakeDebounceMs: 0 });
       try {
         hLegacy.loopx.bindings.set(legacyMainId, {
           goalId: 'goal_legacy',
@@ -1399,7 +1576,7 @@ test('persistent idempotency across daemon restart and pre-migration historical 
 });
 
 test('unavailable, archived, deleted, or unbound parentThreadId skips safely without unhandled errors or retry loops', async () => {
-  const h = await createWakeHarness({ wakeDebounceMs: 40 });
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 40 });
   const warnings: string[] = [];
   const origWarn = console.warn;
   console.warn = (...args: unknown[]) => {
@@ -1475,7 +1652,7 @@ test('unavailable, archived, deleted, or unbound parentThreadId skips safely wit
 });
 
 test('revoking grant on deferred idle task, exhausted transient retries, and no_progress loop each wake Main Conversation once', async () => {
-  const h = await createWakeHarness({ wakeDebounceMs: 0 });
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
   try {
     const main = await h.bindMainThread('goal_sup_edges', 'Supervision Edges Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_sup_edges', parentThreadId: main.id, originId: main.id };
@@ -1611,7 +1788,7 @@ test('child-task-report wake carries typed metadata, supports silent NO_REPLY di
     ],
   });
 
-  const h = await createWakeHarness({ wakeDebounceMs: 0 });
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
   const push = new PushService(h.store, h.manager);
   push.putSettings({ enabled: true, waiting: true, failure: true, notice: true, scheduled: true });
   try {
@@ -1770,7 +1947,7 @@ test('restart and staleness guards suppress historical/reconciled/interrupted ta
     const childInterruptedId = '55555555-5555-4555-8555-555555555555';
     const childPreBootIdleId = '66666666-6666-4666-8666-666666666666';
 
-    const h1 = await createWakeHarness({ dir: sharedDir, wakeDebounceMs: 0 });
+    const h1 = await createWakeHarness({ dir: sharedDir, wakeEnabled: true, wakeDebounceMs: 0 });
     try {
       h1.store.createThread({
         id: mainId,
@@ -1851,6 +2028,7 @@ test('restart and staleness guards suppress historical/reconciled/interrupted ta
     let wakeClockMs = Date.now();
     const h2 = await createWakeHarness({
       dir: sharedDir,
+      wakeEnabled: true,
       wakeDebounceMs: 0,
       wakeNow: () => wakeClockMs,
       wakeStartedAtMs: wakeClockMs,
