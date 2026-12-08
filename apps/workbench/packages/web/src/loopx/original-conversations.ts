@@ -6,13 +6,20 @@ export interface OriginalConversation {
   agentId: string;
   instance: string | null;
   updatedAt: string | null;
+  transcriptRevision?: string | null;
 }
+
+export class OriginalSessionUnavailableError extends Error {}
 
 const base = '/api/loopx/api/chat/sessions';
 type Row = Record<string, unknown>;
 
 function object(value: unknown): value is Row {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseTranscriptRevision(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
 }
 
 async function get(path: string, token: string | undefined, signal: AbortSignal): Promise<Row> {
@@ -39,7 +46,14 @@ export async function originalConversations(goalId: string, agentId: string, tok
   }
   return result.sessions.map((row: unknown): OriginalConversation => {
     if (!matches(row, goalId, agentId, instance) || typeof row.session_id !== 'string' || !row.session_id) throw new Error('Invalid session identity');
-    return { goalId, agentId, instance, sessionId: row.session_id, updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null };
+    return {
+      goalId,
+      agentId,
+      instance,
+      sessionId: row.session_id,
+      updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
+      transcriptRevision: parseTranscriptRevision(row.transcript_revision),
+    };
   });
 }
 
@@ -49,16 +63,22 @@ export async function originalHistory(target: OriginalConversation, token: strin
 }
 
 /** A visible reader checks the small directory before downloading a changed transcript. */
-export async function readOriginalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousUpdate?: string | null) {
+export async function readOriginalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
   const current = await originalConversations(target.goalId, target.agentId, token, signal);
   const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
-  if (!row) throw new Error('Session no longer registered');
-  if (row.updatedAt && row.updatedAt === previousUpdate) return null;
+  if (!row) throw new OriginalSessionUnavailableError('Session no longer registered');
+  const rowRevision = row.transcriptRevision ?? null;
+  if (rowRevision !== null && previousRevision != null && rowRevision === previousRevision) return null;
   const snapshot = await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal);
   if (snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
-    || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new Error('Unverified conversation history');
-  return { messages: parseManagerHistory(snapshot.messages), updatedAt: row.updatedAt };
+    || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
+  const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
+  return {
+    messages: parseManagerHistory(snapshot.messages),
+    transcriptRevision: snapshotRevision ?? rowRevision,
+    updatedAt: row.updatedAt,
+  };
 }
 
 export interface OriginalOarStatus {

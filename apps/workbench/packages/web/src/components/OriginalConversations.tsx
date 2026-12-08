@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
+  OriginalSessionUnavailableError,
   originalConversations,
   readOriginalHistory,
   type OriginalConversation,
@@ -13,15 +14,54 @@ import { OriginalConversationTask } from './OriginalConversationTask';
 import type { GoalBinding } from '../loopx/launch';
 import { EntityMarkdown } from './EntityMarkdown';
 
-function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
-  const turns = new Map<string, ManagerMessage[]>();
+export const ORIGINAL_POLL_BASE_MS = 10_000;
+export const ORIGINAL_POLL_MAX_MS = 60_000;
+
+export function originalPollDelayMs(consecutiveFailures: number): number {
+  if (consecutiveFailures <= 0) return ORIGINAL_POLL_BASE_MS;
+  return Math.min(ORIGINAL_POLL_MAX_MS, ORIGINAL_POLL_BASE_MS * (2 ** Math.min(consecutiveFailures, 4)));
+}
+
+/** Order turns newest-first while preserving prompt-before-reply causality, including untagged turns. */
+export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
+  const groups: ManagerMessage[][] = [];
+  const byTurnId = new Map<string, ManagerMessage[]>();
+  let openUntagged: { rows: ManagerMessage[]; hasAgent: boolean } | null = null;
+
   for (const message of messages) {
-    const key = message.turnId ?? message.id;
-    const rows = turns.get(key);
-    if (rows) rows.push(message);
-    else turns.set(key, [message]);
+    const turnId = typeof message.turnId === 'string' ? message.turnId.trim() : '';
+    if (turnId) {
+      openUntagged = null;
+      const existing = byTurnId.get(turnId);
+      if (existing) {
+        existing.push(message);
+      } else {
+        const rows = [message];
+        byTurnId.set(turnId, rows);
+        groups.push(rows);
+      }
+      continue;
+    }
+
+    if (message.role === 'user') {
+      if (!openUntagged || openUntagged.hasAgent) {
+        const rows = [message];
+        openUntagged = { rows, hasAgent: false };
+        groups.push(rows);
+      } else {
+        openUntagged.rows.push(message);
+      }
+    } else if (!openUntagged) {
+      const rows = [message];
+      openUntagged = { rows, hasAgent: true };
+      groups.push(rows);
+    } else {
+      openUntagged.rows.push(message);
+      openUntagged.hasAgent = true;
+    }
   }
-  return Array.from(turns.values()).reverse().flat();
+
+  return groups.reverse().flat();
 }
 
 type View = { kind: 'loading' | 'error' } | { kind: 'list'; rows: OriginalConversation[] } | { kind: 'history'; messages: ManagerMessage[] };
@@ -29,19 +69,39 @@ type View = { kind: 'loading' | 'error' } | { kind: 'list'; rows: OriginalConver
 function AgentConversations({ goalId, agentId, token, binding, directReader }: { directReader?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string }) {
   const [selected, select] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
+  const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(false);
   const [attempt, retry] = useState(0);
+  const manualRefreshRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     setView({ kind: 'loading' });
-    let timer: ReturnType<typeof setTimeout>;
-    let lastUpdate: string | null = null;
+    setRefreshError(false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastRevision: string | null = null;
+    let loadedHistory = false;
+    let consecutiveFailures = 0;
+    let inFlight = false;
+    let stopped = false;
+
+    function schedule(delayMs: number) {
+      clearTimeout(timer);
+      if (!selected || controller.signal.aborted || stopped) return;
+      timer = setTimeout(checkVisible, delayMs);
+    }
+
     async function read() {
+      if (inFlight || controller.signal.aborted || stopped) return;
+      inFlight = true;
       try {
         if (selected) {
-          const result = await readOriginalHistory(selected, token, controller.signal, lastUpdate);
-          if (result && !controller.signal.aborted) {
-            lastUpdate = result.updatedAt;
+          const result = await readOriginalHistory(selected, token, controller.signal, lastRevision);
+          if (controller.signal.aborted) return;
+          consecutiveFailures = 0;
+          setRefreshError(false);
+          loadedHistory = true;
+          if (result) {
+            lastRevision = result.transcriptRevision;
             setView({ kind: 'history', messages: result.messages });
           }
         } else {
@@ -51,23 +111,53 @@ function AgentConversations({ goalId, agentId, token, binding, directReader }: {
             else setView({ kind: 'list', rows });
           }
         }
-      } catch {
-        lastUpdate = null;
-        if (!controller.signal.aborted) setView({ kind: 'error' });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const unavailable = err instanceof OriginalSessionUnavailableError;
+        if (selected && loadedHistory && !unavailable) {
+          consecutiveFailures += 1;
+          setRefreshError(true);
+        } else {
+          lastRevision = null;
+          loadedHistory = false;
+          setRefreshError(false);
+          if (unavailable) {
+            stopped = true;
+          } else {
+            consecutiveFailures += 1;
+          }
+          setView({ kind: 'error' });
+        }
       } finally {
-        if (selected && !controller.signal.aborted) timer = setTimeout(checkVisible, 10000);
+        inFlight = false;
+        if (selected && !controller.signal.aborted && !stopped) {
+          schedule(originalPollDelayMs(consecutiveFailures));
+        }
       }
     }
+
     function checkVisible() {
-      if (document.hidden) timer = setTimeout(checkVisible, 10000);
+      if (typeof document !== 'undefined' && document.hidden) schedule(originalPollDelayMs(consecutiveFailures));
       else void read();
     }
+
+    manualRefreshRef.current = () => {
+      if (controller.signal.aborted || stopped) return;
+      clearTimeout(timer);
+      consecutiveFailures = 0;
+      void read();
+    };
     void read();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => {
+      manualRefreshRef.current = null;
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [goalId, agentId, selected, token, attempt, directReader, showList]);
 
   function choose(row: OriginalConversation | null) {
     setView({ kind: 'loading' });
+    setRefreshError(false);
     setShowList(!row);
     select(row);
   }
@@ -79,6 +169,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader }: {
     </div>}
     {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
     {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
+    {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
     {view.kind === 'list' && (view.rows.length ? <ul className="goal-files-list">{view.rows.map(row =>
       <li key={row.sessionId}><button type="button" className="goal-files-row" onClick={() => choose(row)}>
         <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
@@ -101,7 +192,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader }: {
       && binding.goalId === selected.goalId && binding.managedAgentId === selected.agentId
       && binding.goalInstanceId === selected.instance && <>
         <OriginalConversationComposer key={selected.sessionId}
-        token={token} target={selected} onHistory={messages => setView({ kind: 'history', messages })} />
+        token={token} target={selected} onHistory={messages => { setRefreshError(false); setView({ kind: 'history', messages }); }} />
         <OriginalConversationTask target={selected} token={token} />
       </>}
   </div>;
@@ -113,7 +204,7 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
   if (!agents.length) return <p className="goal-empty">{t('loopx.original.noAgents')}</p>;
   const agent = agents.length === 1 ? agents[0]! : chosen && agents.includes(chosen) ? chosen : null;
   return <>
-    {directReader && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
+    {directReader && (agents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
     {agents.length > 1 && <div role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
       <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id}</button>)}</div>}
     {agent && <AgentConversations directReader={directReader} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} />}

@@ -192,3 +192,54 @@ test('Goal overview preserves known open turns on partial observations and reser
     await act(async () => renderer?.unmount());
   }
 });
+
+test('directReader renders section tabs preserving GoalControllerProfile and GoalGovernance', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const codexThread = {
+    ...thread,
+    agent: 'codex',
+    loopx: {
+      goalId: 'g',
+      goalTitle: 'Proposal',
+      permission: 'workspace_auto' as const,
+      goalAgentId: 'codex',
+      managedAgentId: 'writer',
+      goalInstanceId: 'inst-1',
+      workspace: '/workspace',
+    },
+  } as Thread;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: { ...goal, registeredAgents: ['writer'] },
+        threads: [codexThread],
+        section: 'tasks',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    const nav = renderer!.root.findByProps({ className: 'managed-goal-sections' });
+    assert.equal(nav.props['aria-label'], t('loopx.tabs'));
+    const labels = nav.findAllByType('button').map(button => button.children.join(''));
+    assert.ok(labels.includes(t('loopx.controller.profile.title')));
+    assert.ok(labels.includes(t('loopx.tabGovernance')));
+    assert.ok(labels.includes(t('loopx.original.title')));
+    const tasksBtn = nav.findAllByType('button').find(button => button.children.join('') === t('loopx.tabTasks'))!;
+    assert.equal(tasksBtn.props['aria-current'], 'page');
+    const governanceBtn = nav.findAllByType('button').find(button => button.children.join('') === t('loopx.tabGovernance'))!;
+    await act(async () => { governanceBtn.props.onClick(); await tick(); });
+    assert.equal(governanceBtn.props['aria-current'], 'page');
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});

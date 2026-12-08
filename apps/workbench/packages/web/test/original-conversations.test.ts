@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OriginalTaskDeclined, originalConversations, originalHistory, readOriginalHistory, originalOarStatus, originalTaskTurn } from '../src/loopx/original-conversations.js';
+import {
+  OriginalSessionUnavailableError,
+  OriginalTaskDeclined,
+  originalConversations,
+  originalHistory,
+  readOriginalHistory,
+  originalOarStatus,
+  originalTaskTurn,
+} from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
@@ -30,16 +38,51 @@ test('selecting a sibling verifies its registration and requests only its histor
   assert.deepEqual(reads, ['/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer', '/api/loopx/api/chat/sessions/second']);
 });
 
-test('a visible reader skips unchanged transcripts and revalidates the selected lifetime on every poll', async t => {
-  const revised = { ...directory, sessions: [{ ...session, updated_at: 'rev2' }] };
-  const replies = [revised, revised, snapshot, { ...directory, sessions: [] }];
-  t.mock.method(globalThis, 'fetch', async () => Response.json(replies.shift()));
+test('a visible reader keys polling on transcript_revision, fetches when updated_at is unchanged, and falls back when revision is absent', async t => {
+  const rev1Session = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const rev2Session = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev2' };
+  const legacySession = { ...session, updated_at: '2026-12-08T10:00:00Z' };
+  const snapshotRev2 = {
+    ...snapshot,
+    session: rev2Session,
+    messages: [
+      { role: 'user', text: 'Only the selected history', message_id: 'm1' },
+      { role: 'agent', text: 'Appended without changing updated_at', message_id: 'm2' },
+    ],
+  };
+  const reads: string[] = [];
+  const replies = [
+    { ...directory, sessions: [rev2Session] },
+    { ...directory, sessions: [rev2Session] },
+    snapshotRev2,
+    { ...directory, sessions: [legacySession] },
+    snapshot,
+    { ...directory, sessions: [rev1Session] },
+    { ...directory, sessions: [] },
+  ];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    return Response.json(replies.shift());
+  });
+  // Unchanged transcript_revision skips the snapshot fetch.
   assert.equal(await readOriginalHistory(target, undefined, signal, 'rev2'), null);
+  // Same updated_at with a new transcript_revision fetches the appended transcript.
   const result = await readOriginalHistory(target, undefined, signal, 'rev1');
-  assert.equal(result?.updatedAt, 'rev2');
-  assert.equal(result?.messages[0]?.text, 'Only the selected history');
-  await assert.rejects(readOriginalHistory(target, undefined, signal, 'rev2'));
+  assert.equal(result?.transcriptRevision, 'rev2');
+  assert.equal(result?.updatedAt, '2026-12-08T10:00:00Z');
+  assert.deepEqual(result?.messages.map(m => m.text), ['Only the selected history', 'Appended without changing updated_at']);
+  // Legacy Core without transcript_revision conservatively fetches snapshot instead of skipping.
+  const legacy = await readOriginalHistory(target, undefined, signal, 'rev2');
+  assert.equal(legacy?.transcriptRevision, null);
+  assert.equal(legacy?.messages[0]?.text, 'Only the selected history');
+  // Unchanged rev1 skips again; deregistered session throws OriginalSessionUnavailableError.
+  assert.equal(await readOriginalHistory(target, undefined, signal, 'rev1'), null);
+  await assert.rejects(
+    readOriginalHistory(target, undefined, signal, 'rev1'),
+    (err: unknown) => err instanceof OriginalSessionUnavailableError,
+  );
   assert.equal(replies.length, 0);
+  assert.equal(reads.filter(url => url.endsWith('/second')).length, 2);
 });
 
 test('a replaced registration or lifetime cannot open an earlier selection', async t => {
@@ -186,4 +229,238 @@ test('original OAR status refuses a removed, reassigned or unverified managed se
     { ...response, goal_instance_id: null }, { ...response, goal_instance_id: 'replacement' }, { ...response, goal_instance_id: undefined }];
   ctx.mock.method(globalThis, 'fetch', async () => Response.json(replies.shift()));
   while (replies.length) await assert.rejects(originalOarStatus(target, 'tok', signal), /identity mismatch/);
+});
+
+test('newestTurnsFirst keeps prompt-before-reply causality for null, empty, and mixed turn IDs', async () => {
+  const { newestTurnsFirst, originalPollDelayMs } = await import('../src/components/OriginalConversations');
+  const msg = (id: string, role: 'user' | 'agent', turnId: string | null) => ({
+    id, role, text: id, createdAt: null, turnId,
+  });
+
+  // Single untagged exchange must never invert agent reply above user prompt.
+  assert.deepEqual(
+    newestTurnsFirst([msg('u1', 'user', null), msg('a1', 'agent', null)]).map(m => m.id),
+    ['u1', 'a1'],
+  );
+
+  // Multiple untagged exchanges order newest-first while preserving prompt -> reply inside each group.
+  assert.deepEqual(
+    newestTurnsFirst([
+      msg('u1', 'user', null),
+      msg('a1a', 'agent', null),
+      msg('a1b', 'agent', null),
+      msg('u2a', 'user', null),
+      msg('u2b', 'user', null),
+      msg('a2', 'agent', null),
+    ]).map(m => m.id),
+    ['u2a', 'u2b', 'a2', 'u1', 'a1a', 'a1b'],
+  );
+
+  // Empty/whitespace turnId is treated as untagged rather than merged into one shared bucket.
+  assert.deepEqual(
+    newestTurnsFirst([
+      msg('u1', 'user', ''),
+      msg('a1', 'agent', '   '),
+      msg('u2', 'user', ''),
+      msg('a2', 'agent', ''),
+    ]).map(m => m.id),
+    ['u2', 'a2', 'u1', 'a1'],
+  );
+
+  // Mixed explicit turnId and untagged exchanges preserve both explicit grouping and causality.
+  assert.deepEqual(
+    newestTurnsFirst([
+      msg('u1', 'user', 't1'),
+      msg('a1', 'agent', 't1'),
+      msg('u2', 'user', null),
+      msg('a2', 'agent', null),
+      msg('u3', 'user', 't3'),
+      msg('a3', 'agent', 't3'),
+    ]).map(m => m.id),
+    ['u3', 'a3', 'u2', 'a2', 'u1', 'a1'],
+  );
+
+  // Backoff schedule doubles from 10s up to 60s.
+  assert.equal(originalPollDelayMs(0), 10_000);
+  assert.equal(originalPollDelayMs(1), 20_000);
+  assert.equal(originalPollDelayMs(2), 40_000);
+  assert.equal(originalPollDelayMs(3), 60_000);
+  assert.equal(originalPollDelayMs(5), 60_000);
+});
+
+test('OriginalConversations preserves visible transcript and composer draft on transient poll errors with backoff, and exits on deregistration', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  const { t } = await import('../src/i18n');
+  Object.assign(globalThis, { React });
+
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    },
+  });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+
+  // Intercept setTimeout to observe scheduled backoff delays and fire polls deterministically.
+  const scheduled: { fn: () => void; delay: number; cleared: boolean }[] = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  ctx.mock.method(globalThis, 'setTimeout', ((fn: () => void, delay = 0) => {
+    const entry = { fn, delay, cleared: false };
+    scheduled.push(entry);
+    return entry as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  ctx.mock.method(globalThis, 'clearTimeout', ((handle: unknown) => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) {
+      (handle as { cleared: boolean }).cleared = true;
+    }
+  }) as typeof clearTimeout);
+
+  const singleSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const updatedSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev2' };
+  const singleDir = { ...directory, sessions: [singleSession] };
+  const initialSnapshot = {
+    ...snapshot,
+    session: singleSession,
+    messages: [
+      { role: 'user', text: 'First prompt', message_id: 'm1', turn_id: null },
+      { role: 'agent', text: 'First answer', message_id: 'm2', turn_id: null },
+    ],
+  };
+  const updatedSnapshot = {
+    ...snapshot,
+    session: updatedSession,
+    messages: [
+      ...initialSnapshot.messages,
+      { role: 'agent', text: 'Second answer', message_id: 'm3', turn_id: null },
+    ],
+  };
+
+  let phase: 'initial' | 'transient-error' | 'recovered' | 'deregistered' = 'initial';
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/native-turn')) {
+      return Response.json({ ...preview, turn: null });
+    }
+    if (phase === 'transient-error') {
+      return Response.json({ ok: false, error: 'temporary gateway error' }, { status: 502 });
+    }
+    if (phase === 'deregistered') {
+      return Response.json({ ...directory, sessions: [] });
+    }
+    if (url.includes('?')) {
+      return Response.json(phase === 'recovered' ? { ...directory, sessions: [updatedSession] } : singleDir);
+    }
+    return Response.json(phase === 'recovered' ? updatedSnapshot : initialSnapshot);
+  });
+
+  const binding = {
+    goalId: 'goal',
+    goalTitle: 'Goal',
+    goalAgentId: 'codex',
+    managedAgentId: 'writer',
+    goalInstanceId: 'lifetime',
+    workspace: '/workspace',
+    permission: 'workspace_auto' as const,
+  };
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      binding,
+      directReader: true,
+    }));
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    const children = (node as { children?: unknown[] }).children;
+    return Array.isArray(children) ? children.map(textOf).join('') : '';
+  };
+
+  // Prompt stays above reply when turn_id is null.
+  const listItems = () => ui.root.findAll(node => node.type === 'li');
+  assert.equal(listItems().length, 2);
+  assert.match(textOf(listItems()[0]), /First prompt/);
+  assert.match(textOf(listItems()[1]), /First answer/);
+
+  // Enter a composer draft and verify it survives transient poll errors.
+  const textarea = () => ui.root.findByType('textarea');
+  await act(async () => {
+    textarea().props.onChange({ target: { value: 'Unsent follow-up draft' } });
+  });
+  assert.equal(textarea().props.value, 'Unsent follow-up draft');
+
+  // Fire scheduled poll during transient 502 error.
+  phase = 'transient-error';
+  const poll1 = scheduled.filter(item => !item.cleared && item.delay === 10_000).at(-1)!;
+  assert.ok(poll1, 'initial 10s poll should be scheduled');
+  await act(async () => {
+    poll1.fn();
+    await flush();
+    await flush();
+  });
+
+  // Transcript and composer draft remain intact, inline alert appears, and backoff increases to 20s.
+  assert.equal(listItems().length, 2);
+  assert.equal(textarea().props.value, 'Unsent follow-up draft');
+  const alertBanner = ui.root.findByProps({ 'data-original-refresh-error': 'true' });
+  assert.ok(alertBanner);
+  const poll2 = scheduled.filter(item => !item.cleared && item.delay === 20_000).at(-1)!;
+  assert.ok(poll2, 'transient poll error should back off to 20s');
+
+  // Second consecutive failure backs off to 40s without unmounting draft.
+  await act(async () => {
+    poll2.fn();
+    await flush();
+    await flush();
+  });
+  assert.equal(textarea().props.value, 'Unsent follow-up draft');
+  assert.ok(scheduled.some(item => !item.cleared && item.delay === 40_000), 'second failure should back off to 40s');
+
+  // Clicking inline Retry recovers updated transcript (same updated_at, new transcript_revision) without losing draft.
+  phase = 'recovered';
+  const retryButton = alertBanner.findByType('button');
+  assert.equal(retryButton.children.join(''), t('common.retry'));
+  await act(async () => {
+    retryButton.props.onClick();
+    await flush();
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ 'data-original-refresh-error': 'true' }).length, 0);
+  assert.equal(textarea().props.value, 'Unsent follow-up draft');
+  assert.equal(listItems().length, 3);
+  assert.match(textOf(listItems()[2]), /Second answer/);
+
+  // Explicit deregistration exits history view and stops further polling.
+  phase = 'deregistered';
+  const pollAfterRecover = scheduled.filter(item => !item.cleared && item.delay === 10_000).at(-1)!;
+  assert.ok(pollAfterRecover, 'successful retry should reset polling back to 10s');
+  const countBeforeDeregister = scheduled.length;
+  await act(async () => {
+    pollAfterRecover.fn();
+    await flush();
+    await flush();
+  });
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+  assert.equal(scheduled.length, countBeforeDeregister, 'deregistered session should stop polling');
 });

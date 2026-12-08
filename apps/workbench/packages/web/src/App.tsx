@@ -2080,7 +2080,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   useLayoutEffect(() => { setGitOpen(false); }, [selectedId, api]);
   useEffect(() => { if (files || traceOpen || agentsOpen) setGitOpen(false); }, [files, traceOpen, agentsOpen]);
   const filesSeq = useRef(0);
-  useEffect(() => { setFiles(null); setFilesThreadId(null); setTraceOpen(false); }, [selectedId]);
+  useEffect(() => { setFiles(null); setFilesThreadId(null); setTraceOpen(false); }, [selectedId, readerGoalId, view]);
 
   // The overview: a popover on narrow screens and the pages, a standing panel beside the
   // conversation on a wide one. Ordinary threads remember their switch and start open; the steward
@@ -2734,6 +2734,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const target = goalDestination(goalId, threads);
     navigate(() => {
       if (goalId && section === 'conversations' && token && !api.demo && !hostId) {
+        setFiles(null); setFilesThreadId(null);
         setGoalRequest({ goalId, section });
         setGoalDetailFocus(null); setThreadLink(null); setSelectedId(null);
         setView('steward'); setDrawer(false);
