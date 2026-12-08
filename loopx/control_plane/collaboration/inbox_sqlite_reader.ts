@@ -3,7 +3,7 @@ import queries from "./peer_message_queries.json" with {type: "json"};
 import {AsyncLocalStorage} from "node:async_hooks";
 import {lstatSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
-import sqlite, {type DatabaseSync} from "node:sqlite";
+import sqlite, {type DatabaseSync, type StatementSync} from "node:sqlite";
 import {
   SqliteHardeningError,
   type VerifiedSqliteTarget,
@@ -24,6 +24,40 @@ import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
 const readers = new AsyncLocalStorage<DatabaseSync | null>();
+const statementCache = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+function cachedPrepare(db: DatabaseSync, sql: string): StatementSync {
+  let cache = statementCache.get(db);
+  if (!cache) {
+    cache = new Map();
+    statementCache.set(db, cache);
+  }
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    cache.set(sql, stmt);
+  }
+  return stmt;
+}
+
+export function assertFiniteJsonNumbers(value: unknown): void {
+  const pending: unknown[] = [value];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (typeof current === "number") {
+      if (!Number.isFinite(current)) throw new SyntaxError("non-finite number");
+      continue;
+    }
+    if (current === null || typeof current !== "object") continue;
+    if (Array.isArray(current)) {
+      for (let i = 0; i < current.length; i += 1) pending.push(current[i]);
+    } else {
+      for (const field of Object.values(current as Record<string, unknown>)) {
+        pending.push(field);
+      }
+    }
+  }
+}
 const SQLITE_BUSY = 5;
 const SQLITE_IOERR = 10;
 const SQLITE_CORRUPT = 11;
@@ -152,13 +186,13 @@ export function peerMessageNames(folder: string, resultsAfter?: string): string[
   if (!db) return [];
   const lane = basename(dirname(folder));
   if (resultsAfter !== undefined && lane === "peer-operations") {
-    return db.prepare("SELECT DISTINCT operation FROM results WHERE recipient_scope=? AND operation>=? AND consumed IS NULL ORDER BY operation")
+    return cachedPrepare(db, "SELECT DISTINCT operation FROM results WHERE recipient_scope=? AND operation>=? AND consumed IS NULL ORDER BY operation")
       .all(basename(folder), resultsAfter).map(row => String(row.operation) + ".json");
   }
   const sql = lane === "entries" ? "SELECT request_id AS id FROM requests WHERE receiver_scope=?"
     : lane === "peer-operations" ? "SELECT operation AS id FROM requests WHERE sender_scope=?"
     : lane === "replies" ? queries.resultKeys : null;
-  return sql ? db.prepare(sql).all(basename(folder)).map(row => String(row.id) + ".json") : [];
+  return sql ? cachedPrepare(db, sql).all(basename(folder)).map(row => String(row.id) + ".json") : [];
 }
 
 export function peerMessage(path: string): JsonObject | null {
@@ -172,14 +206,15 @@ export function peerMessage(path: string): JsonObject | null {
     : lane === "replies" && /^conclusion(?:-[0-9]{8})?$/.test(key)
       ? queries.result : null;
   if (!sql) return null;
-  const row = db.prepare(sql).get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
+  const row = cachedPrepare(db, sql).get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
   if (!row) return null;
   const message = decodeMessage(row.body);
   return lane === "entries" && row.delivered_at != null ? {...message, delivered_at: row.delivered_at} : message;
 }
 
 export function peerReturnRoute(id: string): JsonObject | null {
-  const row = readers.getStore()?.prepare(queries.requestById).get(id);
+  const db = readers.getStore();
+  const row = db ? cachedPrepare(db, queries.requestById).get(id) : undefined;
   if (!row) return null;
   const request = decodeMessage(row.body);
   return {kind: "peer", channel_id: "peer", ...Object.fromEntries(
@@ -190,10 +225,8 @@ function decodeMessage(body: unknown): JsonObject {
   if (typeof body !== "string" || Buffer.byteLength(body) > 128000) throw new EffectRuntimeRequestError("invalid peer message body");
   let value: unknown;
   try {
-    value = JSON.parse(body, (_, field) => {
-      if (typeof field === "number" && !Number.isFinite(field)) throw new SyntaxError();
-      return field;
-    });
+    value = JSON.parse(body);
+    assertFiniteJsonNumbers(value);
   } catch { throw new EffectRuntimeRequestError("invalid peer message body"); }
   return requireJsonObject(value, "peer message");
 }
@@ -202,6 +235,6 @@ export function updatePeerReceiver(path: string, entry: JsonObject): void {
   const reader = readers.getStore();
   if (!reader) return;
   const folder = dirname(path), receiver = basename(folder), id = basename(path, ".json");
-  reader.prepare(queries.updateReceiver)
+  cachedPrepare(reader, queries.updateReceiver)
     .run(JSON.stringify(entry), receiver, id);
 }
