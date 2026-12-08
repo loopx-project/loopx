@@ -476,6 +476,35 @@ def _sanitize_token(raw: str) -> str:
     return (cleaned[:48] or "unit")
 
 
+def _checkpoint_id_for_turn(*, todo_id: str | None, turn_key: str) -> str:
+    """Derive a collision-resistant, Git-ref-safe checkpoint ID from full turn_key.
+
+    Preserves all 64 hex digits (256 bits) of the turn digest within
+    checkpoint_ratchet's 80-char Git ref segment cap (`_sanitize_ref_segment`)
+    so distinct turns on the same Todo never alias in the ledger or overwrite
+    each other's pinned Git ref, while replaying the same Turn yields the exact
+    same checkpoint ID.
+    """
+    normalized_turn = turn_key.strip()
+    raw_todo = (todo_id or "turn").strip()
+    if (
+        normalized_turn.startswith("sha256:")
+        and len(normalized_turn) == 71
+        and all(ch in "0123456789abcdefABCDEF" for ch in normalized_turn[7:])
+    ):
+        digest = normalized_turn[7:].lower()
+    else:
+        digest = _sha256_text(f"{raw_todo}\x00{normalized_turn}")
+    ascii_todo = (
+        "".join(
+            ch if (ch.isascii() and (ch.isalnum() or ch in "_-")) else "_"
+            for ch in raw_todo
+        ).strip("_-")[:12]
+        or "turn"
+    )
+    return f"cp-{ascii_todo}-{digest}"
+
+
 def research_mode_settlement_registration(
     payload: Mapping[str, Any],
     *,
@@ -586,7 +615,7 @@ def research_mode_settlement_registration(
             effective_node_id = str(
                 cfg.get("node_id") or file_extras.get("node_id") or "node:checkpoint_ratchet"
             )
-            checkpoint_id = f"cp:{_sanitize_token(todo_id or 'turn')}:{turn_key[:12]}"
+            checkpoint_id = _checkpoint_id_for_turn(todo_id=todo_id, turn_key=turn_key)
             eval_cmd = cfg.get("eval_cmd")
             eval_cmd_list = [str(x) for x in eval_cmd] if isinstance(eval_cmd, list) and eval_cmd else None
             open_remaining = _estimate_open_todos_remaining(
