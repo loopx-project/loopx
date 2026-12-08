@@ -18,7 +18,7 @@ import type { AuthorityStore, AuthorityStoreCommit, AuthorityStoreCommitResult, 
   AuthorityStoreReceiptResult, AuthorityStoreReceiptBatchResult, AuthorityStoreScanResult } from "./authority_store.ts";
 import { AuthorityStoreProtocolError, canonicalAuthorityBytes, canonicalAuthorityObject,
   canonicalAuthorityObjectList, canonicalAuthoritySha256, hashCanonicalCommitEnvelope,
-  isAuthorityJsonObject, isCanonicalAuthorityJson, normalizeAuthorityStoreCommit,
+  isAuthorityJsonObject, isCanonicalParsedAuthorityJson, normalizeAuthorityStoreCommit,
   requireAuthorityStoreId } from "./authority_store_codec.ts";
 import {
   AUTHORITY_STATE_CHECKPOINT_INTERVAL,
@@ -1208,7 +1208,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
       protocol("SQLite authority store is not a contiguous committed lineage");
     }
     const parsedProjection = this.parseJson(row.projection, "SQLite head projection");
-    const projection = isAuthorityJsonObject(parsedProjection) && isCanonicalAuthorityJson(parsedProjection)
+    const projection = isAuthorityJsonObject(parsedProjection) && isCanonicalParsedAuthorityJson(parsedProjection)
       ? parsedProjection
       : canonicalAuthorityObject(parsedProjection, "SQLite head projection");
     const projectionBytes = Buffer.from(JSON.stringify(projection), "utf8");
