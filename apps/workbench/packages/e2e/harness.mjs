@@ -76,7 +76,7 @@ export async function startDaemon(env = {}, opts = {}) {
       throw new Error(`Missing ${artifact}. Run npm run test:e2e, or npm run build before running tests directly.`);
     }
   }
-  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-workbench-e2e-data-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'lx-d-'));
   // A fixed name reads better in screenshots than the random suffix mkdtemp adds.
   const workdir = opts.workdir ?? mkdtempSync(join(tmpdir(), 'loopx-workbench-demo-'));
   if (opts.workdir) mkdirSync(opts.workdir, { recursive: true });
