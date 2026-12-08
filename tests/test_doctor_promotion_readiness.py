@@ -37,3 +37,113 @@ def test_latest_promotion_readiness_uses_utc_instant_across_offsets(
     assert result["source"] == "runtime_release_ledger"
     assert result["generated_at"] == "2026-01-01T01:00:00Z"
     assert result["recommended_action"] == "Newer UTC readiness."
+
+
+def test_latest_promotion_readiness_runtime_hit_skips_goals_directory_scan(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    index_path = tmp_path / PROMOTION_READINESS_RUNTIME_INDEX
+    index_path.parent.mkdir(parents=True)
+    index_path.write_text(
+        json.dumps(
+            {
+                "classification": PROMOTION_READINESS_CLASSIFICATION,
+                "generated_at": "2026-02-01T08:00:00+08:00",
+                "recommended_action": "Runtime ledger match.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    legacy = tmp_path / "goals" / "goal-a" / "runs" / "index.jsonl"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(
+        json.dumps(
+            {
+                "classification": PROMOTION_READINESS_CLASSIFICATION,
+                "generated_at": "2026-03-01T08:00:00+08:00",
+                "recommended_action": "Legacy should stay unread.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _forbid_glob(self: Path, pattern: str):
+        raise AssertionError(f"unexpected glob on {self} ({pattern})")
+
+    import os
+
+    real_scandir = os.scandir
+
+    def _forbid_goals_scandir(path="."):
+        if Path(path) == tmp_path / "goals":
+            raise AssertionError("goals directory must not be scanned on runtime ledger hit")
+        return real_scandir(path)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Path, "glob", _forbid_glob)
+        ctx.setattr(os, "scandir", _forbid_goals_scandir)
+
+        result = latest_promotion_readiness_event(tmp_path)
+        assert result["available"] is True
+        assert result["source"] == "runtime_release_ledger"
+        assert result["recommended_action"] == "Runtime ledger match."
+
+        scoped = latest_promotion_readiness_event(tmp_path, goal_id="goal-a")
+        assert scoped["available"] is True
+        assert scoped["source"] == "runtime_release_ledger"
+
+
+def test_latest_promotion_readiness_legacy_fallback_handles_unicode_escapes_hidden_and_symlinks(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    # Empty runtime ledger must fall back cleanly to legacy goals/*/runs/index.jsonl.
+    runtime_index = tmp_path / PROMOTION_READINESS_RUNTIME_INDEX
+    runtime_index.parent.mkdir(parents=True)
+    runtime_index.write_text('{"classification":"validated_progress"}\n', encoding="utf-8")
+
+    # Hidden goal dir with unicode-escaped classification + literal U+2028 note.
+    hidden_index = tmp_path / "goals" / ".hidden-goal" / "runs" / "index.jsonl"
+    hidden_index.parent.mkdir(parents=True)
+    escaped_cls = r"\u0063" + PROMOTION_READINESS_CLASSIFICATION[1:]
+    hidden_index.write_text(
+        '{"classification":"validated_progress","generated_at":"2026-04-01T00:00:00Z"}\n'
+        + f'{{"classification":"{escaped_cls}","generated_at":"2026-02-02T01:00:00Z","recommended_action":"escaped\\u2028match"}}\n',
+        encoding="utf-8",
+    )
+
+    # Regular goal dir + symlinked goal dir pointing to a newer legacy run.
+    target_dir = tmp_path / "external-goal"
+    (target_dir / "runs").mkdir(parents=True)
+    (target_dir / "runs" / "index.jsonl").write_text(
+        json.dumps(
+            {
+                "classification": PROMOTION_READINESS_CLASSIFICATION,
+                "generated_at": "2026-02-03T01:00:00Z",
+                "recommended_action": "Symlinked legacy match.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "goals" / "sym-goal").symlink_to(target_dir)
+
+    def _forbid_glob(self: Path, pattern: str):
+        raise AssertionError(f"unexpected glob on {self} ({pattern})")
+
+    monkeypatch.setattr(Path, "glob", _forbid_glob)
+
+    hidden_only = latest_promotion_readiness_event(tmp_path, goal_id=".hidden-goal")
+    assert hidden_only["available"] is True
+    assert hidden_only["source"] == "goal_run_history_legacy"
+    assert hidden_only["goal_id"] == ".hidden-goal"
+    assert hidden_only["classification"] == PROMOTION_READINESS_CLASSIFICATION
+
+    all_goals = latest_promotion_readiness_event(tmp_path)
+    assert all_goals["available"] is True
+    assert all_goals["source"] == "goal_run_history_legacy"
+    assert all_goals["goal_id"] == "sym-goal"
+    assert all_goals["recommended_action"] == "Symlinked legacy match."

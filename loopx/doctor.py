@@ -703,35 +703,80 @@ def _promotion_artifact_exists(
     return relocated_run_artifact_path(runs_dir, segment, stored, extension) is not None
 
 
-def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = None) -> dict[str, Any]:
-    goals_dir = runtime_root / "goals"
-    runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
-    goals_exists = _path_exists(goals_dir)
-    runtime_index_is_file = _path_is_file(runtime_index)
-    if not goals_exists and not runtime_index_is_file:
-        return {
-            "available": False,
-            "runtime_root": str(runtime_root),
-            "reason": "promotion readiness ledger does not exist",
-        }
+_JSON_ESCAPABLE_CHARS = frozenset('"\\/\b\f\n\r\t')
+_GLOB_METACHARS = frozenset("*?[")
 
-    runtime_matches: list[dict[str, Any]] = []
-    legacy_matches: list[dict[str, Any]] = []
+
+def _legacy_promotion_readiness_indexes(
+    goals_dir: Path,
+    goal_id: str | None,
+) -> list[tuple[Path, str | None, str]]:
+    if goal_id:
+        if any(ch in _GLOB_METACHARS for ch in goal_id) or Path(goal_id).is_absolute():
+            return [
+                (path, path.parent.parent.name, "goal_run_history_legacy")
+                for path in goals_dir.glob(f"{goal_id}/runs/index.jsonl")
+            ]
+        candidate = goals_dir / goal_id / "runs" / "index.jsonl"
+        if _path_exists(candidate):
+            return [(candidate, candidate.parent.parent.name, "goal_run_history_legacy")]
+        return []
+
     indexes: list[tuple[Path, str | None, str]] = []
-    if runtime_index_is_file:
-        indexes.append((runtime_index, None, "runtime_release_ledger"))
-    if goals_exists:
-        index_glob = f"{goal_id}/runs/index.jsonl" if goal_id else "*/runs/index.jsonl"
-        indexes.extend(
-            (path, path.parent.parent.name, "goal_run_history_legacy")
-            for path in goals_dir.glob(index_glob)
+    try:
+        entries = os.scandir(goals_dir)
+    except OSError:
+        return indexes
+    with entries:
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=True):
+                    continue
+            except OSError:
+                continue
+            candidate = Path(entry.path) / "runs" / "index.jsonl"
+            if _path_exists(candidate):
+                indexes.append((candidate, entry.name, "goal_run_history_legacy"))
+    return indexes
+
+
+def _scan_promotion_readiness_index(
+    index_path: Path,
+    *,
+    current_goal_id: str | None,
+    source: str,
+    runtime_root: Path,
+    classifications: set[str],
+) -> list[dict[str, Any]]:
+    # Sound RFC 8259 prefilter: any JSON string matching an ASCII classification
+    # token containing no JSON-escapable punctuation/control characters must
+    # contain either the literal token or a `\u` escape.
+    prefilter_tokens: tuple[str, ...] | None = None
+    if classifications and all(
+        tok and tok.isascii() and not any(ch in _JSON_ESCAPABLE_CHARS for ch in tok)
+        for tok in classifications
+    ):
+        prefilter_tokens = tuple(classifications)
+
+    matches: list[dict[str, Any]] = []
+    try:
+        handle = index_path.open("r", encoding="utf-8")
+    except OSError:
+        return matches
+
+    with handle:
+        single_token = (
+            prefilter_tokens[0]
+            if prefilter_tokens is not None and len(prefilter_tokens) == 1
+            else None
         )
-    for index_path, current_goal_id, source in indexes:
-        try:
-            lines = index_path.read_text(encoding="utf-8").split("\n")
-        except OSError:
-            continue
-        for line in lines:
+        for line in handle:
+            if single_token is not None:
+                if single_token not in line and "\\u" not in line:
+                    continue
+            elif prefilter_tokens is not None:
+                if "\\u" not in line and not any(tok in line for tok in prefilter_tokens):
+                    continue
             if not line.strip():
                 continue
             try:
@@ -741,15 +786,12 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
             if not isinstance(item, dict):
                 continue
             classification = str(item.get("classification") or "")
-            if classification not in PROMOTION_READINESS_CLASSIFICATIONS:
+            if classification not in classifications:
                 continue
-            target_matches = (
-                runtime_matches if source == "runtime_release_ledger" else legacy_matches
-            )
             # Legacy indexes live under goals/<id>/runs. A release-ledger row
             # remaps only when its own goal id and path use that same shape.
             remap_goal_id = current_goal_id or _promotion_goal_segment(item.get("goal_id"))
-            target_matches.append(
+            matches.append(
                 {
                     "available": True,
                     "source": source,
@@ -777,8 +819,47 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
                     ),
                 }
             )
-        if runtime_matches:
-            break
+    return matches
+
+
+def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = None) -> dict[str, Any]:
+    goals_dir = runtime_root / "goals"
+    runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
+    goals_exists = _path_exists(goals_dir)
+    runtime_index_is_file = _path_is_file(runtime_index)
+    if not goals_exists and not runtime_index_is_file:
+        return {
+            "available": False,
+            "runtime_root": str(runtime_root),
+            "reason": "promotion readiness ledger does not exist",
+        }
+
+    classifications = set(PROMOTION_READINESS_CLASSIFICATIONS)
+    runtime_matches: list[dict[str, Any]] = []
+    if runtime_index_is_file:
+        runtime_matches = _scan_promotion_readiness_index(
+            runtime_index,
+            current_goal_id=None,
+            source="runtime_release_ledger",
+            runtime_root=runtime_root,
+            classifications=classifications,
+        )
+
+    legacy_matches: list[dict[str, Any]] = []
+    if not runtime_matches and goals_exists:
+        for index_path, current_goal_id, source in _legacy_promotion_readiness_indexes(
+            goals_dir,
+            goal_id,
+        ):
+            legacy_matches.extend(
+                _scan_promotion_readiness_index(
+                    index_path,
+                    current_goal_id=current_goal_id,
+                    source=source,
+                    runtime_root=runtime_root,
+                    classifications=classifications,
+                )
+            )
 
     matches = runtime_matches or legacy_matches
     if not matches:
