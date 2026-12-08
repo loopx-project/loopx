@@ -15,12 +15,34 @@ registerHooks({
 });
 
 const { StewardConversation } = await import('../src/components/StewardConversation.js');
-const { groupStewardMessages, StewardStatusDock } = await import('../src/components/StewardInlineCards.js');
+const { StewardBoard } = await import('../src/components/StewardBoard.js');
+const { buildStewardBoardModel } = await import('../src/loopx/steward-board.js');
+const {
+  DEFAULT_VISIBLE_REVIEWING_ITEMS,
+  groupStewardMessages,
+  partitionStewardSurfaceCards,
+  StewardInlineCards,
+  StewardStatusDock,
+} = await import('../src/components/StewardInlineCards.js');
+const {
+  cleanReviewingSummary,
+  formatQuestionPreview,
+  formatScopeFolderTail,
+} = await import('../src/loopx/supervision.js');
 const { GeneralSettingsDialog } = await import('../src/components/GeneralSettingsDialog.js');
+const { t } = await import('../src/i18n/index.js');
 import type { Api, GeneralSettings, StewardSurfaceSnapshot } from '../src/api.js';
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const json = (value: unknown) => new Response(JSON.stringify(value));
+function textOf(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join('');
+  if (node && typeof node === 'object' && 'children' in node) {
+    return textOf((node as { children?: unknown }).children);
+  }
+  return '';
+}
 
 test('groupStewardMessages folds consecutive background supervision turns while keeping user turns open', () => {
   const groups = groupStewardMessages([
@@ -158,13 +180,18 @@ test('StewardConversation renders inline cards, separated status dock pills, and
     const folds = renderer!.root.findAllByProps({ className: 'steward-bg-fold' });
     assert.equal(folds.length, 1);
 
-    // Status dock separates Needs you, In progress, and Steward reviewing pills.
-    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'needs_you' }).length, 1);
-    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'in_progress' }).length, 1);
-    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'reviewing' }).length, 1);
-    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'concerns' }).length, 1);
+    // Steward chat renders at most 2 quiet board-entry pills (Needs you + In progress) and no 6-pill dock / floating tray.
+    const quietBar = renderer!.root.findByProps({ 'data-testid': 'steward-quiet-bar' });
+    assert.equal(quietBar.findAllByType('button').length, 2);
+    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props['data-steward-quiet-count'], 4);
+    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'in_progress' }).props['data-steward-quiet-count'], 2);
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'reviewing' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'concerns' }).length, 0);
 
-    // Click inline actions on all 4 card types directly inside Steward stream.
+    // Direct current-session cards stay inline in the stream with compact DecisionPager pagination
+    // (plan_approval on page 1/2, concern_report on page 2/2); cross-thread cards stay out of the stream.
+    const pager = renderer!.root.findByProps({ 'data-testid': 'steward-decision-pager' });
+    assert.equal(pager.findByProps({ 'data-pager-position': '1/2' }).props['data-pager-position'], '1/2');
     const planCard = renderer!.root.findByProps({ 'data-card-kind': 'plan_approval' });
     await act(async () => {
       planCard.findAllByType('button')[0]!.props.onClick();
@@ -172,26 +199,63 @@ test('StewardConversation renders inline cards, separated status dock pills, and
     });
     assert.deepEqual(approvedPlans, ['plan_1']);
 
-    const approvalCard = renderer!.root.findByProps({ 'data-card-kind': 'thread_approval' });
     await act(async () => {
-      approvalCard.findAllByType('button')[0]!.props.onClick();
+      renderer!.root.findByProps({ 'data-pager-action': 'next' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(decidedApprovals, [{ id: 'ap_1', optionId: 'allow_once' }]);
-
-    const inputCard = renderer!.root.findByProps({ 'data-card-kind': 'thread_input' });
-    await act(async () => {
-      inputCard.findAllByType('button')[0]!.props.onClick();
-      await tick();
-    });
-    assert.deepEqual(answeredInputs, [{ id: 'in_1', answers: { q1: ['csv'] } }]);
-
     const receiptCard = renderer!.root.findByProps({ 'data-card-kind': 'concern_report' });
     await act(async () => {
       receiptCard.findAllByType('button')[0]!.props.onClick();
       await tick();
     });
     assert.deepEqual(ackedConcerns, ['c_1']);
+
+    assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'thread_approval' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'thread_input' }).length, 0);
+
+    // Unified StewardBoard renders cross-thread approval & input cards interactively in the Needs-you lane.
+    const boardModel = buildStewardBoardModel({ surface: sampleSurface });
+    let boardRenderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        boardRenderer = create(
+          createElement(StewardBoard, {
+            mode: 'dock',
+            model: boardModel,
+            api: fakeApi,
+            token: 'tok',
+            goals: [],
+            attention: [],
+            failure: null,
+            loading: false,
+            threads: [],
+            defaultAgent: 'codex',
+            onClose: () => undefined,
+            onRefresh: () => undefined,
+            onChanged: () => undefined,
+            onOpenThread: () => undefined,
+          }),
+        );
+        await tick();
+      });
+
+      const needsLane = boardRenderer!.root.findByProps({ 'data-board-lane': 'needs_you' });
+      const approvalCard = needsLane.findByProps({ 'data-card-kind': 'thread_approval' });
+      await act(async () => {
+        approvalCard.findAllByType('button')[0]!.props.onClick();
+        await tick();
+      });
+      assert.deepEqual(decidedApprovals, [{ id: 'ap_1', optionId: 'allow_once' }]);
+
+      const inputCard = needsLane.findByProps({ 'data-card-kind': 'thread_input' });
+      await act(async () => {
+        inputCard.findAllByType('button')[0]!.props.onClick();
+        await tick();
+      });
+      assert.deepEqual(answeredInputs, [{ id: 'in_1', answers: { q1: ['csv'] } }]);
+    } finally {
+      await act(async () => boardRenderer?.unmount());
+    }
   } finally {
     await act(async () => {
       renderer?.unmount();
@@ -297,27 +361,63 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
       await tick();
     });
 
-    const ftqCard = renderer!.root.findByProps({ 'data-card-kind': 'free_text_question' });
-    await act(async () => {
-      ftqCard.findAllByType('button')[0]!.props.onClick();
-      await tick();
-    });
-    assert.deepEqual(answeredQuestions, [{ threadId: 'th_q', answer: '回填历史' }]);
+    // Cross-thread Slice 3 supervision cards stay consolidated in the StewardBoard instead of duplicating in-stream.
+    assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'free_text_question' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'supervision_alert' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'review_escalated' }).length, 0);
+    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props['data-steward-quiet-count'], 3);
 
-    const alertCard = renderer!.root.findByProps({ 'data-card-kind': 'supervision_alert' });
-    await act(async () => {
-      alertCard.findAllByType('button')[0]!.props.onClick();
-      await tick();
-    });
-    assert.deepEqual(interruptedThreads, ['th_loop']);
-    assert.deepEqual(dismissedAlerts, ['th_loop']);
+    const boardModel = buildStewardBoardModel({ surface });
+    let boardRenderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        boardRenderer = create(
+          createElement(StewardBoard, {
+            mode: 'dock',
+            model: boardModel,
+            api: fakeApi,
+            token: 'tok',
+            goals: [],
+            attention: [],
+            failure: null,
+            loading: false,
+            threads: [],
+            defaultAgent: 'codex',
+            onClose: () => undefined,
+            onRefresh: () => undefined,
+            onChanged: () => undefined,
+            onOpenThread: () => undefined,
+          }),
+        );
+        await tick();
+      });
+      const needsLane = boardRenderer!.root.findByProps({ 'data-board-lane': 'needs_you' });
 
-    const escCard = renderer!.root.findByProps({ 'data-card-kind': 'review_escalated' });
-    await act(async () => {
-      escCard.findAllByType('button')[0]!.props.onClick();
-      await tick();
-    });
-    assert.deepEqual(reviewedTasks, [{ taskId: 'task_esc', action: 'accept' }]);
+      const ftqCard = needsLane.findByProps({ 'data-card-kind': 'free_text_question' });
+      assert.equal(ftqCard.findAllByType('input').length, 0, 'free_text_question hides inline reply input by default');
+      await act(async () => {
+        ftqCard.findAllByType('button')[0]!.props.onClick();
+        await tick();
+      });
+      assert.deepEqual(answeredQuestions, [{ threadId: 'th_q', answer: '回填历史' }]);
+
+      const alertCard = needsLane.findByProps({ 'data-card-kind': 'supervision_alert' });
+      await act(async () => {
+        alertCard.findAllByType('button')[0]!.props.onClick();
+        await tick();
+      });
+      assert.deepEqual(interruptedThreads, ['th_loop']);
+      assert.deepEqual(dismissedAlerts, ['th_loop']);
+
+      const escCard = needsLane.findByProps({ 'data-card-kind': 'review_escalated' });
+      await act(async () => {
+        escCard.findAllByType('button')[0]!.props.onClick();
+        await tick();
+      });
+      assert.deepEqual(reviewedTasks, [{ taskId: 'task_esc', action: 'accept' }]);
+    } finally {
+      await act(async () => boardRenderer?.unmount());
+    }
   } finally {
     await act(async () => {
       renderer?.unmount();
@@ -432,15 +532,11 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
       await tick();
     });
 
-    // Status dock pill reflects total pending Core Action count (2) in needsYou.
-    const needsPill = renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' });
-    const pillText = needsPill
-      .findAllByType('span')
-      .map((s) => s.children.join(''))
-      .join(' ');
-    assert.match(pillText, /2/);
+    // Quiet status pill reflects total pending Core Action count (2) in needsYou.
+    const needsPill = renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' });
+    assert.equal(needsPill.props['data-steward-quiet-count'], 2);
 
-    // Before opening the dock drawer, ONLY the session-bound proposal renders in the chat stream;
+    // ONLY the session-bound proposal renders in the chat stream;
     // the cross-Goal/historical proposal stays out of the chat stream.
     const initialCards = renderer!.root.findAllByProps({ 'data-card-kind': 'core_action_proposal' });
     assert.deepEqual(
@@ -448,26 +544,49 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
       ['proposal-session-1'],
     );
 
-    // Open the Needs-you dock drawer -> cross-Goal proposal is interactive right inside the drawer,
+    // Unified StewardBoard renders the cross-Goal proposal interactively in its Needs-you lane
     // complete with provenance + timestamp metadata and working apply button.
-    await act(async () => {
-      needsPill.props.onClick();
-      await tick();
-    });
-    const trayContainer = renderer!.root.findByProps({ 'data-tray-cards': 'needs_you' });
-    const drawerCards = trayContainer.findAllByProps({ 'data-card-kind': 'core_action_proposal' });
-    const crossGoalCard = drawerCards.find((c) => c.props['data-proposal-id'] === 'proposal-gate-1');
-    assert.ok(crossGoalCard, 'cross-Goal proposal must render interactively inside the Needs-you drawer');
-    assert.equal(crossGoalCard.props['data-action-kind'], 'gate.resolve');
-    const provenance = crossGoalCard.findByProps({ 'data-proposal-created-at': '2026-12-02T05:00:00Z' });
-    assert.ok(provenance.props['data-proposal-source'], 'proposal card must render source provenance');
+    const boardModel = buildStewardBoardModel({ surface });
+    let boardRenderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        boardRenderer = create(
+          createElement(StewardBoard, {
+            mode: 'dock',
+            model: boardModel,
+            api: fakeApi,
+            token: 'tok',
+            goals: [],
+            attention: [],
+            failure: null,
+            loading: false,
+            threads: [],
+            defaultAgent: 'codex',
+            onClose: () => undefined,
+            onRefresh: () => undefined,
+            onChanged: () => undefined,
+            onOpenThread: () => undefined,
+          }),
+        );
+        await tick();
+      });
+      const needsLane = boardRenderer!.root.findByProps({ 'data-board-lane': 'needs_you' });
+      const drawerCards = needsLane.findAllByProps({ 'data-card-kind': 'core_action_proposal' });
+      const crossGoalCard = drawerCards.find((c) => c.props['data-proposal-id'] === 'proposal-gate-1');
+      assert.ok(crossGoalCard, 'cross-Goal proposal must render interactively inside the Needs-you lane');
+      assert.equal(crossGoalCard.props['data-action-kind'], 'gate.resolve');
+      const provenance = crossGoalCard.findByProps({ 'data-proposal-created-at': '2026-12-02T05:00:00Z' });
+      assert.ok(provenance.props['data-proposal-source'], 'proposal card must render source provenance');
 
-    await act(async () => {
-      crossGoalCard.findByProps({ 'data-action': 'apply' }).props.onClick();
-      await tick();
-      await tick();
-    });
-    assert.deepEqual(appliedUrls, ['/api/loopx/api/actions/proposal-gate-1/apply']);
+      await act(async () => {
+        crossGoalCard.findByProps({ 'data-action': 'apply' }).props.onClick();
+        await tick();
+        await tick();
+      });
+      assert.deepEqual(appliedUrls, ['/api/loopx/api/actions/proposal-gate-1/apply']);
+    } finally {
+      await act(async () => boardRenderer?.unmount());
+    }
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = originalFetch;
@@ -636,12 +755,22 @@ test('GeneralSettingsDialog toggles supervisionEnabled and StewardStatusDock gra
       await tick();
     });
 
-    // Open in_progress pill -> revoke active grant
+    // Open in_progress pill -> supervision controls start folded without raw path or English enum; expand to revoke.
     await act(async () => {
       dockRenderer!.root.findByProps({ 'data-dock-pill': 'in_progress' }).props.onClick();
       await tick();
     });
+    assert.equal(dockRenderer!.root.findAllByProps({ 'data-task-supervision': 't_active' }).length, 0);
+    assert.equal(dockRenderer!.root.findAllByProps({ 'data-supervision-action': 'revoke' }).length, 0);
+    await act(async () => {
+      dockRenderer!.root.findByProps({ 'data-supervision-toggle': 't_active' }).props.onClick();
+      await tick();
+    });
     const activeBlock = dockRenderer!.root.findByProps({ 'data-task-supervision': 't_active' });
+    const activeBlockText = textOf(activeBlock);
+    assert.doesNotMatch(activeBlockText, /retry, review/, 'localized supervision action names replace English enums');
+    assert.doesNotMatch(activeBlockText, /\/repo\/a/, 'folder tail replaces raw absolute path');
+    assert.match(activeBlockText, /repo\/a/);
     const revokeBtn = activeBlock.findByProps({ 'data-supervision-action': 'revoke' });
     await act(async () => {
       revokeBtn.props.onClick();
@@ -650,9 +779,14 @@ test('GeneralSettingsDialog toggles supervisionEnabled and StewardStatusDock gra
     assert.deepEqual(revokeCalls, ['t_active']);
     assert.equal(changedCount, 1);
 
-    // Open reviewing pill -> grant failure surfaces alert, then grant succeeds
+    // Open reviewing pill -> expand supervision disclosure -> grant failure surfaces alert, then grant succeeds
     await act(async () => {
       dockRenderer!.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
+      await tick();
+    });
+    assert.equal(dockRenderer!.root.findAllByProps({ 'data-task-supervision': 't_rev' }).length, 0);
+    await act(async () => {
+      dockRenderer!.root.findByProps({ 'data-supervision-toggle': 't_rev' }).props.onClick();
       await tick();
     });
     failNextGrant = true;
@@ -820,4 +954,370 @@ test('steward tray keeps a single scroll container on .steward-tray-body without
   assert.match(bodyBlock, /scrollbar-width:\s*thin/);
   assert.doesNotMatch(listBlock, /overflow-y:\s*auto/);
   assert.doesNotMatch(listBlock, /overscroll-behavior:\s*contain/);
+});
+
+test('formatQuestionPreview, cleanReviewingSummary, and formatScopeFolderTail remove CLI flags, raw paths, and repeated self-report prefixes', () => {
+  // Preserves clean human question text intact
+  assert.equal(
+    formatQuestionPreview('原文提问：恢复证据尚未齐全，你希望先核对失败记录，还是保持等待？'),
+    '原文提问：恢复证据尚未齐全，你希望先核对失败记录，还是保持等待？',
+  );
+
+  // Strips loopx-context CLI noise, --readonly flags, and /data00/... raw absolute paths, prioritizing the actual question
+  const rawWithCli = [
+    '已运行 `loopx-context tools search --readonly --cwd /data00/workspaces/demo-repo/apps/workbench` 检查环境。',
+    '```bash',
+    'loopx-context goal status --readonly /data00/workspaces/demo-repo',
+    '```',
+    '请问是否确认在当前分支合并这次改动？',
+  ].join('\n');
+  const preview = formatQuestionPreview(rawWithCli);
+  assert.equal(preview, '请问是否确认在当前分支合并这次改动？');
+  assert.doesNotMatch(preview, /\/data00\//);
+  assert.doesNotMatch(preview, /loopx-context/);
+  assert.doesNotMatch(preview, /--readonly/);
+
+  // Single-line question with embedded absolute path & CLI invocation
+  const inlineRaw =
+    '请核对 /data00/workspaces/demo-app/packages/web/src/App.tsx（执行 loopx-context tools check --readonly），是否继续发布？';
+  const inlinePreview = formatQuestionPreview(inlineRaw);
+  assert.doesNotMatch(inlinePreview, /\/data00\//);
+  assert.doesNotMatch(inlinePreview, /loopx-context/);
+  assert.doesNotMatch(inlinePreview, /--readonly/);
+  assert.match(inlinePreview, /src\/App\.tsx/);
+  assert.match(inlinePreview, /是否继续发布？/);
+
+  // Pure CLI/path input falls back cleanly without leaking raw prefix or flags
+  const pureCli = formatQuestionPreview('loopx-context tools read --readonly /data00/workspaces/demo-app');
+  assert.doesNotMatch(pureCli, /\/data00\//);
+  assert.doesNotMatch(pureCli, /loopx-context/);
+  assert.doesNotMatch(pureCli, /--readonly/);
+
+  // Folder tail strips system/user home prefixes while keeping recognizable tail
+  assert.equal(formatScopeFolderTail('/data00/workspaces/demo-app'), 'workspaces/demo-app');
+  assert.equal(formatScopeFolderTail('/data00/home/demo/code/loopx'), 'code/loopx');
+  assert.equal(formatScopeFolderTail('/Users/demo/projects/workbench'), 'projects/workbench');
+  assert.equal(formatScopeFolderTail('demo/recovery'), 'demo/recovery');
+
+  // cleanReviewingSummary strips repeated self-report prefix and redacts raw paths
+  assert.equal(
+    cleanReviewingSummary('Worker 自述（待核验）：已完成 /data00/workspaces/demo-app 单测验证'),
+    '已完成 workspaces/demo-app 单测验证',
+  );
+  assert.equal(
+    cleanReviewingSummary('Agent self-report (unverified): 14/14 unit tests passing'),
+    '14/14 unit tests passing',
+  );
+});
+
+test('partitionStewardSurfaceCards keeps only current-session decisions in stream and routes cross-thread cards to dock', () => {
+  const { streamCards, dockCards } = partitionStewardSurfaceCards(
+    [
+      {
+        id: 'plan:p1',
+        kind: 'plan_approval',
+        planId: 'p1',
+        title: 'Plan gate',
+        ownerSteps: ['outward'],
+        tasks: [],
+        createdAt: '2026-12-07T00:00:00Z',
+      },
+      {
+        id: 'core:session',
+        kind: 'core_action_proposal',
+        proposalId: 'prop-cur',
+        actionKind: 'todo.create',
+        summary: 'Current session proposal',
+        status: 'preview_ready',
+        goalId: 'g1',
+        sourceSessionId: 'sess-current',
+        parameters: {},
+        evidence: [],
+        availableTransitions: ['apply'],
+        permissionClassification: 'owner',
+        riskLevel: 'low',
+        requiresConfirmation: true,
+        stale: false,
+        gate: null,
+        error: null,
+        regeneratedFrom: null,
+        createdAt: null,
+        updatedAt: null,
+      },
+      {
+        id: 'core:other',
+        kind: 'core_action_proposal',
+        proposalId: 'prop-other',
+        actionKind: 'todo.create',
+        summary: 'Historical proposal',
+        status: 'preview_ready',
+        goalId: 'g2',
+        sourceSessionId: 'sess-old',
+        parameters: {},
+        evidence: [],
+        availableTransitions: ['apply'],
+        permissionClassification: 'owner',
+        riskLevel: 'low',
+        requiresConfirmation: true,
+        stale: false,
+        gate: null,
+        error: null,
+        regeneratedFrom: null,
+        createdAt: null,
+        updatedAt: null,
+      },
+      {
+        id: 'ftq:th1',
+        kind: 'free_text_question',
+        threadId: 'th1',
+        threadTitle: 'Worker 1',
+        turnId: 't1',
+        question: 'Continue?',
+        options: [],
+        verbatimVerified: true,
+        detectedAt: '2026-12-07T00:00:00Z',
+      },
+      {
+        id: 'ap:th2',
+        kind: 'thread_approval',
+        approvalId: 'ap1',
+        threadId: 'th2',
+        threadTitle: 'Worker 2',
+        title: 'Run command?',
+        options: [],
+      },
+      {
+        id: 'in:th3',
+        kind: 'thread_input',
+        inputId: 'in1',
+        threadId: 'th3',
+        threadTitle: 'Worker 3',
+        inputKind: 'question',
+        title: 'Choose format',
+        questions: [],
+      },
+    ],
+    'sess-current',
+  );
+  assert.deepEqual(
+    streamCards.map((c) => c.id),
+    ['plan:p1', 'core:session'],
+  );
+  assert.equal(dockCards.length, 6);
+});
+
+test('StewardInlineCards expands reply input on demand with scoped placeholder and lazily reveals verbatim original text', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const answeredFtq: Array<{ threadId: string; answer: string }> = [];
+  const answeredInputs: Array<{ id: string; answers: Record<string, string[]> }> = [];
+  const rawQuestion =
+    '执行 `loopx-context tools read --readonly /data00/workspaces/demo-repo/src/index.ts` 后发现配置差异。\n是否按新配置继续部署？';
+
+  const fakeApi = {
+    async stewardAnswerFreeTextQuestion(threadId: string, answer: string) {
+      answeredFtq.push({ threadId, answer });
+      return { threadId, turnId: 'next' };
+    },
+    async stewardDismissFreeTextQuestion() {
+      return { ok: true };
+    },
+    async answerInput(id: string, answer: { answers: Record<string, string[]> }) {
+      answeredInputs.push({ id, answers: answer.answers });
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardInlineCards, {
+          cards: [
+            {
+              id: 'ftq:th_raw',
+              kind: 'free_text_question',
+              threadId: 'th_raw',
+              threadTitle: '部署校验 · /data00/workspaces/demo-repo',
+              turnId: 'turn-1',
+              question: rawQuestion,
+              options: ['按新配置部署'],
+              verbatimVerified: true,
+              detectedAt: '2026-12-07T00:00:00Z',
+            },
+            {
+              id: 'in:th_in',
+              kind: 'thread_input',
+              inputId: 'input-free',
+              threadId: 'th_in',
+              threadTitle: '构建配置',
+              inputKind: 'question',
+              title: '目标环境',
+              questions: [
+                { id: 'env', question: '请选择或填写目标环境？', options: [{ value: 'staging', label: 'Staging' }], freeText: true },
+              ],
+            },
+          ],
+          api: fakeApi,
+          onChanged: () => undefined,
+        }),
+      );
+      await tick();
+    });
+
+    // Default render: ZERO <input> elements, ZERO raw /data00/ paths or loopx-context commands in rendered tree.
+    assert.equal(renderer!.root.findAllByType('input').length, 0);
+    const defaultTreeText = JSON.stringify(renderer!.toJSON());
+    assert.doesNotMatch(defaultTreeText, /\/data00\//);
+    assert.doesNotMatch(defaultTreeText, /loopx-context/);
+    assert.doesNotMatch(defaultTreeText, /--readonly/);
+    assert.match(defaultTreeText, /是否按新配置继续部署？/);
+
+    // Expand <details> "查看原文" -> verbatim raw question becomes readable on demand.
+    const ftqCard = renderer!.root.findByProps({ 'data-card-kind': 'free_text_question' });
+    const summary = ftqCard.findByType('summary');
+    await act(async () => {
+      summary.props.onClick({ preventDefault() {} });
+      await tick();
+    });
+    assert.match(textOf(ftqCard.findByType('pre')), /\/data00\/workspaces\/demo-repo/);
+
+    // Click "回复…" on free_text_question -> input appears with scoped placeholder (NOT stewardAskInput).
+    const ftqReplyBtn = ftqCard.findByProps({ 'data-reply-toggle': 'true' });
+    await act(async () => {
+      ftqReplyBtn.props.onClick();
+      await tick();
+    });
+    const ftqInput = ftqCard.findByType('input');
+    assert.equal(ftqInput.props.placeholder, t('loopx.stewardCard.replyPlaceholder'));
+    assert.notEqual(ftqInput.props.placeholder, t('loopx.stewardAskInput'));
+    await act(async () => {
+      ftqInput.props.onChange({ target: { value: '确认按新配置' } });
+    });
+    await act(async () => {
+      ftqCard.findByType('form').props.onSubmit({ preventDefault() {} });
+      await tick();
+    });
+    assert.deepEqual(answeredFtq, [{ threadId: 'th_raw', answer: '确认按新配置' }]);
+    assert.equal(ftqCard.findAllByType('input').length, 0, 'reply box collapses after successful submit');
+
+    // Click "回复…" on thread_input -> scoped placeholder & submits free text.
+    const inputCard = renderer!.root.findByProps({ 'data-card-kind': 'thread_input' });
+    await act(async () => {
+      inputCard.findByProps({ 'data-reply-toggle': 'true' }).props.onClick();
+      await tick();
+    });
+    const tiInput = inputCard.findByType('input');
+    assert.equal(tiInput.props.placeholder, t('loopx.stewardCard.replyPlaceholder'));
+    assert.notEqual(tiInput.props.placeholder, t('loopx.stewardAskInput'));
+    await act(async () => {
+      tiInput.props.onChange({ target: { value: 'canary' } });
+    });
+    await act(async () => {
+      inputCard.findByType('form').props.onSubmit({ preventDefault() {} });
+      await tick();
+    });
+    assert.deepEqual(answeredInputs, [{ id: 'input-free', answers: { env: ['canary'] } }]);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('StewardStatusDock caps 52 reviewing items to 8 by default, cleans self-report prefixes, and keeps zero raw paths or English enums', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const surface: StewardSurfaceSnapshot = {
+    generatedAt: '2026-12-07T10:00:00Z',
+    supervisionEnabled: true,
+    counts: { needsYou: 0, coreActions: 0, inProgress: 0, stewardReviewing: 52, openConcerns: 0, dueFollowups: 0 },
+    inlineCards: [],
+    inProgress: [],
+    stewardReviewing: Array.from({ length: 52 }, (_, i) => ({
+      id: `task:rev-${i + 1}`,
+      kind: 'task',
+      taskId: `rev-${i + 1}`,
+      threadId: `th-rev-${i + 1}`,
+      title: `交付任务 #${i + 1}`,
+      agent: 'codex',
+      cwd: '/data00/workspaces/demo-app',
+      status: 'steward_reviewing',
+      summary: `Worker 自述（待核验）：已完成第 ${i + 1} 项交付并在 /data00/workspaces/demo-app 通过校验`,
+      doneWhen: ['tests pass'],
+      queuedBehindTaskId: null,
+      supervisionGrant: {
+        taskId: `rev-${i + 1}`,
+        threadId: `th-rev-${i + 1}`,
+        scopeCwd: '/data00/workspaces/demo-app',
+        scopeRevision: 'head',
+        actions: ['retry', 'continue', 'review', 'rework'],
+        grantedAt: '2026-12-07T09:00:00Z',
+        revokedAt: null,
+        revokedReason: null,
+        updatedAt: '2026-12-07T09:00:00Z',
+      },
+      updatedAt: '2026-12-07T10:00:00Z',
+    })),
+    concerns: [],
+    followups: [],
+  };
+
+  const dockApi = {
+    async stewardReviewTask() {
+      return { id: 'r1', taskId: 'rev-1', verdict: 'pending_verification', summary: '待确认' };
+    },
+    async stewardRevokeTaskSupervision() {
+      return { ok: true };
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardStatusDock, {
+          waitingGoals: [],
+          surface,
+          api: dockApi,
+          onChanged: () => undefined,
+        }),
+      );
+      await tick();
+    });
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
+      await tick();
+    });
+
+    // Only 8 reviewing rows rendered by default + 1 section header notice + expand remaining 44 button.
+    const defaultRows = renderer!.root.findAllByProps({ className: 'steward-tray-item steward-tray-with-action' });
+    assert.equal(defaultRows.length, DEFAULT_VISIBLE_REVIEWING_ITEMS);
+    const sectionNote = renderer!.root.findByProps({ 'data-reviewing-section-note': 'true' });
+    assert.match(String(sectionNote.props.children), /Worker 自述结果/);
+
+    const defaultJson = JSON.stringify(renderer!.toJSON());
+    assert.doesNotMatch(defaultJson, /\/data00\//, 'zero raw /data00/ paths in default reviewing tray');
+    assert.doesNotMatch(defaultJson, /retry, continue, review, rework/, 'zero English action enum list');
+    assert.doesNotMatch(defaultJson, /Worker 自述（待核验）：/, 'per-row repeated self-report prefix stripped');
+    assert.doesNotMatch(defaultJson, /撤回督办授权/, 'revoke button folded out of default rows');
+
+    const expandBtn = renderer!.root.findByProps({ 'data-reviewing-expand': 'true' });
+    assert.match(textOf(expandBtn), /44/);
+    await act(async () => {
+      expandBtn.props.onClick();
+      await tick();
+    });
+    const expandedRows = renderer!.root.findAllByProps({ className: 'steward-tray-item steward-tray-with-action' });
+    assert.equal(expandedRows.length, 52);
+
+    // Expanding supervision disclosure shows localized Chinese actions and folder tail without /data00/.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-supervision-toggle': 'rev-1' }).props.onClick();
+      await tick();
+    });
+    const supBlockText = textOf(renderer!.root.findByProps({ 'data-task-supervision': 'rev-1' }));
+    assert.match(supBlockText, /重试、续跑、验收、打回/);
+    assert.match(supBlockText, /workspaces\/demo-app/);
+    assert.doesNotMatch(supBlockText, /\/data00\//);
+    assert.doesNotMatch(supBlockText, /retry, continue, review, rework/);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
 });
