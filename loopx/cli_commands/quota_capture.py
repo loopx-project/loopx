@@ -889,11 +889,14 @@ def handoff_decision(directory: Path | None, socket_path: str | None,
     request_path = directory / "delivery-request.json"
     try:
         from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
+        from ..control_plane.turn_driver.decision_capture import private_capture_uid
+
+        uid = private_capture_uid()
         descriptor = os.open(request_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as source:
             metadata = os.fstat(source.fileno())
             if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or
-                    metadata.st_size > MAX_REQUEST_BYTES or metadata.st_uid != os.getuid()):
+                    metadata.st_size > MAX_REQUEST_BYTES or metadata.st_uid != uid):
                 return {}, capture_sha256
             raw = source.read(MAX_REQUEST_BYTES + 1)
         if len(raw) > MAX_REQUEST_BYTES:
