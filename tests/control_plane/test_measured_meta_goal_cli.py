@@ -26,7 +26,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     config = json.loads(registry.read_text())
     goal = config["goals"][0]
     goal.update(status="active", explore_graph={"enabled": True})
-    goal["quota"]["allowed_slots"] = 43
+    goal["quota"]["allowed_slots"] = 46
     goal.setdefault("execution_profile", {})["yardstick_enabled"] = True
     manifest = project / goal["state_file"]
     manifest.write_text(manifest.read_text().replace("status: active-read-only", "status: active", 1))
@@ -181,6 +181,9 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                 if expected_cue.get("next_probe_candidate"):
                     label = expected_cue["next_probe_candidate"]["label"]
                     assert label in page and label in read["next_probe_instruction"]
+                    attempt = expected_cue["next_probe_candidate"].get("latest_verification")
+                    if attempt:
+                        assert attempt["evidence_ref"] in page and "settled receipt" in read["next_probe_instruction"]
                     assert list(read)[-1] == "next_probe_instruction" and "comparison_cue" not in cue
                     if turn == "second-over-budget":
                         flags = ("--capture-file", str(capture), "--capture-sha256", read["sha256"],
@@ -349,7 +352,29 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert cue["node_id"] == source["node_id"] and cue["node_id"] in page
     assert criterion in page and "proxy_order_reversed" in page
     save("confirm", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    verified("second-over-budget", question, [102, 125, 104], expected_reversal=True, previous_result=("over-budget", 114),
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "2", "--execute")
+    verified("interrupted-second", question, [], build="second-over-budget")
+    attempt = detail()["latest_verification"]
+    assert attempt["verification_result"]["candidate_ref"] == next_build["candidate_ref"]
+    assert attempt["verification_result"]["value"] is None and attempt["verification_result"]["exit_code"] != 0
+    verified("independent-fails", question, [107, 110])
+    assert detail()["latest_verification"]["verification_result"]["result_ref"] == "result:independent-fails"
+
+    packet, view, page = review("resume-second")
+    [entry] = view["todo_meta_goals"]
+    next_build = {**next_build, "latest_verification": attempt}
+    assert view["capabilities"]["explore"]["work_yardstick_reversal"]["next_probe_candidate"] == next_build
+    assert work_yardstick(packet)["next_probe_candidate"] == next_build
+    assert attempt["evidence_ref"] in page and "result:interrupted-second" in page
+    history = cli("history", "--goal-id", g, "--agent-id", a, "--evidence-ref", attempt["evidence_ref"])["evidence"]
+    assert history["progress_observation"]["evidence_ids"] == ["check:interrupted-second"]
+    continuation = dict(todo_id=todo, previous_decision_ref=entry["decision_ref"])
+    save("resume-second", packet, {**continuation, "evidence_refs": [attempt["evidence_ref"]],
+                                  "resolution": "Adopt the interrupted build."}, "original threshold")
+    save("resume-second", packet, continuation)
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
+    verified("second-over-budget", question, [102, 125, 104], expected_reversal=True,
+             previous_result=("independent-fails", 110),
              expected_cue={"rejected_candidate": rejected, "comparison_candidate_ref": None, "next_probe_candidate": next_build})
     packet, view, _ = review("keep-open")
     [entry] = view["todo_meta_goals"]

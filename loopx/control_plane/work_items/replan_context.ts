@@ -618,7 +618,8 @@ function nextYardstickProbe(
   for (const {result} of currentCandidateVerifications(verifications.values())) {
     if (passesMetaGoalVerification(result, basis)) return undefined;
   }
-  const completed = new Set([...verifications.values()].filter(({result}) => hasMetaGoalVerificationValue(result))
+  const attempts = [...verifications.values()];
+  const completed = new Set(attempts.filter(({result}) => hasMetaGoalVerificationValue(result))
     .map(({result}) => result.candidate_ref));
   const direction = basis.authoritative.higher_is_better ? -1 : 1;
   const awaiting = cue.labeled_comparison_points.map(objectOrNull).filter((point): point is JsonObject & {value: number} =>
@@ -627,7 +628,10 @@ function nextYardstickProbe(
     typeof point.value === "number" && Number.isFinite(point.value) && !completed.has(point.candidate_ref))
     .sort((left, right) => direction * (left.value - right.value));
   const [best, runnerUp] = awaiting;
-  return best && best.value !== runnerUp?.value ? best : undefined;
+  if (!best || best.value === runnerUp?.value) return undefined;
+  const previous = attempts.find(({result}) => result.candidate_ref === best.candidate_ref);
+  // Any valid measurement for this candidate would already exclude it above.
+  return previous ? {...best, latest_verification: {evidence_ref: previous.item.ref, verification_result: previous.result}} : best;
 }
 
 function publicYardstickCues(cues: unknown[]): unknown[] {
@@ -667,12 +671,18 @@ function qualifyYardstickComparisons(
     const next = nextYardstickProbe(cue, verifications, basis);
     if (!rejectedLeader && !next) return raw;
     const {comparison_candidate_ref: _leader, comparison_cue: _comparison, cue: _action, ...source} = cue;
+    let guidance = "The sampled candidate is outside the original threshold in its latest completed verification.";
+    if (next) {
+      const label = JSON.stringify(next.label);
+      const reason = next.latest_verification
+        ? `The previous check for ${label} did not produce a valid measurement. Use its settled receipt to decide whether to retry the check.`
+        : `Try ${label} for the next bounded full check. It leads the labeled samples still awaiting a full check.`;
+      guidance = `${reason} The original threshold decides acceptance.`;
+    }
     changed = true;
     return {...source, ...(leader && !rejectedLeader ? {comparison_candidate_ref: leader} : {}),
       rejected_candidate: {candidate_ref: result.candidate_ref, evidence_ref: item.ref},
-      comparison_cue: next
-        ? `Try ${JSON.stringify(next.label)} for the next bounded full check. It leads the labeled samples still awaiting a full check. The original threshold decides acceptance.`
-        : "The sampled candidate is outside the original threshold in its latest completed verification.",
+      comparison_cue: guidance,
       ...(next ? {next_probe_candidate: next} : {})};
   });
   return changed ? qualified : undefined;

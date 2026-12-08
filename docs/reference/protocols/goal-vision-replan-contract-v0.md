@@ -912,11 +912,13 @@ comparison can prompt the work opening and bound review to deliver one
 `next_probe_candidate` with its label, exact reference
 and sampled finding, value and evidence reference. This uses the best unique
 comparable observation among labeled candidates awaiting a full check in
-the same question. When collecting comparison samples, keep the exact label
-and digest of a candidate already excluded by the settled check and sample
-the candidates still awaiting that check. The opening and review use the
-settled receipt to cite the exclusion and actual samples to rank the pending
-candidates. A sole comparable pending sample is enough to suggest its full
+the same question. When that candidate's previous settled check produced no
+valid measurement, `next_probe_candidate.latest_verification` carries its
+exact receipt to inform the retry decision. When collecting comparison
+samples, keep the exact label and digest of a candidate already excluded by
+the settled check. Sample the candidates still awaiting that check. The opening
+and review cite the settled receipt for the exclusion and use actual samples
+to rank pending candidates. A sole comparable pending sample is enough to suggest its full
 check, with no comparison leader or reversal. Tied best samples produce no
 suggested candidate. For a failure on another labeled candidate, the cue keeps
 the sample leader in `comparison_candidate_ref` and cites the failed candidate
@@ -978,7 +980,9 @@ Yardstick 提示用 `rejected_candidate` 给出这个候选和原证据引用。
 可选的 `work_yardstick_decision.candidate_labels` 将至多八个不同的可选标签绑定到确切的
 `sha256:` 候选引用。采样首选或同一比较中另一个有标签的候选完整核验超限后，工作首读和已绑定复盘可用
 `next_probe_candidate` 交付一个下一候选及其标签、确切引用、采样发现、数值和证据引用。
-候选从同一问题下待完整核验且有标签的可比采样中选取唯一最佳值。采集可比样本时，保留已被结算核验
+候选从同一问题下待完整核验且有标签的可比采样中选取唯一最佳值。若该候选上一次已结算的核验
+没有有效测量，`next_probe_candidate.latest_verification` 提供原回执，供判断是否重试。
+采集可比样本时，保留已被结算核验
 排除的候选标签和确切摘要，只测待核验候选。首读和复盘引用原失败回执，并按实际采样排序。
 只剩一个可比的待核验样本时，可建议对该候选做完整核验，此时没有采样首选或排序分歧。
 最佳采样值并列时不给出下一候选建议。
