@@ -22,19 +22,9 @@ def receipt_bound_successor_review(
     """Read a supported original source after its admitted identity was verified."""
     if not obligation_id or not agent_id or review is None:
         return None
-    kind = review.get("kind")
-    if kind != "vision_acceptance_gap" and not (
-        kind == "unlinked_incoming_delegation"
-        and (review.get("frontier_revision") or review.get("trigger_checkpoints"))
-    ):
-        return None
     return project_replan_semantics({
-        "operation": "receipt_bound_obligation",
-        "guard_scoped": True,
+        "operation": "receipt_bound_successor_review",
         "selected_obligation_id": obligation_id,
         "agent_id": agent_id,
-        "replay_phase": "open",
-        "current_obligation": None,
-        "transition_candidates": [],
         "receipt_review": review,
     })["obligation"]

@@ -488,24 +488,18 @@ def _replan_review_rollout_details(
         safe = _safe_details({
             "semantic_replan_review_kind": review["kind"],
             "semantic_replan_review_stop_condition": review["stop_condition"],
-            **({"semantic_replan_review_frontier_revision": review["frontier_revision"]}
-               if "frontier_revision" in review else {}),
             **({"semantic_replan_review_trigger_checkpoints": review["trigger_checkpoints"]}
                if "trigger_checkpoints" in review else {}),
         })
     except ValueError:
         safe = {}
     stop_condition = review.get("stop_condition")
-    frontier_revision = review.get("frontier_revision")
     checkpoints = review.get("trigger_checkpoints")
-    companions_preserved = (
-        safe.get("semantic_replan_review_frontier_revision") == frontier_revision
-        and safe.get("semantic_replan_review_trigger_checkpoints") == checkpoints
-    )
-    if companions_preserved and safe.get("semantic_replan_review_stop_condition") == stop_condition:
+    checkpoints_preserved = safe.get("semantic_replan_review_trigger_checkpoints") == checkpoints
+    if checkpoints_preserved and safe.get("semantic_replan_review_stop_condition") == stop_condition:
         return dict(safe)
     if not (
-        companions_preserved
+        checkpoints_preserved
         and safe.get("semantic_replan_review_kind") == review.get("kind")
         and isinstance(stop_condition, str)
         and len(stop_condition) > 240
@@ -524,9 +518,6 @@ def _replan_review_rollout_details(
         "semantic_replan_review_stop_condition_sha256": hashlib.sha256(
             stop_condition.encode("utf-8")
         ).hexdigest(),
-        **({"semantic_replan_review_frontier_revision":
-            safe["semantic_replan_review_frontier_revision"]}
-           if "semantic_replan_review_frontier_revision" in safe else {}),
     }
     if stop_condition == AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION:
         stop_details["semantic_replan_review_stop_contract_id"] = (
