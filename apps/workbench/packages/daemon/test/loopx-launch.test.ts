@@ -31,6 +31,21 @@ before(async () => {
     if (url === '/api/chat/projects') return send(200, { ok: true, projects: [{ project_ref: 'p', title: 'a', grant: 'workspace_read', goal_workspace_ref: workspaceRef(granted) }] });
     if (url === '/api/actions/preview') {
       const p = body.normalized_parameters;
+      const assertCoreText = (value: unknown, field: string, limit: number) => {
+        const text = String(value ?? '').trim().replace(/\s+/g, ' ');
+        if (!text || Array.from(text).length > limit || /[\u0000-\u001F\u007F]/.test(String(value ?? ''))) {
+          return `${field} must be bounded visible text`;
+        }
+        return null;
+      };
+      const textError =
+        assertCoreText(body.summary, 'summary', 600)
+        ?? assertCoreText(p.title, 'title', 200)
+        ?? (p.objective ? assertCoreText(p.objective, 'objective', 1000) : null)
+        ?? (p.completion_criteria ? assertCoreText(p.completion_criteria, 'completion_criteria', 1000) : null)
+        ?? (p.execution_boundary ? assertCoreText(p.execution_boundary, 'execution_boundary', 1000) : null)
+        ?? (Array.isArray(p.initial_todos) ? p.initial_todos.map((item: unknown) => assertCoreText(item, 'initial_todos', 400)).find(Boolean) ?? null : null);
+      if (textError) return send(400, { error: textError });
       if (!['read_only', 'workspace_write_on_confirmation'].includes(p.permission)) return send(400, { error: 'permission must select the existing Goal creation read or workspace-write review' });
       const id = `prop-${proposals.size + 1}`;
       proposals.set(id, { proposal_id: id, action_kind: 'goal.create', status: 'pending', normalized_parameters: p });
@@ -279,4 +294,38 @@ test('capabilities say whose writing a sandbox holds to the workspace, and writi
   const write = (agent: string) => rows.find((r) => r.agent === agent)!.permissions.find((p) => p.id === 'workspace_auto')!;
   assert.deepEqual([write('codex').sandboxed, write('codex').isDefault], [true, true]);
   assert.deepEqual([write('claude').sandboxed, write('claude').isDefault], [false, true], 'claude writes on instruction alone, and says so');
+});
+
+test('a long multiline prompt passes Core bounded-text validation while keeping the full verbatim prompt in the first turn', async () => {
+  const manager = fakeManager();
+  const sent: Array<{ text: string; images: unknown }> = [];
+  Object.assign(manager.api, {
+    startTurn: async (_id: string, input: { text: string; images: unknown }) => { sent.push(input); return { turnId: 'turn-1' }; },
+  });
+  const { service } = harness('none', { manager });
+  const tailMarker = '【末尾关键验收条款：所有 1500 字必须完整送达主对话，绝不截断】';
+  const longPrompt = `${'第一段：梳理移动端新建 loop 表单与核心校验对齐🚀\r\n\t第二段：核对控制字符\u0007清洗与错误提示。\n'.repeat(30)}${tailMarker}`;
+  assert.ok(longPrompt.length > 1500);
+
+  const preview = await service.preview({ agent: 'codex', cwd: granted, permission: 'workspace_auto', objective: longPrompt }, 'zh-CN');
+  assert.ok(preview.title.length <= 80);
+  const storedProposal = proposals.get(preview.proposalId);
+  assert.ok(storedProposal.normalized_parameters.initial_todos[0].length <= 400);
+  assert.ok(storedProposal.normalized_parameters.objective.length <= 1000);
+  assert.ok(storedProposal.normalized_parameters.title.length <= 200);
+
+  await service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.text.startsWith(`开始推进 Goal「${preview.title}」。`), 'keeps Goal framing');
+  assert.ok(sent[0]!.text.includes(longPrompt.trim()), 'full multiline prompt must arrive verbatim in the first turn');
+  assert.ok(sent[0]!.text.endsWith(tailMarker), 'tail of long prompt must not be lost');
+
+  // Explicit apply text also stays completely intact without truncation.
+  const previewExplicit = await service.preview({ agent: 'codex', cwd: granted, permission: 'workspace_auto', objective: longPrompt }, 'zh-CN');
+  const explicitText = `自定义首轮长指令：\n${longPrompt}`;
+  await service.apply({ proposalId: previewExplicit.proposalId, agent: 'codex', permission: 'workspace_auto', text: explicitText });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.text, explicitText.trim());
+
+  await rejects(service.preview({ agent: 'codex', cwd: granted, permission: 'read_only', objective: '\u0007\u0000\r\n\t' }), 400);
 });
