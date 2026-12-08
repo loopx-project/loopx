@@ -3956,6 +3956,7 @@ export const zh = {
   'loopx.stewardCard.escalation.errExpired': '该审批申请已过期，无法执行。请刷新确认最新状态，如需继续请重新发起。',
   'loopx.stewardCard.escalation.errAlreadyDecided': '该审批申请已被处理，请刷新获取最新状态。',
   'loopx.stewardCard.escalation.errNotFound': '未找到该审批申请，可能已被清理或处理。请刷新获取最新状态。',
+  'loopx.stewardCard.escalation.errDispatchFailed': (detail: string) => (detail ? `已批准但派发执行失败（${detail}）。请刷新查看最新状态后重新发起。` : '已批准但派发执行失败。请刷新查看最新状态后重新发起。'),
   'loopx.stewardCard.escalation.errNetwork': (detail: string) => (detail ? `提交失败，请重试或刷新（${detail}）` : '网络异常，提交失败，请重试或刷新。'),
   'loopx.stewardCard.escalation.subCrossDir': (dir: string) => `跨目录 · ${dir}`,
   'loopx.stewardCard.escalation.subPermission': (perm: string) => `提权 · ${perm}`,

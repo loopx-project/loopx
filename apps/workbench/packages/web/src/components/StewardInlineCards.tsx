@@ -570,7 +570,7 @@ export interface EscalationResolvedReceipt {
 }
 
 export interface EscalationDecisionErrorInfo {
-  kind: 'expired' | 'already_decided' | 'not_found' | 'network';
+  kind: 'expired' | 'already_decided' | 'not_found' | 'dispatch_failed' | 'network';
   message: string;
   disableActions: boolean;
 }
@@ -661,6 +661,17 @@ export function classifyEscalationDecisionError(err: unknown): EscalationDecisio
     return {
       kind: 'already_decided',
       message: t('loopx.stewardCard.escalation.errAlreadyDecided'),
+      disableActions: true,
+    };
+  }
+  if (/escalation_dispatch_failed/i.test(codeTokens)) {
+    const dispatchDetail =
+      typeof details?.errorMessage === 'string' && details.errorMessage.trim()
+        ? details.errorMessage.trim()
+        : '';
+    return {
+      kind: 'dispatch_failed',
+      message: t('loopx.stewardCard.escalation.errDispatchFailed', dispatchDetail),
       disableActions: true,
     };
   }
@@ -798,7 +809,7 @@ export function EscalationApprovalCard({
       const result = await api.stewardDecideEscalation(card.proposalId, decision);
       const dispatchedThreadId =
         decision === 'approve'
-          ? (result?.threadId ?? result?.task?.threadId ?? result?.proposal?.consumedThreadId ?? null)
+          ? (result?.threadId ?? result?.task?.threadId ?? result?.proposal?.dispatchedThreadId ?? null)
           : null;
       const receipt: EscalationResolvedReceipt = {
         proposalId: card.proposalId,

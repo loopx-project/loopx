@@ -1564,6 +1564,13 @@ test('EscalationApprovalCard renders cross-dir/permission metadata, full-path & 
       expectDisabled: true,
     },
     {
+      name: 'dispatch_failed',
+      err: new ApiError('escalation_dispatch_failed', { error: 'escalation_dispatch_failed', errorMessage: 'synthetic_dispatch_failure' }, 500),
+      expectedKind: 'dispatch_failed',
+      pattern: /派发执行失败.*synthetic_dispatch_failure/,
+      expectDisabled: true,
+    },
+    {
       name: 'network',
       err: new Error('Failed to fetch'),
       expectedKind: 'network',

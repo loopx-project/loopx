@@ -3958,6 +3958,7 @@ export const en: Messages = {
   'loopx.stewardCard.escalation.errExpired': 'This approval request has expired and can no longer run. Refresh to sync status, or submit a new request.',
   'loopx.stewardCard.escalation.errAlreadyDecided': 'This approval request has already been decided. Refresh to view the latest status.',
   'loopx.stewardCard.escalation.errNotFound': 'Approval request not found; it may have been cleared or already handled. Refresh to sync.',
+  'loopx.stewardCard.escalation.errDispatchFailed': (detail: string) => (detail ? `Approved, but dispatch failed (${detail}). Refresh to sync status and submit a new request.` : 'Approved, but dispatch failed. Refresh to sync status and submit a new request.'),
   'loopx.stewardCard.escalation.errNetwork': (detail: string) => (detail ? `Request failed; retry or refresh (${detail})` : 'Network error; please retry or refresh.'),
   'loopx.stewardCard.escalation.subCrossDir': (dir: string) => `Cross-dir · ${dir}`,
   'loopx.stewardCard.escalation.subPermission': (perm: string) => `Privilege · ${perm}`,

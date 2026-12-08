@@ -3954,6 +3954,7 @@ export const ja: Messages = {
   'loopx.stewardCard.escalation.errExpired': 'この承認リクエストは期限切れのため実行できません。更新して最新状態を確認するか、再度申請してください。',
   'loopx.stewardCard.escalation.errAlreadyDecided': 'この承認リクエストは既に処理済みです。更新して最新状態を確認してください。',
   'loopx.stewardCard.escalation.errNotFound': 'この承認リクエストは見つかりませんでした。更新して最新状態を確認してください。',
+  'loopx.stewardCard.escalation.errDispatchFailed': (detail: string) => (detail ? `承認されましたが実行の割り当てに失敗しました（${detail}）。更新して最新状態を確認し、再度申請してください。` : '承認されましたが実行の割り当てに失敗しました。更新して最新状態を確認し、再度申請してください。'),
   'loopx.stewardCard.escalation.errNetwork': (detail: string) => (detail ? `送信に失敗しました。再試行または更新してください（${detail}）` : '通信エラーのため送信できませんでした。再試行または更新してください。'),
   'loopx.stewardCard.escalation.subCrossDir': (dir: string) => `ディレクトリ越境 · ${dir}`,
   'loopx.stewardCard.escalation.subPermission': (perm: string) => `権限昇格 · ${perm}`,

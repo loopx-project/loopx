@@ -237,11 +237,13 @@ export interface StewardEscalationProposal {
   objective: string;
   agent: string | null;
   model: string | null;
+  effort?: string | null;
+  clientRequestId?: string | null;
   status: StewardEscalationStatus;
   decisionNote?: string | null;
   decidedAt?: string | null;
-  consumedTaskId?: string | null;
-  consumedThreadId?: string | null;
+  dispatchedTaskId?: string | null;
+  dispatchedThreadId?: string | null;
   errorMessage?: string | null;
   expiresAt: string;
   createdAt: string;
