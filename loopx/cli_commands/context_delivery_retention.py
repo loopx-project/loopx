@@ -173,22 +173,22 @@ def _check_sweep_marker(
     current_now: float,
     min_sweep_interval_seconds: float,
     uid: int | None,
-) -> str | None:
+) -> tuple[str | None, bool]:
     try:
         marker_stat = os.lstat(marker_path)
     except FileNotFoundError:
-        return None
+        return None, False
     except OSError:
-        return "marker_unreadable"
+        return "marker_unreadable", True
     if stat.S_ISLNK(marker_stat.st_mode) or not stat.S_ISREG(marker_stat.st_mode):
-        return "unsafe_marker"
+        return "unsafe_marker", True
     if uid is not None and marker_stat.st_uid != uid:
-        return "unowned_marker"
+        return "unowned_marker", True
     if min_sweep_interval_seconds > 0.0:
         elapsed = current_now - marker_stat.st_mtime
         if 0.0 <= elapsed < min_sweep_interval_seconds:
-            return "throttled"
-    return None
+            return "throttled", True
+    return None, True
 
 
 _ACTIVE_SWEEP_GUARD = threading.Lock()
@@ -813,12 +813,25 @@ def _run_prune_sweep(
         return _skipped_result("unowned_root")
 
     marker_path = root / RETENTION_SWEEP_MARKER_NAME
-    skip_reason = _check_sweep_marker(
+    skip_reason, marker_exists = _check_sweep_marker(
         marker_path, current_now=current_now,
         min_sweep_interval_seconds=effective_interval, uid=uid,
     )
     if skip_reason is not None:
         return _skipped_result(skip_reason)
+    if not marker_exists and not os.path.lexists(root / RETENTION_REFSCAN_CHECKPOINT_NAME):
+        pre_collected = _collect_root_entries(root, uid=uid)
+        if pre_collected is None:
+            return _skipped_result("scan_failed", failed=1)
+        pre_shallow, _, pre_scanned = pre_collected
+        pre_aged, _ = _partition_shallow_candidates(
+            pre_shallow, protected_names=protected_names, current_now=current_now,
+            min_age_seconds=effective_min_age, keep_recent_per_prefix=effective_keep_recent,
+        )
+        if not pre_aged and pre_scanned <= max(1, effective_keep_recent):
+            return ContextDeliveryPruneResult(
+                swept=True, skipped_reason=None, scanned=pre_scanned, deleted=0, failed=0
+            )
 
     with _acquire_sweep_lock(
         root, marker_path, current_now=current_now,

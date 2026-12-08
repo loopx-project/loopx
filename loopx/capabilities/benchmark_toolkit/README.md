@@ -1086,7 +1086,11 @@ loopx benchmark resource-headroom-probe \
 ```
 
 Omitting `--persistent-path` or `--temporary-path` intentionally emits
-`unresolved` rather than probing a generic host default such as `/tmp`.
+`unresolved` rather than probing a generic host default such as `/tmp`. On
+macOS, a positive `--min-macos-memory-free-percent` threshold reports
+`memory=unresolved` if `memory_pressure` fails, times out, or cannot be parsed,
+`insufficient` when the observed free percentage is below the threshold, and `0`
+explicitly disables the pressure check.
 
 ### Token capacity
 

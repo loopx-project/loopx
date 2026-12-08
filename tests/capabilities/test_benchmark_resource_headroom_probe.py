@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 import pytest
 
@@ -493,3 +495,142 @@ def test_cli_storage_probe_rejects_non_directory_and_unusable_anchors(
     assert admit_rc == 2
     assert admit_payload["admitted"] is False
     assert admit_payload["reason_codes"] == ["persistent_storage_unresolved"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX Darwin CLI probe fixture")
+def test_cli_macos_memory_pressure_failures_below_threshold_and_disabled_semantics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pressure_mode = {"kind": "ok", "stdout": "System-wide memory free percentage: 55%\n"}
+    real_subprocess_run = subprocess.run
+
+    def fake_darwin_subprocess_run(
+        argv: list[str], *args: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        if argv == ["vm_stat"]:
+            return subprocess.CompletedProcess(argv, 0, _HEALTHY_DARWIN_VM_STAT, "")
+        if argv == ["sysctl", "vm.swapusage"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "vm.swapusage: total = 9216.00M  used = 2048.00M  free = 7168.00M\n", ""
+            )
+        if argv == ["sysctl", "-n", "hw.memsize"]:
+            return subprocess.CompletedProcess(argv, 0, "68719476736\n", "")
+        if argv == ["sysctl", "-n", "kern.maxprocperuid"]:
+            return subprocess.CompletedProcess(argv, 0, "2666\n", "")
+        if argv[:2] == ["ps", "-u"]:
+            return subprocess.CompletedProcess(argv, 0, "101\n102\n", "")
+        if argv == ["memory_pressure"]:
+            mode = pressure_mode["kind"]
+            if mode == "missing":
+                raise FileNotFoundError("memory_pressure not found")
+            if mode == "timeout":
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+            if mode == "nonzero":
+                return subprocess.CompletedProcess(argv, 1, "", "permission denied")
+            return subprocess.CompletedProcess(argv, 0, pressure_mode["stdout"], "")
+        return real_subprocess_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", fake_darwin_subprocess_run)
+
+    capsys.readouterr()
+    assert (
+        loopx_main(
+            [
+                "benchmark", "concurrency-configure",
+                "--goal-id", "macos-pressure-goal",
+                "--project", str(tmp_path),
+                "--max-active-cases", "4",
+                "--require-resource-headroom-receipt",
+                "--execute", "--format", "json",
+            ]
+        )
+        == 0
+    )
+
+    def run_cli_probe_and_admit(
+        label: str, *, threshold: int
+    ) -> tuple[int, dict[str, Any], int, dict[str, Any]]:
+        receipt_path = tmp_path / f"pressure-{label}.json"
+        capsys.readouterr()
+        probe_rc = loopx_main(
+            [
+                "benchmark", "resource-headroom-probe",
+                "--persistent-path", str(tmp_path),
+                "--temporary-path", str(tmp_path),
+                "--provider-capacity-state", "sufficient",
+                "--min-available-memory-bytes", str(1 << 30),
+                "--max-swap-used-ratio", "0.85",
+                "--min-macos-memory-free-percent", str(threshold),
+                "--min-persistent-free-bytes", "1",
+                "--min-temporary-free-bytes", "1",
+                "--min-file-descriptors", "0",
+                "--min-process-headroom", "1",
+                "--require-sufficient",
+                "--output", str(receipt_path),
+                "--format", "json",
+            ]
+        )
+        stdout_receipt = json.loads(capsys.readouterr().out)
+        disk_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        assert stdout_receipt == disk_receipt
+        assert normalize_benchmark_resource_headroom_receipt(disk_receipt) == disk_receipt
+
+        capsys.readouterr()
+        admit_rc = loopx_main(
+            [
+                "benchmark", "concurrency-admit",
+                "--goal-id", "macos-pressure-goal",
+                "--project", str(tmp_path),
+                "--run-id", f"run-{label}",
+                "--case-id", f"case-{label}",
+                "--arm-role", "baseline",
+                "--resource-headroom-json", str(receipt_path),
+                "--execute", "--format", "json",
+            ]
+        )
+        admit_payload = json.loads(capsys.readouterr().out)
+        return probe_rc, disk_receipt, admit_rc, admit_payload
+
+    for label, mode, text in (
+        ("missing", "missing", ""),
+        ("timeout", "timeout", ""),
+        ("nonzero", "nonzero", ""),
+        ("unparseable", "ok", "System-wide memory status: normal (no percentage)\n"),
+        ("out-of-range", "ok", "System-wide memory free percentage: 150%\n"),
+    ):
+        pressure_mode["kind"] = mode
+        pressure_mode["stdout"] = text
+        probe_rc, receipt, admit_rc, admit_out = run_cli_probe_and_admit(label, threshold=20)
+        assert probe_rc == 2, label
+        assert _check_map(receipt)["memory"] == "unresolved", label
+        assert admit_rc == 2, label
+        assert admit_out["admitted"] is False, label
+        assert admit_out["reason_codes"] == ["memory_unresolved"], label
+
+    pressure_mode["kind"] = "ok"
+    pressure_mode["stdout"] = "System-wide memory free percentage: 5%\n"
+    low_rc, low_receipt, low_admit_rc, low_admit = run_cli_probe_and_admit("below", threshold=20)
+    assert low_rc == 2
+    assert _check_map(low_receipt)["memory"] == "insufficient"
+    assert low_admit_rc == 2
+    assert low_admit["admitted"] is False
+    assert low_admit["reason_codes"] == ["memory_insufficient"]
+
+    pressure_mode["kind"] = "ok"
+    pressure_mode["stdout"] = "System-wide memory free percentage: 55%\n"
+    ok_rc, ok_receipt, ok_admit_rc, ok_admit = run_cli_probe_and_admit("sufficient", threshold=20)
+    assert ok_rc == 0
+    assert _check_map(ok_receipt)["memory"] == "sufficient"
+    assert ok_admit_rc == 0
+    assert ok_admit["admitted"] is True
+
+    # Threshold 0 explicitly disables the macOS memory-pressure check even if unavailable.
+    pressure_mode["kind"] = "missing"
+    off_rc, off_receipt, off_admit_rc, off_admit = run_cli_probe_and_admit("disabled", threshold=0)
+    assert off_rc == 0
+    assert _check_map(off_receipt)["memory"] == "sufficient"
+    assert off_admit_rc == 0
+    assert off_admit["admitted"] is True

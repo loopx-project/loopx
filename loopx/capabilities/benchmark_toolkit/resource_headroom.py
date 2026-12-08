@@ -113,7 +113,10 @@ def parse_darwin_vm_stat_reclaimable_bytes(text: str) -> int | None:
 
 def parse_darwin_memory_pressure_free_percent(text: str) -> int | None:
     match = _MEMORY_PRESSURE_FREE_RE.search(text)
-    return int(match.group(1)) if match else None
+    if match is None:
+        return None
+    percent = int(match.group(1))
+    return percent if 0 <= percent <= 100 else None
 
 
 def parse_linux_meminfo(text: str) -> dict[str, int]:
@@ -162,10 +165,13 @@ def _probe_memory_state(
             return "insufficient"
         if min_macos_memory_free_percent > 0:
             pressure_out = run_command(["memory_pressure"])
-            if pressure_out is not None:
-                free_pct = parse_darwin_memory_pressure_free_percent(pressure_out)
-                if free_pct is not None and free_pct < min_macos_memory_free_percent:
-                    return "insufficient"
+            if pressure_out is None:
+                return "unresolved"
+            free_pct = parse_darwin_memory_pressure_free_percent(pressure_out)
+            if free_pct is None:
+                return "unresolved"
+            if free_pct < min_macos_memory_free_percent:
+                return "insufficient"
         return "sufficient"
 
     if platform_name.startswith("linux"):
