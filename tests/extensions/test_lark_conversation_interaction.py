@@ -1,0 +1,703 @@
+"""Tests for the shared Lark conversation interaction layer and managed steering UX."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from loopx.capabilities.native_chat.managed_goal_continuation import advance_idle_session
+from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+from loopx.extensions.lark import goal_topic_runtime
+from loopx.extensions.lark import managed_inbox_steering as steering
+from loopx.extensions.lark.conversation_interaction import (
+    authorized_continuation_reply_routes,
+    deliver_lark_markdown_reply,
+    format_lark_markdown_reply,
+    format_steering_feedback_text,
+    steering_feedback_finalizes_reactions,
+)
+from loopx.extensions.lark.event_inbox import (
+    acknowledge_lark_event_inbox,
+    ingest_lark_event_inbox,
+    is_lark_event_inbox_processed,
+)
+
+
+class _FakeLarkRunner:
+    """Deterministic `lark-cli` runner tracking reactions and Markdown `post` replies."""
+
+    def __init__(self, *, bot_name: str = "Context Bot") -> None:
+        self.bot_name = bot_name
+        self.calls: list[list[str]] = []
+        self.created_reactions: list[tuple[str, str, str]] = []
+        self.deleted_reactions: list[tuple[str, str]] = []
+        self.sent_replies: list[dict[str, Any]] = []
+        self._messages: dict[str, dict[str, Any]] = {}
+        self._seq = 0
+
+    def __call__(self, args: Sequence[str]) -> dict[str, Any]:
+        call = list(args)
+        self.calls.append(call)
+        if call[3:6] == ["auth", "status", "--verify"]:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "identities": {
+                            "bot": {
+                                "available": True,
+                                "verified": True,
+                                "appName": self.bot_name,
+                            }
+                        }
+                    }
+                ),
+                "stderr": "",
+            }
+        if call[3:6] == ["im", "chats", "get"]:
+            return {"returncode": 0, "stdout": "{}", "stderr": ""}
+        if call[3:6] == ["im", "reactions", "create"]:
+            self._seq += 1
+            message_id = call[call.index("--message-id") + 1]
+            data = json.loads(call[call.index("--data") + 1])
+            emoji = data["reaction_type"]["emoji_type"]
+            reaction_id = f"react_{self._seq}_{emoji}"
+            self.created_reactions.append((message_id, emoji, reaction_id))
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"reaction_id": reaction_id}}),
+                "stderr": "",
+            }
+        if call[3:6] == ["im", "reactions", "delete"]:
+            message_id = call[call.index("--message-id") + 1]
+            reaction_id = call[call.index("--reaction-id") + 1]
+            self.deleted_reactions.append((message_id, reaction_id))
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True}),
+                "stderr": "",
+            }
+        if "+messages-reply" in call or "+messages-send" in call:
+            msg_type = call[call.index("--msg-type") + 1] if "--msg-type" in call else "text"
+            content = call[call.index("--content") + 1] if "--content" in call else ""
+            if "--dry-run" in call:
+                return {
+                    "returncode": 0,
+                    "stdout": json.dumps(
+                        {"data": {"api": [{"body": {"msg_type": msg_type, "content": content}}]}},
+                        ensure_ascii=False,
+                    ),
+                    "stderr": "",
+                }
+            self._seq += 1
+            reply_id = f"om_reply_{self._seq}"
+            text = ""
+            if msg_type == "post" and content:
+                parsed = json.loads(content)
+                text = parsed["zh_cn"]["content"][0][0]["text"]
+            source_id = (
+                call[call.index("--message-id") + 1]
+                if "--message-id" in call
+                else None
+            )
+            chat_id = (
+                call[call.index("--chat-id") + 1]
+                if "--chat-id" in call
+                else ("oc_group_b" if source_id and "_b" in source_id else "oc_group_a")
+            )
+            record = {
+                "reply_id": reply_id,
+                "source_message_id": source_id,
+                "chat_id": chat_id,
+                "msg_type": msg_type,
+                "content": content,
+                "text": text,
+                "reply_in_thread": "--reply-in-thread" in call,
+            }
+            self.sent_replies.append(record)
+            self._messages[reply_id] = {
+                "message_id": reply_id,
+                "chat_id": chat_id,
+                "msg_type": msg_type,
+                "content": text,
+            }
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"message_id": reply_id}),
+                "stderr": "",
+            }
+        if "+messages-mget" in call:
+            message_id = call[call.index("--message-ids") + 1]
+            row = self._messages.get(message_id)
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"items": [row] if row else []}, ensure_ascii=False),
+                "stderr": "",
+            }
+        raise AssertionError(f"unexpected lark-cli call: {call}")
+
+
+def _write_multi_route_collector(project: Path) -> tuple[Path, Path, Path, Path]:
+    cfg_dir = project / ".loopx" / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    inbox_a = cfg_dir / "inbox-a.json"
+    inbox_b = cfg_dir / "inbox-b.json"
+    inbox_ro = cfg_dir / "inbox-readonly.json"
+    for path, route_key, chat_id, reply_enabled in (
+        (inbox_a, "group_a", "oc_group_a", True),
+        (inbox_b, "group_b", "oc_group_b", True),
+        (inbox_ro, "group_readonly", "oc_group_ro", False),
+    ):
+        reply_cfg: dict[str, Any] = (
+            {
+                "enabled": True,
+                "sender_profile": "context-bot",
+                "sender_identity": "bot",
+                "bot_display_name": "Context Bot",
+                "bot_app_id": "cli_test",
+                "chat_id": chat_id,
+                "placement_policy": "source_thread",
+                "received_reaction_emoji": "Get",
+                "processing_reaction_emoji": "OnIt",
+            }
+            if reply_enabled
+            else {
+                "enabled": False,
+                "chat_id": chat_id,
+            }
+        )
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "lark_event_inbox_config_v0",
+                    "enabled": True,
+                    "route_key": route_key,
+                    "inbox_dir": f".loopx/inbox/{route_key}",
+                    "capture_scope": "configured_chat_all",
+                    "reply": reply_cfg,
+                    "material_review": {"enabled": True, "drain_limit": 3},
+                }
+            ),
+            encoding="utf-8",
+        )
+    collector = cfg_dir / "collector.json"
+    collector.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_collector_config_v1",
+                "enabled": True,
+                "service_name": "loopx-test-collector",
+                "event_key": "im.message.receive_v1",
+                "identity": "bot",
+                "supervisor": "systemd",
+                "consume_timeout": "30m",
+                "lark_cli_bin": "lark-cli",
+                "routes": [
+                    {
+                        "route_key": "group_a",
+                        "chat_id": "oc_group_a",
+                        "event_inbox_config": ".loopx/config/inbox-a.json",
+                    },
+                    {
+                        "route_key": "group_b",
+                        "chat_id": "oc_group_b",
+                        "event_inbox_config": ".loopx/config/inbox-b.json",
+                    },
+                    {
+                        "route_key": "group_readonly",
+                        "chat_id": "oc_group_ro",
+                        "event_inbox_config": ".loopx/config/inbox-readonly.json",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return collector, inbox_a, inbox_b, inbox_ro
+
+
+def test_shared_steering_feedback_matches_manager_goal_topic_runtime():
+    route = {"session_id": "sess-1", "goal_id": "demo", "agent_id": "codex"}
+    cases = [
+        ({"action": "delivered"}, "delivered", None, False),
+        ({"action": "unresolved"}, "unresolved", None, True),
+        (
+            {"action": "rejected", "error_code": "queue_steering_attachments_unavailable"},
+            "rejected",
+            "queue_steering_attachments_unavailable",
+            True,
+        ),
+        (
+            {"action": "rejected", "error_code": "live_steering_turn_mismatch"},
+            "rejected",
+            "live_steering_turn_mismatch",
+            True,
+        ),
+        (
+            {"action": "rejected", "error_code": "live_steering_turn_not_started"},
+            "rejected",
+            "live_steering_turn_not_started",
+            True,
+        ),
+        (
+            {"action": "rejected", "error_code": "live_steering_requires_active_turn"},
+            "rejected",
+            "live_steering_requires_active_turn",
+            True,
+        ),
+        (
+            {"action": "rejected", "error_code": "other_error"},
+            "rejected",
+            "other_error",
+            True,
+        ),
+    ]
+    for decision, action, error_code, expected_finalize in cases:
+        manager_reply = goal_topic_runtime._steering_reply(route, decision)
+        shared_text = format_steering_feedback_text(action=action, error_code=error_code)
+        assert manager_reply["response_text"] == shared_text
+        assert steering_feedback_finalizes_reactions(action=action) is expected_finalize
+
+    assert format_steering_feedback_text(action="queued") == "已加入当前会话队列，当前回合完成后将自动处理。"
+    assert steering_feedback_finalizes_reactions(action="queued") is False
+
+    formatted, repairs = format_lark_markdown_reply("结论：\\n- 第一条\\n- 第二条")
+    assert "\n- 第一条" in formatted
+    assert repairs
+
+
+def test_authorized_continuation_reply_routes_normalizes_single_and_multi():
+    assert authorized_continuation_reply_routes(None) == ()
+    assert authorized_continuation_reply_routes({"continuation_reply_route": "group_a"}) == ("group_a",)
+    assert authorized_continuation_reply_routes(
+        {"continuation_reply_routes": ["group_a", "group_b", "group_a"]}
+    ) == ("group_a", "group_b")
+    assert authorized_continuation_reply_routes(
+        {"continuation_reply_route": "group_a", "continuation_reply_routes": ["group_b", "group_a"]}
+    ) == ("group_b", "group_a")
+    assert authorized_continuation_reply_routes(
+        {"continuation_reply_route": "primary", "continuation_reply_routes": ["secondary"]}
+    ) == ("primary", "secondary")
+
+
+def test_live_steering_multi_route_reactions_receipt_and_completion_delivery(
+    tmp_path: Path, monkeypatch
+):
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    runtime.mkdir()
+    collector, inbox_a, inbox_b, inbox_ro = _write_multi_route_collector(project)
+    started = datetime.now(timezone.utc) - timedelta(seconds=5)
+    now_ms = int(time.time() * 1000)
+
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_a,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_live_a",
+                "message_id": "om_live_a",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_thread_a",
+                "sender_type": "user",
+                "content": "@Context Bot prioritize regression fix",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            }
+        ],
+        live_received_at_ms=now_ms,
+        execute=True,
+    )
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_b,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_live_b",
+                "message_id": "om_live_b",
+                "route_key": "group_b",
+                "chat_type": "group",
+                "thread_id": "omt_thread_b",
+                "parent_id": "om_bot_prev",
+                "sender_type": "user",
+                "content": "Follow up on group B metrics",
+                "reply_context_verified": True,
+                "reply_to_bot": True,
+            }
+        ],
+        live_received_at_ms=now_ms,
+        execute=True,
+    )
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_ro,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_live_ro",
+                "message_id": "om_live_ro",
+                "route_key": "group_readonly",
+                "chat_type": "group",
+                "sender_type": "user",
+                "content": "@Context Bot should be ignored on read-only route",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            }
+        ],
+        live_received_at_ms=now_ms,
+        execute=True,
+    )
+
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (tmp_path / "reg.json", runtime))
+    monkeypatch.setattr(
+        steering,
+        "resolve_goal_project_route",
+        lambda **_kw: (
+            {"control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(collector)}}},
+            project,
+            None,
+        ),
+    )
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+
+    session = {
+        "session_id": "sess-multi",
+        "continue_goal": True,
+        "managed_agent_id": "codex",
+        "goal_id": "demo",
+        "active_turn_id": "turn-live",
+        "continuation_reply_route": "group_a",
+        "continuation_reply_routes": ["group_a", "group_b", "group_readonly"],
+    }
+    turn = {
+        "turn_id": "turn-live",
+        "status": "running",
+        "upstream_turn_id": "up-1",
+        "started_at": started.isoformat(),
+        "loopx_request": {
+            "work_kind": "native_turn",
+            "actor": {"session_id": "sess-multi", "agent_id": "codex", "goal_id": "demo"},
+        },
+    }
+
+    receipts: set[str] = set()
+    service = Mock()
+    service.store.load_session.return_value = session
+    service.store.turn_for_client.return_value = None
+    service.store.steering_receipt.side_effect = lambda _sid, cid: (
+        {"status": "delivered"} if cid in receipts else None
+    )
+    service.controller.coordination_runtime_root = runtime
+
+    def _fake_steer(**kwargs):
+        cid = kwargs["client_ingress_id"]
+        if cid in receipts:
+            return turn, False
+        receipts.add(cid)
+        return turn, True
+
+    service.controller.steer_active_turn.side_effect = _fake_steer
+    runner = _FakeLarkRunner()
+    observations: dict[str, tuple[str, float, Any]] = {}
+
+    steering.steer_running_inbox(service, session, turn, observations, runner=runner)
+
+    # Both reply-enabled routes were steered; read-only route was ignored.
+    assert service.controller.steer_active_turn.call_count == 2
+    steered_messages = [call.kwargs["message"] for call in service.controller.steer_active_turn.call_args_list]
+    assert any("om_live_a" in msg for msg in steered_messages)
+    assert any("om_live_b" in msg for msg in steered_messages)
+    assert not any("om_live_ro" in msg for msg in steered_messages)
+
+    # Reactions: Get -> OnIt created on both om_live_a and om_live_b; Get deleted on OnIt transition;
+    # OnIt MUST NOT be deleted yet because steering receipt uses finalize_reactions=False.
+    created_pairs = [(mid, emoji) for mid, emoji, _rid in runner.created_reactions]
+    assert ("om_live_a", "Get") in created_pairs
+    assert ("om_live_a", "OnIt") in created_pairs
+    assert ("om_live_b", "Get") in created_pairs
+    assert ("om_live_b", "OnIt") in created_pairs
+    assert not any(mid == "om_live_ro" for mid, _emoji, _rid in runner.created_reactions)
+    assert not any("OnIt" in rid for _mid, rid in runner.deleted_reactions)
+
+    # Immediate steering receipt sent in Markdown post with canonical Chinese copy.
+    assert len(runner.sent_replies) == 2
+    assert {r["source_message_id"] for r in runner.sent_replies} == {"om_live_a", "om_live_b"}
+    assert all(r["text"] == "已送达当前回合。" for r in runner.sent_replies)
+    assert all(r["msg_type"] == "post" for r in runner.sent_replies)
+
+    # Repeat poll (even with empty observations) must not duplicate steering or receipts.
+    steering.steer_running_inbox(service, session, turn, {}, runner=runner)
+    assert service.controller.steer_active_turn.call_count == 2
+    assert len(runner.sent_replies) == 2
+
+    # Turn completes: shared layer delivers final Markdown post answer, clears OnIt, and ACKs both messages.
+    results = steering.finalize_managed_inbox_mention_turn(
+        service.controller,
+        session=session,
+        turn=turn,
+        response="## 验证结果\n- Group A 回归已修复\n- Group B 指标已核对",
+        runner=runner,
+    )
+    assert len(results) == 2
+    assert all(row["delivered"] is True for row in results)
+    assert len(runner.sent_replies) == 4
+    final_replies = runner.sent_replies[2:]
+    assert all(r["msg_type"] == "post" and "验证结果" in r["text"] for r in final_replies)
+
+    # Both OnIt reactions cleaned up and both source messages ACKed.
+    deleted_onit_mids = {mid for mid, rid in runner.deleted_reactions if "OnIt" in rid}
+    assert deleted_onit_mids == {"om_live_a", "om_live_b"}
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_live_a") is True
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_b, message_id="om_live_b") is True
+
+    # Calling finalize again is idempotent (no duplicate replies).
+    assert (
+        steering.finalize_managed_inbox_mention_turn(
+            service.controller, session=session, turn=turn, response="second try", runner=runner
+        )
+        == []
+    )
+    assert len(runner.sent_replies) == 4
+
+
+def test_idle_mention_delivery_no_double_reply_and_failure_cleanup(tmp_path: Path, monkeypatch):
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    runtime.mkdir()
+    collector, inbox_a, inbox_b, _ = _write_multi_route_collector(project)
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_a,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_idle_1",
+                "message_id": "om_idle_1",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_1",
+                "content": "@Context Bot summarize status",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_idle_2",
+                "message_id": "om_idle_2",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_2",
+                "content": "@Context Bot manual reply case",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_idle_3",
+                "message_id": "om_idle_3",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_3",
+                "content": "@Context Bot failed turn case",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            },
+        ],
+        execute=True,
+    )
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (tmp_path / "reg.json", runtime))
+    monkeypatch.setattr(
+        steering,
+        "resolve_goal_project_route",
+        lambda **_kw: (
+            {"control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(collector)}}},
+            project,
+            None,
+        ),
+    )
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+
+    session = {
+        "session_id": "sess-idle",
+        "continue_goal": True,
+        "managed_agent_id": "codex",
+        "goal_id": "demo",
+        "active_turn_id": None,
+        "continuation_reply_routes": ["group_a", "group_b"],
+    }
+    actor = {
+        "session_id": "sess-idle",
+        "agent_id": "codex",
+        "goal_id": "demo",
+        "workspace_path": str(project),
+    }
+
+    enqueued_ids: set[str] = set()
+    turn_counter = [0]
+    service = Mock()
+    service.store.load_session.return_value = session
+    service.store.queued_turns.return_value = []
+    service.store.turn_for_client.side_effect = lambda _sid, cid: (
+        {"turn_id": "existing"} if cid in enqueued_ids else None
+    )
+    service.store.steering_receipt.return_value = None
+    service.controller.coordination_runtime_root = runtime
+
+    def _enqueue(**kwargs):
+        turn_counter[0] += 1
+        enqueued_ids.add(kwargs["client_turn_id"])
+        return {"turn_id": f"turn-idle-{turn_counter[0]}", "origin": "lark"}, True
+
+    service.controller.enqueue_turn.side_effect = _enqueue
+    runner = _FakeLarkRunner()
+
+    # Case 1: Normal idle mention -> Get -> OnIt -> Markdown post answer -> OnIt cleared + ACKed.
+    turn1 = steering.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert turn1 is not None and turn1["turn_id"] == "turn-idle-1"
+    assert ("om_idle_1", "Get") in [(m, e) for m, e, _ in runner.created_reactions]
+    assert ("om_idle_1", "OnIt") in [(m, e) for m, e, _ in runner.created_reactions]
+    res1 = steering.finalize_managed_inbox_mention_turn(
+        service.controller, session=session, turn=turn1, response="**全部通过**", runner=runner
+    )
+    assert len(res1) == 1 and res1[0]["delivered"] is True
+    assert len(runner.sent_replies) == 1 and runner.sent_replies[0]["text"] == "**全部通过**"
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_idle_1") is True
+    assert any(m == "om_idle_1" and "OnIt" in r for m, r in runner.deleted_reactions)
+
+    # Case 2: Agent manually replied + ACKed during the Turn -> finalize MUST NOT double-reply.
+    turn2 = steering.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert turn2 is not None and turn2["turn_id"] == "turn-idle-2"
+    acknowledge_lark_event_inbox(
+        project=project, config_path=inbox_a, message_ids=["om_idle_2"], execute=True
+    )
+    res2 = steering.finalize_managed_inbox_mention_turn(
+        service.controller, session=session, turn=turn2, response="should not send again", runner=runner
+    )
+    assert len(res2) == 1 and res2[0]["status"] == "already_processed" and res2[0]["delivered"] is False
+    assert len(runner.sent_replies) == 1  # Zero duplicate replies!
+    assert any(m == "om_idle_2" and "OnIt" in r for m, r in runner.deleted_reactions)
+
+    # Case 3: Failed / interrupted Turn -> cleans up OnIt without ACKing the source message.
+    turn3 = steering.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert turn3 is not None and turn3["turn_id"] == "turn-idle-3"
+    cleanup = steering.cleanup_failed_managed_inbox_mention_turn(
+        service.controller, session=session, turn=turn3, runner=runner
+    )
+    assert len(cleanup) == 1 and cleanup[0]["status"] == "failed_cleaned"
+    assert any(m == "om_idle_3" and "OnIt" in r for m, r in runner.deleted_reactions)
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_idle_3") is False
+
+
+def test_configure_continuation_and_advance_idle_session_multi_route(monkeypatch):
+    # Test configure_continuation + inspect multi-route normalization and validation.
+    stored: dict[str, Any] = {
+        "session_id": "sess-1",
+        "managed_agent_id": "codex",
+        "goal_id": "demo",
+        "continue_goal": False,
+        "continuation_reply_route": None,
+        "continuation_reply_routes": None,
+    }
+    controller = Mock()
+    controller._session_adapter_lock.return_value.__enter__ = lambda _s: None
+    controller._session_adapter_lock.return_value.__exit__ = lambda *_a: None
+    controller.store.load_session.side_effect = lambda _sid: dict(stored)
+
+    def _update(_sid, **changes):
+        stored.update(changes)
+
+    controller.store.update_session.side_effect = _update
+    service = ManagedSessionTurn(controller)
+    monkeypatch.setattr(service, "_request", lambda sid, aid, kind: {"sid": sid, "aid": aid, "kind": kind})
+    monkeypatch.setattr(service, "admit", lambda _req: None)
+
+    saved = service.configure_continuation(
+        "sess-1",
+        agent_id="codex",
+        continue_goal=True,
+        reply_routes=["group_a", "group_b", "group_a"],
+    )
+    assert saved["reply_route"] == "group_a"
+    assert saved["reply_routes"] == ["group_a", "group_b"]
+    assert stored["continuation_reply_route"] == "group_a"
+    assert stored["continuation_reply_routes"] == ["group_a", "group_b"]
+
+    with pytest.raises(ValueError, match="reply_routes"):
+        service.configure_continuation(
+            "sess-1", agent_id="codex", continue_goal=False, reply_routes=["group_a"]
+        )
+
+    # Test advance_idle_session passes all routes and delivers from group_b when group_a is quiet.
+    guard_routes: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_goal_continuation._should_run_guard",
+        lambda _c, *, allowed_reply_routes, **_kw: (
+            guard_routes.append(tuple(allowed_reply_routes))
+            or {
+                "should_run": True,
+                "effective_action": "lark_inbox_reply_due",
+                "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            }
+        ),
+    )
+    attempted_routes: list[str] = []
+    monkeypatch.setattr(
+        steering,
+        "deliver_idle_mention",
+        lambda _svc, _actor, route: (
+            attempted_routes.append(route)
+            or ({"turn_id": "turn-from-b", "origin": "lark"} if route == "group_b" else None)
+        ),
+    )
+
+    actor = {"session_id": "sess-1", "agent_id": "codex", "goal_id": "demo"}
+    result = advance_idle_session(service, Mock(), actor)
+    assert result == {"turn_id": "turn-from-b", "origin": "lark"}
+    assert guard_routes == [("group_a", "group_b")]
+    assert attempted_routes == ["group_a", "group_b"]
+
+
+def test_deliver_lark_markdown_reply_verifies_and_acknowledges(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _, inbox_a, _, _ = _write_multi_route_collector(project)
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_a,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_direct",
+                "message_id": "om_direct_1",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_direct",
+                "content": "@Context Bot ping",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            }
+        ],
+        execute=True,
+    )
+    runner = _FakeLarkRunner()
+    res = deliver_lark_markdown_reply(
+        project=project,
+        config_path=inbox_a,
+        message_id="om_direct_1",
+        text="已完成：\\n- 项目一",
+        finalize_reactions=True,
+        acknowledge=True,
+        runner=runner,
+    )
+    assert res["ok"] is True
+    assert res["reply_verified"] is True
+    assert res["source_acknowledged"] is True
+    assert len(runner.sent_replies) == 1
+    assert "\n- 项目一" in runner.sent_replies[0]["text"]
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_direct_1") is True

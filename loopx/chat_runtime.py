@@ -1185,6 +1185,19 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 turn_id,
                 coordination_runtime_root=self.coordination_runtime_root,
             )
+            if current_session.get("continue_goal") is True:
+                try:
+                    from .extensions.lark.managed_inbox_steering import (
+                        finalize_managed_inbox_mention_turn,
+                    )
+                    finalize_managed_inbox_mention_turn(
+                        self,
+                        session=current_session,
+                        turn=completed_turn,
+                        response=response,
+                    )
+                except Exception:  # noqa: BLE001 - Lark delivery must fail open without breaking Turn completion.
+                    pass
         except CodexChatTimeoutError as exc:
             event_buffer.close()
             try:
@@ -1343,6 +1356,19 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.store.append_event(session_id, turn_id, kind="turn.failed", payload=payload)
         self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
         self.store.release_active_turn(session_id, turn_id, last_activity_at=completed, last_error_code=error_code)
+        session = self.store.load_session(session_id) or {}
+        if session.get("continue_goal") is True:
+            try:
+                from .extensions.lark.managed_inbox_steering import (
+                    cleanup_failed_managed_inbox_mention_turn,
+                )
+                cleanup_failed_managed_inbox_mention_turn(
+                    self,
+                    session=session,
+                    turn=failed,
+                )
+            except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
+                pass
 
     def interrupt_turn(self, *, session_id: str, turn_id: str) -> dict[str, Any]:
         # A new adapter can compact history while holding the adapter lock.
@@ -1489,6 +1515,18 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 last_activity_at=completed,
                 last_error_code=None,
             )
+        if session and session.get("continue_goal") is True:
+            try:
+                from .extensions.lark.managed_inbox_steering import (
+                    cleanup_failed_managed_inbox_mention_turn,
+                )
+                cleanup_failed_managed_inbox_mention_turn(
+                    self,
+                    session=session,
+                    turn=updated,
+                )
+            except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
+                pass
         return updated
 
     def wait_for_turn(self, *, session_id: str, turn_id: str, timeout_sec: float = 920.0) -> dict[str, Any]:

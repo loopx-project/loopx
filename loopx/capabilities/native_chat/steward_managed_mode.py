@@ -7,7 +7,7 @@ existing worker and sandbox; private steward preparation remains distinct.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 from pathlib import Path
 import re
@@ -560,25 +560,69 @@ class ManagedSessionTurn:
             **StewardTurnHost(self.controller).monitor_restart_basis(request),
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
-    def configure_continuation(self, session_id: str, *, agent_id: str, continue_goal: bool,
-                               reply_route: str | None = None) -> dict[str, Any]:
-        if reply_route is not None and (not isinstance(reply_route, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", reply_route) or not continue_goal):
-            raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
+    def configure_continuation(
+        self,
+        session_id: str,
+        *,
+        agent_id: str,
+        continue_goal: bool,
+        reply_route: str | None = None,
+        reply_routes: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        from ...extensions.lark.conversation_interaction import (
+            authorized_continuation_reply_routes,
+        )
+
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
+        route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+        normalized_routes: list[str] = []
+        seen: set[str] = set()
+        if reply_route is not None:
+            if not isinstance(reply_route, str) or not re.fullmatch(route_pattern, reply_route) or not continue_goal:
+                raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
+            seen.add(reply_route)
+            normalized_routes.append(reply_route)
+        if reply_routes is not None:
+            if not isinstance(reply_routes, (list, tuple)):
+                raise ValueError("reply_routes must be a list of configured route keys")
+            for item in reply_routes:
+                if not isinstance(item, str) or not re.fullmatch(route_pattern, item) or not continue_goal:
+                    raise ValueError("reply_routes requires an enabled continuation and exact configured route keys")
+                if item not in seen:
+                    seen.add(item)
+                    normalized_routes.append(item)
+        primary_route = normalized_routes[0] if continue_goal and normalized_routes else None
+        stored_routes = list(normalized_routes) if continue_goal and normalized_routes else None
         with self.controller._session_adapter_lock(session_id):
             row = self.store.load_session(session_id)
             if not row or not agent_id or row.get("managed_agent_id") != agent_id:
                 raise ValueError("the original managed Agent Session is required")
-            if continue_goal and (row.get("continue_goal") is not True or row.get("continuation_reply_route") != reply_route):
+            existing_routes = authorized_continuation_reply_routes(row)
+            if continue_goal and (row.get("continue_goal") is not True or existing_routes != tuple(normalized_routes)):
                 self.admit(self._request(session_id, agent_id, "continuation"))
-            self.store.update_session(session_id, continue_goal=continue_goal, continuation_reply_route=reply_route)
-        return {"ok": True, "session_id": session_id, "managed_agent_id": agent_id, "continue_goal": continue_goal, "reply_route": reply_route}
+            self.store.update_session(
+                session_id,
+                continue_goal=continue_goal,
+                continuation_reply_route=primary_route,
+                continuation_reply_routes=stored_routes,
+            )
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "managed_agent_id": agent_id,
+            "continue_goal": continue_goal,
+            "reply_route": primary_route,
+            "reply_routes": list(normalized_routes) if continue_goal else [],
+        }
 
     def inspect(self, session_id: str, *, agent_id: str | None = None,
                 operation_id: str | None = None, include_calendar_task_sources: bool = False,
                 include_original_task: bool = False) -> dict[str, Any]:
+        from ...extensions.lark.conversation_interaction import (
+            authorized_continuation_reply_routes,
+        )
+
         session = self.store.load_session(session_id)
         if not session:
             raise KeyError("chat session was not found")
@@ -587,7 +631,12 @@ class ManagedSessionTurn:
         result: dict[str, Any] = {"ok": True, "session_id": session_id, "registered_agents": agents,
             "managed_agent_id": session.get("managed_agent_id"), "available": False, "turn": None}
         if session.get("continue_goal") is True and agent_id == session.get("managed_agent_id"):
-            result.update(continue_goal=True, reply_route=session.get("continuation_reply_route"))
+            routes = list(authorized_continuation_reply_routes(session))
+            result.update(
+                continue_goal=True,
+                reply_route=routes[0] if routes else None,
+                reply_routes=routes,
+            )
         if operation_id is not None:
             if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
                 raise ValueError("invalid operation identity")
