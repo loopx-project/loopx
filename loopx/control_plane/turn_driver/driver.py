@@ -438,8 +438,15 @@ def resolve_turn_session_scope(
     decision: Mapping[str, Any] | None = None,
     expected_turn_instance_id: str | None = None,
     expected_replan_obligation_id: str | None = None,
+    native_in_process_host: bool = False,
 ) -> str:
     """Select conversation session scope shared between planning and launch recheck."""
+    if native_in_process_host and host == "oar":
+        return (
+            requested_session_scope
+            if requested_session_scope is not None
+            else SessionBindingScope.AGENT.value
+        )
     capabilities = get_builtin_host_capabilities(host) if host in SUPPORTED_HOSTS else None
     if capabilities is None or not capabilities.supports("session_identity_binding"):
         return SessionBindingScope.TODO.value
@@ -535,6 +542,7 @@ def build_loopx_turn_plan(
     inspect_plan: bool = False,
     inspect_material: bool = False,
     include_selected_work_basis: bool = False,
+    native_in_process_host: bool = False,
 ) -> dict[str, Any]:
     """Plan from one complete source or one recorded v0 envelope."""
 
@@ -548,11 +556,12 @@ def build_loopx_turn_plan(
         )
     capabilities = get_builtin_host_capabilities(host)
     flags = capabilities.supported_capabilities if capabilities is not None else ()
-    native_thread_resume = "managed_thread_resume" in flags
+    native_in_process_oar = native_in_process_host and host == "oar"
+    native_thread_resume = "managed_thread_resume" in flags or native_in_process_oar
     if session_scope is None:
         session_scope = "agent" if native_thread_resume else "todo"
     session_identity_fields(session_scope)
-    if session_scope != "todo" and "session_identity_binding" not in flags:
+    if session_scope != "todo" and "session_identity_binding" not in flags and not native_in_process_oar:
         raise ValueError("agent session scope requires a Codex conversation host")
 
     execution_context = scheduler_execution_context_for_turn(

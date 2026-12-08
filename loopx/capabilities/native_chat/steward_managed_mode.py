@@ -443,6 +443,22 @@ def registered_managed_session_identity(*, registry_path: Path, goal_id: str, ag
         **({"session": session} if session is not None else {})})
 
 
+MANAGED_SESSION_EXECUTOR_HOSTS: dict[str, str] = {
+    "codex": "codex-app-server",
+    "agy-cli": "oar",
+}
+
+
+def managed_session_host_for_session(session: Mapping[str, Any]) -> str:
+    """Resolve the managed Turn host for a local managed Agent session."""
+    agent_id = str(session.get("agent_id") or "")
+    executor_id = str(session.get("executor_endpoint_id") or "")
+    adapter_kind = str(session.get("adapter_kind") or "")
+    if agent_id == "agy-cli" and executor_id == "agy-cli" and adapter_kind == "oar_runtime":
+        return "oar"
+    return "codex-app-server"
+
+
 def prepare_managed_session_route(controller: Any, *, goal_id: str | None, executor: str, workspace: Path,
         channel_id: str, goal_instance_id: str | None, managed_agent_id: str | None,
         project_context: Any, steward_context: Any) -> dict[str, Any]:
@@ -452,8 +468,8 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
     if managed_agent_id is None:
         return route
     if (controller.closed.is_set() or project_context is not None or steward_context is not None
-            or is_manager_channel(channel_id) or executor != "codex" or goal_id is None):
-        raise ValueError("registered managed Agents require the local Goal's managed Codex host")
+            or is_manager_channel(channel_id) or executor not in MANAGED_SESSION_EXECUTOR_HOSTS or goal_id is None):
+        raise ValueError("registered managed Agents require a supported local Goal managed host (codex or agy-cli)")
     identity = managed_session_identity(controller, goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
     if channel_id not in (f"goal.{goal_id}", identity["channel_id"]):
         raise ValueError("the managed Agent channel cannot be substituted")
@@ -501,7 +517,7 @@ class ManagedSessionTurn:
         actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": session["goal_id"],
             "goal_instance_id": session.get("goal_instance_id"), "session_id": session_id,
             "agent_id": agent_id, "workspace_path": goal["workspace_path"]}
-        return {"operation": "native_turn", "host": "codex-app-server", "actor": actor,
+        return {"operation": "native_turn", "host": managed_session_host_for_session(session), "actor": actor,
             "turn_instance_id": "managed-session." + operation_id, "todo_id": todo_id,
             "work_kind": "native_turn", "validation_command": None}
 
@@ -784,7 +800,12 @@ class ManagedSessionTurn:
                 adapter = self.controller._ensure_adapter_locked(session,
                     work_dir=Path(admitted["workspace_path"]), objective="Advance this Goal's authorized work.",
                     accepted_turn_id=turn["turn_id"])
-                if Path(adapter.session.work_dir).resolve() != Path(admitted["workspace_path"]).resolve():
+                adapter_work_dir = (
+                    adapter.session.work_dir
+                    if hasattr(adapter, "session") and hasattr(adapter.session, "work_dir")
+                    else adapter.work_dir
+                )
+                if Path(adapter_work_dir).resolve() != Path(admitted["workspace_path"]).resolve():
                     raise ValueError("the original managed conversation workspace changed")
             self.controller._start_accepted_turn_worker(session_id=session_id, turn_id=turn["turn_id"],
                 message=turn["message"], attachments=[], adapter=adapter, loopx_execution=True)
@@ -851,7 +872,7 @@ class ManagedSessionTurn:
             goal_ref=capture_first_party_host_goal_ref(registry_path=registry_path,
                 goal_id=actor["goal_id"]),
             scheduler_execution_context=scheduler_execution_context_for_turn(
-                host="codex-app-server", execution_mode="isolated-headless"))
+                host=str(request.get("host") or "codex-app-server"), execution_mode="isolated-headless"))
         interaction = decision.get("interaction_contract")
         raw_agent = interaction.get("agent_channel") if isinstance(interaction, dict) else None
         agent = raw_agent if isinstance(raw_agent, dict) else {}

@@ -250,11 +250,16 @@ def deliver_native_mention(
 def record_steering_delivery(
     store, *, session_id: str, turn_id: str, ingress_id: str,
     message: str, queued_turn_id: str | None, origin: str | None,
+    landed: str | None = None, delivery_mode: str | None = None,
 ) -> None:
     """Persist transcript evidence before settling the native ingress receipt."""
-    payload = {"client_ingress_id": ingress_id}
+    payload: dict[str, Any] = {"client_ingress_id": ingress_id}
     if origin is not None:
         payload["origin"] = origin
+    if landed is not None:
+        payload["landed"] = landed
+    if delivery_mode is not None:
+        payload["delivery_mode"] = delivery_mode
     if queued_turn_id is None:
         message_id = "steer-" + hashlib.sha256(ingress_id.encode()).hexdigest()
         store.append_message(session_id, role="user", text=message, turn_id=turn_id, origin=origin,
@@ -273,7 +278,7 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
                          upstream_turn_id: str, client_ingress_id: str, message: str,
                          queued_turn_id: str | None, origin: str | None) -> dict[str, Any]:
     """Persist native identity before IO and settle its original receipt afterward."""
-    native = {
+    native: dict[str, Any] = {
         "local_turn_id": active_turn_id, "thread_id": adapter.upstream_thread_id,
         "turn_id": upstream_turn_id, "client_message_id": "loopx-steer-" + hashlib.sha256(
             json.dumps([session_id, client_ingress_id]).encode()
@@ -282,13 +287,26 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
     }
     controller.store.update_ingress_receipt(session_id, client_ingress_id, native_steering=native)
     try:
-        adapter.steer_turn(message, upstream_turn_id, native["client_message_id"])
+        delivery = adapter.steer_turn(message, upstream_turn_id, native["client_message_id"])
     except Exception:
         controller.store.update_ingress_receipt(session_id, client_ingress_id,
             status="failed", error_code="live_steering_rejected")
         raise
+    landed: str | None = None
+    delivery_mode: str | None = None
+    if isinstance(delivery, dict) and delivery.get("landed") in {"steered", "queued"}:
+        landed = str(delivery["landed"])
+        delivery_mode = str(
+            delivery.get("delivery_mode") or ("mid_turn_steer" if landed == "steered" else "queued_next_turn")
+        )
+        controller.store.update_ingress_receipt(
+            session_id,
+            client_ingress_id,
+            native_steering={**native, "landed": landed, "delivery_mode": delivery_mode},
+        )
     record_steering_delivery(controller.store, session_id=session_id, turn_id=active_turn_id,
-        ingress_id=client_ingress_id, message=message, queued_turn_id=queued_turn_id, origin=origin)
+        ingress_id=client_ingress_id, message=message, queued_turn_id=queued_turn_id, origin=origin,
+        landed=landed, delivery_mode=delivery_mode)
     turn = controller.store.load_turn(session_id, active_turn_id)
     if turn is None:
         raise RuntimeError("live_steering_turn_missing")
