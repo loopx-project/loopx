@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ..issue_fix.github_public import _REPO_PATTERN as _REPO_SLUG_RE
 from .builtins import build_builtin_machine_configuration_registry
 from .contract import MachineConfigurationNamespace
 from .store import machine_configuration_store_path, read_machine_configuration
@@ -34,7 +35,6 @@ EXTERNAL_PACK_BINDINGS_RELATIVE_PATH = Path("tests/verify_tree/external_pack_bin
 
 _MAX_PACKS = 32
 _PACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _SHA256_HEX_RE = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$")
 
