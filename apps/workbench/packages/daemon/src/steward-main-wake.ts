@@ -95,6 +95,7 @@ export interface SupervisionWakePolicy {
   hasActiveNoProgressAlert?(threadId: string, turnId: string | null): boolean;
   hasActiveFreeTextQuestion?(threadId: string, turnId: string | null): boolean;
   isReviewEscalated?(taskId: string, turnId: string | null): boolean;
+  isTaskReviewInactive?(taskId: string): boolean;
 }
 
 export interface ResolvedMainWakeItem {
@@ -441,6 +442,7 @@ export class MainConversationWakeRelay {
     const parentThreadId = resolveMainParentThreadId(task);
     if (!parentThreadId) return false;
     if (!this.isEligibleTaskBase(task)) return false;
+    if (signal.reason === 'idle' && this.supervisionPolicy?.isTaskReviewInactive?.(task.id)) return false;
 
     const fingerprint = buildMainWakeFingerprint(task, signal);
     if (this.isAlreadyCoveredByDelivered(task, signal, fingerprint)) return false;
@@ -546,6 +548,7 @@ export class MainConversationWakeRelay {
     parentThreadId: string,
     parentGoalId: string | null,
     entry: PendingWakeEntry,
+    checkDelivered = true,
   ): ResolvedMainWakeItem | null {
     const liveTask = this.deps.getTask(entry.taskId);
     if (!liveTask) return null;
@@ -557,7 +560,7 @@ export class MainConversationWakeRelay {
 
     const fingerprint = buildMainWakeFingerprint(liveTask, entry.signal);
     if (fingerprint !== entry.fingerprint) return null;
-    if (this.isAlreadyCoveredByDelivered(liveTask, entry.signal, fingerprint)) {
+    if (checkDelivered && this.isAlreadyCoveredByDelivered(liveTask, entry.signal, fingerprint)) {
       return null;
     }
     if (!this.isFreshTransitionForWake(liveTask, entry.signal, entry.transitionAtIso)) {
@@ -598,6 +601,7 @@ export class MainConversationWakeRelay {
       }
       if (reason === 'idle') {
         if (liveTask.status !== 'idle') return null;
+        if (this.supervisionPolicy?.isTaskReviewInactive?.(liveTask.id)) return null;
         if (this.supervisionPolicy?.willAutoReviewIdleTask(liveTask)) return null;
       }
       if (reason === 'needs_user_escalated') {
@@ -666,8 +670,8 @@ export class MainConversationWakeRelay {
       console.warn(`[steward-main-wake] skipped wake: parent thread ${parentThreadId} not found`);
       return;
     }
-    if (parentThread.archivedAt) {
-      console.warn(`[steward-main-wake] skipped wake: parent thread ${parentThreadId} is archived`);
+    if (parentThread.archivedAt || parentThread.doneAt) {
+      console.warn(`[steward-main-wake] skipped wake: parent thread ${parentThreadId} is ${parentThread.archivedAt ? 'archived' : 'done'}`);
       return;
     }
 
@@ -703,6 +707,12 @@ export class MainConversationWakeRelay {
         displayText,
         childTaskReport,
         queue: true,
+      }, undefined, false, undefined, () => {
+        const parent = this.deps.store.getThread(parentThreadId);
+        if (!parent || parent.archivedAt || parent.doneAt ||
+          validItems.some(item => !this.recheckEntry(parentThreadId, parentGoalId, retryMap.get(item.task.id)!, false))) {
+          throw new HttpError(409, 'steward_wake_retired');
+        }
       });
       if (!this.disposed) {
         const wokenAt = new Date().toISOString();
