@@ -86,6 +86,8 @@ export interface FeishuChatOptions {
   progressThrottleMs?: number;
   lookupTimeoutMs?: number;
   now?: () => number;
+  /** A waiting or failure notice this chat was to deliver, but could not: another channel may say it. */
+  onCarryFailed?: (ev: StoredEvent) => void;
 }
 
 export interface Inbound {
@@ -2419,12 +2421,7 @@ export class FeishuChat {
     if (started?.data.background || ev.data.silent === true) return;
     const origin = turnOrigin(started ?? { data: ev.data });
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
-
-    let target = ev.turnId ? this.bound.get(ev.turnId) : undefined;
-    // A turn started on the web is only echoed if asked for, and only in a thread that began here.
-    if (!target && this.getSettings().echoWeb && this.store.feishuLastOf(threadId) && !ev.data.quiet) {
-      target = this.store.feishuLastOf(threadId) ?? undefined;
-    }
+    const target = this.targetOf(threadId, ev.turnId, Boolean(ev.data.quiet));
     if (!target) return;
 
     const thread = this.store.getThread(threadId);
@@ -2480,6 +2477,8 @@ export class FeishuChat {
         if (sentId) {
           tracked.cardMessageId = sentId;
           if (!tracked.closed && approvalId) this.cardIndex.set(sentId, { kind: 'approval', id: approvalId });
+        } else {
+          this.options.onCarryFailed?.(ev);
         }
       });
       return;
@@ -2537,6 +2536,8 @@ export class FeishuChat {
         if (sentId) {
           tracked.cardMessageId = sentId;
           if (!tracked.closed && inputId) this.cardIndex.set(sentId, { kind: 'input', id: inputId });
+        } else {
+          this.options.onCarryFailed?.(ev);
         }
       });
       return;
@@ -2590,8 +2591,27 @@ export class FeishuChat {
           threadUrl: this.threadUrl(threadId) ?? undefined,
         }));
       }
+      if (!sent) this.options.onCarryFailed?.(ev);
     };
     void finalize();
+  }
+
+  /**
+   * True when this chat itself announces a waiting or failure event of that turn, so that a push
+   * would say the same news twice. Only while messages are coming in: with the connection down
+   * the push takes over.
+   */
+  isCoveringTurn(event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }): boolean {
+    if (this.stopped || !this.getSettings().enabled || this.realtime !== 'live') return false;
+    return this.targetOf(event.threadId, event.turnId, event.quiet) !== null;
+  }
+
+  /** The Feishu message a waiting or finished turn is answered to; null for a turn this chat does not carry. */
+  private targetOf(threadId: string, turnId: string | null, quiet: boolean): string | null {
+    let target = turnId ? this.bound.get(turnId) : undefined;
+    // A turn started on the web is only echoed if asked for, and only in a thread that began here.
+    if (!target && this.getSettings().echoWeb && this.store.feishuLastOf(threadId) && !quiet) target = this.store.feishuLastOf(threadId) ?? undefined;
+    return target ?? null;
   }
 
   /** Sends an interactive card without fallback (used for ephemeral progress placeholders). */
