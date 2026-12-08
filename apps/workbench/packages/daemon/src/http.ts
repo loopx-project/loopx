@@ -1478,6 +1478,14 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
     }
 
+    if (method === 'POST' && path === '/api/steward/tasks/review/batch') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
+      const body = await readJson(req);
+      return sendJson(res, 200, await deps.stewardLedger.supervision.reviewTasksBatch({
+        taskIds: body.taskIds, action: body.action, reason: body.reason,
+      }));
+    }
+
     const stewardTaskReviewMatch = /^\/api\/steward\/tasks\/([^/]+)\/(review|reviews)$/.exec(path);
     if (stewardTaskReviewMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
