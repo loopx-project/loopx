@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
 import type { EventType } from '../src/events.js';
-import type { HistoryEvent } from '../src/history.js';
+import { HistoryStore, type HistoryEvent } from '../src/history.js';
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-history-'));
@@ -53,6 +53,37 @@ test('eight turns of answers exclude tools and intermediate text; work and detai
     assert.equal(older.turnIds, undefined);
     assert.equal(older.nextCursor, null);
     assert.equal(page.snapshotSeq, f.store.history.latest('thread'));
+  } finally { f.close(); }
+});
+
+test('history checks the requested thread’s indexed terminal events once per page query', async () => {
+  const f = fixture();
+  try {
+    f.make('other');
+    f.store.appendEvent('other', 'shared', 'turn.started', { text: 'other' });
+    f.store.appendEvent('other', 'shared', 'turn.done', { silent: true });
+    f.store.appendEvent('thread', null, 'turn.done', { silent: true });
+    f.add('shared', 'turn.started', { text: 'visible' });
+    f.add('shared', 'turn.done', {});
+    f.add('hidden', 'turn.started', { text: 'system' });
+    f.add('hidden', 'turn.done', { silent: true });
+
+    const prepare = f.store.db.prepare.bind(f.store.db);
+    const historyQueries: string[] = [];
+    f.store.db.prepare = (sql) => {
+      if (sql.includes("done.type='turn.done'")) historyQueries.push(sql);
+      return prepare(sql);
+    };
+    const page = await f.store.history.page('thread');
+    assert.deepEqual(page.turnIds, ['shared']);
+    assert.equal(historyQueries.length, 2);
+    for (const query of historyQueries) {
+      const args: [string, number, ...number[]] = query.includes('SELECT e.seq')
+        ? ['thread', page.snapshotSeq + 1, 0] : ['thread', page.snapshotSeq];
+      const plan = prepare('EXPLAIN QUERY PLAN ' + query).all(...args).map(row => String(row.detail));
+      assert.ok(plan.some(line => /SEARCH done USING INDEX idx_events_turn_lifecycle/.test(line)), plan.join('\n'));
+      assert.ok(plan.some(line => line.startsWith('LIST SUBQUERY')), plan.join('\n'));
+    }
   } finally { f.close(); }
 });
 
@@ -272,6 +303,45 @@ test('only pending approvals expose decision payloads and usage survives paginat
     f.add('t7', 'turn.done', {});
     page = await f.store.history.page('thread');
     assert.ok(!JSON.stringify(page).includes('APPROVAL_SECRET'));
+    // Existing history may have no projections before the first visible turn.
+    f.store.db.prepare("DELETE FROM history_coverage WHERE thread_id='thread'").run();
+    f.store.db.prepare("DELETE FROM history_rows WHERE thread_id='thread' AND type='usage.updated'").run();
+    const coldPage = await new HistoryStore(f.store.db).page('thread');
+    assert.equal(coldPage.events.find(e => e.type === 'usage.updated')?.data.used, 123);
+  } finally { f.close(); }
+});
+
+test('a distant usage reading yields between batches and is reused for the same snapshot', async () => {
+  const f = fixture();
+  try {
+    f.add('old', 'turn.started', { text: 'older' });
+    f.add('old', 'usage.updated', { used: 50 });
+    f.store.db.exec(`
+      WITH RECURSIVE seq(n) AS (VALUES (3) UNION ALL SELECT n+1 FROM seq WHERE n<2055)
+      INSERT INTO events(thread_id,seq,turn_id,type,ts,data)
+      SELECT 'thread',n,'old','tool.end','2026-01-01T00:00:00Z','{}' FROM seq
+    `);
+    f.add('old', 'turn.done', {});
+    for (let i = 0; i < 8; i++) {
+      f.add(`next-${i}`, 'turn.started', { text: 'question' });
+      f.add(`next-${i}`, 'turn.done', {});
+    }
+    let finished = false;
+    const reading = f.store.history.page('thread').then(page => {
+      finished = true;
+      return page;
+    });
+    await Promise.resolve();
+    assert.equal(finished, false, 'checking an older prefix yields before the full scan finishes');
+    const first = await reading;
+    assert.equal(first.events.find(e => e.type === 'usage.updated')?.data.used, 50);
+
+    const prepare = f.store.db.prepare.bind(f.store.db);
+    f.store.db.prepare = (sql) => {
+      assert.ok(!sql.includes("type='usage.updated'"), 'same snapshot reuses the usage read');
+      return prepare(sql);
+    };
+    assert.deepEqual(await f.store.history.page('thread'), first);
   } finally { f.close(); }
 });
 

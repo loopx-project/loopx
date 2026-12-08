@@ -29,9 +29,12 @@ const visibleVoice = (table: string) => `NOT (${table}.type='voice.message' AND 
   AND ${table}.seq BETWEEN json_extract(closed.data, '$.startSeq') AND json_extract(closed.data, '$.endSeq')
 ))`;
 /** Silently digested turns (e.g. child-task reports acknowledged with exact NO_REPLY) are excluded from paging and ruler indexes. */
-const notSilentTurn = (table: string) => `NOT (${table}.turn_id IS NOT NULL AND EXISTS (
-  SELECT 1 FROM events done WHERE done.thread_id=${table}.thread_id AND done.turn_id=${table}.turn_id
-  AND done.type='turn.done' AND json_extract(done.data, '$.silent')=1
+// The thread is the first argument of both paging queries. Read its terminal events once
+// with the existing lifecycle index, even when a turn has a large run of unrelated tools.
+const notSilentTurn = (table: string) => `(${table}.turn_id IS NULL OR ${table}.turn_id NOT IN (
+  SELECT done.turn_id FROM events done WHERE done.thread_id=?1
+  AND done.type IN ('turn.started', 'turn.done', 'turn.error') AND done.type='turn.done'
+  AND done.turn_id IS NOT NULL AND json_extract(done.data, '$.silent')=1
 ))`;
 const eventOf = (r: Row): HistoryEvent => ({ threadId: r.thread_id, turnId: r.turn_id, seq: r.seq, type: r.type, ts: r.ts, data: JSON.parse(r.data) });
 const isWork = (e: HistoryEvent) => e.type === 'history.thought' || e.type === 'context.compaction' || e.type === 'history.tool.start';
@@ -190,6 +193,7 @@ export function compactHistory(events: HistoryEvent[]): HistoryEvent[] {
 export class HistoryStore {
   private summaryTargets = new Map<string, string | null>();
   private pending = new Map<string, Promise<void>>();
+  private usageReads = new Map<string, Promise<Row | undefined>>();
   private closed = false;
   constructor(private db: DatabaseSync) {
     db.exec(`
@@ -419,6 +423,39 @@ export class HistoryStore {
         ), '')<>'turn.started')
       ORDER BY e.seq ${order} LIMIT 9`).all(thread, end, after) as { seq: number; turn_id: string | null }[];
   }
+
+  private usageBefore(thread: string, before: number, snapshotSeq: number): Promise<Row | undefined> {
+    const key = JSON.stringify([thread, before, snapshotSeq]);
+    const existing = this.usageReads.get(key);
+    if (existing) return existing;
+    const lookup = async () => {
+      // The compact projection has the same usage events where its entire prefix is covered.
+      const covered = this.db.prepare('SELECT 1 FROM history_coverage WHERE thread_id=? AND start_seq<=1 AND end_seq>=?').get(thread, before - 1);
+      const table = covered ? 'history_rows' : 'events';
+      const boundary = this.db.prepare(`SELECT MIN(seq) AS seq FROM (
+        SELECT seq FROM ${table} WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT 1024)`);
+      const find = this.db.prepare(`SELECT * FROM ${table} WHERE thread_id=? AND type='usage.updated'
+        AND seq>=? AND seq<? ORDER BY seq DESC LIMIT 1`);
+      let end = before;
+      while (!this.closed) {
+        const start = boundary.get(thread, end)?.seq as number | null;
+        if (start == null) return;
+        const usage = find.get(thread, start, end) as unknown as Row | undefined;
+        if (usage) return usage;
+        end = start;
+        // An imported transcript can have no usage samples. Let other requests run between batches.
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+    };
+    const result = lookup().catch(error => {
+      if (this.usageReads.get(key) === result) this.usageReads.delete(key);
+      throw error;
+    });
+    this.usageReads.set(key, result);
+    if (this.usageReads.size > 64) this.usageReads.delete(this.usageReads.keys().next().value!);
+    return result;
+  }
+
   /**
    * The newest eight turns before `before`, or with `forward` the eight right after `after`.
    */
@@ -436,9 +473,6 @@ export class HistoryStore {
     const hasOlder = starts.length > 8;
     const start = hasOlder ? selected[0].seq : after + 1;
     const events: HistoryEvent[] = [];
-    // A usage reading can precede all eight visible turns; paging must not erase the meter.
-    const usage = this.db.prepare("SELECT * FROM events WHERE thread_id=? AND type='usage.updated' AND seq<? ORDER BY seq DESC LIMIT 1").get(thread, start) as unknown as Row | undefined;
-    if (usage && !after) events.push(eventOf(usage));
     if (!selected.length) events.push(...this.directSummary(thread, start, end));
     else {
       events.push(...this.directSummary(thread, start, selected[0].seq));
@@ -448,6 +482,11 @@ export class HistoryStore {
     // the initial index; live turn.started events extend it in the client.
     const turnIds = before === undefined ? [...new Set((this.db.prepare(`SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' AND seq<=? AND turn_id IS NOT NULL AND turn_id!='' AND ${notSilentTurn('events')} ORDER BY seq`)
       .all(thread, snapshotSeq) as { turn_id: string }[]).map(row => row.turn_id))] : undefined;
+    // A usage reading can precede all eight visible turns; paging must not erase the meter.
+    if (!after && start > 1) {
+      const usage = await this.usageBefore(thread, start, snapshotSeq);
+      if (usage) events.unshift(eventOf(usage));
+    }
     if (forward) return { events, snapshotSeq, nextCursor: hasNewer ? end - 1 : null, hasOlder: false, hasNewer, turnIds };
     return { events, snapshotSeq, nextCursor: hasOlder ? start : null, hasOlder, turnIds };
   }
