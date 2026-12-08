@@ -54,6 +54,7 @@ def register_quota_command(
             "context-project",
             "context-hook",
             "context-config",
+            "context-prune",
             "replan-view",
             "monitor-poll",
             "scheduler-ack",
@@ -447,5 +448,25 @@ def register_quota_command(
         "--include-settlement",
         action="store_true",
         help="For `quota receipt`, also verify committed Todo completion settlement readback (default-off).",
+    )
+    quota_parser.add_argument(
+        "--drain",
+        action="store_true",
+        help="For `quota context-prune --execute`: run bounded sweeps repeatedly until eligible expired captures are drained.",
+    )
+    quota_parser.add_argument(
+        "--prune-min-age-seconds",
+        type=float,
+        help="For `quota context-prune`: minimum age in seconds before excess captures are eligible (default: 86400).",
+    )
+    quota_parser.add_argument(
+        "--prune-keep-recent",
+        type=int,
+        help="For `quota context-prune`: recent captures retained per prefix regardless of age (default: 64).",
+    )
+    quota_parser.add_argument(
+        "--prune-max-sweeps",
+        type=int,
+        help="For `quota context-prune --execute --drain`: maximum sweeps to execute in one invocation (default: 64).",
     )
     quota_parser.add_argument("--limit", type=int, default=5)
