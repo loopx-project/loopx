@@ -425,8 +425,20 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
         if managed_steward is not None:
             context["bound_steward"]["managed_steward"] = managed_steward
         if not observation_only:
+            from ..capabilities.steward_memory.machine_defaults import resolve_steward_memory_fallback_root
             from ..capabilities.steward_memory.runtime import recall_steward_memory_for_turn
-            recalled_memory = recall_steward_memory_for_turn(runtime_root=runtime_root, session=session, scope=scope, turn=turn, message=str(turn.get("message") or ""))
+            chat_root = controller.store.root.parent
+            fallback_root = resolve_steward_memory_fallback_root(controller.registry_path, chat_root)
+            if fallback_root is None and runtime_root != chat_root:
+                fallback_root = runtime_root
+            recalled_memory = recall_steward_memory_for_turn(
+                runtime_root=chat_root,
+                fallback_runtime_root=fallback_root,
+                session=session,
+                scope=scope,
+                turn=turn,
+                message=str(turn.get("message") or ""),
+            )
             if recalled_memory is not None:
                 context["steward_memory"] = recalled_memory
     controller.store.append_event(session_id, turn_id, kind="manager.context", payload=context)

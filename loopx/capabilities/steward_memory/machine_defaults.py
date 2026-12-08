@@ -86,18 +86,71 @@ def steward_memory_machine_configuration_namespace() -> MachineConfigurationName
     )
 
 
-def load_effective_steward_memory_setting(runtime_root: Path) -> dict[str, Any]:
-    """Read normalized steward_memory machine configuration or return default-off."""
+def resolve_steward_memory_fallback_root(
+    registry_path: Path | None,
+    runtime_root: Path,
+) -> Path | None:
+    """Resolve a registry-bound common_runtime_root fallback without host leakage.
+
+    Returns ``None`` when ``registry_path`` is unset, missing, lacks an explicit
+    ``common_runtime_root``, or resolves to the same path as ``runtime_root``.
+    """
+    if registry_path is None:
+        return None
+    resolved_registry = registry_path.expanduser().resolve()
+    if not resolved_registry.is_file():
+        return None
+    from ...control_plane.projects.registry_codec import load_project_registry
+    from ...paths import resolve_runtime_root
+
+    try:
+        registry = load_project_registry(resolved_registry)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(registry, Mapping) or not registry.get("common_runtime_root"):
+        return None
+    try:
+        common_root = resolve_runtime_root(
+            registry,
+            registry_path=resolved_registry,
+        ).expanduser().resolve()
+    except (OSError, ValueError, TypeError):
+        return None
+    primary = runtime_root.expanduser().resolve()
+    return common_root if common_root != primary else None
+
+
+def load_effective_steward_memory_setting(
+    runtime_root: Path,
+    *,
+    fallback_runtime_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read normalized steward_memory machine configuration or return default-off.
+
+    Checks ``runtime_root`` first; when no stored ``steward_memory`` namespace
+    is present there and an explicit ``fallback_runtime_root`` (such as a bound
+    registry's ``common_runtime_root``) is supplied, falls back cleanly without
+    ever touching an unbound host ``~/.loopx`` directory.
+    """
     from ..machine_configuration.builtins import build_builtin_machine_configuration_registry
     from ..machine_configuration.store import read_machine_configuration
 
     registry = build_builtin_machine_configuration_registry()
-    configuration = read_machine_configuration(
-        runtime_root,
-        registry=registry,
-        namespace_ids=(STEWARD_MEMORY_NAMESPACE,),
-    )
-    stored = (configuration or {}).get("namespaces", {}).get(STEWARD_MEMORY_NAMESPACE)
-    if isinstance(stored, Mapping):
-        return normalize_steward_memory_configuration(stored)
+    candidates: list[Path] = [runtime_root]
+    if fallback_runtime_root is not None:
+        try:
+            if fallback_runtime_root.expanduser().resolve() != runtime_root.expanduser().resolve():
+                candidates.append(fallback_runtime_root)
+        except OSError:
+            candidates.append(fallback_runtime_root)
+
+    for candidate in candidates:
+        configuration = read_machine_configuration(
+            candidate,
+            registry=registry,
+            namespace_ids=(STEWARD_MEMORY_NAMESPACE,),
+        )
+        stored = (configuration or {}).get("namespaces", {}).get(STEWARD_MEMORY_NAMESPACE)
+        if isinstance(stored, Mapping):
+            return normalize_steward_memory_configuration(stored)
     return default_steward_memory_configuration()

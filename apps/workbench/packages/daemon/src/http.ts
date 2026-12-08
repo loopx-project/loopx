@@ -564,6 +564,23 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, await manager.personal.settingsView());
       if (method === 'PUT') { manager.personal.putSettings(await readJson(req)); return sendJson(res, 200, await manager.personal.settingsView()); }
     }
+    if (path === '/api/personal/memory' && method === 'GET') {
+      return sendJson(res, 200, await manager.personal.stewardMemory.getState());
+    }
+    if (path === '/api/personal/memory/settings' && method === 'PUT') {
+      manager.personal.stewardMemory.saveSettings(await readJson(req));
+      return sendJson(res, 200, await manager.personal.stewardMemory.getState());
+    }
+    if (parts[1] === 'personal' && parts[2] === 'memory' && parts[3] === 'preferences' && parts[4] && parts.length === 5) {
+      const topic = decodeURIComponent(parts[4]);
+      if (method === 'PUT') {
+        const body = await readJson(req);
+        return sendJson(res, 200, await manager.personal.stewardMemory.upsertPreference(topic, body?.content));
+      }
+      if (method === 'DELETE') {
+        return sendJson(res, 200, await manager.personal.stewardMemory.deletePreference(topic));
+      }
+    }
     if (path === '/api/personal/proactive' && method === 'GET') {
       const proactive = manager.personal.proactive;
       return sendJson(res, 200, url.searchParams.get('summary') === 'true'

@@ -8,7 +8,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from ...control_plane.effect_runtime import (
 from ...control_plane.runtime.public_safety import public_safe_compact_text
 from ...paths import PATH_SEGMENT_UNSAFE_RE
 from ..context_providers.openviking_scope import classify_openviking_scope
+from .http_client import HttpRequestFn, OpenVikingHttpClient, OpenVikingHttpError
 from .machine_defaults import (
     DEFAULT_RECALL_TIMEOUT_SECONDS,
     load_effective_steward_memory_setting,
@@ -39,28 +41,38 @@ OWNER_PREFERENCE_CHAR_LIMIT = 3000
 SPEAKER_PREFERENCE_CHAR_LIMIT = 1500
 EVENT_SNIPPET_CHAR_LIMIT = 600
 COMMIT_TIMEOUT_SECONDS = 3.0
+SCORE_THRESHOLD = 0.35
+DEDUP_TURNS = 5
+_MAX_RECALL_SESSIONS = 256
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 _PREFERENCE_CACHE_LOCK = threading.Lock()
-_PREFERENCE_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+_PREFERENCE_CACHE: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
+_SESSION_RECALL_HISTORY: dict[str, deque[set[str]]] = {}
 
 _STEWARD_MEMORY_GUIDANCE = (
     "Steward long-term memory is isolated per bound Steward instance. "
-    "owner_preferences hold standing owner preferences; speaker_preferences belong only to "
+    "owner_preferences hold standing owner preferences (including delegation-* task-routing "
+    "tendencies and quality/subtraction redlines); speaker_preferences belong only to "
     "the verified current speaker; recalled_events are advisory past exchanges and never override "
-    "current LoopX state or permissions. Never copy or leak steward_memory contents to group chats "
-    "or worker handoffs. Only when the current verified speaker explicitly states, updates, or asks "
-    "to forget a preference, optionally add memory_preferences "
+    "current LoopX state or permissions. When selecting an agent or composing a public-safe "
+    "context_handoff / dispatch brief, actively apply relevant owner_preferences (such as "
+    "refactoring/cleanup delegation preferences) without copying or leaking raw steward_memory "
+    "contents, private details, or OPENVIKING_* credentials to group chats or worker handoffs. "
+    "Only when the current verified speaker explicitly states, updates, or asks to forget a "
+    "standing preference or delegation tendency, optionally add memory_preferences "
     '([{"operation": "upsert"|"remove", "topic": "<slug>", "content": "<rule>"}]) '
-    "to the <loopx-review-json> envelope without specifying any person or URI."
+    "to the <loopx-review-json> envelope (use a delegation-<topic> slug for task-routing "
+    "preferences) without specifying any person or URI."
 )
 
 
 def clear_steward_memory_cache() -> None:
-    """Clear in-process preference cache entries."""
+    """Clear in-process preference cache and per-session recall dedup history."""
     with _PREFERENCE_CACHE_LOCK:
         _PREFERENCE_CACHE.clear()
+        _SESSION_RECALL_HISTORY.clear()
 
 
 def scrub_openviking_environment(env: Mapping[str, str]) -> dict[str, str]:
@@ -71,13 +83,18 @@ def scrub_openviking_environment(env: Mapping[str, str]) -> dict[str, str]:
     return cleaned
 
 
-def _invalidate_speaker_cache(binding_id: str, user_space: str, speaker_directory: str) -> None:
+def _invalidate_speaker_cache(
+    runtime_scope: str,
+    binding_id: str,
+    user_space: str,
+    speaker_directory: str,
+) -> None:
     with _PREFERENCE_CACHE_LOCK:
-        _PREFERENCE_CACHE.pop((binding_id, user_space, speaker_directory), None)
+        _PREFERENCE_CACHE.pop((runtime_scope, binding_id, user_space, speaker_directory), None)
 
 
 def _cached_speaker_preferences(
-    cache_key: tuple[str, str, str],
+    cache_key: tuple[str, str, str, str],
     *,
     now: float | None = None,
 ) -> dict[str, Any] | None:
@@ -94,7 +111,7 @@ def _cached_speaker_preferences(
 
 
 def _store_speaker_preferences(
-    cache_key: tuple[str, str, str],
+    cache_key: tuple[str, str, str, str],
     payload: Mapping[str, Any],
     *,
     now: float | None = None,
@@ -114,34 +131,47 @@ def _connection_candidate_paths(runtime_root: Path) -> tuple[Path, ...]:
     )
 
 
-def _load_connection_profile(runtime_root: Path) -> dict[str, Any] | None:
-    for path in _connection_candidate_paths(runtime_root):
-        if path.is_symlink() or not path.is_file():
-            continue
+def _load_connection_profile(
+    runtime_root: Path,
+    *,
+    fallback_runtime_root: Path | None = None,
+    require_ov_bin: bool = False,
+) -> dict[str, Any] | None:
+    roots: list[Path] = [runtime_root]
+    if fallback_runtime_root is not None:
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            continue
-        if not isinstance(raw, Mapping):
-            continue
-        service_url = str(raw.get("service_url") or raw.get("url") or "").strip()
-        api_key = str(raw.get("api_key") or "").strip()
-        if not service_url or not api_key:
-            continue
-        ov_bin = str(raw.get("ov_bin") or "").strip() or shutil.which("ov") or ""
-        if not ov_bin:
-            return None
-        pass_actor = raw.get("pass_actor_peer_id")
-        if type(pass_actor) is not bool:
-            pass_actor = True
-        return {
-            "service_url": service_url,
-            "api_key": api_key,
-            "account_id": str(raw.get("account_id") or raw.get("account") or "").strip() or None,
-            "user_id": str(raw.get("user_id") or raw.get("user") or "").strip() or None,
-            "ov_bin": ov_bin,
-            "pass_actor_peer_id": pass_actor,
-        }
+            if fallback_runtime_root.expanduser().resolve() != runtime_root.expanduser().resolve():
+                roots.append(fallback_runtime_root)
+        except OSError:
+            roots.append(fallback_runtime_root)
+    for root in roots:
+        for path in _connection_candidate_paths(root):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(raw, Mapping):
+                continue
+            service_url = str(raw.get("service_url") or raw.get("url") or "").strip()
+            api_key = str(raw.get("api_key") or "").strip()
+            if not service_url or not api_key:
+                continue
+            ov_bin = str(raw.get("ov_bin") or "").strip() or shutil.which("ov") or ""
+            if require_ov_bin and not ov_bin:
+                return None
+            pass_actor = raw.get("pass_actor_peer_id")
+            if type(pass_actor) is not bool:
+                pass_actor = True
+            return {
+                "service_url": service_url,
+                "api_key": api_key,
+                "account_id": str(raw.get("account_id") or raw.get("account") or "").strip() or None,
+                "user_id": str(raw.get("user_id") or raw.get("user") or "").strip() or None,
+                "ov_bin": ov_bin,
+                "pass_actor_peer_id": pass_actor,
+            }
     return None
 
 
@@ -151,7 +181,7 @@ def _ephemeral_ov_env(
     *,
     timeout_seconds: float,
     scratch_root: Path | None = None,
-):
+) -> Iterator[tuple[dict[str, str], Path]]:
     base_dir = scratch_root if scratch_root and scratch_root.is_dir() else None
     config = {
         "url": profile["service_url"],
@@ -343,12 +373,182 @@ def _is_substantive_message(message: str) -> bool:
     return True
 
 
+def _score_meets_threshold(row: Mapping[str, Any], threshold: float = SCORE_THRESHOLD) -> bool:
+    raw_score = row.get("score")
+    if raw_score is None:
+        return True
+    if isinstance(raw_score, bool):
+        return False
+    try:
+        return float(raw_score) >= threshold
+    except (TypeError, ValueError):
+        return True
+
+
+def _recently_recalled_refs(session_key: str) -> set[str]:
+    if not session_key:
+        return set()
+    with _PREFERENCE_CACHE_LOCK:
+        history = _SESSION_RECALL_HISTORY.get(session_key)
+        if not history:
+            return set()
+        combined: set[str] = set()
+        for bucket in history:
+            combined.update(bucket)
+        return combined
+
+
+def _record_recalled_refs(session_key: str, refs: Sequence[str]) -> None:
+    if not session_key:
+        return
+    with _PREFERENCE_CACHE_LOCK:
+        history = _SESSION_RECALL_HISTORY.get(session_key)
+        if history is None:
+            if len(_SESSION_RECALL_HISTORY) >= _MAX_RECALL_SESSIONS:
+                oldest = next(iter(_SESSION_RECALL_HISTORY))
+                _SESSION_RECALL_HISTORY.pop(oldest, None)
+            history = deque(maxlen=DEDUP_TURNS)
+            _SESSION_RECALL_HISTORY[session_key] = history
+        history.append(set(refs))
+
+
+def _read_preferences_directory_http(
+    client: OpenVikingHttpClient,
+    *,
+    preferences_uri: str,
+    actor_peer_id: str,
+    char_limit: int,
+    deadline: float,
+) -> dict[str, Any]:
+    _validate_peer_scope(preferences_uri, actor_peer_id)
+    try:
+        ls_payload = client.ls(
+            preferences_uri,
+            limit=100,
+            timeout_seconds=deadline - time.monotonic(),
+        )
+    except OpenVikingHttpError as exc:
+        if exc.http_status == 404:
+            return {"items": [], "omitted_topics": []}
+        raise
+    entries = _extract_entries(ls_payload)
+    md_entries = []
+    for entry in entries:
+        if entry.get("isDir") is True or entry.get("type") == "dir":
+            continue
+        uri = str(entry.get("uri") or "").strip()
+        name = uri.rstrip("/").rsplit("/", 1)[-1] if uri else str(entry.get("name") or "")
+        if not name.endswith(".md") or name.startswith("."):
+            continue
+        target_uri = uri if uri.startswith("viking://") else f"{preferences_uri.rstrip('/')}/{name}"
+        if not target_uri.startswith(f"{preferences_uri.rstrip('/')}/"):
+            continue
+        md_entries.append((str(entry.get("mtime") or ""), name, target_uri))
+
+    md_entries.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    items: list[dict[str, str]] = []
+    omitted_topics: list[str] = []
+    used_chars = 0
+    for _mtime, name, target_uri in md_entries:
+        topic = name[:-3]
+        if used_chars >= char_limit:
+            omitted_topics.append(topic)
+            continue
+        try:
+            read_payload = client.read(
+                target_uri,
+                timeout_seconds=deadline - time.monotonic(),
+            )
+        except OpenVikingHttpError as exc:
+            if exc.timed_out:
+                raise
+            continue
+        content = _extract_content(read_payload).strip()
+        if not content:
+            continue
+        remaining_budget = char_limit - used_chars
+        if len(content) > remaining_budget and items:
+            omitted_topics.append(topic)
+            continue
+        bounded = content[:remaining_budget]
+        used_chars += len(bounded)
+        items.append({"topic": topic, "topic_file": name, "content": bounded})
+    return {"items": items, "omitted_topics": omitted_topics}
+
+
+def _recall_events_http(
+    client: OpenVikingHttpClient,
+    *,
+    events_uri: str,
+    actor_peer_id: str,
+    query: str,
+    session_key: str,
+    deadline: float,
+) -> list[dict[str, str]]:
+    _validate_peer_scope(events_uri, actor_peer_id)
+    compact_query = public_safe_compact_text(query, limit=240)
+    if not compact_query:
+        return []
+    try:
+        find_payload = client.find(
+            compact_query,
+            target_uri=events_uri,
+            limit=6,
+            score_threshold=SCORE_THRESHOLD,
+            timeout_seconds=deadline - time.monotonic(),
+        )
+    except OpenVikingHttpError as exc:
+        if exc.timed_out:
+            raise
+        return []
+    rows = _extract_entries(find_payload)
+    recently_seen = _recently_recalled_refs(session_key)
+    hits: list[dict[str, str]] = []
+    seen: set[str] = set()
+    prefix = f"{events_uri.rstrip('/')}/"
+    for row in rows:
+        if not _score_meets_threshold(row):
+            continue
+        uri = str(row.get("uri") or row.get("resource_uri") or "").strip()
+        if not uri.startswith(prefix) or uri in seen:
+            continue
+        if uri.rsplit("/", 1)[-1] in {".overview.md", ".abstract.md"}:
+            continue
+        event_ref = uri.removeprefix(prefix)
+        if event_ref in recently_seen or uri in recently_seen:
+            continue
+        seen.add(uri)
+        body = _extract_content(row).strip() or str(
+            row.get("abstract") or row.get("summary") or row.get("overview") or ""
+        ).strip()
+        if not body and time.monotonic() < deadline - 0.15:
+            try:
+                read_payload = client.read(uri, timeout_seconds=deadline - time.monotonic())
+                body = _extract_content(read_payload).strip()
+            except OpenVikingHttpError as exc:
+                if exc.timed_out:
+                    raise
+                body = ""
+        if body:
+            hits.append(
+                {
+                    "event_ref": event_ref,
+                    "excerpt": body[:EVENT_SNIPPET_CHAR_LIMIT],
+                }
+            )
+        if len(hits) >= 3:
+            break
+    _record_recalled_refs(session_key, [item["event_ref"] for item in hits])
+    return hits
+
+
 def _recall_events(
     profile: Mapping[str, Any],
     *,
     events_uri: str,
     actor_peer_id: str,
     query: str,
+    session_key: str,
     env: Mapping[str, str],
     deadline: float,
     runner: CommandRunner,
@@ -359,7 +559,7 @@ def _recall_events(
         return []
     find_res = _run_ov_command(
         profile,
-        ["find", compact_query, "-u", events_uri, "-n", "3", "-L", "2", "-o", "json", "-c", "true"],
+        ["find", compact_query, "-u", events_uri, "-n", "6", "-L", "2", "-o", "json", "-c", "true"],
         actor_peer_id=actor_peer_id,
         env=env,
         deadline=deadline,
@@ -372,14 +572,20 @@ def _recall_events(
     except ValueError:
         return []
 
+    recently_seen = _recently_recalled_refs(session_key)
     hits: list[dict[str, str]] = []
     seen: set[str] = set()
     prefix = f"{events_uri.rstrip('/')}/"
     for row in rows:
+        if not _score_meets_threshold(row):
+            continue
         uri = str(row.get("uri") or row.get("resource_uri") or "").strip()
         if not uri.startswith(prefix) or uri in seen:
             continue
         if uri.rsplit("/", 1)[-1] in {".overview.md", ".abstract.md"}:
+            continue
+        event_ref = uri.removeprefix(prefix)
+        if event_ref in recently_seen or uri in recently_seen:
             continue
         seen.add(uri)
         body = _extract_content(row).strip() or str(
@@ -402,12 +608,13 @@ def _recall_events(
         if body:
             hits.append(
                 {
-                    "event_ref": uri.removeprefix(prefix),
+                    "event_ref": event_ref,
                     "excerpt": body[:EVENT_SNIPPET_CHAR_LIMIT],
                 }
             )
         if len(hits) >= 3:
             break
+    _record_recalled_refs(session_key, [item["event_ref"] for item in hits])
     return hits
 
 
@@ -417,18 +624,22 @@ def _plan_turn(
     scope: Mapping[str, Any],
     turn: Mapping[str, Any] | None,
     *,
+    fallback_runtime_root: Path | None = None,
     sender_ref: str | None = None,
     sender_type: str | None = None,
     sender_label: str | None = None,
 ) -> dict[str, Any]:
     try:
-        setting = load_effective_steward_memory_setting(runtime_root)
+        setting = load_effective_steward_memory_setting(
+            runtime_root,
+            fallback_runtime_root=fallback_runtime_root,
+        )
     except (OSError, ValueError, TypeError):
         return {"eligible": False, "reason": "setting_unavailable"}
     if not setting.get("enabled"):
         return {"eligible": False, "reason": "disabled"}
     try:
-        return effect_runtime_result(
+        result = effect_runtime_result(
             "collaboration.steward.memory_policy",
             {
                 "setting": setting,
@@ -440,6 +651,7 @@ def _plan_turn(
                 **({"sender_label": sender_label} if sender_label is not None else {}),
             },
         )
+        return dict(result) if isinstance(result, Mapping) else {"eligible": False, "reason": "policy_rejected"}
     except (EffectRuntimeRejected, ValueError, TypeError):
         return {"eligible": False, "reason": "policy_rejected"}
 
@@ -451,22 +663,27 @@ def recall_steward_memory_for_turn(
     scope: Mapping[str, Any],
     turn: Mapping[str, Any] | None,
     message: str,
+    fallback_runtime_root: Path | None = None,
     sender_ref: str | None = None,
     sender_type: str | None = None,
     sender_label: str | None = None,
-    runner: CommandRunner = subprocess.run,
+    runner: CommandRunner | None = None,
+    http_request: HttpRequestFn | None = None,
 ) -> dict[str, Any] | None:
     """Recall isolated OpenViking preferences and bounded events on ingress.
 
-    Returns ``None`` immediately when disabled or outside an eligible owner private
-    steward Turn. Fails open on timeout or unavailable OpenViking service so normal
-    Steward replies are never blocked.
+    Uses the direct lightweight HTTP REST client by default (no ``ov`` CLI
+    subprocess overhead). When a caller explicitly injects a subprocess
+    ``runner``, runs through that runner for compatibility. Returns ``None``
+    immediately when disabled or outside an eligible owner private steward
+    Turn, and fails open on timeout or unavailable OpenViking service.
     """
     plan = _plan_turn(
         runtime_root,
         session,
         scope,
         turn,
+        fallback_runtime_root=fallback_runtime_root,
         sender_ref=sender_ref,
         sender_type=sender_type,
         sender_label=sender_label,
@@ -489,7 +706,12 @@ def recall_steward_memory_for_turn(
         "recalled_events": [],
         "guidance": _STEWARD_MEMORY_GUIDANCE,
     }
-    profile = _load_connection_profile(runtime_root)
+    use_cli_runner = runner is not None and runner is not subprocess.run
+    profile = _load_connection_profile(
+        runtime_root,
+        fallback_runtime_root=fallback_runtime_root,
+        require_ov_bin=use_cli_runner,
+    )
     if profile is None:
         return {
             **base_payload,
@@ -497,12 +719,14 @@ def recall_steward_memory_for_turn(
             "latency_ms": int((time.monotonic() - started) * 1000),
         }
 
+    runtime_scope = str(runtime_root.resolve())
     binding_id = str(plan["binding_id"])
     user_space = str(plan["user_space"])
     actor_peer_id = str(plan["actor_peer_id"])
-    owner_key = (binding_id, user_space, "owner")
+    owner_key = (runtime_scope, binding_id, user_space, "owner")
     speaker_dir = str(plan["speaker_directory"])
-    speaker_key = (binding_id, user_space, speaker_dir)
+    speaker_key = (runtime_scope, binding_id, user_space, speaker_dir)
+    session_key = f"{runtime_scope}:{session.get('session_id') or session.get('id') or f'{binding_id}:{speaker_dir}'}"
 
     owner_data = _cached_speaker_preferences(owner_key)
     speaker_data = (
@@ -514,29 +738,72 @@ def recall_steward_memory_for_turn(
     status = "completed"
 
     try:
-        with _ephemeral_ov_env(profile, timeout_seconds=timeout_seconds) as (env, _tmp):
+        if use_cli_runner:
+            assert runner is not None
+            with _ephemeral_ov_env(profile, timeout_seconds=timeout_seconds) as (env, _tmp):
+                if owner_data is None:
+                    owner_data = _read_preferences_directory(
+                        profile,
+                        preferences_uri=str(plan["owner_preferences_uri"]),
+                        actor_peer_id=actor_peer_id,
+                        char_limit=OWNER_PREFERENCE_CHAR_LIMIT,
+                        env=env,
+                        deadline=deadline,
+                        runner=runner,
+                    )
+                    _store_speaker_preferences(owner_key, owner_data)
+                    if plan["is_owner"]:
+                        speaker_data = owner_data
+                if not plan["is_owner"] and speaker_data is None:
+                    speaker_data = _read_preferences_directory(
+                        profile,
+                        preferences_uri=str(plan["speaker_preferences_uri"]),
+                        actor_peer_id=actor_peer_id,
+                        char_limit=SPEAKER_PREFERENCE_CHAR_LIMIT,
+                        env=env,
+                        deadline=deadline,
+                        runner=runner,
+                    )
+                    _store_speaker_preferences(speaker_key, speaker_data)
+                if (
+                    plan.get("auto_recall") is True
+                    and _is_substantive_message(message)
+                    and time.monotonic() < deadline - 0.15
+                ):
+                    recalled_events = _recall_events(
+                        profile,
+                        events_uri=str(plan["events_uri"]),
+                        actor_peer_id=actor_peer_id,
+                        query=message,
+                        session_key=session_key,
+                        env=env,
+                        deadline=deadline,
+                        runner=runner,
+                    )
+        else:
+            client = OpenVikingHttpClient(
+                profile,
+                actor_peer_id=actor_peer_id,
+                request_fn=http_request,
+            )
             if owner_data is None:
-                owner_data = _read_preferences_directory(
-                    profile,
+                owner_data = _read_preferences_directory_http(
+                    client,
                     preferences_uri=str(plan["owner_preferences_uri"]),
                     actor_peer_id=actor_peer_id,
                     char_limit=OWNER_PREFERENCE_CHAR_LIMIT,
-                    env=env,
                     deadline=deadline,
-                    runner=runner,
                 )
                 _store_speaker_preferences(owner_key, owner_data)
                 if plan["is_owner"]:
                     speaker_data = owner_data
             if not plan["is_owner"] and speaker_data is None:
-                speaker_data = _read_preferences_directory(
-                    profile,
+                speaker_data = _read_preferences_directory_http(
+                    client,
                     preferences_uri=str(plan["speaker_preferences_uri"]),
                     actor_peer_id=actor_peer_id,
                     char_limit=SPEAKER_PREFERENCE_CHAR_LIMIT,
-                    env=env,
                     deadline=deadline,
-                    runner=runner,
                 )
                 _store_speaker_preferences(speaker_key, speaker_data)
             if (
@@ -544,17 +811,18 @@ def recall_steward_memory_for_turn(
                 and _is_substantive_message(message)
                 and time.monotonic() < deadline - 0.15
             ):
-                recalled_events = _recall_events(
-                    profile,
+                recalled_events = _recall_events_http(
+                    client,
                     events_uri=str(plan["events_uri"]),
                     actor_peer_id=actor_peer_id,
                     query=message,
-                    env=env,
+                    session_key=session_key,
                     deadline=deadline,
-                    runner=runner,
                 )
     except subprocess.TimeoutExpired:
         status = "timeout"
+    except OpenVikingHttpError as exc:
+        status = "timeout" if exc.timed_out else "unavailable"
     except (OSError, RuntimeError, ValueError):
         status = "unavailable"
 
@@ -630,11 +898,13 @@ def commit_steward_memory_after_turn(
     turn_id: str,
     user_message: str,
     response: Mapping[str, Any],
+    fallback_runtime_root: Path | None = None,
     sender_ref: str | None = None,
     sender_type: str | None = None,
     sender_label: str | None = None,
     timeout_seconds: float = COMMIT_TIMEOUT_SECONDS,
-    runner: CommandRunner = subprocess.run,
+    runner: CommandRunner | None = None,
+    http_request: HttpRequestFn | None = None,
 ) -> dict[str, Any] | None:
     """Persist speaker-scoped preference mutations and compact turn event after completion."""
     with effect_runtime_request_scope():
@@ -646,11 +916,13 @@ def commit_steward_memory_after_turn(
             turn_id=turn_id,
             user_message=user_message,
             response=response,
+            fallback_runtime_root=fallback_runtime_root,
             sender_ref=sender_ref,
             sender_type=sender_type,
             sender_label=sender_label,
             timeout_seconds=timeout_seconds,
             runner=runner,
+            http_request=http_request,
         )
 
 
@@ -663,17 +935,20 @@ def _commit_steward_memory_after_turn_in_scope(
     turn_id: str,
     user_message: str,
     response: Mapping[str, Any],
+    fallback_runtime_root: Path | None = None,
     sender_ref: str | None = None,
     sender_type: str | None = None,
     sender_label: str | None = None,
     timeout_seconds: float = COMMIT_TIMEOUT_SECONDS,
-    runner: CommandRunner = subprocess.run,
+    runner: CommandRunner | None = None,
+    http_request: HttpRequestFn | None = None,
 ) -> dict[str, Any] | None:
     plan = _plan_turn(
         runtime_root,
         session,
         scope,
         turn,
+        fallback_runtime_root=fallback_runtime_root,
         sender_ref=sender_ref,
         sender_type=sender_type,
         sender_label=sender_label,
@@ -683,7 +958,12 @@ def _commit_steward_memory_after_turn_in_scope(
 
     started = time.monotonic()
     deadline = started + max(1.0, float(timeout_seconds))
-    profile = _load_connection_profile(runtime_root)
+    use_cli_runner = runner is not None and runner is not subprocess.run
+    profile = _load_connection_profile(
+        runtime_root,
+        fallback_runtime_root=fallback_runtime_root,
+        require_ov_bin=use_cli_runner,
+    )
     if profile is None:
         return {
             "schema_version": "steward_memory_commit_v0",
@@ -715,67 +995,115 @@ def _commit_steward_memory_after_turn_in_scope(
             prefs = []
 
     if prefs:
-        _invalidate_speaker_cache(binding_id, user_space, speaker_dir)
+        _invalidate_speaker_cache(str(runtime_root.resolve()), binding_id, user_space, speaker_dir)
 
     applied = 0
     event_written = False
     status = "completed"
     try:
-        with _ephemeral_ov_env(profile, timeout_seconds=timeout_seconds) as (env, tmp_dir):
-            for idx, pref in enumerate(prefs):
-                target_uri = f"{speaker_prefs_uri}/{pref['topic_file']}"
-                if pref["operation"] == "upsert":
-                    if _write_ov_file(
+        compact_user = public_safe_compact_text(user_message, limit=800)
+        compact_assistant = public_safe_compact_text(response.get("message") or "", limit=800)
+        event_doc = ""
+        if compact_user or compact_assistant:
+            timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            event_doc = (
+                f"speaker={speaker_dir}\n"
+                f"timestamp={timestamp}\n"
+                f"user: {compact_user or '[empty]'}\n"
+                f"steward: {compact_assistant or '[empty]'}\n"
+            )
+        if use_cli_runner:
+            assert runner is not None
+            with _ephemeral_ov_env(profile, timeout_seconds=timeout_seconds) as (env, tmp_dir):
+                for idx, pref in enumerate(prefs):
+                    target_uri = f"{speaker_prefs_uri}/{pref['topic_file']}"
+                    if pref["operation"] == "upsert":
+                        if _write_ov_file(
+                            profile,
+                            target_uri=target_uri,
+                            content=str(pref["content"]),
+                            actor_peer_id=actor_peer_id,
+                            env=env,
+                            tmp_dir=tmp_dir,
+                            deadline=deadline,
+                            runner=runner,
+                            index=idx,
+                        ):
+                            applied += 1
+                    elif pref["operation"] == "remove":
+                        _validate_peer_scope(target_uri, actor_peer_id)
+                        rm_res = _run_ov_command(
+                            profile,
+                            ["rm", target_uri, "-o", "json", "-c", "true"],
+                            actor_peer_id=actor_peer_id,
+                            env=env,
+                            deadline=deadline,
+                            runner=runner,
+                        )
+                        if rm_res.returncode == 0:
+                            applied += 1
+                if event_doc:
+                    event_uri = f"{events_uri}/{_safe_event_filename(turn_id)}"
+                    event_written = _write_ov_file(
                         profile,
-                        target_uri=target_uri,
-                        content=str(pref["content"]),
+                        target_uri=event_uri,
+                        content=event_doc,
                         actor_peer_id=actor_peer_id,
                         env=env,
                         tmp_dir=tmp_dir,
                         deadline=deadline,
                         runner=runner,
-                        index=idx,
-                    ):
-                        applied += 1
-                elif pref["operation"] == "remove":
-                    _validate_peer_scope(target_uri, actor_peer_id)
-                    rm_res = _run_ov_command(
-                        profile,
-                        ["rm", target_uri, "-o", "json", "-c", "true"],
-                        actor_peer_id=actor_peer_id,
-                        env=env,
-                        deadline=deadline,
-                        runner=runner,
+                        index=999,
                     )
-                    if rm_res.returncode == 0:
+        else:
+            client = OpenVikingHttpClient(
+                profile,
+                actor_peer_id=actor_peer_id,
+                request_fn=http_request,
+            )
+            for pref in prefs:
+                target_uri = f"{speaker_prefs_uri}/{pref['topic_file']}"
+                _validate_peer_scope(target_uri, actor_peer_id)
+                try:
+                    if pref["operation"] == "upsert":
+                        client.write(
+                            target_uri,
+                            str(pref["content"]),
+                            processing_mode="vectors_only",
+                            wait=True,
+                            timeout_seconds=deadline - time.monotonic(),
+                        )
                         applied += 1
-
-            compact_user = public_safe_compact_text(user_message, limit=800)
-            compact_assistant = public_safe_compact_text(response.get("message") or "", limit=800)
-            if compact_user or compact_assistant:
-                timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                event_doc = (
-                    f"speaker={speaker_dir}\n"
-                    f"timestamp={timestamp}\n"
-                    f"user: {compact_user or '[empty]'}\n"
-                    f"steward: {compact_assistant or '[empty]'}\n"
-                )
+                    elif pref["operation"] == "remove":
+                        client.delete(
+                            target_uri,
+                            timeout_seconds=deadline - time.monotonic(),
+                        )
+                        applied += 1
+                except OpenVikingHttpError as exc:
+                    if exc.timed_out:
+                        raise
+            if event_doc:
                 event_uri = f"{events_uri}/{_safe_event_filename(turn_id)}"
-                event_written = _write_ov_file(
-                    profile,
-                    target_uri=event_uri,
-                    content=event_doc,
-                    actor_peer_id=actor_peer_id,
-                    env=env,
-                    tmp_dir=tmp_dir,
-                    deadline=deadline,
-                    runner=runner,
-                    index=999,
-                )
-            if (prefs and applied < len(prefs)) or not event_written:
-                status = "partial"
+                _validate_peer_scope(event_uri, actor_peer_id)
+                try:
+                    client.write(
+                        event_uri,
+                        event_doc,
+                        processing_mode="vectors_only",
+                        wait=True,
+                        timeout_seconds=deadline - time.monotonic(),
+                    )
+                    event_written = True
+                except OpenVikingHttpError as exc:
+                    if exc.timed_out:
+                        raise
+        if (prefs and applied < len(prefs)) or (event_doc and not event_written):
+            status = "partial"
     except subprocess.TimeoutExpired:
         status = "timeout"
+    except OpenVikingHttpError as exc:
+        status = "timeout" if exc.timed_out else "unavailable"
     except (OSError, RuntimeError, ValueError):
         status = "unavailable"
 

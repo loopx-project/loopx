@@ -133,6 +133,7 @@ import { MainConversationDock, type MainDockTab } from './components/MainConvers
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import type { EntityTarget } from './components/EntityMarkdown';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
+import { StewardMemorySettings } from './components/StewardMemorySettings';
 import type { TimelinePlanCardSubmit } from './components/TimelineLoopCards';
 import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 import type { EntityLinkItem } from './markdown-links';
@@ -3786,6 +3787,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         { id: 'loopx-backup', label: t('loopx.backup.title'), icon: IconArchive, render: () => <LoopxBackupSettings token={token} goals={loopxStatus?.goals ?? []} failed={loopxRead.failure !== null} /> },
         { id: 'feishu', label: t('feishu.title'), icon: IconSideChat, render: () => <FeishuSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
         { id: 'dispatch', label: t('dispatchSettings.title'), icon: IconFork, render: () => <DispatchSettingsSection api={api} agents={agents} modelsByAgent={modelsByAgent} threads={threads} settings={dispatchPresets} onSettingsChange={setDispatchPresets} onNeedModels={(agentId) => needModels(agentId)} /> },
+        { id: 'steward-memory', label: t('stewardMemory.name'), icon: IconSparkle, render: () => <StewardMemorySettings api={api} /> },
         { id: 'handover', label: t('auto.title'), icon: IconAgents, render: () => <HandoverSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
       ] : []),
     ] },

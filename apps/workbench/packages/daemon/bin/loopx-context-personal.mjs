@@ -17,6 +17,9 @@ loopx-context todo propose-done ID --rev N --evidence-file FILE|-
 loopx-context signals show KEY
 loopx-context signals material KEY
 loopx-context profile show
+loopx-context memory list
+loopx-context memory remember --topic SLUG (--content TEXT | --content-file FILE|-)
+loopx-context memory forget --topic SLUG
 loopx-context threads [--since TIME] [--limit N]
 loopx-context threads show THREAD_ID [--before TURN_CURSOR] [--turns N]
 loopx-context threads show THREAD_ID --turn TURN_ID [--offset N --snapshot SEQ]
@@ -85,6 +88,34 @@ export async function personalMain(args) {
     if (!input.agent || !input.cwd || !input.task) throw new Error(personalHelp);
     console.log(JSON.stringify(await transport('/command', input, false, true)));
     return;
+  }
+  if (group === 'memory') {
+    const [action, ...tail] = rest;
+    if (!action || action === 'list') {
+      if (tail.length) throw new Error(personalHelp);
+      console.log(JSON.stringify(await transport('/command', { op: 'memory.list' }, false, true)));
+      return;
+    }
+    if (action === 'remember') {
+      const input = { op: 'memory.remember' };
+      while (tail.length) {
+        const flag = tail.shift(), value = tail.shift();
+        if (value === undefined || value.startsWith('--')) throw new Error(personalHelp);
+        if (flag === '--topic' && !('topic' in input)) input.topic = value;
+        else if (flag === '--content' && !('content' in input)) input.content = value;
+        else if (flag === '--content-file' && !('content' in input)) input.content = readFileSync(value === '-' ? 0 : value, 'utf8');
+        else throw new Error(personalHelp);
+      }
+      if (!input.topic || !input.content) throw new Error(personalHelp);
+      console.log(JSON.stringify(await transport('/command', input, false, true)));
+      return;
+    }
+    if (action === 'forget') {
+      if (tail.length !== 2 || tail[0] !== '--topic' || !tail[1] || tail[1].startsWith('--')) throw new Error(personalHelp);
+      console.log(JSON.stringify(await transport('/command', { op: 'memory.forget', topic: tail[1] }, false, true)));
+      return;
+    }
+    throw new Error(personalHelp);
   }
   if (group === 'signals') {
     const [action, key, extra] = rest;

@@ -9,6 +9,7 @@ import { PersonalSettingsDialog } from './PersonalSettingsDialog';
 import { ProfileDialog } from './ProfileDialog';
 import { ProactiveSettings } from './ProactiveSettings';
 import { SettingsPage } from './SettingsPage';
+import { StewardMemorySettings } from './StewardMemorySettings';
 import { IconSparkle } from './icons';
 import { SettingsSection, usePageDraft, usePageNavigation } from './PageNavigation';
 
@@ -18,6 +19,7 @@ export function assistantTitle(path: string) {
     case 'lark': return t('lark.name');
     case 'brief': return t('brief.name');
     case 'proactive': return t('proactive.name');
+    case 'memory': return t('stewardMemory.name');
     default: return t('personal.settings');
   }
 }
@@ -38,6 +40,7 @@ export function AssistantSettingsPage({ api, agents, path, onNavigate, onSave, s
     return () => { live = false; };
   }, [api, feature, retry]);
   if (feature === 'profile') return <ProfileDialog inline api={api} onClose={() => onNavigate('assistant')} onSaved={() => {}} />;
+  if (feature === 'memory') return <StewardMemorySettings api={api} />;
   if (feature === 'lark' || feature === 'brief' || feature === 'proactive') return <AssistantFeature key={feature} api={api} feature={feature} />;
   if (value) return <PersonalSettingsDialog api={api} agents={agents} initial={value} setupNeeded={setupNeeded} onExplore={onExplore} onSave={next => { setValue(next); onSave(next); }} onClose={() => onNavigate('')} onNavigate={onNavigate} />;
   return <SettingsSection title={t('personal.settings')}>

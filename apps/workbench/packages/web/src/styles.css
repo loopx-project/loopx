@@ -16306,3 +16306,27 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 
 .loopx-group:has(.goal-details) .loopx-group-name,
 .overview-goal:has(.goal-details) .overview-goal-title { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+.steward-memory-status-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.steward-memory-badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: var(--radius-pill); font-size: 12px; font-weight: 500; border: 1px solid var(--border); }
+.steward-memory-badge.tone-ok { background: color-mix(in srgb, #16a34a 12%, transparent); color: #15803d; border-color: color-mix(in srgb, #16a34a 32%, transparent); }
+.steward-memory-badge.tone-warn { background: color-mix(in srgb, #d97706 12%, transparent); color: #b45309; border-color: color-mix(in srgb, #d97706 32%, transparent); }
+.steward-memory-badge.tone-muted { background: var(--hover); color: var(--muted); }
+.steward-memory-input, .steward-memory-select { min-width: 140px; max-width: 240px; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
+.steward-memory-prefs { margin-top: 14px; padding-bottom: 84px; display: flex; flex-direction: column; gap: 12px; }
+.steward-memory-prefs-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.steward-memory-prefs-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.steward-memory-prefs-head small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; }
+.steward-memory-editor { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-md, 12px); background: var(--surface); }
+.steward-memory-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.steward-memory-field input, .steward-memory-field textarea { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--bg, var(--surface)); color: var(--text); font: inherit; font-size: 13px; }
+.steward-memory-editor-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.steward-memory-pref-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.steward-memory-pref-card { padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md, 12px); background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
+.steward-memory-pref-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.steward-memory-pref-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.steward-memory-pref-title strong { font-size: 13.5px; word-break: break-word; }
+.steward-memory-tag { padding: 2px 8px; border-radius: var(--radius-pill); font-size: 11px; font-weight: 500; background: color-mix(in srgb, #2563eb 12%, transparent); color: #1d4ed8; }
+.steward-memory-pref-actions { display: flex; align-items: center; gap: 6px; }
+.steward-memory-pref-body { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.steward-memory-empty { margin: 4px 0; color: var(--muted); font-size: 13px; }

@@ -1173,8 +1173,22 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 self.store.update_session(session_id, **changes)
             if not native_loopx and scope.get("bound_steward") is True:
                 try:
+                    from .capabilities.steward_memory.machine_defaults import resolve_steward_memory_fallback_root
                     from .capabilities.steward_memory.runtime import commit_steward_memory_after_turn
-                    memory_receipt = commit_steward_memory_after_turn(runtime_root=self.coordination_runtime_root, session=session, scope=scope, turn=current_turn, turn_id=turn_id, user_message=str(current_turn.get("message") or ""), response=response)
+                    chat_root = self.store.root.parent
+                    fallback_root = resolve_steward_memory_fallback_root(self.registry_path, chat_root)
+                    if fallback_root is None and self.coordination_runtime_root != chat_root:
+                        fallback_root = self.coordination_runtime_root
+                    memory_receipt = commit_steward_memory_after_turn(
+                        runtime_root=chat_root,
+                        fallback_runtime_root=fallback_root,
+                        session=session,
+                        scope=scope,
+                        turn=current_turn,
+                        turn_id=turn_id,
+                        user_message=str(current_turn.get("message") or ""),
+                        response=response,
+                    )
                     if memory_receipt is not None:
                         self.store.append_event(session_id, turn_id, kind="steward.memory", payload=memory_receipt)
                 except Exception:  # noqa: BLE001 - memory writeback must fail open without breaking Turn completion.

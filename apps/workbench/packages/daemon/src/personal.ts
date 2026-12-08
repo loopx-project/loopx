@@ -16,6 +16,7 @@ import { PersonalPrep } from './personal-prep.js';
 import { PersonalReview } from './personal-review.js';
 import { PersonalRouter } from './personal-router.js';
 import { ProactiveService } from './proactive.js';
+import { StewardMemoryService } from './steward-memory.js';
 import type { SignalRecord, Store, TodoImportance, TodoLane, TodoNote, TodoPatch, TodoRecord, TodoSource, TodoSubscription, TodoThread, TodoProposal } from './store.js';
 import { TODO_IMPORTANCES, TODO_LANES, TODO_SOURCE_TYPES, todoThread, urgencyOf } from './store.js';
 import type { InjectionGate } from './injections.js';
@@ -99,6 +100,8 @@ export class PersonalService {
   readonly review: PersonalReview;
   readonly router: PersonalRouter;
   readonly proactive: ProactiveService;
+  /** Isolated OpenViking memory owner (single-authority steward_memory namespace); mutable so tests can substitute an isolated instance. */
+  stewardMemory: StewardMemoryService;
   /** The one-shot onboarding explore; mutable so tests can substitute a fixture-backed instance. */
   explore: PersonalExplore;
   constructor(readonly store: Store, readonly manager: ThreadManager, private readonly adapters: Map<string, AgentAdapter>) {
@@ -108,6 +111,7 @@ export class PersonalService {
     this.review = new PersonalReview(store);
     this.router = new PersonalRouter(store, manager, this, adapters);
     this.proactive = new ProactiveService(store, manager, this, adapters);
+    this.stewardMemory = new StewardMemoryService();
     this.explore = new PersonalExplore(store, manager, this);
   }
   private storedSettings(): PersonalSettings { return this.store.hubSetting('personal', { directory: null, agent: null, model: null }); }
@@ -657,6 +661,33 @@ export class PersonalService {
     for (const id of touched) this.mirror(id);
   }
 
+  /** Isolated OpenViking memory digest for owner-initiated private Steward turns (never external/group inputs). */
+  async stewardMemoryDigest(threadId: string, message: string, partKind: string): Promise<string> {
+    if (partKind !== 'person') return '';
+    try {
+      const recalled = await this.stewardMemory.recallForTurn({ sessionId: threadId, message });
+      return this.stewardMemory.formatTurnContextBlock(recalled);
+    } catch {
+      return '';
+    }
+  }
+
+  private async rememberMemoryPreference(owner: string, input: Record<string, unknown>) {
+    this.requireAssistant(owner);
+    if (!this.router.humanTurn(owner)) {
+      throw new HttpError(403, 'memory remember requires an active human-initiated turn');
+    }
+    return this.stewardMemory.upsertPreference(input.topic, input.content);
+  }
+
+  private async forgetMemoryPreference(owner: string, input: Record<string, unknown>) {
+    this.requireAssistant(owner);
+    if (!this.router.humanTurn(owner)) {
+      throw new HttpError(403, 'memory forget requires an active human-initiated turn');
+    }
+    return this.stewardMemory.deletePreference(input.topic);
+  }
+
   context(threadId: string): string {
     if (!this.allowed(threadId)) return '';
     const todos = this.store.listTodos().filter(t => this.store.todoThreadIds(t.id).includes(threadId));
@@ -691,6 +722,9 @@ export class PersonalService {
       case 'threads.show': return this.summary.show(input);
       case 'wish': { const id = randomUUID(); this.store.saveWish(id, owner, personalText(input.text, 500)); return { id }; }
       case 'profile.show': return this.profile();
+      case 'memory.list': this.requireAssistant(owner); return this.stewardMemory.getState();
+      case 'memory.remember': return this.rememberMemoryPreference(owner, input);
+      case 'memory.forget': return this.forgetMemoryPreference(owner, input);
       case 'settings.list': return this.settingsSummary();
       case 'settings.set': return this.setSetting(String(input.key ?? ''), input.value);
       default: throw new HttpError(400, 'unknown personal command; see loopx-context todo --help');

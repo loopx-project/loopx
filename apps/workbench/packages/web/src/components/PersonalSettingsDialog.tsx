@@ -63,7 +63,7 @@ export function PersonalSettingsDialog({ api, agents, initial, onSave, onClose, 
           onClick={() => { setPetPresence(mode); savePetPresence(mode); }}>{t(mode === 'always' ? 'pet.presence.always' : mode === 'event' ? 'pet.presence.event' : 'pet.presence.off')}</button>)}
       </div></div>
     {onNavigate && <div className="settings-related">{([
-      ['profile', 'profile.title'], ['lark', 'lark.name'], ['brief', 'brief.name'], ['proactive', 'proactive.name'],
+      ['profile', 'profile.title'], ['memory', 'stewardMemory.name'], ['lark', 'lark.name'], ['brief', 'brief.name'], ['proactive', 'proactive.name'],
     ] as const).map(([id, label]) => <button className="settings-link-row" key={id} onClick={() => onNavigate(`assistant/${id}`)}><span>{t(label)}</span><IconChevron size={15} /></button>)}</div>}
     {startsNewConversation(initial, value) && <p className="personal-warning personal-fork-hint" role="status">{t('personal.newConversation')}</p>}
     {error && <p className="panel-error" role="alert">{error} {!roots && <button className="ghost" onClick={() => { setError(''); setRetry(n => n + 1); }}>{t('common.retry')}</button>}</p>}

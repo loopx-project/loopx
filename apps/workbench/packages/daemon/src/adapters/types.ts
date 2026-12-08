@@ -610,6 +610,8 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
     LIMI_SOCKET: undefined, LIMI_KEY: undefined, RAH_TOKEN: undefined,
     ...context,
     LOOPX_WORKBENCH_HUB_TOKEN: undefined, LOOCHAT_HUB_TOKEN: undefined, CALLI_HUB_TOKEN: undefined, LOOPX_OAR_HOST_TOKEN: undefined,
+    OPENVIKING_API_KEY: undefined, OPENVIKING_ADMIN_API_KEY: undefined, OPENVIKING_ROOT_API_KEY: undefined,
+    OPENVIKING_CLI_CONFIG_FILE: undefined, OPENVIKING_CONFIG_FILE: undefined,
     LOOPX_WORKBENCH_OAR_CORE_ROOT: undefined, LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY: undefined, LOOPX_WORKBENCH_OAR_CORE_ENV: undefined,
     LOOPX_WORKBENCH_OAR_CORE_PYTHON: undefined, LOOPX_WORKBENCH_OAR_CORE_ENTRY: undefined,
     LOOCHAT_OAR_CORE_ROOT: undefined, LOOCHAT_OAR_CORE_HOST_ENTRY: undefined, LOOCHAT_OAR_CORE_ENV: undefined,

@@ -1249,6 +1249,34 @@ export interface PersonalPlan {
 }
 export interface LastPersonalBrief { text: string; sentAt: string }
 export interface BriefSettings { enabled: boolean; morning: string; evening: string }
+export interface StewardMemorySettings {
+  schema_version: 'steward_memory_machine_defaults_v0';
+  enabled: boolean;
+  user_space: string;
+  auto_recall: boolean;
+  recall_timeout_seconds: number;
+}
+export interface StewardMemoryPreference {
+  topic: string;
+  topicFile: string;
+  content: string;
+  isDelegation: boolean;
+  updatedAt: string | null;
+}
+export type StewardMemoryHealthStatus = 'healthy' | 'disabled' | 'not_configured' | 'unreachable' | 'timeout';
+export interface StewardMemoryHealth {
+  status: StewardMemoryHealthStatus;
+  configured: boolean;
+  version?: string | null;
+  error?: string | null;
+}
+export interface StewardMemoryView {
+  settings: StewardMemorySettings;
+  health: StewardMemoryHealth;
+  actorPeerId: string;
+  preferences: StewardMemoryPreference[];
+  omittedTopics: string[];
+}
 export interface LarkChannelSettings {
   enabled: boolean; people: Array<{ id: string; name: string; role?: string }>; chats: Array<{ id: string; name: string }>;
   intervalMin: number; workHours?: { start: number; end: number; timeZone: string };
@@ -2249,6 +2277,10 @@ export class Api {
   lastPersonalBrief(kind: 'morning' | 'evening'): Promise<LastPersonalBrief | null> { return this.request('GET', `/api/personal/brief/last?kind=${kind}`); }
   briefSettings(): Promise<BriefSettings> { return this.request('GET', '/api/personal/brief/settings'); }
   saveBriefSettings(value: BriefSettings): Promise<BriefSettings> { return this.request('PUT', '/api/personal/brief/settings', value); }
+  stewardMemory(): Promise<StewardMemoryView> { return this.request('GET', '/api/personal/memory'); }
+  saveStewardMemorySettings(value: StewardMemorySettings): Promise<StewardMemoryView> { return this.request('PUT', '/api/personal/memory/settings', value); }
+  saveStewardMemoryPreference(topic: string, content: string): Promise<StewardMemoryView> { return this.request('PUT', `/api/personal/memory/preferences/${encodeURIComponent(topic)}`, { content }); }
+  deleteStewardMemoryPreference(topic: string): Promise<StewardMemoryView> { return this.request('DELETE', `/api/personal/memory/preferences/${encodeURIComponent(topic)}`); }
   proactive(matterId?: string): Promise<{ settings: ProactiveSettings; runs: ProactiveRun[] }> { return this.request('GET', `/api/personal/proactive${matterId ? `?matterId=${encodeURIComponent(matterId)}` : ''}`); }
   proactiveSettings(): Promise<{ settings: ProactiveSettings; counts: Record<string, number>; asking: Record<string, number> }> { return this.request('GET', '/api/personal/proactive?summary=true'); }
   saveProactiveSettings(value: Partial<Omit<ProactiveSettings, 'enabled'>>): Promise<ProactiveSettings> { return this.request('PUT', '/api/personal/proactive/settings', value); }
