@@ -544,6 +544,7 @@ export function cleanReviewingSummary(raw: string | null | undefined): string | 
 }
 
 const ACTIONABLE_KINDS = new Set<StewardInlineCard['kind']>([
+  'escalation_approval',
   'thread_approval',
   'thread_input',
   'plan_approval',

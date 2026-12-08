@@ -1,15 +1,17 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
-import type {
-  Api,
-  StewardGovernanceTier,
-  StewardInlineCard,
-  StewardLedgerItem,
-  StewardLedgerSnapshot,
-  StewardOwnerStep,
-  StewardSupervisionAction,
-  StewardSurfaceSnapshot,
-  StewardTaskReviewResult,
+import {
+  ApiError,
+  type Api,
+  type StewardEscalationReason,
+  type StewardGovernanceTier,
+  type StewardInlineCard,
+  type StewardLedgerItem,
+  type StewardLedgerSnapshot,
+  type StewardOwnerStep,
+  type StewardSupervisionAction,
+  type StewardSurfaceSnapshot,
+  type StewardTaskReviewResult,
 } from '../api';
 import {
   ActionError,
@@ -558,6 +560,489 @@ function cardToCoreProposal(card: Extract<StewardInlineCard, { kind: 'core_actio
   };
 }
 
+export type EscalationApprovalCardData = Extract<StewardInlineCard, { kind: 'escalation_approval' }>;
+
+export interface EscalationResolvedReceipt {
+  proposalId: string;
+  title: string;
+  decision: 'approve' | 'reject';
+  threadId: string | null;
+}
+
+export interface EscalationDecisionErrorInfo {
+  kind: 'expired' | 'already_decided' | 'not_found' | 'dispatch_failed' | 'network';
+  message: string;
+  disableActions: boolean;
+}
+
+export function escalationReasonLabel(reason: StewardEscalationReason): string {
+  switch (reason) {
+    case 'cwd_outside_goal_workspace':
+      return t('loopx.stewardCard.escalation.reason.cwd_outside_goal_workspace');
+    case 'permission_escalation':
+      return t('loopx.stewardCard.escalation.reason.permission_escalation');
+  }
+}
+
+export function formatEscalationPermissionMode(mode: string | null | undefined): string | null {
+  if (!mode || typeof mode !== 'string') return null;
+  const normalized = mode.trim().toLowerCase();
+  if (!normalized) return null;
+  switch (normalized) {
+    case 'read_only':
+    case 'readonly':
+      return t('loopx.goal.perm.read_only');
+    case 'ask':
+      return t('permission.ask');
+    case 'auto_edit':
+      return t('permission.auto_edit');
+    case 'workspace_auto':
+      return t('loopx.goal.perm.workspace_auto');
+    case 'workspace_open':
+      return t('loopx.goal.perm.workspace_open');
+    case 'full_access':
+    case 'danger_full_access':
+    case 'bypass_permissions':
+    case 'yolo':
+      return t('permission.full_access');
+    default:
+      return cleanCardDisplayText(normalized.replace(/_/g, ' ')) || normalized;
+  }
+}
+
+export function formatEscalationExpiry(
+  expiresAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): { text: string; expired: boolean } | null {
+  if (!expiresAt || typeof expiresAt !== 'string') return null;
+  const expiresMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expiresMs)) return null;
+  const diffMs = expiresMs - nowMs;
+  if (diffMs <= 0) {
+    return { text: t('loopx.stewardCard.escalation.expired'), expired: true };
+  }
+  if (diffMs <= 90 * 60_000) {
+    const mins = Math.max(1, Math.ceil(diffMs / 60_000));
+    return { text: t('loopx.stewardCard.escalation.validMinutes', mins), expired: false };
+  }
+  const ts = formatProposalTimestamp(expiresAt, new Date(nowMs));
+  return ts ? { text: t('loopx.stewardCard.escalation.expiresAt', ts), expired: false } : null;
+}
+
+export function classifyEscalationDecisionError(err: unknown): EscalationDecisionErrorInfo {
+  const status = err instanceof ApiError ? err.status : 0;
+  const details = err instanceof ApiError ? err.details : undefined;
+  const rawMessage = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const proposalStatus =
+    details && typeof details.proposal === 'object' && details.proposal !== null && 'status' in details.proposal
+      ? String((details.proposal as { status?: unknown }).status ?? '')
+      : '';
+  const codeTokens = [
+    rawMessage,
+    typeof details?.error === 'string' ? details.error : '',
+    typeof details?.code === 'string' ? details.code : '',
+    typeof details?.reason === 'string' ? details.reason : '',
+    proposalStatus,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (/escalation_expired/i.test(codeTokens) || (status === 409 && /\bexpired\b/i.test(codeTokens))) {
+    return {
+      kind: 'expired',
+      message: t('loopx.stewardCard.escalation.errExpired'),
+      disableActions: true,
+    };
+  }
+  if (
+    /escalation_already_decided|already_decided|already_handled/i.test(codeTokens) ||
+    status === 409
+  ) {
+    return {
+      kind: 'already_decided',
+      message: t('loopx.stewardCard.escalation.errAlreadyDecided'),
+      disableActions: true,
+    };
+  }
+  if (/escalation_dispatch_failed/i.test(codeTokens)) {
+    const dispatchDetail =
+      typeof details?.errorMessage === 'string' && details.errorMessage.trim()
+        ? details.errorMessage.trim()
+        : '';
+    return {
+      kind: 'dispatch_failed',
+      message: t('loopx.stewardCard.escalation.errDispatchFailed', dispatchDetail),
+      disableActions: true,
+    };
+  }
+  if (/escalation_not_found/i.test(codeTokens) || status === 404) {
+    return {
+      kind: 'not_found',
+      message: t('loopx.stewardCard.escalation.errNotFound'),
+      disableActions: true,
+    };
+  }
+  return {
+    kind: 'network',
+    message: t('loopx.stewardCard.escalation.errNetwork', rawMessage.trim()),
+    disableActions: false,
+  };
+}
+
+export function EscalationReceiptBar({
+  receipt,
+  onOpenThread,
+  onDismiss,
+}: {
+  receipt: EscalationResolvedReceipt;
+  onOpenThread?: (threadId: string) => void;
+  onDismiss?: (proposalId: string) => void;
+}) {
+  const isApproved = receipt.decision === 'approve';
+  return (
+    <div
+      className={`steward-escalation-retained-receipt${isApproved ? ' is-approved' : ' is-rejected'}`}
+      data-testid="escalation-approved-receipt"
+      data-proposal-id={receipt.proposalId}
+      data-escalation-receipt={isApproved ? 'approved' : 'rejected'}
+      role="status"
+    >
+      <div className="steward-escalation-retained-body">
+        <span className="steward-escalation-receipt-status">
+          {isApproved
+            ? t('loopx.stewardCard.escalation.approvedReceipt')
+            : t('loopx.stewardCard.escalation.rejectedReceipt')}
+        </span>
+        {receipt.title && (
+          <span className="steward-escalation-retained-title">
+            {redactRawPathsInText(cleanCardDisplayText(receipt.title))}
+          </span>
+        )}
+      </div>
+      <div className="steward-escalation-retained-actions">
+        {isApproved && receipt.threadId && onOpenThread && (
+          <button
+            type="button"
+            className="steward-card-btn is-primary is-ink"
+            data-escalation-open-thread={receipt.threadId}
+            onClick={() => onOpenThread(receipt.threadId!)}
+          >
+            {t('loopx.stewardCard.escalation.openDispatchedSession')}
+          </button>
+        )}
+        {onDismiss && (
+          <button
+            type="button"
+            className="steward-escalation-dismiss-btn"
+            data-escalation-dismiss-receipt={receipt.proposalId}
+            aria-label={t('loopx.stewardCard.escalation.dismissReceipt')}
+            onClick={() => onDismiss(receipt.proposalId)}
+          >
+            <IconClose size={14} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export interface EscalationApprovalCardProps {
+  card: EscalationApprovalCardData;
+  api?: Api;
+  onChanged: () => void;
+  onOpenThread?: (threadId: string) => void;
+  onResolved?: (receipt: EscalationResolvedReceipt) => void;
+  nowMs?: number;
+}
+
+export function EscalationApprovalCard({
+  card,
+  api,
+  onChanged,
+  onOpenThread,
+  onResolved,
+  nowMs,
+}: EscalationApprovalCardProps) {
+  const [busy, setBusy] = useState<'approve' | 'reject' | null>(null);
+  const [pathOpen, setPathOpen] = useState(false);
+  const [objectiveOpen, setObjectiveOpen] = useState(false);
+  const [outcome, setOutcome] = useState<EscalationResolvedReceipt | null>(null);
+  const [errorInfo, setErrorInfo] = useState<EscalationDecisionErrorInfo | null>(null);
+  const inFlightRef = useRef(false);
+
+  useEffect(() => {
+    setBusy(null);
+    setPathOpen(false);
+    setObjectiveOpen(false);
+    setOutcome(null);
+    setErrorInfo(null);
+    inFlightRef.current = false;
+  }, [card.proposalId]);
+
+  const expiry = formatEscalationExpiry(card.expiresAt, nowMs);
+  const shortTargetCwd = formatScopeFolderTail(card.requestedCwd) || card.requestedCwd;
+  const trimmedTargetCwd = card.requestedCwd.trim();
+  const trimmedGoalWorkspace = (card.goalWorkspace ?? '').trim();
+  const showSourceWorkspace = Boolean(trimmedGoalWorkspace && trimmedGoalWorkspace !== trimmedTargetCwd);
+  const shortGoalWorkspace = showSourceWorkspace
+    ? formatScopeFolderTail(trimmedGoalWorkspace) || trimmedGoalWorkspace
+    : '';
+  const hasExpandablePath =
+    trimmedTargetCwd !== shortTargetCwd ||
+    (showSourceWorkspace && trimmedGoalWorkspace !== shortGoalWorkspace);
+  const permissionLabel = formatEscalationPermissionMode(card.requestedPermissionMode);
+  const displayTitle = redactRawPathsInText(cleanCardDisplayText(card.title)) || card.title;
+  const impactText = card.impactSummary ? cleanCardDisplayText(card.impactSummary) : '';
+  const executorLabel = [card.agent, card.model].filter((part): part is string => Boolean(part && part.trim())).join(' · ');
+  const badgeTone = card.reason === 'permission_escalation' ? 'is-danger' : 'is-warn';
+  const actionsDisabled =
+    busy !== null ||
+    !api?.stewardDecideEscalation ||
+    Boolean(errorInfo?.disableActions);
+
+  const submitDecision = async (decision: 'approve' | 'reject') => {
+    if (inFlightRef.current || !api?.stewardDecideEscalation || outcome) return;
+    inFlightRef.current = true;
+    setBusy(decision);
+    setErrorInfo(null);
+    try {
+      const result = await api.stewardDecideEscalation(card.proposalId, decision);
+      const dispatchedThreadId =
+        decision === 'approve'
+          ? (result?.threadId ?? result?.task?.threadId ?? result?.proposal?.dispatchedThreadId ?? null)
+          : null;
+      const receipt: EscalationResolvedReceipt = {
+        proposalId: card.proposalId,
+        title: card.title,
+        decision,
+        threadId: dispatchedThreadId,
+      };
+      setOutcome(receipt);
+      onResolved?.(receipt);
+      onChanged();
+    } catch (err) {
+      setErrorInfo(classifyEscalationDecisionError(err));
+    } finally {
+      inFlightRef.current = false;
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section
+      className={`steward-card is-escalation${outcome ? ` is-resolved-${outcome.decision}` : ''}${errorInfo?.disableActions ? ' is-conflict' : ''}`}
+      data-card-kind="escalation_approval"
+      data-proposal-id={card.proposalId}
+      data-escalation-reason={card.reason}
+      data-escalation-state={outcome ? (outcome.decision === 'approve' ? 'approved' : 'rejected') : errorInfo ? errorInfo.kind : 'pending'}
+    >
+      <div className="steward-card-head">
+        <span className={`steward-card-badge ${badgeTone}`} data-escalation-badge="true">
+          {escalationReasonLabel(card.reason)}
+        </span>
+        {expiry && (
+          <span
+            className={`steward-card-provenance steward-escalation-expiry${expiry.expired ? ' is-expired' : ''}`}
+            data-escalation-expiry="true"
+            data-escalation-expired={expiry.expired ? 'true' : 'false'}
+            title={card.expiresAt}
+          >
+            {expiry.text}
+          </span>
+        )}
+      </div>
+
+      <div className="steward-card-title">{displayTitle}</div>
+
+      <dl className="steward-escalation-facts" data-escalation-facts="true">
+        <div className="steward-escalation-fact">
+          <dt>{t('loopx.stewardCard.escalation.targetCwd')}</dt>
+          <dd className="steward-escalation-path-dd">
+            <span
+              className="steward-escalation-path-short"
+              title={card.requestedCwd}
+              data-escalation-target-short="true"
+            >
+              {shortTargetCwd}
+            </span>
+            {hasExpandablePath && (
+              <button
+                type="button"
+                className="steward-escalation-path-toggle"
+                data-escalation-path-toggle="true"
+                aria-expanded={pathOpen}
+                onClick={() => setPathOpen((prev) => !prev)}
+              >
+                {pathOpen
+                  ? t('loopx.stewardCard.escalation.hideFullPath')
+                  : t('loopx.stewardCard.escalation.showFullPath')}
+              </button>
+            )}
+          </dd>
+        </div>
+        {showSourceWorkspace && (
+          <div className="steward-escalation-fact">
+            <dt>{t('loopx.stewardCard.escalation.sourceWorkspace')}</dt>
+            <dd>
+              <span
+                className="steward-escalation-path-short is-muted"
+                title={card.goalWorkspace}
+                data-escalation-source-short="true"
+              >
+                {shortGoalWorkspace}
+              </span>
+            </dd>
+          </div>
+        )}
+        {permissionLabel && (
+          <div className="steward-escalation-fact">
+            <dt>{t('loopx.stewardCard.escalation.requestedPermission')}</dt>
+            <dd>
+              <span className="steward-escalation-perm-val" data-escalation-permission="true">
+                {permissionLabel}
+              </span>
+            </dd>
+          </div>
+        )}
+      </dl>
+
+      {pathOpen && (
+        <div className="steward-escalation-full-path" data-escalation-full-path="true">
+          <div className="steward-escalation-full-path-line">
+            <span className="steward-escalation-full-path-key">
+              {t('loopx.stewardCard.escalation.targetCwd')}
+            </span>
+            <code data-escalation-requested-cwd="true">{card.requestedCwd}</code>
+          </div>
+          {showSourceWorkspace && (
+            <div className="steward-escalation-full-path-line">
+              <span className="steward-escalation-full-path-key">
+                {t('loopx.stewardCard.escalation.sourceWorkspace')}
+              </span>
+              <code data-escalation-goal-workspace="true">{card.goalWorkspace}</code>
+            </div>
+          )}
+        </div>
+      )}
+
+      {impactText && (
+        <div className="steward-escalation-impact" role="note" data-escalation-impact="true">
+          <span className="steward-escalation-impact-icon" aria-hidden="true">!</span>
+          <span className="steward-escalation-impact-text">
+            <strong className="steward-escalation-impact-label">
+              {t('loopx.stewardCard.escalation.impactLabel')}
+            </strong>
+            {impactText}
+          </span>
+        </div>
+      )}
+
+      {card.objective && (
+        <details
+          className="steward-card-original steward-escalation-objective"
+          data-escalation-objective-disclosure="true"
+          open={objectiveOpen}
+        >
+          <summary
+            className="steward-card-original-toggle"
+            data-escalation-objective-toggle="true"
+            onClick={(ev) => {
+              ev?.preventDefault?.();
+              setObjectiveOpen((prev) => !prev);
+            }}
+          >
+            <span className="steward-escalation-caret" aria-hidden="true">
+              {objectiveOpen ? '▾' : '▸'}
+            </span>
+            <span>{t('loopx.stewardCard.escalation.viewObjective')}</span>
+          </summary>
+          {objectiveOpen && (
+            <div className="steward-escalation-objective-body" data-escalation-objective-body="true">
+              {executorLabel && (
+                <div className="steward-escalation-executor-meta">
+                  {t('loopx.stewardCard.escalation.executorMeta', executorLabel)}
+                </div>
+              )}
+              <pre className="steward-card-original-text">{card.objective}</pre>
+            </div>
+          )}
+        </details>
+      )}
+
+      {errorInfo && (
+        <div className="steward-escalation-error-row" role="alert" data-escalation-error={errorInfo.kind}>
+          <p className="steward-card-err">{errorInfo.message}</p>
+        </div>
+      )}
+
+      {outcome ? (
+        <div
+          className={`steward-escalation-receipt${outcome.decision === 'approve' ? ' is-approved' : ' is-rejected'}`}
+          role="status"
+          data-escalation-receipt={outcome.decision === 'approve' ? 'approved' : 'rejected'}
+        >
+          <span className="steward-escalation-receipt-status">
+            {outcome.decision === 'approve'
+              ? t('loopx.stewardCard.escalation.approvedReceipt')
+              : t('loopx.stewardCard.escalation.rejectedReceipt')}
+          </span>
+          {outcome.decision === 'approve' && outcome.threadId && onOpenThread && (
+            <button
+              type="button"
+              className="steward-card-btn is-primary is-ink"
+              data-escalation-open-thread={outcome.threadId}
+              onClick={() => onOpenThread(outcome.threadId!)}
+            >
+              {t('loopx.stewardCard.escalation.openDispatchedSession')}
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="steward-card-actions">
+          <button
+            type="button"
+            className="steward-card-btn is-primary is-ink"
+            data-escalation-action="approve"
+            aria-busy={busy === 'approve'}
+            disabled={actionsDisabled}
+            onClick={() => void submitDecision('approve')}
+          >
+            {busy === 'approve'
+              ? t('loopx.stewardCard.escalation.approving')
+              : t('loopx.stewardCard.escalation.approve')}
+          </button>
+          <button
+            type="button"
+            className="steward-card-btn"
+            data-escalation-action="reject"
+            aria-busy={busy === 'reject'}
+            disabled={actionsDisabled}
+            onClick={() => void submitDecision('reject')}
+          >
+            {busy === 'reject'
+              ? t('loopx.stewardCard.escalation.rejecting')
+              : t('loopx.stewardCard.escalation.reject')}
+          </button>
+          {errorInfo && (
+            <button
+              type="button"
+              className="steward-card-btn"
+              data-escalation-refresh="true"
+              disabled={busy !== null}
+              onClick={() => {
+                setErrorInfo(null);
+                onChanged();
+              }}
+            >
+              {t('loopx.stewardCard.escalation.refresh')}
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function StewardInlineCards({
   cards,
   api,
@@ -567,6 +1052,7 @@ export function StewardInlineCards({
   onChanged,
   onOpenGoal,
   onOpenThread,
+  onEscalationResolved,
 }: {
   cards: StewardInlineCard[];
   api?: Api;
@@ -576,6 +1062,7 @@ export function StewardInlineCards({
   onChanged: () => void;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
+  onEscalationResolved?: (receipt: EscalationResolvedReceipt) => void;
 }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [cardError, setCardError] = useState<Record<string, string>>({});
@@ -589,7 +1076,7 @@ export function StewardInlineCards({
   }, [cards.length]);
 
   if (!cards.length) return null;
-  if (!api && !cards.some((c) => c.kind === 'core_action_proposal')) return null;
+  if (!api && !cards.some((c) => c.kind === 'core_action_proposal' || c.kind === 'escalation_approval')) return null;
 
   const showPager = paged && cards.length > 1;
   const activePageIndex = showPager ? Math.min(pageIndex, cards.length - 1) : 0;
@@ -670,6 +1157,18 @@ export function StewardInlineCards({
               onChanged={onChanged}
               onOpenGoal={onOpenGoal}
               onDismiss={api?.stewardDismissCoreAction ? (pid) => api.stewardDismissCoreAction!(pid) : undefined}
+            />
+          );
+        }
+        if (card.kind === 'escalation_approval') {
+          return (
+            <EscalationApprovalCard
+              key={card.id}
+              card={card}
+              api={api}
+              onChanged={onChanged}
+              onOpenThread={onOpenThread}
+              onResolved={onEscalationResolved}
             />
           );
         }
