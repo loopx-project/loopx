@@ -33,6 +33,8 @@ from .context_delivery_retention_scan import (
     _expand_protected_closure,
     _expand_user_safe,
     _extract_admission_identity,
+    _extract_capture_names_and_digests,
+    _extract_dir_name_from_path_token,
     _inspect_owned_capture_dir,
     _is_bare_sha256,
     _is_reader_filename,
@@ -74,10 +76,50 @@ def effective_sweep_interval(
     return min_sweep_interval_seconds
 
 
+def protected_context_delivery_names(root: Path, *sources: object) -> frozenset[str]:
+    """Derive top-level and session-relative capture entry names under ``root`` from verified inputs."""
+    abs_root, resolved_root = _resolved_variants(root)
+    names: set[str] = set()
+    for source in sources:
+        if source is None:
+            continue
+        if isinstance(source, (Path, str)):
+            text = str(source).strip()
+            if not text:
+                continue
+            found = _extract_dir_name_from_path_token(text, abs_root=abs_root, resolved_root=resolved_root)
+            if found is not None:
+                names.add(found)
+                continue
+            expanded = _expand_user_safe(text)
+            if expanded is None:
+                continue
+            variants = [expanded]
+            try:
+                variants.append(expanded.resolve(strict=False))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            for target in variants:
+                for base_root in (resolved_root, abs_root):
+                    try:
+                        rel = target.relative_to(base_root)
+                    except ValueError:
+                        continue
+                    if rel.parts:
+                        names.add(rel.parts[0])
+                        if len(rel.parts) >= 2 and _is_bare_sha256(rel.parts[0]):
+                            names.add(f"{rel.parts[0]}/{rel.parts[1]}")
+        elif isinstance(source, Mapping):
+            extracted, _ = _extract_capture_names_and_digests(source, abs_root=abs_root, resolved_root=resolved_root)
+            names.update(extracted)
+    return frozenset(names)
+
+
 def maybe_prune_for_capture_location(
     location: Path,
     *,
     runtime_root: Path | None = None,
+    protected_names: frozenset[str] = frozenset(),
 ) -> None:
     """Best-effort pre-allocation sweep resolving session hash subdirs back to ``context-delivery``."""
     from .context_delivery_retention import maybe_prune_context_delivery_root
@@ -94,7 +136,9 @@ def maybe_prune_for_capture_location(
         inferred_runtime = runtime_root
         if inferred_runtime is None and prune_root.name == "context-delivery":
             inferred_runtime = prune_root.parent
-        maybe_prune_context_delivery_root(prune_root, runtime_root=inferred_runtime)
+        maybe_prune_context_delivery_root(
+            prune_root, runtime_root=inferred_runtime, protected_names=protected_names
+        )
     except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning never blocks IO.
         pass
 
@@ -688,7 +732,9 @@ def prune_session_and_auxiliary_captures(
             surviving_roots.extend(r[3] for rows in by_prefix.values() for r in rows)
             continue
         s_names, s_digs = continuity_state.per_session_refs.get(sdir, (frozenset(), frozenset()))
-        sess_prot = set(s_names)
+        sess_prot = set(s_names) | {
+            k[len(sess_prefix) :] for k in caller_protected_names if k.startswith(sess_prefix)
+        }
         sess_digests = global_active_digests | {d.lower() for d in s_digs}
         aged_sess: list[tuple[float, int, str, Path, str]] = []
         for pfx in SESSION_EPHEMERAL_PREFIXES:

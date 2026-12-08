@@ -44,23 +44,34 @@ def _private_transport_root(runtime_root: Path) -> str:
     return str(root)
 
 
+def prune_context_delivery_before_allocate(
+    root: Path, runtime_root: Path, value: object = None
+) -> None:
+    """Run bounded opportunistic retention pruning before allocating a new capture directory."""
+    from .context_delivery_retention import (
+        maybe_prune_context_delivery_root,
+        protected_context_delivery_names,
+    )
+
+    maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        protected_names=protected_context_delivery_names(root, value),
+    )
+
+
 def capture_context_recovery(
     value: dict[str, Any], *, runtime_root: Path, index_and_select: bool = True
 ) -> dict[str, Any]:
-    """Publish write-time recovery facts after opportunistic private transport pruning."""
-    try:
-        from ..control_plane.runtime.private_permissions import require_private_path
-        from .context_delivery_session_retention import maybe_prune_for_capture_location
-
-        resolved_runtime = runtime_root.expanduser().resolve()
-        root = resolved_runtime / "context-delivery"
-        require_private_path(root, directory=True)
-        maybe_prune_for_capture_location(root, runtime_root=resolved_runtime)
-    except (OSError, ValueError):
-        pass
+    """Publish exact write-time facts through the existing generic file reader."""
     return _capture_context_recovery(
-        value, runtime_root=runtime_root, index_and_select=index_and_select
+        value,
+        runtime_root=runtime_root,
+        index_and_select=index_and_select,
+        before_allocate=prune_context_delivery_before_allocate,
     )
+
+
 def apply_context_machine_options(
     args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None,
     heartbeat: bool = False,

@@ -51,6 +51,7 @@ from .context_delivery_session_retention import (
     effective_sweep_interval,
     filter_top_targets_against_auxiliary_trees,
     load_protected_witness_cache,
+    protected_context_delivery_names as protected_context_delivery_names,
     run_auxiliary_prune_after_top_sweep,
     save_protected_witness_cache,
 )
@@ -178,17 +179,17 @@ def _check_sweep_marker(
     current_now: float,
     min_sweep_interval_seconds: float,
     uid: int | None,
-) -> str | None:
+) -> tuple[str | None, bool]:
     try:
         marker_stat = os.lstat(marker_path)
     except FileNotFoundError:
-        return None
+        return None, False
     except OSError:
-        return "marker_unreadable"
+        return "marker_unreadable", True
     if stat.S_ISLNK(marker_stat.st_mode) or not stat.S_ISREG(marker_stat.st_mode):
-        return "unsafe_marker"
+        return "unsafe_marker", True
     if uid is not None and marker_stat.st_uid != uid:
-        return "unowned_marker"
+        return "unowned_marker", True
     if min_sweep_interval_seconds > 0.0:
         elapsed = current_now - marker_stat.st_mtime
         interval = effective_sweep_interval(
@@ -196,8 +197,8 @@ def _check_sweep_marker(
             elapsed=elapsed, min_sweep_interval_seconds=min_sweep_interval_seconds, uid=uid,
         )
         if 0.0 <= elapsed < interval:
-            return "throttled"
-    return None
+            return "throttled", True
+    return None, True
 
 
 _ACTIVE_SWEEP_GUARD = threading.Lock()
@@ -702,28 +703,14 @@ def _verify_targets_via_ref_scan(
 
 
 def _select_prune_targets(
-    shallow_by_prefix: dict[str, list[_ShallowDirectory]],
-    *,
-    non_ephemeral_dirs: list[Path],
-    caller_protected_names: frozenset[str],
-    runtime_root: Path | None,
-    root: Path,
-    uid: int | None,
-    current_now: float,
-    min_age_seconds: float,
-    keep_recent_per_prefix: int,
-    max_delete_per_sweep: int,
-    max_inspect_per_sweep: int,
-    max_inspect_bytes_per_sweep: int,
-    max_ref_scan_bytes_per_sweep: int,
-    read_json: _JsonObjectReader | None = None,
+    shallow_by_prefix: dict[str, list[_ShallowDirectory]], *, non_ephemeral_dirs: list[Path],
+    caller_protected_names: frozenset[str], runtime_root: Path | None, root: Path, uid: int | None,
+    current_now: float, min_age_seconds: float, keep_recent_per_prefix: int,
+    max_delete_per_sweep: int, max_inspect_per_sweep: int, max_inspect_bytes_per_sweep: int,
+    max_ref_scan_bytes_per_sweep: int, read_json: _JsonObjectReader | None = None,
 ) -> tuple[list[_CandidateDirectory], int, int, _PrecollectedContinuity | None]:
     active_reader = read_json or _read_regular_json_object
-    if (
-        max_delete_per_sweep <= 0
-        or max_inspect_per_sweep <= 0
-        or max_inspect_bytes_per_sweep <= 0
-    ):
+    if max_delete_per_sweep <= 0 or max_inspect_per_sweep <= 0 or max_inspect_bytes_per_sweep <= 0:
         return [], 0, 0, None
     initial_aged, _ = _partition_shallow_candidates(
         shallow_by_prefix, protected_names=caller_protected_names,
@@ -753,9 +740,7 @@ def _select_prune_targets(
     if not aged_shallow:
         return [], 0, ref_scan_remaining, continuity_state
 
-    checkpoint, checkpoint_fail_closed = _load_refscan_checkpoint(
-        root, uid=uid, read_json=active_reader
-    )
+    checkpoint, checkpoint_fail_closed = _load_refscan_checkpoint(root, uid=uid, read_json=active_reader)
     if checkpoint_fail_closed:
         return [], 0, 0, None
 
@@ -767,11 +752,9 @@ def _select_prune_targets(
             checkpoint, aged_shallow, kept_shallow, protected=protected,
             active_digests=active_digests, runtime_root=runtime_root, root=root,
             abs_root=abs_root, resolved_root=resolved_root, uid=uid,
-            max_delete_per_sweep=max_delete_per_sweep,
-            max_inspect_per_sweep=max_inspect_per_sweep,
+            max_delete_per_sweep=max_delete_per_sweep, max_inspect_per_sweep=max_inspect_per_sweep,
             max_inspect_bytes_per_sweep=max_inspect_bytes_per_sweep,
-            ref_scan_remaining=ref_scan_remaining,
-            inspected_by_name=inspected_by_name,
+            ref_scan_remaining=ref_scan_remaining, inspected_by_name=inspected_by_name,
             settlement_cache=settlement_cache, read_json=active_reader,
         )
         if resumed is None:
@@ -782,10 +765,7 @@ def _select_prune_targets(
     if resumed is None:
         aged_name_set = {item.name for item in aged_shallow}
         protected_cache = {
-            k: v
-            for k, v in load_protected_witness_cache(
-                root, uid=uid, read_json=active_reader
-            ).items()
+            k: v for k, v in load_protected_witness_cache(root, uid=uid, read_json=active_reader).items()
             if k in aged_name_set or "/" in k
         }
         preliminary_reclaimable, uninspected_aged, invalid_aged = _select_fresh_cohort(
@@ -794,10 +774,8 @@ def _select_prune_targets(
             uid=uid, max_delete_per_sweep=max_delete_per_sweep,
             max_inspect_per_sweep=max_inspect_per_sweep,
             max_inspect_bytes_per_sweep=max_inspect_bytes_per_sweep,
-            inspected_by_name=inspected_by_name,
-            settlement_cache=settlement_cache,
-            protected_cache=protected_cache,
-            read_json=active_reader,
+            inspected_by_name=inspected_by_name, settlement_cache=settlement_cache,
+            protected_cache=protected_cache, read_json=active_reader,
         )
         save_protected_witness_cache(root, uid=uid, entries=protected_cache)
         if not preliminary_reclaimable:
@@ -812,16 +790,11 @@ def _select_prune_targets(
         prior_round_witnesses: dict[str, tuple[int, int, int, int]] = {}
         referrer_witnesses: dict[str, tuple[int, int, int, int]] = {}
     else:
-        preliminary_reclaimable = resumed.preliminary_reclaimable
-        unscanned_dirs = resumed.unscanned_dirs
-        ref_scan_remaining = resumed.ref_scan_remaining
-        seen_frontiers = resumed.seen_frontiers
-        frontier = resumed.frontier
-        next_frontier = resumed.next_frontier
-        completed_witnesses = resumed.completed_witnesses
-        prior_round_witnesses = resumed.prior_round_witnesses
-        referrer_witnesses = resumed.referrer_witnesses
-        invalid_aged = resumed.invalid_aged
+        preliminary_reclaimable, unscanned_dirs = resumed.preliminary_reclaimable, resumed.unscanned_dirs
+        ref_scan_remaining, seen_frontiers = resumed.ref_scan_remaining, resumed.seen_frontiers
+        frontier, next_frontier = resumed.frontier, resumed.next_frontier
+        completed_witnesses, prior_round_witnesses = resumed.completed_witnesses, resumed.prior_round_witnesses
+        referrer_witnesses, invalid_aged = resumed.referrer_witnesses, resumed.invalid_aged
 
     verified = _verify_targets_via_ref_scan(
         preliminary_reclaimable, inspected_by_name=inspected_by_name,
@@ -875,12 +848,25 @@ def _run_prune_sweep(
         return _skipped_result("unowned_root")
 
     marker_path = root / RETENTION_SWEEP_MARKER_NAME
-    skip_reason = _check_sweep_marker(
+    skip_reason, marker_exists = _check_sweep_marker(
         marker_path, current_now=current_now,
         min_sweep_interval_seconds=effective_interval, uid=uid,
     )
     if skip_reason is not None:
         return _skipped_result(skip_reason)
+    if not marker_exists and not os.path.lexists(root / RETENTION_REFSCAN_CHECKPOINT_NAME):
+        pre_collected = _collect_root_entries(root, uid=uid)
+        if pre_collected is None:
+            return _skipped_result("scan_failed", failed=1)
+        pre_shallow, pre_non_ephem, pre_scanned = pre_collected
+        pre_aged, _ = _partition_shallow_candidates(
+            pre_shallow, protected_names=protected_names, current_now=current_now,
+            min_age_seconds=effective_min_age, keep_recent_per_prefix=effective_keep_recent,
+        )
+        if not pre_aged and not pre_non_ephem and pre_scanned <= max(1, effective_keep_recent):
+            return ContextDeliveryPruneResult(
+                swept=True, skipped_reason=None, scanned=pre_scanned, deleted=0, failed=0
+            )
 
     with _acquire_sweep_lock(
         root, marker_path, current_now=current_now,

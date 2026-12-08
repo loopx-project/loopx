@@ -3264,3 +3264,170 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
         registry, runtime, "quota", "context-read", "--reference-file", orig_ref, cwd=project
     )
     assert rc_read_orig == 0 and read_orig["ok"] is True, read_orig
+
+
+def test_capture_context_recovery_triggers_opportunistic_recovery_pruning(
+    tmp_path: Path,
+) -> None:
+    from loopx.cli_commands.context_machine import capture_context_recovery
+
+    runtime_root = tmp_path / "runtime"
+    root = runtime_root / "context-delivery"
+    root.mkdir(parents=True, mode=0o700)
+    old_base = time.time() - 200_000.0
+    for index in range(70):
+        _make_dir(root, f"recovery-aged-{index:03d}", mtime=old_base + index)
+
+    published = capture_context_recovery({"ok": True, "items": []}, runtime_root=runtime_root)
+    assert Path(str(published["path"])).is_file()
+    # 70 aged recovery-* -> newest 64 kept, 6 oldest pruned pre-allocation while new recovery-* stays intact.
+    for index in range(6):
+        assert not (root / f"recovery-aged-{index:03d}").exists()
+    for index in range(6, 70):
+        assert (root / f"recovery-aged-{index:03d}").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="native Codex context continuity requires POSIX")
+def test_native_context_project_preserves_settled_expired_source_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.control_plane.test_quota_settlement_cli import (
+        AGENT_ID,
+        GOAL_ID,
+        TODO_ID,
+        _run_cli,
+        _write_fixture,
+    )
+
+    cast("Callable[[Path, pytest.MonkeyPatch], None]", isolate_sqlite_runtime)(
+        tmp_path, monkeypatch
+    )
+    project, runtime, registry = _write_fixture(tmp_path, provider="file")
+    managed_root = runtime.expanduser().resolve() / "context-delivery"
+    managed_root.mkdir(parents=True, mode=0o700)
+
+    def create_and_settle(turn_id: str) -> tuple[Path, Path, str]:
+        rc_guard, guard = _run_cli(
+            registry,
+            runtime,
+            "quota",
+            "should-run",
+            "--codex-app",
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            "--todo-id",
+            TODO_ID,
+            "--turn-instance-id",
+            turn_id,
+            "--decision-output-root",
+            str(managed_root),
+            cwd=project,
+        )
+        assert rc_guard == 0 and guard["ok"] is True, guard
+        cap_dir = _extract_capture_dir_from_command(guard["detail_ref"]["full_decision"])
+        cap_file = cap_dir / "decision.json"
+        cap_sha = sha256(cap_file.read_bytes()).hexdigest()
+        rc_settle, settled = _run_cli(
+            registry,
+            runtime,
+            "refresh-state",
+            "--goal-id",
+            GOAL_ID,
+            "--classification",
+            "validated_progress",
+            "--delivery-batch-scale",
+            "implementation",
+            "--delivery-outcome",
+            "outcome_progress",
+            "--agent-id",
+            AGENT_ID,
+            "--todo-id",
+            TODO_ID,
+            "--turn-instance-id",
+            turn_id,
+            "--no-global-sync",
+            "--suppress-external-sinks",
+            "--settle-turn",
+            "--settlement-receipt",
+            cwd=project,
+        )
+        assert rc_settle == 0 and settled["settlement_progress"]["state"] == "settled", settled
+        return cap_dir, cap_file, cap_sha
+
+    src_dir, src_file, src_sha = create_and_settle("turn-native-project-src")
+    other_dir, _, _ = create_and_settle("turn-native-project-other")
+
+    now = time.time()
+    os.utime(other_dir, (now - 210_000.0, now - 210_000.0))
+    os.utime(src_dir, (now - 205_000.0, now - 205_000.0))
+    for idx in range(66):
+        _make_dir(managed_root, f"decision-recent-{idx:03d}", mtime=now - 30.0 + idx * 0.1)
+    marker = managed_root / RETENTION_SWEEP_MARKER_NAME
+    if marker.exists():
+        marker.unlink()
+
+    rc_pre, read_pre = _run_cli(
+        registry,
+        runtime,
+        "quota",
+        "context-read",
+        "--capture-file",
+        str(src_file),
+        "--capture-sha256",
+        src_sha,
+        "--select",
+        "/heartbeat_receipt/settlement_identity",
+        cwd=project,
+    )
+    assert rc_pre == 0 and read_pre["ok"] is True, read_pre
+
+    session_dir = tmp_path / "native-session"
+    session_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("CODEX_THREAD_ID", "native-project-thread")
+    rc_proj, projected = _run_cli(
+        registry,
+        runtime,
+        "quota",
+        "context-project",
+        "--capture-file",
+        str(src_file),
+        "--capture-sha256",
+        src_sha,
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        "turn-native-project-src",
+        "--codex-app",
+        "--context-delivery",
+        "on",
+        "--codex-context-dir",
+        str(session_dir),
+        "--decision-output-root",
+        str(managed_root),
+        cwd=project,
+    )
+    assert rc_proj == 0 and projected["ok"] is True, projected
+    assert not other_dir.exists()
+    assert src_dir.is_dir()
+
+    rc_post, read_post = _run_cli(
+        registry,
+        runtime,
+        "quota",
+        "context-read",
+        "--capture-file",
+        str(src_file),
+        "--capture-sha256",
+        src_sha,
+        "--select",
+        "/heartbeat_receipt/settlement_identity",
+        cwd=project,
+    )
+    assert rc_post == 0 and read_post["ok"] is True, read_post
+    assert read_post["content"] == read_pre["content"]
