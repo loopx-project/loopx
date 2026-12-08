@@ -282,6 +282,8 @@ export interface StewardDispatchDeps {
   manager: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
   loopx?: LoopxService;
+  /** Opt-in flag for automatic child-task -> Main Conversation wake turns (defaults to `false`). */
+  wakeEnabled?: boolean;
   /** Debounce/batching window (ms) for waking Main Conversations on child task results; 0 for deterministic tests. */
   wakeDebounceMs?: number;
   /** Optional clock override for MainConversationWakeRelay freshness guards. */
@@ -345,7 +347,7 @@ function canonicalPath(input: string): string {
   }
 }
 
-function normalizeOwnerStep(value: unknown): StewardOwnerStep | null {
+export function normalizeOwnerStep(value: unknown): StewardOwnerStep | null {
   if (value === undefined || value === null || value === '') return null;
   if (value === 'money' || value === 'outward' || value === 'irreversible') return value;
   throw new HttpError(400, `invalid_owner_step:${String(value)}`);
@@ -363,7 +365,7 @@ function normalizeWorkspacePolicy(value: unknown, readonly: boolean): StewardWor
   throw new HttpError(400, `invalid_workspace_policy:${String(value)}`);
 }
 
-function normalizeTaskPermissionMode(value: unknown, readonly: boolean): StewardTaskPermissionMode | null {
+export function normalizeTaskPermissionMode(value: unknown, readonly: boolean): StewardTaskPermissionMode | null {
   if (value === undefined || value === null || value === '') return null;
   if (value !== 'read_only' && value !== 'ask' && value !== 'auto_edit' && value !== 'full_access') {
     throw new HttpError(400, `invalid_permission_mode:${String(value)}`);
@@ -390,7 +392,7 @@ function clipResultSummary(text: string | null | undefined, max = 400): string |
   return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
 }
 
-function normalizeDoneWhen(value: unknown, readonly: boolean): string[] {
+export function normalizeDoneWhen(value: unknown, readonly: boolean): string[] {
   if (value === undefined || value === null) {
     if (!readonly) throw new HttpError(400, 'done_when_required_for_writable_task');
     return [];
@@ -559,6 +561,7 @@ export class StewardDispatchService {
       getTask: (taskId) => this.getTask(taskId),
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
       markDelivered: (taskId, fingerprint, wokenAt) => this.markMainWakeDelivered(taskId, fingerprint, wokenAt),
+      enabled: deps.wakeEnabled,
       debounceMs: deps.wakeDebounceMs,
       now: deps.wakeNow,
       startedAtMs: deps.wakeStartedAtMs,

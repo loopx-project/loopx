@@ -1081,3 +1081,245 @@ test('steward @ mention peeks original session without submitting draft', { time
     await context.close();
   }
 });
+
+test(
+  'escalation approval (Slice 4B): renders cross-dir & privilege cards without overflow or <12px text on 390/1280 light/dark, expands objective & full path, approves with dispatched session readback, and surfaces 409 expired recovery',
+  { timeout: 180_000 },
+  async () => {
+    const escalationAudit = [];
+    for (const width of [390, 1280]) {
+      for (const theme of ['light', 'dark']) {
+        const isPhone = width === 390;
+        const context = await browser.newContext({
+          viewport: { width, height: isPhone ? 844 : 800 },
+          hasTouch: isPhone,
+          isMobile: isPhone,
+          reducedMotion: 'reduce',
+          colorScheme: theme,
+        });
+        try {
+          const page = await context.newPage();
+          const errors = [];
+          page.on('pageerror', (e) => errors.push(e.message));
+          const { data, requests } = await arrange(page, { historyRounds: 2 });
+
+          const activeEscalationCard = {
+            kind: 'escalation_approval',
+            id: 'esc:esc-demo-approve',
+            proposalId: 'esc-demo-approve',
+            goalId: 'goal-demo',
+            parentThreadId: thread.id,
+            reason: 'cwd_outside_goal_workspace',
+            title: '跨目录重启演示服务并校验健康接口',
+            goalWorkspace: '/workspaces/goal-alpha',
+            requestedCwd: '/workspaces/demo-deploy/service',
+            requestedPermissionMode: 'full_access',
+            impactSummary: '将重启 :18980 并暂断活跃会话',
+            objective:
+              '1. 切换到 /workspaces/demo-deploy/service 目录\n2. 重启本地演示服务并验证 /health 返回 200 OK',
+            agent: 'codex',
+            model: 'gpt-5',
+            expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            createdAt: new Date().toISOString(),
+          };
+
+          const expiredEscalationCard = {
+            kind: 'escalation_approval',
+            id: 'esc:esc-demo-expired',
+            proposalId: 'esc-demo-expired',
+            goalId: 'goal-demo',
+            parentThreadId: thread.id,
+            reason: 'permission_escalation',
+            title: '临时提权执行回滚核查脚本',
+            goalWorkspace: '/workspaces/demo-deploy',
+            requestedCwd: '/workspaces/demo-deploy',
+            requestedPermissionMode: 'full_access',
+            impactSummary: '临时放开写权限用于校验与回滚',
+            objective: '在 /workspaces/demo-deploy 运行 rollback-verify.sh 并输出校验摘要',
+            agent: 'codex',
+            model: null,
+            expiresAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+            createdAt: new Date(Date.now() - 35 * 60_000).toISOString(),
+          };
+
+          // Replace surface inlineCards with the two synthetic escalation cards (clean focus for Slice 4B).
+          data.surface.inlineCards = [activeEscalationCard, expiredEscalationCard];
+          data.surface.counts.needsYou = 2;
+          data.surface.counts.coreActions = 0;
+
+          await page.route('**/api/steward/escalations/*/decide', (route) => {
+            const pathname = new URL(route.request().url()).pathname;
+            const proposalId = decodeURIComponent(pathname.split('/').at(-2) || '');
+            const body = JSON.parse(route.request().postData() || '{}');
+            requests.push({ path: pathname, method: route.request().method(), body });
+            if (proposalId === 'esc-demo-expired') {
+              return json(route, { error: 'escalation_expired' }, 409);
+            }
+            const card = data.surface.inlineCards.find(
+              (c) => c.kind === 'escalation_approval' && c.proposalId === proposalId,
+            );
+            data.surface.inlineCards = data.surface.inlineCards.filter(
+              (c) => !(c.kind === 'escalation_approval' && c.proposalId === proposalId),
+            );
+            data.surface.counts.needsYou = data.surface.inlineCards.length;
+            const approved = body.decision === 'approve';
+            return json(route, {
+              ok: true,
+              proposal: {
+                ...(card ?? activeEscalationCard),
+                id: proposalId,
+                status: approved ? 'consumed' : 'rejected',
+              },
+              ...(approved
+                ? { task: { id: 'task-esc-dispatched', threadId: thread.id }, threadId: thread.id }
+                : {}),
+            });
+          });
+
+          // Reload steward view so it picks up the escalation surface immediately.
+          await page.reload();
+          await page.locator('.steward-messages [data-card-kind="escalation_approval"]').waitFor();
+          await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
+          const prefix = `${width}-${theme}`;
+
+          const chatCard = page.locator('.steward-messages [data-card-kind="escalation_approval"]').first();
+          const chatText = await chatCard.innerText();
+          assert.match(chatText, /单次跨目录授权/);
+          assert.match(chatText, /30 分钟内有效/);
+          assert.match(chatText, /demo-deploy\/service/);
+          assert.match(chatText, /完全访问权限/);
+          assert.doesNotMatch(chatText, /\bfull_access\b/, 'never leak raw permission enum');
+          assert.match(chatText, /将重启 :18980 并暂断活跃会话/);
+          assert.equal(await chatCard.locator('[data-escalation-full-path="true"]').count(), 0);
+          assert.equal(await chatCard.locator('[data-escalation-objective-body="true"]').count(), 0);
+
+          const chatDefaultOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          const chatDefaultSub12 = await findSub12pxText(page);
+          assert.ok(chatDefaultOverflow <= 1, `no horizontal overflow on chat card (${chatDefaultOverflow}px)`);
+          assert.deepEqual(chatDefaultSub12, [], `no <12px text on chat escalation card: ${JSON.stringify(chatDefaultSub12)}`);
+
+          // Expand full path & full task objective <details>.
+          await chatCard.locator('[data-escalation-path-toggle="true"]').click();
+          await chatCard.locator('[data-escalation-full-path="true"]').waitFor();
+          assert.match(
+            await chatCard.locator('[data-escalation-full-path="true"]').innerText(),
+            /\/workspaces\/demo-deploy\/service/,
+          );
+          await chatCard.locator('[data-escalation-objective-toggle="true"]').click();
+          await chatCard.locator('[data-escalation-objective-body="true"]').waitFor();
+          assert.match(
+            await chatCard.locator('[data-escalation-objective-body="true"]').innerText(),
+            /验证 \/health 返回 200 OK/,
+          );
+          await snap(page, `${prefix}-escalation-chat-expanded`);
+          const chatExpandedOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          const chatExpandedSub12 = await findSub12pxText(page);
+          assert.ok(chatExpandedOverflow <= 1, `no horizontal overflow with path & objective expanded (${chatExpandedOverflow}px)`);
+          assert.deepEqual(chatExpandedSub12, [], `no <12px text with path & objective expanded: ${JSON.stringify(chatExpandedSub12)}`);
+
+          // Open StewardBoard needs_you lane and verify both escalation cards + count === 2.
+          const needsPill = page.locator('[data-steward-quiet-pill="needs_you"]');
+          assert.equal(await needsPill.getAttribute('data-steward-quiet-count'), '2');
+          if (isPhone) await needsPill.tap();
+          else await needsPill.click();
+          const board = page.locator('[data-testid="steward-board"]');
+          await board.waitFor();
+          await board.locator('[data-card-kind="escalation_approval"]').nth(1).waitFor();
+          assert.equal(
+            (await board.locator('[data-lane-header-count="needs_you"]').innerText()).trim(),
+            '2',
+          );
+          await snap(page, `${prefix}-escalation-board-needs-you`);
+
+          const boardOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          const boardSub12 = await findSub12pxText(page);
+          assert.ok(boardOverflow <= 1, `no horizontal overflow on StewardBoard (${boardOverflow}px)`);
+          assert.deepEqual(boardSub12, [], `no <12px text on StewardBoard: ${JSON.stringify(boardSub12)}`);
+
+          // 1) Trigger 409 escalation_expired on the second card -> verify clear error + disabled actions + refresh button.
+          const expiredCardEl = board.locator('[data-card-kind="escalation_approval"][data-proposal-id="esc-demo-expired"]');
+          await expiredCardEl.locator('[data-escalation-action="approve"]').click();
+          const expiredErr = expiredCardEl.locator('[data-escalation-error="expired"]');
+          await expiredErr.waitFor();
+          assert.match(await expiredErr.innerText(), /已过期/);
+          assert.equal(await expiredCardEl.locator('[data-escalation-action="approve"]').isDisabled(), true);
+          assert.equal(await expiredCardEl.locator('[data-escalation-refresh="true"]').count(), 1);
+          await expiredCardEl.scrollIntoViewIfNeeded();
+          await snap(page, `${prefix}-escalation-board-409-expired`);
+
+          // 2) Approve the active escalation card -> verify POST request, retained readback bar, and session jump button!
+          const approveCardEl = board.locator('[data-card-kind="escalation_approval"][data-proposal-id="esc-demo-approve"]');
+          await approveCardEl.locator('[data-escalation-action="approve"]').click();
+          const receiptEl = board.locator('[data-testid="escalation-approved-receipt"]');
+          await receiptEl.waitFor();
+          assert.match(await receiptEl.innerText(), /已批准本次并派发执行/);
+          const openSessionBtn = receiptEl.locator(`[data-escalation-open-thread="${thread.id}"]`);
+          assert.equal(await openSessionBtn.count(), 1);
+          assert.match(await openSessionBtn.innerText(), /查看派发会话/);
+          assert.ok(
+            requests.some(
+              (r) =>
+                r.path === '/api/steward/escalations/esc-demo-approve/decide' &&
+                r.method === 'POST' &&
+                r.body.decision === 'approve',
+            ),
+          );
+          await snap(page, `${prefix}-escalation-board-approved-readback`);
+
+          const approvedSub12 = await findSub12pxText(page);
+          assert.deepEqual(approvedSub12, [], `no <12px text in approved receipt: ${JSON.stringify(approvedSub12)}`);
+
+          // Click "查看派发会话" -> peeks the dispatched session.
+          await openSessionBtn.click();
+          await page.locator('.thread-peek, [data-testid="thread-peek"], .dock-panel').first().waitFor({ timeout: 5000 }).catch(() => undefined);
+
+          // 3) Goal Main Conversation entry (MainConversationDock) -> restore active card and verify in-place approval!
+          data.surface.inlineCards = [activeEscalationCard];
+          data.surface.counts.needsYou = 1;
+          await page.goto(daemon.base + `/#/thread/${thread.id}`);
+          await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
+          const dockCard = page.locator('.main-dock [data-card-kind="escalation_approval"]');
+          await dockCard.waitFor();
+          const dockOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          const dockSub12 = await findSub12pxText(page, '.main-dock [data-card-kind="escalation_approval"]');
+          assert.ok(dockOverflow <= 1, `no horizontal overflow in Goal MainConversationDock (${dockOverflow}px)`);
+          assert.deepEqual(dockSub12, [], `no <12px text in Goal MainConversationDock escalation card: ${JSON.stringify(dockSub12)}`);
+          await snap(page, `${prefix}-escalation-goal-main-dock`);
+
+          await dockCard.locator('[data-escalation-action="approve"]').click();
+          const dockReceipt = page.locator('.main-dock [data-testid="escalation-approved-receipt"]');
+          await dockReceipt.waitFor();
+          assert.match(await dockReceipt.innerText(), /已批准本次并派发执行/);
+          assert.equal(await dockReceipt.locator(`[data-escalation-open-thread="${thread.id}"]`).count(), 1);
+          const dockReceiptSub12 = await findSub12pxText(page, '.main-dock [data-testid="escalation-approved-receipt"]');
+          assert.deepEqual(dockReceiptSub12, [], `no <12px text in Goal MainConversationDock receipt: ${JSON.stringify(dockReceiptSub12)}`);
+
+          assert.deepEqual(errors, [], `zero pageerror on ${prefix}`);
+          escalationAudit.push({
+            viewport: prefix,
+            chatDefaultOverflow,
+            chatExpandedOverflow,
+            boardOverflow,
+            dockOverflow,
+          });
+        } finally {
+          await context.close();
+        }
+      }
+    }
+    if (shots) {
+      writeFileSync(
+        join(shots, 'escalation-observations.json'),
+        JSON.stringify(
+          {
+            slice: '4B',
+            boundary: 'Built React + disposable daemon + Chromium; synthetic escalation_approval projection; public-safe paths (/workspaces/...).',
+            viewports: escalationAudit,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+  },
+);
