@@ -699,9 +699,8 @@ def prepare_codex_controller_input(
         _result_schema(request, checked=checked),
         "\n".join((
             *_CODEX_MATERIAL_RESULT_INSTRUCTIONS,
-            "Reuse the current checkpoint when the observed work leaves it valid. "
-            "If writing agent_vision_json, include outcome, prior_assumption, and observed_reality "
-            "in path_delta, with a non-empty retained, changed, or stopped list.",
+            "Reuse the current checkpoint when the observed work leaves it valid.",
+            HOST_RESULT_VISION_DELTA_GUIDANCE,
         )),
     )
 

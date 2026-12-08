@@ -17,7 +17,6 @@ from loopx.configure_goal import configure_goal
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
-from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
@@ -111,6 +110,23 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     thin_task_bytes = len(json.dumps(model1["task_context"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     assert thin_task_bytes <= 8192, f"expected thin task_context <=8192 bytes, got {thin_task_bytes}"
     assert len(prompt1) < len(inline_prompt) / 10
+
+    # Check the hints at all three delivery sites against the live TS authoring contract.
+    from loopx.control_plane.host_adapter_settlement import project_host_interaction
+    from loopx.control_plane.turn_driver.codex_cli import prepare_codex_cli_input, prepare_codex_controller_input
+    from loopx.control_plane.work_items.progress_result import ProgressResultClass
+
+    guard = json.loads(project_host_interaction(json.dumps({"ok": True, "interaction_contract": {}})))
+    vision = guard["interaction_contract"]["mcp_channel"]["vision_authoring"]
+    worker_prompt, _ = prepare_codex_cli_input(req1)
+    _, _, assessment = prepare_codex_controller_input(req1)
+    for delivered in (prompt1, worker_prompt, assessment):
+        assert f"total <={vision['total_text_limit']}" in delivered
+        patch = vision["fields"]["vision_patch"]
+        assert f"last_patch_summary/replan_trigger_summary/dreaming_policy <={patch['last_patch_summary']}" in delivered
+        retained = vision["path_delta"]["list_limits"]["retained"]
+        assert f"retained/changed/stopped <={retained['max_items']} items of <={retained['max_item_chars']} units" in delivered
+        assert " | ".join(choice.value for choice in ProgressResultClass) in delivered
 
     assert_host_task_context(model1, captured_plan1["work_contract"])
     assert_host_capture_readback(model1["detail_ref"], captured_plan1["detail_ref"])
@@ -252,7 +268,7 @@ def test_single_goal_managed_employee_prompt_strips_portfolio_evidence():
     assert "manager_turn_context_v1" in steward_prompt
 
 
-from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
+from tests.test_native_steward_private import finish, steward as steward  # noqa: E402, F401
 
 
 @pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])
