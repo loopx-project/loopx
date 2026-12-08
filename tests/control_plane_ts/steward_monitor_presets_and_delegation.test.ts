@@ -97,8 +97,8 @@ test("normalizeStewardSignalMonitorScope validates and defaults delegation_filte
     include_inbox: false,
     delegation_filter: {
       lookback_hours: 72,
-      min_ack_stall_hours: 2,
-      min_progress_stall_hours: 6,
+      min_ack_stall_hours: 4,
+      min_progress_stall_hours: 12,
       max_auto_nudges_per_phase: 1,
       skip_when_owner_user_gate_open: true,
     },
@@ -370,12 +370,13 @@ test("observeStewardSignalMonitor fails closed on transient delegation snapshot 
   }
 });
 
-test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos, skips silently when empty, and isolates custom monitors", () => {
+test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos, skips silently when empty, honors 30..10080 bounds, and isolates custom monitors", () => {
   const {planInput, actor} = stewardFixture();
 
-  // Case 1: enable_standard_presets=true with 2 authorized active GitHub Goals (+ 1 stopped Goal ignored).
+  // Case 1: enable_standard_presets=true with top-level cadence_minutes=30 still assigns 120 / 720 / 1440 defaults to new presets.
   const fullPlan = planStewardMonitor({
     ...planInput,
+    cadence_minutes: 30,
     enable_standard_presets: true,
     authorized_goals: [
       {goal_id: "alpha", status: "active", activation_state: "active", task_repository: "git:github.com/acme/alpha", github_authors: ["BotA"]},
@@ -392,11 +393,23 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
     "steward-stalled-pr-followthrough",
   ]);
   assert.deepEqual(presets.map((p) => p.default_enabled), [true, true, true]);
-  assert.deepEqual(presets.map((p) => p.cadence_minutes), [30, 240, 360]);
+  assert.deepEqual(presets.map((p) => p.cadence_minutes), [120, 720, 1440]);
   assert.deepEqual(presets.map((p) => p.planned_action), ["enable", "enable", "enable"]);
+  const delegPreset = presets[1];
+  assert.deepEqual(
+    (delegPreset.signal_scope as Record<string, unknown>).delegation_filter,
+    {
+      lookback_hours: 72,
+      min_ack_stall_hours: 4,
+      min_progress_stall_hours: 12,
+      max_auto_nudges_per_phase: 1,
+      skip_when_owner_user_gate_open: true,
+    },
+  );
   const prPreset = presets[2];
   assert.deepEqual(prPreset.dynamic_repositories, ["acme/alpha", "acme/beta"]);
   assert.deepEqual((prPreset.signal_scope as Record<string, unknown>).repositories, ["acme/alpha", "acme/beta"]);
+  assert.equal(((prPreset.signal_scope as Record<string, unknown>).pr_filter as Record<string, unknown>).min_stalled_hours, 12);
   assert.deepEqual(((prPreset.signal_scope as Record<string, unknown>).pr_filter as Record<string, unknown>).authors, ["bota"]);
 
   // Case 2: zero authorized GitHub repos -> steward-stalled-pr-followthrough silently skips without error.
@@ -412,12 +425,40 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
   assert.equal(noRepoPresets[2].skipped_reason, "no_authorized_github_repositories");
   assert.equal(noRepoPresets[2].signal_scope, null);
 
-  // Case 3: unchecking a single preset pauses ONLY that preset and leaves custom monitors untouched.
+  // Case 3: unchecking a single preset pauses ONLY that preset; enabling without item cadence retains existing Todo cadence; custom monitors stay untouched.
   const existingTodos = [
-    {todo_id: "todo_p", task_class: "continuous_monitor", target_key: "steward-portfolio-watch", watch_only: true, claimed_by: "steward", status: "open", cadence: "30m"},
-    {todo_id: "todo_d", task_class: "continuous_monitor", target_key: "steward-delegation-followthrough", claimed_by: "steward", status: "open", cadence: "240m"},
+    {todo_id: "todo_p", task_class: "continuous_monitor", target_key: "steward-portfolio-watch", watch_only: true, claimed_by: "steward", status: "open", cadence: "90m"},
+    {todo_id: "todo_d", task_class: "continuous_monitor", target_key: "steward-delegation-followthrough", claimed_by: "steward", status: "open", cadence: "720m"},
     {todo_id: "todo_custom", task_class: "continuous_monitor", target_key: "custom-user-signal", claimed_by: "steward", status: "open", cadence: "60m"},
   ];
+  const retainCadencePlan = planStewardMonitor({
+    ...planInput,
+    cadence_minutes: 30,
+    todos: existingTodos,
+    enable_standard_presets: true,
+    authorized_goals: [{goal_id: "alpha", status: "active", github_repository: "acme/alpha"}],
+  });
+  assert.deepEqual(
+    (retainCadencePlan.presets as Record<string, unknown>[]).map((p) => p.cadence_minutes),
+    [90, 720, 1440],
+  );
+  const resumeRetainPlan = planStewardMonitor({
+    ...planInput,
+    cadence_minutes: 30,
+    todos: existingTodos,
+    presets: [{preset_id: "steward-portfolio-watch", enabled: true}],
+  });
+  assert.equal((resumeRetainPlan.presets as Record<string, unknown>[])[0].cadence_minutes, 90);
+
+  // Legacy single-monitor call with explicit cadence_minutes=45 keeps backward compatibility.
+  const legacyPlan = planStewardMonitor({
+    ...planInput,
+    cadence_minutes: 45,
+    todos: existingTodos,
+  });
+  assert.equal(legacyPlan.cadence_minutes, 45);
+  assert.equal((legacyPlan.presets as Record<string, unknown>[])[0].cadence_minutes, 45);
+
   const pauseOnePlan = planStewardMonitor({
     ...planInput,
     todos: existingTodos,
@@ -427,6 +468,19 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
   assert.equal(pauseOnePresets[0].planned_action, "keep");
   assert.equal(pauseOnePresets[1].planned_action, "pause");
   assert.equal(pauseOnePresets[2].planned_action, "keep");
+
+  // Case 4: cadence range 30..10080 (up to 7d) accepted for both top-level and per-preset settings.
+  const slowPlan = planStewardMonitor({
+    ...planInput,
+    cadence_minutes: 10080,
+    presets: [
+      {preset_id: "steward-stalled-pr-followthrough", enabled: true, cadence_minutes: 4320},
+      {preset_id: "steward-delegation-followthrough", enabled: true, cadence_minutes: 10080},
+    ],
+    authorized_goals: [{goal_id: "alpha", status: "active", github_repository: "acme/alpha"}],
+  });
+  assert.equal((slowPlan.presets as Record<string, unknown>[])[1].cadence_minutes, 10080);
+  assert.equal((slowPlan.presets as Record<string, unknown>[])[2].cadence_minutes, 4320);
 
   // Projection reports live preset statuses without claiming custom monitors.
   const projected = projectStewardMonitorPresets({
@@ -441,7 +495,10 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
   assert.equal(projRows[2].enabled, false);
   assert.equal(projRows[2].available, true);
 
-  // Fail-closed validation on invalid preset payloads.
+  // Fail-closed validation on invalid preset payloads and out-of-range cadences (<30 or >10080).
+  assert.throws(() => planStewardMonitor({...planInput, cadence_minutes: 29}));
+  assert.throws(() => planStewardMonitor({...planInput, cadence_minutes: 10081}));
   assert.throws(() => planStewardMonitor({...planInput, presets: [{preset_id: "unknown-preset", enabled: true}]}));
-  assert.throws(() => planStewardMonitor({...planInput, presets: [{preset_id: "steward-portfolio-watch", enabled: true, cadence_minutes: 5}]}));
+  assert.throws(() => planStewardMonitor({...planInput, presets: [{preset_id: "steward-portfolio-watch", enabled: true, cadence_minutes: 29}]}));
+  assert.throws(() => planStewardMonitor({...planInput, presets: [{preset_id: "steward-stalled-pr-followthrough", enabled: true, cadence_minutes: 10081}]}));
 });

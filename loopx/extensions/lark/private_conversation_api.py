@@ -290,7 +290,7 @@ class PrivateConversationRequestMixin:
                     or not isinstance(body.get("binding_id"), str)
                     or not isinstance(body.get("operation"), str)
                     or body.get("operation") not in {"enable", "pause"}
-                    or type(body.get("cadence_minutes", 30)) is not int
+                    or type(body.get("cadence_minutes", 120)) is not int
                     or type(body.get("execute", False)) is not bool
                     or type(body.get("enable_standard_presets", False)) is not bool
                     or ("presets" in body and (
@@ -303,7 +303,7 @@ class PrivateConversationRequestMixin:
             result = StewardMonitor(self.server.runtime_controller).configure(
                 body["binding_id"],
                 operation=body["operation"],
-                cadence_minutes=body.get("cadence_minutes", 30),
+                cadence_minutes=body.get("cadence_minutes", 120),
                 presets=raw_presets,
                 enable_standard_presets=body.get("enable_standard_presets", False),
                 expected_plan_id=body.get("plan_id"),

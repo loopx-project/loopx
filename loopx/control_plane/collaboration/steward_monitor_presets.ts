@@ -6,6 +6,8 @@ type JsonObject = Record<string, unknown>;
 export const STEWARD_PORTFOLIO_WATCH_PRESET_ID = "steward-portfolio-watch";
 export const STEWARD_DELEGATION_FOLLOWTHROUGH_PRESET_ID = "steward-delegation-followthrough";
 export const STEWARD_STALLED_PR_FOLLOWTHROUGH_PRESET_ID = "steward-stalled-pr-followthrough";
+export const STEWARD_MONITOR_MIN_CADENCE_MINUTES = 30;
+export const STEWARD_MONITOR_MAX_CADENCE_MINUTES = 10080;
 
 const SIGNAL_SCOPE_SCHEMA = "steward_signal_monitor_scope_v0";
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -13,8 +15,8 @@ const MICROS_PER_HOUR = 3_600_000_000n;
 
 export const DEFAULT_DELEGATION_FILTER = {
   lookback_hours: 72,
-  min_ack_stall_hours: 2,
-  min_progress_stall_hours: 6,
+  min_ack_stall_hours: 4,
+  min_progress_stall_hours: 12,
   max_auto_nudges_per_phase: 1,
   skip_when_owner_user_gate_open: true,
 };
@@ -36,7 +38,7 @@ export const STEWARD_STANDARD_MONITOR_PRESETS: readonly StewardMonitorPresetDefi
     preset_id: STEWARD_PORTFOLIO_WATCH_PRESET_ID,
     target_key: STEWARD_PORTFOLIO_WATCH_PRESET_ID,
     default_enabled: true,
-    default_cadence_minutes: 30,
+    default_cadence_minutes: 120,
     watch_only: true,
     action_kind: "local_runtime_observe",
     required_capabilities: ["filesystem"],
@@ -47,24 +49,24 @@ export const STEWARD_STANDARD_MONITOR_PRESETS: readonly StewardMonitorPresetDefi
     preset_id: STEWARD_DELEGATION_FOLLOWTHROUGH_PRESET_ID,
     target_key: STEWARD_DELEGATION_FOLLOWTHROUGH_PRESET_ID,
     default_enabled: true,
-    default_cadence_minutes: 240,
+    default_cadence_minutes: 720,
     watch_only: true,
     action_kind: "triage",
     required_capabilities: ["filesystem"],
     todo_text:
-      "Track outgoing delegations across authorized Goals (72h lookback): summarize newly concluded returns and follow up on delegations unacknowledged >=2h or in-flight >=6h without an open Owner user_gate (max 1 automatic nudge per stall phase).",
+      "Track outgoing delegations across authorized Goals (72h lookback): summarize newly concluded returns and follow up on delegations unacknowledged >=4h or in-flight >=12h without an open Owner user_gate (max 1 automatic nudge per stall phase).",
     requires_github_repositories: false,
   },
   {
     preset_id: STEWARD_STALLED_PR_FOLLOWTHROUGH_PRESET_ID,
     target_key: STEWARD_STALLED_PR_FOLLOWTHROUGH_PRESET_ID,
     default_enabled: true,
-    default_cadence_minutes: 360,
+    default_cadence_minutes: 1440,
     watch_only: true,
     action_kind: "triage",
     required_capabilities: ["filesystem", "external_evidence_poll"],
     todo_text:
-      "Observe open pull requests across GitHub repositories derived from authorized active Goals for stalled REQUEST_CHANGES (>=2h) and follow up with concise aggregated summaries.",
+      "Observe open pull requests across GitHub repositories derived from authorized active Goals for stalled REQUEST_CHANGES (>=12h) and follow up with concise aggregated summaries.",
     requires_github_repositories: true,
   },
 ];
@@ -588,7 +590,7 @@ export function buildStandardPresetSignalScope(
     const prFilter: JsonObject = {
       exclude_drafts: true,
       effective_verdicts: ["REQUEST_CHANGES"],
-      min_stalled_hours: 2,
+      min_stalled_hours: 12,
       ...(dynamicPrConfig.authors.length > 0
         ? {author_mode: "include", authors: dynamicPrConfig.authors}
         : {}),
@@ -696,10 +698,12 @@ function parsePresetDirectives(rawPresets: unknown): Map<string, PresetDirective
       if (
         typeof obj.cadence_minutes !== "number"
         || !Number.isSafeInteger(obj.cadence_minutes)
-        || obj.cadence_minutes < 30
-        || obj.cadence_minutes > 1440
+        || obj.cadence_minutes < STEWARD_MONITOR_MIN_CADENCE_MINUTES
+        || obj.cadence_minutes > STEWARD_MONITOR_MAX_CADENCE_MINUTES
       ) {
-        throw new EffectRuntimeRequestError(`preset ${presetId} cadence_minutes must be an integer 30..1440`);
+        throw new EffectRuntimeRequestError(
+          `preset ${presetId} cadence_minutes must be an integer ${STEWARD_MONITOR_MIN_CADENCE_MINUTES}..${STEWARD_MONITOR_MAX_CADENCE_MINUTES}`,
+        );
       }
       cadenceMinutes = obj.cadence_minutes;
     }
@@ -753,26 +757,18 @@ export function planStewardMonitorPresets(params: {
 
     const directive = directives.get(preset.preset_id) ?? null;
     let desiredAction: "enable" | "pause" | "keep" | "skip" = "keep";
-    let cadenceMinutes = directive?.cadence_minutes
-      ?? (preset.preset_id === STEWARD_PORTFOLIO_WATCH_PRESET_ID && !hasExplicitPresets
-        ? params.cadence_minutes
-        : (parseCadenceMinutes(existingTodo?.cadence) ?? preset.default_cadence_minutes));
+    let cadenceMinutes = parseCadenceMinutes(existingTodo?.cadence) ?? preset.default_cadence_minutes;
 
     if (directive !== null) {
       desiredAction = directive.enabled ? "enable" : (existingTodo ? "pause" : "skip");
-      if (directive.cadence_minutes === null) {
-        cadenceMinutes = preset.preset_id === STEWARD_PORTFOLIO_WATCH_PRESET_ID && params.cadence_minutes
-          ? params.cadence_minutes
-          : (parseCadenceMinutes(existingTodo?.cadence) ?? preset.default_cadence_minutes);
+      if (directive.cadence_minutes !== null) {
+        cadenceMinutes = directive.cadence_minutes;
       }
     } else if (useStandardPack) {
       if (params.operation === "pause") {
         desiredAction = existingTodo ? "pause" : "skip";
       } else {
         desiredAction = preset.default_enabled ? "enable" : (existingTodo ? "pause" : "skip");
-        if (preset.preset_id === STEWARD_PORTFOLIO_WATCH_PRESET_ID) {
-          cadenceMinutes = params.cadence_minutes;
-        }
       }
     } else if (!hasExplicitPresets && preset.preset_id === STEWARD_PORTFOLIO_WATCH_PRESET_ID) {
       desiredAction = params.operation === "enable" ? "enable" : "pause";

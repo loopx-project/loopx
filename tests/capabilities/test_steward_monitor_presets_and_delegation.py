@@ -407,6 +407,7 @@ def test_http_steward_monitor_standard_presets_toggle_custom_isolation_and_legac
         assert code == 200 and applied["applied"] is True
         assert applied["monitor"]["target_key"] == "steward-portfolio-watch"
         assert [p["enabled"] for p in applied["presets"]] == [True, True, True]
+        assert [p["cadence_minutes"] for p in applied["presets"]] == [120, 720, 1440]
 
         # Verify persisted signal scopes for delegation & dynamic stalled-PR presets.
         deleg_scope = read_steward_monitor_scope(
@@ -417,6 +418,8 @@ def test_http_steward_monitor_standard_presets_toggle_custom_isolation_and_legac
         assert deleg_scope is not None
         assert deleg_scope["include_portfolio"] is False
         assert deleg_scope["delegation_filter"]["lookback_hours"] == 72
+        assert deleg_scope["delegation_filter"]["min_ack_stall_hours"] == 4
+        assert deleg_scope["delegation_filter"]["min_progress_stall_hours"] == 12
 
         pr_scope = read_steward_monitor_scope(
             runtime.coordination_runtime_root,
@@ -425,6 +428,46 @@ def test_http_steward_monitor_standard_presets_toggle_custom_isolation_and_legac
         )
         assert pr_scope is not None
         assert pr_scope["repositories"] == ["acme/widget-service"]
+        assert pr_scope["pr_filter"]["min_stalled_hours"] == 12
+
+        # Verify slowing stalled-PR preset beyond 24h (e.g. 48h = 2880m) works cleanly.
+        slow_req = {
+            "binding_id": binding["binding_id"],
+            "operation": "enable",
+            "presets": [
+                {
+                    "preset_id": "steward-stalled-pr-followthrough",
+                    "enabled": True,
+                    "cadence_minutes": 2880,
+                }
+            ],
+        }
+        code, slow_prev = request(route, {**slow_req, "execute": False})
+        assert code == 200
+        code, slow_applied = request(
+            route,
+            {**slow_req, "plan_id": slow_prev["plan"]["plan_id"], "execute": True},
+        )
+        assert code == 200 and slow_applied["applied"] is True
+        assert slow_applied["presets"][2]["cadence_minutes"] == 2880
+
+        # Verify out-of-range cadence (>10080m) is rejected fail-closed with 409.
+        bad_code, _ = request(
+            route,
+            {
+                "binding_id": binding["binding_id"],
+                "operation": "enable",
+                "presets": [
+                    {
+                        "preset_id": "steward-stalled-pr-followthrough",
+                        "enabled": True,
+                        "cadence_minutes": 10081,
+                    }
+                ],
+                "execute": False,
+            },
+        )
+        assert bad_code == 409
 
         # Seed a cursor hash on delegation preset to prove unchecking preserves historical cursor.
         deleg_todo_id = applied["presets"][1]["todo_id"]

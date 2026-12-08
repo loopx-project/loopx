@@ -487,7 +487,7 @@ def configure_steward_monitor(
     managed: StewardManagedMode,
     binding_id: str,
     operation: str,
-    cadence_minutes: int = 30,
+    cadence_minutes: int = 120,
     presets: Sequence[Mapping[str, object]] | None = None,
     enable_standard_presets: bool = False,
     expected_plan_id: str | None = None,

@@ -22,6 +22,8 @@ import {
   normalizeDelegationFilter,
   planStewardMonitorPresets,
   projectStewardMonitorPresets,
+  STEWARD_MONITOR_MAX_CADENCE_MINUTES,
+  STEWARD_MONITOR_MIN_CADENCE_MINUTES,
   STEWARD_STANDARD_MONITOR_PRESETS,
 } from "./steward_monitor_presets.ts";
 
@@ -981,9 +983,12 @@ export function planStewardMonitor(params: JsonObject): JsonObject {
   }
   if (!["enable", "pause"].includes(String(params.operation))
       || !Number.isSafeInteger(params.cadence_minutes)
-      || Number(params.cadence_minutes) < 30 || Number(params.cadence_minutes) > 1440
+      || Number(params.cadence_minutes) < STEWARD_MONITOR_MIN_CADENCE_MINUTES
+      || Number(params.cadence_minutes) > STEWARD_MONITOR_MAX_CADENCE_MINUTES
       || !Array.isArray(params.todos)) {
-    throw new EffectRuntimeRequestError("select a monitor operation and a cadence of 30..1440 minutes");
+    throw new EffectRuntimeRequestError(
+      `select a monitor operation and a cadence of ${STEWARD_MONITOR_MIN_CADENCE_MINUTES}..${STEWARD_MONITOR_MAX_CADENCE_MINUTES} minutes`,
+    );
   }
   const todos = params.todos.map(value => requireJsonObject(value, "native Todo"));
   const {primaryTodo, plannedPresets} = planStewardMonitorPresets({
