@@ -1535,3 +1535,25 @@ def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
     assert slash_command_install.inspect_skill_facades(
         agy_second / "skills", host_surface="antigravity-app",
     )["loopx"]["cli_bin"] == "loopx"
+
+
+def test_antigravity_workflow_refresh_preserves_modified_packaged_directory(tmp_path: Path) -> None:
+    from loopx.workflow_skill_install import workflow_skill_install
+
+    options = {"execute": True, "host_surface": "antigravity-app", "agy_home": str(tmp_path)}
+    assert workflow_skill_install(**options)["ok"] is True
+    skills = tmp_path / "skills"
+    manifest = skills / ".loopx-skill-install.json"
+    original = manifest.read_bytes()
+    checked = skills / "loopx-project" / "SKILL.md"
+    initial_skill = checked.read_bytes()
+    notes = checked.parent / "notes.txt"
+    notes.write_text("Keep user attachments.\n", encoding="utf-8")
+
+    result = workflow_skill_install(**options)
+
+    assert result["ok"] is False
+    assert result["conflicting_skill_ids"] == ["loopx-project"]
+    assert manifest.read_bytes() == original
+    assert checked.read_bytes() == initial_skill
+    assert notes.read_text(encoding="utf-8") == "Keep user attachments.\n"

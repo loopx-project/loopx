@@ -319,3 +319,42 @@ def test_install_local_installs_antigravity_skills_by_default_and_respects_expli
     assert scoped.returncode == 0, f"stdout:\n{scoped.stdout}\nstderr:\n{scoped.stderr}"
     assert (scoped_skills / "loopx" / "SKILL.md").is_file()
     assert not (scoped_home / ".gemini" / "config" / "skills").exists()
+
+
+def test_install_local_preserves_unmanaged_antigravity_workflow(tmp_path: Path) -> None:
+    installer = _stage_offline_installer_checkout(tmp_path)
+    home = tmp_path / "home"
+    cwd = tmp_path / "clean-cwd"
+    cwd.mkdir()
+    skills = home / ".gemini" / "config" / "skills"
+    custom = skills / "loopx-project"
+    custom.mkdir(parents=True)
+    entry = custom / "SKILL.md"
+    attachment = custom / "notes.txt"
+    entry.write_text("# Project skill written by the user\n", encoding="utf-8")
+    attachment.write_text("Keep this attachment.\n", encoding="utf-8")
+    env = _clean_install_env(home)
+    env.pop("AGY_HOME", None)
+    env.pop("ANTIGRAVITY_HOME", None)
+    result = subprocess.run(
+        ["bash", str(installer)],
+        cwd=cwd,
+        env={
+            **env,
+            "LOOPX_PREBUILT_RUNTIME": "1",
+            "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
+            "LOOPX_PROMOTE_DEFAULT": "1",
+            "LOOPX_INSTALL_CANARY": "0",
+            "LOOPX_INSTALL_REVALIDATE_EXTENSIONS": "0",
+            "LOOPX_RELEASE_ID": "antigravity-skill-conflict",
+        },
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert entry.read_text(encoding="utf-8") == "# Project skill written by the user\n"
+    assert attachment.read_text(encoding="utf-8") == "Keep this attachment.\n"
+    assert "existing Antigravity workflow directories were preserved (loopx-project)" in result.stdout
+    assert not (skills / ".loopx-skill-install.json").exists()
+    assert (skills / "loopx-global-summary" / "SKILL.md").is_file()

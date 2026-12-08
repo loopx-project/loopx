@@ -28,7 +28,11 @@ from .skill_install_readback import (
     retire_duplicate_managed_skills,
     write_skill_install_readback,
 )
-from .slash_command_install import agy_entry_cli_bin, materialize_loopx_entry_skill
+from .slash_command_install import (
+    agy_entry_cli_bin,
+    inspect_skill_facades,
+    materialize_loopx_entry_skill,
+)
 from .workflow_skills.ego_delivery import reconcile_ego_browser_skill
 
 
@@ -230,9 +234,47 @@ def _load_manifest(skills_dir: Path) -> dict[str, Any] | None:
         payload = json.loads(
             (skills_dir / SKILL_INSTALL_READBACK_FILENAME).read_text(encoding="utf-8")
         )
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def _antigravity_workflow_conflicts(skills_dir: Path) -> list[str]:
+    manifest = _load_manifest(skills_dir) or {}
+    owner = manifest.get("owner")
+    skills = manifest.get("skills")
+    items = (
+        skills.get("items", {}) if isinstance(owner, str) and owner in SKILL_INSTALL_OWNERS
+        and isinstance(skills, dict) else {}
+    )
+    conflicts = []
+    for skill_id in PACKAGED_HOST_SKILL_IDS:
+        target = skills_dir / skill_id
+        if target.is_symlink():
+            conflicts.append(skill_id)
+            continue
+        if not target.exists():
+            continue
+        recorded = items.get(skill_id) if isinstance(items, dict) else None
+        if (
+            isinstance(recorded, dict)
+            and recorded.get("available") is True
+            and recorded == hash_skill_tree(target)
+            and not any(path.is_symlink() for path in target.rglob("*"))
+        ):
+            continue
+        if (
+            skill_id == "loopx-pr-review"
+            and target.is_dir()
+            and {path.name for path in target.iterdir()} == {"SKILL.md"}
+            and not (target / "SKILL.md").is_symlink()
+            and inspect_skill_facades(skills_dir, host_surface="antigravity-app")[skill_id][
+                "readback_status"
+            ] == "ready"
+        ):
+            continue  # The canonical slash facade can be replaced by its full workflow.
+        conflicts.append(skill_id)
+    return conflicts
 
 
 def _uninstall_managed_skills(skills_dir: Path) -> dict[str, Any]:
@@ -427,6 +469,22 @@ def workflow_skill_install(
 
     installed: dict[str, str] = {}
     with _exclusive_install_lock(target_root):
+        if host_surface in {"agy", "antigravity-app"}:
+            conflicts = _antigravity_workflow_conflicts(target_root)
+            if conflicts:
+                return {
+                    "ok": False,
+                    "schema_version": WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
+                    "operation": "install",
+                    "skills_dir": str(target_root),
+                    "source": _public_source(source),
+                    "before": before,
+                    "conflicting_skill_ids": conflicts,
+                    "reason": (
+                        f"existing Antigravity workflow directories were preserved ({', '.join(conflicts)}). "
+                        "Move or rename them before retrying"
+                    ),
+                }
         if reuse_agy_entry:
             effective_cli_bin = agy_entry_cli_bin(target_root) or "loopx"
         for skill_id in PACKAGED_HOST_SKILL_IDS:

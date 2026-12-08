@@ -1007,12 +1007,17 @@ fi
 update_stage skills
 install_workflow_skills "$release_dir/skills" "$release_dir" "$bin_dir/loopx"
 if [[ "$install_skill" != "0" && "$skills_dir_explicit" == "0" && -z "$entry_host_surface" ]]; then
-  if agy_wf_json="$(run_loopx_cli "$bin_dir/loopx" --format json workflow-skills --install --host-surface antigravity-app 2>/dev/null)"; then
-    agy_wf_line="$(LOOPX_AGY_WF_JSON="$agy_wf_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
+  agy_wf_json="$(run_loopx_cli "$bin_dir/loopx" --format json workflow-skills --install --host-surface antigravity-app 2>/dev/null || true)"
+  agy_wf_line="$(LOOPX_AGY_WF_JSON="$agy_wf_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
 import json
 import os
 
-payload = json.loads(os.environ["LOOPX_AGY_WF_JSON"])
+try:
+    payload = json.loads(os.environ["LOOPX_AGY_WF_JSON"])
+except ValueError:
+    payload = {}
+if not isinstance(payload, dict):
+    payload = {}
 skills_dir = payload.get("skills_dir")
 if payload.get("ok") and skills_dir:
     print(f"- antigravity skills: {skills_dir}")
@@ -1021,12 +1026,7 @@ else:
     print(f"- antigravity skills: install attempted ({reason}); run manually: loopx workflow-skills --install --host-surface antigravity-app")
 PY
 )"
-    if [[ -n "$agy_wf_line" ]]; then
-      skill_line="${skill_line:+$skill_line$'\n'}$agy_wf_line"
-    fi
-  else
-    skill_line="${skill_line:+$skill_line$'\n'}- antigravity skills: install attempted; run manually: loopx workflow-skills --install --host-surface antigravity-app"
-  fi
+  skill_line="${skill_line:+$skill_line$'\n'}$agy_wf_line"
 fi
 
 slash_line="- slash commands: skipped"

@@ -71,6 +71,11 @@ and refresh the slash commands. If workflow-skills owns the entry, removing the
 slash commands leaves that entry in place. Use `workflow-skills --uninstall`
 with the same host surface to remove the managed workflow installation.
 
+If an existing workflow directory conflicts with a packaged skill, the
+workflow installer preserves it and names the conflict. The static slash
+installation still runs. Move or rename the conflicting directory before
+retrying the packaged workflow install.
+
 For legacy Antigravity CLI (`agy` 1.x):
 
 ```bash
