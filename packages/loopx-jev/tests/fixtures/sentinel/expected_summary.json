@@ -247,7 +247,7 @@
   "live_aggregate": {
     "baseline": {
       "note": "the typed fuse needs identical fingerprints plus a self-declared unchanged/blocked result; every self-declared advanced round is invisible to it",
-      "periodic_review_round": 20,
+      "periodic_review_round": 6,
       "typed_repeat_fired_cases": 0
     },
     "cases": 16,

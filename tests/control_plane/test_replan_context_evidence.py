@@ -467,3 +467,75 @@ def test_native_recovery_reads_its_event_source_without_the_removed_cli(tmp_path
     assert result["ledger_count"] == 1
     assert result["ledger"][0]["event_id"] == "event-a"
     assert log.read_bytes() == before
+
+
+def test_replan_context_codec_surfaces_overdue_deferred_todos_and_gates_cheap_discharge() -> None:
+    from loopx.control_plane.work_items.replan_context_codec import project_replan_context
+    from loopx.control_plane.work_items.replan_semantics_codec import project_replan_semantics
+
+    obligation = {
+        "obligation_id": "replan-" + "a" * 16,
+        "triggers": [{"kind": "periodic_review_due"}],
+    }
+    runs = [{
+        "goal_id": "goal-hygiene",
+        "agent_id": "worker-a",
+        "generated_at": "2026-12-08T01:00:00Z",
+        "classification": "validated_progress",
+    }]
+    todo_items = [
+        {"todo_id": "todo_open0001", "goal_id": "goal-hygiene", "role": "agent", "status": "open", "priority": "P0", "claimed_by": "worker-a"},
+        {"todo_id": "todo_stale001", "goal_id": "goal-hygiene", "role": "agent", "status": "deferred", "priority": "P3", "claimed_by": "worker-a", "resume_when": "resume_at:2026-11-01T13:03:55Z", "resume_ready": True},
+    ]
+    ctx = project_replan_context(
+        goal_id="goal-hygiene",
+        agent_id="worker-a",
+        runs=runs,
+        obligation=obligation,
+        todo_items=todo_items,
+    )
+    assert ctx["backlog_hygiene"]["overdue_resume_count"] == 1
+    assert ctx["backlog_hygiene"]["overdue_resume_todos"][0]["todo_id"] == "todo_stale001"
+    enriched = {**obligation, "replan_context": ctx}
+    stride_decision = {
+        "schema_version": "stride_decision_v2",
+        "strategy_version": "evidence_conditioned_v1",
+        "reference_context_id": ctx["context_id"],
+        "reference_obligation_id": obligation["obligation_id"],
+        "basis": "supported_progress",
+        "action": "verify",
+        "axes": {
+            "work_slice": {"plan": "Audit overdue backlog.", "reason": "Keep queue current."},
+            "route_distance": {"plan": "Retain main track.", "reason": "Primary path still valid."},
+            "validation_scope": {"plan": "Verify Todo readback.", "reason": "Confirm state cleanly."},
+        },
+        "next_probe": {
+            "scope": "Reconcile overdue deferred Todos.",
+            "prediction": "Backlog shrinks cleanly.",
+            "adoption_criterion": "Zero overdue deferred items remain.",
+            "cost_bound": "One bounded audit.",
+            "minimum_evidence": "Canonical todo list readback.",
+        },
+    }
+    base_vision = {
+        "vision_patch": {"acceptance_summary": "Audited backlog."},
+        "path_delta": {"outcome": "replan", "evidence_refs": ["todo:todo_open0001"]},
+        "stride_decision": stride_decision,
+    }
+    rejected = project_replan_semantics({
+        "operation": "qualify",
+        "obligation": enriched,
+        "agent_vision": {**base_vision, "todo_delta": ["retain:todo_open0001"]},
+        "progress_source": None,
+    })
+    assert rejected["accepted"] is False
+    assert rejected["reason_code"] == "stride_review_basis_mismatch"
+    assert "todo_stale001" in rejected["reason"]
+
+    accepted = project_replan_semantics({
+        "operation": "qualify",
+        "obligation": enriched,
+        "agent_vision": {**base_vision, "todo_delta": ["retain:todo_open0001", "retire:todo_stale001"]},
+        "progress_source": None,
+    })
+    assert accepted["accepted"] is True

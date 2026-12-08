@@ -538,3 +538,99 @@ test("all decision codecs reject non-string reference identities without coercio
   assert.match(String(initialContract.rule), /Omit previous_review when stride_control\.previous_decision_ref is null/);
   assert.match(String(initialContract.rule), /When stride_control\.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable/);
 });
+
+test("overdue ready deferred Todos surface in backlog_hygiene and block cheap periodic discharge", async () => {
+  const {projectBacklogHygiene, validateBacklogHygiene} = await import("../../loopx/control_plane/work_items/stride_policy.ts");
+  const {projectReplanContext, validateReplanContext} = await import("../../loopx/control_plane/work_items/replan_context.ts");
+  const baseRequest = {
+    operation: "project",
+    goal_id: "goal-hygiene",
+    agent_id: "worker-a",
+    obligation: {obligation_id: proposal.reference_obligation_id, triggers: [{kind: "periodic_review_due"}]},
+    rows: [{
+      goal_id: "goal-hygiene", agent_id: "worker-a",
+      generated_at: "2026-12-08T01:00:00Z", observed_at: 1796691600,
+      classification: "validated_progress", progress_observation: null,
+    }],
+    goal_facts: {registry_objective: "Keep backlog clean."},
+  };
+  const cleanContext = projectReplanContext({
+    ...baseRequest,
+    todo_items: [
+      {todo_id: "todo_open0001", goal_id: "goal-hygiene", role: "agent", status: "open", claimed_by: "worker-a"},
+      {todo_id: "todo_future01", goal_id: "goal-hygiene", role: "agent", status: "deferred", claimed_by: "worker-a", resume_when: "resume_at:2026-12-31T00:00:00Z", resume_ready: false},
+      {todo_id: "todo_peer0001", goal_id: "goal-hygiene", role: "agent", status: "deferred", claimed_by: "worker-b", resume_when: "resume_at:2026-11-01T00:00:00Z", resume_ready: true},
+      {todo_id: "todo_done0001", goal_id: "goal-hygiene", role: "agent", status: "done", claimed_by: "worker-a", resume_ready: true},
+    ],
+  });
+  assert.equal(cleanContext.backlog_hygiene, undefined);
+  validateReplanContext(cleanContext);
+
+  const overdueContext = projectReplanContext({
+    ...baseRequest,
+    todo_items: [
+      {todo_id: "todo_open0001", goal_id: "goal-hygiene", role: "agent", status: "open", priority: "P0", claimed_by: "worker-a"},
+      {todo_id: "todo_stale001", goal_id: "goal-hygiene", role: "agent", status: "deferred", priority: "P3", claimed_by: "worker-a", resume_when: "resume_at:2026-11-01T13:03:55Z", resume_ready: true},
+      {todo_id: "todo_stale002", goal_id: "goal-hygiene", role: "agent", status: "deferred", priority: "P1", claimed_by: null, resume_when: "pr_merged:#8942", resume_ready: true},
+      {todo_id: "todo_block001", goal_id: "goal-hygiene", role: "agent", status: "blocked", priority: "P2", claimed_by: "worker-a"},
+      {todo_id: "todo_peer0001", goal_id: "goal-hygiene", role: "agent", status: "deferred", claimed_by: "worker-b", resume_when: "resume_at:2026-11-01T00:00:00Z", resume_ready: true},
+    ],
+  });
+  assert.equal(overdueContext.context_id, cleanContext.context_id);
+  validateReplanContext(overdueContext);
+  const hygiene = overdueContext.backlog_hygiene as Record<string, unknown>;
+  assert.equal(hygiene.active_count, 4);
+  assert.equal(hygiene.open_count, 1);
+  assert.equal(hygiene.deferred_count, 2);
+  assert.equal(hygiene.blocked_count, 1);
+  assert.equal(hygiene.overdue_resume_count, 2);
+  assert.deepEqual(
+    (hygiene.overdue_resume_todos as Record<string, unknown>[]).map(row => row.todo_id),
+    ["todo_stale001", "todo_stale002"],
+  );
+
+  const obligation = {
+    obligation_id: proposal.reference_obligation_id,
+    triggers: [{kind: "periodic_review_due"}],
+    replan_context: overdueContext,
+  };
+  const requirements = projectReplanSemantics({operation: "requirements", obligation});
+  assert.ok((requirements.stride_control as Record<string, unknown>).backlog_hygiene);
+
+  const alignedStride = {...proposal, reference_context_id: overdueContext.context_id};
+  const cheap = projectReplanSemantics({
+    operation: "qualify",
+    obligation,
+    agent_vision: {...packet, todo_delta: ["retain:todo_open0001"], stride_decision: alignedStride},
+  });
+  assert.equal(cheap.accepted, false);
+  assert.equal(cheap.reason_code, "stride_review_basis_mismatch");
+  assert.match(String(cheap.reason), /todo_stale001/);
+  assert.match(String(cheap.reason), /todo_stale002/);
+
+  const accounted = projectReplanSemantics({
+    operation: "qualify",
+    obligation,
+    agent_vision: {
+      ...packet,
+      todo_delta: ["retain:todo_open0001", "retire:todo_stale001", "defer:todo_stale002"],
+      stride_decision: alignedStride,
+    },
+  });
+  assert.equal(accounted.accepted, true);
+
+  const cleanedObligation = {...obligation, replan_context: cleanContext};
+  const afterCleanup = projectReplanSemantics({
+    operation: "qualify",
+    obligation: cleanedObligation,
+    agent_vision: {...packet, todo_delta: ["retain:todo_open0001"], stride_decision: alignedStride},
+  });
+  assert.equal(afterCleanup.accepted, true);
+
+  assert.equal(projectBacklogHygiene([], "goal-hygiene", "worker-a"), null);
+  assert.throws(() => validateBacklogHygiene({...hygiene, overdue_resume_count: 99}), /bounded overdue Todo/);
+  assert.throws(() => validateBacklogHygiene({
+    ...hygiene,
+    overdue_resume_todos: [{todo_id: "not-a-todo"}, {todo_id: "todo_stale002"}],
+  }), /distinct valid Todo/);
+});

@@ -329,6 +329,111 @@ export function projectStrideExploreBasis(value: unknown, goal: string, agent: s
       "A planner selection or recorded finding does not certify execution, utility, refutation of other inputs, or spawn authority."};
 }
 
+const BACKLOG_HYGIENE_OVERDUE_LIMIT = 6;
+
+/** Bounded backlog-hygiene facts for overdue ready deferred Todos in this lane. */
+export function projectBacklogHygiene(
+  todoItems: unknown, goal: string, agent: string | null,
+): JsonObject | null {
+  if (!agent || !Array.isArray(todoItems)) return null;
+  let activeCount = 0;
+  let openCount = 0;
+  let deferredCount = 0;
+  let blockedCount = 0;
+  const overdueById = new Map<string, JsonObject>();
+  for (const raw of todoItems) {
+    const item = jsonObject(raw);
+    if (!item) continue;
+    if (item.role != null && item.role !== "agent") continue;
+    if (item.goal_id != null && item.goal_id !== goal) continue;
+    const status = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+    if (!status || status === "done") continue;
+    const claimedBy = typeof item.claimed_by === "string" && item.claimed_by.trim()
+      ? item.claimed_by.trim() : null;
+    if (claimedBy !== null && claimedBy !== agent) continue;
+    activeCount++;
+    if (status === "open") openCount++;
+    else if (status === "deferred") deferredCount++;
+    else if (status === "blocked") blockedCount++;
+    if (status === "deferred" && item.resume_ready === true &&
+        typeof item.todo_id === "string" && PLANNING_TODO_ID.test(item.todo_id) &&
+        !overdueById.has(item.todo_id)) {
+      overdueById.set(item.todo_id, {
+        todo_id: item.todo_id,
+        ...(typeof item.priority === "string" && item.priority.trim()
+          ? {priority: item.priority.trim()} : {}),
+        ...(typeof item.resume_when === "string" && item.resume_when.trim()
+          ? {resume_when: item.resume_when.trim()} : {}),
+      });
+    }
+  }
+  if (!overdueById.size) return null;
+  const all = [...overdueById.values()].sort((a, b) =>
+    String(a.todo_id) < String(b.todo_id) ? -1 : String(a.todo_id) > String(b.todo_id) ? 1 : 0);
+  const shown = all.slice(0, BACKLOG_HYGIENE_OVERDUE_LIMIT);
+  return {
+    active_count: activeCount,
+    open_count: openCount,
+    deferred_count: deferredCount,
+    blocked_count: blockedCount,
+    overdue_resume_todos: shown,
+    overdue_resume_count: all.length,
+    omitted_overdue_resume_count: all.length - shown.length,
+  };
+}
+
+export function validateBacklogHygiene(value: unknown): void {
+  if (value === undefined) return;
+  const hygiene = requireJsonObject(value, "replan_context.backlog_hygiene");
+  const countKeys = [
+    "active_count", "open_count", "deferred_count", "blocked_count",
+    "overdue_resume_count", "omitted_overdue_resume_count",
+  ];
+  if (countKeys.some(key => !Number.isSafeInteger(hygiene[key]) || Number(hygiene[key]) < 0) ||
+      !Array.isArray(hygiene.overdue_resume_todos) ||
+      hygiene.overdue_resume_todos.length > BACKLOG_HYGIENE_OVERDUE_LIMIT ||
+      Number(hygiene.overdue_resume_count) !==
+        hygiene.overdue_resume_todos.length + Number(hygiene.omitted_overdue_resume_count)) {
+    throw new EffectRuntimeRequestError("backlog hygiene requires bounded overdue Todo rows and complete counts");
+  }
+  const seen = new Set<string>();
+  for (const raw of hygiene.overdue_resume_todos) {
+    const row = requireJsonObject(raw, "backlog_hygiene.overdue_resume_todos");
+    const todoId = requireNonEmptyString(row.todo_id, "overdue_resume_todos.todo_id");
+    if (!PLANNING_TODO_ID.test(todoId) || seen.has(todoId)) {
+      throw new EffectRuntimeRequestError("backlog hygiene requires distinct valid Todo identities");
+    }
+    seen.add(todoId);
+  }
+}
+
+function accountedTodoDeltaIds(todoDelta: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(todoDelta)) return ids;
+  for (const raw of todoDelta) {
+    if (typeof raw !== "string") continue;
+    const sep = raw.indexOf(":");
+    if (sep <= 0) continue;
+    const candidate = raw.slice(sep + 1).trim();
+    if (PLANNING_TODO_ID.test(candidate)) ids.add(candidate);
+  }
+  return ids;
+}
+
+function backlogHygieneMismatch(context: JsonObject, todoDelta: unknown): string | null {
+  const hygiene = jsonObject(context.backlog_hygiene);
+  if (!hygiene || !Array.isArray(hygiene.overdue_resume_todos) || !hygiene.overdue_resume_todos.length) {
+    return null;
+  }
+  const accounted = accountedTodoDeltaIds(todoDelta);
+  const missing = (hygiene.overdue_resume_todos as JsonObject[])
+    .map(row => (typeof row.todo_id === "string" ? row.todo_id : ""))
+    .filter(id => id && !accounted.has(id));
+  return missing.length
+    ? `Overdue deferred Todos require canonical cleanup or explicit accounting in agent_vision.todo_delta: ${missing.join(", ")}.`
+    : null;
+}
+
 /** Context binding checks shape and declared provenance, never truth of Agent claims. */
 export function strideReviewMismatch(decision: JsonObject, context: JsonObject, sourceReview?: unknown, todoDelta?: unknown): string | null {
   const follow = context.decision_followthrough as JsonObject | undefined;
@@ -383,19 +488,21 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
   const basis = context.explore_basis as JsonObject | undefined;
   const explore = decision.explore_review as JsonObject | undefined;
   if (!basis) {
-    if (!explore) return null;
+    if (!explore) return backlogHygieneMismatch(context, todoDelta);
     const emptyRefs = Array.isArray(explore.considered_refs) && explore.considered_refs.length === 0;
     const noPages = !Array.isArray(explore.result_pages) || explore.result_pages.length === 0;
     return explore.revision === null
       && (explore.disposition === "no_applicable_evidence" || explore.disposition === "unavailable")
       && emptyRefs && noPages && explore.selected_candidate == null
-      ? null
+      ? backlogHygieneMismatch(context, todoDelta)
       : "Explore review requires a delivered scoped basis.";
   }
   if (!explore || explore.revision !== basis.revision) return "Explore review requires the delivered evidence revision.";
   const considered = explore.considered_refs as string[];
   if (basis.availability === "unavailable") {
-    return explore.disposition !== "unavailable" || considered.length ? "Unavailable Explore evidence must remain unknown." : null;
+    return explore.disposition !== "unavailable" || considered.length
+      ? "Unavailable Explore evidence must remain unknown."
+      : backlogHygieneMismatch(context, todoDelta);
   }
   if (explore.disposition === "unavailable") return "Available Explore evidence cannot be declared unreadable.";
   const allowed = new Set((basis.finding_refs as JsonObject[]).map(row => row.finding_id));
@@ -426,7 +533,7 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
       return "Selected candidate must be retained as the same existing Todo in agent_vision.todo_delta.";
     }
   }
-  return null;
+  return backlogHygieneMismatch(context, todoDelta);
 }
 
 export function strideControlContract(context: JsonObject, obligationId: unknown = null): JsonObject {
@@ -487,6 +594,12 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     ...(follow ? {decision_followthrough: follow} : {}),
     previous_review_options: {adoption: decisionSchema.adoption_options, information_gain: decisionSchema.information_options, goal_gain: decisionSchema.gain_options},
     explore_basis: context.explore_basis ?? null, explore_dispositions: decisionSchema.explore_dispositions,
+    ...(jsonObject(context.backlog_hygiene) ? {
+      backlog_hygiene: {
+        ...jsonObject(context.backlog_hygiene)!,
+        rule: "Overdue deferred Todos are ready for review. Reconcile them via canonical todo complete/supersede/update before writeback, or explicitly account for each overdue Todo ID in agent_vision.todo_delta (for example retire:<todo_id>, retain:<todo_id>, or defer:<todo_id>).",
+      },
+    } : {}),
     ...(basis?.harness_enabled === true ? {
       selected_candidate_option: {
         attachment: "explore_review.selected_candidate",

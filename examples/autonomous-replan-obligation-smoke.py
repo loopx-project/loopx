@@ -435,10 +435,10 @@ def assert_typed_monitor_threshold_remains_explicit() -> None:
 
 def assert_explicit_completed_todo_periodic_fallback() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-periodic-replan-") as tmp:
-        registry_path, runtime = write_fixture(Path(tmp), periodic_run_count=20)
-        # Twenty durable records have no settlement evidence. They cannot
-        # satisfy the default effective-Turn cadence. The retained 20-record
-        # fallback belongs only to the explicit completed-Todo unit.
+        registry_path, runtime = write_fixture(Path(tmp), periodic_run_count=6)
+        # Durable records without settlement evidence cannot satisfy the default
+        # effective-Turn cadence. The explicit completed-Todo unit shares the
+        # unified 6-run periodic fallback threshold.
         item = attention_item(
             run_cli("status", "--limit", "30", registry_path=registry_path, runtime=runtime)
         )
@@ -453,8 +453,8 @@ def assert_explicit_completed_todo_periodic_fallback() -> None:
         )
         obligation = item["project_asset"]["autonomous_replan_obligation"]
         assert obligation["triggers"][0]["kind"] == "periodic_review_due", obligation
-        assert obligation["triggers"][0]["run_count"] == 20, obligation
-        assert obligation["triggers"][0]["threshold"] == 20, obligation
+        assert obligation["triggers"][0]["run_count"] == 6, obligation
+        assert obligation["triggers"][0]["threshold"] == 6, obligation
         run_cli(
             "configure-goal", "--goal-id", GOAL_ID,
             "--clear-execution-replan-after-todos", "--execute",

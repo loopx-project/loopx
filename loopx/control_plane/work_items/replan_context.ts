@@ -12,7 +12,7 @@ import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
 import {normalizeHeartbeatReplanObligationId, normalizeHeartbeatTodoId} from "../quota/heartbeat_receipt_identity.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
-import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
+import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectBacklogHygiene, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT, validateBacklogHygiene} from "./stride_policy.ts";
 import {passesMetaGoalVerification, selectOrdinaryWorkYardstick, settledMetaGoalVerification,
   type MetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
@@ -955,6 +955,7 @@ export function validateReplanContext(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("replan_context uncovered_frontier requires required_any_of");
   }
   if (context.stride_strategy !== undefined) normalizeStrideStrategy(context.stride_strategy);
+  validateBacklogHygiene(context.backlog_hygiene);
   if (context.decision_followthrough !== undefined) {
     const follow = requireJsonObject(context.decision_followthrough, "decision_followthrough");
     if (follow.execution_and_goal_gain !== "unknown") {
@@ -1245,6 +1246,7 @@ export function projectReplanContext(
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
   const todoMetaGoals = agent && request.todo_items != null
     ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements) : [];
+  const backlogHygiene = projectBacklogHygiene(request.todo_items, goal, agent);
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
@@ -1269,6 +1271,7 @@ export function projectReplanContext(
   context.stride_strategy = strideStrategy;
   if (followthrough) context.decision_followthrough = followthrough;
   if (todoMetaGoals.length) context.todo_meta_goals = todoMetaGoals;
+  if (backlogHygiene) context.backlog_hygiene = backlogHygiene;
   if (exploreBasis) context.explore_basis = exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission
   // context. They must not change the original context or bounded basis IDs.
