@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { HttpError } from './errors.js';
-import { replaceMessageTail, type StoredEvent } from './events.js';
+import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
 import type { StewardDispatchService, StewardTaskRecord } from './steward-dispatch.js';
 import type { GeneralSettings, ThreadManager, ThreadView } from './threads.js';
@@ -490,22 +490,33 @@ export function computeTransientRetryDelayMs(
   return Math.min(raw, TRANSIENT_RETRY_MAX_MS);
 }
 
+function toolFingerprintValue(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'object' && Object.keys(value).length === 0) return '';
+  // Preserve full parameters/results: clipping or collapsing embedded whitespace causes collisions.
+  return JSON.stringify(value);
+}
+
+function isSpecificToolTitle(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 &&
+    !/^(?:terminal|bash|shell|read(?: file)?|write(?: file)?|edit(?: file)?|tool|other|execute|search|fetch|think|switch_mode)$/i.test(value.trim());
+}
+
 function normalizeToolSignature(ev: StoredEvent): { toolName: string; signature: string } {
   const title = typeof ev.data.title === 'string' ? ev.data.title.trim() : '';
   const kind = typeof ev.data.kind === 'string' ? ev.data.kind.trim() : '';
   const toolName = title || kind || 'tool';
-  let inputKey = '';
-  if (ev.data.input !== undefined && ev.data.input !== null) {
-    try {
-      inputKey = typeof ev.data.input === 'string' ? ev.data.input : JSON.stringify(ev.data.input);
-    } catch {
-      inputKey = String(ev.data.input);
-    }
-  }
-  const normalizedInput = inputKey.replace(/\s+/g, ' ').trim().slice(0, 180);
+  const input = toolFingerprintValue(ev.data.input);
+  const output = toolFingerprintValue(ev.data.output) || toolText(undefined, ev.data.content).trim();
+  const error = toolFingerprintValue(ev.data.error);
   return {
     toolName,
-    signature: `${toolName.toLowerCase()}::${normalizedInput}`,
+    signature: input
+      ? JSON.stringify([toolName.toLowerCase(), input])
+      : isSpecificToolTitle(title) && (output || error)
+        ? JSON.stringify([title, output, error])
+        : '',
   };
 }
 
@@ -518,6 +529,23 @@ export function detectNoProgressLoop(
   opts: { threshold?: number } = {},
 ): NoProgressFinding | null {
   const threshold = Math.max(2, Math.trunc(opts.threshold ?? DEFAULT_NO_PROGRESS_THRESHOLD));
+  const calls = new Map<string, StoredEvent>();
+  const starts = new Map<StoredEvent, StoredEvent>();
+  for (const ev of events) {
+    if (ev.type === 'tool.start') {
+      const call = { ...ev, data: { ...ev.data } };
+      starts.set(ev, call);
+      if (typeof ev.data.id === 'string' && ev.data.id) calls.set(JSON.stringify([ev.turnId, ev.data.id]), call);
+    } else if (ev.type === 'tool.update' || ev.type === 'tool.end') {
+      const call = typeof ev.data.id === 'string' ? calls.get(JSON.stringify([ev.turnId, ev.data.id])) : undefined;
+      if (!call) continue;
+      for (const [key, value] of Object.entries(ev.data)) {
+        if (key === 'title' && isSpecificToolTitle(call.data.title) && !isSpecificToolTitle(value)) continue;
+        if (toolFingerprintValue(value)) call.data[key] = value;
+      }
+      call.seq = ev.seq;
+    }
+  }
   let streakSignature = '';
   let streakTool = '';
   let streakCount = 0;
@@ -537,9 +565,12 @@ export function detectNoProgressLoop(
     if (ev.type !== 'tool.start') continue;
 
     textSinceLastTool = 0;
-    const { toolName, signature } = normalizeToolSignature(ev);
-    // Explicit polling/watch commands are allowed to repeat unless the caller lowers threshold.
-    if (/^(sleep|wait|poll|watch)\b/i.test(toolName)) {
+    const call = starts.get(ev)!;
+    const { toolName, signature } = normalizeToolSignature(call);
+    // Opaque calls and explicit polling/watch commands are not evidence of a loop.
+    if (!signature || /^(sleep|wait|poll|watch)\b/i.test(toolName)) {
+      streakCount = 0;
+      streakSignature = '';
       continue;
     }
     if (signature === streakSignature) {
@@ -549,18 +580,15 @@ export function detectNoProgressLoop(
       streakTool = toolName;
       streakCount = 1;
     }
-    lastSeq = ev.seq;
-    if (streakCount >= threshold) {
-      return {
-        signature: streakSignature,
-        toolName: streakTool,
-        repeatCount: streakCount,
-        lastSeq,
-        summary: `工具 ${streakTool} 已连续重复调用 ${streakCount} 次且无新进展，疑似陷入循环`,
-      };
-    }
+    lastSeq = call.seq;
   }
-  return null;
+  return streakCount >= threshold ? {
+    signature: streakSignature,
+    toolName: streakTool,
+    repeatCount: streakCount,
+    lastSeq,
+    summary: `工具 ${clip(streakTool, 80)} 已连续重复调用 ${streakCount} 次且无新进展，疑似陷入循环`,
+  } : null;
 }
 
 const OPTIONAL_OFFER_RE =
@@ -1802,22 +1830,30 @@ export class StewardSupervisionService {
           state.question_text = null;
           state.question_options_json = null;
         }
-        if (state.alert_turn_id && state.alert_turn_id !== latestTurnId) {
+        const loop = thread.status === 'running' && !turnInfo.ended
+          ? detectNoProgressLoop(turnInfo.events, { threshold: this.noProgressThreshold })
+          : null;
+        const loopDetail = loop ? `重复动作：${clip(loop.toolName, 80)}；连续 ${loop.repeatCount} 次` : null;
+        if (
+          (state.alert_turn_id && state.alert_turn_id !== latestTurnId) ||
+          (state.alert_kind === 'no_progress' && !loop)
+        ) {
           state.alert_kind = null;
           state.alert_turn_id = null;
           state.alert_summary = null;
           state.alert_detail = null;
+          state.updated_at = checkedAt;
+          this.upsertState(state);
         }
 
         // 2b. Check running turns for `no_progress` tool loops.
         if (thread.status === 'running') {
-          const loop = detectNoProgressLoop(turnInfo.events, { threshold: this.noProgressThreshold });
           if (loop && state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== 'no_progress') {
             state.last_turn_id = latestTurnId;
             state.alert_kind = 'no_progress';
             state.alert_turn_id = latestTurnId;
             state.alert_summary = loop.summary;
-            state.alert_detail = `signature=${loop.signature}, repeat=${loop.repeatCount}`;
+            state.alert_detail = loopDetail;
             state.updated_at = checkedAt;
             this.upsertState(state);
             result.noProgressDetected += 1;
@@ -1830,6 +1866,12 @@ export class StewardSupervisionService {
                 detail: loop.summary,
               });
             }
+          }
+          if (loop && state.alert_kind === 'no_progress' && state.alert_detail !== loopDetail) {
+            state.alert_summary = loop.summary;
+            state.alert_detail = loopDetail;
+            state.updated_at = checkedAt;
+            this.upsertState(state);
           }
           continue;
         }

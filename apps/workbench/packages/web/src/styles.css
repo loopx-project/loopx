@@ -16222,15 +16222,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 /* The thread's own rows carry the conversation; the only addition is the live answer's cue. */
 .steward-chat .row.assistant.streaming .markdown { opacity: 0.9; }
 
-.steward-steps {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  color: var(--faint);
-  font-size: 12px;
-}
-.steward-steps li::before { content: '· '; }
-
 .goal-lifecycle-confirm { max-width: 420px; }
 .goal-lifecycle-summary { margin: 0 0 8px; font-size: 14px; }
 .goal-lifecycle-evidence { margin: 0 0 8px; padding-left: 18px; color: var(--faint); font-size: 12px; }
