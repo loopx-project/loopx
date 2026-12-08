@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TypeGuard, cast
 
-from ...runtime.time import parse_timestamp
+from ...runtime.time import now_utc_iso, parse_timestamp
 from ...todos.contract import (
     TODO_TASK_CLASS_ADVANCEMENT,
     normalize_todo_claimed_by,
@@ -363,18 +363,29 @@ def _succession_gap_acknowledged(
     )
 
 
-def _vision_gap_acknowledged(
+def _vision_gap_acknowledgement(
     acceptance_gaps: Sequence[PayloadView],
     latest_replan_ack: PayloadView | None,
-) -> bool:
-    """Delegate exact acceptance holds and ordinary evidence freshness to TS."""
+    *,
+    unbound_vision_observed_at: str | None = None,
+) -> Payload:
+    """Delegate acceptance coverage and its bounded recheck to the TS owner."""
 
     if not acceptance_gaps or not isinstance(latest_replan_ack, dict):
-        return False
+        return {"acknowledged": False}
     return project_replan_semantics(
         {
             "operation": "vision_ack",
             "acceptance_gaps": list(acceptance_gaps),
             "ack": latest_replan_ack,
+            "now": now_utc_iso(),
+            "unbound_vision_observed_at": unbound_vision_observed_at,
         }
-    )["acknowledged"] is True
+    )
+
+
+def _vision_gap_acknowledged(
+    acceptance_gaps: Sequence[PayloadView],
+    latest_replan_ack: PayloadView | None,
+) -> bool:
+    return _vision_gap_acknowledgement(acceptance_gaps, latest_replan_ack)["acknowledged"] is True

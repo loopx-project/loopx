@@ -461,6 +461,23 @@ def _capture_fake_codex_failure(
     return exc_info.value, runtime_root
 
 
+def test_codex_cli_reads_final_turn_result_after_structured_commentary(tmp_path, monkeypatch):
+    executable, host_log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+        "type": "item.completed",
+        "item": {"id": "commentary-1", "type": "agentMessage", "phase": "commentary",
+                 "text": json.dumps({"summary": "This draft is not the Turn result."})},
+    }]))
+    project = tmp_path / "project"
+    project.mkdir()
+
+    result = _run_fixture_codex(_request(), tmp_path / "runtime", project, executable)
+
+    assert result["result_kind"] == "validated_progress"
+    assert result["summary"] == "One public fixture advanced."
+
+
 @pytest.mark.parametrize("kind", ["wait", "user_action_required", "iteration_failed"])
 @pytest.mark.parametrize("with_profile", [False, True])
 def test_codex_cli_stop_null_evidence_reaches_executor(tmp_path, monkeypatch, kind, with_profile):
@@ -1900,7 +1917,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     from contextlib import contextmanager, nullcontext
 
     from loopx.cli import main as cli_main
-    from loopx.control_plane.turn_driver import codex_input_trace, executor
+    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
     from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -1927,11 +1944,9 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     def request_with_raw_context(plan):
         return {**build_request(plan), "exploratory_context": raw_history}
 
-    from loopx.hosts.oar_client import OarSessionClient
+    original_guarded_turn = codex_cli.run_guarded_oar_turn
 
-    original_guarded_turn = OarSessionClient.run_guarded_turn
-
-    def remove_source_at_launch(self, *args, launch_guard=None, **kwargs):
+    def remove_source_at_launch(client, *args, launch_guard=None, **kwargs):
         @contextmanager
         def remove_before_delivery():
             with (launch_guard() if launch_guard is not None else nullcontext()):
@@ -1939,10 +1954,10 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
                     capture.unlink()
                 yield
 
-        return original_guarded_turn(self, *args, launch_guard=remove_before_delivery, **kwargs)
+        return original_guarded_turn(client, *args, launch_guard=remove_before_delivery, **kwargs)
 
     monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
-    monkeypatch.setattr(OarSessionClient, "run_guarded_turn", remove_source_at_launch)
+    monkeypatch.setattr(codex_cli, "run_guarded_oar_turn", remove_source_at_launch)
     prefetch = {
         "enabled": True, "initiator": "turn_driver", "context_epoch": "fixture-native-launch",
         "prefetch_command": [sys.executable, "-m", "loopx.cli", "--format", "json",
@@ -1964,6 +1979,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     ])
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result["status"] == "committed", result
+    assert not capture.exists()
     prompt = prompt_path.read_text(encoding="utf-8")
     delivered = json.loads(prompt.split("Turn request:\n", 1)[1])
     assert delivered["exploratory_context"] == raw_history

@@ -44,3 +44,32 @@ def test_render_doctor_markdown_projects_sections_and_fix_boundary() -> None:
     assert "## Fix" in failed_rendered
     assert "Run local repair" in failed_rendered
     assert "Fix permissions" in failed_rendered
+
+
+def test_render_doctor_markdown_renders_upgrade_guidance_or_command() -> None:
+    guided = doctor_markdown.render_doctor_markdown(
+        {
+            "ok": True,
+            "install_freshness": {
+                "status": "stale",
+                "upgrade_guidance": "Install in a separate environment and verify with doctor.",
+                "upgrade_command": "unused-command",
+            },
+        }
+    )
+    assert "## Install Freshness" in guided
+    assert "- Upgrade: Install in a separate environment and verify with doctor." in guided
+    assert "- upgrade_command:" not in guided
+
+    commanded = doctor_markdown.render_doctor_markdown(
+        {
+            "ok": True,
+            "install_freshness": {
+                "status": "stale",
+                "upgrade_command": "uv tool upgrade loopx",
+            },
+        }
+    )
+    assert "- upgrade_command:" in commanded
+    assert "uv tool upgrade loopx" in commanded
+    assert "- Upgrade:" not in commanded

@@ -19,6 +19,17 @@ export {
 };
 
 export const DEFAULT_MAIN_WAKE_DEBOUNCE_MS = 3_500;
+/**
+ * Opt-in environment flag to re-enable automatic child-task -> Main Conversation wake turns.
+ * Disabled by default so child task progress stays quiet in SQLite / StewardBoard / `loopx-context main-tasks`
+ * without unsolicitedly waking the owner's Main Conversation.
+ */
+export const MAIN_WAKE_ENV_KEY = 'LOOPX_WORKBENCH_MAIN_WAKE';
+
+export function parseMainWakeEnvEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[MAIN_WAKE_ENV_KEY]?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes';
+}
 /** Settled transitions older than this window are treated as historical catch-up and do not wake the chat. */
 export const DEFAULT_MAIN_WAKE_STALE_MS = 30 * 60_000;
 /** Small grace tolerance for same-second boot and event timestamp ordering. */
@@ -95,6 +106,7 @@ export interface SupervisionWakePolicy {
   hasActiveNoProgressAlert?(threadId: string, turnId: string | null): boolean;
   hasActiveFreeTextQuestion?(threadId: string, turnId: string | null): boolean;
   isReviewEscalated?(taskId: string, turnId: string | null): boolean;
+  isTaskReviewInactive?(taskId: string): boolean;
 }
 
 export interface ResolvedMainWakeItem {
@@ -114,6 +126,11 @@ export interface MainConversationWakeDeps {
   latestTaskForThread: (threadId: string) => StewardTaskRecord | null;
   markDelivered: (taskId: string, fingerprint: string, wokenAt: string) => void;
   debounceMs?: number;
+  /**
+   * Opt-in gate for automatic child-task -> Main Conversation wake turns.
+   * Defaults to `false` so child tasks persist state cleanly without waking the main chat.
+   */
+  enabled?: boolean;
   now?: () => number;
   /** Daemon boot boundary (ms since epoch): transitions older than this cutoff never wake Main Conversation. */
   startedAtMs?: number;
@@ -311,6 +328,7 @@ export function formatMainWakeReport(items: readonly ResolvedMainWakeItem[]): {
  * interrupting active turns or overwriting human input.
  */
 export class MainConversationWakeRelay {
+  private readonly enabled: boolean;
   private readonly debounceMs: number;
   private readonly now: () => number;
   private readonly startedAtMs: number;
@@ -323,10 +341,16 @@ export class MainConversationWakeRelay {
   private disposed = false;
 
   constructor(private readonly deps: MainConversationWakeDeps) {
+    this.enabled = deps.enabled === true;
     this.debounceMs = Math.max(0, Math.trunc(deps.debounceMs ?? DEFAULT_MAIN_WAKE_DEBOUNCE_MS));
     this.now = deps.now ?? Date.now;
     this.startedAtMs = deps.startedAtMs ?? this.now();
     this.maxStaleAgeMs = Math.max(0, Math.trunc(deps.maxStaleAgeMs ?? DEFAULT_MAIN_WAKE_STALE_MS));
+  }
+
+  /** Whether automatic child-task -> Main Conversation wake turns are enabled. */
+  isEnabled(): boolean {
+    return this.enabled;
   }
 
   /** Record a task/turn settled during daemon startup reconciliation so follow-up ticks never wake chat for it. */
@@ -437,10 +461,11 @@ export class MainConversationWakeRelay {
     signal: MainWakeSignal,
     opts: { delayMs?: number; retries?: number; transitionAtIso?: string | null } = {},
   ): boolean {
-    if (this.disposed) return false;
+    if (this.disposed || !this.enabled) return false;
     const parentThreadId = resolveMainParentThreadId(task);
     if (!parentThreadId) return false;
     if (!this.isEligibleTaskBase(task)) return false;
+    if (signal.reason === 'idle' && this.supervisionPolicy?.isTaskReviewInactive?.(task.id)) return false;
 
     const fingerprint = buildMainWakeFingerprint(task, signal);
     if (this.isAlreadyCoveredByDelivered(task, signal, fingerprint)) return false;
@@ -546,6 +571,7 @@ export class MainConversationWakeRelay {
     parentThreadId: string,
     parentGoalId: string | null,
     entry: PendingWakeEntry,
+    checkDelivered = true,
   ): ResolvedMainWakeItem | null {
     const liveTask = this.deps.getTask(entry.taskId);
     if (!liveTask) return null;
@@ -557,7 +583,7 @@ export class MainConversationWakeRelay {
 
     const fingerprint = buildMainWakeFingerprint(liveTask, entry.signal);
     if (fingerprint !== entry.fingerprint) return null;
-    if (this.isAlreadyCoveredByDelivered(liveTask, entry.signal, fingerprint)) {
+    if (checkDelivered && this.isAlreadyCoveredByDelivered(liveTask, entry.signal, fingerprint)) {
       return null;
     }
     if (!this.isFreshTransitionForWake(liveTask, entry.signal, entry.transitionAtIso)) {
@@ -598,6 +624,7 @@ export class MainConversationWakeRelay {
       }
       if (reason === 'idle') {
         if (liveTask.status !== 'idle') return null;
+        if (this.supervisionPolicy?.isTaskReviewInactive?.(liveTask.id)) return null;
         if (this.supervisionPolicy?.willAutoReviewIdleTask(liveTask)) return null;
       }
       if (reason === 'needs_user_escalated') {
@@ -650,7 +677,7 @@ export class MainConversationWakeRelay {
   }
 
   private async flushParent(parentThreadId: string): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || !this.enabled) return;
     const bucket = this.pendingByParent.get(parentThreadId);
     if (!bucket) return;
     if (bucket.timer) {
@@ -666,8 +693,8 @@ export class MainConversationWakeRelay {
       console.warn(`[steward-main-wake] skipped wake: parent thread ${parentThreadId} not found`);
       return;
     }
-    if (parentThread.archivedAt) {
-      console.warn(`[steward-main-wake] skipped wake: parent thread ${parentThreadId} is archived`);
+    if (parentThread.archivedAt || parentThread.doneAt) {
+      console.warn(`[steward-main-wake] skipped wake: parent thread ${parentThreadId} is ${parentThread.archivedAt ? 'archived' : 'done'}`);
       return;
     }
 
@@ -703,6 +730,12 @@ export class MainConversationWakeRelay {
         displayText,
         childTaskReport,
         queue: true,
+      }, undefined, false, undefined, () => {
+        const parent = this.deps.store.getThread(parentThreadId);
+        if (!parent || parent.archivedAt || parent.doneAt ||
+          validItems.some(item => !this.recheckEntry(parentThreadId, parentGoalId, retryMap.get(item.task.id)!, false))) {
+          throw new HttpError(409, 'steward_wake_retired');
+        }
       });
       if (!this.disposed) {
         const wokenAt = new Date().toISOString();

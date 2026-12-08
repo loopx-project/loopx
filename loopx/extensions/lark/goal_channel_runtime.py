@@ -340,6 +340,15 @@ def doctor_lark_goal_channel(
             chat_id=chat_id,
         )
     )
+    if binding.get("notifications_only") is True:
+        ok = binding_enabled and channel_ok
+        return operation_packet(
+            ok=ok, goal_id=goal_id, operation="doctor", execute=False,
+            status="verified" if ok else "blocked", blocker=None if ok else "readback_mismatch",
+            public_summary="Notification target verified." if ok else "Notification target verification failed.",
+            readback_verified=ok, details={"binding_present": True, "binding_enabled": binding_enabled,
+                "identity_verified": auth_ok, "channel_membership_verified": channel_ok},
+        )
     control_message_ok = bool(
         channel_ok
         and MESSAGE_ID_PATTERN.fullmatch(pinned_message_id)
@@ -442,6 +451,11 @@ def sync_lark_goal_channel(
             status="blocked",
             blocker="channel_binding_incomplete",
             public_summary="complete Goal Channel setup before syncing it",
+        )
+    if binding.get("notifications_only") is True:
+        return operation_packet(
+            ok=False, goal_id=goal_id, operation="sync", execute=execute, status="blocked",
+            blocker="channel_binding_incomplete", public_summary="Configure a Goal board before syncing it.",
         )
     kanban = _mapping(binding.get("kanban"))
     kanban_path = _resolve_kanban_config_path(

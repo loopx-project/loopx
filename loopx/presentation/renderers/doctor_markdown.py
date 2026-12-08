@@ -191,12 +191,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
                 f"- manifest_source_freshness_relation: `{freshness.get('manifest_source_freshness_relation')}`",
                 f"- manifest_archive_sha256: `{freshness.get('manifest_archive_sha256')}`",
                 f"- manifest_skills_digest: `{freshness.get('manifest_skills_digest')}`",
+            ]
+        )
+        if freshness.get("upgrade_guidance"):
+            lines.append(f"- Upgrade: {freshness['upgrade_guidance']}")
+        else:
+            lines.extend([
                 "- upgrade_command:",
                 "```bash",
                 str(freshness.get("upgrade_command") or ""),
                 "```",
-            ]
-        )
+            ])
     if typescript_control_plane:
         lines.extend(
             [

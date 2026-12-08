@@ -37,6 +37,7 @@ import { Workdirs } from './workdirs.js';
 import { BorrowingService } from './borrowing.js';
 import { borrowingServer } from './borrowing-server.js';
 import { StewardLedgerService, stewardServer } from './steward-ledger.js';
+import { parseMainWakeEnvEnabled } from './steward-main-wake.js';
 import { VoiceService } from './voice-service.js';
 import { displayForDesktop, PersonalBrowser } from './personal-browser.js';
 import { WorkerReports } from './worker-reports.js';
@@ -196,6 +197,7 @@ async function main(): Promise<void> {
     loopx,
     coreUrl: loopx.coreEndpoint,
     dataDir: config.dataDir,
+    wakeEnabled: parseMainWakeEnvEnabled(process.env),
     feishuBridge: feishu,
   });
   const stewardSocketServer = stewardServer(stewardLedger);
