@@ -67,12 +67,19 @@ def assert_host_task_context(model_input, source):
                 assert ctx_agent[field] == src_agent[field], field
         src_wc = src_agent.get("work_context")
         ctx_wc = ctx_agent.get("work_context")
+        is_replan = (
+            source.get("replan_action_packet") is not None
+            or source.get("autonomous_replan_obligation") is not None
+        )
         if isinstance(src_wc, dict) and src_wc.get("sources"):
             assert isinstance(ctx_wc, dict)
-            assert "sources" not in ctx_wc
-            assert ctx_wc.get("sources_offloaded") is True
-            assert ctx_wc.get("source_count") == len(src_wc["sources"])
-            assert "/interaction_contract/agent_channel/work_context/sources" in offloaded_pointers
+            if is_replan:
+                assert isinstance(ctx_wc.get("sources"), list) and len(ctx_wc["sources"]) == len(src_wc["sources"])
+            else:
+                assert "sources" not in ctx_wc
+                assert ctx_wc.get("sources_offloaded") is True
+                assert ctx_wc.get("source_count") == len(src_wc["sources"])
+                assert "/interaction_contract/agent_channel/work_context/sources" in offloaded_pointers
         digests = detail_ref.get("section_digests")
         assert isinstance(digests, dict) and set(digests) == set(offloaded_pointers)
         for pointer in offloaded_pointers:

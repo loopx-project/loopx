@@ -4,17 +4,23 @@ from loopx.capabilities.native_chat import managed_goal_continuation as continua
 from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
 
 
-def test_idle_employee_backs_off_when_selected_todo_retained_without_cascading(monkeypatch):
+def test_idle_employee_advances_independent_admitted_todo_when_selected_retained(monkeypatch):
     actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "worker", "session_id": "original"}
     primary = {"todo_id": "first", "claimed_by": "worker", "task_class": "advancement_task",
                "status": "open", "priority": "P0", "updated_at": "2030-01-01"}
     independent = {**primary, "todo_id": "second", "priority": "P1"}
-    guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": primary}
+    by_id = {"first": primary, "second": independent}
+    default_guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": primary}
     seen_projectors = []
+    seen_argvs = []
 
-    def fake_native_command(*args, **kwargs):
+    def fake_native_command(_controller, argv, **kwargs):
         seen_projectors.append(kwargs.get("operator_inbox_urgency_projector"))
-        return guard
+        seen_argvs.append(list(argv))
+        if "--todo-id" in argv:
+            tid = argv[argv.index("--todo-id") + 1]
+            return {"should_run": True, "effective_action": "normal_run", "selected_todo": by_id[tid]}
+        return default_guard
 
     monkeypatch.setattr(continuation, "native_command", fake_native_command)
     service, monitor = Mock(), Mock()
@@ -25,22 +31,47 @@ def test_idle_employee_backs_off_when_selected_todo_retained_without_cascading(m
     recorded = {"managed." + advancement_turn_id(primary)}
     service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
     service.submit.return_value = ({"turn_id": "result"}, True)
-    # Retained attempt on authoritative selected_todo must back off cleanly instead of cascading into Todo #2..#N.
-    assert continuation.advance_idle_session(service, monitor, actor) is None
-    assert callable(seen_projectors[-1])
-    service.submit.assert_not_called()
-    # When quota selects an unattempted Todo (or primary's updated_at advances), it runs cleanly.
-    guard["selected_todo"] = independent
+    # Default guard still selects `first` (already attempted at its current revision),
+    # so continuation verifies and advances independent `second` via `--todo-id second`
+    # without ever re-submitting `first`.
     assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "result"}
+    assert callable(seen_projectors[0])
+    assert any("--todo-id" in argv and "second" in argv for argv in seen_argvs)
     key = advancement_turn_id(independent)
     service.submit.assert_called_once_with("original", agent_id="worker", operation_id=key,
                                           todo_id="second", _automatic=True)
+    # Once `second` also has a retained attempt at its current revision, neither Todo re-runs.
     recorded.add("managed." + key)
     assert continuation.advance_idle_session(service, monitor, actor) is None
-    guard.update(effective_action="unsettled_host_turn_recovery")
+    assert service.submit.call_count == 1
+    # Non-normal default guard action still blocks advancement.
+    default_guard.update(effective_action="unsettled_host_turn_recovery")
     recorded.clear()
     assert continuation.advance_idle_session(service, monitor, actor) is None
     assert service.submit.call_count == 1
+
+
+def test_idle_employee_backs_off_when_fallback_todo_is_refused_by_quota(monkeypatch):
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "worker", "session_id": "original"}
+    primary = {"todo_id": "first", "claimed_by": "worker", "task_class": "advancement_task",
+               "status": "open", "priority": "P0", "updated_at": "2030-01-01"}
+    blocked = {**primary, "todo_id": "second", "priority": "P1"}
+
+    def fake_native_command(_controller, argv, **_kwargs):
+        if "--todo-id" in argv:
+            return {"should_run": False, "effective_action": "blocked", "selected_todo": blocked}
+        return {"should_run": True, "effective_action": "normal_run", "selected_todo": primary}
+
+    monkeypatch.setattr(continuation, "native_command", fake_native_command)
+    service, monitor = Mock(), Mock()
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+    monitor.todos.return_value = [primary, blocked]
+    recorded = {"managed." + advancement_turn_id(primary)}
+    service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
+
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    service.submit.assert_not_called()
 
 
 def test_replan_is_bound_to_its_original_obligation(monkeypatch):

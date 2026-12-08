@@ -883,7 +883,11 @@ def test_real_host_reads_original_capture_after_source_change(
     request = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])
     assert "turn_envelope" not in request
     detail = request["detail_ref"]
-    source_detail = {key: value for key, value in detail.items() if key != "context_read"}
+    source_detail = {
+        key: value
+        for key, value in detail.items()
+        if key not in {"context_read", "context_read_command", "offloaded_pointers", "section_digests"}
+    }
     capture = detail["captured_decision"]
     assert capture["turn_instance_id"] == "original-observation"
     assert capture["turn_key"] == request["turn_key"]

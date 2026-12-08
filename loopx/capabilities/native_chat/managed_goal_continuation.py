@@ -29,24 +29,61 @@ def _scoped_inbox_projector(
     )
 
 
+_PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+
 def _should_run_guard(
     controller: Any,
     *,
     goal_id: str,
     agent_id: str,
     allowed_reply_routes: Sequence[str],
+    todo_id: str | None = None,
 ) -> dict[str, Any]:
+    argv = [
+        "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
+        "--dry-run", "--context-delivery", "off",
+    ]
+    if todo_id:
+        argv.extend(["--todo-id", todo_id])
     return native_command(
         controller,
-        [
-            "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
-            "--dry-run", "--context-delivery", "off",
-        ],
+        argv,
         operator_inbox_urgency_projector=_scoped_inbox_projector(
             controller,
             goal_id,
             allowed_reply_routes=allowed_reply_routes,
         ),
+    )
+
+
+def _is_runnable_advancement_row(row: dict[str, Any], *, agent: str) -> bool:
+    todo_id = row.get("todo_id")
+    return (
+        isinstance(todo_id, str)
+        and bool(todo_id)
+        and row.get("status") == "open"
+        and row.get("task_class") == "advancement_task"
+        and row.get("claimed_by") == agent
+        and row.get("resume_ready") is not False
+        and row.get("action_kind") != "generate_periodic_report"
+        and not str(row.get("target_key") or "").startswith("cadence_")
+    )
+
+
+def _admits_selected_todo(guard: dict[str, Any], *, agent: str, expected_todo_id: str) -> bool:
+    if guard.get("should_run") is not True:
+        return False
+    cadence = guard.get("automation_cadence_readback") or {}
+    if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+        return False
+    if guard.get("effective_action") != "normal_run":
+        return False
+    selected = guard.get("selected_todo") or {}
+    return (
+        selected.get("todo_id") == expected_todo_id
+        and selected.get("task_class") == "advancement_task"
+        and selected.get("claimed_by") == agent
     )
 
 
@@ -115,33 +152,58 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         or selected.get("claimed_by") != agent
     ):
         return None
-    # Advance only the authoritative selected_todo from quota admission. If it
-    # already ran at its current revision/state, back off cleanly instead of
-    # cascading across unselected open Todos.
+    # Prefer the authoritative default selected_todo from quota admission. If it
+    # already has a retained attempt at its current revision/state, check
+    # remaining independent runnable agent Todos through explicit quota
+    # admission (`--todo-id`) so independent admissible work is not starved
+    # while never re-submitting an already-attempted revision.
+    runnable_rows = [
+        row for row in monitor.todos(actor) if _is_runnable_advancement_row(row, agent=agent)
+    ]
     selected_row = next(
-        (
-            row
-            for row in monitor.todos(actor)
-            if row.get("todo_id") == selected_todo_id
-            and row.get("status") == "open"
-            and row.get("task_class") == "advancement_task"
-            and row.get("claimed_by") == agent
-            and row.get("resume_ready") is not False
-            and row.get("action_kind") != "generate_periodic_report"
-            and not str(row.get("target_key") or "").startswith("cadence_")
-        ),
+        (row for row in runnable_rows if row.get("todo_id") == selected_todo_id),
         None,
     )
-    if selected_row is None:
-        return None
-    operation = resolve_advancement_turn_id(service.store, actor, selected_row)
-    if operation is None:
-        return None
-    accepted, created = service.submit(
-        session,
-        agent_id=agent,
-        operation_id=operation,
-        todo_id=selected_row["todo_id"],
-        _automatic=True,
+    if selected_row is not None:
+        operation = resolve_advancement_turn_id(service.store, actor, selected_row)
+        if operation is not None:
+            accepted, created = service.submit(
+                session,
+                agent_id=agent,
+                operation_id=operation,
+                todo_id=selected_row["todo_id"],
+                _automatic=True,
+            )
+            return accepted if created else None
+
+    fallback_rows = sorted(
+        (row for row in runnable_rows if row.get("todo_id") != selected_todo_id),
+        key=lambda row: (
+            _PRIORITY_ORDER.get(str(row.get("priority") or ""), 99),
+            str(row.get("created_at") or ""),
+            str(row.get("todo_id") or ""),
+        ),
     )
-    return accepted if created else None
+    for candidate in fallback_rows:
+        candidate_id = str(candidate["todo_id"])
+        candidate_op = resolve_advancement_turn_id(service.store, actor, candidate)
+        if candidate_op is None:
+            continue
+        candidate_guard = _should_run_guard(
+            service.controller,
+            goal_id=actor["goal_id"],
+            agent_id=agent,
+            allowed_reply_routes=(),
+            todo_id=candidate_id,
+        )
+        if not _admits_selected_todo(candidate_guard, agent=agent, expected_todo_id=candidate_id):
+            continue
+        accepted, created = service.submit(
+            session,
+            agent_id=agent,
+            operation_id=candidate_op,
+            todo_id=candidate_id,
+            _automatic=True,
+        )
+        return accepted if created else None
+    return None

@@ -167,6 +167,25 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     assert json.loads(body1)["turn_key"] != json.loads(body2)["turn_key"]
     assert auth2["_model_input"]["detail_ref"]["section_digests"] == digests1
 
+    # Non-private capture file (0o644 on POSIX) MUST fail closed to full inline fallback
+    # without context_read/offloaded_pointers, and restoring 0o600 restores identical thin parity.
+    if os.name == "posix":
+        import pathlib
+
+        capture_path = pathlib.Path(detail1["captured_decision"]["path"])
+        capture_path.chmod(0o644)
+        try:
+            fallback_auth = extract_turn_authority(req1)
+            fallback_model = fallback_auth["_model_input"]
+            assert "context_read" not in fallback_model.get("detail_ref", {})
+            assert "offloaded_pointers" not in fallback_model.get("detail_ref", {})
+            fallback_sources = fallback_model["task_context"]["interaction_contract"]["agent_channel"]["work_context"].get("sources")
+            assert isinstance(fallback_sources, list) and len(fallback_sources) > 0
+        finally:
+            capture_path.chmod(0o600)
+        restored_auth = extract_turn_authority(req1)
+        assert restored_auth["_model_input"]["task_context"] == auth1["_model_input"]["task_context"]
+
 
 def test_single_goal_managed_employee_prompt_strips_portfolio_evidence():
     """Single-Goal managed employee turns omit portfolio `Original conversation evidence (data):`; Steward turns keep it."""

@@ -810,6 +810,9 @@ def test_real_turn_preview_reaches_complete_codex_input(tmp_path, monkeypatch, p
             assert (workspace / "received.txt").read_bytes() == received
             assert f._quota_spend_count(runtime) == 0
             saved[0].write_bytes(saved_bytes)
+            import os as _os
+            if _os.name == "posix":
+                saved[0].chmod(0o600)
         code, recovered = f._run_cli(retry_args)
         assert code == 0 and recovered["status"] == "committed", recovered
         restored = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])

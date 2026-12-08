@@ -986,13 +986,15 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
   }
 
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
+  // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
+  const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
   const interaction = jsonObject(thin.interaction_contract);
   const agent = jsonObject(interaction?.agent_channel);
   const work = jsonObject(agent?.work_context);
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
-    if (Array.isArray(origWork?.sources) && origWork.sources.length > 0 && Object.hasOwn(compactWork, "sources")) {
+    if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0 && Object.hasOwn(compactWork, "sources")) {
       const origSources = origWork.sources;
       const pointer = "/interaction_contract/agent_channel/work_context/sources";
       recordOffload(pointer, origSources);
@@ -1085,10 +1087,13 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
       row.status !== "empty" && row.status !== "not_applicable");
     if (active.length > 0) {
       thin.turn_start_capability_hook_dispatch = {
+        ...(Array.isArray(origHooks.failures) ? {failures: origHooks.failures} : {}),
         results: active.map(row => ({
           ...(typeof row.hook_id === "string" ? {hook_id: row.hook_id} : {}),
           ...(typeof row.capability_id === "string" ? {capability_id: row.capability_id} : {}),
           ...(typeof row.status === "string" ? {status: row.status} : {}),
+          ...(typeof row.observation_count === "number" ? {observation_count: row.observation_count} : {}),
+          ...(typeof row.agent_read_required === "boolean" ? {agent_read_required: row.agent_read_required} : {}),
           ...(typeof row.error_code === "string" ? {error_code: row.error_code} : {}),
         })),
         offloaded: true,
@@ -1152,10 +1157,10 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
     };
   }
 
-  // 7. Offload heavy autonomous_replan_obligation.replan_context when oversized.
+  // 7. Offload heavy autonomous_replan_obligation.replan_context when oversized on non-replan turns.
   const replanObligation = jsonObject(thin.autonomous_replan_obligation);
   const origReplanObligation = jsonObject(decision.autonomous_replan_obligation);
-  if (replanObligation && origReplanObligation && Object.hasOwn(replanObligation, "replan_context")
+  if (!isReplanTurn && replanObligation && origReplanObligation && Object.hasOwn(replanObligation, "replan_context")
       && jsonByteLength(replanObligation.replan_context) > THIN_INLINE_SECTION_CAP_BYTES) {
     const pointer = "/autonomous_replan_obligation/replan_context";
     recordOffload(pointer, origReplanObligation.replan_context);

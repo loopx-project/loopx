@@ -119,9 +119,33 @@ test("undeclared check absence inherits approved workspace writes while keeping 
 });
 
 test("OAR antigravity native Task policy discloses unrestricted_explicit and never claims Codex sandboxes", () => {
+  // Without checkpointed_boundary_authority, an explicit unrestricted_explicit OAR antigravity
+  // session with active lease admits workspace_write unless Goal boundary sets write_scope: [].
   const input = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
-  const advisory = canonicalNativeTaskSandboxPolicy(input);
-  assert.deepEqual(advisory, {
+  const writableNoCba = canonicalNativeTaskSandboxPolicy(input);
+  assert.deepEqual(writableNoCba, {
+    type: "unrestricted_explicit",
+    permissionMode: "unrestricted_explicit",
+    oarRuntimeId: "antigravity",
+    sandboxEnforced: false,
+    readOnlyEnforced: false,
+    workspacePath: "/exercise",
+    admittedWriteScope: "workspace_write",
+  });
+  const readOnlyBoundaryInput = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
+  readOnlyBoundaryInput.authority.goal_boundary = {write_scope: []};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(readOnlyBoundaryInput), {
+    type: "unrestricted_explicit",
+    permissionMode: "unrestricted_explicit",
+    oarRuntimeId: "antigravity",
+    sandboxEnforced: false,
+    readOnlyEnforced: false,
+    workspacePath: "/exercise",
+    admittedWriteScope: "read_only_advisory",
+  });
+  const narrowLeaseInput = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
+  narrowLeaseInput.task_lease.write_scopes = ["cart.py"];
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(narrowLeaseInput), {
     type: "unrestricted_explicit",
     permissionMode: "unrestricted_explicit",
     oarRuntimeId: "antigravity",

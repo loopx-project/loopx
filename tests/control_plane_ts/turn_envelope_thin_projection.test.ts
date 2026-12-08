@@ -14,7 +14,11 @@ function applyChanges(source: Record<string, unknown>, projection: Record<string
     }
     const last = path[path.length - 1];
     if (raw.remove) {
-      delete (cursor as Record<string | number, unknown>)[last];
+      if (Array.isArray(cursor) && typeof last === "number") {
+        cursor.splice(last, 1);
+      } else {
+        delete (cursor as Record<string | number, unknown>)[last];
+      }
     } else {
       (cursor as Record<string | number, unknown>)[last] = structuredClone(raw.value);
     }
@@ -93,7 +97,7 @@ function makeHeavyDecision(sourcePayload: string, todoNote: string): Record<stri
       required_reads: [],
       results: [
         {hook_id: "hook.a", capability_id: "cap.a", status: "empty", observation_count: 0},
-        {hook_id: "hook.b", capability_id: "cap.b", status: "observed", observation_count: 1, readback: {blob: "z".repeat(4000)}},
+        {hook_id: "hook.b", capability_id: "cap.b", status: "observed", observation_count: 1, agent_read_required: true, readback: {blob: "z".repeat(4000)}},
       ],
     },
     goal_boundary: {
@@ -234,4 +238,15 @@ test("thin captured projection compacts >250KB decision to <=8KB with stable sec
   const inlineContext = applyChanges(decision1, inlineResult.model_context_changes as Record<string, unknown>);
   const inlineSources = (((inlineContext.interaction_contract as Record<string, unknown>).agent_channel as Record<string, unknown>).work_context as Record<string, unknown>).sources as unknown[];
   assert.equal(inlineSources.length, 3);
+
+  // 4. Active turn-start hook rows preserve failures, observation_count, and agent_read_required.
+  const hooks = thinContext1.turn_start_capability_hook_dispatch as Record<string, unknown>;
+  assert.deepEqual(hooks.failures, []);
+  const hookRows = hooks.results as Array<Record<string, unknown>>;
+  assert.equal(hookRows.length, 1);
+  assert.equal(hookRows[0].hook_id, "hook.b");
+  assert.equal(hookRows[0].status, "observed");
+  assert.equal(hookRows[0].observation_count, 1);
+  assert.equal(hookRows[0].agent_read_required, true);
+  assert.equal("readback" in hookRows[0], false);
 });

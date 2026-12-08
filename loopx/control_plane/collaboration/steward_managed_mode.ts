@@ -1785,10 +1785,15 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     && authority.normal_delivery_allowed === true && (validation.state === "ready" || undeclaredTask))) {
     throw new EffectRuntimeRequestError("native host policy requires the original admitted Task, validation and execution lease");
   }
-  const approval = jsonObject(projectTurnBoundary(authority).checkpointed_boundary_authority);
+  const boundary = projectTurnBoundary(authority);
+  const approval = jsonObject(boundary.checkpointed_boundary_authority);
   if (params.host === "oar") {
     // OAR Antigravity cannot enforce Codex readOnly/workspaceWrite sandboxes;
     // require the exact active execution lease and disclose unrestricted_explicit honestly.
+    // Because the owner already opened the OAR Antigravity session explicitly with
+    // unrestricted_explicit and authority.normal_delivery_allowed === true, grant
+    // workspace_write unless the Goal boundary explicitly sets write_scope: [] read-only
+    // or the active lease restricts write_scopes to a narrower non-wildcard scope.
     if (params.oar_runtime_id !== "antigravity") {
       throw new EffectRuntimeRequestError("native OAR host policy requires antigravity unrestricted_explicit runtime");
     }
@@ -1804,9 +1809,8 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
       throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
     }
     const workspace = paths.resolve(actor.workspace_path);
-    const hasWorkspaceWriteGrant = approval?.schema_version === "checkpointed_boundary_authority_v0"
-      && Array.isArray(approval.active_write_scope)
-      && approval.active_write_scope.includes("**")
+    const explicitReadOnlyBoundary = Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0;
+    const hasWorkspaceWriteGrant = !explicitReadOnlyBoundary
       && (lease.write_scopes.length === 0 || lease.write_scopes.includes("**"));
     return {
       type: "unrestricted_explicit",
