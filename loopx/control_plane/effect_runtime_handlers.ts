@@ -113,6 +113,14 @@ function settlementIdentityInput(
       `${label}.replan_obligation_id`,
     ),
     ...(input.request_subject === undefined ? {} : {request_subject: executionRequestSubject(input.request_subject)}),
+    ...(input.work_lane_obligation_id === undefined
+      ? {}
+      : {
+          work_lane_obligation_id: optionalString(
+            input.work_lane_obligation_id,
+            `${label}.work_lane_obligation_id`,
+          ),
+        }),
   };
 }
 
