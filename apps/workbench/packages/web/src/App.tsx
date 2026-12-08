@@ -4128,68 +4128,24 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           {/* On wide desktop (>= 1240px) the overview lives in the right rail so the top bar never
               stacks a duplicate overview button and keeps only a quiet overflow action. Narrow
               windows and phones hide the rail and keep the complete original top-bar controls. */}
-          {(selected || onSteward) && (
-            <div className={`topbar-actions${onSteward ? ' steward-actions' : ''}`}>
-              {/* The thread at a glance: one panel for the team, the plan, the changes, the pictures
-                  and the files. On the steward, quiet glass circles keep the chat unobstructed. */}
-              {!showRightRail && (onSteward || api && hostUp) && (overviewDock ? (
-                onSteward ? (
-                  <button
-                    type="button"
-                    className={`steward-board-entry${stewardBoardShown ? ' active' : ''}${stewardBoardModel.topbarBadge ? ` is-${stewardBoardModel.topbarBadge.tone}` : ''}`}
-                    data-testid="steward-board-entry"
-                    data-board-badge-lane={stewardBoardModel.topbarBadge?.lane ?? 'none'}
-                    data-board-badge-count={stewardBoardModel.topbarBadge?.count ?? 0}
-                    aria-label={t('loopx.stewardBoard.entryAria', stewardBoardModel.topbarBadge?.count ?? 0)}
-                    aria-expanded={stewardBoardShown}
-                    aria-busy={overviewBusy}
-                    onClick={() => {
-                      if (stewardBoardShown) closeStewardBoard();
-                      else openStewardBoard();
-                    }}
-                  >
-                    {stewardBoardModel.topbarBadge ? (
-                      <span
-                        className={`steward-board-entry-dot is-${stewardBoardModel.topbarBadge.tone}`}
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                    <span>{t('loopx.stewardBoard.entryLabel')}</span>
-                    {stewardBoardModel.topbarBadge && stewardBoardModel.topbarBadge.count > 0 && (
-                      <span className="steward-board-entry-count">
-                        {stewardBoardModel.topbarBadge.count}
-                      </span>
-                    )}
-                  </button>
-                ) : (
-                <button
-                  type="button"
-                  className={`icon-btn topbar-overview${overviewShown ? ' on' : ''}${overviewNeeds ? ' attention' : ''}`}
-                  aria-label={t('overview.label')}
-                  aria-pressed={overviewShown}
-                  aria-busy={overviewBusy}
-                  title={overviewNeeds ? t('overview.needsYou', overviewNeeds) : t('overview.label')}
-                  onClick={() => {
-                    if (desktop === 'open' || sideOpen) {
-                      clearOverviewPanels();
-                      setActiveOverviewOpen(true);
-                    } else {
-                      setActiveOverviewOpen(!activeOverviewOpen);
-                    }
-                  }}
-                >
-                  <IconOverview />
-                  {overviewNeeds > 0 && <span className="topbar-badge">{overviewNeeds}</span>}
-                </button>
-                )
-              ) : onSteward ? (
+          {(selected || onSteward) && (() => {
+            const renderStewardBoardEntry = () => {
+              const badgeCount = stewardBoardModel.topbarBadge?.count ?? 0;
+              const badgeLane = stewardBoardModel.topbarBadge?.lane ?? 'none';
+              const inProgCount = stewardBoardModel.counts.inProgressCount;
+              const entrySummary = badgeLane === 'needs_you' && inProgCount > 0
+                ? t('loopx.stewardBoard.entryAriaWithInProgress', badgeCount, inProgCount)
+                : t('loopx.stewardBoard.entryAria', badgeCount);
+              return (
                 <button
                   type="button"
                   className={`steward-board-entry${stewardBoardShown ? ' active' : ''}${stewardBoardModel.topbarBadge ? ` is-${stewardBoardModel.topbarBadge.tone}` : ''}`}
                   data-testid="steward-board-entry"
-                  data-board-badge-lane={stewardBoardModel.topbarBadge?.lane ?? 'none'}
-                  data-board-badge-count={stewardBoardModel.topbarBadge?.count ?? 0}
-                  aria-label={t('loopx.stewardBoard.entryAria', stewardBoardModel.topbarBadge?.count ?? 0)}
+                  data-board-badge-lane={badgeLane}
+                  data-board-badge-count={badgeCount}
+                  data-board-in-progress-count={inProgCount}
+                  aria-label={entrySummary}
+                  title={entrySummary}
                   aria-expanded={stewardBoardShown}
                   aria-busy={overviewBusy}
                   onClick={() => {
@@ -4210,7 +4166,35 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     </span>
                   )}
                 </button>
-              ) : (
+              );
+            };
+            return (
+            <div className={`topbar-actions${onSteward ? ' steward-actions' : ''}`}>
+              {/* The thread at a glance: one panel for the team, the plan, the changes, the pictures
+                  and the files. On the steward, one standing Matters entry owns the board across desktop and mobile. */}
+              {!showRightRail && (onSteward || api && hostUp) && (overviewDock ? (
+                onSteward ? renderStewardBoardEntry() : (
+                <button
+                  type="button"
+                  className={`icon-btn topbar-overview${overviewShown ? ' on' : ''}${overviewNeeds ? ' attention' : ''}`}
+                  aria-label={t('overview.label')}
+                  aria-pressed={overviewShown}
+                  aria-busy={overviewBusy}
+                  title={overviewNeeds ? t('overview.needsYou', overviewNeeds) : t('overview.label')}
+                  onClick={() => {
+                    if (desktop === 'open' || sideOpen) {
+                      clearOverviewPanels();
+                      setActiveOverviewOpen(true);
+                    } else {
+                      setActiveOverviewOpen(!activeOverviewOpen);
+                    }
+                  }}
+                >
+                  <IconOverview />
+                  {overviewNeeds > 0 && <span className="topbar-badge">{overviewNeeds}</span>}
+                </button>
+                )
+              ) : onSteward ? renderStewardBoardEntry() : (
                 <Popover
                   key={`${hostId ?? ''}:${selected!.id}`}
                   label={t('overview.label')}
@@ -4258,7 +4242,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 <IconMore />
               </button>}
             </div>
-          )}
+            );
+          })()}
         </header>}
 
         {backStrip && (

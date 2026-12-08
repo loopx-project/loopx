@@ -972,6 +972,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if conversation_scope(session)["kind"] == "owner_goal"
                     else None
                 )
+                adapter._managed_read_turn_guard = None
             else:
                 from .capabilities.native_chat.antigravity_adapter import AntigravityAdapter
                 if isinstance(adapter, AntigravityAdapter):
