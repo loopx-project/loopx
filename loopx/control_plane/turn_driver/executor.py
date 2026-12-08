@@ -1609,6 +1609,20 @@ def _read_retained_turn_result(
     return payload
 
 
+def _preview_turn_execution(
+    plan: Mapping[str, Any], transaction: Mapping[str, Any], *,
+    host_runner: HostRunner | None, resume_existing_turn: bool,
+    host_projection: Mapping[str, Any], effects: Mapping[str, bool],
+) -> dict[str, Any]:
+    role_write_scope = (
+        lambda request: _native_role_write_scope(request, host_runner)
+    ) if isinstance(host_runner, JournaledRoleHostRunner) else None
+    validate_turn_preview_request(
+        plan, transaction, resume_existing_turn=resume_existing_turn, role_write_scope=role_write_scope,
+    )
+    return preview_execution_payload(plan, host_projection, effects)
+
+
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1669,14 +1683,10 @@ def run_loopx_turn_once(
         "scheduler_acknowledged": False,
     }
     if not execute:
-        role_write_scope = (
-            lambda request: _native_role_write_scope(request, host_runner)
-        ) if isinstance(host_runner, JournaledRoleHostRunner) else None
-        validate_turn_preview_request(
-            plan, transaction_plan, resume_existing_turn=resume_existing_turn,
-            role_write_scope=role_write_scope,
+        return _preview_turn_execution(
+            plan, transaction_plan, host_runner=host_runner, resume_existing_turn=resume_existing_turn,
+            host_projection=host_projection, effects=empty_effects,
         )
-        return preview_execution_payload(plan, host_projection, empty_effects)
     request_builder = TurnHostReplayRequest(explicit_replay=execute and explicit_replay)
     request, turn_key = resolve_turn_request_or_quiet_wait(
         plan=plan, transaction_plan=transaction_plan, execute=execute,
