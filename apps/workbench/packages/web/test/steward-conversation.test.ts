@@ -565,10 +565,9 @@ test('a delayed session open from the prior token never sends into the new owner
   }
 });
 
-test('pending waiting Goals float in a quiet orb chip above the steward composer and open a bounded tray on demand', async () => {
+test('pending waiting Goals surface in at most 2 quiet pills above the steward composer and open the StewardBoard on click', async () => {
   let renderer: ReactTestRenderer | undefined;
-  const openedGoals: string[] = [];
-  const openedThreads: string[] = [];
+  const openedLanes: Array<string | undefined> = [];
   let overviewClicks = 0;
   const waitingGoals = Array.from({ length: 6 }, (_, i) => ({
     goalId: `g-${i + 1}`,
@@ -583,30 +582,30 @@ test('pending waiting Goals float in a quiet orb chip above the steward composer
         failure: null,
         deferSessionOpen: true,
         waitingGoals,
-        onOpenGoal: (id: string) => { openedGoals.push(id); },
-        onOpenThread: (id: string) => { openedThreads.push(id); },
+        onOpenBoard: (lane?: string) => { openedLanes.push(lane); },
         onOpenGoalsOverview: () => { overviewClicks++; },
       }), { createNodeMock: () => ({ scrollIntoView() {} }) });
     });
-    const orb = renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' });
-    assert.equal(orb.props['aria-expanded'], false);
-    assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'tray stays closed until tapped');
+    const pill = renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' });
+    assert.equal(pill.props['data-steward-quiet-count'], 6);
+    assert.equal(pill.props['aria-expanded'], false);
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'no floating half-screen tray in chat');
 
-    await act(async () => orb.props.onClick());
-    assert.equal(renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props['aria-expanded'], true);
-    const rows = renderer!.root.findAllByProps({ className: 'steward-tray-row' });
-    assert.equal(rows.length, 5, 'tray caps visible items at 5 with an overview overflow button');
+    await act(async () => pill.props.onClick());
+    assert.deepEqual(openedLanes, ['needs_you']);
+    assert.equal(overviewClicks, 0);
 
-    await act(async () => rows[0]!.props.onClick());
-    assert.deepEqual(openedThreads, ['thread-bound-1']);
-    assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'clicking a row closes the tray');
-
-    await act(async () => renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props.onClick());
-    await act(async () => renderer!.root.findAllByProps({ className: 'steward-tray-row' })[1]!.props.onClick());
-    assert.deepEqual(openedGoals, ['g-2']);
-
-    await act(async () => renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props.onClick());
-    await act(async () => renderer!.root.findByProps({ className: 'steward-tray-more' }).props.onClick());
+    // Falls back to onOpenGoalsOverview when onOpenBoard is omitted.
+    await act(async () => {
+      renderer!.update(createElement(StewardConversation, {
+        token: 'orb-token',
+        failure: null,
+        deferSessionOpen: true,
+        waitingGoals,
+        onOpenGoalsOverview: () => { overviewClicks++; },
+      }));
+    });
+    await act(async () => renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props.onClick());
     assert.equal(overviewClicks, 1);
   } finally {
     await act(async () => renderer?.unmount());

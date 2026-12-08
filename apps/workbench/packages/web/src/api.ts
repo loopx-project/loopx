@@ -284,6 +284,7 @@ export type StewardInlineCard =
       threadTitle: string;
       turnId: string;
       question: string;
+      headline?: string;
       options: string[];
       verbatimVerified: true;
       detectedAt: string;
@@ -412,6 +413,53 @@ export interface StewardSupervisionStatus {
   recentEvents?: StewardSupervisionEventRecord[];
 }
 
+export type StewardReviewAgeBucket = 'recent' | 'stale_backlog';
+
+export interface WorkerCloseoutArtifact {
+  kind: string;
+  ref: string;
+}
+
+export interface WorkerCloseout {
+  status: 'done' | 'not_done' | 'blocked';
+  merged: 'yes' | 'no' | null;
+  deployed: 'yes' | 'no' | null;
+  did: string[];
+  artifacts: WorkerCloseoutArtifact[];
+  verified: string | null;
+  missing: string | null;
+  waiting: string | null;
+  unblock: 'user' | 'agent' | 'other' | null;
+  next: string | null;
+  verification: 'agent_reported';
+}
+
+export interface StewardTaskReviewRecord {
+  id: string;
+  taskId: string;
+  threadId: string | null;
+  turnId: string | null;
+  round: number;
+  verdict: 'accepted' | 'rework' | 'escalated' | 'pending_verification';
+  blockingCount: number;
+  findings: StewardReviewFinding[];
+  summary: string;
+  gitEvidence: string | null;
+  closeout: WorkerCloseout | null;
+  reviewerThreadId: string | null;
+  createdAt: string;
+}
+
+export type StewardBatchReviewAction = 'accept' | 'dismiss';
+
+export interface StewardBatchReviewResult {
+  ok: true;
+  action: StewardBatchReviewAction;
+  updated: string[];
+  skipped: Array<{ taskId: string; reason: string }>;
+  failed: Array<{ taskId: string; error: string }>;
+}
+
 export interface StewardSurfaceItem {
   id: string;
   kind: 'task' | 'thread';
@@ -427,6 +475,8 @@ export interface StewardSurfaceItem {
   supervisionGrant?: StewardSupervisionGrant | null;
   reviewStatus?: string | null;
   reviewSummary?: string | null;
+  reviewAgeBucket?: StewardReviewAgeBucket;
+  summarySource?: 'worker_closeout' | 'thread_report' | 'criteria_count';
   updatedAt: string;
 }
 
@@ -587,6 +637,8 @@ export interface StewardSurfaceSnapshot {
     coreActions?: number;
     inProgress: number;
     stewardReviewing: number;
+    stewardReviewingRecent?: number;
+    stewardReviewingBacklog?: number;
     openConcerns: number;
     dueFollowups: number;
   };
@@ -2060,6 +2112,32 @@ export class Api {
     body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
+  }
+  stewardTaskReviews(
+    taskId: string,
+    limit = 5,
+    signal?: AbortSignal,
+  ): Promise<{ reviews: StewardTaskReviewRecord[] }> {
+    const q = new URLSearchParams();
+    if (limit > 0) q.set('limit', String(limit));
+    const suffix = q.toString();
+    return this.request(
+      'GET',
+      `/api/steward/tasks/${encodeURIComponent(taskId)}/reviews${suffix ? `?${suffix}` : ''}`,
+      undefined,
+      { signal },
+    );
+  }
+  stewardBatchReviewTasks(
+    taskIds: readonly string[],
+    action: StewardBatchReviewAction,
+    reason?: string,
+  ): Promise<StewardBatchReviewResult> {
+    return this.request('POST', '/api/steward/tasks/review/batch', {
+      taskIds: [...taskIds],
+      action,
+      ...(reason ? { reason } : {}),
+    });
   }
   stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/promote-goal`, body);
