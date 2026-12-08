@@ -497,6 +497,30 @@ def _validate_agent_session_scope(
         raise ValueError("agent session scope requires a Codex conversation host")
 
 
+def _project_turn_plan_route(
+    route: LoopXTurnRoute,
+    *,
+    effective_action: object,
+    would_invoke_host: bool,
+    selected_todo: Mapping[str, Any],
+    projection: Mapping[str, Any],
+) -> dict[str, Any]:
+    payload = {
+        "schema_version": "loopx_turn_route_v0",
+        "kind": route.value,
+        "effective_action": effective_action,
+        "would_invoke_host": would_invoke_host,
+        "host_invocation_allowed": False,
+        "selected_todo": selected_todo or None,
+    }
+    if route is LoopXTurnRoute.BLOCKED and "material_review_source" in projection:
+        payload.update(
+            material_review_source=projection["material_review_source"],
+            reason="The captured Inbox page has no managed execution binding.",
+        )
+    return payload
+
+
 def build_loopx_turn_plan(
     turn_envelope: Mapping[str, Any],
     *,
@@ -666,17 +690,10 @@ def build_loopx_turn_plan(
         },
         "scheduler_execution_context": context_projection,
         "session": session,
-        "route": {
-            "schema_version": "loopx_turn_route_v0",
-            "kind": route.value,
-            "effective_action": envelope.get("effective_action"),
-            "would_invoke_host": would_invoke_host,
-            "host_invocation_allowed": False,
-            "selected_todo": selected_todo or None,
-            **({"material_review_source": projection["material_review_source"],
-                "reason": "The captured Inbox page has no managed execution binding."}
-               if route is LoopXTurnRoute.BLOCKED and "material_review_source" in projection else {}),
-        },
+        "route": _project_turn_plan_route(
+            route, effective_action=envelope.get("effective_action"), would_invoke_host=would_invoke_host,
+            selected_todo=selected_todo, projection=projection,
+        ),
         "transaction": transaction,
         "effects": {
             "host_invoked": False,
