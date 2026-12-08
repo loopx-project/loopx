@@ -5,7 +5,7 @@ import { HttpError } from './errors.js';
 import { buildPushCard, digestColor, oneLine, redactEmails, type PushCardInput } from './feishu-card.js';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
 import { LAST_BRIEF_KEY, type BriefKind, type PersonalBrief, type LastPersonalBrief } from './personal-brief.js';
-import { DEFAULT_QUIET_HOURS, KeyedCoalescer, isClock, isQuietAt, isTimeZone, quietEndsAt, tierOf, type QuietHours } from './push-coalescer.js';
+import { DEFAULT_QUIET_HOURS, KeyedCoalescer, isClock, isQuietAt, isTimeZone, quietEndsAt, tierOf, type CoalesceFlush, type QuietHours } from './push-coalescer.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 
@@ -156,9 +156,10 @@ export class PushService {
     }
     this.store.saveHubSetting('push', next);
     // Nothing waits on under new settings the way it did under the old ones.
-    if (before.coalesceEnabled && next.coalesceEnabled === false) for (const flush of this.coalescer.takeAll()) this.digest(flush.entries.map(entry => entry.value), flush.total, 'merged');
+    if (before.coalesceEnabled && next.coalesceEnabled === false) for (const flush of this.coalescer.takeAll()) this.release(flush);
     void this.settle();
-    return next;
+    // What was saved, as it is used: the parts it left out are filled in, the same as a read gives.
+    return this.view();
   }
   private run(args: string[], input = ''): Promise<string> {
     const env = { ...(this.options.env ?? process.env) };
@@ -191,7 +192,7 @@ export class PushService {
   }
   /** Whether this lark-cli takes a card, asked of its help text and never of a real send. A no is asked again later: the CLI may be installed or updated. */
   private async cards(): Promise<boolean> {
-    const now = Date.now();
+    const now = this.now();
     if (this.cardSupport && (this.cardSupport.ok || now - this.cardSupport.at < 600_000)) return this.cardSupport.ok;
     let ok = false;
     try { const help = await this.run(['help', 'im', '+messages-send']); ok = help.includes('--content') && help.includes('interactive'); } catch { ok = false; }
@@ -231,12 +232,13 @@ export class PushService {
   async settle(): Promise<void> {
     if (this.stopped) return;
     const now = this.now(), settings = this.view();
-    for (const flush of this.coalescer.due(now)) this.digest(flush.entries.map(entry => entry.value), flush.total, 'merged');
+    for (const flush of this.coalescer.due(now)) this.release(flush);
     // The night over, everything it kept back goes out together, whatever was set to pass since.
+    // Released is what a digest took. What a limit took instead is dropped, and leaves the list as one cleared does.
     const waiting = this.held.filter(item => !item.released);
     if (waiting.length && !isQuietAt(now, settings.quietHours)) {
-      for (const item of waiting) item.released = true;
-      this.digest(waiting, waiting.length, 'held');
+      if (this.digest(waiting, waiting.length, 'held')) for (const item of waiting) item.released = true;
+      else for (const item of waiting) this.held.splice(this.held.indexOf(item), 1);
     }
     this.arm();
     while (!this.stopped && (this.queue.length || this.working)) await this.drain();
@@ -256,7 +258,9 @@ export class PushService {
   private onEvent(ev: StoredEvent, again = false): void {
     if (!ev.threadId || this.stopped) return;
     const end = turnOutcome(ev);
-    if (end || ev.type === 'turn.started') this.waits.delete(ev.threadId);
+    // Heard once, a turn that starts or ends clears what the thread waited for. Heard again for the chat, long after,
+    // it is the news of a turn that is over: a newer one may be waiting, and keeps what is its own.
+    if (!again && (end || ev.type === 'turn.started')) this.waits.delete(ev.threadId);
     if (ev.type === 'approval.resolved' || ev.type === 'input.resolved') {
       this.waits.get(ev.threadId)?.delete(String(ev.data.approvalId ?? ev.data.inputId));
       return;
@@ -303,7 +307,8 @@ export class PushService {
       if (this.stoodBack.size > 500) this.stoodBack.delete(this.stoodBack.values().next().value!);
       return;
     }
-    this.enqueue(kind, ev.threadId, `${ev.threadId}:${ev.seq}`, (kind === 'notice' || kind === 'confirmation') ? String(ev.data.text ?? '') : undefined);
+    // The push that says after the chat what the chat was to say is another record, under a key of its own.
+    this.enqueue(kind, ev.threadId, again ? `${ev.threadId}:${ev.seq}:again` : `${ev.threadId}:${ev.seq}`, (kind === 'notice' || kind === 'confirmation') ? String(ev.data.text ?? '') : undefined);
   }
   private record(kind: PushKind, threadId: string | null, key: string, brief?: PersonalBrief): PushRecord {
     const record: PushRecord = { key, at: new Date(this.now()).toISOString(), kind, threadId, title: brief?.title ?? (threadId ? this.store.getThread(threadId)?.title : undefined) ?? 'LoopX', result: 'queued', reason: null };
@@ -314,7 +319,7 @@ export class PushService {
     const settings = this.view(), now = this.now();
     const record = this.record(kind, threadId, key, brief);
     for (const [id, at] of this.notices) if (now - at >= 60000) this.notices.delete(id);
-    this.hourly = this.hourly.filter(t => now - t < 3600000);
+    this.pruneHourly(now);
     const last = threadId ? this.notices.get(threadId) : undefined;
     const urgent = tierOf(kind) === 'p0';
     // Only a routine push gives way to a limit. An urgent one is never dropped for one.
@@ -327,17 +332,18 @@ export class PushService {
     const time = this.clock(now);
     const firstLine = (kind === 'notice' || kind === 'confirmation') && notice !== undefined ? notice.split('\n')[0] : '';
     const item: Waiting = { record, kind, threadId, summary: redactEmails(oneLine(`${time} ${labels[kind]} · ${record.title}${firstLine ? `：${firstLine}` : ''}`)) };
+    // A notice counts from here, whether it goes out now, waits for a digest or for the night: a minute of quiet is not got around by either.
+    if (kind === 'notice' && threadId) this.notices.set(threadId, now);
     if (this.quiet(now, settings, urgent)) { this.hold(item); return record; }
     if (!urgent && settings.coalesceEnabled) {
       const bucket = kind === 'scheduled' ? 'scheduled' : threadId ? `thread:${threadId}` : null;
       if (bucket) {
         const { action, flushes } = this.coalescer.offer(bucket, { at: now, summary: item.summary, value: item }, now);
-        for (const flush of flushes) this.digest(flush.entries.map(entry => entry.value), flush.total, 'merged');
+        for (const flush of flushes) this.release(flush);
         if (action === 'merge') { record.reason = 'coalesced'; this.arm(); return record; }
       }
     }
     this.hourly.push(now);
-    if (kind === 'notice' && threadId) this.notices.set(threadId, now);
     this.queue.push({ marks: [record], payload: this.payload(record, kind, threadId, notice, brief, settings, time), settings, ...(brief ? { brief: { kind: kind as BriefKind, text: `${brief.title}\n${brief.text}` } } : {}) });
     void this.drain();
     this.arm();
@@ -358,15 +364,24 @@ export class PushService {
       : { kind, tag: labels[kind], title: record.title, subtitle: `${who} · ${time}`, ...(notice !== undefined ? { text: notice } : {}), url: link || undefined };
     return { key: record.key, markdown: redactEmails(markdown), bare: redactEmails(bare), card };
   }
-  /** One message for several pushes, each of which has waited: routine ones that crowded together, or what quiet hours kept back. */
-  private digest(items: Waiting[], total: number, source: 'merged' | 'held'): void {
-    if (!items.length) return;
-    const marks = items.map(item => item.record), now = this.now(), settings = this.view();
-    const urgent = items.some(item => tierOf(item.kind) === 'p0');
-    if (!settings.enabled) return this.finish(marks, 'dropped', 'push_disabled');
+  /** The digest of one merge window: its newest pushes have a line, the earliest are counted, and it stands for all of them. */
+  private release(flush: CoalesceFlush<Waiting>): void {
+    this.digest(flush.entries.map(entry => entry.value), flush.total, 'merged', flush.leftOut.map(entry => entry.value));
+  }
+  /**
+   * One message for several pushes, each of which has waited: routine ones that crowded together, or
+   * what quiet hours kept back. `counted` are those it counts without a line of their own. True once
+   * the message is queued; false when it is not to be, every push of it dropped or held instead.
+   */
+  private digest(items: Waiting[], total: number, source: 'merged' | 'held', counted: Waiting[] = []): boolean {
+    if (!items.length) return false;
+    const all = [...counted, ...items], marks = all.map(item => item.record), now = this.now(), settings = this.view();
+    const urgent = all.some(item => tierOf(item.kind) === 'p0');
+    if (!settings.enabled) { this.finish(marks, 'dropped', 'push_disabled'); return false; }
     // A digest is one routine message. One that speaks for a night's urgent pushes is not held back again.
-    if (!urgent && this.hourly.length >= HOURLY_LIMIT) { this.dropped += marks.length; return this.finish(marks, 'dropped', 'hourly_rate_limit'); }
-    if (isQuietAt(now, settings.quietHours)) { for (const item of items) this.hold(item); return; }
+    this.pruneHourly(now);
+    if (!urgent && this.hourly.length >= HOURLY_LIMIT) { this.dropped += marks.length; this.finish(marks, 'dropped', 'hourly_rate_limit'); return false; }
+    if (isQuietAt(now, settings.quietHours)) { for (const item of all) this.hold(item); return false; }
     this.hourly.push(now);
     const threadId = items[0].threadId;
     const oneThread = items.every(item => item.threadId === threadId);
@@ -383,10 +398,13 @@ export class PushService {
     const key = `digest-${createHash('sha1').update(marks.map(record => record.key).join('\n')).digest('hex').slice(0, 32)}`;
     this.queue.push({ marks, settings, payload: { key, markdown: redactEmails(markdown), bare: redactEmails(bare), card } });
     void this.drain();
+    return true;
   }
   private finish(marks: PushRecord[], result: PushRecord['result'], reason: string): void {
     for (const record of marks) { record.result = result; record.reason = reason; }
   }
+  /** Forgets the sends of more than an hour ago: the limit is on what went out this hour, not on what once did. */
+  private pruneHourly(now: number): void { this.hourly = this.hourly.filter(t => now - t < 3_600_000); }
   private hold(item: Waiting): void {
     item.record.result = 'queued'; item.record.reason = 'held_quiet_hours';
     this.held.push({ ...item, at: this.now(), released: false });
@@ -431,9 +449,11 @@ export class PushService {
         const identity = await this.identity();
         const recipient = item.settings.recipient || identity.recipient;
         if (!identity.botReady || !recipient) { mark('failed', identity.reason ?? 'recipient_missing'); continue; }
-        // The card first where the CLI takes it, then markdown. The bare line is the last try once Feishu refused content,
-        // or once the card and the markdown both failed whatever the CLI said of them.
+        // The card first where the CLI takes it, then markdown. The bare line is the last try once Feishu refused the content:
+        // said by its code, or guessed at once two tries failed that were neither a timeout nor a missing CLI. Those two are
+        // not the content's doing, and are retried as they were, whole.
         const plan: Array<'card' | 'markdown' | 'bare'> = item.settings.cardEnabled && await this.cards() ? ['card', 'markdown'] : ['markdown'];
+        let faults = 0;
         for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
           const step = plan[Math.min(attempt, plan.length - 1)];
           try {
@@ -446,7 +466,8 @@ export class PushService {
             break;
           } catch (e) {
             const reason = (e as Error).message;
-            if ((reason === 'content_rejected' || (step === 'markdown' && plan[0] === 'card')) && !plan.includes('bare')) plan.push('bare');
+            if (reason !== 'timeout' && reason !== 'cli_missing') faults++;
+            if ((reason === 'content_rejected' || faults >= 2) && !plan.includes('bare')) plan.push('bare');
             mark(attempt === 2 ? 'failed' : 'queued', reason);
             if (attempt < 2) await this.pause(attempt);
           }

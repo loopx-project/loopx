@@ -484,3 +484,204 @@ test('when the chat reports giving up, only a push that stood back for it is sai
     assert.deepEqual((await chat.push.status()).records.slice(0, 2).map(({ kind, result, reason }) => [kind, result, reason]), [['question', 'sent', null], ['question', 'dropped', 'covered_by_feishu_chat']]);
   } finally { await chat.close(); }
 });
+
+for (const late of [10 * MINUTE, 31 * MINUTE]) test(`an urgent push ${late === 10 * MINUTE ? 'at the moment a digest is due' : 'after its window closed without it'} costs the digest nothing`, async () => {
+  // The urgent push asks for the timer itself, which replaces the one the digest had asked for.
+  const armed: Array<{ ms: number; fire: () => void; cancelled: boolean }> = [];
+  const h = await setup({ timer: (fire, ms) => { const entry = { ms, fire, cancelled: false }; armed.push(entry); return () => { entry.cancelled = true; }; } }); try {
+    h.push.putSettings({ enabled: true });
+    h.manager.notice(h.thread.id, '第一条'); await wait(() => h.sent().length === 1);
+    h.advance(MINUTE); h.manager.notice(h.thread.id, '等一会的'); await pause();
+    assert.equal(h.sent().length, 1, 'the second waits for its digest');
+    const asks = armed.length;
+    h.advance(late - MINUTE);
+    h.push.test(); await wait(() => h.sent().length === 2);
+    const ask = armed.at(-1)!;
+    assert.ok(armed.length > asks && ask.ms === 0, `the digest's moment is asked for at once, not ${ask.ms} ms from now`);
+    ask.fire(); await wait(() => h.sent().length === 3);
+    assert.match(h.sent()[2].input, /^\[LoopX\] 通知汇总 · 1 条\n/); assert.match(h.sent()[2].input, /等一会的/);
+    assert.ok((await records(h)).every(record => record.result === 'sent'));
+  } finally { await h.close(); }
+});
+
+test('a failure the chat gives up on long after is news, and costs a newer turn of the thread nothing of what it waits for', async () => {
+  const h = await setup({ covered: () => true }); try {
+    h.push.putSettings({ enabled: true });
+    h.emit('turn.started', {}, 'old'); h.emit('input.request', { inputId: 'q' }, 'old'); h.emit('turn.error', { message: 'private error' }, 'old');
+    // A newer turn of the same thread is waiting by the time word comes that the chat could not say the old one's failure.
+    h.emit('turn.started', {}, 'new'); h.emit('input.request', { inputId: 'r' }, 'new');
+    assert.equal(h.sent().length, 0);
+    h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'turn.error')[0]); await wait(() => h.sent().length === 1);
+    assert.match(h.sent()[0].input, /一轮失败 · Reminder/);
+    // The newer turn's question is the push's after all: what the thread waits for was not cleared with the old turn's news.
+    h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'input.request').find(e => e.data.inputId === 'r')!);
+    await wait(() => h.sent().length === 2); await wait(async () => (await records(h)).slice(0, 2).every(record => record.result === 'sent'));
+    assert.match(h.sent()[1].input, /等你回答 · Reminder/);
+    const all = (await records(h));
+    assert.deepEqual(all.slice(0, 4).map(({ kind, result, reason }) => [kind, result, reason]), [['question', 'sent', null], ['failure', 'sent', null], ['question', 'dropped', 'covered_by_feishu_chat'], ['failure', 'dropped', 'covered_by_feishu_chat']]);
+    assert.equal(new Set(all.map(record => record.key)).size, all.length, 'a record of its own under a key of its own: no two alike in the list');
+    assert.match(all[0].key, /:again$/, 'the push that says after the chat is not the record of the push that stood back');
+  } finally { await h.close(); }
+});
+
+test('a night of urgent pushes is not still the hour\'s count when the held digest goes out at dawn', async () => {
+  const h = await setup({ start: night(23, 30) }); try {
+    h.push.putSettings({ enabled: true, quietHours: { enabled: true, timeZone: 'UTC' } });
+    for (let i = 0; i < 20; i++) h.push.test(); await wait(() => h.sent().length === 20);
+    h.manager.notice(h.thread.id, '夜里的一条通知'); await pause();
+    assert.equal(h.push.listHeld().count, 1);
+    for (let i = 0; i < 10; i++) h.push.test(); await wait(() => h.sent().length === 30);
+    // Nine hours on, the hour's allowance is whole again: last night's pushes are not counted against the digest.
+    h.advance(night(8, 30, 9) - night(23, 30)); await h.push.settle();
+    assert.equal(h.sent().length, 31, 'the digest goes out');
+    assert.match(h.sent()[30].input, /^\[LoopX\] 免打扰期间暂存 · 1 条\n/);
+    const notice = (await records(h)).find(record => record.kind === 'notice')!;
+    assert.deepEqual([notice.result, notice.reason], ['sent', null]);
+    assert.equal((await h.push.status()).dropped, 0);
+    assert.equal(h.push.listHeld().held[0].released, true, 'released by a digest that went out');
+  } finally { await h.close(); }
+});
+
+test('held pushes are released only by a digest that was queued: what a limit, or a push switched off, took is dropped and does not wait on', async () => {
+  const h = await setup({ start: night(7, 45, 9) }); try {
+    h.push.putSettings({ enabled: true, quietHours: { enabled: true, timeZone: 'UTC' } });
+    for (let i = 0; i < 20; i++) h.push.test(); await wait(() => h.sent().length === 20);
+    h.manager.notice(h.thread.id, '黎明前的一条通知'); await pause();
+    assert.deepEqual((({ result, reason }) => [result, reason])((await records(h))[0]), ['queued', 'held_quiet_hours']);
+    for (let i = 0; i < 10; i++) h.push.test(); await wait(() => h.sent().length === 30);
+    // Dawn: the hour's allowance is spent, and a digest is one routine message.
+    h.advance(night(8, 30, 9) - night(7, 45, 9)); await h.push.settle();
+    assert.equal(h.sent().length, 30, 'nothing more goes out');
+    assert.deepEqual(h.push.listHeld(), { held: [], count: 0 }, 'dropped: it leaves the list instead of waiting on');
+    const notice = (await records(h)).find(record => record.kind === 'notice')!;
+    assert.deepEqual([notice.result, notice.reason], ['dropped', 'hourly_rate_limit']);
+    assert.equal((await h.push.status()).dropped, 1);
+    h.advance(MINUTE); await h.push.settle();
+    assert.equal((await h.push.status()).dropped, 1, 'counted once');
+  } finally { await h.close(); }
+  const off = await setup({ start: night(23, 30) }); try {
+    off.push.putSettings({ enabled: true, quietHours: { enabled: true, timeZone: 'UTC' } });
+    off.manager.notice(off.thread.id, '夜里的一条通知'); await pause();
+    assert.equal(off.push.listHeld().count, 1);
+    // Switched off before the night is over: at dawn what was held is dropped, not sent once switched on again.
+    off.push.putSettings({ enabled: false });
+    off.advance(night(8, 30, 9) - night(23, 30)); await off.push.settle();
+    assert.deepEqual(off.push.listHeld(), { held: [], count: 0 });
+    assert.deepEqual((await records(off)).slice(0, 1).map(({ result, reason }) => [result, reason]), [['dropped', 'push_disabled']]);
+    off.push.putSettings({ enabled: true }); off.advance(DAY); await off.push.settle();
+    assert.equal(off.sent().length, 0);
+  } finally { await off.close(); }
+});
+
+for (const cardEnabled of [true, false]) test(`two sends that time out are retried whole, cards ${cardEnabled ? 'on' : 'off'}, not as the bare line`, async () => {
+  // The network is down for the first two tries. A timeout is not Feishu refusing the content: the third try is the message itself.
+  const h = await setup({ executable: cardCli, timeoutMs: 250 }); try {
+    h.push.putSettings({ enabled: true, cardEnabled }); writeFileSync(h.config, JSON.stringify({ sendTimeouts: 2 }));
+    h.manager.notice(h.thread.id, 'the whole of it');
+    await wait(() => h.sent().length === 3); await wait(async () => (await records(h))[0].result === 'sent');
+    assert.deepEqual(h.sent().map(c => c.args[6]), cardEnabled ? ['--content', '--markdown', '--markdown'] : ['--markdown', '--markdown', '--markdown']);
+    assert.match(h.sent()[2].input, /来自 agent：the whole of it/, 'the last try carries the text');
+    assert.deepEqual([((await records(h))[0].result), (await records(h))[0].reason], ['sent', null]);
+    assert.equal(new Set(h.sent().map(c => c.args.at(-1))).size, 1, 'one key for all three');
+  } finally { await h.close(); }
+});
+
+for (const mode of [{ name: 'cards switched off', settings: { cardEnabled: false }, config: {} }, { name: 'a CLI without cards', settings: {}, config: { cards: false } }]) {
+  test(`content Feishu refuses goes out as the bare line with ${mode.name} too`, async () => {
+    const h = await setup({ executable: cardCli }); try {
+      h.push.putSettings({ enabled: true, ...mode.settings }); writeFileSync(h.config, JSON.stringify({ refuse: 'secret-marker', ...mode.config }));
+      h.manager.notice(h.thread.id, 'has secret-marker inside');
+      await wait(() => h.sent().length === 2); await wait(async () => (await records(h))[0].result === 'sent');
+      assert.deepEqual(h.sent().map(c => c.args[6]), ['--markdown', '--markdown'], 'markdown, then the bare line');
+      assert.match(h.sent()[0].input, /来自 agent：has secret-marker inside/);
+      assert.equal(h.sent()[1].input, '[LoopX] 通知你\n请打开 LoopX 查看。', 'the last try carries none of the refused text');
+      assert.equal(new Set(h.sent().map(c => c.args.at(-1))).size, 1, 'one key for both');
+    } finally { await h.close(); }
+  });
+}
+
+test('two tries the CLI cannot explain are not the network\'s doing: with cards off too, the last try is the bare line', async () => {
+  // Refused without a code to say so, twice: the push is not lost over it.
+  const h = await setup({ executable: cardCli }); try {
+    h.push.putSettings({ enabled: true, cardEnabled: false }); writeFileSync(h.config, JSON.stringify({ refuseQuietly: 'quiet-marker' }));
+    h.manager.notice(h.thread.id, 'has quiet-marker inside');
+    await wait(() => h.sent().length === 3); await wait(async () => (await records(h))[0].result === 'sent');
+    assert.deepEqual(h.sent().map(c => c.args[6]), ['--markdown', '--markdown', '--markdown']);
+    assert.match(h.sent()[1].input, /来自 agent：has quiet-marker inside/, 'the second try is still the whole of it');
+    assert.equal(h.sent()[2].input, '[LoopX] 通知你\n请打开 LoopX 查看。');
+    assert.equal(new Set(h.sent().map(c => c.args.at(-1))).size, 1, 'one key for all three');
+  } finally { await h.close(); }
+});
+
+test('a thread\'s notices are a minute apart wherever they go: into a digest, or into the held list', async () => {
+  const h = await setup({ start: night(22) }); try {
+    h.push.putSettings({ enabled: true, quietHours: { enabled: true, timeZone: 'UTC' } });
+    h.manager.notice(h.thread.id, '十点的一条'); await wait(() => h.sent().length === 1);
+    // Right behind it: the minute of quiet holds, though the second would otherwise wait for a digest.
+    h.manager.notice(h.thread.id, '十点紧接着的一条');
+    assert.deepEqual((({ result, reason }) => [result, reason])((await records(h))[0]), ['dropped', 'notice_rate_limit']);
+    h.advance(night(23, 30) - night(22));
+    h.manager.notice(h.thread.id, '夜里的一条'); h.manager.notice(h.thread.id, '夜里紧接着的一条');
+    assert.equal(h.push.listHeld().count, 1, 'one is held, not a burst of them');
+    const status = await h.push.status();
+    assert.deepEqual(status.records.slice(0, 2).map(({ result, reason }) => [result, reason]), [['dropped', 'notice_rate_limit'], ['queued', 'held_quiet_hours']]);
+    assert.equal(status.dropped, 2);
+  } finally { await h.close(); }
+});
+
+test('every push a digest stands for is settled with it, the earliest ones it only counts included', async () => {
+  const h = await setup(); try {
+    h.push.putSettings({ enabled: true });
+    for (let n = 0; n < 10; n++) { h.manager.notice(h.thread.id, `第 ${n} 条`); h.advance(MINUTE); }
+    await wait(() => h.sent().length === 1);
+    h.advance(10 * MINUTE); await h.push.settle(); await wait(() => h.sent().length === 2);
+    assert.match(h.sent()[1].input, /另有 1 条/, 'eight lines, and the ninth counted');
+    const status = await h.push.status();
+    assert.deepEqual(status.records.map(({ result, reason }) => [result, reason]), Array(10).fill(['sent', null]), 'none of the nine is left queued in the list');
+    assert.equal(status.dropped, 0);
+  } finally { await h.close(); }
+  // The hour's allowance gone by the time the digest is due: all nine are dropped, and all nine are counted.
+  const j = await setup(); try {
+    j.push.putSettings({ enabled: true });
+    for (let i = 0; i < 29; i++) j.push.brief('evening', { title: `晚报 ${i}`, lines: [], text: `第 ${i} 份` }, `flood-${i}`);
+    for (let n = 0; n < 10; n++) { j.manager.notice(j.thread.id, `第 ${n} 条`); j.advance(MINUTE); }
+    await wait(() => j.sent().length === 30);
+    j.advance(10 * MINUTE); await j.push.settle();
+    assert.equal(j.sent().length, 30, 'one routine message more than the hour allows');
+    assert.equal((await j.push.status()).dropped, 9, 'all nine, the one the lines leave out too');
+    const notices = (await records(j)).filter(record => record.kind === 'notice');
+    assert.deepEqual(notices.map(({ result, reason }) => [result, reason]), [...Array(9).fill(['dropped', 'hourly_rate_limit']), ['sent', null]], 'the first went out alone; the nine that waited are dropped, none left queued');
+  } finally { await j.close(); }
+});
+
+test('a save answers with the settings as they are used, and the CLI is asked about cards again once ten minutes have passed on the clock given', async () => {
+  const h = await setup({ executable: cardCli, start: night(15, 30) }); try {
+    const saved = h.push.putSettings({ enabled: true, recipient: 'test-recipient' });
+    assert.deepEqual([saved.coalesceEnabled, saved.cardEnabled, saved.quietHours], [true, true, { enabled: false, start: '23:00', end: '08:30', allowP0: true }]);
+    assert.deepEqual(await h.push.getSettings(), saved, 'what a save answers and what a read gives are one');
+    // A CLI without cards at first, one with them by and by: the next push is not sent on the old answer.
+    writeFileSync(h.config, JSON.stringify({ cards: false }));
+    h.push.test(); await wait(() => h.sent().length === 1);
+    assert.equal(h.sent()[0].args[6], '--markdown');
+    writeFileSync(h.config, '{}');
+    h.advance(11 * MINUTE);
+    h.push.test(); await wait(() => h.sent().length === 2);
+    assert.equal(h.sent()[1].args[6], '--content');
+    assert.equal(h.calls().filter(c => c.args[0] === 'help').length, 2, 'asked again, not once for good');
+  } finally { await h.close(); }
+});
+
+test('a digest too long for one card goes out as a card Feishu takes, cut to fit', async () => {
+  const h = await setup({ executable: cardCli, start: night(23, 30) }); try {
+    // Fifty held notices, each a line of four-byte characters, and a long address: more together than the 28 KB of a card.
+    h.push.putSettings({ enabled: true, baseUrl: `https://example.invalid/${'a'.repeat(1900)}`, quietHours: { enabled: true, timeZone: 'UTC' } });
+    for (let i = 0; i < 50; i++) { h.manager.notice(h.thread.id, '😀'.repeat(500)); h.advance(125_000); }
+    assert.equal(h.push.listHeld().count, 50);
+    h.advance(night(8, 30, 9) - h.at()); await h.push.settle();
+    await wait(() => h.sent().length === 1); await wait(async () => (await records(h))[0].result === 'sent');
+    assert.equal(h.sent()[0].args[6], '--content');
+    assert.ok(Buffer.byteLength(h.sent()[0].args[7]) <= 28 * 1024, 'within what Feishu takes');
+    assert.match(cardOf(h.sent()[0]).body.elements[0].content.split('\n').at(-1), /^- 另有 \d+ 条$/, 'what the card leaves out is counted in it');
+    assert.ok((await records(h)).every(record => record.result === 'sent'), 'sent, and no failure recorded');
+  } finally { await h.close(); }
+});

@@ -64,22 +64,18 @@ export function isQuietAt(now: number, quiet: QuietHours): boolean {
   return from < to ? at >= from && at < to : at >= from || at < to;
 }
 
-const HALF_HOUR = 1_800_000, MINUTE = 60_000;
+const MINUTE = 60_000;
 
 /**
  * When the quiet time around `now` ends, to the minute; null outside quiet time. The calendar is
- * asked, not arithmetic on hours, so a zone that moves its clocks still gets the right moment.
+ * asked of one minute after another: where the clocks turn back inside the night, the same hours
+ * are night twice over with day between, and the night around `now` ends at the first minute of it.
  */
 export function quietEndsAt(now: number, quiet: QuietHours): number | null {
   if (!isQuietAt(now, quiet)) return null;
-  let lastQuiet = now;
-  // No window is longer than a day; a day that an extra hour was added to still ends inside 52 half hours.
-  for (let i = 1; i <= 52; i++) {
-    const probe = now + i * HALF_HOUR;
-    if (!isQuietAt(probe, quiet)) break;
-    lastQuiet = probe;
-  }
-  for (let at = Math.floor(lastQuiet / MINUTE) * MINUTE; at < lastQuiet + 2 * HALF_HOUR; at += MINUTE) {
+  // No window is longer than a day; a day that an extra hour was added to ends inside twenty-six.
+  const stop = now + 26 * 60 * MINUTE;
+  for (let at = Math.floor(now / MINUTE) * MINUTE + MINUTE; at <= stop; at += MINUTE) {
     if (!isQuietAt(at, quiet)) return at;
   }
   return null;
@@ -98,16 +94,18 @@ export interface CoalesceEntry<T> {
   summary: string;
   value: T;
 }
-/** The pushes one digest stands for: `entries` are the newest of `total`. */
+/** The pushes one digest stands for: `entries` are the newest of `total`, and `leftOut` the rest, oldest first. */
 export interface CoalesceFlush<T> {
   key: string;
   entries: CoalesceEntry<T>[];
+  /** No line of their own in the digest, which still stands for them: they are sent, held or dropped with it. */
+  leftOut: CoalesceEntry<T>[];
   total: number;
   reason: 'merge_gap' | 'window_end';
 }
 export interface CoalesceOptions { windowMs?: number; mergeMs?: number; keep?: number; maxKeys?: number }
 
-interface Window<T> { openedAt: number; sentAt: number; waiting: number; entries: CoalesceEntry<T>[] }
+interface Window<T> { openedAt: number; sentAt: number; waiting: number; entries: CoalesceEntry<T>[]; leftOut: CoalesceEntry<T>[] }
 
 /**
  * Several routine pushes about one thing, close together, become one message. The first goes out
@@ -144,8 +142,8 @@ export class KeyedCoalescer<T> {
 
   /** Hands out everything a window waits for; from here the window counts from `now`. */
   private empty(key: string, window: Window<T>, now: number, reason: CoalesceFlush<T>['reason']): CoalesceFlush<T> {
-    const flush = { key, entries: window.entries, total: window.waiting, reason };
-    window.entries = []; window.waiting = 0; window.sentAt = now;
+    const flush = { key, entries: window.entries, leftOut: window.leftOut, total: window.waiting, reason };
+    window.entries = []; window.leftOut = []; window.waiting = 0; window.sentAt = now;
     return flush;
   }
 
@@ -154,38 +152,54 @@ export class KeyedCoalescer<T> {
     const before = this.windows.get(key);
     // Quiet for a whole merge span since its last message: the next push is news again, and goes out at once.
     const silent = Boolean(before && now - before.sentAt >= this.mergeMs);
-    const flushes = this.due(now);
+    let flushes = this.due(now);
     if (silent) this.windows.delete(key);
     // Asked again: `due` may have closed the window on the way.
     const window = this.windows.get(key);
     if (!window) {
       if (this.windows.size >= this.maxKeys) {
-        for (const [oldest, other] of this.windows) if (!other.waiting) { this.windows.delete(oldest); break; }
+        // An idle window is forgotten first. Where every one waits, the oldest ends now, and its digest goes with the rest.
+        let idle: [string, Window<T>] | undefined, oldest: [string, Window<T>] | undefined;
+        for (const entry of this.windows) {
+          if (!entry[1].waiting) { idle = entry; break; }
+          if (!oldest || entry[1].openedAt < oldest[1].openedAt) oldest = entry;
+        }
+        const gone = idle ?? oldest;
+        if (gone) {
+          this.windows.delete(gone[0]);
+          if (!idle) flushes = [...flushes, this.empty(gone[0], gone[1], now, 'window_end')];
+        }
       }
-      this.windows.set(key, { openedAt: now, sentAt: now, waiting: 0, entries: [] });
+      this.windows.set(key, { openedAt: now, sentAt: now, waiting: 0, entries: [], leftOut: [] });
       return { action: 'send', flushes };
     }
     window.waiting++;
     window.entries.push(entry);
-    if (window.entries.length > this.keep) window.entries.shift();
+    // The newest `keep` have a line in the digest; the ones before them are left out of it, not out of its account.
+    if (window.entries.length > this.keep) window.leftOut.push(...window.entries.splice(0, window.entries.length - this.keep));
     return { action: 'merge', flushes };
   }
 
   /** Everything still waiting, as when coalescing is switched off; the windows are forgotten. */
   takeAll(): CoalesceFlush<T>[] {
     const all = [...this.windows].filter(([, window]) => window.waiting)
-      .map(([key, window]) => ({ key, entries: window.entries, total: window.waiting, reason: 'window_end' as const }));
+      .map(([key, window]) => ({ key, entries: window.entries, leftOut: window.leftOut, total: window.waiting, reason: 'window_end' as const }));
     this.windows.clear();
     return all;
   }
 
-  /** The next moment something here is due, or null when no window is open. */
+  /**
+   * The next moment something here is due, or null when nothing is. A moment that has passed
+   * already is given as it is, for as long as what it was for still waits: whoever asks is late,
+   * and should ask at once. A window that closed with nothing in it has nothing left to be asked for.
+   */
   nextDue(now: number): number | null {
     let next: number | null = null;
     for (const window of this.windows.values()) {
-      for (const at of [window.waiting ? window.sentAt + this.mergeMs : null, window.openedAt + this.windowMs]) {
-        if (at !== null && at > now && (next === null || at < next)) next = at;
-      }
+      const closesAt = window.openedAt + this.windowMs;
+      if (!window.waiting && closesAt <= now) continue;
+      const at = window.waiting ? Math.min(window.sentAt + this.mergeMs, closesAt) : closesAt;
+      if (next === null || at < next) next = at;
     }
     return next;
   }

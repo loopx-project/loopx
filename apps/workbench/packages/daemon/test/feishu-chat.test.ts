@@ -2209,7 +2209,9 @@ for (const [mode, echoWeb, carried] of [['busy-elsewhere', true, false], [undefi
       const thread = await h.manager.createThread({ agent: 'claude', cwd: h.dir, title: 'Began in Feishu' });
       h.store.feishuLink('om_seed', 'oc_private', thread.id);
       await h.manager.startTurn(thread.id, { text: 'approve from the web' });
-      await wait(() => h.store.listEventsOfType(thread.id, 'approval.request').length === 1, 'the approval'); await pause(150);
+      await wait(() => h.store.listEventsOfType(thread.id, 'approval.request').length === 1, 'the approval');
+      // A push the chat stands back from is settled the moment it is heard. One the chat leaves to it goes out in its own time, and is waited for.
+      await wait(async () => (await h.push.status()).records[0]?.result === (carried ? 'dropped' : 'sent'), carried ? 'the push to stand back' : 'the push to go out');
       assert.deepEqual(outcome((await h.push.status()).records[0]), ['approval', carried ? 'dropped' : 'sent', carried ? 'covered_by_feishu_chat' : null]);
       // With the connection down the chat may still answer, and the push goes out all the same: said twice beats not said.
       assert.equal(h.pushes().length, carried ? 0 : 1);

@@ -10,7 +10,7 @@ export const CARD_BUDGET = 28 * 1024;
 export const LEAD_CHARS = 300;
 /** How much of the folded text is tried, from the whole of it down to a few lines. */
 const DETAIL_CHARS = [Number.POSITIVE_INFINITY, 4000, 2000, 1000, 500, 250, 120];
-const TITLE_CHARS = 80;
+const TITLE_CHARS = 80, TAG_CHARS = 40;
 const LINE_CHARS = 120;
 const CUT = '…（已截断，完整内容请在 LoopX 查看）';
 
@@ -42,7 +42,7 @@ export function oneLine(text: string, max = LINE_CHARS): string {
 
 // --- text that holds fenced code blocks ---
 
-const FENCE = /^\s*(`{3,}|~{3,})/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
 /** The fenced block still open at `cut`, or null when `cut` falls outside every block. `mark` is its bare fence, to close with. */
 function openFence(text: string, cut: number): { at: number; mark: string } | null {
@@ -51,7 +51,15 @@ function openFence(text: string, cut: number): { at: number; mark: string } | nu
   for (const line of text.split('\n')) {
     if (at >= cut) break;
     const fence = FENCE.exec(line);
-    if (fence) open = open ? null : { at, mark: fence[1][0].repeat(fence[1].length) };
+    if (fence) {
+      const [run, rest] = [fence[1], fence[2]];
+      if (open) {
+        // Closed by the same character, at as many of them, and nothing after but space.
+        if (run[0] === open.mark[0] && run.length >= open.mark.length && !rest.trim()) open = null;
+      }
+      // Opened by any line of tildes. Of backticks only by one with no backtick after it: ```code``` at the start of a line is code inside it.
+      else if (run[0] === '~' || !rest.includes('`')) open = { at, mark: run[0].repeat(run.length) };
+    }
     at += line.length + 1;
   }
   return open;
@@ -64,18 +72,19 @@ function closeFences(text: string): string {
 /**
  * The opening of `text` for the top of the card: at most `max` characters, ending where a line
  * ends, and never inside a fenced block. Text that opens with a block too long to fit has no opening.
+ * A block still open where the opening ends is closed.
  */
 export function leadOf(text: string, max = LEAD_CHARS): string {
   const value = text.replace(/\r\n?/g, '\n').trim();
   const chars = [...value];
-  if (chars.length <= max) return value;
+  if (chars.length <= max) return closeFences(value);
   const fits = chars.slice(0, max).join('');
   const lineEnd = fits.lastIndexOf('\n');
   let whole = lineEnd > 0, cut = whole ? lineEnd : chars.slice(0, max - 1).join('').length;
   const open = openFence(value, cut);
   if (open) { cut = open.at; whole = true; }
   if (cut <= 0) return '';
-  return value.slice(0, cut).trimEnd() + (whole ? '' : '…');
+  return closeFences(value.slice(0, cut).trimEnd() + (whole ? '' : '…'));
 }
 
 /**
@@ -116,7 +125,7 @@ export interface PushCardInput {
   url?: string;
   urlLabel?: string;
 }
-/** How much of the folded text the card could hold. */
+/** How much a card gave up: nothing (`full`), some of the folded text (`trimmed`), the folded text (`summary`), then also lines, opening, link or subtitle (`minimal`). */
 export type CardStage = 'full' | 'trimmed' | 'summary' | 'minimal';
 export interface BuiltCard { card: Record<string, unknown>; stage: CardStage; bytes: number }
 
@@ -133,49 +142,81 @@ function linkRow(url: string, label: string) {
   };
 }
 
+/** One card of the ladder down from the whole one: what it still holds. */
+interface Shape { stage: CardStage; detail: number | null; lines: number; lineChars: number; lead: boolean; link: boolean; subtitle: boolean }
+const WHOLE = { lines: Number.POSITIVE_INFINITY, lineChars: LINE_CHARS, lead: true, link: true, subtitle: true };
+const MINIMAL: Shape = { stage: 'minimal', detail: null, ...WHOLE };
 /**
- * The card that fits `budget` bytes, whole where it can be: folded text entire, then shorter, then
- * gone, and finally only the title. The same input always gives the same card.
+ * Every card from the whole one down; the first that fits is the one to send. The folded text goes
+ * first. Then, each step keeping what the one before gave up: the digest lines, fewer and shorter,
+ * the opening, the link and the subtitle.
+ */
+const SHAPES: readonly Shape[] = [
+  ...DETAIL_CHARS.map((detail, index): Shape => ({ stage: index ? 'trimmed' : 'full', detail, ...WHOLE })),
+  { stage: 'summary', detail: null, ...WHOLE },
+  { ...MINIMAL, lines: 20 }, { ...MINIMAL, lines: 8 }, { ...MINIMAL, lines: 4 },
+  { ...MINIMAL, lines: 4, lineChars: 60 }, { ...MINIMAL, lines: 4, lineChars: 30 },
+  { ...MINIMAL, lines: 0 },
+  { ...MINIMAL, lines: 0, lead: false },
+  { ...MINIMAL, lines: 0, lead: false, link: false },
+  { ...MINIMAL, lines: 0, lead: false, link: false, subtitle: false },
+];
+
+/**
+ * The card that fits `budget` bytes, keeping what it can and giving up in this order: the folded
+ * text, whole, then shorter, then gone; the digest lines, fewer and then shorter; the opening; the
+ * link; the subtitle. A budget too small for even the last of these gets the header alone, its title
+ * cut to what is left. The same input always gives the same card, and there always is one.
  */
 export function buildPushCard(input: PushCardInput, budget = CARD_BUDGET): BuiltCard {
   const color = input.color ?? (input.kind === 'digest' ? 'blue' : colorOf(input.kind));
-  const title = oneLine(redactEmails(input.title), TITLE_CHARS);
+  const title = oneLine(redactEmails(input.title), TITLE_CHARS), tag = oneLine(redactEmails(input.tag), TAG_CHARS);
+  const subtitle = input.subtitle ? oneLine(redactEmails(input.subtitle)) : '';
+  const url = input.url ? redactEmails(input.url) : '';
   const text = input.text?.trim() ? redactEmails(input.text) : '';
   // Short text is all opening; only what does not fit up top is folded away below.
   const folded = [...text.replace(/\r\n?/g, '\n').trim()].length > LEAD_CHARS ? text : '';
-  const lines = (input.lines ?? []).map(line => `- ${oneLine(redactEmails(line))}`);
-  if (input.omitted) lines.push(`- 另有 ${input.omitted} 条`);
+  const rows = input.lines ?? [];
   const lead = text ? leadOf(text) : '';
-  const layout = (folded: string | null, whole: boolean): Record<string, unknown> => {
+  const layout = (shape: Shape): Record<string, unknown> => {
+    // The newest lines stay. Those before them are counted in the last line.
+    const shown = shape.lines ? rows.slice(-shape.lines) : [];
+    const hidden = (input.omitted ?? 0) + rows.length - shown.length;
+    const lines = [...shown.map(line => `- ${oneLine(line, shape.lineChars)}`), ...(hidden ? [`- 另有 ${hidden} 条`] : [])];
     const elements: unknown[] = [];
     if (lines.length) elements.push({ tag: 'markdown', content: lines.join('\n') });
-    if (lead) elements.push({ tag: 'markdown', content: lead });
-    if (folded !== null) elements.push({
+    if (shape.lead && lead) elements.push({ tag: 'markdown', content: lead });
+    if (folded && shape.detail !== null) elements.push({
       tag: 'collapsible_panel', expanded: false,
       header: { title: { tag: 'markdown', content: '完整内容' } },
       border: { color: 'grey', corner_radius: '6px' }, vertical_spacing: '8px', padding: '8px 12px 8px 12px',
-      elements: [{ tag: 'markdown', content: folded }],
+      elements: [{ tag: 'markdown', content: clipDetail(folded, shape.detail) }],
     });
-    if (input.url) elements.push(linkRow(input.url, input.urlLabel ?? '打开'));
+    if (shape.link && url) elements.push(linkRow(url, oneLine(input.urlLabel ?? '打开')));
     return {
       schema: '2.0',
-      config: { summary: { content: `${input.tag} · ${title}` } },
+      config: { summary: { content: `${tag} · ${title}` } },
       header: {
         title: plain(title),
-        ...(whole && input.subtitle ? { subtitle: plain(oneLine(redactEmails(input.subtitle))) } : {}),
+        ...(shape.subtitle && subtitle ? { subtitle: plain(subtitle) } : {}),
         template: color,
-        text_tag_list: [{ tag: 'text_tag', text: plain(input.tag), color }],
+        text_tag_list: [{ tag: 'text_tag', text: plain(tag), color }],
       },
       body: { direction: 'vertical', padding: '12px 12px 12px 12px', vertical_spacing: '8px', elements },
     };
   };
-  const sized = (card: Record<string, unknown>, stage: CardStage): BuiltCard | null => {
-    const bytes = Buffer.byteLength(JSON.stringify(card));
-    return bytes <= budget ? { card, stage, bytes } : null;
-  };
-  for (const cap of DETAIL_CHARS) {
-    const built = sized(layout(folded ? clipDetail(folded, cap) : null, true), cap === Number.POSITIVE_INFINITY ? 'full' : 'trimmed');
-    if (built) return built;
+  for (const shape of SHAPES) {
+    const card = layout(shape), bytes = Buffer.byteLength(JSON.stringify(card));
+    if (bytes <= budget) return { card, stage: shape.stage, bytes };
   }
-  return sized(layout(null, true), 'summary') ?? sized(layout(null, false), 'minimal')!;
+  // A budget under every card of the ladder: the header alone, and of its title as much as is left.
+  const header = (name: string): Record<string, unknown> => ({ schema: '2.0', header: { title: plain(name), template: color },
+    body: { direction: 'vertical', padding: '12px 12px 12px 12px', vertical_spacing: '8px', elements: [] } });
+  let name = '';
+  for (const char of title) {
+    if (Buffer.byteLength(JSON.stringify(header(name + char))) > budget) break;
+    name += char;
+  }
+  const card = header(name);
+  return { card, stage: 'minimal', bytes: Buffer.byteLength(JSON.stringify(card)) };
 }

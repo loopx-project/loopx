@@ -170,3 +170,78 @@ test('a long title and subtitle are each kept to one shortened line', () => {
   assert.equal(header(card).subtitle!.content.includes('\n'), false);
   assert.equal([...header(card).subtitle!.content].length, 120);
 });
+
+test('a digest too big for one card gives up lines, then the rest, and is a card under the budget all the way down', () => {
+  // Fifty lines of four-byte characters and a long address are more together than Feishu takes. There is no subtitle to give up.
+  const digest: PushCardInput = { kind: 'digest', tag: '通知汇总', title: '免打扰期间暂存', lines: Array.from({ length: 50 }, (_, i) => `第 ${i} 条 ${'😀'.repeat(120)}`), url: `https://example.invalid/${'a'.repeat(2000)}` };
+  const card = buildPushCard(digest);
+  assert.ok(card.bytes <= CARD_BUDGET, `${card.bytes} bytes`); assert.equal(card.stage, 'minimal');
+  const lines = String(body(card.card)[0].content).split('\n');
+  assert.equal(lines.at(-1), `- 另有 ${51 - lines.length} 条`, 'what it leaves out is counted');
+  assert.match(lines.at(-2)!, /^- 第 49 条 /, 'the newest lines are the ones kept');
+  assert.equal(body(card.card).at(-1)!.tag, 'column_set', 'the link outlives the lines');
+  assert.equal(JSON.stringify(buildPushCard(digest).card), JSON.stringify(card.card), 'the same input gives the same card');
+  // Budget after budget, each one under the last card: never over, never nothing.
+  const order: CardStage[] = ['full', 'trimmed', 'summary', 'minimal'], widths = new Set<number>();
+  let previous = card;
+  for (let step = 0; step < 80; step++) {
+    const next = buildPushCard(digest, previous.bytes - 1);
+    if (JSON.stringify(next.card) === JSON.stringify(previous.card)) break;
+    assert.ok(next.bytes <= previous.bytes - 1, `${next.bytes} bytes under a budget of ${previous.bytes - 1}`);
+    assert.ok(order.indexOf(next.stage) >= order.indexOf(previous.stage), 'a smaller card has given up more');
+    const rows = body(next.card)[0]?.tag === 'markdown' ? String(body(next.card)[0].content).split('\n') : [];
+    if (rows.length === 5) widths.add(Math.max(...rows.slice(0, -1).map(row => [...row].length)));
+    previous = next;
+  }
+  // Fewer lines first, then shorter ones: the four that are left give up half their length, and half again, before their place.
+  assert.deepEqual([...widths].sort((a, b) => b - a), [122, 62, 32]);
+  assert.deepEqual(body(previous.card), [], 'at the bottom there is the header alone');
+  assert.equal(JSON.stringify(buildPushCard(digest, previous.bytes - 1).card), JSON.stringify(previous.card));
+  assert.equal(buildPushCard(digest, 1).stage, 'minimal', 'under a budget of one byte there still is a card');
+});
+
+test('the opening of a push goes before the link does', () => {
+  const push = input({ kind: 'notice', tag: '通知你', text: '字'.repeat(400), url: URL });
+  let card = buildPushCard(push);
+  assert.equal(card.stage, 'full', 'whole at the default budget');
+  // The folded text goes first; of what is left, the opening is the first to go, and the link outlives it.
+  for (let step = 0; step < 40 && card.stage !== 'minimal'; step++) card = buildPushCard(push, card.bytes - 1);
+  assert.equal(card.stage, 'minimal');
+  assert.equal(body(card.card).find(element => element.tag === 'markdown'), undefined, 'the opening is what it gave up');
+  assert.equal(body(card.card).at(-1)!.tag, 'column_set', 'the link is still there');
+  assert.equal(header(card.card).subtitle.content, 'claude · 09:12', 'and so is the subtitle');
+  // Of the two, the link is given up first; the header is what a card keeps the longest.
+  const gone: string[] = [];
+  for (let step = 0; step < 60; step++) {
+    const next = buildPushCard(push, card.bytes - 1);
+    if (JSON.stringify(next.card) === JSON.stringify(card.card)) break;
+    if (body(card.card).at(-1)?.tag === 'column_set' && body(next.card).length === 0) gone.push('link');
+    if (header(card.card).subtitle && !header(next.card).subtitle) gone.push('subtitle');
+    card = next;
+  }
+  assert.deepEqual(gone, ['link', 'subtitle']);
+});
+
+test('a fence is told from code inside a line, and closed only by its own kind, as long, with nothing after it', () => {
+  const inline = '```inline``` at the start of a line is code inside it';
+  assert.equal(clipDetail(inline), inline);
+  assert.equal(clipDetail('一句\n    ```'), '一句\n    ```', 'four spaces in is an indented block, not a fence');
+  assert.equal(clipDetail('~~~\n```\ncode'), '~~~\n```\ncode\n~~~\n', 'backticks do not close a block of tildes');
+  assert.equal(clipDetail('````\n```\ncode'), '````\n```\ncode\n````\n', 'a shorter run does not close a longer one');
+  assert.equal(clipDetail('```js\ncode\n``` trailing'), '```js\ncode\n``` trailing\n```\n', 'a fence with a word after it does not close');
+  assert.equal(clipDetail('```js\ncode\n```   \n尾'), '```js\ncode\n```   \n尾', 'space after it is nothing');
+  assert.equal(clipDetail('~~~\n```js\nx\n~~~'), '~~~\n```js\nx\n~~~', 'closed as it is: the inner backticks are content');
+  // Short text is the opening itself, and a block it leaves open is closed there too.
+  assert.equal(leadOf('一句\n```sh\nnpm test'), '一句\n```sh\nnpm test\n```\n');
+  assert.equal(leadOf(inline), inline);
+  assert.equal(leadOf('一句\n~~~\nnpm test'), '一句\n~~~\nnpm test\n~~~\n');
+});
+
+test('an address in the link or the tag is replaced before the card is built, and a long tag is one short line', () => {
+  const { card } = buildPushCard(input({ tag: `写给 x@y.io 的${'标'.repeat(80)}`, url: 'https://example.invalid/#/thread/a@b.cn' }));
+  assert.ok(!JSON.stringify(card).includes('@'), 'no address anywhere: Feishu would refuse the whole card');
+  const tag = (card.header as any).text_tag_list[0].text.content as string;
+  assert.ok(tag.startsWith('写给 [email] 的')); assert.equal([...tag].length, 40); assert.ok(tag.endsWith('…'));
+  assert.equal((card.config as { summary: { content: string } }).summary.content, `${tag} · 修复登录`);
+  assert.equal(body(card)[0].columns[0].elements[0].behaviors[0].default_url, 'https://example.invalid/#/thread/[email]');
+});
