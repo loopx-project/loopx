@@ -282,6 +282,8 @@ export interface StewardDispatchDeps {
   manager: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
   loopx?: LoopxService;
+  /** Opt-in flag for automatic child-task -> Main Conversation wake turns (defaults to `false`). */
+  wakeEnabled?: boolean;
   /** Debounce/batching window (ms) for waking Main Conversations on child task results; 0 for deterministic tests. */
   wakeDebounceMs?: number;
   /** Optional clock override for MainConversationWakeRelay freshness guards. */
@@ -559,6 +561,7 @@ export class StewardDispatchService {
       getTask: (taskId) => this.getTask(taskId),
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
       markDelivered: (taskId, fingerprint, wokenAt) => this.markMainWakeDelivered(taskId, fingerprint, wokenAt),
+      enabled: deps.wakeEnabled,
       debounceMs: deps.wakeDebounceMs,
       now: deps.wakeNow,
       startedAtMs: deps.wakeStartedAtMs,

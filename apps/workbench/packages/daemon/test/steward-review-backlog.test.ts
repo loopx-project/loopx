@@ -48,7 +48,7 @@ async function waitFor(check: () => boolean) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 }
-async function harness(legacy = false) {
+async function harness(legacy = false, wakeEnabled = false) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-review-backlog-'));
   const cwd = join(dir, 'repo'); mkdirSync(cwd);
   const dataDir = join(dir, 'data'); const store = new Store(dataDir);
@@ -61,7 +61,7 @@ async function harness(legacy = false) {
       'Keep evidence', '[]', NULL, '2026-11-01T00:00:00Z')`);
   const adapter = new FakeAdapter(); const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([cwd]), new AttachmentStore(dataDir));
-  const options = { store, manager, adapters, dataDir, wakeDebounceMs: 80, wakeNow: () => now, wakeStartedAtMs: now,
+  const options = { store, manager, adapters, dataDir, wakeEnabled, wakeDebounceMs: 80, wakeNow: () => now, wakeStartedAtMs: now,
     supervision: { enabled: true, startTimer: false, autoReviewOnIdle: false, now: () => now } };
   const ledger = new StewardLedgerService(options);
   const server = createHttpServer({ manager, trusted: true, version: 'test', stewardLedger: ledger });
@@ -267,7 +267,7 @@ for (const intervention of ['dismiss', 'task_fence', 'thread_fence', 'thread_pro
 });
 for (const queued of [false, true]) for (const intervention of ['none', 'dismiss', 'done', 'archived'] as const)
   test(`main wake rechecks ${intervention} at ${queued ? 'real dequeue' : 'debounce delivery'}`, async () => {
-  const h = await harness(); let release!: () => void;
+  const h = await harness(false, true); let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   try {
     const item = await h.task(); const parent = await h.manager.createThread({ agent: 'codex', cwd: h.cwd, title: 'Main conversation' });

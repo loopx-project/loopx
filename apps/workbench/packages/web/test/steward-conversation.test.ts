@@ -755,12 +755,13 @@ test('live steward turn merges 16 noisy status events and work steps into one co
       await tick();
     });
 
-    // Zero vertical .steward-steps list; one compact progress bar.
+    // Zero vertical .steward-steps list; one ThreadView-aligned compact progress bar.
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-steps' }).length, 0);
     const bar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
     const collapsedSerialized = JSON.stringify(renderer!.toJSON());
+    assert.match(collapsedSerialized, /处理中/);
     assert.match(collapsedSerialized, /正在执行命令/);
-    assert.match(collapsedSerialized, /已执行 4 步/);
+    assert.match(collapsedSerialized, /4 步/);
     assert.match(collapsedSerialized, /1 步失败/);
     assert.doesNotMatch(collapsedSerialized, /Agent 返回了处理状态/);
 
@@ -772,7 +773,8 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     assert.doesNotMatch(serialized, /退出码 0/);
     assert.match(serialized, /读取管家状态/);
     assert.match(serialized, /读取 SKILL\.md/);
-    assert.match(serialized, /失败 · 退出码 2/);
+    assert.match(serialized, /退出码 2/);
+    assert.doesNotMatch(serialized, /失败 · 退出码 2/);
 
     // Terminal completion yields cleanly to stored history.
     await act(async () => {
@@ -783,6 +785,116 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     });
     assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
     assert.match(JSON.stringify(renderer!.toJSON()), /Final stored reply/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('stored messages support ThreadView notes, selection comments, quote actions, SentNotes and More menu', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const sentMessages: string[] = [];
+  const consumedIds: string[] = [];
+  const noteSnapshots: number[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'quote-s5' });
+    if (path.endsWith('/sessions/quote-s5')) {
+      return json({
+        messages: [
+          {
+            message_id: 'u0',
+            role: 'user',
+            text: '[注释 1]\n> 旧版本进度条\n评论：保留细竖线即可\n\n汇报下最新状态',
+            created_at: '2026-12-08T01:09:00.000Z',
+            turn_id: 't0',
+          },
+          { message_id: 'a1', role: 'agent', text: '任务 task_0669f0e2 已进入验收阶段\n详细进展见面板。', created_at: '2026-12-08T01:10:23.000Z', turn_id: 't1' },
+        ],
+      });
+    }
+    if (path.endsWith('/turns')) {
+      sentMessages.push(JSON.parse(String(init?.body)).message);
+      return json({ turn_id: `t-${sentMessages.length + 1}`, events_url: `/api/chat/sessions/quote-s5/turns/t-${sentMessages.length + 1}/events` });
+    }
+    if (path.endsWith('/events')) return new Response('event: turn.completed\ndata: {}\n\n');
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  const renderWith = (note: { id: string; quote: string; comment: string; nonce: number } | null) =>
+    createElement(StewardConversation, {
+      token: 'quote-token',
+      failure: null,
+      noteTargetKey: 'steward',
+      note,
+      onNoteConsumed: (id: string) => consumedIds.push(id),
+      onNotesChange: (next) => noteSnapshots.push(next.length),
+    });
+
+  try {
+    await act(async () => {
+      renderer = create(renderWith(null), { createNodeMock: () => ({ scrollIntoView() {}, focus() {} }) });
+      await tick();
+    });
+
+    // 1) Messages scroller exposes data-note-target for global SelectionMenu routing.
+    const scroller = renderer!.root.findByProps({ className: 'steward-messages' });
+    assert.equal(scroller.props['data-note-target'], 'steward');
+
+    // 2) Sent user message parses [注释 1] into collapsible SentNotes chip above the bubble.
+    const notesChip = renderer!.root.findByProps({ className: 'notes-chip' });
+    assert.equal(notesChip.props['aria-expanded'], false);
+    const bubble = renderer!.root.findByProps({ className: 'bubble' });
+    assert.equal(bubble.children.join(''), '汇报下最新状态');
+    await act(async () => { notesChip.props.onClick(); });
+    const sentList = renderer!.root.findByProps({ className: 'sent-notes' });
+    assert.equal(sentList.findByProps({ className: 'note-quote' }).children.join(''), '旧版本进度条');
+    assert.equal(sentList.findByProps({ className: 'note-comment' }).children.join(''), '保留细竖线即可');
+
+    // 3) Stored assistant message renders Copy, Quote, More (...) and Timestamp.
+    const actionRows = renderer!.root.findAllByProps({ className: 'row message-actions steward-message-actions' });
+    assert.equal(actionRows.length, 1, 'stored assistant message renders a ThreadView-style action bar');
+    const timeNodes = actionRows[0]!.findAllByType('time');
+    assert.equal(timeNodes.length, 1);
+    assert.equal(timeNodes[0]!.props.dateTime, '2026-12-08T01:10:23.000Z');
+    const actionButtons = actionRows[0]!.findAllByType('button');
+    assert.equal(actionButtons.length, 3, 'Copy, Quote, and More buttons rendered');
+
+    // 4) Incoming selection note from SelectionMenu enters composer .notes tray and notifies callbacks.
+    await act(async () => {
+      renderer!.update(renderWith({ id: 'note-sel-1', quote: '已进入验收阶段', comment: '补充 E2E 证据', nonce: 101 }));
+    });
+    assert.deepEqual(consumedIds, ['note-sel-1']);
+    assert.equal(noteSnapshots.at(-1), 1);
+
+    // 5) Clicking Quote adds a second numbered note beside the selection note.
+    await act(async () => { actionButtons[1]!.props.onClick(); });
+    const composerNotes = renderer!.root.findByProps({ className: 'notes' });
+    const strips = composerNotes.findAllByProps({ className: 'note-strip' });
+    assert.equal(strips.length, 2);
+    assert.equal(strips[0]!.findByProps({ className: 'note-num' }).children.join(''), '1');
+    assert.equal(strips[0]!.findByProps({ className: 'note-quote' }).children.join(''), '已进入验收阶段');
+    assert.equal(strips[0]!.findByProps({ className: 'note-comment' }).children.join(''), '补充 E2E 证据');
+    assert.equal(strips[1]!.findByProps({ className: 'note-num' }).children.join(''), '2');
+
+    // 6) Removing the second note updates composer count cleanly.
+    await act(async () => { strips[1]!.findByType('button').props.onClick(); });
+    assert.equal(renderer!.root.findByProps({ className: 'notes' }).findAllByProps({ className: 'note-strip' }).length, 1);
+    assert.equal(noteSnapshots.at(-1), 1);
+
+    // 7) Notes-only submission (empty textarea) sends ThreadView [注释 1] format and clears notes afterward.
+    const submitBtn = renderer!.root.findByProps({ className: 'send-btn' });
+    assert.equal(submitBtn.props.disabled, false, 'send button enabled when notes exist even with empty textarea');
+    await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+    assert.deepEqual(sentMessages, ['[注释 1]\n> 已进入验收阶段\n评论：补充 E2E 证据']);
+    assert.equal(renderer!.root.findAllByProps({ className: 'notes' }).length, 0);
+    assert.equal(noteSnapshots.at(-1), 0);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;

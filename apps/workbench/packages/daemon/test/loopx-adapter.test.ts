@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
-import { goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
+import { boundedVisibleText, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
 import { GoalStateCache, GoalStatusUnavailable, projectGoalState, readControllerTurn, readGoalState } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
@@ -110,6 +110,72 @@ test('the Goal\'s own words follow the reader: Chinese for zh, English otherwise
   assert.deepEqual(en.normalized_parameters.initial_todos, ['Advance the goal until it is met: tests pass']);
   assert.equal(en.summary, 'Create Goal: T');
   assert.deepEqual(goalCreateRequest({ ...draft, locale: 'zh' }).normalized_parameters.initial_todos, ['推进目标直到满足：tests pass']);
+});
+
+test('boundedVisibleText strips control characters and lone surrogates while keeping truncation surrogate-safe', () => {
+  assert.equal(boundedVisibleText('  第一行\r\n第二行\t第三行\u0007\u0000\u007f第四行  ', 100), '第一行 第二行 第三行第四行');
+  assert.equal(boundedVisibleText('\u0000\u0007\r\n\t\u001b\u007f', 100), '');
+  const withLoneSurrogate = `开头\uD83D中间🚀结尾\uDC00`;
+  const cleaned = boundedVisibleText(withLoneSurrogate, 100);
+  assert.equal(cleaned, '开头中间🚀结尾');
+  assert.equal(cleaned.isWellFormed(), true);
+
+  // Truncating right across a surrogate pair (2 UTF-16 code units) must never split the emoji.
+  const atBoundary = `${'a'.repeat(398)}🚀末尾`;
+  const cut = boundedVisibleText(atBoundary, 400);
+  assert.ok(cut.length <= 400, `expected length <= 400, got ${cut.length}`);
+  assert.equal(cut.isWellFormed(), true);
+  assert.equal(cut, `${'a'.repeat(398)}…`);
+
+  const emojiHeavy = '🚀'.repeat(250);
+  const emojiCut = boundedVisibleText(emojiHeavy, 200);
+  assert.ok(emojiCut.length <= 200);
+  assert.ok(Array.from(emojiCut).length <= 200);
+  assert.equal(emojiCut.isWellFormed(), true);
+  assert.ok(emojiCut.endsWith('…'));
+});
+
+test('goalCreateRequest keeps long multiline prompts within Core limits with zero control chars or broken surrogates', () => {
+  const controlChars = /[\u0000-\u001F\u007F-\u009F]/;
+  const checkCoreBounded = (value: string, limit: number, label: string) => {
+    assert.ok(value.length > 0, `${label} must be non-empty`);
+    assert.ok(value.length <= limit, `${label} UTF-16 length ${value.length} > ${limit}`);
+    assert.ok(Array.from(value).length <= limit, `${label} code-point length > ${limit}`);
+    assert.equal(controlChars.test(value), false, `${label} must not contain control characters`);
+    assert.equal(value.isWellFormed(), true, `${label} must not contain broken surrogate pairs`);
+    assert.equal(value, value.replace(/\s+/g, ' ').trim(), `${label} must be single-line normalized`);
+  };
+
+  const makeMultilinePrompt = (targetChars: number) => {
+    const chunk = '请帮我梳理本次移动端发布回归清单🚀\r\n\t包含接口兼容性、埋点字段\u0007与异常兜底检查；';
+    let text = '';
+    while (Array.from(text).length < targetChars) text += chunk;
+    return text;
+  };
+
+  for (const [size, locale] of [[500, 'zh'], [1500, 'zh'], [1500, 'en']] as const) {
+    const prompt = makeMultilinePrompt(size);
+    const request = goalCreateRequest({
+      goalId: `goal-${size}-${locale}`,
+      title: makeMultilinePrompt(300),
+      objective: prompt,
+      completion: size === 1500 ? makeMultilinePrompt(1200) : '',
+      boundary: size === 1500 ? makeMultilinePrompt(1200) : '',
+      goalAgentId: 'codex',
+      workspaceRef: 'workspace-x',
+      permission: 'workspace_write_on_confirmation',
+      operationId: `op-${size}-${locale}`,
+      locale,
+    });
+    const params = request.normalized_parameters;
+    checkCoreBounded(request.summary, 200, `summary(${size},${locale})`);
+    checkCoreBounded(params.title, 200, `title(${size},${locale})`);
+    checkCoreBounded(params.objective, 1000, `objective(${size},${locale})`);
+    if (params.completion_criteria) checkCoreBounded(params.completion_criteria, 1000, `completion_criteria(${size},${locale})`);
+    if (params.execution_boundary) checkCoreBounded(params.execution_boundary, 1000, `execution_boundary(${size},${locale})`);
+    assert.equal(params.initial_todos.length, 1);
+    checkCoreBounded(params.initial_todos[0]!, 400, `initial_todos[0](${size},${locale})`);
+  }
 });
 
 test('a CLI that is missing is reported as unavailable, never as an empty Goal', async () => {
