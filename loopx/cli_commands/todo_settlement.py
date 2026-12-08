@@ -251,6 +251,17 @@ def _completion_settlement_error(
     *,
     no_follow_up: bool,
 ) -> str | None:
+    # A successor_replan_required Turn admits only non-delivery replanning
+    # (delivery_allowed=false, closeout_required=false). Completing a Todo
+    # directly under that Turn would bind completion_turn_key to an unsettled
+    # non-closeout Turn and strand later lifecycle reentry.
+    if settlement_readback.successor_replan_pending:
+        return (
+            "turn-scoped Todo completion requires a delivery-admitted Turn; "
+            "this Turn is still in successor_replan_required (delivery_allowed=false). "
+            "Requalify this Turn via quota should-run with the same "
+            "--turn-instance-id before completing the Todo."
+        )
     # Todo acceptance and Turn settlement are distinct facts. Ordinary
     # completion can precede accounting (including controller validation).
     # Only terminal intent requires the full chain before closing out.
