@@ -7,10 +7,12 @@ import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot,
 import { mentionAt } from '../mentions';
 import { IconClose, IconSend, IconStop } from './icons';
 import {
+  EscalationReceiptBar,
   groupStewardMessages,
   partitionStewardSurfaceCards,
   StewardInlineCards,
   StewardQuietStatusBar,
+  type EscalationResolvedReceipt,
 } from './StewardInlineCards';
 import {
   buildStewardBoardModel,
@@ -129,6 +131,7 @@ export function StewardConversation({
   const [localSurface, setLocalSurface] = useState<StewardSurfaceSnapshot | null>(null);
   const surfaceControlled = controlledSurface !== undefined;
   const surface = surfaceControlled ? controlledSurface : localSurface;
+  const [escalationReceipts, setEscalationReceipts] = useState<EscalationResolvedReceipt[]>([]);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -255,7 +258,7 @@ export function StewardConversation({
   useEffect(() => {
     measureComposerClearance();
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [messages?.length, turn?.steps.length, turn?.answer, composerUnavailable, streamCardCount]);
+  }, [messages?.length, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
     const observer = new ResizeObserver(() => {
@@ -602,7 +605,15 @@ export function StewardConversation({
   }
 
   const effectiveBoardModel = controlledBoardModel ?? fallbackBoardModel!;
-  const hasInlineCards = streamCards.length > 0;
+  const activeStreamProposalIds = new Set(
+    streamCards
+      .filter((c): c is Extract<typeof c, { kind: 'escalation_approval' }> => c.kind === 'escalation_approval')
+      .map((c) => c.proposalId),
+  );
+  const retainedEscalationReceipts = escalationReceipts.filter(
+    (r) => r.decision === 'approve' && !activeStreamProposalIds.has(r.proposalId),
+  );
+  const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
   const handleEntityOpen = (target: EntityTarget) => {
@@ -657,10 +668,15 @@ export function StewardConversation({
                 />
               </div>)}
       {turn ? <>
-        {turn.steps.length ? <ul className="steward-steps" aria-label={t('loopx.stewardSteps')}>
-          {turn.steps.map((step, index) => <li key={index}>{step}</li>)}
-        </ul> : null}
-        {turn.workSteps?.length ? <StewardWorkSteps key={turn.turnId} steps={turn.workSteps} live={turn.state === 'streaming' || turn.state === 'stopping'} /> : null}
+        {turn.steps.length || turn.workSteps?.length ? (
+          <StewardWorkSteps
+            key={turn.turnId}
+            statusSteps={turn.steps}
+            steps={turn.workSteps ?? []}
+            live={turn.state === 'streaming' || turn.state === 'stopping'}
+            stopping={turn.state === 'stopping'}
+          />
+        ) : null}
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>
           <EntityMarkdown
             text={turn.answer}
@@ -681,7 +697,28 @@ export function StewardConversation({
         onChanged={() => refreshSurface()}
         onOpenGoal={onOpenGoal}
         onOpenThread={onPeekSession ? (threadId) => onPeekSession({ kind: 'thread', threadId }) : onOpenThread}
+        onEscalationResolved={(receipt) => {
+          if (receipt.decision !== 'approve') return;
+          setEscalationReceipts((prev) => [
+            receipt,
+            ...prev.filter((item) => item.proposalId !== receipt.proposalId),
+          ]);
+        }}
       />
+      {retainedEscalationReceipts.length > 0 && (
+        <div className="steward-chat-retained-receipts">
+          {retainedEscalationReceipts.map((receipt) => (
+            <EscalationReceiptBar
+              key={receipt.proposalId}
+              receipt={receipt}
+              onOpenThread={onPeekSession ? (threadId) => onPeekSession({ kind: 'thread', threadId }) : onOpenThread}
+              onDismiss={(proposalId) =>
+                setEscalationReceipts((prev) => prev.filter((item) => item.proposalId !== proposalId))
+              }
+            />
+          ))}
+        </div>
+      )}
       <div ref={scrollAnchor} />
     </div>
     {/* Floating composer shell with at most 2 quiet board-entry pills (0px when idle). */}

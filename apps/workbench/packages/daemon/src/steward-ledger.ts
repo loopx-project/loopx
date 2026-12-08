@@ -13,6 +13,7 @@ import { StewardBudgetGuard } from './steward-budget-guard.js';
 import type { ExternalSession, LocalSessions } from './local-sessions.js';
 import type { Store } from './store.js';
 import { isWithinWorkdirs } from './workdirs.js';
+import { StewardEscalationService } from './steward-escalation.js';
 import {
   StewardDispatchService,
   type StewardOwnerStep,
@@ -419,6 +420,7 @@ export class StewardLedgerService {
   readonly gramIndex: GramExclusionIndex;
   readonly budget: StewardBudgetGuard;
   readonly dispatch: StewardDispatchService;
+  readonly escalations: StewardEscalationService;
   readonly supervision: StewardSupervisionService;
   readonly inbox: StewardInboxService;
   readonly replyRecovery: StewardReplyRecoveryService;
@@ -466,7 +468,10 @@ export class StewardLedgerService {
     this.dispatch.setTaskDispatchedHook((task) => {
       this.supervision.autoGrantLoopTaskIfEligible(task);
     });
+    this.escalations = new StewardEscalationService({ store: deps.store, manager: deps.manager, dispatch: this.dispatch });
+    this.escalations.reconcileInterrupted();
     this.inbox = new StewardInboxService({
+      escalations: this.escalations,
       store: deps.store,
       manager: deps.manager,
       dispatch: this.dispatch,
@@ -1782,52 +1787,95 @@ export function stewardServer(service: StewardLedgerService): Server {
             parentThreadId: caller.threadId,
             originId: caller.threadId,
           };
-          if (effectiveRepo && effectiveRepo.trim()) {
-            throw new HttpError(403, 'cwd_outside_goal_workspace');
-          }
-          effectiveRepo = undefined;
-
-          if (binding.permission === 'read_only') {
-            if (
-              params.readonly === false ||
-              effectivePermissionMode === 'auto_edit' ||
-              effectivePermissionMode === 'full_access' ||
-              (effectiveWorkspace !== undefined && effectiveWorkspace !== 'none')
-            ) {
-              throw new HttpError(403, 'permission_escalation_denied');
-            }
-            effectiveReadonly = true;
-            effectivePermissionMode = effectivePermissionMode === 'ask' ? 'ask' : 'read_only';
-            effectiveWorkspace = 'none';
-          } else if (binding.permission === 'workspace_auto') {
-            if (effectivePermissionMode === 'full_access') {
-              throw new HttpError(403, 'permission_escalation_denied');
-            }
-          }
-
-          if (params.mode === 'continue') {
-            const scoped = service.dispatch.scopeThreadIds({ goalId: binding.goalId, parentThreadId: caller.threadId });
-            if (rawTargetKind !== 'workbench_thread' || typeof rawTargetId !== 'string' || !scoped.has(rawTargetId)) {
-              throw new HttpError(403, 'unauthorized_target_thread');
-            }
-            const targetWs = service.threadWorkspace(rawTargetId);
-            if (!targetWs || !isWithinWorkdirs(targetWs, [goalWorkspace])) {
+          try {
+            if (effectiveRepo && effectiveRepo.trim()) {
               throw new HttpError(403, 'cwd_outside_goal_workspace');
             }
+            effectiveRepo = undefined;
+
             if (binding.permission === 'read_only') {
-              const latest = service.dispatch.latestTaskForThread(rawTargetId);
-              if (latest && !latest.readonly) {
+              if (
+                params.readonly === false ||
+                effectivePermissionMode === 'auto_edit' ||
+                effectivePermissionMode === 'full_access' ||
+                (effectiveWorkspace !== undefined && effectiveWorkspace !== 'none')
+              ) {
+                throw new HttpError(403, 'permission_escalation_denied');
+              }
+              effectiveReadonly = true;
+              effectivePermissionMode = effectivePermissionMode === 'ask' ? 'ask' : 'read_only';
+              effectiveWorkspace = 'none';
+            } else if (binding.permission === 'workspace_auto') {
+              if (effectivePermissionMode === 'full_access') {
                 throw new HttpError(403, 'permission_escalation_denied');
               }
             }
-          } else {
-            const candidate = effectiveCwd && effectiveCwd.trim()
-              ? resolve(goalWorkspace, effectiveCwd.trim())
-              : goalWorkspace;
-            if (!isWithinWorkdirs(candidate, [goalWorkspace])) {
-              throw new HttpError(403, 'cwd_outside_goal_workspace');
+
+            if (params.mode === 'continue') {
+              const scoped = service.dispatch.scopeThreadIds({ goalId: binding.goalId, parentThreadId: caller.threadId });
+              if (rawTargetKind !== 'workbench_thread' || typeof rawTargetId !== 'string' || !scoped.has(rawTargetId)) {
+                throw new HttpError(403, 'unauthorized_target_thread');
+              }
+              const targetWs = service.threadWorkspace(rawTargetId);
+              if (!targetWs || !isWithinWorkdirs(targetWs, [goalWorkspace])) {
+                throw new HttpError(403, 'cwd_outside_goal_workspace');
+              }
+              if (binding.permission === 'read_only') {
+                const latest = service.dispatch.latestTaskForThread(rawTargetId);
+                if (latest && !latest.readonly) {
+                  throw new HttpError(403, 'permission_escalation_denied');
+                }
+              }
+            } else {
+              const candidate = effectiveCwd && effectiveCwd.trim()
+                ? resolve(goalWorkspace, effectiveCwd.trim())
+                : goalWorkspace;
+              if (!isWithinWorkdirs(candidate, [goalWorkspace])) {
+                throw new HttpError(403, 'cwd_outside_goal_workspace');
+              }
+              effectiveCwd = candidate;
             }
-            effectiveCwd = candidate;
+          } catch (err) {
+            if (!(err instanceof HttpError) || params.requestApproval !== true ||
+              (err.message !== 'cwd_outside_goal_workspace' && err.message !== 'permission_escalation_denied')) throw err;
+            if (params.mode !== 'spawn' && params.mode !== 'continue') throw new HttpError(400, 'invalid_handoff_mode');
+            // Approval always creates a fresh, controlled child; it never reuses a target session's authority.
+            if (params.mode === 'continue') {
+              const scoped = service.dispatch.scopeThreadIds({ goalId: binding.goalId, parentThreadId: caller.threadId });
+              if (rawTargetKind !== 'workbench_thread' || typeof rawTargetId !== 'string' || !scoped.has(rawTargetId)) {
+                throw new HttpError(403, 'unauthorized_target_thread');
+              }
+            }
+            const candidate = params.mode === 'continue' && typeof rawTargetId === 'string'
+              ? service.threadWorkspace(rawTargetId)
+              : resolve(goalWorkspace, (effectiveCwd || effectiveRepo || '').trim());
+            if (!candidate) throw new HttpError(403, 'unauthorized_target_thread');
+            const objective = typeof params.objective === 'string' ? params.objective
+              : typeof params.message === 'string' ? params.message : typeof params.brief === 'string' ? params.brief : '';
+            const permissionEscalation = err.message === 'permission_escalation_denied';
+            const proposal = await service.escalations.create({
+              goalId: binding.goalId, parentThreadId: caller.threadId, goalWorkspace,
+              requestedCwd: candidate,
+              readonly: effectiveReadonly || params.readonly === true ||
+                (binding.permission === 'read_only' && params.readonly !== false &&
+                  rawPermissionMode !== 'auto_edit' && rawPermissionMode !== 'full_access'),
+              doneWhen: params.doneWhen ?? params.done_when,
+              ownerStep: params.ownerStep ?? params.owner_step,
+              requireApproval: (params.requireApproval ?? params.require_approval) === true,
+              requestedPermissionMode: typeof rawPermissionMode === 'string' ? rawPermissionMode as StewardTaskPermissionMode
+                : params.readonly === true || (!permissionEscalation && binding.permission === 'read_only') ? 'read_only' : 'auto_edit',
+              reason: permissionEscalation ? 'permission_escalation' : 'cwd_outside_goal_workspace',
+              title: typeof params.title === 'string' ? params.title : objective.split('\n')[0]?.slice(0, 60) ?? '',
+              objective,
+              impactSummary: typeof params.impactSummary === 'string' ? params.impactSummary : null,
+              agent: typeof (params.agent ?? target?.agent) === 'string' ? String(params.agent ?? target?.agent) : null,
+              model: typeof params.model === 'string' ? params.model : null,
+              effort: typeof params.effort === 'string' ? params.effort : null,
+              clientRequestId: typeof rawClientRequestId === 'string' ? rawClientRequestId : null,
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, result: { mode: 'approval_required', proposal } }));
+            return;
           }
         }
 
