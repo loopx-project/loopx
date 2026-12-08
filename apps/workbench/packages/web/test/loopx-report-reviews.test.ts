@@ -30,6 +30,7 @@ test('Markdown download preserves the read edition verbatim without changing rev
   const detail: ReportReviewDetail = {
     goalId: 'g', row: { ...ROW }, note: null, sourceSessionId: null, generationId: null,
     documentTitle: '../Café : weekly.exe', htmlArtifact: null,
+    feedbackRouteAvailable: false, stewardFeedback: null,
     markdownArtifact: { artifactId: 'md', rendererId: 'markdown_v0', rendererKind: 'markdown',
       content: '# Café\r\n\r\n未接受 · 0 USD\n', contentDigest: null },
   };
