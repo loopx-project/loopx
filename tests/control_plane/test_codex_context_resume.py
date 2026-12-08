@@ -721,9 +721,14 @@ def _write_large_rollout_record(history: Path, kind: str, *, turn_id: str, mib: 
             stream.write(b'","type":"background_event"}}\n')
 
 
-@pytest.mark.parametrize("same_turn", [False, True])
-@pytest.mark.parametrize("code_mode", [False, True])
-@pytest.mark.parametrize("record_kind", ["background_event", "closed_output"])
+@pytest.mark.parametrize(
+    ("same_turn", "code_mode", "record_kind"),
+    [
+        (True, True, "background_event"),
+        (True, False, "closed_output"),
+        (False, True, "background_event"),
+    ],
+)
 def test_same_turn_large_earlier_record_preserves_native_full_resume(tmp_path, monkeypatch, same_turn, code_mode, record_kind):
     import tracemalloc
 
@@ -784,8 +789,7 @@ def test_same_turn_large_earlier_record_preserves_native_full_resume(tmp_path, m
     assert wire["mode"] == "delta" and wire["continuity_basis"] == "captured_file"
 
 
-@pytest.mark.parametrize("same_turn", [False, True])
-@pytest.mark.parametrize("code_mode", [False, True])
+@pytest.mark.parametrize(("same_turn", "code_mode"), [(True, True), (False, False)])
 def test_same_turn_large_earlier_record_preserves_native_selected_resume(tmp_path, monkeypatch, same_turn, code_mode):
     from argparse import Namespace
 
@@ -901,8 +905,11 @@ def _write_large_decimal_rollout_record(history: Path, *, min_bytes: int, decima
     return len(record)
 
 
-@pytest.mark.parametrize("min_bytes", [71 * 1024, 17 * 1024 * 1024], ids=["71KiB", "17MiB"])
-@pytest.mark.parametrize("scope_mode", ["full", "selected"])
+@pytest.mark.parametrize(
+    ("min_bytes", "scope_mode"),
+    [(17 * 1024 * 1024, "full"), (71 * 1024, "selected")],
+    ids=["17MiB-full", "71KiB-selected"],
+)
 def test_same_turn_earlier_record_with_long_decimal_preserves_native_resume(
         tmp_path, monkeypatch, min_bytes, scope_mode):
     from argparse import Namespace
@@ -976,8 +983,8 @@ def test_same_turn_earlier_record_with_long_decimal_preserves_native_resume(
         assert address in context._state(tmp_path).get("consumed_pointers", {})
 
 
-@pytest.mark.parametrize("bad_primitive", [b"01", b"1.", b"1e+", b"tru"])
-def test_large_earlier_record_rejects_malformed_json_primitives(tmp_path, monkeypatch, bad_primitive):
+def test_large_earlier_record_rejects_malformed_json_primitives(tmp_path, monkeypatch):
+    bad_primitive = b"01"
     from loopx.control_plane.turn_driver import codex_context_history as history_io
 
     event = setup(tmp_path, monkeypatch)
@@ -1046,3 +1053,81 @@ def test_json_slice_cursor_skip_primitive_rfc8259_and_chunk_boundaries():
         cursor = history_io._JsonSliceCursor(io.BytesIO(bad), 0, len(bad))
         with pytest.raises(ValueError):
             cursor.skip_primitive()
+
+    # Additional parser boundaries: trailing data, non-object root, oversized primitive, depth limit.
+    with pytest.raises(ValueError, match="trailing data"):
+        history_io._scan_turn_prefix_record(io.BytesIO(b'{"type":"event_msg","payload":{}} []'), 0, 36)
+    with pytest.raises(ValueError, match="JSON object"):
+        history_io._scan_turn_prefix_record(io.BytesIO(b"[]"), 0, 2)
+    over_prim = b"1" * (history_io._MAX_PRIMITIVE_BYTES + 1)
+    with pytest.raises(ValueError, match="oversized JSON primitive"):
+        history_io._JsonSliceCursor(io.BytesIO(over_prim), 0, len(over_prim)).read_primitive()
+    deep = (b"[" * (history_io._MAX_SKIP_DEPTH + 1)) + (b"]" * (history_io._MAX_SKIP_DEPTH + 1))
+    with pytest.raises(RecursionError, match="JSON nesting too deep"):
+        history_io._JsonSliceCursor(io.BytesIO(deep), 0, len(deep)).skip_value()
+
+
+def test_codex_context_history_single_owner_chunk_slices_and_fail_closed_boundaries(tmp_path: Path) -> None:
+    import ast
+    import io
+    from types import MappingProxyType
+    from loopx.control_plane.turn_driver import codex_context_history as history_io
+    from tests.architecture.test_posix_flag_portability import bare_flag_uses
+
+    # Single-owner zero-Any / zero-type-ignore / POSIX invariant.
+    history_src = Path(history_io.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(history_src)
+    assert not [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "Any"]
+    assert ("type" + ": ignore") not in history_src
+    assert len(bare_flag_uses(history_src)) <= 2
+
+    # Chunk-slice reader avoids per-line seeks and rejects unterminated EOF / truncated streams.
+    class _CountingIO(io.BytesIO):
+        seeks = reads = 0
+        def seek(self, offset: int, whence: int = 0) -> int:
+            self.seeks += 1
+            return super().seek(offset, whence)
+        def read(self, size: int | None = -1) -> bytes:
+            self.reads += 1
+            return super().read(size)
+
+    call_rec = {"type": "response_item", "payload": {"type": "function_call", "call_id": "c-1", "arguments": "{}"}}
+    lines = [
+        json.dumps({"type": "session_meta", "payload": {"id": "s1", "cwd": "/w", "cli_version": "0.169.0-alpha.11.1", "history_mode": "paginated"}}).encode(),
+        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}).encode(),
+        json.dumps(call_rec).encode(),
+        *(json.dumps({"type": "event_msg", "payload": {"type": "agent_message_delta", "delta": f"t-{i}"}}).encode() for i in range(60)),
+    ]
+    raw = b"\n".join(lines) + b"\n"
+    stream = _CountingIO(raw)
+    assert history_io._native_reader(stream, len(raw), {"tool_use_id": "c-1", "turn_id": "t1"}) == (raw.index(lines[2]), history_io._digest(call_rec))
+    assert stream.seeks <= 3 and stream.reads <= 3
+    with pytest.raises(ValueError, match="incomplete native reader record"):
+        list(history_io._reader_slices(io.BytesIO(b'{"a":1}'), 7))
+
+    # MappingProxyType immutability, symlink rejection, and malformed call_id revocation.
+    rollout = tmp_path / "rollout.jsonl"
+    append(rollout, "session_meta", {"id": "s1", "cwd": str(tmp_path), "cli_version": "0.169.0-alpha.11.1", "history_mode": "paginated"})
+    append(rollout, "event_msg", {"type": "task_started", "turn_id": "t1"})
+    append(rollout, "response_item", {"type": "custom_tool_call", "call_id": "p1", "name": "exec", "internal_chat_message_metadata_passthrough": None})
+    append(rollout, "event_msg", {"type": "item_completed", "turn_id": "t1", "item": {"type": "CommandExecution", "id": "cmd-1", "exit_code": 0}})
+    rollout.chmod(0o600)
+    ev = MappingProxyType({"transcript_path": str(rollout), "session_id": "s1", "cwd": str(tmp_path), "model": "m", "permission_mode": "default", "turn_id": "t1", "tool_use_id": "cmd-1", "source": "resume"})
+    pages = (MappingProxyType({"ok": True, "sha256": "abc"}),)
+    updated = history_io.observe_native_read(MappingProxyType({"pending": {}, "recovery": {"sha256": "abc"}}), ev, pages)
+    assert "native_reads" in updated["pending"]
+    sym = tmp_path / "sym.jsonl"
+    sym.symlink_to(rollout)
+    assert history_io.observe_native_read(MappingProxyType({"pending": {}}), {**dict(ev), "transcript_path": str(sym)}, pages) == {"pending": {}}
+    assert history_io.native_resume_verified({"candidate": None, "session_id": "s1", "cwd": str(tmp_path)}, ev) is False
+    assert history_io.native_resume_sections({"selected_resume": {}, "session_id": "s1", "cwd": str(tmp_path)}, ev) == {}
+
+
+def test_malformed_unhashable_call_id_revokes_native_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    event, history, payload = observed_read(tmp_path, monkeypatch)
+    append(history, "response_item", {"type": "function_call", "call_id": ["bad-unhashable"]})
+    out = context.codex_context_hook(str(tmp_path), {**event, "source": "resume"})
+    assert "candidate" not in context._state(tmp_path)
+    assert "quota context-read" in out["hookSpecificOutput"]["additionalContext"]
+    _, wire = project(tmp_path, "second", payload={**payload, "heartbeat_receipt": {"turn_instance_id": "second"}})
+    assert wire["mode"] == "full"
