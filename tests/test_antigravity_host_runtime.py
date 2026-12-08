@@ -37,6 +37,32 @@ def bound(tmp_path):
     )
 
 
+def test_watchdog_resolves_bound_source_session_goal(tmp_path):
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    args = bound(tmp_path)
+    registry = tmp_path / "registry.json"
+    root = tmp_path / "runtime"
+    args.registry, args.runtime_root = str(registry), str(root)
+    instance = "ginst_" + "a" * 32
+    with source_session_registry_transaction(registry, operation="setup_watchdog_binding", create=lambda: {
+        "profile_id": "source_session_v1",
+        "goals": [{"id": args.goal_id, "repo": str(tmp_path), "status": "active",
+                   "goal_instance_id": instance,
+                   "coordination": {"registered_agents": [args.agent_id], "thread_agent_bindings": [
+                       {"host_surface": "agy", "thread_id": args.conversation_id, "agent_id": args.agent_id},
+                   ]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+
+    route = runtime._watchdog_route(args)
+    assert route is not None
+    assert (route.registry, route.runtime_root, route.goal_instance_id) == (registry, root, instance)
+    args.conversation_id = "unrelated-conversation"
+    assert runtime._watchdog_route(args) is None
+
+
 def event(**changes):
     return {
         "conversationId": "native-chat",
@@ -65,7 +91,7 @@ def event(**changes):
 def test_unrelated_stop_and_user_stop_never_query_quota_or_continue(
     tmp_path, monkeypatch, change
 ):
-    def forbidden(*_):
+    def forbidden(*_, **_kwargs):
         pytest.fail("unrelated native stop must have no Core side effects")
 
     monkeypatch.setattr(runtime, "_admitted", forbidden)
@@ -77,10 +103,10 @@ def test_native_retry_requires_fresh_admission_and_is_bounded_per_input(
     tmp_path, monkeypatch
 ):
     args = bound(tmp_path)
-    monkeypatch.setattr(runtime, "_native_input", lambda _, text: (text, "RUNNING", 5))
-    monkeypatch.setattr(runtime, "_admitted", lambda _: False)
+    monkeypatch.setattr(runtime, "_native_input", lambda _, text, **_kwargs: (text, "RUNNING", 5))
+    monkeypatch.setattr(runtime, "_admitted", lambda _, **_kwargs: False)
     assert runtime.stop_hook(args, event()) == {}
-    monkeypatch.setattr(runtime, "_admitted", lambda _: True)
+    monkeypatch.setattr(runtime, "_admitted", lambda _, **_kwargs: True)
     clock = [1000]
     monkeypatch.setattr(runtime.time, "time", lambda: clock[0])
     for attempt in range(4):
@@ -99,12 +125,75 @@ def test_native_retry_requires_fresh_admission_and_is_bounded_per_input(
     )
 
 
+@pytest.mark.parametrize("delayed_revalidation", [False, True])
+def test_stop_hook_shares_one_deadline_before_reserving_retry(tmp_path, monkeypatch, delayed_revalidation):
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
+    clock = [0.0]
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
+    updates = []
+    calls = []
+    hook = build_antigravity_hooks_template(
+        goal_id="work", agent_id="worker", conversation_id="native-chat",
+        resolve_local_executable=False,
+    )["loopx"]["Stop"][0]
+    limit = hook["timeout"]
+    user = {
+        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+        "metadata": {"createdAt": "2026-01-01T00:00:00Z"},
+        "userInput": {"userResponse": event()["lastUserInput"]},
+    }
+
+    def advance(label, seconds, timeout):
+        before = clock[0]
+        calls.append((label, before, timeout))
+        clock[0] += min(seconds, timeout)
+        if seconds > timeout:
+            raise TimeoutError(label)
+
+    def read(_url, _token, method, _payload, *, timeout):
+        if method == "GetCascadeTrajectorySteps":
+            advance("steps", 7.0 if updates and delayed_revalidation else 1.55, timeout)
+            return {"steps": [user]}
+        advance("metadata", 7.0 if updates and delayed_revalidation else 1.8, timeout)
+        return {
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "numTotalSteps": 1,
+            "trajectory": {"cascadeId": "native-chat"},
+        }
+
+    run = subprocess.run
+
+    def core(argv, *, timeout, **options):
+        if "--scheduler-observation" not in argv:
+            return run(argv, timeout=timeout, **options)
+        advance("Core admission", 8.0, timeout)
+        updates.append("observed")
+        return subprocess.CompletedProcess([], 0, stdout='{"should_run":true}')
+
+    monkeypatch.setattr(runtime, "_rpc_post", read)
+    monkeypatch.setattr(runtime.subprocess, "run", core)
+    args = bound(tmp_path)
+    result = runtime.stop_hook(args, event())
+    assert updates == ["observed"]
+    assert clock[0] < limit
+    assert all(start + timeout < limit for _, start, timeout in calls)
+    receipts = list(Path(args.state_dir).glob("*.json"))
+    if delayed_revalidation:
+        assert result == {}
+        assert not receipts
+    else:
+        assert result["decision"] == "continue"
+        assert len(receipts) == 1
+        assert json.loads(receipts[0].read_text(encoding="utf-8"))["retries"] == 1
+
+
 def test_repeated_identical_native_inputs_get_distinct_retry_budgets(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(runtime, "_admitted", lambda _: True)
+    monkeypatch.setattr(runtime, "_admitted", lambda _, **_kwargs: True)
     native = ["first-input", "RUNNING", 5]
-    monkeypatch.setattr(runtime, "_native_input", lambda *_: tuple(native))
+    monkeypatch.setattr(runtime, "_native_input", lambda *_, **_kwargs: tuple(native))
     clock = [1000]
     monkeypatch.setattr(runtime.time, "time", lambda: clock[0])
     for _ in range(2):
@@ -116,18 +205,17 @@ def test_repeated_identical_native_inputs_get_distinct_retry_budgets(
 
 
 def test_native_input_change_or_missing_evidence_cannot_continue(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime, "_admitted", lambda _: True)
-    monkeypatch.setattr(runtime, "_native_input", lambda *_: None)
+    monkeypatch.setattr(runtime, "_admitted", lambda _, **_kwargs: True)
+    monkeypatch.setattr(runtime, "_native_input", lambda *_, **_kwargs: None)
     assert runtime.stop_hook(bound(tmp_path), event()) == {}
     snapshots = iter([("input", "RUNNING", 5), ("input", "IDLE", 5)])
-    monkeypatch.setattr(runtime, "_native_input", lambda *_: next(snapshots))
+    monkeypatch.setattr(runtime, "_native_input", lambda *_, **_kwargs: next(snapshots))
     assert runtime.stop_hook(bound(tmp_path), event()) == {}
 
 
 def test_native_input_anchor_survives_retry_steps_and_distinguishes_identical_inputs(
     tmp_path, monkeypatch
 ):
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
@@ -150,7 +238,7 @@ def test_native_input_anchor_survives_retry_steps_and_distinguishes_identical_in
             "numTotalSteps": len(steps),
         }
 
-    monkeypatch.setattr(provider, "_rpc_post", read)
+    monkeypatch.setattr(runtime, "_rpc_post", read)
     first = runtime._native_input(bound(tmp_path), text)
     assert first is not None
     steps.append(
@@ -208,11 +296,11 @@ def test_stop_hook_recovers_a_non_ascii_event_under_a_locale_codec(tmp_path):
 import sys
 from loopx.hosts.agy import host_runtime
 
-def native_input(args, text):
+def native_input(args, text, **_kwargs):
     return ("frozen-input", "RUNNING", 1) if text == {expected!r} else None
 
 host_runtime._native_input = native_input
-host_runtime._admitted = lambda args: True
+host_runtime._admitted = lambda args, **_kwargs: True
 sys.argv = [
     "host_runtime", "stop-hook",
     "--goal-id", "work", "--agent-id", "worker",
@@ -308,13 +396,14 @@ def test_native_hook_admission_uses_real_core_ready_user_gate_and_zero_quota(
     run = subprocess.run
     observations = []
 
-    def observe_cli(*argv, **kwargs):
-        result = run(*argv, **kwargs)
-        observations.append(json.loads(result.stdout))
+    def observe_cli(argv, **kwargs):
+        result = run(argv, **kwargs)
+        if "--scheduler-observation" in argv:
+            observations.append(json.loads(result.stdout))
         return result
 
     monkeypatch.setattr(runtime.subprocess, "run", observe_cli)
-    monkeypatch.setattr(runtime, "_native_input", lambda *_: ("original-input", "IDLE", 5))
+    monkeypatch.setattr(runtime, "_native_input", lambda *_, **_kwargs: ("original-input", "IDLE", 5))
     for goal, expected in (
         ("full-speed", True),
         ("needs-operator", False),
@@ -369,7 +458,6 @@ def test_hooks_migrate_only_an_unchanged_owned_legacy_entry(tmp_path):
 
 
 def test_native_input_paginates_with_step_offset_from_tail(tmp_path, monkeypatch):
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
@@ -409,14 +497,13 @@ def test_native_input_paginates_with_step_offset_from_tail(tmp_path, monkeypatch
             "numTotalSteps": len(steps),
         }
 
-    monkeypatch.setattr(provider, "_rpc_post", read)
+    monkeypatch.setattr(runtime, "_rpc_post", read)
     result = runtime._native_input(bound(tmp_path), text)
     assert result is not None and result[1:] == ("CASCADE_RUN_STATUS_IDLE", 140)
     assert step_offsets == [12, 72, 132]
 
 
 def test_native_input_uses_extended_timeout_for_large_trajectories(tmp_path, monkeypatch):
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
@@ -441,7 +528,7 @@ def test_native_input_uses_extended_timeout_for_large_trajectories(tmp_path, mon
             "numTotalSteps": len(steps),
         }
 
-    monkeypatch.setattr(provider, "_rpc_post", read)
+    monkeypatch.setattr(runtime, "_rpc_post", read)
     result = runtime._native_input(bound(tmp_path), text)
     assert result is not None
     assert [m for m, _ in timeouts] == [

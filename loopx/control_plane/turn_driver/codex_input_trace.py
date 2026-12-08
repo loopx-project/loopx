@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
+import struct
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -123,11 +125,108 @@ def _read_bundle_payload(bundle: Path, ref: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _newer_v3_shard_exists(path: Path) -> bool:
+    from ..effect_runtime import MAX_REQUEST_BYTES
+
+    number = int(path.stem)
+    scanned = 0
+    with os.scandir(path.parent) as entries:
+        for entry in entries:
+            scanned += len(os.fsencode(entry.name)) + 1
+            if scanned > MAX_REQUEST_BYTES:
+                raise ValueError("native payload shard inventory exceeds the transport limit")
+            stem, extension = os.path.splitext(entry.name)
+            if extension == ".zst" and 6 <= len(stem) <= 20 and stem.isascii() and stem.isdecimal():
+                candidate = int(stem)
+                if number < candidate < 2**64 and stem == f"{candidate:06}":
+                    return True
+    return False
+
+
+def _read_v3_shard(path: Path, wanted: set[bytes], *, require_sealed: bool) -> dict[bytes, dict[str, Any]]:
+    from ..effect_runtime import MAX_REQUEST_BYTES
+
+    zstd = importlib.import_module("compression.zstd")
+    decoder = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: 23})
+    try:
+        raw = decoder.decompress(read_native_trace_file(path), max_length=MAX_REQUEST_BYTES + 1)
+    except zstd.ZstdError as exc:
+        raise ValueError("invalid native payload shard") from exc
+    if len(raw) > MAX_REQUEST_BYTES or decoder.unused_data:
+        raise ValueError("native payload shard exceeds its bounded frame")
+
+    # The writer finishes a shard before creating another. A newer file can
+    # establish rotation even when neither inference record points to it.
+    if not decoder.eof and (require_sealed or _newer_v3_shard_exists(path)):
+        raise ValueError("rotated native payload shard has no valid frame footer")
+
+    # The active shard can contain complete flushed records before its footer.
+    header = struct.Struct("<HQ")
+    offset = 0
+    found: dict[bytes, dict[str, Any]] = {}
+    while offset + header.size <= len(raw):
+        id_size, body_size = header.unpack_from(raw, offset)
+        id_start = offset + header.size
+        body_start = id_start + id_size
+        end = body_start + body_size
+        if end > len(raw):
+            break
+        record_id = raw[id_start:body_start]
+        if record_id in wanted:
+            if record_id in found:
+                raise ValueError("ambiguous native payload record")
+            value = json.loads(raw[body_start:end])
+            if not isinstance(value, dict):
+                raise ValueError("native payload must be an object")
+            found[record_id] = value
+        offset = end
+    if decoder.eof and offset != len(raw):
+        raise ValueError("partial record in sealed native payload shard")
+    return found
+
+
+def _read_v3_inference(
+    bundle: Path, request: dict[str, Any], response: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    shards: dict[int, set[bytes]] = {}
+    ids: list[bytes] = []
+    for ref, kind in ((request, "inference_request"), (response, "inference_response")):
+        shard, record = ref["shard"], ref["raw_payload_id"]
+        if (type(shard) is not int or not 0 < shard < 2**64 or not isinstance(record, str) or not record
+                or ref.get("kind") != {"type": kind} or ref.get("parts", []) != []
+                or ref.get("capture", {"status": "complete"}) != {"status": "complete"}):
+            raise ValueError("native payload is not a complete inline inference record")
+        record_id = record.encode()
+        if record_id in ids:
+            raise ValueError("native request and response share a payload id")
+        shards.setdefault(shard, set()).add(record_id)
+        ids.append(record_id)
+    payloads: dict[bytes, dict[str, Any]] = {}
+    latest_referenced_shard = max(shards)
+    for shard, wanted in shards.items():
+        path = bundle / "payloads" / f"{shard:06}.zst"
+        path.resolve(strict=True).relative_to(bundle)
+        payloads.update(_read_v3_shard(path, wanted, require_sealed=shard < latest_referenced_shard))
+    return payloads[ids[0]], payloads[ids[1]]
+
+
+def _trace_schema_version(bundle: Path, session_id: str) -> int:
+    manifest = json.loads(read_native_trace_file(bundle / "manifest.json"))
+    version = manifest["schema_version"]
+    if type(version) is not int or version not in (1, 3):
+        raise ValueError("unsupported native trace version")
+    if (manifest.get("root_thread_id"), manifest.get("rollout_id")) != (session_id, session_id):
+        raise ValueError("native trace belongs to another session")
+    if version == 3 and (manifest.get("raw_event_log"), manifest.get("payloads_dir")) != ("trace.jsonl", "payloads"):
+        raise ValueError("unsupported native trace layout")
+    return version
+
+
 def codex_context_in_active_input(observation: dict[str, Any], *, baseline: dict[str, Any], session_id: str) -> bool:
     """Cross-check a host's retention claim against a native in-flight tool call.
 
-    Native trace v1 is an optional, provider-specific IO boundary. Only an
-    already enabled trace is read.
+    Trace v1 and complete inline records in v3 use an optional, provider-specific
+    IO boundary. Only an already enabled trace is read.
     A saved history, an earlier inference or a completed tool is not
     current-input evidence. Missing/partial/unknown data returns false.
 
@@ -143,16 +242,14 @@ def codex_context_in_active_input(observation: dict[str, Any], *, baseline: dict
         expected = _encoded_native_document(baseline)
         context = _encoded_native_document(baseline.get("context"))
         bundle = Path(observation["trace_bundle"]).resolve(strict=True)
-        manifest = json.loads(read_native_trace_file(bundle / "manifest.json"))
-        if (manifest.get("schema_version") != 1 or manifest.get("root_thread_id") != session_id
-                or manifest.get("rollout_id") != session_id):
-            return False
+        version = _trace_schema_version(bundle, session_id)
 
         raw_events = read_native_trace_file(bundle / "trace.jsonl", tail=True)
         if not raw_events.endswith(b"\n"):
             return False  # a partial writer tail cannot establish the current cursor
         rows = [json.loads(line) for line in raw_events.splitlines()]
-        if any(row.get("schema_version") != 1 or type(row.get("seq")) is not int
+        if any(row.get("schema_version") != version or type(row.get("schema_version")) is not int
+               or type(row.get("seq")) is not int
                or row.get("rollout_id") != session_id for row in rows):
             return False
         if any(a["seq"] >= b["seq"] for a, b in zip(rows, rows[1:])):
@@ -189,11 +286,16 @@ def codex_context_in_active_input(observation: dict[str, Any], *, baseline: dict
                    and row["payload"].get("tool_call_id") == tool_id)
                for row in tail):
             return False
-        output = _read_bundle_payload(bundle, completed[0]["payload"]["response_payload"])
-        bound = _native_tool_is_bound(tail, completed, tools, output, tool_id)
-        if not bound:
+        request_ref = tail[0]["payload"]["request_payload"]
+        response_ref = completed[0]["payload"]["response_payload"]
+        if version == 3:
+            request, output = _read_v3_inference(bundle, request_ref, response_ref)
+        else:
+            output = _read_bundle_payload(bundle, response_ref)
+        if not _native_tool_is_bound(tail, completed, tools, output, tool_id):
             return False
-        request = _read_bundle_payload(bundle, tail[0]["payload"]["request_payload"])
+        if version == 1:
+            request = _read_bundle_payload(bundle, request_ref)
         if request.get("previous_response_id"):
             return False  # implicit server-side history is outside this observer
         raw = read_native_trace_file(Path(observation["capture_file"]))
@@ -233,7 +335,7 @@ def codex_context_in_active_input(observation: dict[str, Any], *, baseline: dict
             # capture, not another page or a saved delivery acknowledgement.
             cursor = max(cursor, end)
         return cursor == len(raw)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError, RecursionError):
         return False
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+import hashlib
 import importlib.util
 import json
 import os
@@ -32,11 +33,13 @@ spec.loader.exec_module(contract)
 OUTPUT = ROOT / "loopx/web/chat"
 
 
-def previous_assets(previous: Path | None) -> list[str]:
+def previous_assets(previous: Path | None) -> tuple[list[str], dict[str, str] | None]:
+    """Read the previous generation and any verified asset digests."""
     if previous is None:
-        return []
+        return [], None
     if (previous / contract.MANIFEST).is_file():
-        return contract.validate_bundle(previous)["current_assets"]
+        manifest = contract.validate_bundle(previous)
+        return manifest["current_assets"], manifest["files"]
     # Legacy release wheels predate provenance metadata. Include their bounded
     # asset directory for this one transition; never load history from Git.
     if not (previous / "index.html").is_file():
@@ -52,7 +55,7 @@ def previous_assets(previous: Path | None) -> list[str]:
     )
     if not entries or not set(entries) <= set(assets):
         raise RuntimeError("previous delivery has missing entry assets")
-    return assets
+    return assets, None
 
 
 def _build_lock() -> AbstractContextManager[Path]:
@@ -102,7 +105,10 @@ def _build(previous: Path | None, *, install: bool) -> None:
             raise RuntimeError(
                 "source changed while building; retry without concurrent edits"
             )
-        finish_delivery(staged, previous, current, before, _source_revision())
+        old_assets, _ = previous_assets(previous)
+        finish_delivery(
+            staged, previous, current, before, _source_revision(), old_assets=old_assets
+        )
     print(
         "Chat bundle built and verified; current and previous delivery assets retained."
     )
@@ -126,14 +132,30 @@ def _source_revision() -> str | None:
         return revision.stdout.strip()
     return os.environ.get("LOOPX_RESOLVED_SOURCE_GIT_COMMIT")
 
+def _retention_contents(current: list[str], previous: list[str]) -> str:
+    generations = [current]
+    if set(previous) - set(current):
+        generations.append(previous)
+    return json.dumps(
+        {
+            "schema_version": "loopx_chat_asset_retention_v1",
+            "generations": generations,
+        },
+        indent=2,
+    ) + "\n"
+
+
 def finish_delivery(
     staged: Path,
     previous: Path | None,
     current: list[str],
     inputs: dict,
     revision: str | None,
+    *,
+    old_assets: list[str] | None = None,
 ) -> None:
-    old_assets = previous_assets(previous)
+    if old_assets is None:
+        old_assets, _ = previous_assets(previous)
     for name in old_assets:
         source = previous / name
         if (
@@ -144,25 +166,16 @@ def finish_delivery(
         ):
             raise RuntimeError("invalid previous asset")
         target = staged / name
-        if target.exists() and contract.digest(source) != contract.digest(target):
-            raise RuntimeError(
-                "same asset name has different content across deliveries"
-            )
+        if target.exists():
+            if contract.digest(source) != contract.digest(target):
+                raise RuntimeError(
+                    "same asset name has different content across deliveries"
+                )
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
-    generations = [current]
-    if set(old_assets) - set(current):
-        generations.append(old_assets)
     (staged / "asset-retention.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "loopx_chat_asset_retention_v1",
-                "generations": generations,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+        _retention_contents(current, old_assets), encoding="utf-8"
     )
     manifest = {
         "schema_version": contract.CHAT_BUNDLE_SCHEMA_VERSION,
@@ -193,8 +206,8 @@ def finish_delivery(
 def ensure(previous: Path | None = None) -> None:
     # Keep a qualified, read-only archive usable without creating a lock directory.
     try:
-        contract.validate_bundle(OUTPUT, source_root=ROOT)
         if previous is None or previous.resolve() == OUTPUT.resolve():
+            contract.validate_bundle(OUTPUT, source_root=ROOT)
             return
     except RuntimeError:
         pass
@@ -210,6 +223,16 @@ def _ensure(previous: Path | None) -> None:
         return
     if previous is None or previous.resolve() == OUTPUT.resolve():
         return
+    current_assets = manifest["current_assets"]
+    old_assets, old_hashes = previous_assets(previous)
+    if old_hashes is not None and all(
+        manifest["files"].get(name) == old_hashes[name] for name in old_assets
+    ):
+        retention = _retention_contents(current_assets, old_assets)
+        # Compare the bytes that write_text would serialize on this platform.
+        retention_bytes = retention.replace("\n", os.linesep).encode("utf-8")
+        if hashlib.sha256(retention_bytes).hexdigest() == manifest["files"]["asset-retention.json"]:
+            return
     # A bundled desktop/archive install must not need Node or network merely to
     # carry forward the currently installed delivery's assets.
     with tempfile.TemporaryDirectory(
@@ -217,7 +240,7 @@ def _ensure(previous: Path | None) -> None:
     ) as temporary:
         staged = Path(temporary) / "chat"
         for name in manifest["files"]:
-            if name.startswith("assets/") and name not in manifest["current_assets"]:
+            if name.startswith("assets/") and name not in current_assets:
                 continue
             target = staged / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -225,9 +248,10 @@ def _ensure(previous: Path | None) -> None:
         finish_delivery(
             staged,
             previous,
-            manifest["current_assets"],
+            current_assets,
             manifest["source_files"],
             manifest["source_revision"],
+            old_assets=old_assets,
         )
 
 

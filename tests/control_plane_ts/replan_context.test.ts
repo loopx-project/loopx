@@ -535,6 +535,63 @@ test("autonomous decisions return through their own binding and resolve without 
   assert.equal(ordinary.decision_followthrough.previous_decision.evidence_ref, context.decision_followthrough.previous_decision.evidence_ref);
 });
 
+test("a successor closeout carries its own decision and links the executed Todo", () => {
+  const obligation = "replan-1111111111111111";
+  const todo = "todo_fixture_successor";
+  const decision = autonomousReviewed(2, obligation);
+  const source = decision._source_facts as JsonObject;
+  const ack = source.autonomous_replan_ack as JsonObject;
+  const delta = {...ack.semantic_delta, outcomes: ["new_runnable_successor"],
+    satisfying_outcomes: ["new_runnable_successor"], successor_todo_id: todo,
+    successor_origin_obligation_id: "replan-2222222222222222",
+    successor_binding: {action_kind: "validate", target_key: "comparison-result"}};
+  source.autonomous_replan_ack = {...ack, source: "refresh_state", semantic_delta: delta};
+  source.planned_todo_ids = ["todo_other"];
+  const prior = reviewed();
+  const rows = [prior, subsequent(1, todo), decision, subsequent(3, todo), subsequent(4, "todo_other")];
+  const context = projectReplanContext({...strideRequest, rows,
+    todo_items: [{todo_id: todo, role: "agent", status: "done"}]});
+  const follow = context.decision_followthrough;
+  const previous = follow.previous_decision;
+  assert.equal(previous.turn_instance_id, "turn-3");
+  assert.equal(previous.replan_obligation_id, obligation);
+  assert.equal(follow.execution_and_goal_gain, "unknown");
+  assert.equal(follow.planned_work[0].current.status, "done");
+  assert.deepEqual(follow.planned_work.map(work => work.todo_id), [todo]);
+  const successorResult = follow.observations.find(row => row.coverage_ref === "probe-3");
+  const unrelatedResult = follow.observations.find(row => row.coverage_ref === "probe-4");
+  assert.deepEqual(follow.planned_work[0].observation_refs, [successorResult.evidence_ref]);
+  assert.deepEqual(validateReplanContext(context), context);
+  const resolve = {...request, operation: "resolve", evidence_ref: previous.evidence_ref, rows};
+  assert.deepEqual(projectReplanContext(resolve).evidence, previous);
+  const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
+    previous_decision_ref: previous.evidence_ref,
+    evidence_refs: [successorResult.evidence_ref, unrelatedResult.evidence_ref]});
+  assert.deepEqual(replay.citations.map(row => row.declared_work), [true, false]);
+
+  const settledAck = source.autonomous_replan_ack as JsonObject;
+  const malformed = [
+    {autonomous_replan_ack: null},
+    {autonomous_replan_ack: {...settledAck, source: "todo_replan_successor_transition"}},
+    ...[{outcomes: []}, {obligation_id: "replan-0000000000000000"}, {successor_todo_id: "unusable"},
+      {successor_origin_obligation_id: null}, {successor_binding: {action_kind: "validate"}}]
+      .map(patch => ({autonomous_replan_ack: {...settledAck, semantic_delta: {...delta, ...patch}}})),
+    {agent_vision: {...source.agent_vision, path_delta: null}},
+    {agent_vision: {...source.agent_vision, stride_decision: {schema_version: "future"}}},
+    {turn_instance_id: "foreign-turn"}, {goal_id: "foreign-goal"}, {agent_id: "foreign-agent"},
+  ];
+  for (const patch of malformed) {
+    const invalid = {...decision, _source_facts: {...source, ...patch}};
+    const history = [prior, invalid];
+    assert.equal(projectReplanContext({...strideRequest, rows: history})
+      .decision_followthrough.previous_decision.turn_instance_id, "turn-1");
+    assert.throws(() => projectReplanContext({...resolve, rows: history}), /unavailable/);
+  }
+  const otherBinding = {...settledAck, semantic_delta: {...delta, successor_todo_id: "todo_new_binding"}};
+  assert.throws(() => projectReplanContext({...resolve,
+    rows: [{...decision, _source_facts: {...source, autonomous_replan_ack: otherBinding}}]}), /unavailable/);
+});
+
 test("autonomous followthrough rejects conflicting identities, bindings and acknowledgements", () => {
   const valid = autonomousReviewed();
   const source = valid._source_facts as JsonObject;

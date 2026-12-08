@@ -820,8 +820,11 @@ test("completed truncated text adopts only its anchored original final, never a 
   assert.equal(planBoundConversationRequest(packet).operation, "adopt_native_result");
   assert.equal(planBoundConversationRequest(packet).recovery_eligible, true);
   assert.equal(planBoundConversationRequest(packet).client_turn_id, undefined);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...recovery, attachments_present: true}}).recovery_eligible, true);
   for (const change of [{native_input: null}, {response_literal_open: false}, {queued_input_present: true},
-    {source_verified: false}, {stop_observed: true}, {steering_observed: true}, {attachments_present: true},
+    {source_verified: false}, {stop_observed: true}, {steering_observed: true},
+    {attachments_present: null}, {attachments_present: undefined},
     {native_input: {...anchor, thread_id: "later"}}, {native_input: {...anchor, input_sha256: "3".repeat(64)}},
     ...[{start_step_index: 5}, {end_step_index: 12}, {end_step_index: 5}, {end_step_index: null},
       {normal_terminal_verified: false}, {input_created_at: "2026-01-02T00:00:00Z"},
@@ -902,8 +905,36 @@ test("native terminal recovery adopts a result without Turn admission or lost fa
     assert.equal(planBoundConversationRequest({...packet, context_recovery: {...packet.context_recovery,
       native_observation: {...proof, [field]: "abcdef0123456789".repeat(4)}}}).recovery_eligible, true);
   }
+  for (const errorCode of ["server_restarted", "upstream_transport_failure"]) {
+    const withAttachments = {...packet, context_recovery: {...packet.context_recovery,
+      failed_turn: {...failed, error_code: errorCode}, attachments_present: true}};
+    const candidatePlan = planBoundConversationRequest({...withAttachments,
+      context_recovery: {...withAttachments.context_recovery, native_observation: null}});
+    assert.equal(candidatePlan.operation, "adopt_native_result");
+    assert.equal(candidatePlan.recovery_candidate, true);
+    assert.equal(candidatePlan.recovery_eligible, false);
+    assert.equal(candidatePlan.client_turn_id, undefined);
+    const verifiedPlan = planBoundConversationRequest(withAttachments);
+    assert.equal(verifiedPlan.operation, "adopt_native_result");
+    assert.equal(verifiedPlan.recovery_eligible, true);
+    assert.equal(verifiedPlan.client_turn_id, undefined);
+    const anchoredWithAttachments = {...withAttachments, context_recovery: {
+      ...withAttachments.context_recovery, native_input: anchor,
+      native_observation: {...proof, latest_input_verified: false, end_step_index: 6}}};
+    assert.equal(planBoundConversationRequest(anchoredWithAttachments).recovery_eligible, true);
+    for (const neg of [{stop_observed: true}, {steering_observed: true}, {source_verified: false},
+      {failed_turn: {...failed, error_code: errorCode, session_id: "other"}},
+      {failed_turn: {...failed, error_code: errorCode, turn_id: "other"}},
+      {failed_turn: {...failed, error_code: errorCode, message: "Different input"}},
+      {native_observation: {...proof, thread_id: "other"}},
+      {native_observation: {...proof, request_ref: "a".repeat(24)}}]) {
+      assert.equal(planBoundConversationRequest({...withAttachments,
+        context_recovery: {...withAttachments.context_recovery, ...neg}}).recovery_eligible, false,
+      `${errorCode} with attachments must reject ${JSON.stringify(neg)}`);
+    }
+  }
   for (const change of [{source_verified: false}, {stop_observed: true}, {steering_observed: true},
-    {attachments_present: true}, {native_observation: {...proof, thread_id: "other"}},
+    {attachments_present: null}, {attachments_present: undefined}, {native_observation: {...proof, thread_id: "other"}},
     {native_observation: {...proof, request_ref: "a".repeat(24)}},
     {native_observation: {...proof, normal_terminal_verified: false}},
     {native_observation: {...proof, latest_input_verified: false}},
@@ -956,6 +987,7 @@ test("native terminal recovery adopts a result without Turn admission or lost fa
   assert.deepEqual(review.metadata_handoffs, handoffs);
   assert.ok(String(review.client_turn_id).endsWith("-metadata-1"));
   for (const change of [{source_verified: false}, {stop_observed: true}, {steering_observed: true},
+    {attachments_present: true},
     {native_observation: {...frozen, raw_response: raw + "changed"}},
     {native_observation: {...frozen, raw_response: raw, total_steps: 9}}]) {
     assert.equal(planBoundConversationRequest({...metadata, context_recovery: {...metadata.context_recovery, ...change}}).recovery_eligible, false);
@@ -1002,7 +1034,7 @@ test("native terminal recovery adopts a result without Turn admission or lost fa
         answer_sha256: createHash("sha256").update(invalidRaw).digest("hex")}}}).recovery_eligible, false);
   }
   for (const change of [{source_verified: false}, {queued_input_present: true}, {stop_observed: true},
-    {steering_observed: true}, {native_input: null}, {metadata_capacity: null},
+    {steering_observed: true}, {attachments_present: true}, {native_input: null}, {metadata_capacity: null},
     {native_observation: {...historical, raw_response: objectRaw, latest_input_verified: false, end_step_index: 8}},
     {native_observation: {...historical, raw_response: objectRaw, execution_id: ""}},
     {native_observation: {...historical, raw_response: objectRaw, input_sha256: "9".repeat(64)}},

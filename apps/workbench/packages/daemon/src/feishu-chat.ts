@@ -387,7 +387,7 @@ export class FeishuChat {
     if (!end && !waiting) return;
     const threadId = ev.threadId;
     const started = ev.turnId ? this.store.listEventsOfType(threadId, 'turn.started').find(e => e.turnId === ev.turnId) : undefined;
-    if (started?.data.background) return;
+    if (started?.data.background || ev.data.silent === true) return;
     const origin = turnOrigin(started ?? { data: ev.data });
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
     let target = ev.turnId ? this.bound.get(ev.turnId) : undefined;
@@ -433,6 +433,21 @@ export class FeishuChat {
         if (attempt < 2) await new Promise(r => { const t = setTimeout(r, (this.options.retryMs ?? 1000) * (attempt + 1)); t.unref(); });
       }
     }
+  }
+
+  /** Bind an automatic reply-recovery turn to the original Feishu message after daemon restart. */
+  bindRecoveredTurn(turnId: string, messageId: string): void {
+    if (!turnId || !messageId) return;
+    this.bound.set(turnId, messageId);
+  }
+
+  /** Deliver an upstream-adopted answer directly to the original Feishu thread with idempotency. */
+  async deliverRecoveredAnswer(threadId: string, messageId: string, key: string, answer: string): Promise<void> {
+    if (this.stopped || !this.getSettings().enabled || !messageId || !answer.trim()) return;
+    const title = this.store.getThread(threadId)?.title ?? '';
+    let body = answer.slice(0, MAX_REPLY);
+    if (answer.length > MAX_REPLY) body += `\n\n…（已截断）${this.link(threadId)}`;
+    await this.reply(messageId, body, key, threadId, title);
   }
 
   /** Send the owner a line, so a person can see the path works before relying on it. */

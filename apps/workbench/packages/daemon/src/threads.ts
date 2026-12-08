@@ -54,7 +54,19 @@ import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } fr
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
-import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type TurnChannel } from './events.js';
+import {
+  coalesceToolEvents,
+  compactDeltas,
+  isExactChildTaskSilentReply,
+  isPendingChildTaskSilentPrefix,
+  replaceMessageTail,
+  toolText,
+  type ChildTaskReport,
+  type EmittedEvent,
+  type EventType,
+  type StoredEvent,
+  type TurnChannel,
+} from './events.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { subscribedSignal, urgencyOf, type WorkerSignal } from './store.js';
@@ -158,7 +170,7 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   waiting: boolean;
   waitingReason: 'approval' | 'question' | 'plan' | null;
   /** Messages sent while a turn was running. They go out, in order, as turns finish. */
-  queued: Array<{ id: string; text: string; images: number; videos: number; files?: number; targets?: string[]; error?: string; channel?: TurnChannel }>;
+  queued: Array<{ id: string; text: string; images: number; videos: number; files?: number; targets?: string[]; error?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport }>;
   /** The upstream model-provider queue reported by the native runtime, if this turn is waiting there. */
   modelQueue?: ModelQueueView | null;
   /** Turns the terminal added to this session since the hub last wrote to it. */
@@ -177,6 +189,9 @@ interface QueuedTurn {
   assistantSay?: string;
   displayText?: string;
   channel?: TurnChannel;
+  childTaskReport?: ChildTaskReport;
+  /** Internal commit-time admission survives a wait in the in-memory queue. */
+  beforeStart?: (turnId: string) => void;
   /** Later sends carrying a batch fold into this one instead of queueing behind it. */
   coalesce?: TurnBatch;
   voiceSummary?: string;
@@ -1035,10 +1050,11 @@ export class ThreadManager {
           text: carriedPrompt,
           ...(hidden ? { displayText: firstMessage } : {}),
           ...(failedStart?.data.channel ? { channel: failedStart.data.channel as TurnChannel } : {}),
+          ...(failedStart?.data.childTaskReport ? { childTaskReport: failedStart.data.childTaskReport as ChildTaskReport } : {}),
           ...(carriedImages.length ? { images: carriedImages } : {}),
           ...(carriedVideos.length ? { videos: carriedVideos } : {}),
           ...(explicitReferences.length ? { references: explicitReferences } : {}),
-          ...(claimCollaboration ? { handoverFrom: id } : { fromUser: true }),
+          ...(claimCollaboration ? { handoverFrom: id } : failedStart?.data.childTaskReport ? {} : { fromUser: true }),
         },
         claimCollaboration && turnId
           ? {
@@ -1733,6 +1749,7 @@ export class ThreadManager {
       });
       return { id: q.id, text: q.voiceSummary ? '[语音结束总结]' : q.displayText ?? q.text, images: q.images.length, ...this.queuedUploads(thread.id, q.videos),
         ...(q.channel ? { channel: q.channel } : {}),
+        ...(q.childTaskReport ? { childTaskReport: q.childTaskReport } : {}),
         ...(targets.length ? { targets } : {}), ...(q.error ? { error: q.error } : {}) };
     });
     // The terminal wrote to this session after the hub last did: the UI asks before sending more.
@@ -2734,9 +2751,11 @@ export class ThreadManager {
   /**
    * Run once when the daemon starts. A thread still marked running was cut off when the last
    * daemon stopped without ending its turn; nothing is running now. The open turn gets an ending,
-   * so the thread reads as interrupted instead of working forever.
+   * so the thread reads as interrupted instead of working forever. Returns every interrupted turn
+   * so StewardReplyRecoveryService can adopt upstream answers or dispatch bounded reply recovery.
    */
-  recoverInterrupted(): void {
+  recoverInterrupted(): Array<{ threadId: string; turnId: string }> {
+    const interrupted: Array<{ threadId: string; turnId: string }> = [];
     for (const thread of [...this.store.listThreads(), ...this.store.listThreads({ archived: true })]) {
       if (thread.status !== 'running') continue;
       const turnId = this.store.openTurn(thread.id);
@@ -2745,9 +2764,11 @@ export class ThreadManager {
           message: 'The hub restarted while this turn was running.',
           code: 'interrupted',
         });
+        interrupted.push({ threadId: thread.id, turnId });
       }
       this.store.updateThread(thread.id, { status: turnId ? 'error' : 'idle' });
     }
+    return interrupted;
   }
 
   /** How many hub-only turns may be skipped while matching the agent's history. See syncThread. */
@@ -3204,7 +3225,7 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { [routerSignalKeys]?: string[]; [subscribedSignal]?: SubscribedWorkerInput; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
+    input: { [routerSignalKeys]?: string[]; [subscribedSignal]?: SubscribedWorkerInput; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -3230,7 +3251,7 @@ export class ThreadManager {
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
     const originalText = typeof input.text === 'string' ? input.text.trim() : '';
     const queuedAttachments = this.queuedReferenceInputs.get(input);
-    const humanAttachments = queuedAttachments !== undefined || input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.channel;
+    const humanAttachments = queuedAttachments !== undefined || input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.channel && !input.childTaskReport;
     const reference = this.references.prepare(threadId, originalText, humanAttachments, input.handoverFrom, queuedAttachments ?? input.references);
     if (thread.workMode === 'plan' && /^\/goal(?:\s|$)/.test(originalText) && !['/goal', '/goal pause', '/goal clear'].includes(originalText)) throw new HttpError(409, '请切到执行模式后启动目标');
     const mentions = Array.isArray(input.mentions) && input.mentions.length ? input.mentions : undefined;
@@ -3286,7 +3307,7 @@ export class ThreadManager {
       }
       if (queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
+      const queued: QueuedTurn = { ...(beforeStart ? { beforeStart } : {}), ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}), ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
       acceptSignal('queued');
       if (signalKeys?.length) {
         this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, queued.id, 'queued', thread.cwd));
@@ -3315,7 +3336,7 @@ export class ThreadManager {
     // A background question goes as asked: no hints, tools or progress request around it.
     const bare = this.backgroundThreads.has(threadId);
     const interruptedContext = !bare && !slashCommand && Boolean(rawText) && !input.voiceSummary && !input.handover
-      && !input.autoContinuation && !input.scheduled && !input.review && !input.proactive && !input.channel && !delivery
+      && !input.autoContinuation && !input.scheduled && !input.review && !input.proactive && !input.channel && !input.childTaskReport && !delivery
       && input.displayText === undefined
       ? this.interruptedFollowupContext(threadId)
       : null;
@@ -3344,7 +3365,7 @@ export class ThreadManager {
     const followupContextText = interruptedContext
       ? [interruptedContext, displayText].filter(Boolean).join('\n\n').slice(-FOLLOWUP_CONTEXT_LIMIT)
       : null;
-    const askProgress = !bare && !slashCommand && Boolean(rawText) && this.progressWanted();
+    const askProgress = !bare && !slashCommand && !input.childTaskReport && Boolean(rawText) && this.progressWanted();
     const text = askProgress ? progressInstructions(withAnchor, gate) : withAnchor;
 
     if (rawImages.length > 0) {
@@ -3356,7 +3377,7 @@ export class ThreadManager {
     this.git.assertTurnAllowed(thread.cwd);
     const { stored, images } = this.attachments.save(threadId, rawImages);
     const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
-      && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation;
+      && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.childTaskReport;
     const context = personalHuman && !slashCommand ? await this.personal.router.context(threadId) : null;
     const goalContext = !slashCommand && rawText && !bare ? await this.loopx?.context(threadId) ?? '' : '';
     const promptBody = (context?.text ?? '') + goalContext + text + this.attachments.videoNote(threadId, storedVideos);
@@ -3386,8 +3407,8 @@ export class ThreadManager {
         }
         this.running.set(threadId, { turnId, cancelRequested: false, since: new Date().toISOString() });
         this.modelQueues.delete(threadId);
-        this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: true });
-        if (thread.title === 'New thread' && !input.voiceSummary) {
+        this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: !input.childTaskReport });
+        if (thread.title === 'New thread' && !input.voiceSummary && !input.childTaskReport) {
           const title = askedText(displayText).split('\n')[0].slice(0, 60) || (storedVideos.length ? storedVideos.every(v => isVideoType(v.mimeType)) ? '视频' : storedVideos[0].name : '图片');
           this.store.updateThread(threadId, { title });
           this.store.setTitleBy(threadId, 'default');
@@ -3395,6 +3416,7 @@ export class ThreadManager {
         this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
           ...(input.channel ? { channel: input.channel } : {}),
+          ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}),
           ...(input[routerSignalKeys]?.length ? { routerSignalRefs: input[routerSignalKeys].map(routerSourceRef) } : {}),
           ...(input.displayText !== undefined ? { hiddenPrompt: true } : {}),
           ...(bare ? { background: true } : {}),
@@ -3403,7 +3425,7 @@ export class ThreadManager {
           workMode: thread.workMode ?? 'execute',
           ...(delivery ? { coordination: delivery.source } : {}),
           ...(fromUser ? { fromUser: true } : {}),
-          userOrigin: input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover ? 'person' : 'hub',
+          userOrigin: input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.childTaskReport ? 'person' : 'hub',
           ...(personalHuman ? { personalOrigin: 'person' } : {}),
           ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}),
           ...(promptText !== displayText ? { displayText } : {}),
@@ -3476,7 +3498,7 @@ export class ThreadManager {
     const cancelled = end.type === 'turn.done' && end.data.stopReason === 'cancelled';
     const interrupted = end.type === 'turn.error' && end.data.code === 'interrupted';
     if (!cancelled && !interrupted) return null;
-    if (start.data.handover || start.data.coordination || start.data.control || start.data.imported
+    if (start.data.handover || start.data.coordination || start.data.childTaskReport || start.data.control || start.data.imported
       || start.data.fromTerminal || start.data.source === 'background' || start.data.background
       || start.data.hiddenPrompt || start.data.proactive || start.data.voiceSummary
       || start.data.scheduled || start.data.review) return null;
@@ -3517,7 +3539,7 @@ export class ThreadManager {
     });
     const text = String(failed.data.displayText ?? failed.data.text ?? '');
     const turnId = randomUUID();
-    await this.startTurn(id, { text: failed.data.hiddenPrompt ? failed.data.text : text, ...(failed.data.hiddenPrompt ? { displayText: text } : {}), channel: failed.data.channel as TurnChannel | undefined, images, videos: ((failed.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), autoContinuation: true }, {
+    await this.startTurn(id, { text: failed.data.hiddenPrompt ? failed.data.text : text, ...(failed.data.hiddenPrompt ? { displayText: text } : {}), channel: failed.data.channel as TurnChannel | undefined, ...(failed.data.childTaskReport ? { childTaskReport: failed.data.childTaskReport as ChildTaskReport } : {}), images, videos: ((failed.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), autoContinuation: true }, {
       turnId, source: { retry: failedTurn }, displayText: text,
       claim: () => this.coordination?.retryHandoverTurn(id, failedTurn, turnId),
     }, true);
@@ -3652,9 +3674,9 @@ export class ThreadManager {
     this.dispatchingQueues.add(threadId);
     if (rest.length) this.queues.set(threadId, rest);
     else this.queues.delete(threadId);
-    const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
+    const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, ...(next.childTaskReport ? { childTaskReport: next.childTaskReport } : {}), voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
-    this.startTurn(threadId, input, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+    this.startTurn(threadId, input, undefined, true, undefined, next.beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
       // The source archive retries the unclaimed remainder of a channel-only batch.
       if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
@@ -3792,12 +3814,69 @@ export class ThreadManager {
 
   private async runTurn(thread: ThreadRecord, turnId: string, input: TurnInput): Promise<void> {
     const start = this.store.listTurnEvents(thread.id, turnId).find(e => e.type === 'turn.started');
+    const isChildTaskReport = Boolean(start?.data.childTaskReport);
     if (!start?.data.handover && !start?.data.control) this.autoHandover.reserve(thread.id, turnId);
     let finalStatus: ThreadRecord['status'] = 'idle';
     // A finished turn is something new to look at. A turn the user stopped is not.
     let unread = true;
+    let silentDigest = false;
+    let bufferedSilentText = '';
+    let emittedAssistantChars = 0;
+    const baseHooks = this.hooksFor(thread.id, turnId);
+    const flushSilentBuffer = () => {
+      if (!bufferedSilentText) return;
+      const text = bufferedSilentText;
+      bufferedSilentText = '';
+      emittedAssistantChars += text.length;
+      baseHooks.emit({ type: 'message.delta', data: { text } });
+    };
+    // Strictly scoped to typed child-task-report turns: hold only a tiny leading prefix that could
+    // still match exact `NO_REPLY` so silent acknowledgments never flash in live streams.
+    const hooks: TurnHooks = !isChildTaskReport ? baseHooks : {
+      emit: (ev: EmittedEvent) => {
+        if (ev.type === 'message.delta') {
+          const piece = String(ev.data.text ?? '');
+          if (emittedAssistantChars === 0 && isPendingChildTaskSilentPrefix(bufferedSilentText + piece)) {
+            bufferedSilentText += piece;
+            return;
+          }
+          flushSilentBuffer();
+          emittedAssistantChars += piece.length;
+          baseHooks.emit(ev);
+          return;
+        }
+        if (ev.type === 'message.replace') {
+          if (bufferedSilentText) {
+            const next = replaceMessageTail(bufferedSilentText, ev.data);
+            if (emittedAssistantChars === 0 && isPendingChildTaskSilentPrefix(next)) {
+              bufferedSilentText = next;
+              return;
+            }
+            bufferedSilentText = next;
+            flushSilentBuffer();
+            return;
+          }
+          baseHooks.emit(ev);
+          return;
+        }
+        if (bufferedSilentText && (ev.type === 'tool.start' || ev.type === 'reasoning.delta' || ev.type === 'plan.delta' || ev.type === 'plan.completed')) {
+          flushSilentBuffer();
+        }
+        baseHooks.emit(ev);
+      },
+      ...(baseHooks.requestInput ? {
+        requestInput: (req) => {
+          flushSilentBuffer();
+          return baseHooks.requestInput!(req);
+        },
+      } : {}),
+      cancelInput: baseHooks.cancelInput,
+      requestApproval: (req) => {
+        flushSilentBuffer();
+        return baseHooks.requestApproval(req);
+      },
+    };
     try {
-      const hooks = this.hooksFor(thread.id, turnId);
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_start', reused: this.sessions.has(thread.id) } });
       const session = await this.ensureSession(thread);
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_ready' } });
@@ -3818,6 +3897,7 @@ export class ThreadManager {
       if (!start?.data.handover && !start?.data.control) this.autoHandover.reserve(thread.id, turnId);
       if (result.stopReason === 'cancelled' || this.quietTurns.has(turnId) && result.stopReason !== 'error') unread = false;
       if (result.stopReason === 'error') {
+        flushSilentBuffer();
         finalStatus = 'error';
         const message = result.error ?? 'agent error';
         const code = result.errorCode ?? (this.adapters.get(thread.agent)?.planExhausted?.(message) ? 'plan_exhausted' : undefined);
@@ -3826,10 +3906,34 @@ export class ThreadManager {
           ...(code ? { code, ...(code === 'permission_refused' ? { refused: result.refused ?? [] } : {}) } : {}),
         });
       } else {
-        this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: result.stopReason });
-        if (result.stopReason !== 'cancelled' && this.reportTurns.has(turnId)) this.recordProgress(thread.id, turnId);
+        const hadVisibleInteraction = isChildTaskReport && result.stopReason !== 'cancelled' && this.store.listTurnEvents(thread.id, turnId).some(
+          (e) => e.type === 'agent.notice' || e.type === 'approval.request' || e.type === 'input.request',
+        );
+        if (
+          isChildTaskReport &&
+          result.stopReason !== 'cancelled' &&
+          !hadVisibleInteraction &&
+          emittedAssistantChars === 0 &&
+          isExactChildTaskSilentReply(bufferedSilentText)
+        ) {
+          silentDigest = true;
+          bufferedSilentText = '';
+          unread = false;
+          this.quietTurns.add(turnId);
+          this.emitThreadEvent(thread.id, turnId, 'turn.done', {
+            stopReason: result.stopReason,
+            quiet: true,
+            silent: true,
+            silentReason: 'no_reply',
+          });
+        } else {
+          flushSilentBuffer();
+          this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: result.stopReason });
+          if (result.stopReason !== 'cancelled' && this.reportTurns.has(turnId)) this.recordProgress(thread.id, turnId);
+        }
       }
     } catch (err) {
+      flushSilentBuffer();
       finalStatus = 'error';
       const message = err instanceof Error ? err.message : String(err);
       const exhausted = this.adapters.get(thread.agent)?.planExhausted?.(message);
@@ -3861,7 +3965,7 @@ export class ThreadManager {
           const file = newestArticle(this.threadView(thread.id).cwdReal);
           if (file !== writing.file) this.store.setThreadWriting(thread.id, { ...writing, file });
         }
-        this.store.updateThread(thread.id, { status: finalStatus, ...(unread ? { unread: true } : {}) }, { touch: true });
+        this.store.updateThread(thread.id, { status: finalStatus, ...(unread ? { unread: true } : {}) }, { touch: !silentDigest });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
         // A goal may have ended with the turn without a notification the hub understood.
         void this.refreshGoal(thread.id);
@@ -4026,7 +4130,7 @@ export class ThreadManager {
           unsubscribe = this.subscribe(event => {
             if (ended || !event.turnId) return;
             const outcome = turnOutcome(event);
-            if (event.threadId === nativeThreadId && outcome && !outcome.imported && !outcome.fromTerminal && !this.store.isVoiceSummary(nativeThreadId, event.turnId)) {
+            if (event.threadId === nativeThreadId && outcome && !outcome.imported && !outcome.fromTerminal && event.data.silent !== true && !this.store.isVoiceSummary(nativeThreadId, event.turnId)) {
               const answer = turnAnswer(this.store.voiceAnswerEvents(nativeThreadId, event.turnId), event.turnId);
               report(`turn:${event.turnId}`, outcome.outcome === 'ok' ? answer
                 : outcome.outcome === 'cancelled' ? '任务已停止。' : `任务失败。${outcome.message ?? answer}`);

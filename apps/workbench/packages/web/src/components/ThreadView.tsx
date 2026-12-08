@@ -3,6 +3,7 @@ import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { SentNotes } from './NoteMarks';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { ApiError, type AgentInfo, type Api, type ModelOption, type StewardSupervisionEventRecord } from '../api';
 import type { DispatchPresetSettings } from '../../../daemon/src/dispatch-presets';
@@ -35,7 +36,12 @@ import { HTML_FILE, IMAGE_FILE, linkTarget, nameAttachments, relativePath, short
 import { fileRef } from '../files';
 import {
   buildTimeline,
+  childTaskReportStatusLabel,
+  childTaskReportSummary,
   diffsOf,
+  type ChildTaskReport,
+  type ChildTaskReportEntry,
+  type ChildTaskReportStatus,
   type DetailRef,
   clockLabel,
   compactionLabel,
@@ -385,6 +391,16 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           if (item.channel) return channelRows(item.channel, item.text).map((row, index) => row.kind === 'person'
             ? <div key={`${item.key}:${index}`} className="row user" data-turn={item.turnId}><div className="bubble">{row.text}</div></div>
             : <div key={`${item.key}:${index}`} className="row channel-note" data-turn={item.turnId}><IconTray size={13} /><span>{row.text}</span></div>);
+          if (item.childTaskReport) {
+            return (
+              <ChildTaskReportNote
+                key={item.key}
+                turnId={item.turnId}
+                report={item.childTaskReport}
+                onOpenChildThread={loopOverlays?.onOpenChildThread ?? onOpenThread}
+              />
+            );
+          }
           if (item.coordination) return <DeliveredNote key={item.key} turnId={item.turnId} note={item.coordination} text={item.text} memberThreadId={memberThreadId} onOpenMemberThread={onOpenMemberThread} />;
           // Notes (and the older single quote) ride in the message text; drawn apart here.
           const draft = parseReferenceDraft(item.text);
@@ -1311,6 +1327,93 @@ export function Prose({ text, className = '' }: { text: string; className?: stri
   );
 }
 
+function childReportLeadStatus(items: readonly ChildTaskReportEntry[]): ChildTaskReportStatus {
+  if (items.some((entry) => entry.status === 'failed')) return 'failed';
+  if (items.some((entry) => entry.status === 'needs_user')) return 'needs_user';
+  if (items.some((entry) => entry.status === 'completed')) return 'completed';
+  return 'idle';
+}
+
+/**
+ * A background child-task report in Main Conversation history: never styled as a right-aligned
+ * user bubble. Uniformly renders a quiet, left-aligned single-line collapsible system event strip
+ * (collapsed by default; expanding reveals full task titles, statuses, and child-thread links).
+ */
+const ChildTaskReportNote = memo(function ChildTaskReportNote({
+  turnId,
+  report,
+  onOpenChildThread,
+}: {
+  turnId: string;
+  report: ChildTaskReport;
+  onOpenChildThread?: (threadId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const { items, count } = report;
+  const single = items.length === 1 ? items[0]! : null;
+  const expandable = items.length > 0;
+  const leadStatus = childReportLeadStatus(items);
+  const tagText = items.length > 1 || count > 1
+    ? t('view.childTaskReportMulti', Math.max(count, items.length))
+    : t('view.childTaskReportTag');
+  const titleSummary = single
+    ? single.title
+    : items.length > 0
+      ? `${items.slice(0, 2).map((entry) => entry.title).join(t('view.childTaskReportSep'))}${items.length > 2 ? ` ${t('view.childTaskReportMore', items.length - 2)}` : ''}`
+      : '';
+  const singleStatusWord = single ? childTaskReportStatusLabel(single.status) : null;
+  const ariaLabel = childTaskReportSummary(report);
+
+  if (!expandable) {
+    return (
+      <div className="row child-report-note" data-turn={turnId} role="note" aria-label={ariaLabel}>
+        <span className={`child-report-dot ${leadStatus}`} aria-hidden="true" />
+        <span className="child-report-tag">{tagText}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className={`row child-report-note expandable${open ? ' open' : ''}`} data-turn={turnId} role="note" aria-label={ariaLabel}>
+      <button
+        type="button"
+        className="child-report-line"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className={`child-report-dot ${leadStatus}`} aria-hidden="true" />
+        <span className="child-report-tag">{tagText}</span>
+        {titleSummary && <span className="child-report-sep" aria-hidden="true">·</span>}
+        {titleSummary && <span className="child-report-title" title={titleSummary}>{titleSummary}</span>}
+        {singleStatusWord && <span className={`child-report-status ${leadStatus}`}>{singleStatusWord}</span>}
+        <span className="child-report-toggle" aria-hidden="true">
+          <IconChevron size={12} open={open} />
+        </span>
+      </button>
+      {open && (
+        <ul className="child-report-list">
+          {items.map((entry) => (
+            <li key={entry.taskId} className="child-report-item">
+              <span className={`child-report-dot ${entry.status}`} aria-hidden="true" />
+              <span className="child-report-item-title" title={entry.title}>{entry.title}</span>
+              <span className={`child-report-status ${entry.status}`}>{childTaskReportStatusLabel(entry.status)}</span>
+              {entry.threadId && onOpenChildThread && (
+                <button
+                  type="button"
+                  className="child-report-open"
+                  onClick={() => onOpenChildThread(entry.threadId!)}
+                >
+                  {t('view.childTaskReportOpen')}
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+});
+
 /**
  * What another agent of the team sent into this thread. It is not the user's words, so it is not
  * a bubble: one quiet line — who, how it stands, the first of what they said — that folds out in
@@ -1895,34 +1998,6 @@ export function optionLabel(option: ApprovalOption): string {
     default:
       return option.name;
   }
-}
-
-/** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
-function SentNotes({ notes }: { notes: Note[] }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <IconQuote size={12} />
-        {t('composer.notes', notes.length)}
-        <IconChevron size={12} open={open} />
-      </button>
-      {open && (
-        <ol className="sent-notes">
-          {notes.map((n, i) => (
-            <li key={i} className="note-strip">
-              <span className="note-num">{i + 1}</span>
-              <span className="note-body">
-                {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                <span className="note-quote">{n.quote}</span>
-                {n.comment && <span className="note-comment">{n.comment}</span>}
-              </span>
-            </li>
-          ))}
-        </ol>
-      )}
-    </>
-  );
 }
 
 /** A turn the user stopped, said the way Codex says it. */
