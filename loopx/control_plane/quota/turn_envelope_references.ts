@@ -17,7 +17,7 @@ import {
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
-import { capturedSuggestedOutcomeIds } from "./turn_envelope_scoping.ts";
+import { capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate } from "./turn_envelope_scoping.ts";
 import {
   CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
   cliVisionAuditView,
@@ -1029,8 +1029,8 @@ function projectReplanView(
   // A native journal binds its path after planning. The CLI supplies that same
   // physical source route without modifying the captured observation or hash.
   const path = request.captured_decision_path ?? payload.replan_read_path;
-  const reads = replanReadCommands(payload, path, payload.replan_read_argv ?? request.reader_argv ?? ["loopx"],
-    sourceHash, request.capture_sha256);
+  const readerArgv = payload.replan_read_argv ?? request.reader_argv ?? ["loopx"];
+  const reads = replanReadCommands(payload, path, readerArgv, sourceHash, request.capture_sha256);
   // The stateless entry already exposes its digest-checked complete context.
   // Its writer should not offer a second, unchecked whole-file route.
   const sourceRead = reads && request.capture_sha256 === undefined
@@ -1103,7 +1103,7 @@ function projectReplanView(
     // Use the captured semantic writer, which already carries the owner's
     // authoring arguments. The generic plan template omits those arguments.
     // Leave the signed plan and separate recovery actions untouched.
-    const directWriter = payload.schema_version === COMPLETE_TURN_DECISION_VERSION
+    const receiptBoundWriter = payload.schema_version === COMPLETE_TURN_DECISION_VERSION
       && payload.should_run === true && payload.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
       && plan.schema_version === SETTLEMENT_PLAN_SCHEMA_VERSION && identity.binding_kind === "autonomous_replan"
       && typeof identity.turn_instance_id === "string" && receipt.turn_instance_id === identity.turn_instance_id
@@ -1115,7 +1115,8 @@ function projectReplanView(
       && binding.cli_argument === "--replan-obligation-id" && semantic.kind === "autonomous_replan"
       && semantic.settlement_bound === true && semantic.id === packet.obligation_id
       && semantic.discharge === "direct_settlement" && cli.spend_after_validation === true
-      && cli.spend_allowed_now === false && cli.selection_required !== true
+      && cli.spend_allowed_now === false && cli.selection_required !== true;
+    const directWriter = receiptBoundWriter
       && typeof boundContract.successor_command !== "string"
       && refresh?.owner === "agent" && spend?.owner === "agent" && typeof spend.command_template === "string"
       && Array.isArray(actions) && actions.length === 2 && actions[1] === spend.command_template
@@ -1128,7 +1129,17 @@ function projectReplanView(
     const needsDeliveryWorkspace = directWriter !== undefined && resolveSettlementWorkspaceRequirement(
       jsonObject(receipt.delivery_workspace_causality), "autonomous_replan",
     ).requirement !== "not_required";
+    const successorOutcomeUpdate = receiptBoundWriter && reads
+      && isNonEmptyFilePath(payload.registry) && isNonEmptyFilePath(payload.runtime_root)
+      && typeof boundContract.successor_binding_args === "string" && !identity.todo_id
+      && typeof common.goal_id === "string" && typeof common.agent_id === "string"
+      && identity.goal_id === common.goal_id && identity.agent_id === common.agent_id
+      && typeof identity.effect_id === "string" ? projectReplanSuccessorOutcomeUpdate({
+        cliArgv: readerArgv as string[], registry: payload.registry, runtimeRoot: payload.runtime_root,
+        goalId: common.goal_id, agentId: common.agent_id, effectId: identity.effect_id, triggers: obligation.triggers,
+      }) : undefined;
     return retain({...common, ...sourceRead, writeback_contract: retain(boundContract, originalContract),
+      ...(successorOutcomeUpdate === undefined ? {} : {successor_outcome_update: successorOutcomeUpdate}),
       required_outcome: packet.required_outcome, allowed_terminal: packet.allowed_terminal,
       ...(packet.stride_control ? {stride_control: stride} : {}),
       writeback,
