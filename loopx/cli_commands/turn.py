@@ -611,13 +611,14 @@ def _handle_turn_command_scoped(
                     resolved_binding = native_session_binding_resolver(decision)
                 if (args.host == "oar" and not resume_requested
                         and not getattr(args, "resume_turn_key", None) and iter_ctx != "fresh"
-                        and decision.get("selected_todo")
+                        and (decision.get("selected_todo") or session_scope == "agent")
                         and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
                     from ..control_plane.turn_driver.oar_turn_host import oar_turn_session_binding
 
                     resolved_binding = oar_turn_session_binding(
                         runtime_root, runtime_id=args.oar_runtime, work_contract=decision,
-                        goal_admission=strict_goal_admission, read_only=args.turn_command == "plan",
+                        goal_admission=strict_goal_admission, session_scope=session_scope,
+                        read_only=args.turn_command == "plan",
                     )
                 if (
                     (

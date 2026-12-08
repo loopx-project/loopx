@@ -571,6 +571,7 @@
         "todo",
         "autonomous_replan",
         "request",
+        "work_lane",
         "unbound"
       ],
       "input_producer": "loopx/control_plane/effect_program.ts::settlementIdentity",
@@ -581,7 +582,8 @@
         "todo": "Chosen by settlementIdentity when the todo id is non-blank after trimming; supplying both a todo id and a replan obligation id throws before this point. It fixes the effect id to the goal, agent, todo and turn instance form, and is re-derived when a persisted identity payload is decoded.",
         "autonomous_replan": "Chosen when the todo id is blank and the replan obligation id is non-blank after trimming, so the turn settles a replan obligation rather than a selected Todo. The effect id gains an explicit autonomous_replan segment instead of a Todo segment.",
         "request": "Chosen for an already admitted original request with its id, revision, content digest and operator execution-scope digest. Its canonical subject hash binds the effect and native Turn lineage; this identity grants no execution authority and creates no Todo or replan obligation.",
-        "unbound": "Chosen when no Todo, replan or request subject is present, naming a goal, agent and turn with no work-item binding. Validating execution paths refuse it; readback reports it for a heartbeat receipt carrying no binding."
+        "work_lane": "Chosen when a Todo-less blocking work lane (such as lark_inbox_reply_due or operator_inbox_material_review_due) is admitted with a canonical work_lane_obligation_id. The effect id binds goal, agent, work_lane, obligation id and turn instance without fabricating a Todo or replan obligation.",
+        "unbound": "Chosen when no Todo, replan, request subject or work lane obligation is present, naming a goal, agent and turn with no work-item binding. Validating execution paths refuse it; readback reports it for a heartbeat receipt carrying no binding."
       }
     },
     "settlement_failure_kind": {

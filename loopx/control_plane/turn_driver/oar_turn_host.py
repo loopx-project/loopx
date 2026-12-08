@@ -82,12 +82,15 @@ def oar_turn_session_file(runtime_id: str) -> NativeSessionFile:
 
 def oar_turn_session_binding(
     runtime_root: Path, *, runtime_id: str, work_contract: Mapping[str, Any],
-    goal_admission: FirstPartyHostGoalAdmission | None = None, read_only: bool = False,
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
+    session_scope: str = "todo",
+    read_only: bool = False,
 ) -> dict[str, str] | None:
     """Read OAR conversations through the existing identity and Goal lifetime owner."""
     return codex_cli_session_binding(
         runtime_root, work_contract=work_contract, host="oar",
-        goal_admission=goal_admission, session_file=oar_turn_session_file(runtime_id),
+        goal_admission=goal_admission, session_scope=session_scope,
+        session_file=oar_turn_session_file(runtime_id),
         include_native_session_digest=True, read_only=read_only,
     )
 
@@ -162,18 +165,21 @@ def run_oar_turn_host(
     authority = extract_turn_authority(request)
     prompt_text = render_prompt(authority)
     lineage = turn_host_lineage(request)
-    if not all(lineage.get(key) for key in ("goal_id", "agent_id", "todo_id")):
+    plan = request.get("session") or {}
+    context_policy = plan.get("context_policy") or {}
+    session_scope = str(context_policy.get("binding_scope") or "todo")
+    required_lineage_keys = ("goal_id", "agent_id") if session_scope == "agent" else ("goal_id", "agent_id", "todo_id")
+    if not all(lineage.get(key) for key in required_lineage_keys):
         raise ValueError("OAR turn request has incomplete session lineage")
     client = oar_client or default_oar_client()
-    plan = request.get("session") or {}
     session_action = str(plan.get("action") or "start_new")
-    fresh = (plan.get("context_policy") or {}).get("mode") == "fresh"
+    fresh = context_policy.get("mode") == "fresh"
     if session_action not in {"start_new", "resume"}:
         raise ValueError("OAR turn requires an admitted start_new or resume session")
     session_file = oar_turn_session_file(resolved_runtime)
     original, binding = _select_codex_cli_session_snapshot(
-        runtime_root, lineage=lineage, host="oar", session_file=session_file,
-        goal_admission=goal_admission, fresh=fresh,
+        runtime_root, lineage=lineage, session_scope=session_scope, host="oar",
+        session_file=session_file, goal_admission=goal_admission, fresh=fresh,
     )
     if session_action == "start_new" and binding is not None:
         raise BuiltInHostError("OAR session binding changed after planning", failure_kind="contract_rejected")
@@ -240,9 +246,10 @@ def run_oar_turn_host(
         def commit() -> None:
             nonlocal original
             original = _store_codex_cli_session(
-                runtime_root, lineage=lineage, host="oar", session_id=native_id,
-                goal_ref=request.get("goal_ref"), session_profile_digest=profile_digest,
-                session_file=session_file, expected_document=original,
+                runtime_root, lineage=lineage, session_scope=session_scope, host="oar",
+                session_id=native_id, goal_ref=request.get("goal_ref"),
+                session_profile_digest=profile_digest, session_file=session_file,
+                expected_document=original,
             )
 
         if goal_admission is None:

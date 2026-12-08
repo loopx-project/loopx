@@ -182,8 +182,10 @@ def resolve_turn_host_execution_binding(
         )
 
         def resolve_oar_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
+            session_scope = str((payload.get("session", {}).get("context_policy") or {}).get("binding_scope") or "todo")
             return cast(dict[str, str] | None, run_once_module.codex_cli_session_binding(
                 runtime_root, goal_admission=goal_admission, host="oar",
+                session_scope=session_scope,
                 session_file=oar_turn_session_file(args.oar_runtime),
                 include_native_session_digest=True,
                 **({"work_contract": payload["work_contract"]} if "work_contract" in payload

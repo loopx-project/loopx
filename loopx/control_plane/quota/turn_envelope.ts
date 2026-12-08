@@ -55,6 +55,7 @@ import {
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
 import { compactRoutineSettlementPlan, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
 import {
+  deriveWorkLaneObligationId,
   interpretQuotaShouldRunPacket, assertSupportedQuotaPacket,
   settlementIdentityFromPlan, settlementIdentityPayload, type JsonObject,
 } from "../effect_program.ts";
@@ -2116,9 +2117,98 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "replan_settlement_identity") return {identity: turnEnvelopeReplanSettlementIdentity(
     requireJsonObject(request.envelope, "turn_envelope"), request.turn_instance_id,
   )};
+  if (operation === "work_lane_obligation_id") return {
+    work_lane_obligation_id: workLaneObligationIdFromDecision(
+      requireJsonObject(request.decision, "decision"),
+    ),
+  };
   if (operation === "envelope_signature") return turnEnvelopeActionSignatureDocument(request.envelope);
   if (operation === "quota_signature") return quotaActionSignatureDocument(request.payload, request.source_number_tokens);
   throw new EffectRuntimeRequestError("turn envelope operation is unsupported");
+}
+
+const SCOPED_WORK_LANE_ACTIONS: Readonly<Record<string, { lane: string; obligation: string }>> = {
+  [EffectiveAction.LARK_INBOX_REPLY_DUE]: {
+    lane: "lark_event_inbox",
+    obligation: "drain_lark_inbox_reply_due",
+  },
+  [EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE]: {
+    lane: "operator_inbox_material_review",
+    obligation: "drain_operator_inbox_material_review_due",
+  },
+};
+
+function workLaneObligationIdFromParts(parts: {
+  effectiveAction: unknown;
+  shouldRun: unknown;
+  mustAttempt: unknown;
+  deliveryAllowed: unknown;
+  goalId: unknown;
+  agentId: unknown;
+  lane: JsonObject;
+}): string | null {
+  const effectiveAction = typeof parts.effectiveAction === "string" ? parts.effectiveAction : "";
+  const spec = SCOPED_WORK_LANE_ACTIONS[effectiveAction];
+  if (!spec || parts.shouldRun !== true || parts.mustAttempt !== true || parts.deliveryAllowed !== true) {
+    return null;
+  }
+  const goalId = typeof parts.goalId === "string" ? parts.goalId.trim() : "";
+  const agentId = typeof parts.agentId === "string" ? parts.agentId.trim() : "";
+  if (!goalId || !agentId) return null;
+  if (
+    parts.lane.schema_version !== "work_lane_contract_v1" ||
+    parts.lane.lane !== spec.lane ||
+    parts.lane.obligation !== spec.obligation ||
+    parts.lane.must_attempt_work !== true
+  ) {
+    return null;
+  }
+  let materialPageRef: string | null = null;
+  if (effectiveAction === EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE) {
+    const rawPage = parts.lane.material_review_page_ref;
+    if (rawPage !== undefined && rawPage !== null) {
+      if (typeof rawPage !== "string" || !ENVELOPED_SHA256_PATTERN.test(rawPage)) {
+        return null;
+      }
+      materialPageRef = rawPage;
+    }
+  }
+  return deriveWorkLaneObligationId({
+    goal_id: goalId,
+    agent_id: agentId,
+    effective_action: effectiveAction,
+    lane: spec.lane,
+    obligation: spec.obligation,
+    material_review_page_ref: materialPageRef,
+  });
+}
+
+export function workLaneObligationIdFromDecision(decision: JsonObject): string | null {
+  if (selectedWorkTodoId(decision) !== null) return null;
+  const agentChannel = object(object(decision.interaction_contract).agent_channel);
+  const agentId = decision.agent_id ?? object(decision.agent_identity).agent_id;
+  return workLaneObligationIdFromParts({
+    effectiveAction: decision.effective_action,
+    shouldRun: decision.should_run,
+    mustAttempt: agentChannel.must_attempt,
+    deliveryAllowed: agentChannel.delivery_allowed,
+    goalId: decision.goal_id,
+    agentId,
+    lane: object(decision.work_lane_contract),
+  });
+}
+
+function expectedWorkLaneObligationId(work: JsonObject): string | null {
+  const action = object(work.action);
+  return workLaneObligationIdFromParts({
+    effectiveAction: work.effective_action,
+    shouldRun: work.should_run,
+    mustAttempt: action.must_attempt,
+    deliveryAllowed: action.delivery_allowed,
+    goalId: work.goal_id,
+    agentId: work.agent_id,
+    lane: object(object(work.contract_capsule).work_lane_contract),
+  });
 }
 
 /** A scoped planning identity comes from the signed quota plan, never a Host
@@ -2136,19 +2226,38 @@ function scopedTurnSettlementIdentity(work: JsonObject, turnInstanceId?: unknown
   const plan = Object.keys(object(writeback.settlement_plan)).length ? object(writeback.settlement_plan)
     : {identity: writeback.settlement_identity};
   const raw = object(plan.identity);
-  if (raw.replan_obligation_id == null && raw.request_subject == null && raw.binding_kind !== "autonomous_replan") return null;
+  if (
+    raw.replan_obligation_id == null &&
+    raw.request_subject == null &&
+    raw.work_lane_obligation_id == null &&
+    raw.binding_kind !== "autonomous_replan" &&
+    raw.binding_kind !== "work_lane"
+  ) {
+    return null;
+  }
   const parsed = settlementIdentityFromPlan({settlement_plan: plan});
   if (parsed.failure !== null) throw new EffectRuntimeRequestError(parsed.failure.reason);
   const identity = parsed.value;
-  if ((identity.binding_kind === "request" ? work.effective_action !== EffectiveAction.NORMAL_RUN
-        : work.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED)
+  const expectedWorkLane = identity.binding_kind === "work_lane"
+    ? expectedWorkLaneObligationId(work)
+    : null;
+  const actionMatches = identity.binding_kind === "request"
+    ? work.effective_action === EffectiveAction.NORMAL_RUN
+    : identity.binding_kind === "work_lane"
+      ? expectedWorkLane !== null && identity.work_lane_obligation_id === expectedWorkLane
+      : work.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
+  if (!actionMatches
       || selectedWorkTodoId({selected_todo: object(work.action).selected_todo,
         task_orchestration_contract: work.task_orchestration_contract}) !== null
-      || !["autonomous_replan", "request"].includes(identity.binding_kind)
+      || !["autonomous_replan", "request", "work_lane"].includes(identity.binding_kind)
       || identity.goal_id !== work.goal_id || identity.agent_id !== work.agent_id
       || turnInstanceId != null && identity.turn_instance_id !== turnInstanceId
       || identity.binding_kind === "autonomous_replan" && identity.replan_obligation_id !== object(work.replan_action_packet).obligation_id) {
-    throw new EffectRuntimeRequestError("Turn replan settlement identity does not match its signed quota admission");
+    throw new EffectRuntimeRequestError(
+      identity.binding_kind === "work_lane"
+        ? "Turn work lane settlement identity does not match its signed quota admission"
+        : "Turn replan settlement identity does not match its signed quota admission",
+    );
   }
   return settlementIdentityPayload(identity);
 }

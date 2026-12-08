@@ -1079,6 +1079,13 @@ def evaluate_semantic_unit_verifier_gate(
     return _turn_envelope_result("verifier_fold_gate_evaluate", **payload)
 
 
+def work_lane_obligation_id_for_decision(decision: Mapping[str, Any]) -> str | None:
+    """Derive the canonical work-lane obligation id through the single TS owner."""
+    result = _turn_envelope_result("work_lane_obligation_id", decision=dict(decision))
+    value = result.get("work_lane_obligation_id")
+    return value if isinstance(value, str) and value else None
+
+
 def validate_replayed_semantic_unit_verifier_gate(
     *,
     cached_fold: Mapping[str, Any],
