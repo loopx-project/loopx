@@ -66,13 +66,18 @@ export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
 
 type View = { kind: 'loading' | 'error' } | { kind: 'list'; rows: OriginalConversation[] } | { kind: 'history'; messages: ManagerMessage[] };
 
-function AgentConversations({ goalId, agentId, token, binding, directReader }: { directReader?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string }) {
+function AgentConversations({ goalId, agentId, token, binding, directReader, active = true }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string }) {
   const [selected, select] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(false);
   const [attempt, retry] = useState(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const manualRefreshRef = useRef<(() => void) | null>(null);
+  const pausePollingRef = useRef<(() => void) | null>(null);
+  const resumePollingRef = useRef<(() => void) | null>(null);
+  const wasActiveRef = useRef(active);
   useEffect(() => {
     const controller = new AbortController();
     setView({ kind: 'loading' });
@@ -86,7 +91,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader }: {
 
     function schedule(delayMs: number) {
       clearTimeout(timer);
-      if (!selected || controller.signal.aborted || stopped) return;
+      if (!selected || !activeRef.current || controller.signal.aborted || stopped) return;
       timer = setTimeout(checkVisible, delayMs);
     }
 
@@ -130,13 +135,14 @@ function AgentConversations({ goalId, agentId, token, binding, directReader }: {
         }
       } finally {
         inFlight = false;
-        if (selected && !controller.signal.aborted && !stopped) {
+        if (selected && activeRef.current && !controller.signal.aborted && !stopped) {
           schedule(originalPollDelayMs(consecutiveFailures));
         }
       }
     }
 
     function checkVisible() {
+      if (!activeRef.current) return;
       if (typeof document !== 'undefined' && document.hidden) schedule(originalPollDelayMs(consecutiveFailures));
       else void read();
     }
@@ -147,13 +153,33 @@ function AgentConversations({ goalId, agentId, token, binding, directReader }: {
       consecutiveFailures = 0;
       void read();
     };
+    pausePollingRef.current = () => {
+      clearTimeout(timer);
+    };
+    resumePollingRef.current = () => {
+      if (!selected || !activeRef.current || controller.signal.aborted || stopped) return;
+      clearTimeout(timer);
+      void read();
+    };
     void read();
     return () => {
       manualRefreshRef.current = null;
+      pausePollingRef.current = null;
+      resumePollingRef.current = null;
       controller.abort();
       clearTimeout(timer);
     };
   }, [goalId, agentId, selected, token, attempt, directReader, showList]);
+
+  useEffect(() => {
+    const wasActive = wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!active) {
+      pausePollingRef.current?.();
+    } else if (!wasActive) {
+      resumePollingRef.current?.();
+    }
+  }, [active]);
 
   function choose(row: OriginalConversation | null) {
     setView({ kind: 'loading' });
@@ -198,7 +224,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader }: {
   </div>;
 }
 
-export function OriginalConversations({ goalId, agents, token, binding, directReader }: { directReader?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string }) {
+export function OriginalConversations({ goalId, agents, token, binding, directReader, active = true }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string }) {
   const [chosen, choose] = useState<string | null>(null);
   if (!agents) return <p role="alert" className="goal-failure">{t('loopx.goal.stateUnavailable')}</p>;
   if (!agents.length) return <p className="goal-empty">{t('loopx.original.noAgents')}</p>;
@@ -207,6 +233,6 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
     {directReader && (agents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
     {agents.length > 1 && <div role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
       <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id}</button>)}</div>}
-    {agent && <AgentConversations directReader={directReader} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} />}
+    {agent && <AgentConversations directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} />}
   </>;
 }

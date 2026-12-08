@@ -243,3 +243,139 @@ test('directReader renders section tabs preserving GoalControllerProfile and Goa
     await act(async () => renderer?.unmount());
   }
 });
+
+test('directReader preserves selected employee, session, and unsent draft across same-Goal section switches and resets on Goal change', async () => {
+  const saved = globalThis.fetch;
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    },
+  });
+  let renderer: ReactTestRenderer | undefined;
+  const sessionRow = (goalId: string) => ({
+    session_id: `sess-${goalId}`,
+    goal_id: goalId,
+    managed_agent_id: 'writer',
+    agent_id: 'codex',
+    goal_instance_id: `inst-${goalId}`,
+    channel_id: 'agent.writer',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    updated_at: '2026-12-08T10:00:00Z',
+    transcript_revision: `rev-${goalId}`,
+  });
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('goal-results')) return Response.json({ items: [], next_cursor: null, unavailable_count: 0, unavailable_todo_ids: [] });
+    if (path.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'sess-g', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: 'inst-g', observation: null });
+    }
+    if (path.includes('/native-turn')) {
+      return Response.json({ ok: true, available: true, session_id: 'sess-g', registered_agents: ['reviewer', 'writer'], managed_agent_id: 'writer', turn: null });
+    }
+    if (path.includes('/api/chat/sessions?')) {
+      const gid = path.includes('goal_id=g2') ? 'g2' : 'g';
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: gid,
+        managed_agent_id: 'writer',
+        goal_instance_id: `inst-${gid}`,
+        sessions: [sessionRow(gid)],
+      });
+    }
+    if (path.includes('/api/chat/sessions/sess-')) {
+      const gid = path.includes('sess-g2') ? 'g2' : 'g';
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessionRow(gid),
+        messages: [{ role: 'user', text: `Hello ${gid}`, message_id: `m-${gid}`, turn_id: null }],
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  const boundThread = (goalId: string) => ({
+    ...thread,
+    id: `thread-${goalId}`,
+    loopxInfo: { goalId, goalTitle: `Goal ${goalId}`, basis: 'core' as const, source: 'fixture' },
+    loopx: {
+      goalId,
+      goalTitle: `Goal ${goalId}`,
+      permission: 'workspace_auto' as const,
+      goalAgentId: 'codex',
+      managedAgentId: 'writer',
+      goalInstanceId: `inst-${goalId}`,
+      workspace: '/workspace',
+    },
+  }) as Thread;
+  const multiGoal = (goalId: string): LoopxGoal => ({
+    ...goal,
+    goalId,
+    title: `Goal ${goalId}`,
+    registeredAgents: ['reviewer', 'writer'],
+  });
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: multiGoal('g'),
+        threads: [boundThread('g')],
+        section: 'conversations',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    const nav = () => renderer!.root.findByProps({ className: 'managed-goal-sections' });
+    const writerBtn = () => renderer!.root.findAll(node => node.type === 'button' && node.children.includes('writer'))[0]!;
+    await act(async () => {
+      writerBtn().props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(writerBtn().props['aria-pressed'], true);
+    const textarea = () => renderer!.root.findByType('textarea');
+    await act(async () => {
+      textarea().props.onChange({ target: { value: 'Draft kept across Files tab' } });
+    });
+    assert.equal(textarea().props.value, 'Draft kept across Files tab');
+
+    // Switch to Files and back to Original conversations within the same Goal.
+    const filesTab = nav().findAllByType('button').find(button => button.children.join('') === t('loopx.tabFiles'))!;
+    await act(async () => { filesTab.props.onClick(); await tick(); });
+    assert.equal(filesTab.props['aria-current'], 'page');
+    assert.equal(renderer!.root.findAllByProps({ hidden: true }).length, 1);
+
+    const conversationsTab = nav().findAllByType('button').find(button => button.children.join('') === t('loopx.original.title'))!;
+    await act(async () => { conversationsTab.props.onClick(); await tick(); });
+    assert.equal(conversationsTab.props['aria-current'], 'page');
+    assert.equal(writerBtn().props['aria-pressed'], true);
+    assert.equal(textarea().props.value, 'Draft kept across Files tab');
+
+    // Switching to another Goal resets employee selection and unsent draft cleanly.
+    await act(async () => {
+      renderer!.update(React.createElement(GoalDetails, {
+        goalId: 'g2',
+        goal: multiGoal('g2'),
+        threads: [boundThread('g2')],
+        section: 'conversations',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    assert.equal(writerBtn().props['aria-pressed'], false);
+    assert.equal(renderer!.root.findAllByType('textarea').length, 0);
+  } finally {
+    globalThis.fetch = saved;
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+    await act(async () => renderer?.unmount());
+  }
+});

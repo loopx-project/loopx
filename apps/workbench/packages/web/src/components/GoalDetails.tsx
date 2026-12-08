@@ -102,10 +102,15 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const [selectedReportId, setSelectedReportId] = useState<string | null>(reportId ?? null);
   const [reportsFocused, setReportsFocused] = useState(section === 'reports' || Boolean(reportId));
   const [activeSection, setActiveSection] = useState<GoalSection | 'controller-profile'>(reportId ? 'reports' : section ?? 'conversations');
+  const [conversationsMounted, setConversationsMounted] = useState(
+    () => (reportId ? 'reports' : section ?? 'conversations') === 'conversations',
+  );
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
   useEffect(() => {
+    const initialSection = reportId ? 'reports' : section ?? 'conversations';
     setSelectedReportId(reportId ?? null);
-    setActiveSection(reportId ? 'reports' : section ?? 'conversations');
+    setActiveSection(initialSection);
+    setConversationsMounted(initialSection === 'conversations');
     if (section === 'reports' || reportId) setReportsFocused(true);
   }, [goalId, section, reportId]);
   const handleMutated = () => {
@@ -157,14 +162,31 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
     ) },
   ];
   const activePanel = sections.find(item => item.id === activeSection) ?? sections[0];
+  const conversationsActive = activePanel?.id === 'conversations';
   return <div className="goal-details" data-goal-detail={goalId}>
     {directReader ? <>
       <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
         {sections.map(item => <button type="button" key={item.id}
           aria-current={activePanel?.id === item.id ? 'page' : undefined}
-          onClick={() => setActiveSection(item.id)}>{item.label}</button>)}
+          onClick={() => {
+            if (item.id === 'conversations') setConversationsMounted(true);
+            setActiveSection(item.id);
+          }}>{item.label}</button>)}
       </nav>
-      {activePanel?.body}
+      {(conversationsMounted || conversationsActive) && (
+        <div hidden={!conversationsActive}>
+          <OriginalConversations
+            directReader={directReader}
+            active={conversationsActive}
+            binding={bound?.loopx}
+            key={goalId}
+            token={token}
+            goalId={goalId}
+            agents={goal?.registeredAgents}
+          />
+        </div>
+      )}
+      {!conversationsActive && activePanel?.body}
     </> : sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
       forceOpenSignal={item.id === 'reports' ? reportOpenNonce : 0}>{item.body}</GoalDetailSection>)}
   </div>;

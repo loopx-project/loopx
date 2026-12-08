@@ -464,3 +464,94 @@ test('OriginalConversations preserves visible transcript and composer draft on t
   assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
   assert.equal(scheduled.length, countBeforeDeregister, 'deregistered session should stop polling');
 });
+
+test('OriginalConversations pauses polling when active=false and resumes with transcript_revision check when active=true', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const scheduled: { fn: () => void; delay: number; cleared: boolean }[] = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  ctx.mock.method(globalThis, 'setTimeout', ((fn: () => void, delay = 0) => {
+    const entry = { fn, delay, cleared: false };
+    scheduled.push(entry);
+    return entry as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  ctx.mock.method(globalThis, 'clearTimeout', ((handle: unknown) => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) {
+      (handle as { cleared: boolean }).cleared = true;
+    }
+  }) as typeof clearTimeout);
+
+  const s1 = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const s2 = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev2' };
+  let rev = 1;
+  let fetchCount = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    fetchCount += 1;
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('?')) return Response.json({ ...directory, sessions: [rev === 1 ? s1 : s2] });
+    return Response.json({
+      ...snapshot,
+      session: rev === 1 ? s1 : s2,
+      messages: rev === 1
+        ? [{ role: 'user', text: 'Initial message', message_id: 'm1', turn_id: null }]
+        : [
+            { role: 'user', text: 'Initial message', message_id: 'm1', turn_id: null },
+            { role: 'agent', text: 'Arrived while hidden', message_id: 'm2', turn_id: null },
+          ],
+    });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const activeTimers = () => scheduled.filter(entry => !entry.cleared);
+  assert.equal(activeTimers().length, 1, 'active reader schedules a poll timer');
+
+  // Hide panel: timer is cleared and no background fetches happen.
+  await act(async () => {
+    ui.update(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: false,
+    }));
+    await flush();
+  });
+  assert.equal(activeTimers().length, 0, 'hidden reader clears pending poll timer');
+  const fetchesWhileHidden = fetchCount;
+
+  // Return to panel: immediately checks transcript_revision, loads new message, and resumes 10s poll timer.
+  rev = 2;
+  await act(async () => {
+    ui.update(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+  });
+  assert.ok(fetchCount > fetchesWhileHidden, 'returning to conversations immediately refreshes');
+  assert.equal(ui.root.findAll(node => node.type === 'li').length, 2);
+  assert.equal(activeTimers().length, 1, 'poll timer resumes when visible again');
+});
