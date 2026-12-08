@@ -228,3 +228,61 @@ test("astral thread excerpts stay valid without escaping the shared encoded budg
     assertMiddleExcerpt(original.content, m.content);
   }
 });
+
+test("continuing session deduplicates already-delivered parent while keeping scope checks", () => {
+  const deduped = project({...request, already_in_session_message_ids: ["parent"]});
+  assert.equal(deduped.status, "already_in_session");
+  const lines = String(deduped.context_text).split("\n");
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /Referenced message \(context only/);
+  assert.deepEqual(JSON.parse(lines[1]), {message_id: "parent", already_in_session: true});
+  assert.doesNotMatch(String(deduped.context_text), /Review dependency/);
+
+  // Scope and mismatch failures still fail closed even when parent is listed as already in session.
+  for (const [badInput, status] of [
+    [{...request, reply_context: {...source, conversation_id: "other"}, already_in_session_message_ids: ["parent"]}, "conversation_mismatch"],
+    [{...request, reply_context: {...source, content: ""}, already_in_session_message_ids: ["parent"]}, "empty"],
+    [{...request, reply_context: null, already_in_session_message_ids: ["parent"]}, "unavailable"],
+  ] as const) {
+    const failed = project(badInput);
+    assert.equal(failed.status, status);
+    assert.match(String(failed.context_text), /referent remains unknown/);
+  }
+});
+
+test("continuing session omits thread messages already in context and retains only unseen delta", () => {
+  const allSeen = project({
+    ...threadRequest,
+    parent_id: "root",
+    reply_context: {message_id: "root", conversation_id: "room", content: "Review the draft."},
+    already_in_session_message_ids: ["root", "old", "correction", "revised"],
+  });
+  assert.equal(allSeen.status, "already_in_session");
+  assert.doesNotMatch(String(allSeen.context_text), /Earlier messages in this same thread/);
+  assert.doesNotMatch(String(allSeen.context_text), /Version 3/);
+  assert.deepEqual(JSON.parse(String(allSeen.context_text).split("\n")[1]), {
+    message_id: "root",
+    already_in_session: true,
+  });
+
+  // Thread-only (no parent_id) returns empty context_text when every preceding message is already in session.
+  const threadOnlyAllSeen = project({
+    ...threadRequest,
+    already_in_session_message_ids: ["root", "old", "correction", "revised"],
+  });
+  assert.equal(threadOnlyAllSeen.status, "already_in_session");
+  assert.equal(threadOnlyAllSeen.context_text, "");
+  assert.equal(threadOnlyAllSeen.already_in_session_message_count, 4);
+
+  // When an unseen message arrives between turns, only that unseen delta is emitted.
+  const partialSeen = project({
+    ...threadRequest,
+    already_in_session_message_ids: ["root", "old", "correction"],
+  });
+  assert.equal(partialSeen.status, "available");
+  const threadJson = JSON.parse(String(partialSeen.context_text).split("\n")[1]);
+  assert.equal(threadJson.already_in_session_message_count, 3);
+  assert.equal(threadJson.omitted_message_count, 0);
+  assert.deepEqual(threadJson.messages.map((m: {message_id: string}) => m.message_id), ["revised"]);
+  assert.doesNotMatch(String(partialSeen.context_text), /Version 1|Keep the technical/);
+});

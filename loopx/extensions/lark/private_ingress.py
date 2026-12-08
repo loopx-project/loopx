@@ -169,17 +169,28 @@ def _frozen_reply_view(record: dict[str, Any]) -> dict[str, Any]:
     prefix = frozen[len(parent_header):-len(suffix)]
     parent, end = json.JSONDecoder().raw_decode(prefix)
     event = record["event"]
-    if (not isinstance(parent, dict) or set(parent) != {"message_id", "content", "complete"}
-            or parent["message_id"] != event.get("parent_id")
-            or not isinstance(parent["content"], str) or len(parent["content"]) > 4000
-            or not isinstance(parent["complete"], bool)):
+    if not isinstance(parent, dict) or parent.get("message_id") != event.get("parent_id"):
         raise ValueError("frozen reply target changed")
-    view: dict[str, Any] = {"source_text": source, "parent": parent}
+    if set(parent) == {"message_id", "already_in_session"} and parent.get("already_in_session") is True:
+        normalized_parent: dict[str, Any] = {
+            "message_id": parent["message_id"],
+            "content": "",
+            "complete": True,
+            "already_in_session": True,
+        }
+    elif (set(parent) == {"message_id", "content", "complete"}
+            and isinstance(parent["content"], str) and len(parent["content"]) <= 4000
+            and isinstance(parent["complete"], bool)):
+        normalized_parent = parent
+    else:
+        raise ValueError("frozen reply target changed")
+    view: dict[str, Any] = {"source_text": source, "parent": normalized_parent}
     remaining = prefix[end:]
     if remaining:
         if not remaining.startswith(thread_header):
             raise ValueError("unrecognized frozen thread context")
         thread = json.loads(remaining[len(thread_header):])
+        already_count = thread.get("already_in_session_message_count") if isinstance(thread, dict) else None
         if (not isinstance(thread, dict)
                 or thread.get("root_message_id") != event.get("root_id")
                 or thread.get("thread_id") != event.get("thread_id")
@@ -187,6 +198,7 @@ def _frozen_reply_view(record: dict[str, Any]) -> dict[str, Any]:
                 or thread.get("complete") is not False
                 or type(thread.get("omitted_message_count")) is not int
                 or thread["omitted_message_count"] < 0
+                or (already_count is not None and (type(already_count) is not int or already_count < 0))
                 or not isinstance(thread.get("messages"), list) or len(thread["messages"]) > 12):
             raise ValueError("frozen thread identity changed")
         ids, positions = set(), []
