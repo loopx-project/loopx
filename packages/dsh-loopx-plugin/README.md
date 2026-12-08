@@ -41,7 +41,7 @@ deferred atomicity limit are specified in the versioned
 
 ## Install
 
-Requirements are stable Node.js 22.22.3+ (excluding Node.js 23), `pnpm`,
+Requirements are stable Node.js 24.21.0+ (excluding prereleases), `pnpm`,
 Python 3.11+ with `pip`, and network access for the first DSH start when no
 compatible LoopX CLI is already installed. LoopX itself is deliberately not a
 prerequisite. The initializer

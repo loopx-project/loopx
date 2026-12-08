@@ -60,16 +60,19 @@ def recovery_source_matches(record: Mapping[str, Any], source: Mapping[str, Any]
     message_type = record["event"].get("message_type")
     if source.get("msg_type", source.get("message_type")) != message_type:
         return False
-    if message_type == "post":
-        # Posts froze their rendering at intake. Text-only input must also equal
-        # the admitted text. For image input Core separately verifies the saved
-        # attachment bytes against the original Turn.
+    if message_type in {"image", "post"}:
+        # Posts and image messages froze their rendering at intake. Text-only
+        # posts must also equal the admitted text. For image input Core
+        # separately verifies the saved attachment bytes against the original Turn.
         frozen = record.get("source_content")
         images = record.get("attachments")
         frozen_images = (isinstance(images, list) and bool(images)
-            and images == native.get("attachments") and record.get("message") == native.get("message"))
+            and images == native.get("attachments")
+            and record.get("message") == expected
+            and record.get("reply_context_message", record.get("message")) == native.get("message"))
         if (record.get("attachment_notice") or not isinstance(frozen, str)
-                or (not frozen_images and (images != [] or native.get("attachments")
+                or (not frozen_images and (message_type == "image" or images != []
+                                          or native.get("attachments")
                                           or frozen.strip() != expected))):
             return False
         expected = frozen
@@ -563,9 +566,11 @@ class PrivateIngressObserver:
         chat: str,
         thread_id: str,
         *,
+        start: float,
+        end: float,
         cancelled: Callable[[], bool],
-    ) -> list[Mapping[str, Any]]:
-        """Read bounded messages inside one private thread (omitted by chat-messages-list)."""
+    ) -> tuple[list[Mapping[str, Any]], bool]:
+        """Read newest first and report whether the requested history is covered."""
         transport = self.transport
         collected: list[Mapping[str, Any]] = []
         page_token: str | None = None
@@ -577,7 +582,7 @@ class PrivateIngressObserver:
                 "container_id_type": "thread",
                 "container_id": thread_id,
                 "page_size": 50,
-                "sort_type": "ByCreateTimeAsc",
+                "sort_type": "ByCreateTimeDesc",
             }
             if page_token:
                 params["page_token"] = page_token
@@ -596,23 +601,28 @@ class PrivateIngressObserver:
             items = data.get("items") if isinstance(data, Mapping) else None
             if payload.get("code", 0) != 0 or payload.get("ok") is False or not isinstance(items, list):
                 raise ValueError("thread history payload invalid")
+            older_than_window = False
             for item in items:
                 if (not isinstance(item, Mapping) or not isinstance(item.get("message_id"), str)
                         or not item["message_id"] or item.get("chat_id") != chat
-                        or item.get("thread_id") not in (None, "", thread_id)):
+                        or item.get("thread_id") != thread_id):
                     raise ValueError("thread history destination changed")
-                collected.append(item)
+                timestamp = _message_timestamp_seconds(item)
+                if timestamp is None:
+                    raise ValueError("thread history timestamp is unavailable")
+                if timestamp < start:
+                    older_than_window = True
+                elif timestamp <= end:
+                    collected.append(item)
             has_more = bool(data.get("has_more")) if isinstance(data, Mapping) else False
             next_token = data.get("page_token") if isinstance(data, Mapping) else None
-            if not has_more:
-                break
+            if not has_more or older_than_window:
+                return collected, True
             if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
                 raise ValueError("thread history cursor repeated")
             seen_tokens.add(next_token)
             page_token = next_token
-        else:
-            raise ValueError("bounded thread history observation remains incomplete")
-        return collected
+        return collected, False
 
     def _observe(self, binding: dict[str, Any], records: list[dict[str, Any]],
                  state: dict[str, Any], cancelled: Callable[[], bool]) -> bool:
@@ -689,20 +699,19 @@ class PrivateIngressObserver:
             if cancelled():
                 raise OSError("source observation stopped")
             try:
-                thread_rows = self._thread_messages(profile, chat, thread_id, cancelled=cancelled)
+                thread_rows, complete = self._thread_messages(
+                    profile, chat, thread_id, start=start, end=window_end, cancelled=cancelled,
+                )
+                threads_incomplete |= not complete
             except (OSError, ValueError, KeyError, TypeError):
                 threads_incomplete = True
                 continue
             for row in thread_rows:
-                ts = _message_timestamp_seconds(row)
-                if ts is not None and ts > window_end:
-                    continue  # Preserve live WebSocket admission race window.
                 msg_id = row["message_id"]
                 if msg_id not in seen_message_ids:
                     seen_message_ids.add(msg_id)
                     messages.append(row)
-                if ts is None or ts >= start:
-                    live_refs.add(msg_id)
+                live_refs.add(msg_id)
         if cancelled():
             raise OSError("source observation stopped")
         current = next((row for row in transport.bindings.read()["bindings"]

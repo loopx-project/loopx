@@ -1,5 +1,5 @@
 /**
- * The LoopX core status, read through the loochat proxy (`/api/loopx/*` → the Python service).
+ * The LoopX core status, read through the workbench proxy (`/api/loopx/*` → the Python service).
  * Batch A keeps a deliberately narrow model: the goal tree, the attention queue and todo counts.
  * The full dashboard projection is much larger; grow this only when a shipped page needs more.
  */
@@ -130,6 +130,19 @@ export function sortGoalTree(goals: LoopxGoal[]): LoopxGoal[] {
   };
   walk(null);
   return out;
+}
+
+/** Resolve the active Steward monitoring Goal, preferring the bound steward's declared Goal ID. */
+export function resolveStewardMonitorGoal(
+  goals: LoopxGoal[],
+  preferredGoalId?: string | null,
+): LoopxGoal | null {
+  const active = goals.filter(goal => goal.activationState !== 'stopped');
+  if (preferredGoalId) {
+    const exact = active.find(goal => goal.goalId === preferredGoalId);
+    if (exact) return exact;
+  }
+  return active.find(goal => goal.goalId.startsWith('steward-agent-')) ?? null;
 }
 
 /** The goals whose attention rows wait on the person, not on an agent or the outside. */

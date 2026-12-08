@@ -1,5 +1,6 @@
 import { isAbsolute, join } from "node:path";
 import {isDeepStrictEqual} from "node:util";
+import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 
@@ -137,6 +138,7 @@ interface ReadbackRequest {
   tolerate_malformed_history: boolean;
   refresh_retry: RefreshRetryRequest | null;
   heartbeat_reentry_guard: JsonObject | null;
+  inbox_observed_directory_sha256?: string | null;
   owner: QuotaProjectionScope;
 }
 
@@ -262,6 +264,10 @@ function decodeRequest(
   if (request.include_record_bodies !== undefined && typeof request.include_record_bodies !== "boolean") {
     throw new EffectRuntimeRequestError("include_record_bodies must be a boolean");
   }
+  const inboxDirectory = optionalRequestString(request.inbox_observed_directory_sha256, "inbox_observed_directory_sha256");
+  if (inboxDirectory !== null && !BARE_SHA256_PATTERN.test(inboxDirectory)) {
+    throw new EffectRuntimeRequestError("inbox_observed_directory_sha256 must be a SHA-256 digest");
+  }
   if (
     request.tolerate_malformed_history !== undefined &&
     typeof request.tolerate_malformed_history !== "boolean"
@@ -341,6 +347,7 @@ function decodeRequest(
     refresh_retry: decodeRefreshRetry(request.refresh_retry),
     heartbeat_reentry_guard: request.heartbeat_reentry_guard == null ? null
       : requireJsonObject(request.heartbeat_reentry_guard, "heartbeat_reentry_guard"),
+    inbox_observed_directory_sha256: inboxDirectory,
     owner,
   };
 }
@@ -702,7 +709,8 @@ function requalifyHeartbeatReceipt(
 
   const upgraded = {...originalDetails};
   for (const field of ["semantic_replan_review_kind", "semantic_replan_review_stop_condition",
-    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id"]) {
+    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id",
+    "semantic_replan_review_frontier_revision", "semantic_replan_review_trigger_checkpoints"]) {
     if (currentDetails[field] !== undefined) upgraded[field] = currentDetails[field]!;
   }
   upgraded.settlement_receipt_revision = "review_guard_upgrade";
@@ -1490,6 +1498,9 @@ function readQuotaSettlementFromRequest(
     );
   }
   const receiptDetails = details(heartbeatReceipt);
+  // Read the first bound admission. A same-Turn recheck or lease renewal
+  // must not make its current directory the original Inbox workspace.
+  const admittedDirectory = admissionReceipt === null ? undefined : details(admissionReceipt).admitted_directory_sha256;
   if (receiptDetails.takeover_original_event_id !== undefined && heartbeatValidationEvent(events, heartbeatReceipt, identity) === null) {
     throw new EffectRuntimeRequestError("lease takeover original admission is unavailable", "malformed_settlement_state");
   }
@@ -1526,8 +1537,15 @@ function readQuotaSettlementFromRequest(
     writebackRun.classification === "execution_loss_closeout" ||
     writebackRun.execution_loss_closeout !== undefined || writebackRun.execution_loss_commit !== undefined ||
     jsonObject(writebackRun.blocked_retry)?.schema_version === EXECUTION_LOSS_CLOSEOUT_SCHEMA);
-  const originalPreparedReceipt = executionLoss || includeOriginalPreparedReceipt
+  const readsNextActionBasis = identity.binding_kind === "todo" &&
+    typeof request.refresh_retry?.mutation?.next_action === "string";
+  const originalPreparedReceipt = executionLoss || includeOriginalPreparedReceipt || readsNextActionBasis
     ? heartbeatValidationEvent(events, heartbeatReceipt, identity) : null;
+  const nextActionBasis = readsNextActionBasis && originalPreparedReceipt
+    ? details(originalPreparedReceipt).admission_next_action_basis : undefined;
+  if (nextActionBasis !== undefined && (typeof nextActionBasis !== "string" || !ENVELOPED_SHA256_PATTERN.test(nextActionBasis))) {
+    throw new EffectRuntimeRequestError("Turn admission Next Action basis is malformed", "malformed_settlement_state");
+  }
   if (executionLoss && writebackRun !== null) {
     const closeout = jsonObject(writebackRun.execution_loss_closeout);
     const commit = jsonObject(writebackRun.execution_loss_commit);
@@ -1720,8 +1738,11 @@ function readQuotaSettlementFromRequest(
     ...(includeOriginalPreparedReceipt && originalPreparedReceipt &&
       heartbeatPreparedWorkAdmission(originalPreparedReceipt, identity)
       ? {original_prepared_receipt: originalPreparedReceipt} : {}),
+    ...(nextActionBasis === undefined ? {} : {admission_next_action_basis: nextActionBasis}),
     ...(preparedLease === null ? {} : {prepared_lease: preparedLease}),
     ...(receiptDetails.prepared_lease_required === true ? {prepared_lease_required: true} : {}),
+    ...(request.inbox_observed_directory_sha256 && admittedDirectory !== undefined
+      ? {native_inbox_directory_matches: admittedDirectory === request.inbox_observed_directory_sha256} : {}),
     admission_recorded_at: typeof admissionReceipt?.recorded_at === "string"
       && admissionReceipt.recorded_at.trim() ? admissionReceipt.recorded_at : null,
     admission_event_id: typeof admissionReceipt?.event_id === "string"

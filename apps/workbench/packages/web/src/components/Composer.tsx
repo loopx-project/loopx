@@ -12,7 +12,7 @@ import { isOptimisticThreadId } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
-import { channelRows, withNotes, type Note, type NoteSource } from '../timeline';
+import { channelRows, childTaskReportSummary, withNotes, type Note, type NoteSource } from '../timeline';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
 import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
@@ -287,6 +287,12 @@ interface Props {
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
+  /** Manual dispatch entry housed inside the bottom-left '+' popover menu. */
+  onManualDispatch?: (draftText: string) => void;
+  /** Default dispatch preset settings entry housed inside the bottom-left '+' popover menu. */
+  onOpenDispatchPresets?: () => void;
+  /** Compact subtitle summarizing the active default dispatch preset inside the '+' menu. */
+  dispatchPresetHint?: string | null;
   voiceControls?: ReactNode;
   /** The agent's own slash commands. */
   commands: SlashCommand[];
@@ -380,6 +386,9 @@ export function Composer({
   left,
   right,
   composerActions,
+  onManualDispatch,
+  onOpenDispatchPresets,
+  dispatchPresetHint,
   voiceControls,
   commands,
   goal,
@@ -1481,8 +1490,12 @@ export function Composer({
                 <div key={q.id} className="queue-entry">
                 <div className="queue-item">
                   <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.error ? 'composer.notSent' : 'composer.queue')}</span>
-                  <span className={`queue-text${q.channel?.parts ? ' parts' : ''}`} title={referencePreview(q.text)}>
-                    {q.channel?.parts ? channelRows(q.channel, q.text).map((row, index) => <span key={index} className={row.kind === 'note' ? 'muted' : undefined}>{index > 0 && ' · '}{row.text}</span>) : referencePreview(q.text) || (q.targets?.length ? t('app.collab') : q.files ? t('uploads.file') : q.videos ? t('videos.video') : t('images.image'))}
+                  <span className={`queue-text${q.channel?.parts ? ' parts' : ''}`} title={q.childTaskReport ? childTaskReportSummary(q.childTaskReport) : referencePreview(q.text)}>
+                    {q.childTaskReport
+                      ? <span className="muted">{childTaskReportSummary(q.childTaskReport)}</span>
+                      : q.channel?.parts
+                        ? channelRows(q.channel, q.text).map((row, index) => <span key={index} className={row.kind === 'note' ? 'muted' : undefined}>{index > 0 && ' · '}{row.text}</span>)
+                        : referencePreview(q.text) || (q.targets?.length ? t('app.collab') : q.files ? t('uploads.file') : q.videos ? t('videos.video') : t('images.image'))}
                     {q.images > 0 && q.text && <span className="muted"> · {t('composer.images', q.images)}</span>}
                     {!!q.videos && <span className="muted"> · {t('composer.videos', q.videos!)}</span>}
                     {!!q.files && <span className="muted"> · {t('composer.files', q.files!)}</span>}
@@ -1659,25 +1672,27 @@ export function Composer({
               >
                 <IconPlus size={20} />
               </button>
-            ) : narrow ? <Popover
+            ) : <Popover
               triggerRef={addRef}
               label={t('composer.addAndMode')}
               triggerClassName={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
+              triggerTestId="composer-plus-btn"
               triggerLabel={t('composer.addAndMode')}
               triggerTitle={t('composer.addAndModeHint')}
               panelClassName="composer-add-menu"
-              trigger={surfaceClean ? <IconPaperclip size={16} /> : <IconPlus size={20} />}
+              trigger={<IconPlus size={19} />}
               disabled={disabled || menuBusy || busy}
             >
               {close => <ComposerMenu close={close} commands={commands} planMode={planMode} writingMode={writingMode} goal={goal} running={running}
                 collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
+                onManualDispatch={onManualDispatch ? () => onManualDispatch(draftRef.current.text.trim()) : undefined}
+                onOpenDispatchPresets={onOpenDispatchPresets}
+                dispatchPresetHint={dispatchPresetHint}
                 onReference={referenceSource ? () => openReferences() : undefined}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
-            </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
-              aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
-              onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}>{surfaceClean ? <IconPaperclip size={16} /> : <IconPlus size={20} />}</button>}
+            </Popover>}
             {referenceSource && !surfaceClean && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}

@@ -46,7 +46,7 @@ from .file_discovery import (
     _same_store_method, cached_external_conversations, external_source_route_path, file_change_fingerprint,
     later_equivalent_source_input, latest_selection_target_from_discovery, observe_quota_backlog_batch,
     observed_turn_event_summary, recovery_journal_fields, resolve_fresh_steward_flexible_allocation,
-    selection_rows_from_discovery, source_control_fields,
+    selection_rows_from_discovery, source_control_fields, strip_turn_attachment_bytes,
 )
 from .steward_commands import ExternalStewardCommissionMixin
 
@@ -55,6 +55,21 @@ from .steward_commands import ExternalStewardCommissionMixin
 _REQUEST_JOURNAL_STEM = re.compile(r"[a-f0-9]{24}")
 QUOTA_BACKLOG_BATCH_SIZE = 64
 _QUOTA_BACKLOG_BATCH_BYTES = 1024 * 1024
+
+
+def _safe_origin(row: Mapping[str, Any], default: str = "lark") -> str:
+    raw = row.get("origin")
+    return raw if isinstance(raw, str) and raw.strip() else default
+
+
+def _safe_history_list(row: Mapping[str, Any]) -> list[Any]:
+    return list(row["context_recovery_history"]) if isinstance(row.get("context_recovery_history"), list) else []
+
+
+def _external_lifecycle(operation: str, **payload: Any) -> dict[str, Any]:
+    return effect_runtime.effect_runtime_result(
+        "collaboration.conversation.external_request_lifecycle", {"operation": operation, **payload},
+    )
 
 
 class ChatExternalConversations(ExternalStewardCommissionMixin):
@@ -213,8 +228,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             "request": recovery_row,
             "current_session": session, "binding": selected_binding,
             "context_recovery": {"version": MANAGER_CONTEXT_VERSION,
-                "failed_turn": ({key: value for key, value in turn.items() if key != "attachments"}
-                                if image_failure else turn),
+                "failed_turn": strip_turn_attachment_bytes(turn, drop_attachments=image_failure),
                 **({"image_attachments": {"request": _preparation_image_identity(row.get("attachments")),
                     "failed": _preparation_image_identity(turn.get("attachments")),
                     "admitted": _preparation_image_identity((admitted or {}).get("attachments"))},
@@ -222,8 +236,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     if image_failure else {"native_result_present": bool(store.native_result(session["session_id"], turn["turn_id"]))}
                     if runtime_failure else {}),
                 "observed_at": datetime.now(timezone.utc).isoformat(),
-                "admitted_turn": ({key: value for key, value in admitted.items() if key != "attachments"}
-                                  if image_failure and admitted is not None else admitted),
+                "admitted_turn": strip_turn_attachment_bytes(admitted, drop_attachments=image_failure),
                 "queued_input_present": (discovery_reads.queued(session["session_id"])
                     if discovery_reads is not None else bool(store.queued_turns(session["session_id"]))),
                 "attachments_present": bool(row.get("attachments")),
@@ -1002,7 +1015,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     return {**row, "history_answer_hold": plan["reason"]}
                 correction = plan.get("context_correction") is True
                 if correction and (reservation or {}).get("context_version") is None:
-                    row["context_recovery_history"] = [*row.get("context_recovery_history", []), deepcopy(reservation)]
+                    row["context_recovery_history"] = [*_safe_history_list(row), deepcopy(reservation)]
                 row.update(session_id=current["session_id"], context_recovery={
                     "version": plan["version"], "history_review": True,
                     "failed_turn_id": None, "original_turn": None, "native_observation": None,
@@ -1070,12 +1083,12 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         events = store.events_after(sid, turn["turn_id"], None)
         if not historical:
             events += store.events_after(sid, continuation["failed_turn_id"], None)
-        stop_source = {**row, "created_at": row["source_created_at"]} if historical else row
+        stop_source = {**row, "created_at": row.get("source_created_at") or row.get("created_at")} if historical else row
         stop_turn = {"status": "completed"} if historical else original or {}
         turn_ids = allowed_row_turns if allowed_row_turns is not None else {turn["turn_id"], continuation["failed_turn_id"]}
         if (
             (require_project_context and not session.get("project_context"))
-            or row["turn_id"] not in turn_ids
+            or row.get("turn_id") not in turn_ids
             or (store.turn_for_client(sid, continuation["client_turn_id"]) or {}).get("turn_id") != turn["turn_id"]
             or original != continuation.get("original_turn")
             or binding != continuation.get("binding_snapshot")
@@ -1603,14 +1616,15 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         if not row.get("routing_recorded"):
             row.update(routing_recorded=True, agent_target=None if binding.get("context_kind") == "steward" else self._latest_selection_target(row["binding_id"], row["source"]["source_ref"]))
             _atomic_write_json(path, row)
-        if row["command"] in {"agents", "select_agent", "select_project"}:
+        command = row.get("command")
+        if command in {"agents", "select_agent", "select_project"}:
             row["agent_target"] = None
         target = row.get("agent_target")
         steward_candidate = None
         current, steward_candidate, authority = self._source_session(selected, target)
         if authority:
             row["agent_audience"] = authority["audience"]
-        if row["command"] in {"status", "help"} and not target:
+        if command in {"status", "help"} and not target:
             # Observation must retain failed/closed originals. Admission still
             # uses the resumable selector and never resumes from this snapshot.
             candidates = (controller.store.list_sessions(channel_id=selected["channel_id"])
@@ -1620,7 +1634,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             current = controller.store.load_session(snapshot["session_id"]) if snapshot else None
         if row.get("native_mention") and (row.get("mention_capture") or {}).get("session_id"):
             row["session_id"] = row["mention_capture"]["session_id"]
-        if row.get("session_id") and row["command"] is None:
+        if row.get("session_id") and command is None:
             current = controller.store.load_session(row["session_id"])
             if current is None:
                 raise ValueError("the original request Session is unavailable")
@@ -1630,7 +1644,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 # Session check. Never move an accepted request to a new Session.
                 self._record_steward_ingress(row, selected, current, client_id)
                 turn, _ = controller.store.create_queued_turn(current["session_id"],
-                    client_turn_id=client_id, message=row["message"], origin=row.get("origin", "lark"),
+                    client_turn_id=client_id, message=row["message"], origin=_safe_origin(row),
                     attachments=row.get("attachments"),
                     external_agent_target={"target": target, "context": selected["context"]} if target else None)
                 row.update(status="accepted", turn_id=turn["turn_id"])
@@ -1684,29 +1698,29 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     choices.append(candidate)
                 except (ValueError, OSError, KeyError):
                     continue
-            if row["command"] == "select_agent":
+            if command == "select_agent":
                 match = re.fullmatch(r"/agent ([a-f0-9]{24})", row["message"].strip())
                 chosen = next((item for item in choices if match and item["target_ref"] == match[1]), None)
                 if chosen is None:
                     raise ValueError("select the exact currently authorized Agent reference")
                 row.update(selection_recorded=True, selection_target=chosen, response=f"已选择 Agent：{chosen['agent_id']}。后续文字进入原宿主持久队列；/project 返回普通项目对话。")
-            elif row["command"] == "select_project":
+            elif command == "select_project":
                 row.update(selection_recorded=True, selection_target=None, response="已返回普通项目对话；保留原项目会话。此前受理的 Agent 消息仍返回原私聊。")
             else:
                 row["response"] = "当前没有已授权且可用的 Agent。请在本机 Chat → 设置 → Lark，为此 App 明确授权已有 attached Session；名称相似不会获得授权。" if not choices else "可选 Agent（使用确切命令）：\n" + "\n".join(f"{item['agent_id']} · {item['goal_id']}\n/agent {item['target_ref']}" for item in choices)
             if row.get("selection_recorded"):
                 rows = selection_rows_from_discovery(self, default_pending=ChatExternalConversations.pending, read_json=_read_json)
-                row["selection_order"] = 1 + max((item.get("selection_order", 0) for item in rows
-                    if item.get("binding_id") == row["binding_id"] and item.get("source_ref") == row["source"]["source_ref"]), default=0)
+                row["selection_order"] = _external_lifecycle("next_selection_order",
+                    binding_id=row["binding_id"], source_ref=row["source"]["source_ref"], rows=rows)["selection_order"]
             row.update(status="command_completed", session_id=None, turn_id=None)
         elif operation == "steward_action":
-            parsed = self.bindings._core("collaboration.steward.command", {"command": row["command"], "message": row["message"]})
-            if row["command"] in {"stop_commission", "resume_commission"} and not row.get("target_recorded"):
+            parsed = self.bindings._core("collaboration.steward.command", {"command": command, "message": row["message"]})
+            if command in {"stop_commission", "resume_commission"} and not row.get("target_recorded"):
                 if self.actions is None:
                     raise ValueError("the native commission owner is unavailable")
                 proposal = self.actions.load(parsed["argument"])
                 self.bindings._core("collaboration.steward.authorize_creation", {"context": selected["context"],
-                    "proposal": proposal, "operation": "stop" if row["command"] == "stop_commission" else "resume"})
+                    "proposal": proposal, "operation": "stop" if command == "stop_commission" else "resume"})
                 resources = proposal["receipt"]["resource_ids"]
                 target = controller.store.load_session(resources["session_id"])
                 if not target or target["goal_id"] != resources["goal_id"]:
@@ -1767,7 +1781,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     saved = current.get("steward_context") or current.get("project_context")
                     if not saved or saved.get("audience") not in {"bound_owner", "bound_group"}:
                         return controller.steer_active_turn(**kwargs)
-                    with self.bindings.input_context(saved, origin=row["origin"], session=current,
+                    with self.bindings.input_context(saved, origin=_safe_origin(row), session=current,
                                                      store=controller.store) as authorized:
                         fresh = controller.store.load_session(current["session_id"])
                         if (fresh is None or fresh.get("status") == "closed"
@@ -1801,7 +1815,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                             or capture.get("session_id") is None and capture.get("target_turn_id") is None)
                         and current.get("channel_id") == selected["channel_id"]),
                     text_only=not row.get("attachments"), may_deliver_new=not recovering_request,
-                    steering_text=row["message"], queued_text=row["message"], origin=row["origin"])
+                    steering_text=row["message"], queued_text=row["message"], origin=_safe_origin(row))
                 row["mention_delivery"] = decision
                 if decision["action"] != "enqueue":
                     row.update(status="prepared" if decision["action"] == "unresolved" else "command_completed",
@@ -1817,7 +1831,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 turn, _ = controller.enqueue_turn(session_id=current["session_id"],
                     client_turn_id=plan["client_turn_id"], message=row["message"],
                     attachments=row.get("attachments"),
-                    work_dir=Path("."), objective="", origin=row.get("origin", "lark"),
+                    work_dir=Path("."), objective="", origin=_safe_origin(row),
                     external_agent_target={"target": target, "context": selected["context"]} if target else None)
                 row.update(status="accepted", turn_id=turn["turn_id"])
             except RuntimeError as exc:
@@ -1934,60 +1948,45 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         # This transport receipt does not alter a canonical Turn or grant.
         path = self.root / f"{request_ref}.json"
         with exclusive_file_lock(path, operation="record_external_chat_delivery"):
-            row = _read_json(path)
-            if row.get("request_ref") != request_ref:
-                raise ValueError("delivery request journal unavailable")
-            if row.get("commission_adoption_pending"):
-                raise ValueError("commission adoption is pending; notification cannot settle the effect")
-            if (row.get("session_id"), row.get("turn_id")) != (session_id, turn_id):
-                raise ValueError("delivery correlation changed")
-            row["delivery_verified"] = True
-            recovered = row.get("native_result_recovery")
-            if (recovered and recovered.get("turn_id") == turn_id
-                    and message_text == recovered.get("message_text")):
-                recovered["delivery_verified"] = True
-            _atomic_write_json(path, row)
+            try:
+                updated = _external_lifecycle("apply_delivery_receipt", request_ref=request_ref, row=_read_json(path),
+                    session_id=session_id, turn_id=turn_id, message_text=message_text)
+            except effect_runtime.EffectRuntimeRejected as exc:
+                raise ValueError(str(exc)) from exc
+            _atomic_write_json(path, updated["row"])
 
     def recover(self, *, request_ref: str | None = None) -> None:
         rows = self._recovery_rows() if request_ref is None else [self.read_request(request_ref)]
         for row in rows:
             try:
-                if row.get("delivery_verified") and not row.get("commission_adoption_pending"):
-                    continue
-                # Completed commands have no Core execution left to recover.
-                # The transport still revalidates the binding and source before
-                # delivering their pending response; do not add an idle probe.
-                if row["status"] == "command_completed" and not row.get("commission_adoption_pending"):
-                    continue
-                if (row["status"] == "accepted" and not row.get("agent_target")
-                        and not row.get("commission_adoption_pending")):
+                turn_status = None
+                if (row.get("status") == "accepted" and not row.get("agent_target")
+                        and not row.get("commission_adoption_pending") and row.get("session_id") and row.get("turn_id")):
                     turn = self.controller.store.load_turn(row["session_id"], row["turn_id"])
-                    if turn and turn.get("status") == "completed":
-                        # A committed answer needs delivery, not workspace or
-                        # queue preparation. The transport checks its source.
-                        continue
-                if row["status"] == "prepared":
-                    if row.get("capture_origin") == "provider_history" or row.get("native_mention"):
-                        continue  # Only the original provider can reverify this source.
-                    # Admission resolves current authority after both request
-                    # and route fences.
+                    turn_status = turn.get("status") if turn else None
+                decision = _external_lifecycle("recovery_disposition", row=row, turn_status=turn_status)
+                action = decision["action"]
+                if action == "skip":
+                    continue
+                if action == "admit_prepared":
                     full_row = self.read_request(row["request_ref"]) if request_ref is None else row
-                    self.admit(binding_id=full_row["binding_id"], source=full_row["source"], request_ref=full_row["request_ref"],
-                               message=full_row["message"], command=full_row["command"],
-                               attachments=full_row.get("attachments"), origin=full_row.get("origin", "lark"))
+                    self.admit(binding_id=full_row["binding_id"], source=full_row["source"],
+                               request_ref=full_row["request_ref"], message=full_row["message"],
+                               command=full_row.get("command"), attachments=full_row.get("attachments"),
+                               origin=_safe_origin(full_row))
                     continue
                 self.bindings.resolve(binding_id=row["binding_id"], **row["source"])
-                if row["status"] == "command_queued":
+                if action == "run_steward_action":
                     self._run_steward_action(self.read_request(row["request_ref"]) if request_ref is None else row)
-                elif row["status"] == "accepted":
-                    if row.get("agent_target"):
-                        self.bindings.resolve_agent_target(self.bindings.resolve(binding_id=row["binding_id"], **row["source"]), row["agent_target"])
-                        continue  # Existing host owns claim and completion; no adapter is resumed.
-                    session = self.controller.store.load_session(row["session_id"])
+                elif action == "revalidate_agent_target":
+                    self.bindings.resolve_agent_target(
+                        self.bindings.resolve(binding_id=row["binding_id"], **row["source"]), row["agent_target"])
+                elif action == "resume_session_queue":
+                    session_id = decision["session_id"]
+                    session = self.controller.store.load_session(session_id)
                     if session and session.get("status") != "closed":
                         context = self.controller.project_contexts.session_context(session)
-                        self.controller.resume_session_queue(session_id=row["session_id"],
+                        self.controller.resume_session_queue(session_id=session_id,
                             work_dir=context["project"], objective=context["objective"])
             except (KeyError, ValueError, RuntimeError, OSError):
-                # Revoked/missing grants never fall back to a new model thread.
                 continue

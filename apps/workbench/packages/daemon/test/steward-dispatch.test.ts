@@ -36,22 +36,9 @@ interface ActiveTurnControl {
 class ControllableAdapter implements AgentAdapter {
   readonly id = 'codex';
   readonly label = 'Codex';
-  readonly capabilities = {
-    resume: true,
-    approvals: true,
-    permissionModes: ['ask', 'auto_edit', 'full_access'] as const,
-    effortLevels: [] as const,
-    images: false,
-    deleteSession: false,
-    history: true,
-    quota: false,
-    fork: false,
-    forkAt: false,
-    multiAccount: false,
-    forkInto: false,
-  };
+  readonly capabilities: AgentAdapter['capabilities'];
 
-  readonly starts: Array<{ cwd: string; permissionMode: string; resumeSessionId?: string }> = [];
+  readonly starts: Array<{ cwd: string; permissionMode: string; model?: string; effort?: string; resumeSessionId?: string }> = [];
   readonly prompts: Array<{ cwd: string; text: string }> = [];
   readonly activeByCwd = new Map<string, number>();
   maxConcurrentByCwd = new Map<string, number>();
@@ -62,13 +49,30 @@ class ControllableAdapter implements AgentAdapter {
     private readonly externalHistories: Record<string, HistoryTurn[]> = {},
     private readonly autoFinish = false,
     private readonly deferCancel = false,
-  ) {}
+    private readonly modelList: ModelOption[] = [],
+    effortLevels: readonly ('low' | 'medium' | 'high')[] = [],
+  ) {
+    this.capabilities = {
+      resume: true,
+      approvals: true,
+      permissionModes: ['ask', 'auto_edit', 'full_access'] as const,
+      effortLevels,
+      images: false,
+      deleteSession: false,
+      history: true,
+      quota: false,
+      fork: false,
+      forkAt: false,
+      multiAccount: false,
+      forkInto: false,
+    };
+  }
 
   async available(): Promise<boolean> {
     return true;
   }
   async models(): Promise<ModelOption[]> {
-    return [];
+    return this.modelList;
   }
   async commands(): Promise<SlashCommand[]> {
     return [];
@@ -87,7 +91,13 @@ class ControllableAdapter implements AgentAdapter {
   }
 
   async start(opts: StartSessionOptions): Promise<AgentSession> {
-    this.starts.push({ cwd: opts.cwd, permissionMode: opts.permissionMode, resumeSessionId: opts.resumeSessionId });
+    this.starts.push({
+      cwd: opts.cwd,
+      permissionMode: opts.permissionMode,
+      model: opts.model,
+      effort: opts.effort,
+      resumeSessionId: opts.resumeSessionId,
+    });
     const agentSessionId = opts.resumeSessionId ?? `sess-${this.starts.length}`;
     let closed = false;
     let currentCancel: (() => void) | null = null;
@@ -207,7 +217,12 @@ function callUnixSocket(
   });
 }
 
-async function createDispatchHarness(opts: { autoFinish?: boolean; deferCancel?: boolean } = {}) {
+async function createDispatchHarness(opts: {
+  autoFinish?: boolean;
+  deferCancel?: boolean;
+  models?: ModelOption[];
+  effortLevels?: readonly ('low' | 'medium' | 'high')[];
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-dispatch-'));
   const gitRepo = join(dir, 'repo-git');
   const plainDir = join(dir, 'plain-folder');
@@ -228,7 +243,14 @@ async function createDispatchHarness(opts: { autoFinish?: boolean; deferCancel?:
     'ext-outside': [{ text: 'secret', images: [], events: [] }],
   };
 
-  const adapter = new ControllableAdapter(extSessions, extHistories, opts.autoFinish === true, opts.deferCancel === true);
+  const adapter = new ControllableAdapter(
+    extSessions,
+    extHistories,
+    opts.autoFinish === true,
+    opts.deferCancel === true,
+    opts.models ?? [],
+    opts.effortLevels ?? [],
+  );
   const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const store = new Store(join(dir, 'data'));
   const attachments = new AttachmentStore(join(dir, 'data'));
@@ -1051,6 +1073,171 @@ test('queued thread message via agentSend runs cleanly when expectedLastTurnId s
       .then((r) => r.json() as Promise<Record<string, any>>);
     assert.equal((threadView.queued as unknown[]).length, 0);
     assert.equal(h.store.listTurns(targetThread.id).length, 2);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('POST /api/steward/plans/:planId/approve applies per-task overrides for model, effort, permissionMode and workspace before launch', async () => {
+  const h = await createDispatchHarness({
+    autoFinish: true,
+    models: [
+      { id: 'gpt-5', label: 'GPT-5', effortLevels: ['low', 'medium', 'high'] },
+      { id: 'gpt-5.4-pro', label: 'GPT-5.4 Pro', effortLevels: ['low', 'medium', 'high'] },
+    ],
+    effortLevels: ['low', 'medium', 'high'],
+  });
+  try {
+    // Trigger awaiting_approval via owner_step red line (outward action).
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Publish release summary',
+          objective: 'Draft and prepare outward release note',
+          repo: 'repo-git',
+          doneWhen: ['Summary drafted'],
+          agent: 'codex',
+          model: 'gpt-5',
+          effort: 'medium',
+          permissionMode: 'auto_edit',
+          ownerStep: 'outward',
+        },
+      ],
+    });
+    assert.equal(plan.status, 'awaiting_approval');
+    const taskId = plan.tasks[0]!.id;
+
+    const approveRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/plans/${encodeURIComponent(plan.planId)}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        overrides: [
+          {
+            taskId,
+            agent: 'codex',
+            model: 'gpt-5.4-pro',
+            effort: 'high',
+            permissionMode: 'read_only',
+            readonly: true,
+            workspace: 'readonly',
+          },
+        ],
+      }),
+    });
+    assert.equal(approveRes.status, 200);
+    const body = (await approveRes.json()) as { id: string; tasks: Array<Record<string, any>> };
+    assert.equal(body.tasks.length, 1);
+    assert.equal(body.tasks[0]!.model, 'gpt-5.4-pro');
+    assert.equal(body.tasks[0]!.effort, 'high');
+    assert.equal(body.tasks[0]!.permissionMode, 'read_only');
+    assert.equal(body.tasks[0]!.readonly, true);
+    assert.equal(body.tasks[0]!.workspacePolicy, 'none');
+    assert.equal(body.tasks[0]!.resolvedCwd, h.gitRepo);
+    assert.equal(h.adapter.starts[0]?.model, 'gpt-5.4-pro');
+    assert.equal(h.adapter.starts[0]?.effort, 'high');
+    assert.ok(h.adapter.prompts.some((p) => p.text.includes('[Read-only task]')));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('POST /api/steward/plans/:planId/approve persists rememberScope=thread over HTTP and enables direct main-conversation handoff', async () => {
+  const h = await createDispatchHarness({
+    autoFinish: true,
+    models: [
+      { id: 'gpt-5', label: 'GPT-5', effortLevels: ['low', 'medium', 'high'] },
+      { id: 'gpt-5.4-pro', label: 'GPT-5.4 Pro', effortLevels: ['low', 'medium', 'high'] },
+    ],
+    effortLevels: ['low', 'medium', 'high'],
+  });
+  try {
+    const parentThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.gitRepo,
+      title: 'Main Loop',
+    });
+    const route = {
+      channel: 'main_conversation',
+      parentThreadId: parentThread.id,
+      originId: parentThread.id,
+    };
+
+    // 1. First HTTP handoff without explicit agent & without preset -> awaiting_approval.
+    const firstRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'spawn',
+        cwd: h.gitRepo,
+        title: 'First HTTP main dispatch',
+        objective: 'Check first-time approval gate',
+        doneWhen: ['Verified'],
+        returnRoute: route,
+      }),
+    });
+    assert.equal(firstRes.status, 200);
+    const firstBody = (await firstRes.json()) as { task: Record<string, any>; threadId: string | null };
+    assert.equal(firstBody.task.status, 'awaiting_approval');
+    assert.equal(firstBody.threadId, null);
+
+    // Reject invalid rememberScope with 400.
+    const badScopeRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/plans/${encodeURIComponent(firstBody.task.planId)}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rememberScope: 'invalid_scope' }),
+    });
+    assert.equal(badScopeRes.status, 400);
+
+    // 2. Approve with overrides + rememberScope: 'thread' -> launches and persists preset + autoDispatchByThread.
+    const approveRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/plans/${encodeURIComponent(firstBody.task.planId)}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        overrides: [
+          {
+            taskId: firstBody.task.id,
+            agent: 'codex',
+            model: 'gpt-5.4-pro',
+            effort: 'high',
+            permissionMode: 'auto_edit',
+          },
+        ],
+        rememberScope: 'thread',
+      }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approveBody = (await approveRes.json()) as {
+      id: string;
+      tasks: Array<Record<string, any>>;
+      dispatchPresets?: {
+        threadDefaults: Record<string, string>;
+        autoDispatchByThread?: Record<string, boolean>;
+        autoDispatchWithPreset: boolean;
+      };
+    };
+    assert.equal(approveBody.tasks[0]!.status, 'running');
+    assert.equal(approveBody.dispatchPresets?.autoDispatchByThread?.[parentThread.id], true);
+    assert.ok(approveBody.dispatchPresets?.threadDefaults[parentThread.id]);
+
+    // 3. Second HTTP handoff without explicit agent now starts directly using remembered preset!
+    const secondRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'spawn',
+        cwd: h.gitRepo,
+        title: 'Second HTTP main dispatch',
+        objective: 'Should launch directly after thread remember',
+        doneWhen: ['Verified'],
+        returnRoute: route,
+      }),
+    });
+    assert.equal(secondRes.status, 200);
+    const secondBody = (await secondRes.json()) as { task: Record<string, any>; threadId: string | null };
+    assert.equal(secondBody.task.status, 'running');
+    assert.ok(secondBody.threadId);
+    assert.equal(secondBody.task.model, 'gpt-5.4-pro');
+    assert.equal(secondBody.task.effort, 'high');
   } finally {
     await h.cleanup();
   }

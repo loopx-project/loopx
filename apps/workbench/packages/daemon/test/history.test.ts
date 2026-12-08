@@ -466,3 +466,56 @@ test('partitionHistory matches cancelled timeline: trailing text stays in summar
   assert.ok(withTrailing.summary.some(e => e.type === 'message.delta' && e.data.text === 'trailing report'));
   assert.ok(!withTrailing.blocks.get(11)!.some(e => e.type === 'message.delta'));
 });
+
+test('HistoryStore projects local image paths from tool steps onto history.work for collapsed Fold.images', async () => {
+  const f = fixture();
+  try {
+    f.add('img-turn', 'turn.started', { text: 'capture UI' });
+    f.add('img-turn', 'tool.start', { id: 't1', kind: 'execute', title: 'Capture screenshots', input: { path: 'captures/desktop-light.png' } });
+    f.add('img-turn', 'tool.end', {
+      id: 't1',
+      status: 'completed',
+      output: 'Saved captures/desktop-light.png and ./captures/mobile-dark.webp (skip https://example.com/remote.png)',
+    });
+    f.add('img-turn', 'message.delta', { text: 'Screenshots ready.' });
+    f.add('img-turn', 'turn.done', {});
+
+    const page = await f.store.history.page('thread');
+    const work = page.events.find((e) => e.type === 'history.work');
+    assert.ok(work);
+    assert.deepEqual(work.data.images, ['captures/desktop-light.png', './captures/mobile-dark.webp']);
+
+    // Turns without tool images omit the images field completely.
+    f.add('plain-turn', 'turn.started', { text: 'run tests' });
+    f.add('plain-turn', 'tool.start', { id: 't2', kind: 'execute', title: 'npm test' });
+    f.add('plain-turn', 'tool.end', { id: 't2', status: 'completed', output: 'all pass' });
+    f.add('plain-turn', 'message.delta', { text: 'All tests passed.' });
+    f.add('plain-turn', 'turn.done', {});
+    const page2 = await f.store.history.page('thread');
+    const plainWork = page2.events.filter((e) => e.type === 'history.work').at(-1);
+    assert.ok(plainWork);
+    assert.equal(plainWork.data.images, undefined);
+  } finally {
+    f.close();
+  }
+});
+
+test('HistoryStore page turnIds omits null/empty entries and deduplicates repeated turn starts', async () => {
+  const f = fixture();
+  try {
+    f.add('t1', 'turn.started', { text: 'first' });
+    f.add('t1', 'turn.done', {});
+    f.store.appendEvent('thread', null, 'turn.started', { text: 'missing id' });
+    f.add('', 'turn.started', { text: 'empty id' });
+    f.add('t2', 'turn.started', { text: 'second' });
+    f.add('t2', 'turn.done', {});
+    f.add('t1', 'turn.started', { text: 'duplicate id' });
+    f.add('t3', 'turn.started', { text: 'third' });
+    f.add('t3', 'turn.done', {});
+
+    const page = await f.store.history.page('thread');
+    assert.deepEqual(page.turnIds, ['t1', 't2', 't3']);
+  } finally {
+    f.close();
+  }
+});

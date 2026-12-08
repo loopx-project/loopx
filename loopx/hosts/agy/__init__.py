@@ -22,6 +22,9 @@ from ..capabilities import (
     _register_builtin_host_capabilities,
 )
 
+AGY_STOP_HOOK_TIMEOUT_SECONDS = 30
+
+
 AGY_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
     HostHarnessCapabilities(
         host_id="agy",
@@ -719,7 +722,11 @@ def build_antigravity_hooks_template(
     resolve_local_executable: bool = True,
 ) -> dict[str, Any]:
     """Native Stop hook; installation alone never binds an arbitrary chat."""
-    conversation_id = conversation_id or os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+    conversation_id = conversation_id or (
+        os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+        if resolve_local_executable
+        else None
+    )
     args = build_antigravity_host_runtime_args(
         "stop-hook",
         cli_bin=cli_bin,
@@ -735,7 +742,10 @@ def build_antigravity_hooks_template(
             "enabled": bool(
                 conversation_id and agent_id and goal_id and goal_id != "<goal-id>"
             ),
-            "Stop": [{"type": "command", "command": shlex.join(args), "timeout": 30}],
+            "Stop": [{
+                "type": "command", "command": shlex.join(args),
+                "timeout": AGY_STOP_HOOK_TIMEOUT_SECONDS,
+            }],
         }
     }
 
@@ -751,7 +761,11 @@ def build_antigravity_launchd_command(
     resolve_local_executable: bool = True,
 ) -> list[str]:
     """Return argv to preview or install the reboot-surviving LaunchAgent watchdog."""
-    conversation_id = conversation_id or os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+    conversation_id = conversation_id or (
+        os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+        if resolve_local_executable
+        else None
+    )
     return build_antigravity_host_runtime_args(
         "install-launchd",
         cli_bin=cli_bin,
@@ -832,8 +846,14 @@ def antigravity_app_activation_extras(
     runtime_root: str | None = None,
     registry: str | None = None,
     cli_bin: str = "loopx",
+    resolve_local_executable: bool | None = None,
 ) -> dict[str, Any]:
     """Keyword overrides for ``antigravity_app_activation``'s facade call."""
+    resolve_local = (
+        bool(registry or runtime_root or _is_explicit_cli_path(cli_bin))
+        if resolve_local_executable is None
+        else resolve_local_executable
+    )
     sidecar_template = build_antigravity_sidecar_template(
         goal_id=goal_id,
         agent_id=agent_id,
@@ -847,7 +867,7 @@ def antigravity_app_activation_extras(
         agent_id=agent_id,
         runtime_root=runtime_root,
         registry=registry,
-        resolve_local_executable=True,
+        resolve_local_executable=resolve_local,
     )
     launchd_command = build_antigravity_launchd_command(
         cli_bin=cli_bin,
@@ -855,7 +875,7 @@ def antigravity_app_activation_extras(
         agent_id=agent_id,
         runtime_root=runtime_root,
         registry=registry,
-        resolve_local_executable=True,
+        resolve_local_executable=resolve_local,
     )
     wake_prompt = sidecar_template["sidecar"]["loopx-heartbeat"]["bootstrap_prompt"]
     return {

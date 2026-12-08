@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
+import { realPath } from '../../workdirs.js';
 import { promisify } from 'node:util';
 import { coreUrl } from './proxy.js';
 import type { LoopxCli } from './status.js';
@@ -9,11 +13,12 @@ export class CoreError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string, readonly body?: unknown) { super(message); }
 }
 
-export async function coreJson<T = any>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}, core: URL = coreUrl()): Promise<T> {
+export async function coreJson<T = any>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number; redirect?: RequestRedirect } = {}, core: URL = coreUrl()): Promise<T> {
   let res: Response;
   try {
     res = await fetch(new URL(path, core), {
       method: init.method ?? (init.body === undefined ? 'GET' : 'POST'),
+      redirect: init.redirect,
       headers: init.body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       signal: AbortSignal.timeout(init.timeoutMs ?? 60000),
@@ -33,7 +38,7 @@ export function workspaceRef(root: string): string {
   return `workspace-${createHash('sha256').update(root).digest('hex').slice(0, 12)}`;
 }
 
-export interface CoreProject { title: string; goal_workspace_ref?: string }
+export interface CoreProject { title: string; goal_workspace_ref?: string; grant?: string }
 
 /**
  * The directories the core lets a Goal be created in, by their opaque creation reference and display title.
@@ -46,16 +51,89 @@ export async function grantedWorkspaces(core?: URL): Promise<{ ref: string; titl
 }
 
 /** Core's registry command owns decoding and validation, including strict envelopes and their digest. */
-export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
-  if (!cli.registry) return null;
+async function registeredGoals(cli: LoopxCli): Promise<{ id?: string; repo?: string; status?: string }[]> {
+  if (!cli.registry) return [];
   const [exe, ...prefix] = cli.command;
   const { stdout } = await promisify(execFile)(exe, [...prefix, '--registry', cli.registry, '--format', 'json', 'registry'], {
     cwd: cli.cwd, timeout: 20000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' },
   });
   const result = JSON.parse(stdout);
-  if (result?.ok !== true || !Array.isArray(result.goals)) return null;
-  const goal = result.goals.find((g: { id?: unknown; repo?: unknown } | null) => g?.id === goalId);
+  return result?.ok === true && Array.isArray(result.goals) ? result.goals : [];
+}
+
+export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
+  const goal = (await registeredGoals(cli)).find(g => g?.id === goalId);
   return goal && typeof goal.repo === 'string' && goal.repo ? goal.repo : null;
+}
+
+function* directoryAndParents(path: string): Generator<string> {
+  for (let dir = path; ; dir = dirname(dir)) {
+    yield dir;
+    if (dirname(dir) === dir) return;
+  }
+}
+
+export interface WorkbenchCandidates {
+  checkout: string;
+  registered: string[];
+  candidates: string[];
+}
+
+export async function workbenchCandidates(cli: LoopxCli, checkout: string, candidates: string[]): Promise<WorkbenchCandidates> {
+  const goals = await registeredGoals(cli).catch(() => []);
+  const registered = goals.flatMap(g => g?.status === 'active' && typeof g.repo === 'string' ? [g.repo] : []);
+  return { checkout, registered: [...new Set(registered)], candidates: [...new Set(candidates)] };
+}
+
+/** Candidate paths are local. The Core owns their current grants. */
+export function currentWorkbenchRoots(discovery: WorkbenchCandidates, core = coreUrl()): () => Promise<string[]> {
+  const { checkout, candidates } = discovery;
+  const registered = new Set(discovery.registered);
+  let checkoutFallback = true;
+  return async () => {
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(core.hostname) || core.protocol !== 'http:') return [];
+    const response = await coreJson<{ projects: CoreProject[] }>('/api/chat/projects', { timeoutMs: 1800, redirect: 'error' }, core).catch(() => null);
+    if (!Array.isArray(response?.projects)) return [];
+    const grants = new Map(response.projects.filter(p => typeof p?.goal_workspace_ref === 'string').map(p => [p.goal_workspace_ref, p.grant]));
+    // Once Core has governed the checkout, removing its grant must not restore the developer fallback.
+    for (const dir of directoryAndParents(realPath(checkout))) {
+      if (grants.has(workspaceRef(dir))) checkoutFallback = false;
+    }
+    return matchWorkbenchRoots(checkout, candidates, registered, grants, checkoutFallback);
+  };
+}
+
+function matchWorkbenchRoots(checkout: string, candidates: string[], registered: Set<string>,
+  grants: Map<string | undefined, string | undefined>, checkoutFallback: boolean): string[] {
+  const result = new Set<string>();
+  const restrictedAncestors = new Set<string>();
+  const homeAndParents = new Set(directoryAndParents(realPath(homedir())));
+  for (const path of [checkout, ...registered, ...candidates]) {
+    if (!path || !isAbsolute(path) || path.includes(',') || path.trim() !== path) continue;
+    try {
+      const real = realpathSync(path);
+      // The root, home, and ancestors of home are never an inferred project.
+      if (!statSync(real).isDirectory() || homeAndParents.has(real) || real.includes(',')) continue;
+      // A grant names its whole workspace. Match canonical ancestors locally; only return the
+      // concrete registered project, never the inferred parent or an arbitrary launch directory.
+      let writable = false;
+      let restricted = false;
+      for (const dir of directoryAndParents(real)) {
+        if (homeAndParents.has(dir)) break;
+        const ref = workspaceRef(dir);
+        if (!grants.has(ref)) continue;
+        if (grants.get(ref) !== 'workspace_write') {
+          // Returning any ancestor would put this known restricted subtree back in scope.
+          for (const parent of directoryAndParents(dir)) restrictedAncestors.add(parent);
+          restricted = true;
+          break;
+        }
+        if (dir === real || registered.has(path)) writable = true;
+      }
+      if (!restricted && (writable || (checkoutFallback && path === checkout && existsSync(join(real, '.git'))))) result.add(real);
+    } catch { /* A removed or inaccessible local candidate is not an available workspace. */ }
+  }
+  return [...result].filter(dir => !restrictedAncestors.has(dir));
 }
 
 export interface GoalDraft {
@@ -66,7 +144,7 @@ export interface GoalDraft {
   boundary: string;
   goalAgentId: string;
   workspaceRef: string;
-  /** Verified absolute directory inside LOOCHAT_WORKDIRS, passed when the Core has not pre-granted it via --scan-path. */
+  /** Verified absolute directory inside LOOPX_WORKBENCH_WORKDIRS, passed when the Core has not pre-granted it via --scan-path. */
   workspacePath?: string;
   /** In the core's words (see corePermission). */
   permission: string;
@@ -83,23 +161,71 @@ const WORDS = {
   en: { create: (title: string) => `Create Goal: ${title}`, completion: 'Completion', boundary: 'Boundary', advanceUntil: (c: string) => `Advance the goal until it is met: ${c}`, advance: (o: string) => `Advance the goal: ${o}` },
 } as const;
 
-/** The goal.create review request, shaped as the dashboard shapes it, plus open_session:false (loochat opens the thread). */
+const CORE_GOAL_TITLE_MAX = 200;
+const CORE_GOAL_SUMMARY_MAX = 200;
+const CORE_GOAL_TEXT_MAX = 1000;
+const CORE_GOAL_INITIAL_TODO_MAX = 400;
+
+const LINE_BREAK_OR_SPACE_CTRL = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
+const NON_VISIBLE_CTRL = /[\u0000-\u001F\u007F-\u009F]/g;
+const LONE_SURROGATE = /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/g;
+
+/**
+ * Normalizes arbitrary user text into single-line visible text safe for LoopX Core metadata:
+ * strips lone UTF-16 surrogates and non-visible control characters, collapses whitespace, and
+ * truncates at a Unicode code-point boundary so both UTF-16 and Python code-point lengths stay <= maxLen.
+ */
+export function boundedVisibleText(value: string, maxLen: number): string {
+  if (maxLen <= 0 || typeof value !== 'string') return '';
+  const cleaned = value
+    .replace(LONE_SURROGATE, '')
+    .replace(LINE_BREAK_OR_SPACE_CTRL, ' ')
+    .replace(NON_VISIBLE_CTRL, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length <= maxLen) return cleaned;
+  if (maxLen === 1) {
+    for (const ch of cleaned) return ch.length <= 1 ? ch : '…';
+    return '…';
+  }
+  const limit = maxLen - 1;
+  let out = '';
+  let len = 0;
+  for (const ch of cleaned) {
+    if (len + ch.length > limit) break;
+    out += ch;
+    len += ch.length;
+  }
+  return `${out.trimEnd()}…`;
+}
+
+/** The goal.create review request, shaped as the dashboard shapes it, plus open_session:false (workbench opens the thread). */
 export function goalCreateRequest(d: GoalDraft) {
-  const compact = (s: string) => s.replace(/\s+/g, ' ').trim();
   const words = WORDS[d.locale ?? 'zh'], sep = d.locale === 'en' ? ': ' : '：';
-  const objective = compact(d.objective), completion = compact(d.completion), boundary = compact(d.boundary);
+  const title = boundedVisibleText(d.title, CORE_GOAL_TITLE_MAX);
+  const objective = boundedVisibleText(d.objective, CORE_GOAL_TEXT_MAX);
+  const completion = boundedVisibleText(d.completion, CORE_GOAL_TEXT_MAX);
+  const boundary = boundedVisibleText(d.boundary, CORE_GOAL_TEXT_MAX);
+  const combinedObjective = boundedVisibleText(
+    [objective, completion ? `${words.completion}${sep}${completion}` : '', boundary ? `${words.boundary}${sep}${boundary}` : ''].filter(Boolean).join(' '),
+    CORE_GOAL_TEXT_MAX,
+  );
+  const initialTodo = boundedVisibleText(
+    completion ? words.advanceUntil(completion) : words.advance(objective),
+    CORE_GOAL_INITIAL_TODO_MAX,
+  );
   return {
     action_kind: 'goal.create',
     context: { kind: 'manager', goal_id: null },
     idempotency_key: `workbench-goal.create-${d.operationId}`,
-    summary: words.create(d.title),
+    summary: boundedVisibleText(words.create(title), CORE_GOAL_SUMMARY_MAX),
     normalized_parameters: {
       goal_id: d.goalId,
-      title: d.title,
-      objective: compact([objective, completion ? `${words.completion}${sep}${completion}` : '', boundary ? `${words.boundary}${sep}${boundary}` : ''].filter(Boolean).join('\n')),
+      title,
+      objective: combinedObjective,
       ...(completion ? { completion_criteria: completion } : {}),
       ...(boundary ? { execution_boundary: boundary } : {}),
-      initial_todos: [(completion ? words.advanceUntil(completion) : words.advance(objective)).slice(0, 1000)],
+      initial_todos: [initialTodo],
       agent_id: d.goalAgentId,
       permission: d.permission,
       workspace_ref: d.workspaceRef,

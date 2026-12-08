@@ -553,7 +553,7 @@ def test_turn_confirmed_phase_timeout_sets_budget_exhausted_and_stops_scheduler_
         cli_advance_clock_seconds=25.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     direct_receipt = _receipt(env)
     assert direct_receipt["ok"] is False
     assert direct_receipt["budget_exhausted"] is True
@@ -593,7 +593,7 @@ def test_turn_stop_unconfirmed_at_deadline_preserves_failure_and_replan_unknown(
         cli_advance_clock_seconds=29.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     direct_receipt = _receipt(env)
     assert direct_receipt["ok"] is False
     assert not direct_receipt.get("budget_exhausted")
@@ -654,7 +654,7 @@ def test_turn_unregistered_or_invalid_host_failure_exits_1_without_budget_exhaus
         cli_advance_clock_seconds=29.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -676,7 +676,7 @@ def test_turn_timeout_needs_evidence_of_current_host_attempt(
         cli_advance_clock_seconds=60.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -694,7 +694,7 @@ def test_turn_independent_earlier_timeout_does_not_set_budget_exhausted(
         cli_advance_clock_seconds=10.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 1
     receipt = _receipt(env)
     assert not receipt.get("budget_exhausted")
@@ -735,7 +735,7 @@ def test_turn_early_non_budget_failures_exit_1_without_budget_exhausted(
         cli_advance_clock_seconds=0.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 1
     receipt = _receipt(env)
     assert not receipt.get("budget_exhausted")
@@ -770,7 +770,7 @@ def test_turn_fresh_wake_exhausting_phase_budget_during_pending_turn_unlinks_and
 
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -815,7 +815,7 @@ def test_turn_existing_pending_exhausting_phase_budget_during_pending_turn_prese
 
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -849,7 +849,7 @@ def test_turn_before_popen_guard_rolls_back_new_pending_without_spawning_child(
 
     monkeypatch.setattr(worker, "child_process", slow_pre_popen)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -903,7 +903,7 @@ def test_turn_reduced_post_pending_budget_rebuilds_timeout_and_preserves_stop_un
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "native_child_process", slow_child)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -937,15 +937,107 @@ def test_turn_positive_shrink_reclamps_real_cli_timeout_before_popen(
     codex = write_python_host_fixture(
         tmp_path / "slow-codex",
         f"""#!{sys.executable}
-import json, pathlib, re, sys, time
+import json, os, pathlib, re, sys, threading, time
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+def _sandbox_readback(cwd_val):
+    for entry in args:
+        if 'sandbox_mode="read-only"' in entry:
+            return {{"type": "readOnly"}}
+        if 'sandbox_mode="workspace-write"' in entry:
+            return {{"type": "workspaceWrite", "writableRoots": [cwd_val]}}
+        if "permissions.loopx_" in entry:
+            return {{"type": "readOnly"}}
+    return {{"type": "dangerFullAccess"}}
+
+thread_id = "thr-shrink"
+prompt = ""
+turn_started = False
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method == "initialized":
+        continue
+    elif method in ("thread/start", "thread/resume"):
+        cwd_val = params.get("cwd") or os.getcwd()
+        cfg = params.get("config") or {{}}
+        effort = cfg.get("model_reasoning_effort")
+        thread_id = params.get("threadId") or "thr-shrink"
+        reply = {{
+            "thread": {{"id": thread_id, "cwd": cwd_val, "turns": []}},
+            "model": params.get("model") or "fixture-model",
+            "approvalPolicy": "never",
+            "sandbox": _sandbox_readback(cwd_val),
+        }}
+        if effort:
+            reply["reasoningEffort"] = effort
+        _send({{"id": req_id, "result": reply}})
+    elif method == "thread/settings/update":
+        effort = params.get("reasoningEffort") or params.get("effort")
+        _send({{"id": req_id, "result": {{}}}})
+        _send({{"method": "thread/settings/updated", "params": {{"threadId": thread_id, "threadSettings": {{"reasoningEffort": effort}}}}}})
+    elif method == "thread/name/set":
+        _send({{"id": req_id, "result": {{}}}})
+    elif method == "turn/start":
+        prompt = "".join(part.get("text", "") for part in (params.get("input") or []) if isinstance(part, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        turn_started = True
+        break
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+
+if not turn_started:
+    raise SystemExit(0)
+
+interrupted = threading.Event()
+def _control_reader():
+    try:
+        for raw in sys.stdin:
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                ctrl = json.loads(text)
+            except Exception:
+                continue
+            if ctrl.get("method") == "turn/interrupt":
+                if ctrl.get("id") is not None:
+                    _send({{"id": ctrl["id"], "result": {{}}}})
+                interrupted.set()
+                return
+    finally:
+        interrupted.set()
+
+threading.Thread(target=_control_reader, daemon=True).start()
+
 turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
-print(json.dumps({{"type": "thread.started", "thread_id": "thr-shrink"}}), flush=True)
-time.sleep(5.5)
+if interrupted.wait(5.5):
+    _send({{
+        "method": "turn/completed",
+        "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "interrupted", "items": [], "error": None}}}},
+    }})
+    time.sleep(0.05)
+    raise SystemExit(0)
 pathlib.Path({str(done_marker)!r}).write_text("completed")
-out_path = pathlib.Path(args[args.index("--output-last-message") + 1])
-out_path.write_text(json.dumps({{
+result = {{
     "schema_version": "loopx_turn_result_v0",
     "turn_key": turn_key,
     "result_kind": "validated_progress",
@@ -959,7 +1051,20 @@ out_path.write_text(json.dumps({{
     "summary": "Should not run past 1s reclamped timeout.",
     "work_evidence": ["artifact:shrink"],
     "validation_evidence": ["check:shrink"],
-}}), encoding="utf-8")
+}}
+_send({{
+    "method": "item/completed",
+    "params": {{
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result, ensure_ascii=False)}},
+    }},
+}})
+_send({{
+    "method": "turn/completed",
+    "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}},
+}})
+interrupted.wait(5)
 """,
     )
     cli = write_python_host_fixture(
@@ -984,7 +1089,8 @@ out_path.write_text(json.dumps({{
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        popen_commands.append(list(cmd))
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+            popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
     monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
@@ -1022,8 +1128,7 @@ out_path.write_text(json.dumps({{
     }
     monkeypatch.setenv("HOME", env["HOME"])
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
-    assert rc == 1
+    rc = worker.main([])
     assert len(popen_commands) == 1
     recorded_argv = popen_commands[0]
     timeout_arg = float(recorded_argv[recorded_argv.index("--timeout-seconds") + 1])
@@ -1031,9 +1136,15 @@ out_path.write_text(json.dumps({{
     assert not done_marker.exists()
     receipt = _receipt(env)
     assert receipt["ok"] is False
-    assert not receipt.get("budget_exhausted")
     assert receipt["turn_execution"]["result_kind"] == "host_failure"
-    assert receipt["turn_execution"]["reason"] in {"codex_cli_timeout", "codex_cli_stop_unconfirmed"}
+    reason = receipt["turn_execution"]["reason"]
+    assert reason in {"codex_cli_timeout", "codex_cli_stop_unconfirmed"}
+    if reason == "codex_cli_timeout":
+        assert receipt.get("budget_exhausted") is True
+        assert rc == 75
+    else:
+        assert not receipt.get("budget_exhausted")
+        assert rc == 1
     pending_path = runtime / "benchmark-pending-turn.json"
     assert pending_path.exists()
     assert json.loads(pending_path.read_text(encoding="utf-8")).get("resume_turn_key") == (
@@ -1056,7 +1167,8 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        popen_commands.append(list(cmd))
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+            popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
     monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
@@ -1079,7 +1191,7 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     monkeypatch.setattr(worker, "child_process", shrink_before_popen)
     monkeypatch.setattr(worker, "native_child_process", run_to_deadline)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     assert len(popen_commands) == 1
     recorded_argv = popen_commands[0]
     timeout_arg = float(recorded_argv[recorded_argv.index("--timeout-seconds") + 1])
@@ -1122,7 +1234,7 @@ def test_turn_entry_subsecond_phase_budget_exits_75_and_preserves_existing_pendi
             encoding="utf-8",
         )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -1235,7 +1347,8 @@ out_path.write_text(json.dumps({{
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        popen_commands.append(list(cmd))
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+            popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
     monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
@@ -1273,7 +1386,7 @@ out_path.write_text(json.dumps({{
     }
     monkeypatch.setenv("HOME", env["HOME"])
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 75
     assert len(popen_commands) == 0
     assert not committed_marker.exists()
@@ -1505,11 +1618,99 @@ def _write_lease_releasing_codex(root: Path, *, marker_name: str, marker_prefix:
     return write_python_host_fixture(
         root / "release-codex",
         f"""#!{sys.executable}
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys, threading
 from loopx.control_plane.work_items.task_lease import acquire_task_lease, release_task_lease
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+def _sandbox_readback(cwd_val):
+    for entry in args:
+        if 'sandbox_mode="read-only"' in entry:
+            return {{"type": "readOnly"}}
+        if 'sandbox_mode="workspace-write"' in entry:
+            return {{"type": "workspaceWrite", "writableRoots": [cwd_val]}}
+        if "permissions.loopx_" in entry:
+            return {{"type": "readOnly"}}
+    return {{"type": "dangerFullAccess"}}
+
+thread_id = "session-fixture-0001"
+prompt = ""
+turn_started = False
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method == "initialized":
+        continue
+    elif method in ("thread/start", "thread/resume"):
+        cwd_val = params.get("cwd") or os.getcwd()
+        cfg = params.get("config") or {{}}
+        effort = cfg.get("model_reasoning_effort")
+        thread_id = params.get("threadId") or "session-fixture-0001"
+        reply = {{
+            "thread": {{"id": thread_id, "cwd": cwd_val, "turns": []}},
+            "model": params.get("model") or "fixture-model",
+            "approvalPolicy": "never",
+            "sandbox": _sandbox_readback(cwd_val),
+        }}
+        if effort:
+            reply["reasoningEffort"] = effort
+        _send({{"id": req_id, "result": reply}})
+    elif method == "thread/settings/update":
+        effort = params.get("reasoningEffort") or params.get("effort")
+        _send({{"id": req_id, "result": {{}}}})
+        _send({{"method": "thread/settings/updated", "params": {{"threadId": thread_id, "threadSettings": {{"reasoningEffort": effort}}}}}})
+    elif method == "thread/name/set":
+        _send({{"id": req_id, "result": {{}}}})
+    elif method == "turn/start":
+        prompt = "".join(part.get("text", "") for part in (params.get("input") or []) if isinstance(part, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        turn_started = True
+        break
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+
+if not turn_started:
+    raise SystemExit(0)
+
+interrupted = threading.Event()
+def _control_reader():
+    try:
+        for raw in sys.stdin:
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                ctrl = json.loads(text)
+            except Exception:
+                continue
+            if ctrl.get("method") == "turn/interrupt":
+                if ctrl.get("id") is not None:
+                    _send({{"id": ctrl["id"], "result": {{}}}})
+                interrupted.set()
+                return
+    finally:
+        interrupted.set()
+
+threading.Thread(target=_control_reader, daemon=True).start()
+
 turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
 marker = pathlib.Path({marker_name!r})
 turn_number = 1
@@ -1532,9 +1733,7 @@ if turn_number == 1:
         goal_id={goal!r}, todo_id={todo_id!r}, owner={agent!r},
         idempotency_key="lease-frozen-wb-epoch2", write_scopes=["docs/**"], ttl_seconds=120,
     )
-print(json.dumps({{"type": "thread.started", "thread_id": "session-fixture-0001"}}), flush=True)
-output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
-output_path.write_text(json.dumps({{
+result = {{
     "schema_version": "loopx_turn_result_v0", "turn_key": turn_key,
     "result_kind": "validated_progress", "completed_phases": ["host_execute", "typed_result"],
     "classification": f"real_cli_e2e_step_{{turn_number}}_progress",
@@ -1544,7 +1743,20 @@ output_path.write_text(json.dumps({{
     "vision_unchanged_reason": "The fixture objective remains unchanged.",
     "summary": f"The isolated public marker reached step {{turn_number}}.",
     "work_evidence": ["artifact:turn-e2e-marker"], "validation_evidence": ["check:marker-file-readback"],
-}}), encoding="utf-8")
+}}
+_send({{
+    "method": "item/completed",
+    "params": {{
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result, ensure_ascii=False)}},
+    }},
+}})
+_send({{
+    "method": "turn/completed",
+    "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}},
+}})
+interrupted.wait(5)
 """,
     )
 

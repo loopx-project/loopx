@@ -13,10 +13,15 @@ export const projectPath = (path: string): string => path.replace(/\/+$/, '') ||
 
 /**
  * The project a `.worktrees` checkout belongs to. Forked threads carry the source directory with
- * them, but sessions started in a worktree directly (loochat's, or a leftover) do not; either way the
+ * them, but sessions started in a worktree directly (LoopX's, or a leftover) do not; either way the
  * picker offers the repository, never a checkout of it.
  */
 export const projectRoot = (path: string): string => path.replace(/\/\.worktrees(\/|$).*/, '') || '/';
+
+/** Project name shown for a thread, resolving git worktrees back to their repository directory. */
+export function threadProjectName(t: Pick<Thread, 'cwd' | 'cwdReal' | 'worktree'>): string {
+  return folderName(projectRoot(projectDir(t).cwd));
+}
 
 type ProjectThread = Pick<Thread, 'cwd' | 'cwdReal' | 'worktree' | 'scratch' | 'archivedAt' | 'updatedAt'>;
 

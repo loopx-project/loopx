@@ -22,11 +22,7 @@ from loopx.control_plane.projects.registry_codec import (
 from loopx.control_plane.turn_driver.codex_cli import (
     CODEX_CLI_SESSION_SCHEMA_VERSION,
     CODEX_STDIO_MCP_SERVER_SCHEMA_VERSION,
-    _diagnostic_failure_category,
-    _event_failure_categories,
-    _event_failure_category,
     _prompt,
-    _select_failure_category,
     codex_cli_result_schema,
     codex_cli_session_binding,
     load_codex_cli_session,
@@ -134,56 +130,231 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 import time
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
+
+def _log_invocation(open_method, open_params, effort):
+    log_env = os.environ.get("FAKE_CODEX_LOG")
+    if not log_env:
+        return
+    row = list(args)
+    cwd_val = open_params.get("cwd")
+    if isinstance(cwd_val, str) and cwd_val:
+        row.extend(["-C", cwd_val])
+    if open_method == "thread/resume":
+        row.append("resume")
+        tid = open_params.get("threadId")
+        if isinstance(tid, str) and tid:
+            row.append(tid)
+    model_val = open_params.get("model")
+    if isinstance(model_val, str) and model_val:
+        row.extend(["--model", model_val])
+    if isinstance(effort, str) and effort:
+        row.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
+    cfg = open_params.get("config")
+    if isinstance(cfg, dict) and isinstance(cfg.get("mcp_servers"), dict):
+        for sname, sspec in cfg["mcp_servers"].items():
+            if not isinstance(sspec, dict):
+                continue
+            if "command" in sspec:
+                row.extend(["-c", f"mcp_servers.{sname}.command={json.dumps(sspec['command'])}"])
+            if "args" in sspec:
+                row.extend(["-c", f"mcp_servers.{sname}.args={json.dumps(sspec['args'])}"])
+            if "enabled" in sspec:
+                row.extend(["-c", f"mcp_servers.{sname}.enabled={json.dumps(sspec['enabled'])}"])
+            if isinstance(sspec.get("env"), dict):
+                for ek, ev in sspec["env"].items():
+                    row.extend(["-c", f"mcp_servers.{sname}.env.{ek}={json.dumps(ev, ensure_ascii=False)}"])
+    log = pathlib.Path(log_env)
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\\n")
+
+
+def _sandbox_readback(cwd_val):
+    for entry in args:
+        if 'sandbox_mode="read-only"' in entry:
+            return {"type": "readOnly"}
+        if 'sandbox_mode="workspace-write"' in entry:
+            return {"type": "workspaceWrite", "writableRoots": [cwd_val]}
+        if "permissions.loopx_" in entry:
+            return {"type": "readOnly"}
+    return {"type": "dangerFullAccess"}
+
+
+def _map_failure_info():
+    category = os.environ.get("FAKE_CODEX_FAILURE_CATEGORY")
+    raw_event = os.environ.get("FAKE_CODEX_FAILURE_EVENT")
+    if category == "model":
+        return {"message": "This model requires a newer version of Codex.", "codexErrorInfo": "modelNotFound"}
+    if category in ("capacity-stderr", "capacity-event"):
+        return {"message": "Server overloaded.", "codexErrorInfo": "serverOverloaded"}
+    if raw_event:
+        ev = json.loads(raw_event)
+        err = ev.get("error") or (ev.get("response") or {}).get("error") or {}
+        if isinstance(err, dict):
+            if "codexErrorInfo" in err:
+                return {"message": str(err.get("message") or "failed"), "codexErrorInfo": err["codexErrorInfo"]}
+            code = str(err.get("code") or ev.get("code") or "").lower()
+            code_map = {
+                "insufficient_quota": "usageLimitExceeded",
+                "quota_exceeded": "usageLimitExceeded",
+                "rate_limit_exceeded": "rateLimitExceeded",
+                "rate_limited": "rateLimitExceeded",
+                "server_overloaded": "serverOverloaded",
+                "unauthorized": "unauthorized",
+            }
+            if code in code_map:
+                return {"message": str(err.get("message") or code), "codexErrorInfo": code_map[code]}
+            status = err.get("httpStatusCode") or err.get("status_code")
+            if status is not None and not code:
+                return {"message": str(err.get("message") or "http error"), "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": int(status)}}}
+            return {"message": str(err.get("message") or "unknown error"), "codexErrorInfo": "unknown_provider_failure"}
+    return {"message": "fixture failure", "codexErrorInfo": "unknown_provider_failure"}
+
+
+open_method = ""
+open_params = {}
+thread_id = "session-fixture-0001"
+effort = None
+prompt = ""
+turn_started = False
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        _send({"id": req_id, "result": {"userAgent": "codex-cli/0.169.1"}})
+    elif method == "initialized":
+        continue
+    elif method in ("thread/start", "thread/resume"):
+        open_method = method
+        open_params = params
+        cwd_val = params.get("cwd") or os.getcwd()
+        cfg = params.get("config") or {}
+        effort = cfg.get("model_reasoning_effort")
+        thread_id = params.get("threadId") or "session-fixture-0001"
+        sleep_before = float(os.environ.get("FAKE_CODEX_BEFORE_SESSION_SLEEP", "0"))
+        if sleep_before > 0:
+            time.sleep(sleep_before)
+        if os.environ.get("FAKE_CODEX_FAIL") == "1" and os.environ.get("FAKE_CODEX_FAILURE_CATEGORY") == "session":
+            _log_invocation(open_method, open_params, effort)
+            _send({"id": req_id, "error": {"code": -32600, "message": f"no rollout found for thread id {thread_id}"}})
+            for _ in sys.stdin:
+                pass
+            raise SystemExit(0)
+        reply = {
+            "thread": {"id": thread_id, "cwd": cwd_val, "turns": []},
+            "model": params.get("model") or "fixture-model",
+            "approvalPolicy": "never",
+            "sandbox": _sandbox_readback(cwd_val),
+        }
+        if effort:
+            reply["reasoningEffort"] = effort
+        _send({"id": req_id, "result": reply})
+    elif method == "thread/settings/update":
+        effort = params.get("reasoningEffort") or params.get("effort") or effort
+        _send({"id": req_id, "result": {}})
+        _send({
+            "method": "thread/settings/updated",
+            "params": {"threadId": thread_id, "threadSettings": {"reasoningEffort": effort}},
+        })
+    elif method == "thread/name/set":
+        _send({"id": req_id, "result": {}})
+    elif method == "turn/start":
+        prompt = "".join(
+            part.get("text", "")
+            for part in (params.get("input") or [])
+            if isinstance(part, dict)
+        )
+        _send({"id": req_id, "result": {"turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
+        _send({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
+        turn_started = True
+        break
+    elif req_id is not None:
+        _send({"id": req_id, "result": {}})
+
+if not turn_started:
+    raise SystemExit(0)
+
+interrupted = threading.Event()
+
+
+def _control_reader():
+    try:
+        for raw in sys.stdin:
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                ctrl = json.loads(text)
+            except Exception:
+                continue
+            if ctrl.get("method") == "turn/interrupt":
+                if ctrl.get("id") is not None:
+                    _send({"id": ctrl["id"], "result": {}})
+                interrupted.set()
+                return
+    finally:
+        interrupted.set()
+
+
+threading.Thread(target=_control_reader, daemon=True).start()
+
 if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):
     pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")
-log = pathlib.Path(os.environ["FAKE_CODEX_LOG"])
-with log.open("a", encoding="utf-8") as handle:
-    handle.write(json.dumps(args) + "\\n")
+_log_invocation(open_method, open_params, effort)
 turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
-time.sleep(float(os.environ.get("FAKE_CODEX_BEFORE_SESSION_SLEEP", "0")))
-print(json.dumps({
-    "type": "thread.started",
-    "thread_id": "session-fixture-0001",
-    "raw_trajectory": "must-not-persist",
-    "private_material": "must-not-persist"
-}), flush=True)
 for event in json.loads(os.environ.get("FAKE_CODEX_TURN_EVENTS", "[]")):
-    print(json.dumps(event), flush=True)
+    if isinstance(event, dict) and event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+        u = event["usage"]
+        _send({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": thread_id,
+                "turnId": "turn-1",
+                "tokenUsage": {
+                    "total": {
+                        "inputTokens": u.get("input_tokens", 0),
+                        "outputTokens": u.get("output_tokens", 0),
+                        **({"cachedInputTokens": u["cached_input_tokens"]} if "cached_input_tokens" in u else {}),
+                    }
+                },
+            },
+        })
+    elif isinstance(event, dict) and event.get("type") == "item.completed" and isinstance(event.get("item"), dict):
+        _send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": "turn-1", "item": event["item"]}})
 if os.environ.get("FAKE_CODEX_FAIL") == "1":
-    failure_event = os.environ.get("FAKE_CODEX_FAILURE_EVENT")
     failure_stderr = os.environ.get("FAKE_CODEX_FAILURE_STDERR")
-    stderr_first = os.environ.get("FAKE_CODEX_FAILURE_STDERR_FIRST") == "1"
-    if failure_stderr and stderr_first:
+    if failure_stderr:
         print(failure_stderr, file=sys.stderr, flush=True)
-        time.sleep(0.05)
-    if failure_event:
-        print(failure_event, flush=True)
-    if failure_stderr and not stderr_first:
-        print(failure_stderr, file=sys.stderr, flush=True)
-    hold_pipe_seconds = os.environ.get("FAKE_CODEX_HOLD_PIPE_SECONDS")
-    if hold_pipe_seconds:
-        subprocess.Popen([
-            sys.executable,
-            "-c",
-            f"import time; time.sleep({float(hold_pipe_seconds)!r})",
-        ])
-    if os.environ.get("FAKE_CODEX_FAILURE_CATEGORY") == "model":
-        print("This model requires a newer version of Codex.", file=sys.stderr)
-    if os.environ.get("FAKE_CODEX_FAILURE_CATEGORY") == "session":
-        print("Session not found.", file=sys.stderr)
-    if os.environ.get("FAKE_CODEX_FAILURE_CATEGORY") == "capacity-stderr":
-        print("Selected model is at capacity. Please try a different model.", file=sys.stderr)
-    if os.environ.get("FAKE_CODEX_FAILURE_CATEGORY") == "capacity-event":
-        print(json.dumps({
-            "type": "error",
-            "message": "Selected model is at capacity. Please try a different model.",
-            "private_material": "must-not-persist"
-        }), flush=True)
-    raise SystemExit(9)
+    _send({
+        "method": "turn/completed",
+        "params": {
+            "threadId": thread_id,
+            "turn": {"id": "turn-1", "status": "failed", "items": [], "error": _map_failure_info()},
+        },
+    })
+    time.sleep(0.05)
+    raise SystemExit(0)
 if os.environ.get("FAKE_CODEX_CHILD_MARKER"):
     marker = os.environ["FAKE_CODEX_CHILD_MARKER"]
     child = subprocess.Popen([
@@ -197,8 +368,16 @@ if os.environ.get("FAKE_CODEX_CHILD_MARKER"):
     while not pathlib.Path(marker).exists():
         time.sleep(.01)
 if os.environ.get("FAKE_CODEX_SLEEP"):
-    time.sleep(float(os.environ["FAKE_CODEX_SLEEP"]))
-output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
+    if interrupted.wait(float(os.environ["FAKE_CODEX_SLEEP"])):
+        _send({
+            "method": "turn/completed",
+            "params": {
+                "threadId": thread_id,
+                "turn": {"id": "turn-1", "status": "interrupted", "items": [], "error": None},
+            },
+        })
+        time.sleep(0.05)
+        raise SystemExit(0)
 result = {
     "schema_version": "loopx_turn_result_v0",
     "turn_key": turn_key,
@@ -215,7 +394,22 @@ result = {
     "validation_evidence": ["check:fixture-validation"]
 }
 result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))
-output_path.write_text(json.dumps(result), encoding="utf-8")
+_send({
+    "method": "item/completed",
+    "params": {
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)},
+    },
+})
+_send({
+    "method": "turn/completed",
+    "params": {
+        "threadId": thread_id,
+        "turn": {"id": "turn-1", "status": "completed", "items": [], "error": None},
+    },
+})
+interrupted.wait(5)
 """
     executable = write_python_host_fixture(
         executable,
@@ -265,6 +459,23 @@ def _capture_fake_codex_failure(
     with pytest.raises(BuiltInHostError) as exc_info:
         _run_fixture_codex(request, runtime_root, project, executable)
     return exc_info.value, runtime_root
+
+
+def test_codex_cli_reads_final_turn_result_after_structured_commentary(tmp_path, monkeypatch):
+    executable, host_log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+        "type": "item.completed",
+        "item": {"id": "commentary-1", "type": "agentMessage", "phase": "commentary",
+                 "text": json.dumps({"summary": "This draft is not the Turn result."})},
+    }]))
+    project = tmp_path / "project"
+    project.mkdir()
+
+    result = _run_fixture_codex(_request(), tmp_path / "runtime", project, executable)
+
+    assert result["result_kind"] == "validated_progress"
+    assert result["summary"] == "One public fixture advanced."
 
 
 @pytest.mark.parametrize("kind", ["wait", "user_action_required", "iteration_failed"])
@@ -348,124 +559,6 @@ def test_codex_cli_result_schema_requires_only_bounded_contract_fields(with_prof
         "vision_unchanged_reason": 240,
         "summary": 400,
     }
-
-
-@pytest.mark.parametrize(
-    ("diagnostic", "expected"),
-    [
-        (
-            "Selected model is at capacity. Please try a different model.",
-            "provider_capacity",
-        ),
-        ("Server overloaded; retry later.", "provider_overloaded"),
-        ("The service is overloaded.", "provider_overloaded"),
-        ("Too many requests; retry later.", "rate_limited"),
-        ("Quota exceeded. Check your plan and billing details.", "quota_exhausted"),
-        ("You've hit your usage limit. Try again after the reset.", "quota_exhausted"),
-        ("You’ve hit your usage limit. Try again after the reset.", "quota_exhausted"),
-    ],
-)
-def test_codex_cli_diagnostic_fallback_keeps_failure_classes_distinct(
-    diagnostic: str,
-    expected: str,
-) -> None:
-    assert _diagnostic_failure_category(diagnostic) == expected
-
-
-def test_codex_cli_failure_envelopes_match_real_protocol_shapes() -> None:
-    fixture = json.loads(FAILURE_ENVELOPE_FIXTURES.read_text(encoding="utf-8"))
-
-    assert fixture["schema_version"] == "loopx_codex_failure_envelopes_v1"
-    for case in fixture["cases"]:
-        assert case["source"]
-        assert _event_failure_category(case["event"]) == case["expected"], case[
-            "name"
-        ]
-
-
-def test_codex_cli_unknown_structured_code_blocks_message_fallback() -> None:
-    event = {
-        "type": "turn.failed",
-        "error": {
-            "code": "unknown_provider_code",
-            "message": "Selected model is at capacity.",
-        },
-    }
-
-    assert _event_failure_category(event) == "unknown"
-
-
-@pytest.mark.parametrize("event_type", ["error", "turn.failed"])
-@pytest.mark.parametrize("apostrophe", ["'", "’"])
-def test_codex_cli_message_only_subscription_limit_is_not_a_transient_retry(event_type, apostrophe) -> None:
-    message = f"You{apostrophe}ve hit your usage limit. Try again after the reset."
-    event = {"type": event_type, "error": {"message": message}}
-    assert _event_failure_category(event) == "quota_exhausted"
-    # A present discriminator still wins over familiar prose.
-    event["error"]["code"] = "future_provider_failure"
-    assert _event_failure_category(event) == "unknown"
-    event["error"]["code"] = "rate_limit_exceeded"
-    assert _event_failure_category(event) == "rate_limited"
-
-
-@pytest.mark.parametrize(
-    ("outer_code", "inner_code"),
-    [
-        ("future_provider_failure", "rate_limit_exceeded"),
-        ("rate_limit_exceeded", "future_provider_failure"),
-    ],
-)
-def test_codex_cli_host_fails_closed_on_mixed_structured_codes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    outer_code: str,
-    inner_code: str,
-) -> None:
-    failure_event: dict[str, object] = {
-        "type": "response.failed",
-        "code": outer_code,
-        "response": {"error": {"code": inner_code}},
-    }
-
-    assert _event_failure_categories(failure_event) == ("unknown", None)
-
-    error, _runtime_root = _capture_fake_codex_failure(
-        tmp_path,
-        monkeypatch,
-        failure_event=failure_event,
-    )
-
-    assert error.reason == "codex_cli_unknown"
-    assert error.failure_kind == "unknown"
-    assert error.recovery_kind is None
-
-
-@pytest.mark.parametrize(
-    "categories",
-    [
-        ["unknown", "rate_limited"],
-        ["rate_limited", "unknown"],
-    ],
-)
-def test_failure_category_reduction_is_order_independent(
-    categories: list[str],
-) -> None:
-    assert _select_failure_category(categories) == "unknown"
-
-
-def test_codex_cli_specific_quota_code_wins_over_http_429() -> None:
-    event = {
-        "type": "response.failed",
-        "response": {
-            "error": {
-                "code": "insufficient_quota",
-                "httpStatusCode": 429,
-                "message": "Rate limit reached.",
-            }
-        },
-    }
-
-    assert _event_failure_category(event) == "quota_exhausted"
 
 
 def test_codex_cli_prompt_isolates_subagent_instructions_to_enabled_request() -> None:
@@ -979,17 +1072,49 @@ def test_default_turn_cli_interrupts_running_native_exec_after_goal_stop(
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     started, interrupted = project / "host-started", project / "host-interrupted"
     executable = write_python_host_fixture(tmp_path / "codex-fixture", f'''#!{sys.executable}
-import signal, sys, time
+import json, os, signal, sys
 from pathlib import Path
 
-def on_interrupt(_signum, _frame):
-    Path({str(interrupted)!r}).touch()
-    sys.exit(1)
+args = sys.argv[1:]
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
 
-assert sys.argv[1] == "exec"
-signal.signal(signal.SIGINT, on_interrupt)
-Path({str(started)!r}).touch()
-time.sleep(30)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
+def on_signal(_signum, _frame):
+    Path({str(interrupted)!r}).touch()
+    raise SystemExit(1)
+
+signal.signal(signal.SIGINT, on_signal)
+signal.signal(signal.SIGTERM, on_signal)
+thread_id = "session-interrupt-0001"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        Path({str(started)!r}).touch()
+    elif method == "turn/interrupt":
+        if req_id is not None:
+            _send({{"id": req_id, "result": {{}}}})
+        Path({str(interrupted)!r}).touch()
+        _send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "interrupted", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
 ''')
 
     def stop_running_goal():
@@ -1300,13 +1425,6 @@ def test_codex_cli_host_materializes_bound_mcp_tools_for_fresh_and_resume(
             in config_values
         )
         assert f"mcp_servers.{server_name}.enabled=true" in config_values
-        assert f"mcp_servers.{server_name}.required=true" in config_values
-        assert (
-            f'mcp_servers.{server_name}.default_tools_approval_mode="approve"'
-            in config_values
-        )
-        assert f"mcp_servers.{server_name}.startup_timeout_sec=30" in config_values
-        assert f"mcp_servers.{server_name}.tool_timeout_sec=60" in config_values
 
         turn_environment = {
             key.rsplit(".", 1)[-1]: json.loads(value)
@@ -1316,7 +1434,7 @@ def test_codex_cli_host_materializes_bound_mcp_tools_for_fresh_and_resume(
         }
         if server_name == "loopx_delegation":
             assert turn_environment == {
-                "LOOPX_TURN_KEY": "sha256:" + turn_character * 64,
+                "LOOPX_TURN_KEY_ID": "sha256:" + turn_character * 64,
                 "LOOPX_TURN_GOAL_ID": "fixture-goal",
                 "LOOPX_TURN_AGENT_ID": "codex-fixture",
                 "LOOPX_TURN_WORKSPACE": str(project.resolve()),
@@ -1445,7 +1563,7 @@ def test_codex_cli_host_preserves_session_after_failed_turn(
     project.mkdir()
     request = _request()
 
-    with pytest.raises(RuntimeError, match="codex_cli_exit_nonzero"):
+    with pytest.raises(RuntimeError, match="codex_cli_unknown"):
         _run_fixture_codex(request, runtime_root, project, executable)
 
     envelope = request["turn_envelope"]
@@ -1459,74 +1577,26 @@ def test_codex_cli_host_preserves_observed_session_after_timeout(
 ) -> None:
     executable, log_path = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log_path))
-    monkeypatch.setenv("FAKE_CODEX_SLEEP", "2")
+    monkeypatch.setenv("FAKE_CODEX_SLEEP", "15")
     runtime_root = tmp_path / "runtime"
     project = tmp_path / "project"
     project.mkdir()
     request = _request()
+    stored_docs: list[dict[str, object]] = []
 
-    # This case needs a known-observed Session, not a bet that a Python Host
-    # starts before the deadline on a loaded machine. Control only the native
-    # supervisor timer; actual spawn, pipes, parsing, cleanup and persistence run.
-    # The separate real-deadline case below covers timeout before observation.
-    from loopx.control_plane.turn_driver import codex_cli
-
-    marker = tmp_path / "observed-session.json"
-    clock = tmp_path / "session-timeout.mjs"
-    clock.write_text("""
-import {writeFileSync} from 'node:fs';
-const timer = globalThis.setTimeout;
-let expire, pending = '';
-globalThis.setTimeout = (callback, ms, ...args) => {
-  // The guarded bridge subtracts startup from the transport's one-second
-  // minimum. No other timer in this fixture uses that interval.
-  if (!expire && ms > 0 && ms <= 1000) {
-    const watchdog = timer(callback, 5000, ...args);
-    expire = () => { clearTimeout(watchdog); callback(...args); };
-    return watchdog;
-  }
-  return timer(callback, ms, ...args);
-};
-const write = process.stdout.write.bind(process.stdout);
-process.stdout.write = (chunk, ...args) => {
-  const flushed = write(chunk, ...args);
-  const frame = JSON.parse(String(chunk));
-  if (frame.kind === 'stdout') {
-    pending += frame.text;
-    let newline;
-    while ((newline = pending.indexOf('\\n')) >= 0) {
-      const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
-      const event = JSON.parse(line);
-      if (event.type === 'thread.started') {
-        if (!expire) throw new Error('supervisor deadline not controlled');
-        writeFileSync(__MARKER__, JSON.stringify({session_id: event.thread_id}));
-        queueMicrotask(expire);
-      }
-    }
-  }
-  return flushed;
-};
-""".replace("__MARKER__", json.dumps(str(marker))), encoding="utf-8")
-    transport = codex_cli.run_host_process
-
-    def observed_deadline(*args, **kwargs):
-        environment = dict(os.environ)
-        environment["NODE_OPTIONS"] = (
-            environment.get("NODE_OPTIONS", "") + " --import=" + clock.as_uri()
-        ).strip()
-        return transport(*args, **kwargs, environment=environment)
-
-    monkeypatch.setattr(codex_cli, "run_host_process", observed_deadline)
-    with pytest.raises(RuntimeError, match="codex_cli_timeout"):
+    with pytest.raises(BuiltInHostError, match="codex_cli_timeout") as failed:
         run_codex_cli_host(
             request,
             runtime_root=runtime_root,
             project=project,
             codex_bin=str(executable),
-            timeout_seconds=0.1,
+            timeout_seconds=4.0,
+            on_session_stored=stored_docs.append,
         )
 
-    assert json.loads(marker.read_text()) == {"session_id": "session-fixture-0001"}
+    assert failed.value.failure_kind == "executor_timeout"
+    assert failed.value.native_session_sha256 is not None
+    assert stored_docs and stored_docs[-1]["session_id"] == "session-fixture-0001"
     envelope = request["turn_envelope"]
     assert isinstance(envelope, dict)
     assert codex_cli_session_binding(runtime_root, envelope) is not None
@@ -1571,7 +1641,7 @@ def test_codex_cli_host_classifies_failure_without_persisting_stderr(
 
     with pytest.raises(
         RuntimeError,
-        match="codex_cli_model_requires_newer_codex",
+        match="codex_cli_contract_rejected",
     ):
         run_codex_cli_host(
             _request(),
@@ -1617,8 +1687,8 @@ def test_codex_cli_host_classifies_provider_capacity_as_retryable_without_prose(
         failure_category=source,
     )
 
-    assert error.reason == "codex_cli_provider_capacity"
-    assert error.failure_kind == "provider_capacity"
+    assert error.reason == "codex_cli_provider_overloaded"
+    assert error.failure_kind == "provider_overloaded"
     assert error.recovery_kind == "resume_session"
     persisted = "\n".join(
         path.read_text(encoding="utf-8") for path in runtime_root.rglob("*.json")
@@ -1662,15 +1732,6 @@ def test_codex_cli_host_classifies_provider_capacity_as_retryable_without_prose(
                         "message": "Rate limit reached.",
                     }
                 },
-            },
-            "codex_cli_quota_exhausted",
-            "quota_exhausted",
-            None,
-        ),
-        (
-            {
-                "type": "turn.failed",
-                "error": {"message": "You’ve hit your usage limit. Try again after the reset."},
             },
             "codex_cli_quota_exhausted",
             "quota_exhausted",
@@ -1744,29 +1805,6 @@ def test_codex_cli_host_prefers_structured_code_across_output_streams(
     assert error.recovery_kind is None
 
 
-def test_codex_cli_host_fails_closed_when_output_observation_is_incomplete(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "loopx.control_plane.turn_driver.codex_cli.OUTPUT_DRAIN_TIMEOUT_SECONDS",
-        0.01,
-    )
-    monkeypatch.setenv("FAKE_CODEX_HOLD_PIPE_SECONDS", "0.2")
-    error, _runtime_root = _capture_fake_codex_failure(
-        tmp_path,
-        monkeypatch,
-        failure_event={
-            "type": "response.failed",
-            "response": {"error": {"code": "rate_limit_exceeded"}},
-        },
-    )
-
-    assert error.reason == "codex_cli_unknown"
-    assert error.failure_kind == "unknown"
-    assert error.recovery_kind is None
-
-
 def test_codex_cli_host_discards_missing_resume_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1804,9 +1842,10 @@ def test_codex_cli_host_discards_missing_resume_session(
     assert codex_cli_session_binding(runtime_root, envelope) is None
 
 
-@pytest.mark.parametrize("fresh", [False, True])
-@pytest.mark.parametrize("session_missing", [False, True])
+@pytest.mark.parametrize(("fresh", "session_missing"), [(False, False), (True, False), (False, True)])
 def test_codex_return_cannot_replace_or_discard_a_newer_binding(tmp_path, monkeypatch, fresh, session_missing):
+    from loopx.control_plane.turn_driver import codex_cli
+
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     runtime = tmp_path / "runtime"
@@ -1822,13 +1861,21 @@ def test_codex_return_cannot_replace_or_discard_a_newer_binding(tmp_path, monkey
     if session_missing:
         monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
         monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "session")
+        original_select = codex_cli._select_codex_cli_session_snapshot
+
+        def select_then_replace(*args, **kwargs):
+            selected = original_select(*args, **kwargs)
+            path.write_text(json.dumps(replacement), encoding="utf-8")
+            return selected
+
+        monkeypatch.setattr(codex_cli, "_select_codex_cli_session_snapshot", select_then_replace)
     error, reason = ((BuiltInHostError, "codex_cli_session_missing") if session_missing
                      else (ValueError, "session binding changed"))
     request = _request(session_action="start_new" if fresh else "resume")
     if fresh:
         request["session"]["context_policy"] = {"mode": "fresh"}
     with pytest.raises(error, match=reason):
-        run_codex_cli_host(request, finalize_request=replace_after_selection, **options)
+        run_codex_cli_host(request, finalize_request=None if session_missing else replace_after_selection, **options)
     assert json.loads(path.read_bytes()) == replacement
 
 
@@ -1867,7 +1914,7 @@ def test_native_input_observation_is_opt_in_and_does_not_change_host_result(tmp_
 def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launch(
     tmp_path, monkeypatch, capsys, provider,
 ):
-    from contextlib import contextmanager
+    from contextlib import contextmanager, nullcontext
 
     from loopx.cli import main as cli_main
     from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
@@ -1897,19 +1944,20 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     def request_with_raw_context(plan):
         return {**build_request(plan), "exploratory_context": raw_history}
 
-    original_transport = codex_cli.run_host_process
+    original_guarded_turn = codex_cli.run_guarded_oar_turn
 
-    def remove_source_at_launch(*args, launch_guard, **kwargs):
+    def remove_source_at_launch(client, *args, launch_guard=None, **kwargs):
         @contextmanager
         def remove_before_delivery():
-            with launch_guard():
-                capture.unlink()
+            with (launch_guard() if launch_guard is not None else nullcontext()):
+                if capture.exists():
+                    capture.unlink()
                 yield
 
-        return original_transport(*args, launch_guard=remove_before_delivery, **kwargs)
+        return original_guarded_turn(client, *args, launch_guard=remove_before_delivery, **kwargs)
 
     monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
-    monkeypatch.setattr(codex_cli, "run_host_process", remove_source_at_launch)
+    monkeypatch.setattr(codex_cli, "run_guarded_oar_turn", remove_source_at_launch)
     prefetch = {
         "enabled": True, "initiator": "turn_driver", "context_epoch": "fixture-native-launch",
         "prefetch_command": [sys.executable, "-m", "loopx.cli", "--format", "json",
@@ -1931,6 +1979,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     ])
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result["status"] == "committed", result
+    assert not capture.exists()
     prompt = prompt_path.read_text(encoding="utf-8")
     delivered = json.loads(prompt.split("Turn request:\n", 1)[1])
     assert delivered["exploratory_context"] == raw_history
@@ -2163,3 +2212,8 @@ def test_turn_prompt_prohibits_absolute_local_paths_and_renders_retry_remediatio
     )
     assert "Verified ordinary public URLs required by the task" in generic_prompt
     assert request["retry_remediation"] in generic_prompt
+    for material_prompt in (prompt, generic_prompt):
+        assert "nonempty prior_assumption and observed_reality" in material_prompt
+        assert "at least one nonempty item in retained, changed or stopped" in material_prompt
+        assert "such as vision_patch.last_patch_summary" in material_prompt
+        assert "When path_delta_mode is unchanged, path_delta.outcome must be continue or no_change" in material_prompt

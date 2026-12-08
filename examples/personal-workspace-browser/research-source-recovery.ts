@@ -9,6 +9,7 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import type {Browser} from "playwright";
 import {launchBrowser, loadPlaywright} from "../dashboard-browser-smoke-support.mjs";
+import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 import {resolveTestPython} from "../../scripts/test-python.mjs";
 import {analysisReadback} from "./research-history.mjs";
 
@@ -20,8 +21,8 @@ export const researchSourceRecoveryScenario = {
   async run({browser}: {browser: Pick<Browser, "newPage">}) {
     const temporary = await mkdtemp(resolve(tmpdir(), "loopx-research-recovery-"));
     const fault = resolve(temporary, "unavailable");
-    const fixturePaths = ["on", "off"].map(arm => resolve(root,
-      `apps/presentation/dashboard/src/data/fixtures/edgebench-grid-context-${arm}-20261103-history.json`));
+    const fixturePaths = ["on", "off"].map(arm => legacyDashboardPath(root,
+      `src/data/fixtures/edgebench-grid-context-${arm}-20261103-history.json`));
     const originals = await Promise.all(fixturePaths.map(path => readFile(path, "utf8")));
     const captures: CapturedHistory[] = originals.map(value => JSON.parse(value));
     assert.equal(captures[0].goal_id, captures[1].goal_id, "Physical sources can share one logical Goal id");

@@ -137,7 +137,7 @@ function callUnixSocket(
 }
 
 async function createInboxHarness() {
-  const dir = mkdtempSync(join(tmpdir(), 'steward-inbox-'));
+  const dir = mkdtempSync(join(tmpdir(), 'in-'));
   const workdir = join(dir, 'repo-one');
   mkdirSync(workdir, { recursive: true });
   const adapter = new InteractiveAdapter();
@@ -274,6 +274,62 @@ test('steward surface separates needsYou inline cards (plan/approval/input) from
   } finally {
     await h.cleanup();
   }
+});
+
+test('legacy companion fields coalesce for inbox display without rewriting persisted evidence', async () => {
+  const h = await createInboxHarness();
+  try {
+    const thread = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Export' });
+    const questions = [
+      { id: 'fmt', question: 'Export format?', required: true, freeText: false, options: [{ value: 'csv', label: 'CSV' }] },
+      { id: 'fmt_custom', question: '自由回答', required: false, freeText: true, options: [] },
+      { id: 'notes', question: 'Independent notes', required: false, freeText: true, options: [] },
+    ];
+    const answerPromise = h.manager.inputs.request(thread.id, 'legacy-turn', { title: 'Export', questions });
+    const surface = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(r => r.json() as Promise<any>);
+    const card = surface.inlineCards.find((c: any) => c.kind === 'thread_input');
+    assert.deepEqual(card.questions.map((q: any) => q.id), ['fmt', 'fmt_custom', 'notes']);
+    assert.equal(card.questions[0].customFieldId, undefined);
+    assert.equal(card.questions[0].freeText, false);
+    assert.equal(questions.length, 3, 'source list must remain unchanged');
+    const result = await fetch(`http://127.0.0.1:${h.port}/api/inputs/${card.inputId}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers: { fmt: ['csv'], fmt_custom: ['自定义导出'], notes: ['独立文字'] } }),
+    });
+    assert.equal(result.status, 204);
+    assert.deepEqual(JSON.parse(JSON.stringify(await answerPromise)), {
+      answers: { fmt: ['csv'], fmt_custom: ['自定义导出'], notes: ['独立文字'] },
+    });
+    const resolved = h.store.listEvents(thread.id).find(e => e.type === 'input.resolved')!;
+    assert.equal(resolved.data.userOrigin, 'person');
+    assert.equal(resolved.data.userInput, 'Export format?\nCSV\n\n自由回答\n自定义导出\n\nIndependent notes\n独立文字');
+    assert.equal((await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(r => r.json()) as any).inlineCards.length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test('typed companion-only HTTP answer preserves custom text in person readback and retires the card', async () => {
+  const h = await createInboxHarness();
+  try {
+    const thread = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Export' });
+    const answerPromise = h.manager.inputs.request(thread.id, 'typed-turn', { title: 'Export', questions: [
+      { id: 'fmt', customFieldId: 'fmt_custom', question: 'Export format?', required: true, freeText: true,
+        options: [{ value: 'csv', label: 'CSV' }] },
+    ] });
+    const surface = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(r => r.json() as Promise<any>);
+    const card = surface.inlineCards.find((c: any) => c.kind === 'thread_input');
+    assert.equal(card.questions.length, 1);
+    assert.equal(card.questions[0].customFieldId, 'fmt_custom');
+    const result = await fetch(`http://127.0.0.1:${h.port}/api/inputs/${card.inputId}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers: { fmt_custom: ['自定义导出'] } }),
+    });
+    assert.equal(result.status, 204);
+    assert.deepEqual(JSON.parse(JSON.stringify(await answerPromise)), { answers: { fmt: [], fmt_custom: ['自定义导出'] } });
+    const resolved = h.store.listEvents(thread.id).find(e => e.type === 'input.resolved')!;
+    assert.equal(resolved.data.userOrigin, 'person');
+    assert.equal(resolved.data.userInput, 'Export format?\n自定义导出');
+    assert.equal((await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(r => r.json()) as any).inlineCards.length, 0);
+  } finally { await h.cleanup(); }
 });
 
 test('historical acknowledged follow-ups and concerns never crowd out active due reminders or unacknowledged receipts', async () => {
@@ -529,6 +585,25 @@ test('surface() aggregates actionable Core TypedActions into needsYou and fails 
               context: { kind: 'goal', goal_id: 'goal-alpha' },
               normalized_parameters: {},
             },
+            {
+              proposal_id: 'proposal-expired-context',
+              action_kind: 'todo.create',
+              summary: 'Ancient expired proposal',
+              status: 'preview_ready',
+              context: { kind: 'manager', goal_id: 'goal-alpha', expires_at: '2020-01-01T00:00:00Z' },
+              normalized_parameters: { goal_id: 'goal-alpha', text: 'Expired' },
+              created_at: '2020-01-01T00:00:00Z',
+            },
+            {
+              proposal_id: 'proposal-monitor-superseded',
+              action_kind: 'monitor.update',
+              summary: 'Superseded monitor edit',
+              status: 'stale',
+              stale: { reason: 'target_todo_updated', todo_id: 'todo_123' },
+              context: { kind: 'manager', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha', todo_id: 'todo_123', operation: 'edit' },
+              created_at: '2026-11-30T18:28:39Z',
+            },
           ],
         }),
       );
@@ -576,6 +651,17 @@ test('surface() aggregates actionable Core TypedActions into needsYou and fails 
     assert.equal(mergeCard.actionKind, 'pr.merge');
     assert.equal(mergeCard.riskLevel, 'high');
     assert.equal(mergeCard.goalId, 'goal-alpha');
+    assert.equal(mergeCard.contextKind, 'goal');
+    assert.equal(
+      coreCards.some((c: { proposalId: string }) => c.proposalId === 'proposal-expired-context'),
+      false,
+      'expired proposals (context.expires_at <= now) must be auto-filtered',
+    );
+    assert.equal(
+      coreCards.some((c: { proposalId: string }) => c.proposalId === 'proposal-monitor-superseded'),
+      false,
+      'monitor.update proposals invalidated by target_todo_updated must be auto-filtered',
+    );
     assert.equal(mergeCard.parameters.pr_number, 9401);
     assert.equal(mergeCard.parameters.api_key, undefined, 'sensitive parameter keys must be stripped');
     assert.equal(mergeCard.parameters.auth_token, undefined, 'sensitive parameter keys must be stripped');

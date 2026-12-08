@@ -355,6 +355,22 @@ test("custom steward signal monitors admit model-free probes while excluding loc
   assert.equal(unavailable.observation_incomplete, true);
   assert.equal(unavailable.material_change, false);
   assert.equal(unavailable.result_hash, first.result_hash);
+  for (const items of [undefined, null, {}]) {
+    const invalid = observeStewardSignalMonitor({
+      repository_snapshot: {status: "ok", repository: "acme/widgets", items},
+      previous_hash: first.result_hash,
+    });
+    assert.equal(invalid.observation_incomplete, true);
+    assert.equal(invalid.material_change, false);
+    assert.equal(invalid.result_hash, first.result_hash);
+  }
+
+  const empty = observeStewardSignalMonitor({
+    repository_snapshot: {status: "ok", repository: "acme/widgets", items: []},
+    previous_hash: first.result_hash,
+  });
+  assert.equal(empty.observation_incomplete, false);
+  assert.equal(empty.material_change, true);
 });
 
 test("observeStewardNativeExecutor admits qualified codex-to-antigravity fallback while rejecting unallocated antigravity", () => {
@@ -1713,5 +1729,287 @@ test("observeStewardSignalMonitor honors non-author exact-head formal APPROVED p
     declared_gpt_openai: [9916],
     formal_github_approved_no_declaration: [9865],
     legacy_bilingual_no_declaration: [9771],
+  });
+});
+
+test("observeStewardSignalMonitor classifies independent_review approvals, blocks disqualified approvers, and preserves result_hash", () => {
+  const fullApproveScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    pr_filter: {
+      exclude_drafts: true,
+      exclude_conflicting: false,
+      effective_verdicts: ["APPROVE"],
+    },
+  };
+
+  // External contributor/maintainer formal APPROVED (no declaration / bilingual template required).
+  const externalContributorFormal = {
+    number: 10247,
+    title: "External contributor formal APPROVED",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "loopx-agent" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "external-contrib",
+          author_association: "CONTRIBUTOR",
+          author_is_bot: false,
+          author_is_pr_author: false,
+          independent_review: true,
+          state: "APPROVED",
+          verdict: null,
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: false,
+          reviewer_declaration: null,
+        },
+      ],
+    },
+  };
+
+  // Non-author collaborator COMMENTED with valid structured bilingual APPROVE.
+  const collaboratorCommentedApprove = {
+    number: 10259,
+    title: "Collaborator COMMENTED structured APPROVE",
+    isDraft: false,
+    mergeable: "CONFLICTING",
+    author: { login: "loopx-agent" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "maintainer-collab",
+          author_association: "COLLABORATOR",
+          author_is_bot: false,
+          author_is_pr_author: false,
+          independent_review: true,
+          state: "COMMENTED",
+          verdict: "APPROVE",
+          formal_github_verdict: null,
+          valid_verdict_review: true,
+          reviewer_declaration: null,
+        },
+      ],
+    },
+  };
+
+  // Non-author member formal APPROVED + GPT declaration emits both sources.
+  const memberDeclaredGpt = {
+    number: 10280,
+    title: "Member formal APPROVED with GPT declaration",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "loopx-agent" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "member-reviewer",
+          author_association: "MEMBER",
+          author_is_bot: false,
+          author_is_pr_author: false,
+          independent_review: true,
+          state: "APPROVED",
+          verdict: "APPROVE",
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: true,
+          reviewer_declaration: "Reviewer: model_agent · GPT-5.4 · OpenAI",
+        },
+      ],
+    },
+  };
+
+  // Negative: unassociated NONE or bot formal approval cannot enter independent_review bucket.
+  const botApprover = {
+    number: 10299,
+    title: "Bot approval must not qualify as independent_review",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "loopx-agent" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "dependabot[bot]",
+          author_association: "NONE",
+          author_is_bot: true,
+          author_is_pr_author: false,
+          independent_review: false,
+          state: "APPROVED",
+          verdict: "APPROVE",
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: true,
+          reviewer_declaration: null,
+        },
+      ],
+    },
+  };
+
+  const observed = observeStewardSignalMonitor({
+    signal_scope: fullApproveScope,
+    repository_snapshot: {
+      status: "ok",
+      repository: "acme/widgets",
+      items: [externalContributorFormal, collaboratorCommentedApprove, memberDeclaredGpt, botApprover],
+    },
+    observed_at: "2026-12-07T11:30:00Z",
+  });
+  assert.equal(observed.observation_incomplete, false);
+  assert.deepEqual(observed.approval_source_buckets, {
+    declared_gpt_openai: [10280],
+    independent_review: [10247, 10259, 10280],
+    other_approved: [10299],
+  });
+
+  // Result-hash compatibility: adding additive independent_review metadata fields on an
+  // already-tracked formal APPROVED item does not churn result_hash.
+  const legacyBaselineItem = {
+    number: 9865,
+    title: "Existing tracked PR",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "dave" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "maintainer",
+          author_is_pr_author: false,
+          state: "APPROVED",
+          verdict: null,
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: false,
+          reviewer_declaration: null,
+        },
+      ],
+    },
+  };
+  const enrichedItem = {
+    ...legacyBaselineItem,
+    review_summary: {
+      ...legacyBaselineItem.review_summary,
+      approval_sources: ["independent_review"],
+      exact_head_reviews: [
+        {
+          ...legacyBaselineItem.review_summary.exact_head_reviews[0],
+          author_association: "MEMBER",
+          author_is_bot: false,
+          independent_review: true,
+        },
+      ],
+    },
+  };
+  const beforeHash = observeStewardSignalMonitor({
+    signal_scope: fullApproveScope,
+    repository_snapshot: { status: "ok", repository: "acme/widgets", items: [legacyBaselineItem] },
+    observed_at: "2026-12-07T11:30:00Z",
+  }).result_hash;
+  const afterHash = observeStewardSignalMonitor({
+    signal_scope: fullApproveScope,
+    repository_snapshot: { status: "ok", repository: "acme/widgets", items: [enrichedItem] },
+    observed_at: "2026-12-07T11:30:00Z",
+  }).result_hash;
+  assert.equal(afterHash, beforeHash);
+
+  // Canonical review lifetime: a same-actor non-author COMMENTED approval must NEVER displace
+  // that reviewer's still-active formal CHANGES_REQUESTED on the exact same head, even if the
+  // summary payload optimistically reported effective_verdict="APPROVE".
+  const sameActorCommentAfterFormalRc = {
+    number: 10294,
+    title: "Later COMMENTED APPROVE cannot displace active formal CHANGES_REQUESTED",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "loopx-agent" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "ext-reviewer",
+          author_association: "CONTRIBUTOR",
+          author_is_bot: false,
+          author_is_pr_author: false,
+          independent_review: false,
+          state: "CHANGES_REQUESTED",
+          verdict: "REQUEST_CHANGES",
+          formal_github_verdict: "REQUEST_CHANGES",
+          valid_verdict_review: true,
+          reviewer_declaration: null,
+        },
+        {
+          author_login: "ext-reviewer",
+          author_association: "CONTRIBUTOR",
+          author_is_bot: false,
+          author_is_pr_author: false,
+          independent_review: true,
+          state: "COMMENTED",
+          verdict: "APPROVE",
+          formal_github_verdict: null,
+          valid_verdict_review: true,
+          reviewer_declaration: null,
+        },
+      ],
+    },
+  };
+  const formalApprovedAfterFormalRc = {
+    number: 10295,
+    title: "Later formal APPROVED retires same-actor formal CHANGES_REQUESTED",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "loopx-agent" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "ext-reviewer",
+          author_association: "CONTRIBUTOR",
+          author_is_bot: false,
+          author_is_pr_author: false,
+          independent_review: false,
+          state: "CHANGES_REQUESTED",
+          verdict: "REQUEST_CHANGES",
+          formal_github_verdict: "REQUEST_CHANGES",
+          valid_verdict_review: true,
+          reviewer_declaration: null,
+        },
+        {
+          author_login: "ext-reviewer",
+          author_association: "CONTRIBUTOR",
+          author_is_bot: false,
+          author_is_pr_author: false,
+          independent_review: true,
+          state: "APPROVED",
+          verdict: null,
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: false,
+          reviewer_declaration: null,
+        },
+      ],
+    },
+  };
+  const lifetimeObs = observeStewardSignalMonitor({
+    signal_scope: fullApproveScope,
+    repository_snapshot: {
+      status: "ok",
+      repository: "acme/widgets",
+      items: [sameActorCommentAfterFormalRc, formalApprovedAfterFormalRc],
+    },
+    observed_at: "2026-12-07T11:30:00Z",
+  });
+  assert.deepEqual(
+    lifetimeObs.scoped_repository_items.map((item) => item.number),
+    [10295],
+  );
+  assert.deepEqual(lifetimeObs.approval_source_buckets, {
+    independent_review: [10295],
   });
 });

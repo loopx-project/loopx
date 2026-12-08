@@ -510,14 +510,33 @@ def test_live_doubao_script_defaults_max_workers_to_six_and_allows_serial(
     assert observed_workers == [6, 1]
 
 
-def test_qualify_release_commit_parallelism_and_preflight_selection(tmp_path: Path) -> None:
+def test_qualify_release_commit_parallelism_and_preflight_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     runner = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))
     parallelism = runner["default_pytest_parallelism"]
-    assert parallelism(4) == 3
-    assert parallelism(12) == 8
+    assert parallelism(1, platform_name="linux") == 1
+    assert parallelism(4, platform_name="linux") == 3
+    assert parallelism(12, platform_name="linux") == 8
+    assert parallelism(18, platform_name="linux") == 12
+    assert parallelism(32, platform_name="linux") == 12
+
+    assert parallelism(1, platform_name="darwin") == 1
+    assert parallelism(4, platform_name="darwin") == 2
+    assert parallelism(12, platform_name="darwin") == 6
+    assert parallelism(16, platform_name="darwin") == 8
+    assert parallelism(18, platform_name="darwin") == 8
+    assert parallelism(32, platform_name="darwin") == 8
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert parallelism(18) == 8
+    monkeypatch.setattr(sys, "platform", "linux")
     assert parallelism(18) == 12
-    assert parallelism(32) == 12
-    assert parallelism(1) == 1
+
+    parser = runner["_parser"]()
+    assert parser.parse_args(["--output-dir", str(tmp_path / "out"), "--shards", "5"]).shards == 5
+    assert parser.parse_args(["--output-dir", str(tmp_path / "out")]).ensure_chat_bundle is False
 
     repo = tmp_path / "repo"
     for rel in (
@@ -959,3 +978,223 @@ def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache
     cov_env = isolated_env(cov_root, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[])
     assert "NODE_COMPILE_CACHE" not in cov_env
     assert not (cov_root / "node-compile-cache").exists()
+
+
+def test_qualify_release_commit_ensure_chat_bundle_flag(tmp_path: Path) -> None:
+    repo = tmp_path / "bundle-repo"
+    (repo / "loopx").mkdir(parents=True)
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n/loopx/web/chat/\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        f'[project]\nname = "loopx"\nversion = "{__version__}"\n',
+        encoding="utf-8",
+    )
+    (repo / "loopx" / "__init__.py").write_text(
+        f'__version__ = "{__version__}"\n',
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_ok.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    log_path = tmp_path / "chat-bundle-calls.log"
+    (repo / "scripts" / "chat_bundle.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"log_path = Path({str(log_path)!r})\n"
+        "with log_path.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "bundle_dir = Path('loopx/web/chat')\n"
+        "marker = bundle_dir / 'manifest.json'\n"
+        "if sys.argv[1:] == ['verify', '--source']:\n"
+        "    raise SystemExit(0 if marker.is_file() else 1)\n"
+        "if sys.argv[1:] == ['build', '--install']:\n"
+        "    bundle_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    marker.write_text('{}', encoding='utf-8')\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    for args in (
+        ("init",),
+        ("config", "user.email", "loopx@example.invalid"),
+        ("config", "user.name", "LoopX Test"),
+        ("add", "."),
+        ("commit", "-m", "init"),
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+    # Default off: chat_bundle.py is never invoked even when the bundle is missing.
+    out_default = tmp_path / "out-default"
+    res_default = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
+            "--repo-root",
+            str(repo),
+            "--output-dir",
+            str(out_default),
+            "--shards",
+            "1",
+            "--no-pytest-split",
+        ],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_default.returncode == 0, res_default.stdout + res_default.stderr
+    assert not log_path.exists()
+
+    # Opt-in --ensure-chat-bundle builds and re-verifies into gitignored loopx/web/chat/.
+    out_build = tmp_path / "out-build"
+    res_build = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
+            "--repo-root",
+            str(repo),
+            "--output-dir",
+            str(out_build),
+            "--shards",
+            "1",
+            "--no-pytest-split",
+            "--ensure-chat-bundle",
+        ],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_build.returncode == 0, res_build.stdout + res_build.stderr
+    assert log_path.read_text(encoding="utf-8").splitlines() == [
+        "verify --source",
+        "build --install",
+        "verify --source",
+    ]
+    assert _git(repo, "status", "--porcelain") == ""
+
+    # Second run sees verified bundle immediately and skips build --install.
+    log_path.unlink()
+    out_cached = tmp_path / "out-cached"
+    res_cached = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
+            "--repo-root",
+            str(repo),
+            "--output-dir",
+            str(out_cached),
+            "--shards",
+            "1",
+            "--no-pytest-split",
+            "--ensure-chat-bundle",
+        ],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_cached.returncode == 0, res_cached.stdout + res_cached.stderr
+    assert log_path.read_text(encoding="utf-8").splitlines() == ["verify --source"]
+
+
+def test_qualify_release_commit_prefers_short_posix_tmp_base_over_long_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))
+    shard_temp_base = runner["_shard_temp_base_dir"]
+    globals_ = shard_temp_base.__globals__
+
+    short_dir = tmp_path / "short-tmp"
+    short_dir.mkdir()
+    long_macos_tmpdir = "/var/folders/aa/synthetic_macos_temp_root_example/T"
+
+    # Default macOS /var/folders TMPDIR (>32 chars) shortens to short_base when writable.
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={"TMPDIR": long_macos_tmpdir},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        == str(short_dir)
+    )
+
+    # Unset TMPDIR with long gettempdir() also shortens to short_base.
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        == str(short_dir)
+    )
+
+    # Explicit short TMPDIR is preserved (returns None so tempfile.mkdtemp uses it).
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={"TMPDIR": "/tmp"},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        is None
+    )
+
+    # Short default temp dir needs no override.
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={},
+            default_tempdir="/tmp",
+            short_base=short_dir,
+        )
+        is None
+    )
+
+    # Missing short_base falls back to default (returns None).
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={},
+            default_tempdir=long_macos_tmpdir,
+            short_base=tmp_path / "missing-tmp",
+        )
+        is None
+    )
+
+    # Unwritable short_base falls back to default (returns None).
+    monkeypatch.setattr(globals_["os"], "access", lambda _path, _mode: False)
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        is None
+    )
+    monkeypatch.undo()
+
+    # Non-POSIX returns None.
+    assert (
+        shard_temp_base(
+            os_name="nt",
+            env={},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        is None
+    )
+
+    # On real POSIX hosts with writable /tmp, the default short_base resolves to "/tmp".
+    if os.name == "posix" and Path("/tmp").is_dir() and os.access("/tmp", os.W_OK | os.X_OK):
+        assert (
+            shard_temp_base(
+                os_name="posix",
+                env={"TMPDIR": long_macos_tmpdir},
+                default_tempdir=long_macos_tmpdir,
+            )
+            == "/tmp"
+        )

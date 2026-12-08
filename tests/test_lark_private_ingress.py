@@ -772,7 +772,12 @@ def test_shared_app_routes_messages_to_each_legacy_group(
         def reply_for_topic(args):
             if "+messages-reply" in args:
                 message_id = args[args.index("--message-id") + 1]
-                return read_group(source_chat[message_id])(args)
+                chat_id = source_chat[message_id]
+                result = read_group(chat_id)(args)
+                if "--dry-run" not in args:
+                    posted_id = json.loads(result["stdout"])["data"]["message_id"]
+                    replies["messages"][posted_id]["chat_id"] = chat_id
+                return result
             if args[3:6] == ["im", "chats", "get"]:
                 return read_group(second_message["chat_id"] if release.is_set() else first_message["chat_id"])(args)
             return reply(args)
@@ -1493,6 +1498,58 @@ def test_private_ingress_observes_and_recovers_dropped_p2p_thread_reply(source_m
     assert history["thread_id"] == "omt_p2p_1"
     assert history["root_id"] == "om_known"
     assert history["parent_id"] == "om_known"
+
+
+def test_private_ingress_long_thread_keeps_newest_gaps(source_monitor):
+    f = source_monitor
+    thread_id = "omt_long"
+    f.pages[0]["data"]["messages"] = [
+        owner_source("om_known", thread_id=thread_id, create_time="1050000"),
+    ]
+    rows = [
+        {
+            "message_id": f"om_old_{index}",
+            "chat_id": "oc_owner",
+            "thread_id": thread_id,
+            "create_time": str((800 + index) * 1000),
+            "sender": {"id": "ou_bot", "sender_type": "app"},
+        }
+        for index in range(205)
+    ]
+    base_runner = f.transport.runner
+    thread_pages = []
+
+    def runner(args, cwd=None, timeout=None):
+        if "/open-apis/im/v1/messages" not in args:
+            return base_runner(args, cwd, timeout)
+        params = json.loads(args[args.index("--params") + 1])
+        assert params["container_id"] == thread_id
+        assert params["sort_type"] == "ByCreateTimeDesc"
+        offset = int(params.get("page_token", "0"))
+        stop = offset + params["page_size"]
+        ordered = sorted(rows, key=lambda row: int(row["create_time"]), reverse=True)
+        thread_pages.append(offset)
+        return {"returncode": 0, "stdout": json.dumps({
+            "code": 0, "data": {
+                "items": ordered[offset:stop],
+                "has_more": stop < len(rows),
+                "page_token": str(stop),
+            },
+        })}
+
+    f.transport.runner = runner
+    first = f.monitor.observe()
+    assert first == []
+    assert thread_pages == [0, 50, 100, 150]
+    assert f.monitor.health(f.binding["binding_id"])["status"] == "unavailable"
+
+    rows.append(owner_source("om_new", thread_id=thread_id, create_time="1100000"))
+    f.clock[0] += 60
+    thread_pages.clear()
+    assert f.monitor.observe() == ["owner-app"]
+    assert thread_pages == [0]  # This page crosses the start of the next live window.
+    assert f.monitor.health(f.binding["binding_id"])["without_reply_count"] == 1
+    assert f.monitor.observe() == []  # The overlapping window still contains om_new.
 
 
 def test_private_ingress_thread_read_failure_marks_unavailable_and_preserves_top_level_gaps(source_monitor):

@@ -12,6 +12,8 @@ import sys
 
 import pytest
 
+from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
 REPO = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("claude_release", REPO / "scripts/qualify-claude-goal-release.py")
 runner = importlib.util.module_from_spec(spec)
@@ -173,6 +175,11 @@ def test_real_claude_stdio_mcp_binding_and_identity_gate(tmp_path):
                 assert argv[argv.index("--turn-instance-id") + 1] == "<unique-work-iteration-id-reuse-on-retry>"
                 assert contract["mcp_channel"]["delivery_executor"] == "complete_task"
                 assert contract["mcp_channel"]["delivery_todo_id"] is None
+                auto = await session.call_tool("should_run", {"context_delivery": "auto"})
+                auto_guard = json.loads(auto.content[0].text)
+                assert "result_details" not in auto_guard
+                assert auto_guard["selected_todo"] == payload["selected_todo"]
+                assert auto_guard["interaction_contract"]["cli_channel"] == channel
                 assert contract["mcp_channel"]["vision_authoring"]["fields"]["vision_patch"]["acceptance_summary"] == 420
                 rejected = await session.call_tool("claim_task", {"todo_id": "todo_reducer", "agent_id": "other-agent"})
                 assert json.loads(rejected.content[0].text)["ok"] is False
@@ -191,8 +198,8 @@ def _run_projected_action(
     for source, target in (replacements or {}).items():
         rendered = rendered.replace(source, target)
     argv = shlex.split(rendered)
-    assert argv[0] == "loopx"
-    argv[0] = str(launcher)
+    if argv[0] == "loopx":
+        argv[0] = str(launcher)
     if "--format" not in argv:
         command_index = next(
             index
@@ -210,11 +217,49 @@ def _run_projected_action(
     payload = json.loads(result.stdout)
     assert result.returncode == 0, payload.get("error") or payload
     assert payload["ok"] is True
-    return payload
+    return read_cli_policy_payload(result.stdout, returncode=result.returncode)
 
 
-def test_replan_fixture_reentry_executes_bound_vision_settlement_once(tmp_path):
+def test_replan_fixture_reentry_executes_bound_vision_settlement_once(tmp_path, monkeypatch):
+    from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
+
     project, runtime, launcher = runner.setup_replan(tmp_path)
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    control = GoalModeMCPControlPlane(
+        GoalModeMCPConfig("fixture", "claude_code", "claude_code"),
+        lambda: {"goal_id": runner.shared.GOAL, "agent_id": runner.shared.AGENT},
+    )
+    control.command_prefix = lambda: [str(launcher)]
+    raw = control.should_run()
+    original = json.loads(raw)
+    compact = control.should_run(context_delivery="auto")
+    opening = json.loads(compact)
+    assert len(compact.encode("utf-8")) <= 12_000 < len(raw.encode("utf-8"))
+    assert opening["normal_delivery_allowed"] is False
+    cli = opening["interaction_contract"]["cli_channel"]
+    assert cli["turn_binding_required"] is True and cli["spend_allowed_now"] is False
+    assert cli["next_cli_actions"] == original["interaction_contract"]["cli_channel"]["next_cli_actions"]
+    assert opening["replan_action_packet"]["obligation_id"] == original["replan_action_packet"]["obligation_id"]
+    assert "settlement_plan" not in cli
+    assert "goal_boundary" not in opening
+    command = opening["result_details"]["command"]
+    pieces, offset = [], 0
+    while command:
+        page = json.loads(subprocess.run(shlex.split(command), cwd=project, check=True,
+            capture_output=True, text=True, timeout=20).stdout)
+        assert page["ok"] and page["offset"] == offset
+        pieces.append(page["content"])
+        offset += len(page["content"].encode("utf-8"))
+        command = page.get("next_command")
+    restored = json.loads("".join(pieces))
+    assert restored["interaction_contract"] == original["interaction_contract"]
+    assert restored["replan_action_packet"] == original["replan_action_packet"]
+    assert restored["goal_boundary"] == original["goal_boundary"]
+    with monkeypatch.context() as opt_out:
+        opt_out.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+        assert "result_details" not in json.loads(control.should_run(context_delivery="auto"))
+
     todos = runner.shared.cli(launcher, "todo", "list", "--goal-id", runner.shared.GOAL, "--role", "agent")["todos"]
     assert len(todos) == 1
     assert todos[0]["status"] == "done"
@@ -230,38 +275,31 @@ def test_replan_fixture_reentry_executes_bound_vision_settlement_once(tmp_path):
     assert "spend-slot" not in actions[0]
 
     turn_instance_id = "claude-replan-turn-1"
-    bound = runner.shared.cli(
-        launcher,
-        "quota",
-        "should-run",
-        "--goal-id",
-        runner.shared.GOAL,
-        "--agent-id",
-        runner.shared.AGENT,
-        "--runtime-profile",
-        "claude_code",
-        "--turn-instance-id",
-        turn_instance_id,
+    bound = _run_projected_action(
+        cli["next_cli_actions"][0], launcher=launcher, project=project,
+        replacements={"<unique-work-iteration-id-reuse-on-retry>": turn_instance_id},
     )
     obligation_id = quota["replan_action_packet"]["obligation_id"]
     assert bound["replan_action_packet"]["obligation_id"] == obligation_id
-    channel = bound["interaction_contract"]["cli_channel"]
+    bound_packet = bound["replan_action_packet"]
+    writer = _run_projected_action(bound_packet["writeback"], launcher=launcher, project=project)
+    assert writer["obligation_id"] == obligation_id
+    channel = writer["writeback"]
     identity = channel["settlement_plan"]["identity"]
     assert identity["turn_instance_id"] == turn_instance_id
     assert identity["replan_obligation_id"] == obligation_id
     assert identity["binding_kind"] == "autonomous_replan"
-    bound_actions = channel["next_cli_actions"]
-    assert len(bound_actions) == 2
-    refresh_action = next(action for action in bound_actions if "refresh-state" in action)
-    spend_action = next(action for action in bound_actions if "spend-slot" in action)
-    for action in bound_actions:
+    refresh_action, = channel["next_cli_actions"]
+    spend_action = next(step["command_template"] for step in channel["settlement_plan"]["ordered_steps"]
+                        if step["kind"] == "quota_spend")
+    for action in (refresh_action, spend_action):
         assert f"--replan-obligation-id {obligation_id}" in action
         assert f"--turn-instance-id {turn_instance_id}" in action
     assert "--agent-vision-json" in refresh_action
     assert "--progress-result-class" not in refresh_action
     assert "--source visible-goal" in spend_action
 
-    stride = deepcopy(bound["replan_action_packet"]["stride_control"]["minimal_example"])
+    stride = deepcopy(writer["stride_control"]["minimal_example"])
     stride["axes"] = {
         "work_slice": {"plan": "Verify the listed files against the integrity acceptance.",
                        "reason": "The original inventory established filenames."},

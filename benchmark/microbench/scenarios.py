@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+import copy
 from dataclasses import dataclass
 import hashlib
 import importlib
@@ -13,7 +14,9 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import contextvars
 import threading
+import uuid
 from typing import Any
 
 from benchmark.runtime.session_observation import collect_context_policy_telemetry
@@ -23,6 +26,7 @@ from loopx.control_plane.goals.acceptance import (
 )
 from loopx.control_plane.quota.turn_envelope import (
     build_semantic_unit_fold_swap,
+    compute_semantic_unit_prefix_digest,
     evaluate_epoch_prefetch_prompt_gate,
     evaluate_epoch_prefetch_swap,
     record_semantic_unit_anchor,
@@ -35,10 +39,19 @@ from loopx.control_plane.testing.canary_harness import (
     write_fixture_registry,
 )
 from loopx.control_plane.todos.list_readback import list_goal_todos
+from loopx.control_plane.turn_driver import epoch_prefetch as _epoch_prefetch
+from loopx.control_plane.turn_driver import semantic_unit_hook as _semantic_unit_hook
 from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 from loopx.control_plane.turn_driver.epoch_prefetch import (
     apply_turn_epoch_prefetch_to_request,
+)
+from loopx.control_plane.turn_driver.host_candidate import (
+    render_prompt as render_host_candidate_prompt,
+)
+from loopx.control_plane.turn_driver.todo_unit_settlement import (
+    commit_turn_semantic_unit_fold_after_settlement,
+    prepare_turn_semantic_unit_context,
 )
 
 from .metrics import (
@@ -160,6 +173,11 @@ def _run_cli_with_source(
 
 
 _CANARY_CLI_PATCH_LOCK = threading.RLock()
+_OBS_SPY_LOCK = threading.RLock()
+_OBS_SPY_ACTIVE_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_m2_obs_spy_active_token",
+    default=None,
+)
 
 
 @contextmanager
@@ -221,10 +239,24 @@ def _mkdir_private(path: Path) -> Path:
     return path
 
 
-def _materialize_pointer_selections(selections: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _materialize_pointer_selections(
+    selections: Sequence[Any],
+    *,
+    pointer_prefixes: Sequence[str] | None = None,
+) -> dict[str, Any]:
     root: dict[str, Any] = {}
+    prefixes = list(pointer_prefixes) if isinstance(pointer_prefixes, Sequence) else []
     for row in selections:
-        pointer = str(row.get("pointer") or "")
+        if isinstance(row, Mapping):
+            pointer = str(row.get("pointer") or "")
+            value = row.get("value")
+        elif isinstance(row, (list, tuple)) and len(row) >= 3 and isinstance(row[0], int):
+            idx = row[0]
+            prefix = prefixes[idx] if 0 <= idx < len(prefixes) else ""
+            pointer = f"{prefix}{row[1]}"
+            value = row[2]
+        else:
+            continue
         if not pointer.startswith("/"):
             continue
         tokens = [
@@ -242,14 +274,14 @@ def _materialize_pointer_selections(selections: Sequence[Mapping[str, Any]]) -> 
                 while len(cursor) <= pos:
                     cursor.append(None)
                 if is_last:
-                    cursor[pos] = row.get("value")
+                    cursor[pos] = value
                 else:
                     if cursor[pos] is None or not isinstance(cursor[pos], (dict, list)):
                         cursor[pos] = [] if nxt_is_idx else {}
                     cursor = cursor[pos]
             elif isinstance(cursor, dict):
                 if is_last:
-                    cursor[tok] = row.get("value")
+                    cursor[tok] = value
                 else:
                     existing = cursor.get(tok)
                     if existing is None or (
@@ -590,8 +622,14 @@ def _m1_arm_capture(
         round_trips += 1
         first_doc = json.loads(str(fr_out["content"]))
         selections = first_doc.get("selections") if isinstance(first_doc.get("selections"), list) else []
+        pointer_prefixes = (
+            first_doc.get("pointer_prefixes")
+            if isinstance(first_doc.get("pointer_prefixes"), list)
+            else None
+        )
         delivered = _materialize_pointer_selections(
-            [row for row in selections if isinstance(row, Mapping)]
+            selections,
+            pointer_prefixes=pointer_prefixes,
         )
         measured_text = json.dumps(
             {"navigation": view, "first_read": first_doc},
@@ -1044,6 +1082,372 @@ def run_m2_deterministic_arm(
     head_bytes = len(head_prompt_text.encode("utf-8"))
     head_tokens, _ = measure_text_tokens(head_prompt_text)
 
+    # Production Turn-driver VerifierScopeReceipt (#9929) settlement + Turn 2 readback.
+    prod_bloat_suffix = " ".join(
+        f"verified-trace-{idx}-module-boundary-diagnostic-check" for idx in range(260)
+    )
+    prod_shared_prefix = {"goal_policy": "preserve Q while proving VerifierScopeReceipt fold"}
+    expected_parent_prefix_canonical = json.dumps(prod_shared_prefix, sort_keys=True, ensure_ascii=False)
+    ev_dir = fixture.root / "verifier_evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    receipt_file = ev_dir / "verifier-receipt.json"
+    oracle_file = ev_dir / "oracle-evidence.json"
+    summary_file = ev_dir / "summary.md"
+    for target, text in (
+        (receipt_file, '{"verdict":"passed"}\n'),
+        (oracle_file, '{"oracle":"passed"}\n'),
+        (summary_file, "# Verified Compact Summary\n- status: passed\n"),
+    ):
+        target.write_text(text, encoding="utf-8")
+
+    prod_goal_id = "microbench-m2-goal"
+    prod_agent_id = "agent-m2"
+    prod_epoch = "epoch-m2-prod"
+    prod_todo_1 = "todo_m2_prod_1"
+    prod_todo_2 = "todo_m2_prod_2"
+    prod_journal_path = fixture.runtime_root / "goals" / prod_goal_id / "turns" / "turn-m2-prod-1.json"
+    prod_journal_path.parent.mkdir(parents=True, exist_ok=True)
+    prod_identity = {
+        "goal_id": prod_goal_id,
+        "todo_id": prod_todo_1,
+        "parent_epoch_ref": prod_epoch,
+        "child_scope_ref": "scope:m2:prod",
+        "candidate_sha": "sha256:" + "d" * 64,
+        "acceptance_digest": "a" * 64,
+        "verifier_version": "loopx-byoc-operator:0.1.0",
+    }
+    prod_verifier_gate = {
+        "enabled": True,
+        "identity": prod_identity,
+        "receipt_ref": receipt_file.as_uri(),
+        "overlap": "low",
+        "open_obligations": False,
+        "receipt": {
+            "identity": prod_identity,
+            "oracle_evidence_ref": str(oracle_file),
+            "source_ref": str(raw_path),
+            "falsification_refs": [],
+            "verdict": "passed",
+            "summary_ref": str(summary_file),
+        },
+        "evidence_records": [
+            {"ref": str(oracle_file), "role": "oracle_evidence", "identity": prod_identity},
+            {"ref": str(raw_path), "role": "source", "identity": prod_identity},
+            {"ref": str(summary_file), "role": "summary", "identity": prod_identity},
+        ],
+    }
+    prod_plan: dict[str, Any] = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": prod_epoch, "cwd": str(fixture.root)},
+    }
+    prod_todo1_item: dict[str, Any] = {"todo_id": prod_todo_1, "step": 1, "output": prod_bloat_suffix}
+    expected_prod_turn1_items = [copy.deepcopy(prod_todo1_item)]
+    prod_opts_t1: dict[str, Any] = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": prod_todo_1,
+            "turn_instance_id": "turn-m2-prod-1",
+            "context_epoch": prod_epoch,
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
+            "baseline_text": prod_bloat_suffix,
+            "surface_op": "replace",
+            "verifier_gate": prod_verifier_gate,
+        },
+    }
+    prep1_meta, prep1_req = prepare_turn_semantic_unit_context(
+        plan=prod_plan,
+        request={
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
+            "exploratory_context": [copy.deepcopy(prod_todo1_item)],
+        },
+        journal_path=prod_journal_path,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        turn_key="tk-m2-prod-1",
+        settlement_lineage={"todo_id": prod_todo_1, "turn_instance_id": "turn-m2-prod-1"},
+        options=prod_opts_t1,
+        existing_journal=None,
+        needs_host=True,
+    )
+    prod_settled = commit_turn_semantic_unit_fold_after_settlement(
+        settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+        result={
+            "result_kind": "validated_completion",
+            "summary": "verified unit closed",
+            "work_evidence": [],
+            "validation_evidence": [],
+        },
+        journal={
+            "request": prep1_req,
+            "writeback": {"ok": True, "completion": {"event_id": "evt_m2_prod_1"}},
+        },
+        plan=prod_plan,
+        journal_path=prod_journal_path,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        turn_key="tk-m2-prod-1",
+        settlement_lineage={"todo_id": prod_todo_1, "turn_instance_id": "turn-m2-prod-1"},
+        options=prod_opts_t1,
+    )
+    prod_todo2_item: dict[str, Any] = {"todo_id": prod_todo_2, "step": 0, "output": "fresh todo2 note"}
+    expected_turn2_item_snapshot = copy.deepcopy(prod_todo2_item)
+    prod_t2_raw_items = [
+        copy.deepcopy(prod_todo1_item),
+        copy.deepcopy(prod_todo2_item),
+    ]
+    unfolded_turn2_req_snapshot: dict[str, Any] = {
+        "parent_prefix": copy.deepcopy(prod_shared_prefix),
+        "exploratory_context": copy.deepcopy(prod_t2_raw_items),
+    }
+    prod_t2_meta, prod_t2_req = prepare_turn_semantic_unit_context(
+        plan=prod_plan,
+        request={
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
+            "exploratory_context": prod_t2_raw_items,
+        },
+        journal_path=prod_journal_path,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        turn_key="tk-m2-prod-2",
+        settlement_lineage={"todo_id": prod_todo_2, "turn_instance_id": "turn-m2-prod-2"},
+        options={
+            "host": "dsh",
+            "host_input_renderer": lambda payload: render_host_candidate_prompt({"_model_input": payload}),
+            "semantic_unit_fold": {
+                "enabled": True,
+                "todo_id": prod_todo_2,
+                "context_epoch": prod_epoch,
+                "parent_prefix": copy.deepcopy(prod_shared_prefix),
+                "surface_op": "replace",
+                "verifier_gate": {"enabled": True},
+            },
+        },
+        existing_journal=None,
+        needs_host=True,
+    )
+
+    # Negative production paired check: plain completion receipt without VerifierScopeReceipt
+    # under verifier_gate=enabled must fail closed to KeepRaw across prepare, commit, and Turn 2
+    # readback with zero obs_next_cmd subprocess spawns.
+    neg_todo = "todo_m2_unverified"
+    neg_todo_2 = "todo_m2_unverified_2"
+    neg_epoch = "epoch-m2-prod-neg"
+    neg_journal_path = fixture.runtime_root / "goals" / prod_goal_id / "turns_neg" / "turn-m2-neg-1.json"
+    neg_journal_path.parent.mkdir(parents=True, exist_ok=True)
+    neg_plan: dict[str, Any] = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": neg_epoch, "cwd": str(fixture.root)},
+    }
+    neg_obs_cmd = {"command": ["cat", str(raw_path)], "max_output_bytes": 4096}
+    neg_opts_t1: dict[str, Any] = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": neg_todo,
+            "turn_instance_id": "turn-m2-neg-1",
+            "context_epoch": neg_epoch,
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
+            "baseline_text": prod_bloat_suffix,
+            "surface_op": "replace",
+            "verifier_gate": {"enabled": True},
+            "obs_next_cmd": copy.deepcopy(neg_obs_cmd),
+        },
+    }
+    neg_todo1_item: dict[str, Any] = {"todo_id": neg_todo, "step": 1, "output": prod_bloat_suffix}
+    neg_todo2_item: dict[str, Any] = {"todo_id": neg_todo_2, "step": 0, "output": "fresh unverified todo2 note"}
+    expected_neg_turn1_items = [copy.deepcopy(neg_todo1_item)]
+    expected_neg_turn2_items = [copy.deepcopy(neg_todo1_item), copy.deepcopy(neg_todo2_item)]
+    obs_spawn_count = 0
+    spy_token = f"m2-neg-{uuid.uuid4().hex}"
+    neg_obs_argv = [str(part) for part in neg_obs_cmd["command"]]
+    neg_fixture_root_resolved = fixture.root.resolve()
+
+    def _is_within_neg_root(raw_candidate: str | Path, *, base_dir: Path) -> bool:
+        try:
+            cand = Path(raw_candidate)
+            if not cand.is_absolute():
+                cand = base_dir / cand
+            resolved = cand.resolve()
+        except OSError:
+            return False
+        return resolved == neg_fixture_root_resolved or resolved.is_relative_to(neg_fixture_root_resolved)
+
+    def _obs_call_belongs_to_neg_arm(call_args: tuple[Any, ...], call_kwargs: dict[str, Any]) -> bool:
+        if _OBS_SPY_ACTIVE_TOKEN.get() == spy_token:
+            return True
+        cwd = call_kwargs.get("cwd")
+        base_dir = Path.cwd()
+        if cwd is not None:
+            try:
+                cwd_resolved = Path(str(cwd)).resolve()
+            except OSError:
+                cwd_resolved = None
+            if cwd_resolved is not None:
+                base_dir = cwd_resolved
+                if (
+                    cwd_resolved == neg_fixture_root_resolved
+                    or cwd_resolved.is_relative_to(neg_fixture_root_resolved)
+                ):
+                    return True
+        argv = call_args[0] if call_args else call_kwargs.get("argv") or call_kwargs.get("command")
+        if isinstance(argv, (list, tuple)):
+            argv_strs = [str(part) for part in argv]
+            if argv_strs == neg_obs_argv:
+                return True
+            if any(_is_within_neg_root(part, base_dir=base_dir) for part in argv_strs):
+                return True
+        return False
+
+    with _OBS_SPY_LOCK:
+        orig_hook_run_prefetch = _semantic_unit_hook.run_bounded_prefetch_subprocess
+        orig_epoch_run_prefetch = _epoch_prefetch.run_bounded_prefetch_subprocess
+
+        def _spy_run_prefetch(*args: Any, **kwargs: Any) -> Any:
+            nonlocal obs_spawn_count
+            if _obs_call_belongs_to_neg_arm(args, kwargs):
+                obs_spawn_count += 1
+            return orig_hook_run_prefetch(*args, **kwargs)
+
+        _semantic_unit_hook.run_bounded_prefetch_subprocess = _spy_run_prefetch
+        _epoch_prefetch.run_bounded_prefetch_subprocess = _spy_run_prefetch
+        ctx_token = _OBS_SPY_ACTIVE_TOKEN.set(spy_token)
+        try:
+            _, neg_prep1_req = prepare_turn_semantic_unit_context(
+                plan=neg_plan,
+                request={
+                    "parent_prefix": copy.deepcopy(prod_shared_prefix),
+                    "exploratory_context": [copy.deepcopy(neg_todo1_item)],
+                },
+                journal_path=neg_journal_path,
+                goal_id=prod_goal_id,
+                agent_id=prod_agent_id,
+                turn_key="tk-m2-neg-1",
+                settlement_lineage={"todo_id": neg_todo, "turn_instance_id": "turn-m2-neg-1"},
+                options=neg_opts_t1,
+                existing_journal=None,
+                needs_host=True,
+            )
+            neg_prod_settled = commit_turn_semantic_unit_fold_after_settlement(
+                settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+                result={
+                    "result_kind": "validated_completion",
+                    "summary": "unverified unit done",
+                    "work_evidence": [],
+                    "validation_evidence": [],
+                },
+                journal={
+                    "request": neg_prep1_req,
+                    "writeback": {"ok": True, "completion": {"event_id": "evt_m2_neg_1"}},
+                },
+                plan=neg_plan,
+                journal_path=neg_journal_path,
+                goal_id=prod_goal_id,
+                agent_id=prod_agent_id,
+                turn_key="tk-m2-neg-1",
+                settlement_lineage={"todo_id": neg_todo, "turn_instance_id": "turn-m2-neg-1"},
+                options=neg_opts_t1,
+            )
+            neg_t2_meta, neg_t2_req = prepare_turn_semantic_unit_context(
+                plan=neg_plan,
+                request={
+                    "parent_prefix": copy.deepcopy(prod_shared_prefix),
+                    "exploratory_context": [copy.deepcopy(neg_todo1_item), copy.deepcopy(neg_todo2_item)],
+                },
+                journal_path=neg_journal_path,
+                goal_id=prod_goal_id,
+                agent_id=prod_agent_id,
+                turn_key="tk-m2-neg-2",
+                settlement_lineage={"todo_id": neg_todo_2, "turn_instance_id": "turn-m2-neg-2"},
+                options={
+                    "host": "dsh",
+                    "semantic_unit_fold": {
+                        "enabled": True,
+                        "todo_id": neg_todo_2,
+                        "context_epoch": neg_epoch,
+                        "parent_prefix": copy.deepcopy(prod_shared_prefix),
+                        "surface_op": "replace",
+                        "verifier_gate": {"enabled": True},
+                        "obs_next_cmd": copy.deepcopy(neg_obs_cmd),
+                    },
+                },
+                existing_journal=None,
+                needs_host=True,
+            )
+        finally:
+            _OBS_SPY_ACTIVE_TOKEN.reset(ctx_token)
+            _semantic_unit_hook.run_bounded_prefetch_subprocess = orig_hook_run_prefetch
+            _epoch_prefetch.run_bounded_prefetch_subprocess = orig_epoch_run_prefetch
+
+    prod_prep1_prefix_ok = (
+        isinstance(prep1_req, Mapping)
+        and isinstance(prep1_req.get("parent_prefix"), Mapping)
+        and json.dumps(prep1_req.get("parent_prefix"), sort_keys=True, ensure_ascii=False)
+        == expected_parent_prefix_canonical
+    )
+    prod_turn1_ok = bool(
+        prep1_meta is not None
+        and isinstance(prep1_req, Mapping)
+        and prod_prep1_prefix_ok
+        and prep1_req.get("exploratory_context") == expected_prod_turn1_items
+        and isinstance(prod_settled, Mapping)
+        and prod_settled.get("operator") == "FoldToReceipt"
+        and prod_settled.get("preserves_prefix_kv") is True
+    )
+    prod_t2_fold = _mapping(prod_t2_meta.get("semantic_unit_fold")) if isinstance(prod_t2_meta, Mapping) else {}
+    prod_settled_map = _mapping(prod_settled) if isinstance(prod_settled, Mapping) else {}
+    prod_settled_mu = _mapping(prod_settled_map.get("receipt_mu"))
+    prod_settled_source_ref = _mapping(prod_settled_mu.get("source_ref"))
+    prod_turn2_ok = _verify_m2_prod_turn2_readback(
+        prod_t2_meta=prod_t2_meta,
+        prod_t2_req=prod_t2_req,
+        unfolded_turn2_req=unfolded_turn2_req_snapshot,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        context_epoch=prod_epoch,
+        folded_todo_id=prod_todo_1,
+        folded_raw_text=prod_bloat_suffix,
+        expected_parent_prefix_canonical=expected_parent_prefix_canonical,
+        expected_prefix_digest=str(prod_settled_map.get("prefix_digest") or ""),
+        expected_receipt_id="evt_m2_prod_1",
+        expected_receipt_sha256=str(prod_settled_map.get("receipt_sha256") or ""),
+        expected_completion_sha256=str(prod_settled_mu.get("sha256") or ""),
+        expected_replacement_text=str(prod_settled_map.get("replacement_text") or ""),
+        expected_source_path=str(prod_settled_source_ref.get("path") or ""),
+        expected_source_sha256=str(prod_settled_source_ref.get("sha256") or ""),
+        expected_turn2_item=expected_turn2_item_snapshot,
+    )
+    neg_obs = _mapping(neg_prod_settled.get("obs_next_cmd")) if isinstance(neg_prod_settled, Mapping) else {}
+    neg_t2_fold = _mapping(neg_t2_meta.get("semantic_unit_fold")) if isinstance(neg_t2_meta, Mapping) else {}
+    neg_prep1_prefix_ok = (
+        isinstance(neg_prep1_req, Mapping)
+        and isinstance(neg_prep1_req.get("parent_prefix"), Mapping)
+        and json.dumps(neg_prep1_req.get("parent_prefix"), sort_keys=True, ensure_ascii=False)
+        == expected_parent_prefix_canonical
+    )
+    neg_t2_prefix_ok = (
+        isinstance(neg_t2_req, Mapping)
+        and isinstance(neg_t2_req.get("parent_prefix"), Mapping)
+        and json.dumps(neg_t2_req.get("parent_prefix"), sort_keys=True, ensure_ascii=False)
+        == expected_parent_prefix_canonical
+    )
+    prod_neg_ok = bool(
+        isinstance(neg_prep1_req, Mapping)
+        and neg_prep1_prefix_ok
+        and neg_prep1_req.get("exploratory_context") == expected_neg_turn1_items
+        and isinstance(neg_prod_settled, Mapping)
+        and neg_prod_settled.get("operator") == "KeepRaw"
+        and neg_prod_settled.get("preserves_raw_state") is True
+        and neg_prod_settled.get("executed") is False
+        and neg_obs.get("exit_code") is None
+        and neg_t2_fold.get("operator") == "KeepRaw"
+        and neg_t2_fold.get("preserves_raw_state") is True
+        and isinstance(neg_t2_req, Mapping)
+        and neg_t2_prefix_ok
+        and neg_t2_req.get("exploratory_context") == expected_neg_turn2_items
+        and obs_spawn_count == 0
+    )
+
     checks = {
         "positive_prefetch_gate_selected_epoch_reset": pos_ep.get("operator") == "EpochReset",
         "positive_semantic_fold_selected_fold_to_receipt": committed_fold.get("operator") == "FoldToReceipt",
@@ -1068,6 +1472,9 @@ def run_m2_deterministic_arm(
             telemetry["operator_counts"]["EpochReset"] == 1
             and telemetry["operator_counts"]["KeepRaw"] == 1
         ),
+        "production_verifier_gate_turn1_committed_fold": prod_turn1_ok,
+        "production_verifier_gate_turn2_readback_folded": prod_turn2_ok,
+        "production_plain_receipt_keep_raw_zero_obs_spawn": prod_neg_ok,
     }
     violations = tuple(name for name, ok in checks.items() if not ok)
     return {
@@ -1089,14 +1496,209 @@ def run_m2_deterministic_arm(
                 "failure_facts": failure_facts,
                 "open_obligations": open_obligations,
             },
+            "production_verifier_gate": {
+                "turn1_operator": prod_settled.get("operator") if isinstance(prod_settled, Mapping) else None,
+                "turn2_operator": prod_t2_fold.get("operator"),
+                "plain_receipt_operator": neg_prod_settled.get("operator") if isinstance(neg_prod_settled, Mapping) else None,
+                "plain_receipt_obs_spawn_count": obs_spawn_count,
+            },
             "telemetry": telemetry,
         },
         "semantic_unit_settlement_hook_available": _has_todo_unit_settlement(),
-        # Mechanism verification calls fold/prefetch helpers rather than executing and
-        # reading back a live production turn-driver settlement entrypoint.
-        "production_settlement_executed": False,
-        "production_settlement_readback_ok": False,
+        "production_settlement_executed": bool(prod_turn1_ok and prod_neg_ok),
+        "production_settlement_readback_ok": bool(prod_turn2_ok and prod_neg_ok),
     }
+
+
+def _extract_rendered_model_input(rendered_prompt: str) -> Mapping[str, Any] | None:
+    """Parse the serialized Turn request JSON block out of a rendered host prompt."""
+    marker = "Turn request:\n"
+    idx = rendered_prompt.find(marker)
+    if idx < 0:
+        return None
+    json_line = rendered_prompt[idx + len(marker) :].split("\n", 1)[0].strip()
+    if not json_line:
+        return None
+    try:
+        parsed = json.loads(json_line)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _verify_m2_exploratory_context(
+    exploratory_context: Any,
+    *,
+    folded_todo_id: str,
+    expected_receipt_id: str,
+    expected_source_path: str,
+    expected_source_sha256: str,
+    expected_turn2_item: Mapping[str, Any],
+) -> bool:
+    """Verify exploratory_context holds Turn 1's exact folded marker (no raw output) and intact Turn 2 observation."""
+    if not isinstance(exploratory_context, list):
+        return False
+    folded_marker_found = False
+    for item in exploratory_context:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("todo_id") != folded_todo_id:
+            continue
+        if "output" in item:
+            return False
+        source_ref = _mapping(item.get("source_ref"))
+        if not (
+            item.get("replaced_by_semantic_unit_fold") is True
+            and item.get("completion_receipt_id") == expected_receipt_id
+            and source_ref.get("path") == expected_source_path
+            and source_ref.get("sha256") == expected_source_sha256
+        ):
+            return False
+        folded_marker_found = True
+    if not folded_marker_found:
+        return False
+
+    turn2_todo_id = expected_turn2_item["todo_id"]
+    turn2_entries = [
+        item
+        for item in exploratory_context
+        if isinstance(item, Mapping)
+        and item.get("todo_id") == turn2_todo_id
+        and item.get("replaced_by_semantic_unit_fold") is not True
+    ]
+    if not turn2_entries:
+        return False
+    return any(
+        all(key in item and item[key] == value for key, value in expected_turn2_item.items())
+        for item in turn2_entries
+    )
+
+
+def _verify_m2_prod_turn2_readback(
+    *,
+    prod_t2_meta: Mapping[str, Any] | None,
+    prod_t2_req: Mapping[str, Any] | None,
+    unfolded_turn2_req: Mapping[str, Any],
+    goal_id: str,
+    agent_id: str,
+    context_epoch: str,
+    folded_todo_id: str,
+    folded_raw_text: str,
+    expected_parent_prefix_canonical: str,
+    expected_prefix_digest: str,
+    expected_receipt_id: str,
+    expected_receipt_sha256: str,
+    expected_completion_sha256: str,
+    expected_replacement_text: str,
+    expected_source_path: str,
+    expected_source_sha256: str,
+    expected_turn2_item: Mapping[str, Any],
+) -> bool:
+    """Independently verify Turn 2 host prompt and request kept frozen parent_prefix, readable source path+sha256, Turn 1 receipt body+digests, and removed raw text."""
+    if not isinstance(prod_t2_meta, Mapping) or not isinstance(prod_t2_req, Mapping):
+        return False
+    if (
+        not expected_parent_prefix_canonical.strip()
+        or not expected_prefix_digest.strip()
+        or not expected_receipt_sha256.strip()
+        or not expected_completion_sha256.strip()
+        or not expected_replacement_text.strip()
+        or not expected_source_path.strip()
+        or not expected_source_sha256.strip()
+    ):
+        return False
+    delivered_prefix = prod_t2_req.get("parent_prefix")
+    if not isinstance(delivered_prefix, Mapping):
+        return False
+    if json.dumps(delivered_prefix, sort_keys=True, ensure_ascii=False) != expected_parent_prefix_canonical:
+        return False
+    recomputed_prefix = compute_semantic_unit_prefix_digest(
+        request={"parent_prefix": dict(delivered_prefix)},
+        goal_id=goal_id,
+        agent_id=agent_id,
+        context_epoch=context_epoch,
+    )
+    if str(recomputed_prefix.get("prefix_digest") or "") != expected_prefix_digest:
+        return False
+    source_file = Path(expected_source_path)
+    if not source_file.is_file():
+        return False
+    if hashlib.sha256(source_file.read_bytes()).hexdigest() != expected_source_sha256:
+        return False
+    prod_t2_fold = _mapping(prod_t2_meta.get("semantic_unit_fold"))
+    if prod_t2_fold.get("operator") != "FoldToReceipt" or prod_t2_fold.get("preserves_prefix_kv") is not True:
+        return False
+    req_fold = _mapping(prod_t2_req.get("semantic_unit_fold"))
+    req_receipt_mu = _mapping(req_fold.get("receipt_mu"))
+    req_mu_source_ref = _mapping(req_receipt_mu.get("source_ref"))
+    if (
+        req_fold.get("operator") != "FoldToReceipt"
+        or req_fold.get("todo_id") != folded_todo_id
+        or req_fold.get("prefix_digest") != expected_prefix_digest
+        or req_fold.get("receipt_sha256") != expected_receipt_sha256
+        or req_fold.get("replacement_text") != expected_replacement_text
+        or req_receipt_mu.get("completion_receipt_id") != expected_receipt_id
+        or req_receipt_mu.get("sha256") != expected_completion_sha256
+        or req_mu_source_ref.get("path") != expected_source_path
+        or req_mu_source_ref.get("sha256") != expected_source_sha256
+    ):
+        return False
+
+    prod_t2_exp = prod_t2_req.get("exploratory_context")
+    if not _verify_m2_exploratory_context(
+        prod_t2_exp,
+        folded_todo_id=folded_todo_id,
+        expected_receipt_id=expected_receipt_id,
+        expected_source_path=expected_source_path,
+        expected_source_sha256=expected_source_sha256,
+        expected_turn2_item=expected_turn2_item,
+    ):
+        return False
+
+    # Confirm no Turn 1 raw exploration text remains anywhere in the full Turn 2 request
+    # (including semantic_unit_fold.replacement_text) OR in the actual production host prompt,
+    # confirm the delivered host prompt is strictly smaller than the unfolded baseline prompt,
+    # and independently parse the rendered model-input JSON block to verify parent_prefix,
+    # folded receipt identity, and the current Turn 2 observation survived prompt rendering.
+    raw_marker = folded_raw_text.split()[0] if folded_raw_text.split() else folded_raw_text
+    serialized_req = json.dumps(prod_t2_req, sort_keys=True, ensure_ascii=False)
+    if folded_raw_text in serialized_req or (raw_marker and raw_marker in serialized_req):
+        return False
+    delivered_prompt = render_host_candidate_prompt({"_model_input": dict(prod_t2_req)})
+    unfolded_prompt = render_host_candidate_prompt({"_model_input": dict(unfolded_turn2_req)})
+    expected_fold_block = f"Todo Semantic-Unit Fold Receipt:\n{expected_replacement_text}\n\nTurn request:\n"
+    if expected_fold_block not in delivered_prompt:
+        return False
+    if folded_raw_text in delivered_prompt or (raw_marker and raw_marker in delivered_prompt):
+        return False
+    if len(delivered_prompt.encode("utf-8")) >= len(unfolded_prompt.encode("utf-8")):
+        return False
+
+    rendered_input = _extract_rendered_model_input(delivered_prompt)
+    if rendered_input is None:
+        return False
+    rendered_prefix = rendered_input.get("parent_prefix")
+    if not isinstance(rendered_prefix, Mapping):
+        return False
+    if json.dumps(rendered_prefix, sort_keys=True, ensure_ascii=False) != expected_parent_prefix_canonical:
+        return False
+    rendered_fold = _mapping(rendered_input.get("semantic_unit_fold"))
+    if (
+        rendered_fold.get("operator") != "FoldToReceipt"
+        or rendered_fold.get("preserves_prefix_kv") is not True
+        or rendered_fold.get("todo_id") != folded_todo_id
+        or rendered_fold.get("prefix_digest") != expected_prefix_digest
+        or rendered_fold.get("receipt_sha256") != expected_receipt_sha256
+    ):
+        return False
+    return _verify_m2_exploratory_context(
+        rendered_input.get("exploratory_context"),
+        folded_todo_id=folded_todo_id,
+        expected_receipt_id=expected_receipt_id,
+        expected_source_path=expected_source_path,
+        expected_source_sha256=expected_source_sha256,
+        expected_turn2_item=expected_turn2_item,
+    )
 
 
 def _has_todo_unit_settlement() -> bool:

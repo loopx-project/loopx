@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -84,6 +85,83 @@ class ImpactTests(unittest.TestCase):
             self.assertEqual(candidate(changes)[0], "full")
         self.assertEqual(candidate([Change("M", "docs/a.md")], pull_request=False)[0], "full")
         self.assertEqual(candidate([Change("M", "loopx/cli.py")], pull_request=False)[0], "full")
+
+    def test_classify_actual_pr_merge_with_a_stale_event_base(self):
+        script = str(Path(__file__).with_name("review_gate.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            def commit_file(path, content):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                git("add", path)
+                git("commit", "-qm", path)
+
+            def classify(base, head, *extra):
+                return subprocess.run(
+                    [sys.executable, script, "classify", "--base", base, "--head", head,
+                     "--plan", str(root / "plan.json"), *extra],
+                    cwd=root, capture_output=True, text=True,
+                )
+
+            git("init", "-qb", "target")
+            git("config", "user.name", "CI Fixture")
+            git("config", "user.email", "ci@example.invalid")
+            git("config", "core.hooksPath", str(root / "no-hooks"))
+            for path in POLICY_PATHS:
+                commit_file(path, "jobs:\n  test-shard:\n    strategy:\n      matrix:\n        shard: [1, 2]\n"
+                            if path.endswith(".yml") else "published policy")
+            event_base = git("rev-parse", "HEAD")
+            commit_file(POLICY_PATHS[0], "newly published policy")
+            tested_base = git("rev-parse", "HEAD")
+            git("switch", "-qc", "topic")
+            commit_file("loopx/cli.py", "# backend change")
+            commit_file("apps/presentation/dashboard/src/App.tsx", "// client change")
+            source = git("rev-parse", "HEAD")
+            git("switch", "-q", "target")
+            git("merge", "--no-ff", "--no-edit", source)
+            tested = git("rev-parse", "HEAD")
+
+            old_scope = classify(event_base, source)
+            self.assertEqual(old_scope.returncode, 0, old_scope.stderr)
+            self.assertIn("change_kind=full", old_scope.stdout)
+            actual = classify(event_base, source, "--tested-merge", tested)
+            self.assertEqual(actual.returncode, 0, actual.stderr)
+            packet = json.loads((root / "plan.json").read_text())
+            self.assertEqual(packet["change_kind"], "mixed")
+            self.assertEqual(packet["merge_base_sha"], tested_base)
+            self.assertEqual(packet["head_sha"], source)
+            self.assertEqual(packet["checkout_sha"], tested)
+            self.assertEqual({item["path"] for item in packet["changes"]},
+                             {"loopx/cli.py", "apps/presentation/dashboard/src/App.tsx"})
+            self.assertTrue(packet["backend_tests"])
+            self.assertTrue(packet["frontend_tests"])
+            self.assertFalse(packet["python_tests"])
+
+            for base, head, checkout, message in (
+                (event_base, source, source, "must be the current checkout"),
+                (event_base, tested_base, tested, "exact source head"),
+                (source, source, tested, "does not descend from the event base"),
+            ):
+                with self.subTest(message=message):
+                    rejected = classify(base, head, "--tested-merge", checkout)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(message, rejected.stderr)
+
+            git("switch", "-q", "topic")
+            commit_file(POLICY_PATHS[0], "topic changes the CI policy")
+            source_with_policy = git("rev-parse", "HEAD")
+            git("switch", "-q", "--detach", tested_base)
+            git("merge", "--no-ff", "--no-edit", source_with_policy)
+            actual_policy = classify(event_base, source_with_policy, "--tested-merge", git("rev-parse", "HEAD"))
+            self.assertEqual(actual_policy.returncode, 0, actual_policy.stderr)
+            self.assertIn("change_kind=full", actual_policy.stdout)
+            self.assertIn("python_tests=true", actual_policy.stdout)
 
     def test_real_git_policy_force_full_and_type_boundaries(self):
         script = str(Path(__file__).with_name("review_gate.py"))
@@ -310,6 +388,79 @@ class ImpactTests(unittest.TestCase):
                             text=True,
                         )
                         self.assertNotEqual(bad.returncode, 0, blocked)
+
+    def test_deprecated_dashboard_paths_preserve_presentation_and_full_impact_classification(self) -> None:
+        from scripts.ci.impact_plan import Change, candidate, is_frontend_path, is_full_risk_path
+        from scripts.development_dependencies import _resolve_project_relpath
+
+        pres_kind, _ = candidate([Change("M", "deprecated/dashboard/src/views/dashboard-page.tsx")])
+        self.assertEqual(pres_kind, "presentation")
+        self.assertTrue(is_frontend_path("deprecated/dashboard/src/views/dashboard-page.tsx"))
+
+        full_kind, _ = candidate([Change("M", "deprecated/dashboard/package.json")])
+        self.assertEqual(full_kind, "full")
+        self.assertTrue(is_full_risk_path("deprecated/dashboard/package.json"))
+        self.assertTrue(is_full_risk_path("deprecated/dashboard/repo-root-anchor.mjs"))
+        self.assertTrue(is_full_risk_path("apps/presentation/dashboard/repo-root-anchor.mjs"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "apps/presentation/dashboard").mkdir(parents=True)
+            (root / "apps/presentation/dashboard/package.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(_resolve_project_relpath(root, "dashboard"), "apps/presentation/dashboard")
+            (root / "deprecated/dashboard").mkdir(parents=True)
+            (root / "deprecated/dashboard/package.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(_resolve_project_relpath(root, "dashboard"), "deprecated/dashboard")
+
+    def test_dashboard_dev_script_resolves_original_and_relocated_layouts(self) -> None:
+        if os.name == "nt" or shutil.which("bash") is None or shutil.which("node") is None or shutil.which("npm") is None:
+            self.skipTest("POSIX bash, node, and npm required")
+        repo_root = Path(__file__).resolve().parents[2]
+        dev_script_src = repo_root / "scripts/dashboard-dev.sh"
+        node_ver_src = repo_root / "loopx/control_plane/runtime/node_version.ts"
+
+        for layout in ("apps/presentation/dashboard", "deprecated/dashboard"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                checkout = Path(tmp) / "checkout"
+                (checkout / "scripts").mkdir(parents=True)
+                (checkout / "loopx/control_plane/runtime").mkdir(parents=True)
+                shutil.copyfile(dev_script_src, checkout / "scripts/dashboard-dev.sh")
+                shutil.copyfile(node_ver_src, checkout / "loopx/control_plane/runtime/node_version.ts")
+                # Force the UI-only fallback branch so the smoke exercises real
+                # node version validation + DASHBOARD_DIR selection + npm run dev:web
+                # without binding live backend ports.
+                stub_py = checkout / "scripts/loopx-python.sh"
+                stub_py.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+                stub_py.chmod(0o755)
+
+                dashboard_dir = checkout / layout
+                (dashboard_dir / "node_modules/.bin").mkdir(parents=True)
+                vite_stub = dashboard_dir / "node_modules/.bin/vite"
+                vite_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                vite_stub.chmod(0o755)
+                (dashboard_dir / "package.json").write_text(
+                    json.dumps(
+                        {
+                            "name": "@loopx/dashboard-fixture",
+                            "private": True,
+                            "scripts": {
+                                "dev:web": "node -e \"console.log('DEV_WEB_CWD:' + process.cwd())\"",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                proc = subprocess.run(
+                    ["bash", str(checkout / "scripts/dashboard-dev.sh")],
+                    cwd=dashboard_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"DEV_WEB_CWD:{dashboard_dir.resolve()}", proc.stdout)
 
 
 if __name__ == "__main__":

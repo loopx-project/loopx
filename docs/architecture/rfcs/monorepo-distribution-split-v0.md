@@ -249,6 +249,8 @@ Runtime composition audit on `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`:
 | `loopx-capability-<name>` (in `packages/`) | one capability's contract, providers, CLI subcommands, docs | Capability owner from CODEOWNERS | `loopx-core`; optionally other capability packages |
 | `loopx` (meta) | no code | Release owner | all of the above, pinned to one release train |
 
+The split metapackage also pins `loopx-cli-compat` on the same release train. This transitional distribution carries the existing full parser and its canary modules. Core retains the console entrypoint and checks the installed assembly before using the fallback. Standalone Core and independently installed companions keep their existing installation and activation boundaries.
+
 This is an installation layout. CLI handlers and host facilities inside
 `loopx-core` are not thereby part of every startup dependency closure. Optional
 provider distributions keep the existing `packages/<package-id>/` convention;
@@ -392,6 +394,27 @@ invocation-local Codex permission profile. The checker and its verification
 rules stay outside the writable directory. The generic route accepts its
 approved adapter. Both routes require
 the caller's independent check and recover through the original executor.
+For an opt-in two-role first task, use
+`--codex-controller-worker-preview WORKSPACE_SUBDIR --timeout-seconds SECONDS`
+in place of `--write-dir`. This profile starts fresh Controller and Worker
+sessions, uses the existing directory as the exact Goal and Task write scope,
+and turns off automatic context for that Turn. The Controller stays read-only.
+The original launch binds the directory and deadline. Use the same request to
+recover its Turn, or inspect that Turn to read the effective role configuration.
+If the caller retained the instance ID when it lost the launch reply,
+`turn inspect-journal --goal-id GOAL --agent-id AGENT --turn-instance-id INSTANCE`
+reads the unique original journal without launching or resuming work.
+Workbench can use that address for a read of a known Controller conversation.
+Core still checks the original native session and Goal lifetime. Sending input
+uses the verified Turn key returned by readback.
+
+For an existing scoped Codex role task, `turn run-once --todo-id TODO
+--validation-from-task` reads an independent executable from the selected
+Todo's current declaration. This profile accepts one executable without
+arguments, outside the Worker directory. The Turn pins the original
+validation declaration and checks the Todo again around validation. Use the
+same validation source when resuming that Turn.
+
 Before first registration the native route looks for Codex on PATH. Adapter
 and check commands resolve from the task directory on POSIX and are checked
 for explicitly absolute paths on Windows. An unavailable program is
@@ -896,6 +919,21 @@ diaries in this RFC.
    bundle a pinned Node runtime as a platform wheel; (c) both, with (a) as
    default. Recommendation: (c). Evidence needed: wheel size and platform
    matrix from the package-smoke lane. Deadline: before M3.
+
+   Effect and OAR currently require Node.js 24.21.0 or newer. The Split Release
+   Candidate workflow builds from an existing Python prerelease tag and uploads
+   a verified artifact to GitHub Actions. The public Release Artifacts workflow
+   builds the monolithic Python distribution. A split candidate requires one
+   sdist per distribution and one metadata-only meta wheel. Each pinned
+   companion can include multiple wheels with distinct tags. The isolated
+   install checks a compatible wheel per distribution against the release
+   checksums. A bundled runtime still requires installation evidence on each
+   supported platform before M3.
+   [Runtime policy](../../../loopx/control_plane/runtime/node_version.ts),
+   [candidate workflow](../../../.github/workflows/split-release-candidate.yml),
+   [public release workflow](../../../.github/workflows/release-artifacts.yml),
+   [artifact verifier](../../../scripts/release_artifacts.py)
+
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Input: the 52 kernel-side import sites. Recommendation: keep
    only capabilities that the Turn driver, quota or heartbeat prompt require at

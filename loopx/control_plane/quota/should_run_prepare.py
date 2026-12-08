@@ -190,6 +190,7 @@ class _QuotaDecisionPreparation:
     prioritize_initial_replan_todo: Callable[[dict[str, Any], Mapping[str, object] | None], dict[str, Any]]
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
+    workspace_guard_stall: dict[str, Any] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:
@@ -290,6 +291,9 @@ def _prepare_quota_replan_context(
             receipt_bound_replan_obligation_id if reconstruct_review else None
         ),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        receipt_bound_replan_review=(
+            receipt_bound_replan_review if reconstruct_review and receipt_bound_replan_guard_scoped else None
+        ),
         preferred_todo_id=preferred_todo_id,
     )
     replan_obligation = (

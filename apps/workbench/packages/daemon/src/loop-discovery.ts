@@ -8,7 +8,7 @@ import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs, realPath } from './workdirs.js';
 
-export type LoopDiscoverySourceId = 'lark-calendar' | 'loochat-threads' | 'git-activity' | 'lark-messages';
+export type LoopDiscoverySourceId = 'lark-calendar' | 'loopx-threads' | 'git-activity' | 'lark-messages';
 export interface LoopDiscoveryStep {
   source: LoopDiscoverySourceId;
   state: 'pending' | 'running' | 'done' | 'skipped' | 'failed';
@@ -53,7 +53,7 @@ export interface LoopDiscoveryStatus {
   cached?: boolean;
 }
 
-const SOURCES: LoopDiscoverySourceId[] = ['lark-calendar', 'loochat-threads', 'git-activity', 'lark-messages'];
+const SOURCES: LoopDiscoverySourceId[] = ['lark-calendar', 'loopx-threads', 'git-activity', 'lark-messages'];
 const TTL = 30 * 60_000;
 const DAY = 86_400_000;
 const LAUNCH = /上线|发布|发版|灰度|放量|\b(?:pr|merge|release|rollout|launch|deploy)\b/i;
@@ -214,7 +214,7 @@ export class LoopDiscovery {
         step.state = 'running';
         try {
           const candidates = await this.bounded(scan.controller.signal, this.options.sourceTimeoutMs ?? 12_000, async signal => {
-            if (step.source === 'loochat-threads') return this.threads(scan.status.cwd);
+            if (step.source === 'loopx-threads') return this.threads(scan.status.cwd);
             if (step.source === 'git-activity') return this.git(scan.status.cwd, signal);
             await this.probe(signal);
             return step.source === 'lark-calendar' ? this.calendar(signal) : this.messages(signal);
@@ -275,11 +275,11 @@ export class LoopDiscovery {
       if (!cwd) signals.push({ title: summary(todo.text, 100), cwd: null, text: summary(todo.text, 500) });
     }
     const candidates: LoopDiscoveryCandidate[] = [];
-    for (const signal of signals) if (LAUNCH.test(signal.text)) candidates.push(this.launch(signal.title, 'loochat-threads', `近期对话或未完成/近期待办「${signal.title}」包含发布信号`, signal.cwd));
+    for (const signal of signals) if (LAUNCH.test(signal.text)) candidates.push(this.launch(signal.title, 'loopx-threads', `近期对话或未完成/近期待办「${signal.title}」包含发布信号`, signal.cwd));
     for (const keyword of REPEATED) {
       const groups = new Map<string | null, number>();
       for (const signal of signals.filter(item => item.text.includes(keyword))) groups.set(signal.cwd, (groups.get(signal.cwd) ?? 0) + 1);
-      for (const [directory, count] of groups) if (count >= 2) candidates.push(this.candidate('recurring', `${directory ? basename(directory) + ' · ' : ''}${keyword}`, 'loochat-threads', `近期对话及未完成/近期待办样本中有 ${count} 项工作涉及${keyword}`, directory, {
+      for (const [directory, count] of groups) if (count >= 2) candidates.push(this.candidate('recurring', `${directory ? basename(directory) + ' · ' : ''}${keyword}`, 'loopx-threads', `近期对话及未完成/近期待办样本中有 ${count} 项工作涉及${keyword}`, directory, {
         label: '每工作日 10:00', cron: '0 10 * * mon-fri', prompt: `只读跟进${keyword}，比较前次结果与新证据；无新进展时说明原因，不重复制造工作。`,
       }));
     }

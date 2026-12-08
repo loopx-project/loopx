@@ -59,6 +59,31 @@ function claimedVisibility(indices: readonly number[], rows: readonly JsonObject
   return indices.filter(index => selected.has(index));
 }
 
+/** Allocate a bounded display across claimants and unclaimed rows, guaranteeing
+ * at least one representative per distinct bucket before restoring source order. */
+function laneFairVisibility(indices: readonly number[], rows: readonly JsonObject[], baseLimit: number): number[] {
+  if (baseLimit <= 0) return [];
+  if (indices.length <= baseLimit) return [...indices];
+  const buckets = new Map<string, number[]>();
+  for (const index of indices) {
+    const claim = rows[index].claim;
+    const key = typeof claim === "string" && claim ? `agent:${claim}` : "__unclaimed__";
+    const bucket = buckets.get(key) ?? [];
+    bucket.push(index); buckets.set(key, bucket);
+  }
+  const effectiveLimit = Math.max(baseLimit, buckets.size);
+  if (indices.length <= effectiveLimit) return [...indices];
+  const perBucket = Math.max(1, Math.floor(effectiveLimit / buckets.size));
+  const selected = new Set<number>();
+  for (const bucket of buckets.values()) {
+    for (const index of bucket.slice(0, perBucket)) {
+      if (selected.size < effectiveLimit) selected.add(index);
+    }
+  }
+  for (const index of indices) if (selected.size < effectiveLimit) selected.add(index);
+  return indices.filter(index => selected.has(index));
+}
+
 export function projectTodoSummary(value: unknown): SummaryProjection {
   const request = requireJsonObject(value, "Todo summary request");
   const role = request.role === null ? null : requireStringLiteral(request.role, ["user", "agent"], "role");
@@ -126,7 +151,9 @@ export function projectTodoSummary(value: unknown): SummaryProjection {
   lane("backlog_items", selected.projected_open_items, 8);
   lane("executable_backlog_items", selected.executable_items, 8);
   lane("deferred_items", selected.projected_deferred_items, 8);
-  lane("deferred_resume_candidates", selected.projected_deferred_items.filter(index => rows[index].resume_ready === true), 8);
+  lane("deferred_resume_candidates", laneFairVisibility(
+    selected.projected_deferred_items.filter(index => rows[index].resume_ready === true), rows, 8,
+  ));
   lane("items", selected.budgeted_items, limit, "raw");
 
   // Recent completion is chronological, not ISO-string order or last-edit order.

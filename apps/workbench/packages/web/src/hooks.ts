@@ -3,8 +3,9 @@ import { APPEARANCE_KEY, parseAppearance, resolveTheme, type Appearance, type Th
 import { noteEdgeSwipe } from './appHistory';
 
 function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() => typeof window !== 'undefined' && window.matchMedia(query).matches);
+  const [matches, setMatches] = useState(() => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(query).matches);
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia(query);
     const onChange = () => setMatches(mq.matches);
     onChange();
@@ -46,6 +47,16 @@ const SWIPE_PX = 56;
 /** How far it may wander up or down meanwhile; further than this and it is a scroll. */
 const SWIPE_DRIFT_PX = 40;
 
+/** Horizontal content owns its gesture, including a chip strip that is not currently overflowing. */
+export function isInsideHorizontalSwipeExemption(el: Element | null): boolean {
+  for (let node = el; node; node = node.parentElement) {
+    if (node.matches('[data-no-list-swipe], .sidebar-ws-block, .sidebar-ws-strip, .sidebar-ws-track, .steward-board-tabs, .main-dock-tabs')) return true;
+    if (node.scrollWidth > node.clientWidth + 1 && /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowX)) return true;
+    if (node.matches('.sidebar, .main')) break;
+  }
+  return false;
+}
+
 /**
  * Swipes that move the phone's thread list: in from the left edge opens it, leftwards closes it.
  * Only on the conversation and the list themselves, never on a sheet or dialog lying over them.
@@ -59,6 +70,7 @@ export function useListSwipe(enabled: boolean, open: boolean, setOpen: (open: bo
       const t = e.touches[0];
       const el = e.target instanceof Element ? e.target : null;
       if (e.touches.length !== 1 || !el?.closest('.main, .sidebar') || el.closest('.settings-page, .overview-details-page, .pop-panel, .pop-scrim, .command-menu, .lightbox')) return;
+      if (isInsideHorizontalSwipeExemption(el)) return;
       if (open || t.clientX <= EDGE_PX) start = { x: t.clientX, y: t.clientY };
     };
     const onMove = (e: globalThis.TouchEvent) => {

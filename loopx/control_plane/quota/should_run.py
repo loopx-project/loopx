@@ -8,7 +8,7 @@ from .effective_action import EffectiveAction
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from ..effect_runtime import effect_runtime_request_scope
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 if TYPE_CHECKING:
     from ..goals.goal_frontier.fallback_source import FallbackTodoSource
@@ -51,6 +51,11 @@ from ..scheduler.execution_context import (
     resolve_scheduler_execution_context,
 )
 from ..todos.write_hint import build_todo_write_hint
+from ..work_items.autonomous_replan_obligation import (
+    AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+    build_autonomous_replan_obligation_payload,
+)
+from ..work_items.lifecycle_recovery import attach_receipt_replan_context
 from ..work_items.interaction_contract import (
     _build_interaction_contract_projection,
 )
@@ -236,12 +241,147 @@ def _record_unread_app_scheduler_state_source(
     )
 
 
+def _workspace_guard_stall_obligation(
+    prepared: _QuotaDecisionPreparation,
+    *,
+    stall: Mapping[str, Any],
+    selected_todo: Mapping[str, Any] | None,
+    replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    todo_id = str(stall.get("todo_id") or (selected_todo or {}).get("todo_id") or "").strip() or None
+    bounces = int(stall.get("consecutive_bounces") or 0)
+    threshold = int(stall.get("threshold") or 2)
+    summary = prepared.agent_todo_summary or {}
+    deferred_ready_count = int(summary.get("current_agent_deferred_resume_count") or 0)
+    ready_deferred_ids = [
+        str(row.get("todo_id"))
+        for row in (summary.get("current_agent_deferred_resume_candidates") or [])
+        if isinstance(row, Mapping) and str(row.get("todo_id") or "").strip()
+    ][:3]
+    trigger: dict[str, Any] = {
+        "kind": "workspace_guard_stall",
+        "section": "workspace_guard_stall",
+        "text": str(
+            stall.get("reason")
+            or "consecutive agent_workspace_repair bounces without progress require control-plane replanning"
+        ),
+        "agent_id": prepared.agent_frontier_id,
+        "consecutive_bounces": bounces,
+        "threshold": threshold,
+        **({"todo_id": todo_id} if todo_id else {}),
+        **(
+            {"bounce_turn_ids": list(stall["bounce_turn_ids"])}
+            if isinstance(stall.get("bounce_turn_ids"), list)
+            else {}
+        ),
+        **(
+            {
+                "current_agent_deferred_resume_count": deferred_ready_count,
+                "ready_deferred_todo_ids": ready_deferred_ids,
+            }
+            if deferred_ready_count > 0
+            else {}
+        ),
+    }
+    target_label = todo_id or "the selected Todo"
+    deferred_note = (
+        f" Ready deferred Todo(s) ({', '.join(ready_deferred_ids) or deferred_ready_count}) are also available."
+        if deferred_ready_count > 0
+        else ""
+    )
+    obligation = build_autonomous_replan_obligation_payload(
+        schema_version="autonomous_replan_obligation_v0",
+        agent_id=prepared.agent_frontier_id,
+        include_agent_id=True,
+        stall_threshold=threshold,
+        trigger_count=1,
+        triggers=[trigger],
+        guidance_actions=[
+            "defer_or_rescope_workspace_blocked_todo",
+            "switch_to_independent_worktree",
+            "write_blocker",
+            "update_agent_vision",
+        ],
+        todo_actions=[],
+        stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+        recommended_action=(
+            f"workspace_guard bounced {bounces} consecutive turns on {target_label} without repository progress. "
+            "Do NOT edit repository files in this canonical checkout; perform zero-repo-edit control-plane replanning "
+            "(defer, re-scope, or record a concrete blocker/vision update, or relocate to an independent git worktree)."
+            f"{deferred_note}"
+        ),
+    )
+    return attach_receipt_replan_context(
+        obligation,
+        None,
+        goal_id=prepared.safe_goal_id,
+        agent_id=prepared.agent_frontier_id,
+        source_status=prepared.status_payload,
+        explore_reader=replan_explore_reader,
+        goal_acceptance_contract=summary.get("goal_acceptance_contract"),
+        todo_items=prepared.agent_todo_planning_source_items,
+        preferred_todo_id=todo_id,
+    ) or obligation
+
+
+def _apply_workspace_guard_stall_escalation(
+    prepared: _QuotaDecisionPreparation,
+    *,
+    workspace_guard: Mapping[str, Any] | None,
+    selected_todo: Mapping[str, Any] | None,
+    runtime_root: str | Path | None,
+    turn_instance_id: str | None,
+    goal_ref: Mapping[str, object] | None,
+    replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None,
+) -> None:
+    effective_runtime_root = runtime_root or prepared.status_payload.get("runtime_root")
+    if not (workspace_guard and effective_runtime_root and prepared.agent_frontier_id):
+        return
+    selected_todo_id = (
+        str(selected_todo.get("todo_id") or "").strip() or None
+        if isinstance(selected_todo, Mapping)
+        else None
+    )
+    stall = effect_runtime_result(
+        "quota.workspace_guard_stall.evaluate",
+        {
+            "runtime_root": str(effective_runtime_root),
+            "goal_id": prepared.safe_goal_id,
+            "agent_id": prepared.agent_frontier_id,
+            "todo_id": selected_todo_id,
+            "current_turn_instance_id": turn_instance_id,
+            "goal_ref": dict(goal_ref) if goal_ref is not None else None,
+        },
+        retry_safe=True,
+    )
+    if not isinstance(stall, Mapping):
+        return
+    if stall.get("detected") is True or int(stall.get("consecutive_bounces") or 0) > 0:
+        prepared.workspace_guard_stall = dict(stall)
+    if (
+        stall.get("detected") is True
+        and prepared.replan_obligation is None
+        and prepared.receipt_bound_todo_id is None
+        and not prepared.inbox_priority_due
+    ):
+        prepared.replan_obligation = _workspace_guard_stall_obligation(
+            prepared,
+            stall=stall,
+            selected_todo=selected_todo,
+            replan_explore_reader=replan_explore_reader,
+        )
+
+
 def _apply_selected_todo_guards(
     prepared: _QuotaDecisionPreparation,
     route: _QuotaDecisionRoute,
     *,
     workspace_path: Path | None = None,
     direct_sources: dict[str, dict[str, Any]] | None = None,
+    runtime_root: str | Path | None = None,
+    turn_instance_id: str | None = None,
+    goal_ref: Mapping[str, object] | None = None,
+    replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None = None,
 ) -> _QuotaDecisionRoute:
     """Bind workspace and boundary guards to the exact projected Todo.
 
@@ -371,6 +511,15 @@ def _apply_selected_todo_guards(
         return route
 
     prepared.workspace_guard = workspace_guard
+    _apply_workspace_guard_stall_escalation(
+        prepared,
+        workspace_guard=workspace_guard,
+        selected_todo=selected_todo,
+        runtime_root=runtime_root,
+        turn_instance_id=turn_instance_id,
+        goal_ref=goal_ref,
+        replan_explore_reader=replan_explore_reader,
+    )
     if isinstance(route.agent_lane_next_action, dict):
         prepared.guarded_agent_lane_next_action = route.agent_lane_next_action
     if boundary_projection_repair:
@@ -707,6 +856,10 @@ def build_quota_should_run(
             route,
             workspace_path=workspace_path,
             direct_sources=direct_sources,
+            runtime_root=runtime_root,
+            turn_instance_id=turn_instance_id,
+            goal_ref=goal_ref,
+            replan_explore_reader=tracked_replan_explore_reader,
         )
         payload = _build_quota_should_run_payload(
             prepared,
@@ -714,6 +867,7 @@ def build_quota_should_run(
             turn_instance_id=turn_instance_id,
             include_agent_todo_detail=include_agent_todo_detail,
             runtime_root=runtime_root,
+            workspace_path=workspace_path,
             goal_ref=goal_ref,
             scheduler_state_read_observer=_app_scheduler_state_read_observer(
                 direct_sources, app_scheduler_state_observer,

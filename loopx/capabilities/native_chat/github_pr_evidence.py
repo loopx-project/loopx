@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 from email.parser import HeaderParser
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -50,6 +51,9 @@ _KNOWN_BOT_LOGINS = frozenset(
     {"mergify", "codecov", "codecov-commenter", "github-actions", "dependabot"}
 )
 _MAINTAINER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_REPOSITORY_REVIEWER_ASSOCIATIONS = frozenset(
+    {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
+)
 _NON_MAINTAINER_ASSOCIATIONS = frozenset(
     {"NONE", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN"}
 )
@@ -248,15 +252,37 @@ def _extract_review_record(
     author_login = str(
         raw_author.get("login") if isinstance(raw_author, Mapping) else ""
     ).strip()
+    author_association = (
+        str(review.get("authorAssociation") or review.get("author_association") or "")
+        .strip()
+        .upper()
+        or None
+    )
+    author_is_bot = _is_bot_actor(raw_author, author_login)
     state = str(review.get("state") or "").strip().upper()
     body = str(review.get("body") or "")
     verdict = english_review_verdict(body)
     author_is_pr_author = bool(
         author_login and pr_author and author_login.casefold() == pr_author.casefold()
     )
+    # Align independent_review identity with pr_review_approval_closeout.ts:
+    # OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR, non-PR-author, non-bot.
+    independent_reviewer = bool(
+        author_login
+        and not author_is_pr_author
+        and not author_is_bot
+        and author_association in _REPOSITORY_REVIEWER_ASSOCIATIONS
+    )
+    formal_approve_disqualified = bool(
+        author_is_bot
+        or (
+            author_association is not None
+            and author_association not in _REPOSITORY_REVIEWER_ASSOCIATIONS
+        )
+    )
     formal_github_verdict = (
         "APPROVE"
-        if state == "APPROVED" and not author_is_pr_author
+        if state == "APPROVED" and not author_is_pr_author and not formal_approve_disqualified
         else "REQUEST_CHANGES"
         if state == "CHANGES_REQUESTED" and not author_is_pr_author
         else None
@@ -271,20 +297,44 @@ def _extract_review_record(
         or check_review_body(body, head_oid=head_oid, behavior_bearing=False)["valid"]
     )
     formal_matches_verdict = (
-        (state == "APPROVED" and verdict == "APPROVE")
+        (state == "APPROVED" and verdict == "APPROVE" and formal_github_verdict == "APPROVE")
         or (state == "CHANGES_REQUESTED" and verdict == "REQUEST_CHANGES")
+    )
+    independent_commented_review = bool(
+        independent_reviewer
+        and state == "COMMENTED"
+        and bilingual_valid
+        and verdict in {"APPROVE", "REQUEST_CHANGES"}
     )
     valid_verdict_review = bool(
         bilingual_valid
         and verdict in {"APPROVE", "REQUEST_CHANGES"}
-        and ((not author_is_pr_author and formal_matches_verdict) or author_owned_fallback)
+        and (
+            (not author_is_pr_author and formal_matches_verdict)
+            or author_owned_fallback
+            or independent_commented_review
+        )
+    )
+    has_formal_body_conflict = bool(
+        formal_github_verdict and verdict and formal_github_verdict != verdict
+    )
+    independent_review = bool(
+        independent_reviewer
+        and not has_formal_body_conflict
+        and (
+            formal_github_verdict == "APPROVE"
+            or (independent_commented_review and verdict == "APPROVE")
+        )
     )
     decls = reviewer_declaration_lines(body)
     return {
         "id": str(review.get("id") or review.get("node_id") or "").strip() or None,
         "url": str(review.get("url") or review.get("html_url") or "").strip() or None,
         "author_login": author_login or None,
+        "author_association": author_association,
+        "author_is_bot": author_is_bot,
         "author_is_pr_author": author_is_pr_author,
+        "independent_review": independent_review,
         "state": state or None,
         "verdict": verdict,
         "formal_github_verdict": formal_github_verdict,
@@ -311,19 +361,30 @@ def _actor_actionable_verdict(record: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _classify_approval_source(record: Mapping[str, Any]) -> str:
+def _classify_approval_sources(record: Mapping[str, Any]) -> list[str]:
+    sources: set[str] = set()
     decl = str(record.get("reviewer_declaration") or "").strip().casefold()
     if decl:
         if "gpt" in decl or "openai" in decl:
-            return "declared_gpt_openai"
-        if "gemini" in decl or "google" in decl or "antigravity" in decl:
-            return "declared_gemini_antigravity"
-        return "declared_other"
+            sources.add("declared_gpt_openai")
+        elif "gemini" in decl or "google" in decl or "antigravity" in decl:
+            sources.add("declared_gemini_antigravity")
+        else:
+            sources.add("declared_other")
+        if record.get("independent_review") is True:
+            sources.add("independent_review")
+        return sorted(sources)
+    if record.get("independent_review") is True:
+        return ["independent_review"]
     if record.get("valid_verdict_review") is True:
-        return "legacy_bilingual_no_declaration"
+        return ["legacy_bilingual_no_declaration"]
     if record.get("author_is_pr_author") is not True and record.get("formal_github_verdict") == "APPROVE":
-        return "formal_github_approved_no_declaration"
-    return "other_approved"
+        return ["formal_github_approved_no_declaration"]
+    return ["other_approved"]
+
+
+def _classify_approval_source(record: Mapping[str, Any]) -> str:
+    return _classify_approval_sources(record)[0]
 
 
 def _review_commit_oid(review: Mapping[str, Any]) -> str:
@@ -488,23 +549,44 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 
     latest_by_actor: dict[tuple[str, str], str | None] = {}
     latest_record_by_actor: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    formal_verdict_by_login: dict[str, str] = {}
     inconsistent_verdict = False
     for record in exact_reviews:
         actionable = _actor_actionable_verdict(record)
         if actionable is None:
             continue
+        login_key = (record["author_login"] or "").casefold()
         actor_key = (
-            (record["author_login"] or "").casefold(),
+            login_key,
             (record["reviewer_declaration"] or "").casefold(),
         )
+        state = str(record.get("state") or "").upper()
+        is_non_author = record.get("author_is_pr_author") is not True
         if actionable == "DISMISSED":
             latest_by_actor.pop(actor_key, None)
             latest_record_by_actor.pop(actor_key, None)
+            if is_non_author and login_key:
+                formal_verdict_by_login.pop(login_key, None)
         elif actionable == "CONFLICT":
             inconsistent_verdict = True
             latest_by_actor[actor_key] = "REQUEST_CHANGES"
             latest_record_by_actor[actor_key] = ("REQUEST_CHANGES", record)
+            if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
+                formal_verdict_by_login[login_key] = "REQUEST_CHANGES"
         else:
+            # Align with pr_review_approval_closeout.ts effectiveOpinions:
+            # a non-author COMMENTED review cannot displace that reviewer's
+            # still-active formal CHANGES_REQUESTED opinion on the same head.
+            if (
+                is_non_author
+                and state == "COMMENTED"
+                and actionable == "APPROVE"
+                and login_key
+                and formal_verdict_by_login.get(login_key) == "REQUEST_CHANGES"
+            ):
+                continue
+            if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
+                formal_verdict_by_login[login_key] = actionable
             latest_by_actor[actor_key] = actionable
             latest_record_by_actor[actor_key] = (actionable, record)
 
@@ -536,11 +618,10 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 
     approval_sources: list[str] = []
     if effective_verdict == "APPROVE" and not has_conflict:
-        source_set = {
-            _classify_approval_source(rec)
-            for verdict_val, rec in latest_record_by_actor.values()
-            if verdict_val == "APPROVE"
-        }
+        source_set: set[str] = set()
+        for verdict_val, rec in latest_record_by_actor.values():
+            if verdict_val == "APPROVE":
+                source_set.update(_classify_approval_sources(rec))
         if not source_set and review_decision == "APPROVED":
             source_set.add("formal_github_approved_no_declaration")
         approval_sources = sorted(source_set) if source_set else ["other_approved"]
@@ -614,6 +695,11 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _GITHUB_PR_LIST_PAGE_SIZE = 50
+_GITHUB_OPEN_PRS_PAGE_SIZES = (50, 25, 15, 10)
+_TRANSIENT_GITHUB_GATEWAY_RE = re.compile(
+    r"(?:HTTP\s+50[234]\b|502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout)",
+    re.IGNORECASE,
+)
 _GITHUB_PR_LIST_MAX_PAGES = 25
 _GITHUB_PR_COMMENT_MAX_BACKFILL_PAGES = 3
 _GITHUB_PR_REVIEW_MAX_BACKFILL_PAGES = 3
@@ -1052,6 +1138,16 @@ def _backfill_pr_comments_if_needed(
     return summary
 
 
+def _is_transient_github_graphql_gateway_error(completed: Any) -> bool:
+    if getattr(completed, "returncode", 0) == 0:
+        return False
+    diagnostic = (
+        f"{getattr(completed, 'stderr', '') or ''}\n"
+        f"{getattr(completed, 'stdout', '') or ''}"
+    )
+    return bool(_TRANSIENT_GITHUB_GATEWAY_RE.search(diagnostic))
+
+
 def observe_github_repository_prs(
     repo_slug: str,
     *,
@@ -1067,16 +1163,36 @@ def observe_github_repository_prs(
         return {"status": "unavailable", "repository": repo_slug}
     owner, name = normalized.split("/", 1)
     raw_nodes_by_number: dict[int, Mapping[str, Any]] = {}
+    seen_cursors: set[str] = set()
     cursor: str | None = None
     truncated = False
+    size_index = 0
+    pages_fetched = 0
     try:
-        for page_index in range(max_pages):
+        while True:
+            page_size = _GITHUB_OPEN_PRS_PAGE_SIZES[size_index]
+            effective_max_pages = (
+                max_pages
+                if page_size == _GITHUB_PR_LIST_PAGE_SIZE
+                else min(
+                    max_pages * 5,
+                    math.ceil(max_pages * (_GITHUB_PR_LIST_PAGE_SIZE / page_size)),
+                )
+            )
+            if pages_fetched >= effective_max_pages:
+                truncated = True
+                break
+            query = (
+                _GITHUB_OPEN_PRS_GRAPHQL_QUERY
+                if page_size == _GITHUB_PR_LIST_PAGE_SIZE
+                else _GITHUB_OPEN_PRS_GRAPHQL_QUERY.replace("first: 50,", f"first: {page_size},", 1)
+            )
             cmd = [
                 "gh",
                 "api",
                 "graphql",
                 "-f",
-                f"query={_GITHUB_OPEN_PRS_GRAPHQL_QUERY}",
+                f"query={query}",
                 "-f",
                 f"owner={owner}",
                 "-f",
@@ -1084,14 +1200,26 @@ def observe_github_repository_prs(
             ]
             if cursor is not None:
                 cmd.extend(["-f", f"cursor={cursor}"])
-            completed = runner(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=20,
-            )
+            try:
+                completed = runner(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=20,
+                )
+            except subprocess.TimeoutExpired:
+                if size_index + 1 < len(_GITHUB_OPEN_PRS_PAGE_SIZES):
+                    size_index += 1
+                    continue
+                return {"status": "unavailable", "repository": repo_slug}
             if completed.returncode != 0:
+                if (
+                    _is_transient_github_graphql_gateway_error(completed)
+                    and size_index + 1 < len(_GITHUB_OPEN_PRS_PAGE_SIZES)
+                ):
+                    size_index += 1
+                    continue
                 return {"status": "unavailable", "repository": repo_slug}
             payload = json.loads(completed.stdout or "{}")
             if not isinstance(payload, Mapping) or payload.get("errors"):
@@ -1102,24 +1230,25 @@ def observe_github_repository_prs(
             nodes = pull_requests.get("nodes") if isinstance(pull_requests, Mapping) else None
             if not isinstance(nodes, list):
                 return {"status": "unavailable", "repository": repo_slug}
-            for node in nodes:
-                if not isinstance(node, Mapping):
-                    continue
-                number = int(node.get("number") or 0)
-                if number > 0:
-                    raw_nodes_by_number[number] = node
             page_info = pull_requests.get("pageInfo")
-            if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not True:
-                break
-            next_cursor = str(page_info.get("endCursor") or "").strip()
-            if not next_cursor or next_cursor == cursor:
-                if page_index < max_pages - 1:
+            has_next_page = page_info.get("hasNextPage") if isinstance(page_info, Mapping) else None
+            if not isinstance(has_next_page, bool):
+                return {"status": "unavailable", "repository": repo_slug}
+            for node in nodes:
+                number = node.get("number") if isinstance(node, Mapping) else None
+                if type(number) is not int or number <= 0:
                     return {"status": "unavailable", "repository": repo_slug}
+                raw_nodes_by_number[number] = node
+            pages_fetched += 1
+            if not has_next_page:
+                break
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor in seen_cursors:
+                return {"status": "unavailable", "repository": repo_slug}
+            if pages_fetched >= effective_max_pages:
                 truncated = True
                 break
-            if page_index == max_pages - 1:
-                truncated = True
-                break
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
         items: list[dict[str, Any]] = []
         for number in sorted(raw_nodes_by_number):

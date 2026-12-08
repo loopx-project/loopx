@@ -5,16 +5,15 @@ from importlib.metadata import Distribution, PackageNotFoundError, distribution
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .control_plane.content_digest import BARE_SHA256_PATTERN
 from .doctor_git import GitSourceState, git_source_metadata
 from .python_install_owner import (
-    BENCHMARK_TOOLKIT_DISTRIBUTION,
-    RESEARCH_DISTRIBUTION,
-    WORKSPACE_DISTRIBUTION,
+    CLI_COMPAT_DISTRIBUTION,
+    CORE_RUNTIME_COMPANION_DISTRIBUTIONS,
     distribution_recorded_files,
     installed_loopx_distribution,
     is_distribution_artifact,
@@ -316,7 +315,7 @@ def installed_source_runtime_identity() -> dict[str, str | None] | None:
         source.get("git_dirty") is None
         and source.get("kind") == "github_archive"
         and isinstance(archive_digest, str)
-        and re.fullmatch(r"[0-9a-f]{64}", archive_digest) is not None
+        and BARE_SHA256_PATTERN.fullmatch(archive_digest) is not None
     )
     if source.get("git_dirty") is not False and not clean_archive:
         return None
@@ -348,14 +347,7 @@ def _manifest_runtime_identity(manifest: dict[str, Any]) -> dict[str, str | None
     }
 
 
-_CORE_COMPANION_DISTRIBUTIONS = (
-    WORKSPACE_DISTRIBUTION,
-    BENCHMARK_TOOLKIT_DISTRIBUTION,
-    "loopx-capability-agent-turn-recall",
-    "loopx-capability-pull-request-review",
-    "loopx-capability-issue-fix",
-    RESEARCH_DISTRIBUTION,
-)
+_CORE_COMPANION_DISTRIBUTIONS = (*CORE_RUNTIME_COMPANION_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION)
 
 
 def _owned_runtime_files(installed: Distribution) -> dict[str, Path]:

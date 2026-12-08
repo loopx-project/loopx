@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+
+const execFileAsync = promisify(execFile);
+const LOOPX_CONTEXT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/loopx-context');
 import { AttachmentStore } from '../src/attachments.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
@@ -24,9 +29,10 @@ import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
 
 class MockAdapter implements AgentAdapter {
-  readonly starts: Array<{ cwd: string; permissionMode: string; coordinationEnv?: Record<string, string> }> = [];
+  readonly starts: Array<{ cwd: string; permissionMode: string; model?: string | null; coordinationEnv?: Record<string, string> }> = [];
   failNextStarts = 0;
   delayAvailableMs = 0;
+  isAvailable = true;
 
   constructor(
     readonly id: string,
@@ -58,11 +64,11 @@ class MockAdapter implements AgentAdapter {
     if (this.delayAvailableMs > 0) {
       await new Promise((r) => setTimeout(r, this.delayAvailableMs));
     }
-    return true;
+    return this.isAvailable;
   }
 
   async models(): Promise<ModelOption[]> {
-    return [];
+    return [{ id: `${this.id}-fast`, name: `${this.label} Fast` }];
   }
 
   async start(opts: StartOptions): Promise<AgentSession> {
@@ -73,6 +79,7 @@ class MockAdapter implements AgentAdapter {
     this.starts.push({
       cwd: opts.cwd,
       permissionMode: opts.permissionMode,
+      model: opts.model ?? null,
       coordinationEnv: opts.coordinationEnv,
     });
     let mode = opts.permissionMode;
@@ -92,6 +99,22 @@ class MockAdapter implements AgentAdapter {
           });
           const label = 'cancelled' in decision ? 'cancelled' : decision.optionId;
           callbacks.emit({ type: 'message.delta', data: { text: `approved:${label}` } });
+          return { stopReason: 'end_turn' };
+        }
+        if (input.text.includes('need-input') && callbacks.requestInput) {
+          const answer = await callbacks.requestInput({
+            title: 'Choose target branch',
+            kind: 'question',
+            questions: [{ id: 'branch', question: 'Which branch?', options: [{ value: 'main', label: 'main' }] }],
+          });
+          callbacks.emit({ type: 'message.delta', data: { text: `input:${JSON.stringify(answer)}` } });
+          return { stopReason: 'end_turn' };
+        }
+        if (input.text.includes('ask-free-text')) {
+          callbacks.emit({
+            type: 'message.delta',
+            data: { text: '[进度] 需要你：请确认 **方案 A** 还是 `方案 B`？' },
+          });
           return { stopReason: 'end_turn' };
         }
         callbacks.emit({ type: 'message.delta', data: { text: `ok:${this.id}:${counter}:${input.text.slice(0, 50)}` } });
@@ -288,8 +311,8 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
     assert.equal(h.ledger.mainConversationEnvironment(ordinary.id), undefined);
     const roEnv = h.ledger.mainConversationEnvironment(roMain.id);
     const autoEnv = h.ledger.mainConversationEnvironment(autoMain.id);
-    assert.ok(roEnv?.LOOCHAT_MAIN_TOKEN && roEnv.LOOCHAT_MAIN_SOCKET);
-    assert.ok(autoEnv?.LOOCHAT_MAIN_TOKEN);
+    assert.ok(roEnv?.LOOPX_WORKBENCH_MAIN_TOKEN && roEnv.LOOPX_WORKBENCH_MAIN_SOCKET);
+    assert.ok(autoEnv?.LOOPX_WORKBENCH_MAIN_TOKEN);
 
     // 1a. Read-only Goal cannot escalate to writable, auto_edit, full_access, or writable workspace.
     for (const badParams of [
@@ -301,7 +324,7 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
       const res = await callUnixSocket(
         h.ledger.socketPath,
         { method: 'steward_session_handoff', params: badParams },
-        roEnv!.LOOCHAT_MAIN_TOKEN,
+        roEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
       );
       assert.equal(res.status, 403, `expected 403 for ${JSON.stringify(badParams)}`);
       assert.equal(res.json.error, 'permission_escalation_denied');
@@ -321,7 +344,7 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
           returnRoute: { channel: 'main_conversation', goalId: 'goal_b', parentThreadId: otherMain.id },
         },
       },
-      roEnv!.LOOCHAT_MAIN_TOKEN,
+      roEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
     );
     assert.equal(roOk.status, 200);
     assert.equal(roOk.json.result.task.readonly, true);
@@ -332,13 +355,13 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
     // Child worker must NOT receive Main Conversation socket credentials.
     const childStart = h.codex.starts.at(-1)!;
     assert.equal(childStart.permissionMode, 'ask');
-    assert.equal(childStart.coordinationEnv?.LOOCHAT_MAIN_TOKEN, undefined);
+    assert.equal(childStart.coordinationEnv?.LOOPX_WORKBENCH_MAIN_TOKEN, undefined);
 
     // 1c. Workspace escape via cwd or repo is rejected with 403.
     const escapeCwd = await callUnixSocket(
       h.ledger.socketPath,
       { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'Escape', objective: 'x', cwd: h.wsB } },
-      autoEnv!.LOOCHAT_MAIN_TOKEN,
+      autoEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
     );
     assert.equal(escapeCwd.status, 403);
     assert.equal(escapeCwd.json.error, 'cwd_outside_goal_workspace');
@@ -346,7 +369,7 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
     const escapeRepo = await callUnixSocket(
       h.ledger.socketPath,
       { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'EscapeRepo', objective: 'x', repo: 'project-b' } },
-      autoEnv!.LOOCHAT_MAIN_TOKEN,
+      autoEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
     );
     assert.equal(escapeRepo.status, 403);
     assert.equal(escapeRepo.json.error, 'cwd_outside_goal_workspace');
@@ -355,7 +378,7 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
     const fullEsc = await callUnixSocket(
       h.ledger.socketPath,
       { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'Full', objective: 'x', permissionMode: 'full_access' } },
-      autoEnv!.LOOCHAT_MAIN_TOKEN,
+      autoEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
     );
     assert.equal(fullEsc.status, 403);
     assert.equal(fullEsc.json.error, 'permission_escalation_denied');
@@ -922,6 +945,303 @@ test('Hardening 4: permissionMode=read_only alone is treated as readonly across 
     assert.equal(continued.task.workspacePolicy, 'none');
     assert.equal(continued.task.lockDir, null);
     await waitFor(() => h.store.getThread(spawned.threadId!)?.status === 'idle');
+  } finally {
+    await h.close();
+  }
+});
+
+test('main-dispatch CLI supports --model, falls back to default available coding agent, keeps explicit --agent priority, and prints clear non-misleading errors', async () => {
+  const h = await createHarness();
+  try {
+    const main = await h.bindGoalThread('goal_cli_dispatch', h.wsA, 'workspace_auto', 'CLI Dispatch Matter');
+    const env = h.ledger.mainConversationEnvironment(main.id)!;
+    assert.ok(env?.LOOPX_WORKBENCH_MAIN_SOCKET && env.LOOPX_WORKBENCH_MAIN_TOKEN);
+
+    // 1. goalContextBlock guides the main conversation as a lightweight steward using main-dispatch.
+    const ctx = goalContextBlock(h.loopx.binding(main.id)!, null, 'unavailable');
+    assert.match(ctx, /常驻总控/);
+    assert.match(ctx, /main-dispatch/);
+    assert.match(ctx, /--model MODEL_ID/);
+    assert.match(ctx, /无需开启聊天协作/);
+    assert.match(ctx, /默认纳入本 loop 自动督办/);
+
+    // 2. Omitting --agent falls back to the machine's default available coding agent (skipping unavailable claude -> codex)
+    //    and pauses on awaiting_approval until the owner confirms the first-time plan card (and optionally remembers).
+    h.claude.isAvailable = false;
+    const autoOut = await execFileAsync(
+      process.execPath,
+      [LOOPX_CONTEXT_BIN, 'main-dispatch', '--title', 'Auto Agent Task', '--model', 'codex-fast', '--message', 'Run build checks', '--request-id', 'cli-auto-1'],
+      { env: { ...process.env, ...env } },
+    );
+    const autoJson = JSON.parse(autoOut.stdout) as { result: { task: { agent: string; model: string | null; id: string; planId: string; status: string }; threadId: string | null } };
+    assert.equal(autoJson.result.task.agent, 'codex');
+    assert.equal(autoJson.result.task.model, 'codex-fast');
+    assert.equal(autoJson.result.task.status, 'awaiting_approval');
+    assert.equal(autoJson.result.threadId, null);
+
+    // Approving with rememberScope='thread' launches codex-fast AND allows subsequent CLI main-dispatch without --agent to launch directly.
+    await h.ledger.dispatch.approvePlan(autoJson.result.task.planId, undefined, { rememberScope: 'thread' });
+    await waitFor(() => h.codex.starts.some((s) => s.model === 'codex-fast'));
+
+    const autoDirectOut = await execFileAsync(
+      process.execPath,
+      [LOOPX_CONTEXT_BIN, 'main-dispatch', '--title', 'Second Auto Agent Task', '--message', 'Run lint checks', '--request-id', 'cli-auto-2'],
+      { env: { ...process.env, ...env } },
+    );
+    const autoDirectJson = JSON.parse(autoDirectOut.stdout) as { result: { task: { agent: string; model: string | null; status: string }; threadId: string | null } };
+    assert.equal(autoDirectJson.result.task.status, 'running');
+    assert.equal(autoDirectJson.result.task.agent, 'codex');
+    assert.equal(autoDirectJson.result.task.model, 'codex-fast');
+    assert.ok(autoDirectJson.result.threadId);
+
+    // 3. Explicit --agent retains priority even when another agent is higher priority.
+    h.claude.isAvailable = true;
+    const explicitOut = await execFileAsync(
+      process.execPath,
+      [LOOPX_CONTEXT_BIN, 'main-dispatch', '--agent', 'codex', '--model', 'codex-fast', '--title', 'Explicit Codex', '--message', 'Write unit tests', '--request-id', 'cli-explicit-1'],
+      { env: { ...process.env, ...env } },
+    );
+    const explicitJson = JSON.parse(explicitOut.stdout) as { result: { task: { agent: string; model: string | null } } };
+    assert.equal(explicitJson.result.task.agent, 'codex');
+    assert.equal(explicitJson.result.task.model, 'codex-fast');
+
+    // 4. Accidentally calling `loopx-context spawn` inside a Goal main conversation does NOT mislead the user to enable chat collaboration.
+    await assert.rejects(
+      () =>
+        execFileAsync(
+          process.execPath,
+          [LOOPX_CONTEXT_BIN, 'spawn', '--agent', 'codex', '--name', 'worker', '--message-file', '/dev/null', '--request-id', 'bad-spawn'],
+          { env: { ...process.env, ...env, LOOPX_WORKBENCH_TEAM_SOCKET: '', LOOPX_WORKBENCH_TEAM_KEY: '', LOOCHAT_TEAM_SOCKET: '', LOOCHAT_TEAM_KEY: '' } },
+        ),
+      (err: any) => {
+        const stderr = String(err?.stderr ?? '');
+        assert.match(stderr, /loopx-context main-dispatch/);
+        assert.doesNotMatch(stderr, /Enable collaboration/i);
+        return true;
+      },
+    );
+
+    // 5. Running `loopx-context main-dispatch` outside a Goal main conversation produces a clear message without mentioning enabling collaboration.
+    await assert.rejects(
+      () =>
+        execFileAsync(
+          process.execPath,
+          [LOOPX_CONTEXT_BIN, 'main-dispatch', '--message', 'hello'],
+          { env: { ...process.env, LOOPX_WORKBENCH_MAIN_SOCKET: '', LOOPX_WORKBENCH_MAIN_TOKEN: '', LOOCHAT_MAIN_SOCKET: '', LOOCHAT_MAIN_TOKEN: '' } },
+        ),
+      (err: any) => {
+        const stderr = String(err?.stderr ?? '');
+        assert.match(stderr, /LoopX Goal main conversation/);
+        assert.doesNotMatch(stderr, /Enable collaboration/i);
+        return true;
+      },
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('loop dispatch auto-grants safe supervision by default and respects per-loop pause/revoke and global supervision switch', async () => {
+  const h = await createHarness();
+  try {
+    // 1. Default GeneralSettings has supervisionEnabled === true.
+    assert.equal(h.manager.generalSettings().supervisionEnabled, true);
+    assert.equal(h.ledger.supervision.isEnabled(), true);
+
+    const loopA = await h.bindGoalThread('goal_sup_a', h.wsA, 'workspace_auto', 'Loop A');
+    const loopB = await h.bindGoalThread('goal_sup_b', h.wsB, 'workspace_auto', 'Loop B');
+    const loopRo = await h.bindGoalThread('goal_sup_ro', h.wsA, 'read_only', 'Loop RO');
+    const routeA = { channel: 'main_conversation', goalId: 'goal_sup_a', parentThreadId: loopA.id, originId: loopA.id };
+    const routeB = { channel: 'main_conversation', goalId: 'goal_sup_b', parentThreadId: loopB.id, originId: loopB.id };
+    const routeRo = { channel: 'main_conversation', goalId: 'goal_sup_ro', parentThreadId: loopRo.id, originId: loopRo.id };
+
+    // 2. Writable loop dispatch automatically gets safe supervision grant ['retry','continue','review','rework'].
+    const dispA1 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Writable child A1',
+      objective: 'Implement patch',
+      returnRoute: routeA,
+    });
+    const grantA1 = h.ledger.supervision.getTaskGrant(dispA1.task.id);
+    assert.ok(grantA1 && grantA1.revokedAt === null, 'writable loop dispatch must auto-grant supervision');
+    assert.deepEqual(grantA1.actions, ['retry', 'continue', 'review', 'rework']);
+
+    // 3. Readonly loop dispatch automatically gets readonly-safe grant ['retry','continue'] ONLY.
+    const dispRo = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Readonly child',
+      objective: 'Inspect repo',
+      readonly: true,
+      returnRoute: routeRo,
+    });
+    const grantRo = h.ledger.supervision.getTaskGrant(dispRo.task.id);
+    assert.ok(grantRo && grantRo.revokedAt === null, 'readonly loop dispatch must auto-grant safe subset');
+    assert.deepEqual(grantRo.actions, ['retry', 'continue']);
+
+    // 4. Outward/approval-gated task stays awaiting_approval with NO grant until approved.
+    const gated = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Outward send',
+      objective: 'Publish externally',
+      ownerStep: 'outward',
+      returnRoute: routeA,
+    });
+    assert.equal(gated.task.status, 'awaiting_approval');
+    assert.equal(h.ledger.supervision.getTaskGrant(gated.task.id), null, 'approval-gated task must NOT auto-grant');
+
+    // 5. Explicitly pausing/revoking supervision for Loop A via HTTP stops auto-granting subsequent Loop A dispatches,
+    //    while Loop B remains unaffected and continues auto-granting.
+    const pauseRes = await fetch(`${h.httpBase}/api/steward/supervision/loop`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goalId: 'goal_sup_a', parentThreadId: loopA.id, enabled: false, reason: 'owner_revoked_in_loop' }),
+    });
+    assert.equal(pauseRes.status, 200);
+    const surfPaused = await h.ledger.inbox.surface({ goalId: 'goal_sup_a', parentThreadId: loopA.id });
+    assert.equal(surfPaused.loopSupervisionPaused, true);
+
+    const dispA2 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Child A2 after pause',
+      objective: 'Should stay ungranted',
+      returnRoute: routeA,
+    });
+    assert.equal(h.ledger.supervision.getTaskGrant(dispA2.task.id), null, 'paused loop must NOT auto-grant new tasks');
+
+    const dispB1 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsB,
+      title: 'Child B1 unaffected',
+      objective: 'Loop B still auto-grants',
+      returnRoute: routeB,
+    });
+    assert.ok(h.ledger.supervision.getTaskGrant(dispB1.task.id)?.revokedAt === null, 'Loop B must remain auto-granted');
+
+    // 6. Re-enabling Loop A resumes automatic grants for subsequent Loop A dispatches.
+    const resumeRes = await fetch(`${h.httpBase}/api/steward/supervision/loop`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goalId: 'goal_sup_a', parentThreadId: loopA.id, enabled: true }),
+    });
+    assert.equal(resumeRes.status, 200);
+    const dispA3 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Child A3 after resume',
+      objective: 'Should auto-grant again',
+      returnRoute: routeA,
+    });
+    assert.ok(h.ledger.supervision.getTaskGrant(dispA3.task.id)?.revokedAt === null, 'resumed loop must auto-grant again');
+
+    // 7. Turning OFF global supervision switch stops auto-granting across ALL loops.
+    const offRes = await fetch(`${h.httpBase}/api/general-settings`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: false }),
+    });
+    assert.equal(offRes.status, 200);
+    const dispB2 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsB,
+      title: 'Child B2 with global off',
+      objective: 'Should stay ungranted when global off',
+      returnRoute: routeB,
+    });
+    assert.equal(h.ledger.supervision.getTaskGrant(dispB2.task.id), null, 'global supervision OFF must NOT auto-grant');
+  } finally {
+    await h.close();
+  }
+});
+
+test('scoped main-conversation surface excludes self-thread live prompts while keeping child cards, concerns, followups, and unscoped inbox', async () => {
+  const h = await createHarness({ triggerApprovalOnKeyword: true });
+  try {
+    const main = await h.bindGoalThread('goal_self_filter', h.wsA, 'workspace_auto', 'Self Filter Goal');
+
+    // 1. Main thread itself ends a turn with `[进度] 需要你：...？`, and a dispatched child also asks a free-text question.
+    await h.manager.startTurn(main.id, { text: 'ask-free-text in main' });
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
+
+    const childDisp = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Child Question Worker',
+      objective: 'ask-free-text in child',
+      returnRoute: { channel: 'main_conversation', goalId: 'goal_self_filter', parentThreadId: main.id, originId: main.id },
+    });
+    const childId = childDisp.threadId!;
+    await waitFor(() => h.store.getThread(childId)?.status === 'idle');
+
+    await h.ledger.supervision.tick();
+
+    // Seed a reported concern & due follow-up targeting the main thread itself (must still surface!).
+    const ownConcern = h.ledger.inbox.createConcern({ title: 'Own concern', targetThreadId: main.id });
+    h.ledger.inbox.reportConcern({ id: ownConcern.id, summary: 'Concern ready' });
+    const ownFollowup = h.ledger.inbox.scheduleFollowup({ prompt: 'Check main later', afterMinutes: 0, threadId: main.id });
+
+    // Scoped surface WITH parentThreadId excludes main's own free_text_question, keeps child's question + main's concern/followup.
+    const scopedSurf = await h.ledger.inbox.surface({ goalId: 'goal_self_filter', parentThreadId: main.id });
+    assert.equal(
+      scopedSurf.inlineCards.some((c) => c.kind === 'free_text_question' && c.threadId === main.id),
+      false,
+      'main conversation surface must NOT project its own free_text_question back into its dock',
+    );
+    assert.equal(
+      scopedSurf.inlineCards.some((c) => c.kind === 'free_text_question' && c.threadId === childId),
+      true,
+      'main conversation surface MUST still project genuine child free_text_question cards',
+    );
+    assert.equal(
+      scopedSurf.inlineCards.some((c) => c.kind === 'concern_report' && c.concernId === ownConcern.id),
+      true,
+      'main conversation surface must keep concerns targeting main thread',
+    );
+    assert.equal(
+      scopedSurf.inlineCards.some((c) => c.kind === 'followup_due' && c.followupId === ownFollowup.id),
+      true,
+      'main conversation surface must keep due followups targeting main thread',
+    );
+
+    // Unscoped global Steward surface STILL includes main's free_text_question so global inbox can jump into it.
+    const globalSurf = await h.ledger.inbox.surface();
+    assert.equal(
+      globalSurf.inlineCards.some((c) => c.kind === 'free_text_question' && c.threadId === main.id),
+      true,
+      'unscoped Steward surface must keep main thread free_text_question',
+    );
+
+    // 2. Main thread's own live thread_input is also excluded when parentThreadId === main.id,
+    //    while unscoped global Steward surface still exposes it.
+    await h.manager.startTurn(main.id, { text: 'need-input self main' });
+    await waitFor(() => h.manager.inputs.listPending().some((p) => p.threadId === main.id));
+
+    const surfDuringSelfInput = await h.ledger.inbox.surface({ goalId: 'goal_self_filter', parentThreadId: main.id });
+    assert.equal(
+      surfDuringSelfInput.inlineCards.some((c) => c.kind === 'thread_input' && c.threadId === main.id),
+      false,
+      'main conversation surface must exclude its own native thread_input',
+    );
+    const globalDuringSelfInput = await h.ledger.inbox.surface();
+    assert.equal(
+      globalDuringSelfInput.inlineCards.some((c) => c.kind === 'thread_input' && c.threadId === main.id),
+      true,
+      'unscoped surface must still include main thread input',
+    );
+    const selfInput = h.manager.inputs.listPending().find((p) => p.threadId === main.id)!;
+    h.manager.inputs.answer(selfInput.inputId, { answers: { branch: ['main'] } }, true);
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
   } finally {
     await h.close();
   }

@@ -202,6 +202,55 @@ test('a rejected lifecycle preview remains visible after its menu closes and nev
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
 
+test('GoalLifecycle applies reversible stop in one click and keeps confirmation dialog for irreversible delete', async () => {
+  const saved = globalThis.fetch;
+  const savedDoc = (globalThis as Record<string, unknown>).document;
+  (globalThis as Record<string, unknown>).document = {
+    addEventListener() {},
+    removeEventListener() {},
+    body: { style: {} },
+  };
+  const paths: string[] = [];
+  let changed = 0;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    paths.push(url);
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      return Response.json({ proposal: { proposal_id: 'prop-life-1', status: 'preview_ready', summary: 'Lifecycle action' } });
+    }
+    if (url.endsWith('/api/loopx/api/actions/prop-life-1/apply')) {
+      return Response.json({ proposal: { proposal_id: 'prop-life-1', status: 'applied', summary: 'Lifecycle applied' } });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    // 1. Reversible stop applies immediately on menu click (preview + apply, zero extra dialog).
+    await act(async () => { renderer = create(createElement(GoalLifecycle, { token: 'tok', goal: goal('g-stop'), onChanged() { changed += 1; } })); });
+    const stopContent = renderer!.root.findByType(Popover).props.children(() => {}) as React.ReactElement<{ children: React.ReactNode }>;
+    const stopItem = React.Children.toArray(stopContent.props.children).find(child => React.isValidElement<{ className: string }>(child) && child.props.className === 'pop-item') as React.ReactElement<{ onClick: () => void }>;
+    await act(async () => { stopItem.props.onClick(); await tick(); await tick(); });
+    assert.equal(changed, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-menu-disclosure': 'open' }).length, 0);
+    await act(async () => renderer!.unmount());
+
+    // 2. Irreversible delete keeps explicit confirmation dialog and does not apply until confirmed.
+    const beforeDelete = paths.length;
+    await act(async () => { renderer = create(createElement(GoalLifecycle, { token: 'tok', goal: { ...goal('g-del'), activationState: 'stopped' }, onChanged() { changed += 1; } })); });
+    const delContent = renderer!.root.findByType(Popover).props.children(() => {}) as React.ReactElement<{ children: React.ReactNode }>;
+    const delItem = React.Children.toArray(delContent.props.children).find(child => React.isValidElement<{ className: string }>(child) && child.props.className === 'pop-item danger') as React.ReactElement<{ onClick: () => void }>;
+    await act(async () => { delItem.props.onClick(); await tick(); });
+    assert.equal(changed, 1, 'delete must not apply before explicit confirmation');
+    assert.equal(renderer!.root.findAllByProps({ 'data-menu-disclosure': 'open' }).length, 1);
+    assert.deepEqual(paths.slice(beforeDelete), ['/api/loopx/api/actions/preview']);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (savedDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+    else (globalThis as Record<string, unknown>).document = savedDoc;
+  }
+});
+
 test('opening a Goal files link expands LoopxGoalGroup and reads files once even after a prior manual collapse', async () => {
   const saved = globalThis.fetch;
   let fileRequests = 0;

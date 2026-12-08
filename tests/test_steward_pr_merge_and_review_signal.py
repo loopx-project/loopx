@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from typing import Any
 
@@ -348,13 +349,83 @@ def test_observe_github_repository_prs_fails_closed_on_page_error(monkeypatch) -
     monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", fake_run)
     observed = _observe_github_repository_prs("org/repo")
     assert observed == {"status": "unavailable", "repository": "org/repo"}
-    assert calls == 2
+    assert calls == 5
+
+    non_transient_calls = 0
+
+    def forbidden_run(cmd, **_kwargs):
+        nonlocal non_transient_calls
+        non_transient_calls += 1
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: HTTP 403\n")
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", forbidden_run)
+    assert _observe_github_repository_prs("org/repo") == {"status": "unavailable", "repository": "org/repo"}
+    assert non_transient_calls == 1
 
     def graphql_errors_run(cmd, **_kwargs):
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"errors": [{"message": "timeout"}]}), stderr="")
 
     monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", graphql_errors_run)
     assert _observe_github_repository_prs("org/repo") == {"status": "unavailable", "repository": "org/repo"}
+
+
+@pytest.mark.parametrize("coverage", ["missing", "invalid", "missing_number", "cursor_cycle"])
+def test_observe_github_repository_prs_rejects_incomplete_coverage(coverage) -> None:
+    first = _graphql_page([_graphql_node(_sample_pr(number=10))], has_next_page=True, end_cursor="p2")
+    last = _graphql_page([_graphql_node(_sample_pr(number=11))])
+    connection = last["data"]["repository"]["pullRequests"]
+    if coverage == "missing":
+        connection.pop("pageInfo")
+    elif coverage == "invalid":
+        connection["pageInfo"]["hasNextPage"] = "false"
+    elif coverage == "missing_number":
+        connection["nodes"][0].pop("number")
+    elif coverage == "cursor_cycle":
+        connection["pageInfo"].update(hasNextPage=True, endCursor="p2")
+    pages = iter([first, last])
+
+    def run(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(next(pages)), stderr="")
+
+    assert observe_github_repository_prs("org/repo", runner=run) == {
+        "status": "unavailable", "repository": "org/repo",
+    }
+
+
+def test_observe_github_repository_prs_steps_down_page_size_on_transient_gateway_errors() -> None:
+    attempts: list[tuple[int, str | None]] = []
+
+    def step_down_run(cmd, **_kwargs):
+        query_arg = next(arg for arg in cmd if arg.startswith("query="))
+        cursor_args = [arg.split("=", 1)[1] for arg in cmd if arg.startswith("cursor=")]
+        cursor = cursor_args[0] if cursor_args else None
+        page_match = re.search(r"first:\s*(\d+),", query_arg)
+        assert page_match is not None
+        page_size = int(page_match.group(1))
+        attempts.append((page_size, cursor))
+        if page_size == 50:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: HTTP 502\n")
+        if page_size == 25:
+            raise subprocess.TimeoutExpired(cmd, timeout=20)
+        if cursor is None:
+            body = _graphql_page(
+                [_graphql_node(_sample_pr(number=201))],
+                has_next_page=True,
+                end_cursor="cursor-page-2",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+        assert cursor == "cursor-page-2"
+        body = _graphql_page(
+            [_graphql_node(_sample_pr(number=202))],
+            has_next_page=False,
+            end_cursor=None,
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+
+    observed = observe_github_repository_prs("org/repo", runner=step_down_run)
+    assert observed["status"] == "ok"
+    assert [item["number"] for item in observed["items"]] == [201, 202]
+    assert attempts == [(50, None), (25, None), (15, None), (15, "cursor-page-2")]
 
 
 def test_observe_github_repository_prs_paginates_beyond_top_100_and_marks_truncation(monkeypatch) -> None:
@@ -1949,4 +2020,331 @@ def test_summarize_pr_approval_sources_and_signal_monitor_bucket_projection() ->
         "declared_gpt_openai": [9916],
         "formal_github_approved_no_declaration": [9865],
         "legacy_bilingual_no_declaration": [9771],
+    }
+
+
+def test_independent_review_contract_positive_and_negative_cases() -> None:
+    head = "e" * 40
+    old_head = "f" * 40
+
+    # 1. External contributor formal APPROVED without bilingual template or model declaration.
+    pr_contrib_formal = summarize_github_pr_signal({
+        **_sample_pr(number=10247, head_oid=head, author="loopx-agent", review_decision="APPROVED"),
+        "reviews": [{
+            "id": "PRR_ext_1",
+            "state": "APPROVED",
+            "submittedAt": "2026-12-07T09:00:00Z",
+            "body": "Looks good to me!",
+            "authorAssociation": "CONTRIBUTOR",
+            "author": {"__typename": "User", "login": "external-contrib"},
+            "commit": {"oid": head},
+        }],
+    })
+    assert pr_contrib_formal["review_summary"]["effective_verdict"] == "APPROVE"
+    assert pr_contrib_formal["review_summary"]["approval_sources"] == ["independent_review"]
+    assert pr_contrib_formal["review_summary"]["exact_head_reviews"][0]["independent_review"] is True
+    assert pr_contrib_formal["review_summary"]["exact_head_reviews"][0]["author_association"] == "CONTRIBUTOR"
+
+    # 2. Maintainer/collaborator non-author COMMENTED with valid structured bilingual APPROVE.
+    non_author_body = _valid_bilingual_body(
+        head_oid=head,
+        verdict="APPROVE",
+        author_owned=False,
+        reviewer="placeholder",
+    ).split("\n\n", 1)[1]
+    pr_commented_approve = summarize_github_pr_signal({
+        **_sample_pr(number=10259, head_oid=head, author="loopx-agent", review_decision="REVIEW_REQUIRED"),
+        "reviews": [{
+            "id": "PRR_ext_2",
+            "state": "COMMENTED",
+            "submittedAt": "2026-12-07T09:05:00Z",
+            "body": non_author_body,
+            "authorAssociation": "COLLABORATOR",
+            "author": {"__typename": "User", "login": "collab-reviewer"},
+            "commit": {"oid": head},
+        }],
+    })
+    assert pr_commented_approve["review_summary"]["effective_verdict"] == "APPROVE"
+    assert pr_commented_approve["review_summary"]["approval_sources"] == ["independent_review"]
+    assert pr_commented_approve["review_summary"]["exact_head_reviews"][0]["valid_verdict_review"] is True
+    assert pr_commented_approve["review_summary"]["exact_head_reviews"][0]["independent_review"] is True
+
+    # 3. Negative: unassociated NONE / FIRST_TIME_CONTRIBUTOR cannot qualify (formal or commented).
+    pr_unassociated = summarize_github_pr_signal({
+        **_sample_pr(number=10290, head_oid=head, author="loopx-agent", review_decision="APPROVED"),
+        "reviews": [
+            {
+                "id": "PRR_none_1",
+                "state": "APPROVED",
+                "submittedAt": "2026-12-07T09:10:00Z",
+                "body": "LGTM",
+                "authorAssociation": "NONE",
+                "author": {"__typename": "User", "login": "drive-by-user"},
+                "commit": {"oid": head},
+            },
+            {
+                "id": "PRR_ftc_2",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-07T09:11:00Z",
+                "body": non_author_body,
+                "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "first-timer"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_unassociated["review_summary"]["effective_verdict"] == "NONE"
+    assert pr_unassociated["review_summary"]["approval_sources"] == []
+
+    # 4. Negative: Bot actor (__typename=Bot or [bot]) cannot qualify as independent_review.
+    pr_bot = summarize_github_pr_signal({
+        **_sample_pr(number=10291, head_oid=head, author="loopx-agent", review_decision="APPROVED"),
+        "reviews": [{
+            "id": "PRR_bot_1",
+            "state": "APPROVED",
+            "submittedAt": "2026-12-07T09:12:00Z",
+            "body": "LGTM",
+            "authorAssociation": "MEMBER",
+            "author": {"__typename": "Bot", "login": "auto-approver"},
+            "commit": {"oid": head},
+        }],
+    })
+    assert pr_bot["review_summary"]["effective_verdict"] == "NONE"
+    assert pr_bot["review_summary"]["approval_sources"] == []
+
+    # 5. Negative: Stale-head contributor approval does not qualify on current head.
+    pr_stale = summarize_github_pr_signal({
+        **_sample_pr(number=10292, head_oid=head, author="loopx-agent", review_decision="APPROVED"),
+        "reviews": [{
+            "id": "PRR_stale_1",
+            "state": "APPROVED",
+            "submittedAt": "2026-12-07T08:00:00Z",
+            "body": "LGTM",
+            "authorAssociation": "OWNER",
+            "author": {"__typename": "User", "login": "repo-owner"},
+            "commit": {"oid": old_head},
+        }],
+    })
+    assert pr_stale["review_summary"]["effective_verdict"] == "NONE"
+    assert pr_stale["review_summary"]["stale_review_count"] == 1
+
+    # 6. Negative: Same-head unwithdrawn dissent still strictly blocks an independent_review approval.
+    pr_conflict = summarize_github_pr_signal({
+        **_sample_pr(number=10293, head_oid=head, author="loopx-agent", review_decision="REVIEW_REQUIRED"),
+        "reviews": [
+            {
+                "id": "PRR_ok_1",
+                "state": "APPROVED",
+                "submittedAt": "2026-12-07T09:00:00Z",
+                "body": "LGTM",
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "external-contrib"},
+                "commit": {"oid": head},
+            },
+            {
+                "id": "PRR_rc_2",
+                "state": "CHANGES_REQUESTED",
+                "submittedAt": "2026-12-07T09:05:00Z",
+                "body": "Please fix edge case",
+                "authorAssociation": "MEMBER",
+                "author": {"__typename": "User", "login": "core-maintainer"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_conflict["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert pr_conflict["review_summary"]["has_review_conflict"] is True
+    assert pr_conflict["review_summary"]["approval_sources"] == []
+
+    # 7. End-to-end TS steward_managed_mode bucket projection keeps both independent_review PRs
+    # (including CONFLICTING) and excludes negative cases.
+    observed = ChatConversationBindings._core(
+        "collaboration.steward.monitor.signal_observation",
+        {
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": False,
+                "include_inbox": False,
+                "pr_filter": {
+                    "exclude_drafts": True,
+                    "exclude_conflicting": False,
+                    "effective_verdicts": ["APPROVE"],
+                },
+            },
+            "repository_snapshot": {
+                "status": "ok",
+                "repository": "org/repo",
+                "items": [
+                    pr_contrib_formal,
+                    {**pr_commented_approve, "mergeable": "CONFLICTING"},
+                    pr_unassociated,
+                    pr_bot,
+                    pr_stale,
+                    pr_conflict,
+                ],
+            },
+            "observed_at": "2026-12-07T11:30:00Z",
+        },
+    )
+    assert observed["observation_incomplete"] is False
+    assert [item["number"] for item in observed["scoped_repository_items"]] == [10247, 10259]
+    assert observed["approval_source_buckets"] == {
+        "independent_review": [10247, 10259],
+    }
+
+    # 8. Negative (canonical review lifetime): a single eligible contributor's later structured
+    # COMMENTED APPROVE (with or without a model declaration) MUST NOT displace that same
+    # reviewer's still-active formal CHANGES_REQUESTED on the exact head, even when GitHub's
+    # reviewDecision rollup does not surface CHANGES_REQUESTED.
+    pr_same_actor_comment_after_rc = summarize_github_pr_signal({
+        **_sample_pr(number=10294, head_oid=head, author="loopx-agent", review_decision="REVIEW_REQUIRED"),
+        "reviews": [
+            {
+                "id": "PRR_same_rc_1",
+                "state": "CHANGES_REQUESTED",
+                "submittedAt": "2026-12-07T09:00:00Z",
+                "body": "Please fix edge case",
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+            {
+                "id": "PRR_same_comment_approve_2",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-07T09:05:00Z",
+                "body": non_author_body,
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_same_actor_comment_after_rc["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert pr_same_actor_comment_after_rc["review_summary"]["approval_sources"] == []
+    assert pr_same_actor_comment_after_rc["review_summary"]["latest_request_changes_review_id"] == "PRR_same_rc_1"
+
+    declared_non_author_body = _valid_bilingual_body(
+        head_oid=head,
+        verdict="APPROVE",
+        author_owned=False,
+        reviewer="model_agent · GPT-5.4 · OpenAI",
+    )
+    pr_same_actor_declared_comment_after_rc = summarize_github_pr_signal({
+        **_sample_pr(number=10295, head_oid=head, author="loopx-agent", review_decision="REVIEW_REQUIRED"),
+        "reviews": [
+            {
+                "id": "PRR_same_rc_decl_1",
+                "state": "CHANGES_REQUESTED",
+                "submittedAt": "2026-12-07T09:00:00Z",
+                "body": "Please fix edge case",
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+            {
+                "id": "PRR_same_comment_decl_2",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-07T09:06:00Z",
+                "body": declared_non_author_body,
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_same_actor_declared_comment_after_rc["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert pr_same_actor_declared_comment_after_rc["review_summary"]["approval_sources"] == []
+
+    # 9. Positive controls: formal APPROVED or DISMISSED followed by structured COMMENTED APPROVE
+    # DOES retire the same reviewer's prior formal CHANGES_REQUESTED.
+    pr_formal_approve_retires_rc = summarize_github_pr_signal({
+        **_sample_pr(number=10296, head_oid=head, author="loopx-agent", review_decision="APPROVED"),
+        "reviews": [
+            {
+                "id": "PRR_retire_rc_1",
+                "state": "CHANGES_REQUESTED",
+                "submittedAt": "2026-12-07T09:00:00Z",
+                "body": "Please fix edge case",
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+            {
+                "id": "PRR_retire_ok_2",
+                "state": "APPROVED",
+                "submittedAt": "2026-12-07T09:10:00Z",
+                "body": "LGTM now",
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_formal_approve_retires_rc["review_summary"]["effective_verdict"] == "APPROVE"
+    assert pr_formal_approve_retires_rc["review_summary"]["approval_sources"] == ["independent_review"]
+
+    pr_dismissed_then_comment_approve = summarize_github_pr_signal({
+        **_sample_pr(number=10297, head_oid=head, author="loopx-agent", review_decision="REVIEW_REQUIRED"),
+        "reviews": [
+            {
+                "id": "PRR_dismiss_rc_1",
+                "state": "CHANGES_REQUESTED",
+                "submittedAt": "2026-12-07T09:00:00Z",
+                "body": "Please fix edge case",
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+            {
+                "id": "PRR_dismiss_2",
+                "state": "DISMISSED",
+                "submittedAt": "2026-12-07T09:05:00Z",
+                "body": "Dismissed",
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+            {
+                "id": "PRR_dismiss_ok_3",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-07T09:10:00Z",
+                "body": non_author_body,
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "ext-reviewer"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_dismissed_then_comment_approve["review_summary"]["effective_verdict"] == "APPROVE"
+    assert pr_dismissed_then_comment_approve["review_summary"]["approval_sources"] == ["independent_review"]
+
+    observed_lifetime = ChatConversationBindings._core(
+        "collaboration.steward.monitor.signal_observation",
+        {
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": False,
+                "include_inbox": False,
+                "pr_filter": {
+                    "exclude_drafts": True,
+                    "exclude_conflicting": False,
+                    "effective_verdicts": ["APPROVE"],
+                },
+            },
+            "repository_snapshot": {
+                "status": "ok",
+                "repository": "org/repo",
+                "items": [
+                    pr_same_actor_comment_after_rc,
+                    pr_same_actor_declared_comment_after_rc,
+                    pr_formal_approve_retires_rc,
+                    pr_dismissed_then_comment_approve,
+                ],
+            },
+            "observed_at": "2026-12-07T11:30:00Z",
+        },
+    )
+    assert [item["number"] for item in observed_lifetime["scoped_repository_items"]] == [10296, 10297]
+    assert observed_lifetime["approval_source_buckets"] == {
+        "independent_review": [10296, 10297],
     }

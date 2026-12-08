@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -396,6 +397,41 @@ def test_pipx_distribution_preserves_the_pipx_owner(tmp_path: Path) -> None:
     assert "python -m pip" not in freshness["upgrade_command"]
 
 
+@pytest.mark.parametrize("installer", ["pip", "pipx"])
+@pytest.mark.parametrize("matched_release", [False, True, None],
+                         ids=["standalone", "version-constrained", "unqualified"])
+def test_core_upgrade_guidance_follows_installed_dependencies(
+    tmp_path: Path, installer: str, matched_release: bool | None,
+) -> None:
+    freshness = build_install_freshness(
+        command_path=tmp_path / "loopx",
+        release_root=None,
+        repo_root=tmp_path,
+        skills={},
+        python_distribution={
+            "available": True,
+            "kind": "python_distribution",
+            "version": "2.4.1",
+            "installer": installer,
+            "distribution_name": "loopx-core",
+            **({"requires_matched_release": matched_release} if matched_release is not None else {}),
+        },
+    )
+
+    assert freshness["python_distribution_installer"] == installer
+    if matched_release is True:
+        assert freshness["upgrade_command"] is None
+        assert "separate environment" in freshness["upgrade_guidance"]
+        assert "doctor --installation-only --deep" in freshness["upgrade_guidance"]
+        assert "Keep the current environment for rollback." in freshness["upgrade_guidance"]
+    elif matched_release is False:
+        command = freshness["upgrade_command"]
+        assert command.endswith("loopx-core\nloopx doctor")
+        assert "upgrade_guidance" not in freshness
+    else:
+        assert freshness["upgrade_command"] is None
+
+
 def test_unknown_distribution_installer_has_no_guessed_upgrade_command(tmp_path: Path) -> None:
     freshness = build_install_freshness(
         command_path=tmp_path / "loopx",
@@ -473,6 +509,23 @@ def test_current_python_console_script_is_recognized(
     monkeypatch.setattr("loopx.doctor.sys.argv", [str(console_script), "doctor"])
 
     assert current_script_invocation_path() == console_script.resolve()
+
+
+@pytest.mark.parametrize("matching_path", [True, False])
+def test_windows_console_script_uses_the_original_executable_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching_path: bool,
+) -> None:
+    console_script = tmp_path / "loopx.exe"
+    console_script.touch()
+    other_script = tmp_path / "other" / console_script.name
+    other_script.parent.mkdir()
+    other_script.touch()
+    original = console_script if matching_path else other_script
+    monkeypatch.setattr("loopx.doctor.os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr("loopx.doctor.sys.argv", [str(console_script.with_suffix("")), "doctor"])
+    monkeypatch.setattr("loopx.doctor.sys.orig_argv", ["python.exe", str(original), "doctor"])
+
+    assert current_script_invocation_path() == (console_script.resolve() if matching_path else None)
 
 
 def test_python_distribution_missing_skills_recommends_repair(tmp_path: Path) -> None:

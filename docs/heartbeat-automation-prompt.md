@@ -435,9 +435,15 @@ the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
 The recurring Codex App JSON loader can reuse standing instructions in the same
 native session and workspace. A successful shell hook supplies a private
-transcript cursor. At the next wake the loader checks the bounded native tool
-output following that cursor for the complete packet and matching body digest.
-A wrapper that returns only the exit code leaves the next wake in full.
+transcript cursor. At the next wake the loader checks at most 128 KiB from the
+cursor and stops at the next Turn. Later output beyond that window does not
+discard an already matched packet. Successful structured shell results can
+supply the complete packet and matching body digest. An exit code alone, a
+failed or truncated result, or a packet outside the window leaves the next wake
+in full. After a workspace move, the new workspace must present its own full
+packet and native root Turn records confirming its current workspace before the
+loader can shorten a wake there; a missing or conflicting Turn record keeps the
+full body, and general context replay retains its own workspace checks.
 A verified repeat carries the current scope, caller rules and admission commands.
 A changed body, unavailable evidence, session start, interruption or compaction
 restores the full instructions. Markdown always shows the full body. The
@@ -468,6 +474,15 @@ loopx-canary heartbeat-prompt \
 ```
 
 ### Opt-in native context delivery
+
+For trusted-owner Antigravity Steward, ordinary bound conversations can start
+without prefetching Goal status, detailed Todo lists or remote evidence. The
+prompt identifies deferred coverage and uses the host's permitted shell for
+reads the current request needs. Explicit LoopX work and collaboration still
+read Goal status before running. Set `context_delivery.antigravity_mode` to
+`off` or set `LOOPX_CONTEXT_DELIVERY=off` to restore eager prefetch.
+Restricted, read-only review and observation-only paths retain their existing
+coverage rules.
 
 `--context-delivery {off,on}` defaults to `on` for supported native Codex
 App/SSH and benchmark heartbeat entries. Save the machine setting as off or
@@ -726,8 +741,10 @@ retain its identity, and read back its prompt/status. Otherwise call it only whe
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args`; current payloads use
 `quota scheduler-ack-current` so LoopX re-reads the latest hint and owns the
-progression/reset state. The ACK settles that RRULE; an immediate final guard
-may verify the same target but must not be treated as another elapsed poll.
+progression/reset state. The ACK settles that RRULE. Its
+`post_ack_contract.owner=host` scopes the wait to the next scheduling decision.
+Follow the original Turn contract for work and settlement still due. An immediate
+final guard may verify the same target without advancing the poll clock.
 Attempt the host update at most once per hint and
 turn. If it fails or times out, do not retry or ACK; run
 `scheduler_hint.app_automation.failure_hint.cli_args` once to persist the failed

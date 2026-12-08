@@ -1,5 +1,5 @@
 {
-  "name": "@loopx/loochat-web",
+  "name": "@loopx/workbench-web",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsx --test test/*.test.ts",
-    "test:extensions:e2e": "node --test e2e/extensions.spec.mjs"
+    "test:extensions:e2e": "node --test e2e/extensions.spec.mjs",
+    "test:brand:e2e": "node --test --test-concurrency=1 e2e/loop-cycle-icon.spec.mjs"
   },
   "dependencies": {
     "@calli/ext-autotitle": "*",

@@ -100,7 +100,11 @@ export function turnScopedCliSettlementPlanPayload(params: JsonObject): JsonObje
   const steps = plan.ordered_steps as JsonObject[];
   const cli = composedCliSettlementChannel({settlement_plan: plan,
     next_cli_actions: steps.filter(step => step.kind === "durable_writeback" || step.kind === "quota_spend")
-      .map(step => step.command_template)});
+      .map(step => step.command_template),
+    ...(params.execution_preparation === undefined ? {} : {
+      execution_preparation: requireJsonObject(params.execution_preparation, "execution_preparation"),
+    }),
+  });
   if (jsonObject(cli.settlement_plan)?.schema_version !== COMPOSED_CLI_SETTLEMENT_PLAN_SCHEMA_VERSION)
     throw new Error("current CLI continuation requires a composed settlement plan");
   return cli.settlement_plan as JsonObject;
@@ -120,23 +124,21 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
   const scales = requireStringArray(params.delivery_batch_scale_choices, "delivery_batch_scale_choices");
   requireNonEmptyString(scales.map(scale => requireNonEmptyString(scale, "delivery batch scale")).join("|"),
     "delivery batch scale choices");
-  const inputHint = " Fill placeholders from the actual result: classification is a descriptive label; " +
+  const inputHint = " Fill placeholders from this Turn's result: descriptive classification; " +
     "scale=" + scales.join("|") + "; outcome=" + MATERIAL_DELIVERY_OUTCOMES.join("|") + ". " +
-    "surface_only cannot settle this Turn. Do not relabel preparation-only work as progress; " +
-    "continue authorized work within existing limits or report a genuine typed blocker. " +
-    "Set --delivery-boundary " + DELIVERY_BOUNDARIES.join("|") + " for the applicable case above. " +
-    "Add typed progress flags only when this Turn's evidence supports the observation. " +
-    "Use --progress-result-class " + PROGRESS_RESULT_CLASSES.join("|") +
-    ". For no_followup or exploration_exhausted, pass --progress-coverage-scope-id from verified scope coverage; " +
-    "exploration_exhausted also needs --progress-coverage-complete. For a final Todo, terminal closeout follows spend " +
-    "under its own plan step. A typed no_followup requires scope coverage beyond Todo completion. " +
-    "For blocked outcome_gap, --progress-work-item-id must match this plan's Todo/obligation id " +
-    "and --progress-blocker-id names the blocker. Repeat --progress-evidence-id for observed evidence identifiers. " +
-    "Use opaque public-safe IDs of 1-128 characters, starting with an ASCII letter/digit, then letters/digits or ._:/- " +
-    "(e.g. evidence:validation-1); an ID does not upload a file. " +
-    "Use --agent-vision-json <file> for the material vision packet; " +
-    "--vision-unchanged-reason <reason> only reuses an already evidence-linked vision. " +
-    "These are authoring choices, not defaults, proof of progress or new requirements.";
+    "surface_only cannot settle. Do not relabel preparation-only work as progress. " +
+    "Continue authorized work within its limits or report the actual typed blocker. " +
+    "Set --delivery-boundary " + DELIVERY_BOUNDARIES.join("|") + " for the applicable path. " +
+    "Use typed progress flags only when this Turn's evidence supports them. " +
+    "--progress-result-class " + PROGRESS_RESULT_CLASSES.join("|") + ". " +
+    "For no_followup or exploration_exhausted, pass --progress-coverage-scope-id from verified scope coverage. " +
+    "no_followup requires coverage beyond Todo completion; exploration_exhausted also needs --progress-coverage-complete. " +
+    "For a final Todo, terminal closeout follows spend under its own step. " +
+    "For blocked outcome_gap, match --progress-work-item-id to this plan's Todo/obligation and name the blocker with --progress-blocker-id. " +
+    "Repeat --progress-evidence-id for observed public-safe opaque IDs, 1-128 ASCII characters: start with a letter/digit, " +
+    "then use letters/digits or ._:/- (e.g. evidence:validation-1). IDs do not upload files. " +
+    "Use --agent-vision-json <file> for material Vision. --vision-unchanged-reason <reason> only reuses an evidence-linked Vision. " +
+    "Flags supply no defaults, proof of progress or new requirements.";
   const parsedGoalRef = params.goal_ref === undefined
     ? null
     : parseExactGoalRef(params.goal_ref);
@@ -185,16 +187,14 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
     validation.command_condition = "todo_deliverable_complete";
     const claimHint = managedClaim ? "Before task execution, prepare it with ordinary Todo claim: `" +
       requireNonEmptyString(commands.todo_claim, "todo_claim") +
-      "`. Reuse an already accepted current claim or explicit lease proof; keep the original " +
-      "claim_operation_id for managed progress/completion retries. claimed_by alone is not an execution lease. " +
-      "An expired, released or replaced execution requires normal ownership recovery; " +
-      "this plan neither acquires nor renews execution. " : "";
+      "`. Reuse an accepted current claim or explicit lease proof. Keep the original claim_operation_id for managed progress/completion retries. " +
+      "claimed_by alone does not confer a lease. Recover an expired, released or replaced lease through normal ownership recovery. " +
+      "This plan cannot acquire or renew execution. " : "";
     validation.precondition = claimHint + "validate the original Todo deliverable; when complete, run ordinary Todo completion " +
       "with its original declaration and current lease before writeback/spend. Use --evidence for " +
       "an artifact pointer; --result-file requires approved Goal acceptance criteria bound to this Todo, " +
-      "not merely a Todo validator. Link known follow-up work with --successor-todo-id <existing-id>. No invented successor " +
-      "or --no-follow-up is required. Todo done does not settle the Turn. " +
-      "Keep an unfinished Todo open with its original declaration.";
+      "not merely a Todo validator. Link a known successor with --successor-todo-id <existing-id>. No invented successor or --no-follow-up is required. " +
+      "Todo done does not settle the Turn. Keep an unfinished Todo open with its original declaration.";
   }
   const steps: SettlementStep[] = [
     validation,
@@ -209,11 +209,10 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
               ? "semantic_closeout_command_template with --agent-vision-json"
               : "--delivery-boundary semantic_closeout") +
             " for new decision evidence, route change or Todo completion. " +
-            "Bind new evidence produced or obtained by this admitted work to its artifact/input in fresh Vision/path_delta " +
-            "with --agent-vision-json, including continue/no_change when retaining the route. " +
+            "Bind new evidence from this admitted work to its artifact/input in fresh Vision/path_delta with --agent-vision-json, " +
+            "including continue/no_change when retaining the route. " +
             "Use this same Turn; no new guard or binding. Follow the remaining plan, then yield for freshly guarded continuation. ") +
-        "Prior-feedback readback, bookkeeping and deterministic repetition without new information are context, " +
-        "not this Turn's progress; use them to advance the task first. " +
+        "Use prior-feedback readback, bookkeeping and deterministic repetition without new information to advance work before claiming progress. " +
         (!inFlight && identity.binding_kind === "todo" ? VISION_MATERIAL_CLOSEOUT_HINT + " " : "") +
         "Route elimination needs evidence; failure alone is not progress. outcome_gap requires " +
         "semantic_closeout plus blocked + blocker/evidence IDs and continuation checks." + monitorGuidance + inputHint,

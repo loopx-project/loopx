@@ -26,6 +26,7 @@ def test_narrower_rules_and_new_paths_keep_existing_owners():
         ("future-module/new.ts", "@huangruiteng"),
         ("loopx/control_plane/new.ts", "@huangruiteng"),
         ("apps/presentation/dashboard/new.tsx", "@maxliux5"),
+        ("deprecated/dashboard/new.tsx", "@maxliux5"),
         ("loopx/extensions/lark/new.py", "@steven-kid"),
         (".github/CODEOWNERS", "@huangruiteng"),
         (".github/GOVERNANCE.md", "@huangruiteng"),

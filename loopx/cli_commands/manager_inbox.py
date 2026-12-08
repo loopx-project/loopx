@@ -7,6 +7,7 @@ from ..agent_registry import registered_agent_ids_for_goal
 from ..control_plane.collaboration.inbox import acknowledge
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
+from ..file_lock import lock_timeout_error_fields
 from ..presentation.answer_instruction import collaboration_answer_instruction
 
 
@@ -128,7 +129,12 @@ def _markdown_with_first_page(opening: dict, *, path: Path, reader: Path, reader
     return _render_read_markdown(opening)
 
 
-def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
+def _read_markdown(
+    result: dict,
+    *,
+    runtime_root: Path,
+    max_inline_output_bytes: int | None = None,
+) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
         NATIVE_CONTEXT_OUTPUT_ENV,
@@ -137,10 +143,15 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
     )
 
     limit = NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES
+    page_bytes, output_bytes = native_context_page_budget()
+    if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
+        page_bytes = output_bytes = limit
+
     view = _share_item_guidance(result)
     body = _render_read_markdown(view)
     size = len((body + os.linesep).encode("utf-8"))
-    if size <= limit:
+    inline_limit = limit if max_inline_output_bytes is None else max_inline_output_bytes
+    if size <= min(inline_limit, output_bytes):
         return body, True
 
     from ..command_invocation import current_loopx_cli_argv
@@ -159,11 +170,6 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
             path = Path(reference["path"])
             digest = reference["sha256"]
             reader_argv = current_loopx_cli_argv()
-            page_bytes, output_bytes = native_context_page_budget()
-            # Use the generated host declaration only for the captured reader.
-            # The Markdown opening also has to fit when no tool budget is known.
-            if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
-                page_bytes = output_bytes = limit
             direct_command = context_capture_read_command(path, digest,
                 page_bytes=page_bytes, max_page_output_bytes=output_bytes, reader_argv=reader_argv)
             opening = {"ok": True, "read_complete": False, "sha256": digest, "command": direct_command,
@@ -175,7 +181,7 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
                     "--page-bytes and --max-page-output-bytes. "
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
                     + "Apply any shared_item_guidance to the items on this page. After the page is complete, "
-                      "follow its next_cursor, operation_handoff_next_cursor, or native_child_results.next_cursor with the original Inbox command. "
+                      "follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. "
                       "A captured page is not request adoption, result consumption or completion."}
             if private_capture_supported():
                 try:
@@ -293,15 +299,22 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--related-todo-id", action="append", default=[])
     parser.add_argument("--evidence-id", action="append", default=[])
     parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
+    parser.add_argument(
+        "--max-inline-output-bytes",
+        type=int,
+        help="For Markdown read: verified per-call tool output budget for an inline page. "
+             "The host's native declaration also limits it.",
+    )
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=8)
-    parser.add_argument("--cursor", help="For read: continue with the previous request, bound peer result or native child result cursor.")
+    parser.add_argument("--cursor", help="For read: continue with a request, peer result or native child result cursor.")
     parser.add_argument("--operation-cursor", help="For read: continue the independent original-operation page.")
     parser.add_argument("--decision", choices=("adopt", "defer", "reject", "no_change"))
     parser.add_argument("--reason")
 
 
 def handle_manager_inbox(args, registry_path, runtime_root):
+    fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     try:
         context_directory = getattr(args, "codex_context_dir", None)
         context_root = getattr(args, "codex_context_root", None)
@@ -310,6 +323,12 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         remainder = getattr(args, "remaining_work", None)
         resume = getattr(args, "resume_when", None)
         attention_only = getattr(args, "attention_only", False)
+        max_inline_output_bytes = getattr(args, "max_inline_output_bytes", None)
+        if max_inline_output_bytes is not None:
+            if args.manager_inbox_action != "read" or fmt != "markdown":
+                raise ValueError("--max-inline-output-bytes requires a Markdown read")
+            if max_inline_output_bytes <= 0:
+                raise ValueError("--max-inline-output-bytes must be positive")
         if getattr(args, "escalate_after_seconds", None) is not None and args.manager_inbox_action != "reconciliation":
             raise ValueError("--escalate-after-seconds requires reconciliation")
         if attention_only and (args.manager_inbox_action != "read" or getattr(args, "request_id", None) is not None):
@@ -633,10 +652,13 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             **exc.details,
         }
     except (OSError, ValueError) as exc:
-        result = {"ok": False, "error": str(exc)}
-    fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
+        result = {"ok": False, "error": str(exc), **lock_timeout_error_fields(exc)}
     if args.manager_inbox_action == "read" and fmt == "markdown" and result["ok"]:
-        body, ok = _read_markdown(result, runtime_root=runtime_root)
+        body, ok = _read_markdown(
+            result,
+            runtime_root=runtime_root,
+            max_inline_output_bytes=max_inline_output_bytes,
+        )
         print(body)
         return 0 if ok else 1
     print(json.dumps(result, ensure_ascii=False, indent=2))

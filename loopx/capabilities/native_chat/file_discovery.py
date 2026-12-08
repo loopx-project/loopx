@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Lock
-from typing import Any, TypeVar, cast
+from typing import Literal, Protocol, TypedDict, TypeVar, cast
 
 from .file_discovery_backlog import (
     QuotaBacklogObservationCache as QuotaBacklogObservationCache,
@@ -35,6 +35,7 @@ from .file_discovery_media import (
     reply_image_attachment as reply_image_attachment,
     reply_image_directory as reply_image_directory,
     reply_image_workspace as reply_image_workspace,
+    strip_turn_attachment_bytes as strip_turn_attachment_bytes,
 )
 
 
@@ -242,12 +243,15 @@ class FileChatDiscovery:
         project: Callable[[Path, _RowDictT], _RowDictT | None],
         known_fingerprints: Mapping[Path, tuple[int, ...]] | None = None,
         copy_cached: bool = True,
+        mirror_to: FileChatDiscovery | None = None,
     ) -> Iterator[tuple[Path, _RowDictT, tuple[int, ...] | None]]:
         seen: set[Path] = set()
         with self._lock:
             cached_snapshot = dict(self._directories.setdefault(directory, {}))
         updates: dict[Path, tuple[tuple[int, ...], dict[str, object]]] = {}
+        mirrored: dict[Path, tuple[tuple[int, ...], dict[str, object]]] = {}
         removals: set[Path] = set()
+        should_mirror = mirror_to is not None and mirror_to is not self
         exhausted = False
         try:
             for path in paths:
@@ -265,6 +269,8 @@ class FileChatDiscovery:
                     saved = None
                 if saved is not None:
                     cached_view = cast(_RowDictT, saved[1])
+                    if should_mirror and before is not None:
+                        mirrored[path] = before, saved[1]
                     yield path, (_clone_cached_view(cached_view) if copy_cached else cached_view), before
                     continue
                 # Preserve the owning reader's missing/unreadable/strict behavior.
@@ -291,6 +297,19 @@ class FileChatDiscovery:
                     if exhausted:
                         for path in entries.keys() - seen:
                             del entries[path]
+            if should_mirror and (removals or updates or mirrored or exhausted):
+                assert mirror_to is not None
+                with mirror_to._lock:
+                    mirror_entries = mirror_to._directories.setdefault(directory, {})
+                    for path in removals:
+                        mirror_entries.pop(path, None)
+                    for path, record in mirrored.items():
+                        mirror_entries[path] = record[0], _clone_cached_view(record[1])
+                    for path, record in updates.items():
+                        mirror_entries[path] = record[0], _clone_cached_view(record[1])
+                    if exhausted:
+                        for path in mirror_entries.keys() - seen:
+                            del mirror_entries[path]
 
     def rows(
         self,
@@ -340,28 +359,80 @@ def _project_selection_target(_path: Path, row: Mapping[str, object]) -> dict[st
     }
 
 
+class _SelectionRow(TypedDict):
+    binding_id: object
+    source_ref: object
+    selection_recorded: Literal[True]
+    selection_order: int
+    selection_target: dict[str, object] | None
+
+
+class _SelectionDiscoveryOwnerProtocol(Protocol):
+    root: Path
+
+    def pending(self) -> Sequence[Mapping[str, object]]: ...
+    def _request_paths(self) -> Iterable[Path]: ...
+
+
+class _RootStoreProtocol(Protocol):
+    root: Path
+
+
+class _ProjectContextsProtocol(Protocol):
+    conversation_bindings: object
+
+
+class _ExternalConversationControllerProtocol(Protocol):
+    store: _RootStoreProtocol
+    project_contexts: _ProjectContextsProtocol
+
+
+class _ExternalConversationsInstanceProtocol(Protocol):
+    controller: object
+    root: Path
+    bindings: object
+
+
+_ExtConvT = TypeVar("_ExtConvT", bound=_ExternalConversationsInstanceProtocol)
+
+
+def _selection_order_value(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _to_selection_row(item: Mapping[str, object], *, source_ref: object) -> _SelectionRow:
+    target = item.get("selection_target")
+    return {
+        "binding_id": item.get("binding_id"),
+        "source_ref": source_ref,
+        "selection_recorded": True,
+        "selection_order": _selection_order_value(item.get("selection_order", 0)),
+        "selection_target": cast(dict[str, object], target) if isinstance(target, dict) else None,
+    }
+
+
 def selection_rows_from_discovery(
-    owner: Any, *, default_pending: object, read_json: Callable[[Path], dict[str, Any]],
-) -> list[dict[str, Any]]:
+    owner: _SelectionDiscoveryOwnerProtocol,
+    *,
+    default_pending: object,
+    read_json: Callable[[Path], dict[str, object]],
+) -> list[_SelectionRow]:
     """Read agent-selection rows via FileChatDiscovery while honoring monkeypatched pending()."""
     if getattr(type(owner), "pending", None) is not default_pending:
-        return [
-            {
-                "binding_id": item.get("binding_id"),
-                "source_ref": (item.get("source") or {}).get("source_ref"),
-                "selection_recorded": True,
-                "selection_order": item.get("selection_order", 0),
-                "selection_target": item.get("selection_target"),
-            }
-            for item in owner.pending()
-            if item.get("selection_recorded")
-        ]
+        rows: list[_SelectionRow] = []
+        for item in owner.pending():
+            if not item.get("selection_recorded"):
+                continue
+            source = item.get("source")
+            source_ref = source.get("source_ref") if isinstance(source, Mapping) else None
+            rows.append(_to_selection_row(item, source_ref=source_ref))
+        return rows
     discovery = getattr(owner, "_selection_discovery", None)
-    if discovery is None:
+    if not isinstance(discovery, FileChatDiscovery):
         discovery = FileChatDiscovery()
-        owner._selection_discovery = discovery
+        setattr(owner, "_selection_discovery", discovery)
     return [
-        item
+        _to_selection_row(item, source_ref=item.get("source_ref"))
         for _, item in discovery.rows(
             owner.root, owner._request_paths(), read=read_json, project=_project_selection_target,
         )
@@ -370,16 +441,24 @@ def selection_rows_from_discovery(
 
 
 def latest_selection_target_from_discovery(
-    owner: Any, binding_id: str, source_ref: str, *, default_pending: object, read_json: Callable[[Path], dict[str, Any]],
-) -> dict[str, Any] | None:
+    owner: _SelectionDiscoveryOwnerProtocol,
+    binding_id: str,
+    source_ref: str,
+    *,
+    default_pending: object,
+    read_json: Callable[[Path], dict[str, object]],
+) -> dict[str, object] | None:
     choices = [
         item for item in selection_rows_from_discovery(owner, default_pending=default_pending, read_json=read_json)
-        if item.get("binding_id") == binding_id and item.get("source_ref") == source_ref
+        if item["binding_id"] == binding_id and item["source_ref"] == source_ref
     ]
-    return max(choices, key=lambda item: item.get("selection_order", 0)).get("selection_target") if choices else None
+    return max(choices, key=lambda item: item["selection_order"])["selection_target"] if choices else None
 
 
-def cached_external_conversations(cls: type[Any], controller: Any) -> Any:
+def cached_external_conversations(
+    cls: Callable[[_ExternalConversationControllerProtocol], _ExtConvT],
+    controller: _ExternalConversationControllerProtocol,
+) -> _ExtConvT:
     """Reuse one controller-scoped discovery cache across Turn reads without mutating stubs."""
     expected_root = controller.store.root / "external-requests"
     expected_bindings = controller.project_contexts.conversation_bindings
@@ -387,22 +466,24 @@ def cached_external_conversations(cls: type[Any], controller: Any) -> Any:
     if (
         cached is not None
         and type(cached) is cls
-        and cached.controller is controller
-        and cached.root == expected_root
-        and cached.bindings is expected_bindings
+        and getattr(cached, "controller", None) is controller
+        and getattr(cached, "root", None) == expected_root
+        and getattr(cached, "bindings", None) is expected_bindings
     ):
-        return cached
+        return cast(_ExtConvT, cached)
     instance = cls(controller)
     try:
-        controller._cached_external_conversations = instance
+        setattr(controller, "_cached_external_conversations", instance)
     except (AttributeError, TypeError):
         pass
     return instance
 
 
 def resolve_fresh_steward_flexible_allocation(
-    controller: Any, binding: Mapping[str, Any], source: Mapping[str, Any],
-) -> tuple[str, dict[str, Any] | None]:
+    controller: object,
+    binding: Mapping[str, object],
+    source: Mapping[str, object],
+) -> tuple[str, dict[str, object] | None]:
     """Select the flexible primary endpoint before opening a brand-new owner Steward Session."""
     fallback = str(binding["executor_endpoint_id"])
     if (
@@ -445,5 +526,5 @@ def resolve_fresh_steward_flexible_allocation(
         and allocation.get("configured_endpoint") == primary
         and allocation.get("executor_endpoint") == primary
     ):
-        return primary, dict(allocation)
+        return primary, {str(key): value for key, value in allocation.items()}
     return fallback, None

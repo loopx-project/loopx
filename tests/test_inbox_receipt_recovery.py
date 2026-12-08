@@ -10,8 +10,9 @@ import urllib.request
 import pytest
 
 from loopx.capabilities.manager_context.roundtrip import report
-from loopx.control_plane.collaboration.inbox import acknowledge, pending
-from loopx.control_plane.collaboration.peers import read_inbox, request
+from loopx.control_plane.collaboration.inbox import _root, acknowledge, pending
+from loopx.control_plane.collaboration.peers import read_inbox, read_turn_peer_returns, request
+from scripts.convert_peer_mailbox import convert
 
 
 @pytest.fixture
@@ -27,23 +28,52 @@ def exchange(tmp_path):
     healthy = request(tmp_path, registry, "delivery", "sender", "receiver", "other", brief)["request_id"]
     acknowledge(tmp_path, "delivery", "receiver", rid, "adopt", "Draft the survey")
     report(tmp_path, "delivery", "receiver", rid, "conclusion", "Draft ready; not published.")
-    # Reconstruct the pre-SQLite on-disk layout for these legacy file damage cases.
-    import sqlite3
-    from loopx.control_plane.collaboration.peer_mailbox import route_for_request
-    from contextlib import closing
-    from loopx.control_plane.collaboration.inbox import _root, _write
+    # Use a supported reverse export before exercising legacy File damage.
     store = _root(tmp_path)
-    database = store / "peer-mailbox-v1/messages.sqlite3"
-    with closing(sqlite3.connect(database)) as db:
-        for target, operation, body in db.execute("SELECT sender_scope, operation, body FROM requests"):
-            row = json.loads(body)
-            _write(store / "peer-operations" / target / (operation + ".json"), row)
-            _write(store / "roundtrips" / (row["request_id"] + ".json"), route_for_request(row))
-        for request_id, key, body in db.execute("SELECT request_id, result_key, body FROM results"):
-            _write(store / "replies" / request_id / (key + ".json"), json.loads(body))
-    database.unlink()
-    database.parent.rmdir()
+    assert convert(store.rename(store.with_name("sqlite-snapshot")), store, "file") == (2, 1)
     return tmp_path, registry, rid, healthy
+
+
+@pytest.mark.parametrize("bound_returns", [False, True], ids=["receiver-page", "requester-returns"])
+def test_inbox_resolves_one_runtime_revision_outside_the_goal_guard(exchange, monkeypatch, bound_returns):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import try_exclusive_file_lock
+
+    root, registry, rid, healthy = exchange
+    resolve = effect_runtime._runtime_fingerprint
+    dispatch = effect_runtime._request_with_info
+    guard_was_free = []
+    inbox_rpc_was_guarded = []
+
+    def guard_is_free():
+        with try_exclusive_file_lock(guard_path(registry, "delivery"), preserve_holder=True) as lock:
+            return lock is not None
+
+    def observe_resolution():
+        guard_was_free.append(guard_is_free())
+        return resolve()
+
+    def observe_dispatch(*args, **kwargs):
+        if kwargs["method"] == "collaboration.inbox.read":
+            inbox_rpc_was_guarded.append(not guard_is_free())
+        return dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", observe_resolution)
+    monkeypatch.setattr(effect_runtime, "_request_with_info", observe_dispatch)
+    if bound_returns:
+        page = read_turn_peer_returns(root, registry, "delivery", "sender",
+            turn_instance_id="sha256:" + "a" * 64, caller_goal_ref=None, cursor=None)
+        [result] = page["items"]
+        assert result["request_id"] == rid
+        assert result["read_token"]
+    else:
+        page = read_inbox(root, registry, "delivery", "receiver")
+        assert [item["request_id"] for item in page["items"]] == [healthy]
+        receipt_path = root / ".local/manager-context/reads" / f"{healthy}.json"
+        assert json.loads(receipt_path.read_text())["request_id"] == healthy
+    assert guard_was_free == [True]
+    assert inbox_rpc_was_guarded and all(inbox_rpc_was_guarded)
 
 
 @pytest.mark.parametrize("damage", ["json", "identity", "instance", "decision", "empty", "non_json_number"])
@@ -95,7 +125,7 @@ def test_unreadable_decision_is_not_a_new_request_or_a_terminal_ack(exchange):
 
 
 def test_legal_unicode_results_cannot_overflow_the_existing_receipt_bridge(exchange):
-    from loopx.control_plane.collaboration.inbox import _write
+    from loopx.control_plane.collaboration.inbox import _hash, _write
 
     root, _, rid, healthy = exchange
     entry = next((root / ".local/manager-context/entries").glob(f"*/{rid}.json"))
@@ -110,7 +140,9 @@ def test_legal_unicode_results_cannot_overflow_the_existing_receipt_bridge(excha
         _write(root / ".local/manager-context/decisions" / (request_id + ".json"),
             {**decision, "request_id": request_id})
         _write(root / ".local/manager-context/replies" / request_id / "conclusion.json",
-            {**result, "request_id": request_id, "text": "😀" * 20000})
+            {**result, "request_id": request_id,
+             "provider_delivery_id": "handoff." + _hash([request_id, "conclusion"]),
+             "text": "😀" * 20000})
     assert [item["request_id"] for item in pending(root, "delivery", "receiver")["items"]] == [healthy]
 
 

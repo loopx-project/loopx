@@ -9,6 +9,7 @@ import { Menu, type MenuEntry } from './Menu';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
 import { IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
 import { formatList, t } from '../i18n';
+import { goalOf } from '../loopx/launch';
 import { boardStage, snoozed, threadAttention, type BoardStage } from '../sidebar';
 
 interface Deps {
@@ -49,6 +50,8 @@ interface Deps {
   autotitle?: boolean;
   /** The board extension is installed and on: threads can be placed in its columns. */
   board?: boolean;
+  /** Typed predicate identifying Goal main conversations, which hide fork/handoff actions. */
+  isGoalMainThread?: (thread: Thread) => boolean;
 }
 
 type MenuState = { x: number; y: number; where: 'list' | 'page' } & ({ thread: Thread } | { section: Section });
@@ -66,7 +69,21 @@ type DialogState =
   | { kind: 'rename-section'; section: Section }
   | { kind: 'delete-section'; section: Section };
 
-export type ThreadAction = 'rename' | 'pin' | 'fork' | 'handoff' | 'fork-lightweight' | 'fork-subchat' | 'fork-tag' | 'archive' | 'restore' | 'delete';
+export type ThreadAction = 'rename' | 'pin' | 'done' | 'fork' | 'handoff' | 'fork-lightweight' | 'fork-subchat' | 'fork-tag' | 'archive' | 'restore' | 'delete';
+
+/**
+ * Typed predicate for Goal main conversations (never derived from title/text substrings).
+ * Goal main conversations do not expose fork/handoff actions.
+ */
+export function isGoalMainConversationThread(
+  thread: Thread,
+  mainGoalThreadIds?: ReadonlySet<string>,
+): boolean {
+  if (mainGoalThreadIds?.has(thread.id)) return true;
+  if (goalOf(thread)?.goalId) return true;
+  if (thread.loopxInfo && !thread.loopxInfo.missing && thread.loopxInfo.goalId) return true;
+  return false;
+}
 
 /** Why a thread cannot be forked right now, or null when it can. */
 export function forkBlocked(thread: Thread, turnId?: string): string | null {
@@ -83,7 +100,9 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board } = deps;
+  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, isGoalMainThread } = deps;
+  const isGoalMain = (thread: Thread): boolean =>
+    isGoalMainThread ? isGoalMainThread(thread) : isGoalMainConversationThread(thread);
   const machineId = useReferenceMachine(api?.demo ? null : api);
   const warmReferenceMachine = () => { if (api && !api.demo) void referenceMachine(api).catch(() => {}); };
   const copyReference = async (thread: Thread) => {
@@ -232,6 +251,12 @@ export function useThreadActions(deps: Deps) {
   };
 
   const run = (action: ThreadAction, thread: Thread) => {
+    if (
+      isGoalMain(thread) &&
+      (action === 'fork' || action === 'handoff' || action === 'fork-lightweight' || action === 'fork-subchat' || action === 'fork-tag')
+    ) {
+      return;
+    }
     switch (action) {
       case 'fork':
         return void openForkSheet(thread, 'fork');
@@ -245,6 +270,8 @@ export function useThreadActions(deps: Deps) {
         return setDialog({ kind: 'rename', thread });
       case 'pin':
         return void patch(thread, { pinned: !thread.pinned });
+      case 'done':
+        return void patch(thread, { done: !thread.doneAt });
       case 'archive':
         // The row is about to vanish; the undo is offered where the thread was noticed.
         return void patch(thread, { archived: true }, () => onArchived(thread));
@@ -296,6 +323,7 @@ export function useThreadActions(deps: Deps) {
   /** What a row's menu offers: how the thread sits in the list. As in ChatGPT and the Claude app,
    *  a row menu holds only row management, never the conversation's own tools. */
   const listItems = (thread: Thread): MenuEntry[] => {
+    const goalMain = isGoalMain(thread);
     const filed = sections.some((s) => s.id === thread.sectionId);
     const linkedTodoIds = new Set(todos.filter((todo) => todo.threads.some((it) => it.id === thread.id)).map((todo) => todo.id));
     const planChoices = todos.filter((todo) => !todo.parentId).slice(0, 30);
@@ -312,8 +340,11 @@ export function useThreadActions(deps: Deps) {
     });
     return [
       ...(!thread.archivedAt ? [
-        { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
-        { id: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, onSelect: () => run('handoff', thread) },
+        ...(!goalMain ? [
+          { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
+          { id: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, onSelect: () => run('handoff', thread) },
+        ] : []),
+        { id: 'done', label: thread.doneAt ? t('actions.unmarkDone') : t('actions.markDone'), icon: IconCheck, onSelect: () => run('done', thread) },
       ] : []),
       { id: 'pin', label: thread.pinned ? t('actions.unpin') : t('actions.pin'), icon: IconPin, onSelect: () => run('pin', thread) },
       {
@@ -324,7 +355,7 @@ export function useThreadActions(deps: Deps) {
       },
       snoozeMenu(thread),
       { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
-      ...(thread.forkGroup ? [
+      ...(thread.forkGroup && !goalMain ? [
         { id: 'fork-tag', label: t('actions.editForkTag'), icon: IconFork, onSelect: () => run('fork-tag', thread) },
         { id: 'fork-promote', label: t('actions.forkPromote'), icon: IconExternal, onSelect: () => void patch(thread, { forkGroup: null }) },
       ] : []),
@@ -389,7 +420,9 @@ export function useThreadActions(deps: Deps) {
 
   /** What the open thread's "…" offers: the conversation being read, plus the things worth doing
    *  to the thread itself while reading it, kept at the first level rather than behind a submenu. */
-  const pageItems = (thread: Thread): MenuEntry[] => [
+  const pageItems = (thread: Thread): MenuEntry[] => {
+    const goalMain = isGoalMain(thread);
+    return [
     { id: 'files', label: t('files.files'), icon: IconFiles, onSelect: () => onOpenFiles(thread) },
     ...(onOpenGit && !api?.demo ? [{ id: 'git', label: t('git.label'), icon: IconWorktree, onSelect: onOpenGit }] : []),
     { id: 'terminal', label: t('actions.terminal'), icon: IconTerminal, onSelect: onOpenTerminal },
@@ -426,7 +459,7 @@ export function useThreadActions(deps: Deps) {
         ...(api && !api.demo ? [{ id: 'copy-handover', label: t('handover.copy'), onSelect: () => void copy(api.handoverSummary(thread.id).then((r) => ('summary' in r ? r.summary : ''))) }] : []),
       ],
     },
-    ...(!thread.archivedAt
+    ...(!thread.archivedAt && !goalMain
       ? [
           { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
           { id: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, onSelect: () => run('handoff', thread) },
@@ -440,6 +473,7 @@ export function useThreadActions(deps: Deps) {
       : { id: 'archive', label: t('actions.archive'), icon: IconArchive, onSelect: () => run('archive', thread) },
     { id: 'delete', label: t('archive.delete'), icon: IconTrash, danger: true, onSelect: () => run('delete', thread) },
   ];
+  };
 
   const sectionItems = (section: Section): MenuEntry[] => [
     { id: 'rename', label: t('actions.renameSection'), icon: IconEdit, onSelect: () => setDialog({ kind: 'rename-section', section }) },

@@ -87,8 +87,12 @@ def test_outgoing_request_and_return_require_explicit_consumption(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("location", ["default", "root", "directory"])
-def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(tmp_path, monkeypatch, provider, location):
+@pytest.mark.parametrize(("location", "claim_via_hook"), [
+    ("default", False), ("root", False), ("directory", False), ("root", True),
+])
+def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
+    tmp_path, monkeypatch, provider, location, claim_via_hook,
+):
     from loopx.control_plane.turn_driver.codex_context import codex_context_directory, codex_context_hook
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
@@ -108,9 +112,19 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(tmp_path,
         "host_surface": "codex-app", "thread_id": session, "agent_id": AGENT_ID,
     }]
     registry.write_text(json.dumps(configured))
+    repository_bound = location == "root"
+    origin = "https://github.com/example/inbox-fixture.git"
+    if repository_bound:
+        state = project / configured["goals"][0]["state_file"]
+        state.write_text(state.read_text().replace(
+            "action_kind=validate -->",
+            "action_kind=validate task_domain=code task_repository=git:github.com/example/inbox-fixture -->",
+        ))
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
 
     subprocess.run(["git", "init", "-q", str(project)], check=True)
+    if repository_bound:
+        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", origin], check=True)
     subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture",
         "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-qm", "Fixture"], check=True)
     workspace = tmp_path / "work"
@@ -146,8 +160,9 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(tmp_path,
             root.mkdir(mode=0o700)
             location_args = ("--codex-context-root", str(root))
         context = codex_context_directory(root=str(root), create=True)
-    codex_context_hook(context, {"session_id": session, "cwd": str(project),
-        "hook_event_name": "SessionStart", "source": "startup"})
+    event = {"session_id": session, "cwd": str(project),
+        "hook_event_name": "SessionStart", "source": "startup"}
+    codex_context_hook(context, event)
     args = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
 
     def lease(action, *extra):
@@ -181,18 +196,38 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(tmp_path,
         *args, "--turn-instance-id", TURN_ID, cwd=workspace)
     assert code == 0 and preview["ok"], preview
     assert "acknowledge_command" not in preview["peer_returns"]["items"][0]
-    code, claim = _run_cli(registry, runtime, "todo", "claim", *args, "--todo-id", TODO_ID,
-        "--claimed-by", AGENT_ID, cwd=workspace)
-    assert code == 0 and claim["ok"], claim
+    if not claim_via_hook:
+        code, claim = _run_cli(registry, runtime, "todo", "claim", *args, "--todo-id", TODO_ID,
+            "--claimed-by", AGENT_ID, cwd=workspace)
+        assert code == 0 and claim["ok"], claim
+    turn_args = ["--begin-turn"] if claim_via_hook else ["--turn-instance-id", f" {TURN_ID} "]
     code, decision = _run_cli(registry, runtime, "quota", "should-run", *args, "--todo-id", TODO_ID,
-        "--codex-app", "--turn-instance-id", TURN_ID, "--context-delivery", "on",
+        "--codex-app", *turn_args, "--context-delivery", "on",
         "--decision-output-root", str(capture), *location_args, cwd=workspace)
     assert code == 0 and decision["ok"], decision
     assert decision["schema_version"] == "context_capture_navigation_v1"
+    if claim_via_hook:
+        initial = selected_context_values(read_capture(decision["first_read_command"]))
+        assert initial["/interaction_contract/agent_channel/delivery_allowed"] is False
+        completed = subprocess.run([
+            sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+            "--runtime-root", str(runtime), "--format", "json", "quota", "context-hook",
+            "--context-delivery", "on", "--runtime-profile", "codex_app_heartbeat", *location_args,
+        ], cwd=project, input=json.dumps({**event, "hook_event_name": "PostToolUse"}),
+            capture_output=True, text=True, timeout=60)
+        assert completed.returncode == 0, (completed.stdout, completed.stderr)
+        guidance = json.loads(completed.stdout)["hookSpecificOutput"]["additionalContext"]
+        receipt = json.loads(guidance.rsplit("Receipt: ", 1)[1])
+        assert receipt["event"] == "host_execution_prepared"
+        assert receipt["execution_preparation"]["state"] == "ready"
+        decision = receipt["context"]
+        assert decision["ok"], decision
     opening = selected_context_values(read_capture(decision["first_read_command"]))
     assert opening["/interaction_contract/agent_channel/delivery_allowed"] is True
     if "remaining_read_command" in decision:
         read_capture(decision["remaining_read_command"])
+    journal = json.loads((Path(context) / "session.json").read_text())
+    assert "inbox_workspace" not in journal["recovery"]
 
     # Simulate the native transport's platform in the real CLI subprocess.
     # The File and SQLite backends retain their actual host environment.
@@ -233,26 +268,38 @@ raise SystemExit(main())
     inbox_read = next(row for row in opening["/interaction_contract/agent_channel/required_reads"]
         if row["kind"] == "operator_inbox")
     inbox_argv = shlex.split(inbox_read["command"])
+    turn_index = inbox_argv.index("--turn-instance-id")
+    inbox_turn_id = inbox_argv[turn_index + 1]
+    if claim_via_hook:
+        assert inbox_turn_id.startswith("guided-start:")
+    else:
+        assert inbox_turn_id == TURN_ID
 
-    def inbox_items(*extra, cwd=workspace):
-        markdown = run_generated(shlex.join([*inbox_argv, *extra]), cwd=cwd)
+    def inbox_items(*extra, cwd=workspace, argv=inbox_argv):
+        markdown = run_generated(shlex.join([*argv, *extra]), cwd=cwd)
         delivery = json.loads(markdown.split("```json\n", 1)[1].split("\n```", 1)[0])
         if delivery.get("read_complete") is False:
             delivery = json.loads(read_capture(delivery["command"], cwd=cwd))
         return delivery.get("peer_returns", {}).get("items", [])
 
-    def inbox(*extra, cwd=workspace, request_id=rid):
-        return next(row for row in inbox_items(*extra, cwd=cwd) if row["request_id"] == request_id)
+    def inbox(*extra, cwd=workspace, request_id=rid, argv=inbox_argv):
+        return next(row for row in inbox_items(*extra, cwd=cwd, argv=argv) if row["request_id"] == request_id)
 
     assert "acknowledge_command" not in inbox(cwd=project)
-    assert "acknowledge_command" not in inbox("--turn-instance-id", "another-turn")
+    child = workspace / "subdirectory"
+    child.mkdir()
+    assert "acknowledge_command" not in inbox(cwd=child)
+    stale_argv = inbox_argv.copy()
+    stale_argv[turn_index + 1] = "another-turn"
+    assert "acknowledge_command" not in inbox(argv=stale_argv)
     different_location = tmp_path / "unregistered native location"
     different_location.mkdir(mode=0o700)
-    location_flag = location_args[0] if location_args else "--codex-context-dir"
+    location_flag = next((arg for arg in inbox_argv if arg in {"--codex-context-dir", "--codex-context-root"}),
+        "--codex-context-dir")
     assert "acknowledge_command" not in inbox(location_flag, str(different_location))
     with monkeypatch.context() as other:
         other.setenv("CODEX_THREAD_ID", "5f7143c7-0187-48ae-843c-a4434c545eef")
-        assert "acknowledge_command" not in inbox("--turn-instance-id", TURN_ID)
+        assert "acknowledge_command" not in inbox()
     with monkeypatch.context() as disabled:
         disabled.setenv("LOOPX_CONTEXT_DELIVERY", "off")
         assert "acknowledge_command" not in inbox()
@@ -261,16 +308,25 @@ raise SystemExit(main())
     registry.write_text(json.dumps(configured))
     assert "acknowledge_command" not in inbox()
     registry.write_bytes(original_registry)
+    current = lease("inspect")
+    assert bool(current.get("write_workspace")) is repository_bound
+    if repository_bound:
+        # The same physical directory can now describe a different repo.
+        remote = ["git", "-C", str(workspace), "remote", "set-url", "origin"]
+        subprocess.run([*remote, "https://github.com/example/other-fixture.git"], check=True)
+        try:
+            assert "acknowledge_command" not in inbox()
+        finally:
+            subprocess.run([*remote, origin], check=True)
     item = inbox()
     assert item["text"] == "The candidate passed."
     assert "acknowledge_command" in item
-    current = lease("inspect")
     owner = ("--owner", AGENT_ID, "--idempotency-key", current["idempotency_key"])
     renewed = lease("renew", *owner, "--expected-version", str(current["version"]))
     assert renewed["version"] > current["version"]
     assert item["acknowledge_command"] == inbox()["acknowledge_command"]
     ack = shlex.split(item["acknowledge_command"])
-    assert ack[ack.index("--turn-instance-id") + 1] == TURN_ID
+    assert ack[ack.index("--turn-instance-id") + 1] == inbox_turn_id
     code, refused = _run_cli(registry, runtime, "manager-inbox", "acknowledge-return", *args,
         "--request-id", rid, "--turn-instance-id", "another-turn",
         "--disposition", "accepted", cwd=workspace)
@@ -460,9 +516,12 @@ def test_before_work_reader_requires_exact_peer_delivery(flow):
 
     assert first_receipt["request_id"] == first
     assert first_receipt["result_key"] == "conclusion"
-    with pytest.raises(ValueError, match="peer return delivery receipt scope mismatch"):
-        read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
-    assert json.loads(second_delivery.read_bytes()) == wrong_result
+    damaged_receipt = second_delivery.read_bytes()
+    partial_view = read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
+    peer_returns = partial_view["peer_returns"]
+    assert peer_returns["unavailable_count"] == 1
+    assert [item["request_id"] for item in peer_returns["items"]] == [first]
+    assert second_delivery.read_bytes() == damaged_receipt
 
     second_delivery.write_text(json.dumps(legacy))
     read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
@@ -500,9 +559,13 @@ def test_separate_agent_has_no_access_to_another_receivers_agenda(flow):
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("reader_output_bytes", [5_000, 64_000])
+@pytest.mark.parametrize(("reader_output_bytes", "max_inline_output_bytes"), [
+    (5_000, None),
+    (64_000, None),
+    (64_000, 64_000),
+])
 def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
-    tmp_path, monkeypatch, provider, reader_output_bytes,
+    tmp_path, monkeypatch, provider, reader_output_bytes, max_inline_output_bytes,
 ):
     from loopx.control_plane.turn_driver.decision_capture import (
         read_context_read_reference,
@@ -574,6 +637,9 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     command = shlex.split(read["command"])
     assert command[0] == str(console)
     assert "--attention-only" in command
+    if max_inline_output_bytes is not None:
+        command.extend(["--max-inline-output-bytes", str(max_inline_output_bytes)])
+
     def invoke(argv, output_limit=12_000):
         result = subprocess.run(argv, cwd=project, capture_output=True, timeout=40)
         assert result.returncode == 0, result.stderr
@@ -586,11 +652,14 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
 
     cursor, seen, captured_pages, logical_pages = None, set(), 0, 0
     largest_reader_output = 0
+    captured_inbox_pages = 0
     while True:
-        stdout = invoke([*command, *(["--cursor", cursor] if cursor else [])])
+        stdout = invoke([*command, *(["--cursor", cursor] if cursor else [])], reader_output_bytes)
         page = json.loads(stdout.split("\n```json\n", 1)[1].removesuffix("\n```\n"))
         logical_pages += 1
         if "command" in page:
+            captured_inbox_pages += 1
+            assert len(stdout.encode("utf-8")) <= 5_000
             assert page["ok"] and not page["read_complete"] and "items" not in page
             reader = shlex.split(page["command"])
             assert reader[:3] == [str(console), "--cli-bin", str(console)] and "context-read" in reader
@@ -651,6 +720,7 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         if cursor is None:
             break
     assert seen == request_ids and logical_pages == 2 and captured_pages > 1
+    assert captured_inbox_pages == (1 if max_inline_output_bytes is not None else 2)
     if reader_output_bytes == 64_000:
         # The 23-request fixture fits in a handful of declared large pages.
         assert captured_pages <= 8
@@ -896,7 +966,10 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
         manager_read = next(item for item in required_reads if item["hook_id"] == "manager.context_inbox")
         manager_argv = shlex.split(manager_read["command"])
         assert "manager-inbox" in manager_argv and "read" in manager_argv
-        assert "--turn-instance-id" not in manager_argv
+        if delivery == "native_files":
+            assert manager_argv[manager_argv.index("--turn-instance-id") + 1] == turn_id
+        else:
+            assert "--turn-instance-id" not in manager_argv
         assert "--attention-only" in manager_argv
         assert manager_argv[manager_argv.index("--format") + 1] == "markdown"
         assert "Continue the linked work" not in json.dumps(content)

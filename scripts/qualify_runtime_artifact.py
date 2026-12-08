@@ -25,7 +25,7 @@ def observe_default_contract(source: Path) -> dict:
     """Observe the candidate's real default writer in an isolated release fixture.
 
     No model runs, active Goal or saved operator configuration participates.
-    Probe the ordinary invocation, with inline transport for direct schema inspection.
+    Observe explicit inline delivery and the ordinary native App capture on supported hosts.
     """
     source = source.resolve()
     with tempfile.TemporaryDirectory(prefix="loopx-default-contract-") as raw:
@@ -43,21 +43,58 @@ if Path(loopx.__file__).resolve().parents[1] != Path(sys.argv[2]):
     raise ValueError("Default contract probe imported another source")
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.terminal_settlement_tool_behavior import (
-    _build_fixture, TERMINAL_SETTLEMENT_FIXTURE_GOAL_ID, TERMINAL_SETTLEMENT_FIXTURE_AGENT_ID)
-try:
-    fixture = _build_fixture(Path(sys.argv[1]))
+    _build_fixture, TERMINAL_SETTLEMENT_FIXTURE_GOAL_ID, TERMINAL_SETTLEMENT_FIXTURE_AGENT_ID,
+    TERMINAL_SETTLEMENT_FIXTURE_TODO_ID)
+from loopx.control_plane.turn_driver.native_context_profile import private_capture_supported
+
+def quota(fixture, *args):
     result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
         "--registry", str(fixture.global_registry_path), "--runtime-root", str(fixture.runtime_root),
-        "quota", "should-run", "--goal-id", TERMINAL_SETTLEMENT_FIXTURE_GOAL_ID,
-        "--agent-id", TERMINAL_SETTLEMENT_FIXTURE_AGENT_ID, "--context-delivery", "off"],
-        cwd=fixture.project_root, capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
+        "quota", *args], cwd=fixture.project_root, capture_output=True, text=True,
+        encoding="utf-8", timeout=60, check=True)
     payload = json.loads(result.stdout)
-    if payload.get("ok") is not True or payload.get("goal_id") != TERMINAL_SETTLEMENT_FIXTURE_GOAL_ID:
+    if payload.get("ok") is not True:
+        raise ValueError("Runtime quota probe returned an unsuccessful result")
+    return payload
+
+try:
+    root = Path(sys.argv[1])
+    scope = ("--goal-id", TERMINAL_SETTLEMENT_FIXTURE_GOAL_ID,
+             "--agent-id", TERMINAL_SETTLEMENT_FIXTURE_AGENT_ID)
+    payload = quota(_build_fixture(root / "inline"), "should-run", *scope, "--context-delivery", "off")
+    if payload.get("goal_id") != TERMINAL_SETTLEMENT_FIXTURE_GOAL_ID:
         raise ValueError("Default writer probe did not return its original Goal")
     schema = payload.get("schema_version")
+    interaction_schema = payload.get("interaction_contract", {}).get("schema_version")
+    if private_capture_supported():
+        fixture = _build_fixture(root / "native")
+        captures = root / "captures"
+        session = root / "session"
+        for directory in (captures, session):
+            directory.mkdir(mode=0o700)
+        turn_id = "runtime-contract-native"
+        navigation = quota(fixture, "should-run", *scope, "--codex-app", "--turn-instance-id", turn_id,
+                           "--decision-output-root", str(captures), "--codex-context-dir", str(session))
+        if navigation.get("schema_version") != "context_capture_navigation_v1":
+            raise ValueError("Default native App quota did not return a captured Turn")
+        page = quota(fixture, "context-read", "--reference-file", navigation["recovery"]["reference_file"],
+                     "--select", "/schema_version", "--select", "/interaction_contract/schema_version",
+                     "--select", "/heartbeat_receipt/settlement_identity")
+        content = page["content"]
+        if (page.get("offset") != 0 or page.get("eof") is not True
+                or len(content.encode("utf-8")) != page.get("total_bytes")):
+            raise ValueError("Default native App Turn readback is incomplete")
+        selection = {entry["pointer"]: entry["value"] for entry in json.loads(content)["selections"]}
+        if (selection["/schema_version"] != schema
+                or selection["/interaction_contract/schema_version"] != interaction_schema):
+            raise ValueError("Default native App Turn disagrees with the inline contract")
+        identity = selection["/heartbeat_receipt/settlement_identity"]
+        expected = {"goal_id": TERMINAL_SETTLEMENT_FIXTURE_GOAL_ID, "agent_id": TERMINAL_SETTLEMENT_FIXTURE_AGENT_ID,
+                    "todo_id": TERMINAL_SETTLEMENT_FIXTURE_TODO_ID, "turn_instance_id": turn_id}
+        if any(identity.get(key) != value for key, value in expected.items()):
+            raise ValueError("Default native App Turn did not retain the fixture identity")
     print(json.dumps({"surface": "complete_turn" if schema == "loopx_turn_envelope_v1" else "quota_packet",
-        "schema_version": schema,
-        "interaction_schema_version": payload.get("interaction_contract", {}).get("schema_version")}))
+        "schema_version": schema, "interaction_schema_version": interaction_schema}))
 finally:
     restart_effect_runtime(wait_for_exit=True)
 ''', str(scratch / "fixture"), str(source)], cwd=source, env=env, capture_output=True,

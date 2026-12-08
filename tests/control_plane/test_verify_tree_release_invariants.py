@@ -5,13 +5,21 @@ Exercises shipped production owners without fake stores or persistence mocks:
 2. Stale `task-lease` generation isolation (`acquire` -> `renew`/`transfer` CAS) with clean historical readback.
 3. Basis-consistency context folding guard (`Stage-then-Swap` TS/Python owner + `VerifiedClose` basis digests -> `KeepRaw`).
 4. Turn settlement and `quota_spend` idempotent replay under identical effect identity on File + SQLite.
+5. Multi-agent deferred-resume presentation-budget independence (no peer starvation) on File + SQLite.
+6. Multi-agent peer-lane isolation against cross-peer unclaimed blocked successors on File + SQLite.
+7. Executable TypeScript VerifyTree spine and anti-drift guard.
+8. Canonical-checkout workspace_guard replan precedence and consecutive agent_workspace_repair bounce escalation on File + SQLite.
+9. Bounded review of an unbound Vision without breaking causal waits or original Turn replay.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
+from math import ceil
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +58,7 @@ from loopx.todos import complete_goal_todo, list_goal_todos, update_goal_todo
 from tests.capabilities.test_pr_wait_observation import _invoke_turn
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
+    initialize_canonical_source_fixture,
     isolate_sqlite_runtime,
     read_fixture_todos,
 )
@@ -580,7 +589,7 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
-    output_stmt = 'output_path.write_text(json.dumps(result), encoding="utf-8")'
+    output_stmt = 'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))'
     executable.write_text(
         executable.read_text().replace(
             output_stmt,
@@ -690,3 +699,434 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     )
     assert mismatch_replay["ok"] is False
     assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
+def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Invariant 5: presentation caps must never drop a peer's ready deferred todo."""
+    from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, cli, fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, state = fixture(tmp_path)
+    prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
+
+    deferred_rows: list[str] = []
+    # Other peers occupy the first 10 overdue ready deferred slots (exceeding limit=8).
+    for idx in range(5):
+        deferred_rows.append(
+            f"- [ ] [P1] Operations deferred task {idx}.\n"
+            + format_todo_metadata_line(
+                todo_id=f"todo_ops_ready_{idx}",
+                status="deferred",
+                task_class="advancement_task",
+                claimed_by="operations",
+                resume_when="resume_at:2026-01-01T00:00:00Z",
+            )
+        )
+    for idx in range(5):
+        deferred_rows.append(
+            f"- [ ] [P1] Value-scout deferred task {idx}.\n"
+            + format_todo_metadata_line(
+                todo_id=f"todo_scout_ready_{idx}",
+                status="deferred",
+                task_class="advancement_task",
+                claimed_by="value-scout",
+                resume_when="resume_at:2026-01-01T00:00:00Z",
+            )
+        )
+    # Target peer sits at slot #11 (past the global display cap of 8).
+    deferred_rows.append(
+        "- [ ] [P1] Target peer overdue deferred task.\n"
+        + format_todo_metadata_line(
+            todo_id="todo_target_peer_ready",
+            status="deferred",
+            task_class="advancement_task",
+            claimed_by=AGENT,
+            resume_when="resume_at:2026-01-01T00:00:00Z",
+        )
+    )
+    state.write_text(
+        prefix
+        + "## Agent Todo\n\n"
+        + "\n".join(deferred_rows)
+        + "\n\n## Completed Work Archive\n",
+        encoding="utf-8",
+    )
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    rc, guard = cli(
+        registry,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--turn-instance-id",
+        f"verifytree-deferred-fairness-{provider}",
+    )
+    assert rc == 0, guard
+    assert guard["should_run"] is True, guard
+    assert guard["effective_action"] == "successor_replan_required", guard
+    summary = guard["agent_todo_summary"]
+    assert summary["deferred_work_counts"]["ready_by_agent"][AGENT] == 1
+    assert summary["current_agent_deferred_resume_count"] == 1
+    assert any(
+        row["todo_id"] == "todo_target_peer_ready"
+        for row in guard["agent_scope_frontier"]["deferred_resume_candidates"]
+    )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
+def test_verify_tree_unclaimed_cross_peer_blocked_successor_does_not_park_other_agents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Invariant 6: unclaimed deferred work waiting on peer B must not park peer A."""
+    from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, cli, fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, state = fixture(tmp_path)
+    prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
+    state.write_text(
+        prefix
+        + "## Agent Todo\n\n"
+        + "- [ ] [P1] Peer-owned prerequisite C1.\n"
+        + format_todo_metadata_line(
+            todo_id="todo_peer_c1",
+            status="open",
+            task_class="advancement_task",
+            claimed_by="value-scout",
+        )
+        + "\n- [ ] [P1] Unclaimed historical C4 waiting on peer C1.\n"
+        + format_todo_metadata_line(
+            todo_id="todo_unclaimed_c4",
+            status="deferred",
+            task_class="advancement_task",
+            resume_when="todo_done:todo_peer_c1",
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    rc, guard = cli(
+        registry,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--turn-instance-id",
+        f"verifytree-cross-peer-unclaimed-{provider}",
+    )
+    assert rc == 0, guard
+    assert guard["should_run"] is True, guard
+    assert guard["effective_action"] == "autonomous_replan_required", guard
+    assert guard.get("agent_scope_frontier", {}).get("blocked_successor_wait_candidates", []) == []
+    assert guard["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("policy", ["as_needed", None], ids=["explicit", "omitted"])
+@pytest.mark.parametrize("scenario", ["cooldown", "elapsed", "independent_monitor", "typed_wait", "newer_evidence"])
+def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, scenario: str, policy: str | None,
+) -> None:
+    from test_replan_successor_guard_reentry import AGENT, GOAL, _fixture, _guard
+
+    linked_todo_id = "todo_scheduled_validation"
+    waiting = {
+        "schema_version": "todo_item_v0", "todo_id": linked_todo_id,
+        "status": "deferred", "role": "agent", "done": False, "archive_state": "active",
+        "source_section": "Agent Todo", "task_class": "advancement_task", "claimed_by": AGENT,
+        "text": "Validate the evidence when it becomes available.",
+        "resume_when": "resume_at:2099-01-01T00:00:00Z",
+    }
+    call, runtime, index = _fixture(
+        tmp_path, monkeypatch, provider, later_vision=True,
+        future_monitor=scenario in {"independent_monitor", "newer_evidence"},
+        initial_todos=[waiting] if scenario == "typed_wait" else None,
+    )
+    age = timedelta(minutes=5) if scenario in {"cooldown", "newer_evidence"} else timedelta(hours=2)
+    acknowledgement_at = datetime.now(timezone.utc).replace(microsecond=0) - age
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    for row in rows:
+        row["generated_at"] = acknowledgement_at.isoformat()
+        if vision := row.get("agent_vision"):
+            if policy is None:
+                del vision["vision_patch"]["advancement_policy"]
+            else:
+                vision["vision_patch"]["advancement_policy"] = policy
+            if scenario == "newer_evidence":
+                row["generated_at"] = (acknowledgement_at + timedelta(seconds=1)).isoformat()
+            vision["todo_delta"] = [f"retain:{linked_todo_id}"] if scenario == "typed_wait" else []
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    turn = f"verifytree-unbound-vision-{provider}-{scenario}-{policy or 'omitted'}"
+
+    first = call(
+        "quota", "should-run", "--codex-app", "--goal-id", GOAL,
+        "--agent-id", AGENT, "--turn-instance-id", turn, "--include-detail", "scheduler",
+    )
+    replay = _guard(call, turn)
+    frontier = first["goal_frontier_projection"]
+    if scenario == "cooldown":
+        assert first["should_run"] is False and replay["should_run"] is False
+        assert first["interaction_contract"]["agent_channel"]["must_attempt"] is False
+        assert "settlement_identity" not in first["heartbeat_receipt"]
+        due = datetime.fromisoformat(frontier["vision_recheck_deadline"]["next_due_at"])
+        assert due == acknowledgement_at + timedelta(hours=1)
+        hint = first["scheduler_hint"]
+        recheck = hint["cold_path_detail"]["frontier_recheck"]
+        assert recheck["frontier_recheck_source"] == "vision_acceptance_gap"
+        assert hint["app_automation"]["recommended_interval_minutes"] == ceil(recheck["frontier_recheck_after_seconds"] / 60)
+        from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+        for directory in ("native", "captures"):
+            (tmp_path / directory).mkdir(mode=0o700)
+        presented = call(
+            "quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
+            "--turn-instance-id", turn + "-next", "--context-delivery", "on",
+            "--codex-context-dir", str(tmp_path / "native"),
+            "--decision-output-root", str(tmp_path / "captures"),
+        )
+        assert presented["schema_version"] == "context_capture_navigation_v1"
+        next_policy = read_cli_policy_payload(json.dumps(presented), returncode=0)
+        assert next_policy["should_run"] is False
+        assert next_policy["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == hint["app_automation"]["recommended_interval_minutes"]
+    elif scenario == "typed_wait":
+        assert first["should_run"] is False and replay["should_run"] is False
+        assert first["vision_wait_state"]["resume_when"] == waiting["resume_when"]
+        assert "vision_recheck_deadline" not in frontier
+    else:
+        assert first["effective_action"] == "autonomous_replan_required"
+        assert first["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+        assert first["autonomous_replan_obligation"]["obligation_id"] != "replan-1111111111111111"
+        assert first["heartbeat_receipt"]["settlement_identity"] == replay["heartbeat_receipt"]["settlement_identity"]
+        assert "vision_recheck_deadline" not in frontier
+    assert not any(
+        event["event_kind"] == "quota_spend"
+        for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
+    )
+    if scenario != "elapsed":
+        return
+
+    identity = first["heartbeat_receipt"]["settlement_identity"]
+    added = call(
+        "todo", "add", "--goal-id", GOAL, "--claimed-by", AGENT, "--role", "agent",
+        "--task-class", "advancement_task", "--action-kind", "validate",
+        "--target-key", "verify-unresolved-evidence", "--text", "Verify the uncovered evidence.",
+        "--replan-obligation-id", identity["replan_obligation_id"], "--turn-instance-id", turn,
+    )
+    assert added["replan_transition"]["outcome"] == "new_runnable_successor"
+    packet = next(row["agent_vision"] for row in rows if "agent_vision" in row)
+    packet["todo_delta"] = [f"create:{added['todo_id']}"]
+    packet["path_delta"] = {
+        "schema_version": "goal_path_delta_v0", "outcome": "replan",
+        "prior_assumption": "The previously acknowledged evidence might cover the gap.",
+        "observed_reality": "The open acceptance has an independently verifiable next step.",
+        "changed": ["Validate the uncovered evidence."], "evidence_refs": ["evidence:uncovered-fixture"],
+    }
+    packet["stride_decision"] = first["replan_action_packet"]["stride_control"]["minimal_example"]
+    vision_path = tmp_path / "accepted-recheck-vision.json"
+    vision_path.write_text(json.dumps(packet), encoding="utf-8")
+    settled = call(
+        "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--turn-instance-id", turn, "--replan-obligation-id", identity["replan_obligation_id"],
+        "--classification", "Read the outstanding acceptance evidence",
+        "--progress-scope", "agent_lane", "--delivery-boundary", "semantic_closeout",
+        "--delivery-batch-scale", "single_surface", "--delivery-outcome", "outcome_progress",
+        "--agent-vision-json", str(vision_path), "--settle-turn", "--settlement-receipt",
+        "--progress-result-class", "advanced", "--progress-work-item-id", identity["replan_obligation_id"],
+        "--progress-evidence-id", "evidence:uncovered-fixture", "--no-global-sync", "--suppress-external-sinks",
+    )
+    assert settled["settlement_identity"] == identity
+    assert settled["settlement_progress"]["state"] == "settled"
+    assert _guard(call, turn)["should_run"] is False
+    assert sum(
+        event["event_kind"] == "quota_spend"
+        for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
+    ) == 1
+    assert _guard(call, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
+
+
+def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None:
+    """Invariant 7: executable TypeScript VerifyTree spine has zero orphan suites, ledgers, or RFC drift."""
+    smoke = REPO_ROOT / "examples" / "control_plane" / "verify-tree-drift-smoke.py"
+    env = dict(os.environ)
+    env["LOOPX_PRIVATE_VERIFY_TREES_DIR"] = ""
+    completed = subprocess.run(
+        [sys.executable, str(smoke), "--offline", "--format", "json"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["ok"] is True, report
+    assert report["packId"] == "loopx-self-host"
+    assert report["findings"] == []
+    bindings = {b["pack_id"]: b for b in report["externalPackBindings"]}
+    assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
+def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Invariant 8: workspace_guard never silences replanning, and consecutive bounces trip workspace_guard_stall."""
+    from loopx.control_plane.quota.decision_summary import resolve_quota_run_decision
+    from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    # Direct precedence check: workspace_guard never suppresses autonomous_replan_required
+    # while keeping normal_delivery_allowed, recovery_delivery_allowed, and workspace_repair_allowed False.
+    direct = resolve_quota_run_decision(
+        normal_delivery_allowed=True,
+        recovery_delivery_allowed=True,
+        self_repair_allowed=False,
+        stall_self_repair=None,
+        state="eligible",
+        quota={"state": "eligible"},
+        reason="eligible",
+        capability_gate=None,
+        capability_monitor_fallback=None,
+        workspace_guard={"reason": "canonical checkout blocks repository edits"},
+        automation_prompt_upgrade=None,
+        automation_prompt_upgrade_required=False,
+        replan_obligation={"required": True, "agent_id": AGENT},
+        goal_health_ok=True,
+        inbox_reply_due=False,
+        inbox_material_review_due=False,
+        agent_frontier_id=AGENT,
+        registered_agent_ids=[AGENT, "peer-b"],
+        goal_frontier_projection=None,
+        task_orchestration_contract=None,
+    )
+    assert direct.should_run is True
+    assert direct.replan_decision_allowed is True
+    assert direct.effective_action == "autonomous_replan_required"
+    assert direct.normal_delivery_allowed is False
+    assert direct.recovery_delivery_allowed is False
+    assert direct.workspace_repair_allowed is False
+
+    # End-to-end production CLI multi-wake bounce test in a canonical git checkout.
+    registry, runtime, state = fixture(tmp_path, with_vision=False)
+    project = state.parents[3]
+    config = json.loads(registry.read_text(encoding="utf-8"))
+    config["goals"][0]["coordination"]["registered_agents"] = [AGENT, "peer-b"]
+    registry.write_text(json.dumps(config), encoding="utf-8")
+
+    prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
+    state.write_text(
+        prefix
+        + "## Agent Todo\n\n"
+        + "- [ ] [P1] Implement scoped feature in independent worktree.\n"
+        + format_todo_metadata_line(
+            todo_id="todo_ws_bounce",
+            status="open",
+            task_class="advancement_task",
+            action_kind="implement",
+            claimed_by=AGENT,
+        )
+        + "\n\n## Completed Work Archive\n",
+        encoding="utf-8",
+    )
+    (project / ".gitignore").write_text(".loopx/\n.codex/\n", encoding="utf-8")
+    (project / "README.md").write_text("# Fixture Repo\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=project, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "verifytree@example.com"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "VerifyTree"], cwd=project, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/example/verifytree-fixture.git"],
+        cwd=project,
+        check=True,
+    )
+    subprocess.run(["git", "add", ".gitignore", "README.md"], cwd=project, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init fixture"], cwd=project, check=True, capture_output=True)
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    def run_guard(turn_id: str) -> dict[str, Any]:
+        from tests.control_plane.test_dated_vision_wait_cli import read_cli_policy_payload
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.entrypoint",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                "quota",
+                "should-run",
+                "--codex-app",
+                "--goal-id",
+                GOAL,
+                "--agent-id",
+                AGENT,
+                "--turn-instance-id",
+                turn_id,
+            ],
+            cwd=project,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "LOOPX_USAGE_PING": "0"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=90,
+        )
+        payload = read_cli_policy_payload(proc.stdout, returncode=proc.returncode)
+        assert proc.returncode == 0, (payload, proc.stderr)
+        return payload
+
+    # Wake 1: first-time workspace_guard behaves cleanly as a workspace relocation prompt.
+    wake1 = run_guard(f"ws-bounce-1-{provider}")
+    assert wake1["effective_action"] == "agent_workspace_repair", wake1
+    assert wake1["workspace_repair_allowed"] is True
+    assert wake1["normal_delivery_allowed"] is False
+    assert wake1["workspace_guard"]["current_workspace"] == "canonical_checkout"
+    assert wake1["heartbeat_receipt"]["stall_observation"] == "not_applicable"
+    assert "workspace_guard_stall" not in wake1
+
+    # Wake 2: second bounce records observable bounce state without tripping threshold=2 yet.
+    wake2 = run_guard(f"ws-bounce-2-{provider}")
+    assert wake2["effective_action"] == "agent_workspace_repair", wake2
+    assert wake2["workspace_repair_allowed"] is True
+    assert wake2["workspace_guard_stall"]["detected"] is False
+    assert wake2["workspace_guard_stall"]["consecutive_bounces"] == 1
+    assert wake2["heartbeat_receipt"]["stall_observation"] == "workspace_guard_bounce_observed"
+
+    # Wake 3: >= 2 consecutive bounces trip workspace_guard_stall and escalate to autonomous replan
+    # while keeping workspace_guard intact and all delivery/repo-edit lanes closed.
+    wake3 = run_guard(f"ws-bounce-3-{provider}")
+    assert wake3["effective_action"] == "autonomous_replan_required", wake3
+    assert wake3["should_run"] is True
+    assert wake3["normal_delivery_allowed"] is False
+    assert wake3["recovery_delivery_allowed"] is False
+    assert wake3["workspace_repair_allowed"] is False
+    assert wake3["workspace_guard"]["current_workspace"] == "canonical_checkout"
+    assert wake3["workspace_guard_stall"]["detected"] is True
+    assert wake3["workspace_guard_stall"]["consecutive_bounces"] == 2
+    assert wake3["heartbeat_receipt"]["stall_observation"] == "workspace_guard_stall_escalated"
+    assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"

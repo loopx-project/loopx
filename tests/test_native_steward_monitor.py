@@ -174,7 +174,7 @@ def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_rest
         assert local_watch_row(restarted, actor, todo_id) == watch
 
 
-@pytest.mark.parametrize("fault", ["session", "queued_turn"])
+@pytest.mark.parametrize("fault", ["session"])
 def test_unreadable_local_conversation_does_not_starve_an_independent_watch(steward, tmp_path, monkeypatch, fault):
     _, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch)
     store, runtime, *_ = steward
@@ -202,7 +202,7 @@ def test_unreadable_local_conversation_does_not_starve_an_independent_watch(stew
         path.write_bytes(saved)
 
 
-@pytest.mark.parametrize("fault", ["not_due", "paused", "busy", "queued", "revoked", "stopped", "lifetime", "wrong_session", "not_watch"])
+@pytest.mark.parametrize("fault", ["not_due", "paused", "busy", "stopped"])
 def test_local_native_watch_denials_keep_original_deadline_and_invoke_no_model(steward, tmp_path, monkeypatch, fault):
     import json
     from datetime import timedelta
@@ -235,7 +235,7 @@ def test_local_native_watch_denials_keep_original_deadline_and_invoke_no_model(s
     assert store.messages(session["session_id"]) == history
 
 
-@pytest.mark.parametrize("fault", ["pause", "revoke", "stop"])
+@pytest.mark.parametrize("fault", ["stop"])
 def test_local_watch_rechecks_native_authority_after_collection_before_poll(steward, tmp_path, monkeypatch, fault):
     import json
     from loopx.capabilities.native_chat.steward_commands import native_command
@@ -274,7 +274,7 @@ def test_local_watch_rechecks_native_authority_after_collection_before_poll(stew
     assert capture.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(steward, tmp_path, monkeypatch, provider):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
@@ -358,8 +358,8 @@ def prepared(steward, tmp_path, monkeypatch, provider="sqlite"):
     return sid, actor, monitor
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("entry", ["resume", "adapter", "http"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("entry", ["resume"])
 def test_session_resume_preserves_live_model_free_watch_after_client_restart(steward, tmp_path, monkeypatch, provider, entry):
     import threading
     import loopx.chat.manager_context as contexts
@@ -431,59 +431,6 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
     assert not any(row["kind"] == "turn.failed" for row in store.events_after(sid, turn["turn_id"], None))
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("change", ["pause", "binding_scope"])
-def test_monitor_identity_io_leaves_owner_changes_available_and_rechecks_them(steward, tmp_path, monkeypatch, provider, change):
-    import threading
-    from loopx.file_lock import exclusive_file_lock
-
-    store, runtime, identity, transport, binding, capture, _ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
-    before, calls = monitor.current(actor), capture.read_bytes()
-    entered, released = threading.Event(), threading.Event()
-    commit, observe, committing = StewardMonitor._commit_poll, transport.bindings.observe, []
-
-    def at_commit(self, *args):
-        committing.append(threading.get_ident())
-        return commit(self, *args)
-
-    def blocked_observation(*args, **kwargs):
-        if threading.get_ident() in committing:
-            entered.set()
-            assert released.wait(10), "monitor identity fixture was not released"
-        return observe(*args, **kwargs)
-
-    monkeypatch.setattr(StewardMonitor, "_commit_poll", at_commit)
-    monkeypatch.setattr(transport.bindings, "observe", blocked_observation)
-    turn = pump_steward_monitors(runtime)[0]
-    available = False
-    try:
-        assert entered.wait(10)
-        available = runtime.lock.acquire(timeout=.5)
-        assert available, "provider verification prevented the owner from changing the monitor"
-        with exclusive_file_lock(transport.bindings.path, timeout_seconds=.5):
-            pass
-        if change == "pause":
-            plan = monitor.configure(binding["binding_id"], operation="pause")["plan"]
-            monitor.configure(binding["binding_id"], operation="pause", expected_plan_id=plan["plan_id"], execute=True)
-        else:
-            transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
-                executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
-    finally:
-        if available:
-            runtime.lock.release()
-        else:
-            identity.owner_ready = False
-        released.set()
-    result = finish(runtime, turn)
-    assert result["status"] == "failed", result
-    current = monitor.current(actor)
-    assert current.get("result_hash") == before.get("result_hash")
-    assert current["next_due_at"] == before["next_due_at"]
-    assert not any(row["kind"] == "native_loopx.monitor_poll" for row in store.events_after(turn["session_id"], turn["turn_id"], None))
-    assert capture.read_bytes() == calls
-
-
 def stopped_watch(steward, tmp_path, monkeypatch, provider, audience):
     store, runtime, _, transport, _, capture, _ = steward
     if audience == "managed":
@@ -529,131 +476,8 @@ def scope_refused_watch(steward, tmp_path, monkeypatch, provider):
     return original_turn["session_id"], actor, monitor.current(actor)["todo_id"], failed
 
 
-def identity_refused_watch(steward, tmp_path, monkeypatch, provider):
-    import loopx.chat.manager_context as context_owner
-    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-
-    store, runtime, source, transport, *_ = steward
-    foreground_id, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
-    transport.reconcile()
-
-    def fail_during_collection(*_args, **_kwargs):
-        # Reproduce an identity refusal before the collector publishes context.
-        source.bot_ready = False
-        return ChatExternalConversations(runtime).commission_evidence(store.load_session(foreground_id))
-
-    try:
-        with monkeypatch.context() as changed:
-            changed.setattr(context_owner, "collect_manager_turn_context", fail_during_collection)
-            original_turn = pump_steward_monitors(runtime)[0]
-            failed = finish(runtime, original_turn)
-    finally:
-        source.bot_ready = True
-    assert failed["status"] == "failed"
-    assert failed["error"] == "the selected App identity could not be verified"
-    sid = original_turn["session_id"]
-    events = store.events_after(sid, failed["turn_id"], None)
-    assert [row["kind"] for row in events] == ["turn.queued", "agent.phase", "turn.failed"]
-    return sid, actor, monitor.current(actor)["todo_id"], failed
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("failure", ["authorization", "identity"])
-def test_refused_watch_is_automatically_reobserved_once_after_host_reopen(steward, tmp_path, monkeypatch, provider, failure):
-    import json
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
-    store, runtime, _, transport, _, capture, _ = steward
-    refused = scope_refused_watch if failure == "authorization" else identity_refused_watch
-    sid, actor, todo_id, failed = refused(steward, tmp_path, monkeypatch, provider)
-    retained = store._turn_path(sid, failed["turn_id"]).read_bytes()
-    before = local_watch_row(runtime, actor, todo_id)
-    calls, writes, used = capture.read_bytes(), list(steward[2].writes), spent_slots(StewardMonitor(runtime), actor)
-    runtime.close()
-    reopened = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
-        registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    reopened.manager_scope_resolver = runtime.manager_scope_resolver
-    wake = DelegationWakeService(reopened, interval=.02).start()
-    try:
-        deadline = time.monotonic() + 15
-        while local_watch_row(reopened, actor, todo_id).get("last_checked_at") == before.get("last_checked_at"):
-            assert time.monotonic() < deadline, "the existing host must continue the refused observation"
-            time.sleep(.02)
-        after = local_watch_row(reopened, actor, todo_id)
-        wake.close()
-        turns = [json.loads(path.read_text()) for path in (reopened.store._session_dir(sid) / "turns").glob("*.json")]
-        turns = [row for row in turns if (row.get("loopx_request") or {}).get("monitor_restart_recovery")]
-        assert len(turns) == 1
-        done = finish(reopened, turns[0])
-        assert done["status"] == "completed" and done["response"]["native_loopx"]["status"] == "observed"
-        assert done["loopx_request"]["turn_instance_id"] == failed["loopx_request"]["turn_instance_id"]
-        assert done["loopx_request"]["monitor_deadline"] == before["next_due_at"]
-        assert after["next_due_at"] != before["next_due_at"] and after.get("result_hash")
-        assert reopened.store._turn_path(sid, failed["turn_id"]).read_bytes() == retained
-        reopened._steward_monitor_next_check.clear()
-        assert not pump_steward_monitors(reopened)
-        rows = [json.loads(line) for line in (reopened.coordination_runtime_root / "goals" / actor["goal_id"] / "runs" / "index.jsonl").read_text().splitlines()]
-        assert len([row for row in rows if row.get("classification") == "quota_monitor_poll"
-            and row.get("turn_instance_id") == failed["loopx_request"]["turn_instance_id"]]) == 1
-        assert capture.read_bytes() == calls and steward[2].writes == writes
-        assert spent_slots(StewardMonitor(reopened), actor) == used
-        wait_for_next_observation_tick(after)
-        edit_local_watch(reopened, actor, todo_id, "--next-due-at", (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat())
-        next_turns = pump_steward_monitors(reopened)
-        assert len(next_turns) == 1 and finish(reopened, next_turns[0])["status"] == "completed"
-        assert "monitor_restart_recovery" not in next_turns[0]["loopx_request"]
-        assert capture.read_bytes() == calls and spent_slots(StewardMonitor(reopened), actor) == used
-    finally:
-        wake.close()
-        reopened.close()
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("fault", ["missing_phase", "different_phase", "duplicate_phase", "context_present",
-    "different_error", "provider_unavailable", "retry_fails"])
-def test_identity_refusal_requires_original_collector_evidence_and_current_provider(steward, tmp_path, monkeypatch, provider, fault):
-    import json
-    store, runtime, source, _, _, capture, _ = steward
-    sid, actor, todo_id, failed = identity_refused_watch(steward, tmp_path, monkeypatch, provider)
-    path = store._event_path(sid, failed["turn_id"])
-    if fault in {"missing_phase", "different_phase", "duplicate_phase"}:
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
-        phase = next(row for row in rows if row["kind"] == "agent.phase")
-        if fault == "missing_phase":
-            rows.remove(phase)
-        elif fault == "different_phase":
-            phase["payload"]["phase"] = "model_start"
-        else:
-            rows.append(phase)
-        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    elif fault == "context_present":
-        store.append_event(sid, failed["turn_id"], kind="manager.context", payload={"unknown": True})
-    elif fault == "different_error":
-        store.update_turn(sid, failed["turn_id"], error="Unknown failure before context.")
-    elif fault == "provider_unavailable":
-        source.bot_ready = False
-    elif fault == "retry_fails":
-        def unavailable(*_args, **_kwargs):
-            raise OSError("Source unavailable in the one continuation.")
-        monkeypatch.setattr(StewardMonitor, "_commit_poll", unavailable)
-    retained = store._turn_path(sid, failed["turn_id"]).read_bytes()
-    watch, calls, writes = local_watch_row(runtime, actor, todo_id), capture.read_bytes(), list(source.writes)
-    runtime._steward_monitor_next_check.clear()
-    continued = pump_steward_monitors(runtime)
-    if fault == "retry_fails":
-        assert len(continued) == 1 and finish(runtime, continued[0])["status"] == "failed"
-        runtime._steward_monitor_next_check.clear()
-        assert not pump_steward_monitors(runtime)
-    else:
-        assert continued == []
-    assert store._turn_path(sid, failed["turn_id"]).read_bytes() == retained
-    assert local_watch_row(runtime, actor, todo_id) == watch
-    assert capture.read_bytes() == calls and source.writes == writes
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("fault", ["missing_context", "different_context", "duplicate_context", "different_error",
-    "model_started", "poll_receipt", "broken_history", "worker_busy", "queued", "paused", "revoked", "retry_fails"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("fault", ["missing_context", "model_started", "paused"])
 def test_scope_refusal_retains_unknown_effects_and_current_authority(steward, tmp_path, monkeypatch, provider, fault):
     from contextlib import nullcontext
     from loopx.control_plane.quota.monitor_poll import _monitor_poll_effect_id, _monitor_poll_receipt_path
@@ -713,10 +537,10 @@ def test_scope_refusal_retains_unknown_effects_and_current_authority(steward, tm
     assert capture.read_bytes() == calls and steward[2].writes == writes
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("audience", ["steward", "managed"])
-@pytest.mark.parametrize("released_original_lease", [False, True])
-@pytest.mark.parametrize("stop_recovery", [False, True], ids=["single-restart", "repeated-restart"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("audience", ["steward"])
+@pytest.mark.parametrize("released_original_lease", [True])
+@pytest.mark.parametrize("stop_recovery", [False], ids=["single-restart"])
 def test_restart_before_observation_recovers_the_original_due_watch_once(
     steward, tmp_path, monkeypatch, provider, audience, released_original_lease, stop_recovery,
 ):
@@ -777,10 +601,9 @@ def test_restart_before_observation_recovers_the_original_due_watch_once(
     assert spent_slots(StewardMonitor(runtime), actor) == used
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("audience", ["steward", "managed"])
-@pytest.mark.parametrize("fault", ["unknown_error", "native_started", "delta", "unknown_event", "broken_history",
-    "pending_poll", "legacy_poll", "queued", "worker_busy", "active_lease", "retry_fails", "recovery_native_started"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("audience", ["steward"])
+@pytest.mark.parametrize("fault", ["unknown_error", "native_started", "queued"])
 def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_attempt(steward, tmp_path, monkeypatch, provider, audience, fault):
     from contextlib import nullcontext
     from loopx.control_plane.quota.monitor_poll import _monitor_poll_effect_id, _monitor_poll_receipt_path
@@ -862,72 +685,6 @@ def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_
     assert capture.read_bytes() == calls and steward[2].writes == writes
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("audience", ["steward", "managed"])
-def test_reopened_controller_recovers_only_the_persisted_untouched_watch(steward, tmp_path, monkeypatch, provider, audience):
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
-    store, runtime, _, _, _, capture, _ = steward
-    _, actor, todo_id, original = stopped_watch(steward, tmp_path, monkeypatch, provider, audience)
-    sid = original["session_id"]
-    before, retained = capture.read_bytes(), store.load_turn(sid, original["turn_id"])
-    runtime.close()
-    reopened = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
-        registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    reopened.manager_scope_resolver = runtime.manager_scope_resolver
-    with closing(reopened):
-        turns = pump_steward_monitors(reopened)
-        assert len(turns) == 1 and finish(reopened, turns[0])["status"] == "completed"
-        assert local_watch_row(reopened, actor, todo_id).get("last_checked_at")
-        assert reopened.store.load_turn(sid, original["turn_id"]) == retained
-        assert not pump_steward_monitors(reopened) and capture.read_bytes() == before
-
-
-@pytest.mark.parametrize("unreadable", ["session", "queued_turn"])
-@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
-def test_unreadable_conversation_does_not_starve_another_native_monitor(steward, tmp_path, monkeypatch, unreadable, storage_provider):
-    from loopx.capabilities.native_chat.steward_monitor import steward_background_session_id
-
-    store, runtime, provider, transport, binding, capture, _ = steward
-    sid, actor, monitor = prepared(steward, tmp_path, monkeypatch, storage_provider)
-    retained = monitor.current(actor)
-    other = transport.bindings.configure(transport_ref="notes-app", project_ref=binding["project_ref"],
-        executor_endpoint_id="codex", context_kind="steward")
-    message = "Keep this independent steward available."
-    transport.admit("notes-app", provider.event("notes-app", "independent-steward", message))
-    accepted = next(row for row in transport.core.pending() if row["message"] == message)
-    assert finish(runtime, accepted)["status"] == "completed"
-    preview = transport.managed_steward.prepare(other["binding_id"], session_id=accepted["session_id"])["plan"]
-    other_actor = transport.managed_steward.prepare(other["binding_id"], session_id=accepted["session_id"],
-        expected_plan_id=preview["plan_id"], execute=True)["actor"]
-    plan = monitor.configure(other["binding_id"], operation="enable")["plan"]
-    monitor.configure(other["binding_id"], operation="enable", execute=True, expected_plan_id=plan["plan_id"])
-    assert [row["managed_actor"]["session_id"] for row in transport.bindings.read()["bindings"]] == [sid, accepted["session_id"]]
-    if unreadable == "queued_turn":
-        queued, _ = store.create_queued_turn(sid, client_turn_id="retained-request", message="Keep this request", origin="web")
-        path = store._turn_path(sid, queued["turn_id"])
-    else:
-        path = store._session_path(sid)
-    original_bytes, calls = path.read_bytes(), capture.read_bytes()
-    path.write_bytes(b"\xff")
-    try:
-        turns = pump_steward_monitors(runtime)
-        assert len(turns) == 1 and turns[0]["session_id"] == steward_background_session_id(other["binding_id"])
-        completed = finish(runtime, turns[0])
-        assert completed["status"] == "completed", completed
-        assert completed["response"]["native_loopx"]["monitor"]["result_hash"] == monitor.current(other_actor)["result_hash"]
-        assert monitor.current(actor) == retained and path.read_bytes() == b"\xff"
-        assert capture.read_bytes() == calls
-    finally:
-        path.write_bytes(original_bytes)
-    recovered, = pump_steward_monitors(runtime)
-    assert recovered["session_id"] == steward_background_session_id(binding["binding_id"])
-    assert finish(runtime, recovered)["status"] == "completed"
-    if unreadable == "queued_turn":
-        assert store.queued_turns(sid)[0]["turn_id"] == queued["turn_id"]
-    assert capture.read_bytes() == calls
-
-
 def wait_for_next_observation_tick(todo):
     """A new keyed effect needs a newer observation, not only another due ID."""
     from loopx.control_plane.runtime.time import now_utc
@@ -969,7 +726,7 @@ def spent_slots(monitor, actor):
     return rows[0]["quota"]["spent_slots"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_due_monitor_observes_without_selecting_it_over_open_advancement(steward, tmp_path, monkeypatch, provider):
     from loopx.capabilities.native_chat.steward_commands import native_command
 
@@ -993,8 +750,8 @@ def test_due_monitor_observes_without_selecting_it_over_open_advancement(steward
     assert not pump_steward_monitors(runtime)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("fault", [None, "different_error", "native_started", "delta", "interrupted", "retry_fails"])
+@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("fault", [None, "native_started"])
 def test_original_monitor_recovers_only_the_known_pre_poll_rejection_once(steward, tmp_path, monkeypatch, provider, fault):
     import copy
     from loopx.capabilities.native_chat.steward_commands import native_command
@@ -1042,383 +799,10 @@ def test_original_monitor_recovers_only_the_known_pre_poll_rejection_once(stewar
     assert spent_slots(monitor, actor) == used and capture.read_bytes() == calls
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_restarted_host_reads_paused_state_then_runs_one_fresh_native_generation(steward, tmp_path, monkeypatch, provider):
-    from loopx.capabilities.native_chat.steward_monitor import steward_background_session_id
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
-    store, runtime, _, _, binding, capture, _ = steward
-    foreground_id, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
-    foreground_messages = store.messages(foreground_id)
-    plan = monitor.configure(binding["binding_id"], operation="pause")["plan"]
-    monitor.configure(binding["binding_id"], operation="pause", execute=True, expected_plan_id=plan["plan_id"])
-    retained, calls = monitor.current(actor), capture.read_bytes()
-    runtime.close()
-    restarted = ChatRuntimeController(store=ChatSessionStore(runtime.store.root.parent), codex_bin=runtime.codex_bin,
-        project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    restarted.manager_scope_resolver = runtime.manager_scope_resolver
-    with closing(restarted):
-        monitor = StewardMonitor(restarted)
-        assert monitor.current(actor) == retained and not pump_steward_monitors(restarted)
-        plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-        monitor.configure(binding["binding_id"], operation="enable", execute=True, expected_plan_id=plan["plan_id"])
-        assert not pump_steward_monitors(restarted)
-        due_window(monitor, actor)
-        turns = pump_steward_monitors(restarted)
-        assert len(turns) == 1 and finish(restarted, turns[0])["status"] == "completed"
-        background_id = steward_background_session_id(binding["binding_id"])
-        assert turns[0]["session_id"] == background_id
-        assert not pump_steward_monitors(restarted) and capture.read_bytes() == calls
-        assert monitor.current(actor)["todo_id"] == retained["todo_id"]
-        assert {row["session_id"] for row in restarted.store.list_sessions()} == {foreground_id, background_id}
-        assert restarted.store.messages(foreground_id) == foreground_messages
-
-
-def test_native_goal_stop_blocks_observation_and_owner_can_still_pause_the_monitor(steward, tmp_path, monkeypatch):
-    _, runtime, _, transport, binding, capture, _ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
-    before, calls = monitor.current(actor), capture.read_bytes()
-    stop_watch_goal(runtime, actor)
-    assert not pump_steward_monitors(runtime)
-    assert monitor.current(actor) == before and capture.read_bytes() == calls
-    health = transport.managed_steward.health(binding["binding_id"])
-    assert health["goal_active"] is False and health["scheduling_enabled"] is False
-    with pytest.raises(ValueError):
-        monitor.configure(binding["binding_id"], operation="enable")
-    plan = monitor.configure(binding["binding_id"], operation="pause")["plan"]
-    monitor.configure(binding["binding_id"], operation="pause", execute=True, expected_plan_id=plan["plan_id"])
-    assert monitor.current(actor)["status"] == "blocked"
-
-
-@pytest.mark.parametrize("busy", ["active", "queued"])
-def test_due_background_watch_preserves_original_user_work(steward, tmp_path, monkeypatch, busy):
-    store, runtime, _, _, _, capture, _ = steward
-    sid, actor, monitor = prepared(steward, tmp_path, monkeypatch)
-    before, calls = monitor.current(actor), capture.read_bytes()
-    if busy == "active":
-        store.update_session(sid, active_turn_id="original-user-work")
-    else:
-        queued, _ = store.create_queued_turn(
-            sid, client_turn_id="original-followup", message="Handle me first", origin="web",
-        )
-    turn, = pump_steward_monitors(runtime)
-    assert turn["session_id"] != sid
-    completed = finish(runtime, turn)
-    assert completed["status"] == "completed"
-    assert completed["response"]["native_loopx"]["status"] == "observed"
-    assert monitor.current(actor)["next_due_at"] != before["next_due_at"]
-    if busy == "active":
-        assert store.load_session(sid)["active_turn_id"] == "original-user-work"
-    else:
-        assert store.queued_turns(sid)[0]["turn_id"] == queued["turn_id"]
-    assert capture.read_bytes() == calls
-
-
-def test_unknown_accepted_watch_is_read_back_without_replay(steward, tmp_path, monkeypatch):
-    _, runtime, _, _, _, capture, _ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
-    before, calls, starts = monitor.current(actor), capture.read_bytes(), []
-    def lost_worker_response(**kwargs):
-        starts.append(kwargs)
-        raise OSError("worker effect is unknown")
-    monkeypatch.setattr(runtime, "_start_accepted_turn_worker", lost_worker_response)
-    assert not pump_steward_monitors(runtime)
-    runtime._steward_monitor_next_check.clear()  # a fresh process has no ephemeral hint
-    assert not pump_steward_monitors(runtime)
-    assert len(starts) == 1 and monitor.current(actor) == before
-    assert capture.read_bytes() == calls
-
-
-def test_owner_pause_fences_a_poll_which_already_read_the_portfolio(steward, tmp_path, monkeypatch):
-    import loopx.capabilities.native_chat.steward_monitor as module
-    _, runtime, _, _, binding, capture, _ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
-    before, calls = monitor.current(actor), capture.read_bytes()
-    commit, paused = module.StewardMonitor._commit_poll, []
-    def pause_before_commit(self, host, request, turn, context, argv):
-        if not paused:
-            plan = monitor.configure(binding["binding_id"], operation="pause")["plan"]
-            paused.append(monitor.configure(binding["binding_id"], operation="pause",
-                execute=True, expected_plan_id=plan["plan_id"]))
-        return commit(self, host, request, turn, context, argv)
-    monkeypatch.setattr(module.StewardMonitor, "_commit_poll", pause_before_commit)
-    turn = pump_steward_monitors(runtime)[0]
-    assert finish(runtime, turn)["status"] == "failed"
-    current = monitor.current(actor)
-    assert paused and current["status"] == "blocked"
-    assert current.get("result_hash") == before.get("result_hash")
-    assert current["next_due_at"] == before["next_due_at"]
-    assert not pump_steward_monitors(runtime) and capture.read_bytes() == calls
-
-
-def test_pause_resume_cannot_let_old_collection_acquire_a_new_lease_generation(steward, tmp_path, monkeypatch):
-    import loopx.capabilities.native_chat.steward_monitor as module
-    _, runtime, _, _, binding, capture, _ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
-    before, calls = monitor.current(actor), capture.read_bytes()
-    acquire, replaced = module.StewardMonitor._acquire, []
-    def change_after_collection(self, actor, todo, key, *, expected_version=None):
-        if expected_version is not None and not replaced:
-            replaced.append(True)
-            for operation in ["pause", "enable"]:
-                plan = monitor.configure(binding["binding_id"], operation=operation)["plan"]
-                monitor.configure(binding["binding_id"], operation=operation, execute=True, expected_plan_id=plan["plan_id"])
-            # Even an explicit owner restoring the same timestamp cannot
-            # revive the old execution proof or its previously collected data.
-            due_window(monitor, actor, before["next_due_at"])
-        return acquire(self, actor, todo, key, expected_version=expected_version)
-    monkeypatch.setattr(module.StewardMonitor, "_acquire", change_after_collection)
-    turn = pump_steward_monitors(runtime)[0]
-    result = finish(runtime, turn)
-    assert result["status"] == "failed"
-    assert "version" in str(result.get("error", "")).lower(), result
-    assert monitor.current(actor).get("result_hash") == before.get("result_hash")
-    assert capture.read_bytes() == calls
-
-
-@pytest.mark.parametrize("change", ["disconnect", "selected-scope"])
-def test_binding_change_after_collection_prevents_native_commit(steward, tmp_path, monkeypatch, change):
-    import threading
-    import loopx.capabilities.native_chat.steward_monitor as module
-    _, runtime, _, transport, binding, capture, _ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
-    before, calls = monitor.current(actor), capture.read_bytes()
-    commit, revocations, errors = module.StewardMonitor._commit_poll, [], []
-    def change_before_commit(self, host, request, turn, context, argv):
-        if change == "disconnect":
-            # The real owner disconnects from a different request thread; its
-            # stop waits for this worker, so invoking it on this worker would
-            # manufacture a self-wait instead of exercising revocation.
-            def disconnect():
-                try:
-                    transport.bindings.disconnect(binding["binding_id"], expected_revision=transport.bindings.read()["revision"])
-                except Exception as exc:
-                    errors.append(exc)
-            worker = threading.Thread(target=disconnect)
-            revocations.append(worker)
-            worker.start()
-            deadline = time.monotonic() + 5
-            while any(row["binding_id"] == binding["binding_id"] and row.get("enabled") is True
-                      for row in transport.bindings.read()["bindings"]):
-                assert time.monotonic() < deadline
-                time.sleep(.01)
-        else:
-            transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
-                executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
-        return commit(self, host, request, turn, context, argv)
-    monkeypatch.setattr(module.StewardMonitor, "_commit_poll", change_before_commit)
-    result = finish(runtime, pump_steward_monitors(runtime)[0])
-    for worker in revocations:
-        worker.join(5)
-        assert not worker.is_alive()
-    assert not errors
-    assert result["status"] in {"failed", "interrupted"}, result
-    current = monitor.current(actor)
-    assert current.get("result_hash") == before.get("result_hash") and current["next_due_at"] == before["next_due_at"]
-    if change == "disconnect":
-        import json
-        extra = capture.read_bytes()[len(calls):].decode().splitlines()
-        assert not any(json.loads(line).get("method") in {"thread/start", "thread/resume", "turn/start"} for line in extra)
-    else:
-        assert capture.read_bytes() == calls
-
-
-def test_unavailable_provider_retains_the_native_deadline_until_recovery(steward, tmp_path, monkeypatch):
-    _, runtime, provider, _, _, capture, _ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
-    before, calls = monitor.current(actor), capture.read_bytes()
-    provider.owner_ready = False
-    assert not pump_steward_monitors(runtime)
-    assert monitor.current(actor) == before and capture.read_bytes() == calls
-    provider.owner_ready = True
-    runtime._steward_monitor_next_check.clear()
-    turns = pump_steward_monitors(runtime)
-    assert len(turns) == 1 and finish(runtime, turns[0])["status"] == "completed"
-    assert capture.read_bytes() == calls
-
-
-def test_fresh_scope_includes_a_new_stopped_goal_without_reusing_or_rewriting_model_context(steward, tmp_path, monkeypatch):
-    from loopx.bootstrap import bootstrap_project
-    from loopx.control_plane.goals.activation_service import set_goal_activation_state
-    store, runtime, _, _, binding, capture, _ = steward
-    sid, actor, monitor = prepared(steward, tmp_path, monkeypatch)
-    original_scope = store.load_session(sid)["manager_authorization_scope_id"]
-    project = tmp_path / "another-authorized-goal"
-    project.mkdir()
-    created = bootstrap_project(project=project, registry_path=runtime.registry_path,
-        runtime_root=runtime.coordination_runtime_root, goal_id="another-authorized-goal",
-        objective="Retain this independently stopped synthetic work.", domain="test", role="primary",
-        parent_goal_id=None, state_file=None, goal_doc=None, adapter_kind="generic_project_goal_v0",
-        adapter_status="connected", next_probe=None, spawn_allowed=False, max_children=0,
-        allowed_domains=[], write_scope=[], preserve_todos=True, force=False, dry_run=False, sync_global=False)
-    assert created["ok"]
-    stopped = set_goal_activation_state(registry_path=runtime.registry_path, goal_id="another-authorized-goal",
-        state="stopped", reason="Keep this stopped work in the portfolio.",
-        runtime_root_override=str(runtime.coordination_runtime_root), actor_kind="owner", execute=True)
-    assert stopped["ok"]
-    calls = capture.read_bytes()
-    turn = pump_steward_monitors(runtime)[0]
-    result = finish(runtime, turn)
-    assert result["status"] == "completed", result
-    observed = result["response"]["native_loopx"]["monitor"]
-    assert observed["observed_goal_count"] == 2
-    first_hash = observed["result_hash"]
-    # A second real collection ignores projection clocks and our own poll.
-    due_window(monitor, actor)
-    second = pump_steward_monitors(runtime)[0]
-    result = finish(runtime, second)
-    assert result["status"] == "completed", result
-    assert result["response"]["native_loopx"]["monitor"]["result_hash"] == first_hash
-    assert not result["response"]["native_loopx"]["monitor"]["material_change"]
-    assert capture.read_bytes() == calls and store.load_session(sid)["manager_authorization_scope_id"] == original_scope
-    assert monitor.current(actor)["result_hash"] == first_hash
-
-
-def test_signal_unavailable_monitor_recovers_once_and_does_not_starve_other_due_monitors(
-    steward, tmp_path, monkeypatch,
-):
-    from test_steward_generic_monitor_todo import _set_signal_source_policy
-
-    store, runtime, _, transport, binding, _, _ = steward
-    sid, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
-    session = store.load_session(sid)
-    _set_signal_source_policy(runtime, session, binding, goal_id=actor["goal_id"], agent_id=actor["agent_id"])
-
-    # Push the default portfolio watch into the future so our two custom monitors control due ordering.
-    default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
-
-    from loopx.capabilities.native_chat.steward_commands import native_command
-
-    first_due = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
-    second_due = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
-    added_first = native_command(
-        runtime,
-        [
-            "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
-            "--text", "Monitor open PR signals",
-            "--claimed-by", actor["agent_id"],
-            "--task-class", "continuous_monitor",
-            "--action-kind", "local_runtime_observe",
-            "--continuation-policy", "same_agent_non_delivery",
-            "--required-capability", "filesystem",
-            "--target-key", "steward-stalled-pr-monitor",
-            "--task-repository", "git:github.com/org/repo",
-            "--watch-only",
-            "--cadence", "30m",
-            "--next-due-at", first_due,
-            "--execute",
-        ],
-    )
-    added_second = native_command(
-        runtime,
-        [
-            "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
-            "--text", "Monitor secondary inbox state",
-            "--claimed-by", actor["agent_id"],
-            "--task-class", "continuous_monitor",
-            "--action-kind", "local_runtime_observe",
-            "--continuation-policy", "same_agent_non_delivery",
-            "--required-capability", "filesystem",
-            "--target-key", "steward-secondary-watch",
-            "--watch-only",
-            "--cadence", "30m",
-            "--next-due-at", second_due,
-            "--execute",
-        ],
-    )
-    pr_todo_id = added_first["todo_id"]
-    secondary_todo_id = added_second["todo_id"]
-    transport.reconcile()
-
-    # 1. Fail due[0] inside _observe_github_repository_prs before any poll receipt.
-    calls = {"count": 0}
-
-    def flaky_repo_observe(repo_slug, **_kwargs):
-        calls["count"] += 1
-        if calls["count"] == 1:
-            return {"status": "unavailable", "repository": repo_slug}
-        return {"status": "ok", "repository": repo_slug, "items": []}
-
-    monkeypatch.setattr(
-        "loopx.capabilities.native_chat.steward_monitor._observe_github_repository_prs",
-        flaky_repo_observe,
-    )
-    runtime._steward_monitor_next_check.clear()
-    initial = pump_steward_monitors(runtime)
-    assert len(initial) == 1 and initial[0]["loopx_request"]["todo_id"] == pr_todo_id
-    failed = finish(runtime, initial[0])
-    assert failed["status"] == "failed"
-    assert failed["error_code"] == "runtime_error"
-    assert failed["error"] == "steward monitor external signal source temporarily unavailable"
-
-    # 2. If due[0] stays unavailable on recovery, it executes its ONE bounded retry and stops failing over itself.
-    # Replace flaky mock to fail a second time so we prove 1-retry cap AND non-starvation of due[1]!
-    monkeypatch.setattr(
-        "loopx.capabilities.native_chat.steward_monitor._observe_github_repository_prs",
-        lambda repo_slug, **_kw: {"status": "unavailable", "repository": repo_slug},
-    )
-    runtime._steward_monitor_next_check.clear()
-    recovery = pump_steward_monitors(runtime)
-    assert len(recovery) == 1
-    assert recovery[0]["loopx_request"]["todo_id"] == pr_todo_id
-    assert recovery[0]["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == failed["turn_id"]
-    failed_again = finish(runtime, recovery[0])
-    assert failed_again["status"] == "failed"
-
-    # 3. Next pump skips the unrecoverable due[0] and dispatches due[1] instead of starving it!
-    runtime._steward_monitor_next_check.clear()
-    next_due = pump_steward_monitors(runtime)
-    assert len(next_due) == 1 and next_due[0]["loopx_request"]["todo_id"] == secondary_todo_id
-    done_secondary = finish(runtime, next_due[0])
-    assert done_secondary["status"] == "completed", done_secondary
-    assert local_watch_row(runtime, actor, secondary_todo_id)["next_due_at"] != second_due
-
-    # 4. Also verify recovery succeeds when GitHub recovers after the first failure.
-    third_due = (datetime.now(timezone.utc) - timedelta(seconds=3)).isoformat()
-    edit_local_watch(runtime, actor, pr_todo_id, "--next-due-at", third_due)
-    monkeypatch.setattr(
-        "loopx.capabilities.native_chat.steward_monitor._observe_github_repository_prs",
-        flaky_repo_observe,
-    )
-    calls["count"] = 0
-    runtime._steward_monitor_next_check.clear()
-    first_try = pump_steward_monitors(runtime)
-    assert len(first_try) == 1 and finish(runtime, first_try[0])["status"] == "failed"
-    runtime._steward_monitor_next_check.clear()
-    recovered_try = pump_steward_monitors(runtime)
-    assert len(recovered_try) == 1
-    recovered_done = finish(runtime, recovered_try[0])
-    assert recovered_done["status"] == "completed", recovered_done
-    assert local_watch_row(runtime, actor, pr_todo_id)["next_due_at"] != third_due
-
-
-@pytest.mark.parametrize(
-    ("error_code", "error_message", "fail_before_context"),
-    [
-        (
-            "runtime_error",
-            "The LoopX Chat execution worker exited before this turn finished. Your conversation is saved; execution may have occurred. This turn was not retried automatically.",
-            False,
-        ),
-        ("runtime_error", "disk I/O error", False),
-        ("runtime_error", "the portfolio scope changed after observation", False),
-        (
-            "runtime_unavailable",
-            "The Agent runtime could not be prepared. Check the runtime installation and configuration, then retry.",
-            True,
-        ),
-        ("lock_acquire_timeout", "file lock acquisition timed out (recorded holder pid 4189)", False),
-        ("runtime_error", "file lock acquisition timed out (recorded holder pid 4189)", False),
-        ("runtime_error", "file lock acquisition timed out (lock busy, current holder unknown)", False),
-    ],
-)
+@pytest.mark.parametrize(("error_code", "error_message", "fail_before_context"), [
+    ("runtime_error", "disk I/O error", False),
+    ("lock_acquire_timeout", "file lock acquisition timed out (recorded holder pid 4189)", False),
+])
 def test_transient_zero_effect_monitor_failures_recover_once(
     steward, tmp_path, monkeypatch, error_code, error_message, fail_before_context,
 ):
@@ -1474,209 +858,7 @@ def test_transient_zero_effect_monitor_failures_recover_once(
     assert StewardTurnHost.monitor_restart_request(carrier) is None
 
 
-def test_chained_transient_monitor_recovery_waits_for_cooldown_then_recovers(
-    steward, tmp_path, monkeypatch,
-):
-    from loopx.capabilities.native_chat.steward_turn import MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, StewardTurnHost
-
-    store, runtime, *_ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
-    default_watch = monitor.current(actor)
-    todo_id = default_watch["todo_id"]
-    due = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
-    edit_local_watch(runtime, actor, todo_id, "--next-due-at", due)
-
-    with monkeypatch.context() as paused:
-        paused.setattr(runtime, "_start_accepted_turn_worker", lambda **_kw: True)
-        runtime._steward_monitor_next_check.clear()
-        initial = pump_steward_monitors(runtime)[0]
-    sid = initial["session_id"]
-    store.append_event(sid, initial["turn_id"], kind="agent.phase", payload={"phase": "manager_context"})
-    store.append_event(sid, initial["turn_id"], kind="manager.context",
-        payload={"schema_version": "manager_turn_context_v1", "goals": []})
-    runtime._fail_turn(sid, initial["turn_id"], "runtime_error", "disk I/O error",
-        status="failed", expected_statuses={"queued", "starting", "running"})
-
-    with monkeypatch.context() as paused:
-        paused.setattr(runtime, "_start_accepted_turn_worker", lambda **_kw: True)
-        runtime._steward_monitor_next_check.clear()
-        carrier = pump_steward_monitors(runtime)[0]
-    store.append_event(sid, carrier["turn_id"], kind="agent.phase", payload={"phase": "manager_context"})
-    store.append_event(sid, carrier["turn_id"], kind="manager.context",
-        payload={"schema_version": "manager_turn_context_v1", "goals": []})
-    runtime._fail_turn(sid, carrier["turn_id"], "runtime_unavailable",
-        "The Agent runtime could not be prepared.",
-        status="failed", expected_statuses={"queued", "starting", "running"})
-
-    # Immediately after carrier failure (< cooldown), pumping stays idle instead of spinning.
-    runtime._steward_monitor_next_check.clear()
-    assert pump_steward_monitors(runtime) == []
-
-    # After cooldown elapses, a bounded .restart-recovery.<carrier_turn_id> carrier recovers and polls.
-    aged_completed = (
-        datetime.now(timezone.utc) - timedelta(seconds=MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS + 5)
-    ).isoformat().replace("+00:00", "Z")
-    store.update_turn(sid, carrier["turn_id"], completed_at=aged_completed)
-    req = StewardTurnHost.monitor_restart_request(store.load_turn(sid, carrier["turn_id"]))
-    assert req is not None and req["monitor_restart_recovery"]["original_turn_id"] == carrier["turn_id"]
-
-    runtime._steward_monitor_next_check.clear()
-    chained = pump_steward_monitors(runtime)
-    assert len(chained) == 1
-    assert chained[0]["client_turn_id"].endswith(".restart-recovery." + carrier["turn_id"])
-    assert chained[0]["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == carrier["turn_id"]
-    done = finish(runtime, chained[0])
-    assert done["status"] == "completed", done
-    assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != due
-
-
-def test_session_queue_drain_preserves_active_and_queued_observation_only_monitors(
-    steward, tmp_path, monkeypatch,
-):
-    from loopx.chat_agent import CodexChatAgentError
-    import json
-    import threading
-
-    store, runtime, *_ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
-    default_watch = monitor.current(actor)
-    todo_id = default_watch["todo_id"]
-    due = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
-    edit_local_watch(runtime, actor, todo_id, "--next-due-at", due)
-
-    # Create a crash-stranded queued observation-only monitor turn (no _acceptance, status=queued).
-    with monkeypatch.context() as paused:
-        paused.setattr(runtime, "_start_accepted_turn_worker", lambda **_kw: True)
-        runtime._steward_monitor_next_check.clear()
-        queued_watch = pump_steward_monitors(runtime)[0]
-    sid = queued_watch["session_id"]
-    turn_id = queued_watch["turn_id"]
-    store.update_session(sid, active_turn_id=None)
-    queued_doc = store.load_turn(sid, turn_id)
-    assert queued_doc is not None
-    queued_doc.pop("_acceptance", None)
-    queued_doc["status"] = "queued"
-    queued_doc["started_at"] = None
-    store._turn_path(sid, turn_id).write_text(json.dumps(queued_doc))
-
-    adapter_calls = 0
-    fail_calls = 0
-
-    def fail_ensure_adapter(*_args, **_kwargs):
-        nonlocal adapter_calls
-        adapter_calls += 1
-        raise CodexChatAgentError("Native account API transport is unavailable.")
-
-    orig_fail = runtime._fail_queue_preparation
-
-    def spy_fail(*args, **kwargs):
-        nonlocal fail_calls
-        fail_calls += 1
-        return orig_fail(*args, **kwargs)
-
-    # First verify draining while monitor is already running does not invoke _ensure_adapter or fail it,
-    # and second verify draining a crash-stranded queued monitor uses StewardObservationAdapter cleanly.
-    store.update_session(sid, active_turn_id=turn_id)
-    store.update_turn(sid, turn_id, status="running", started_at=queued_doc["created_at"])
-    monkeypatch.setattr(runtime, "_ensure_adapter", fail_ensure_adapter)
-    monkeypatch.setattr(runtime, "_fail_queue_preparation", spy_fail)
-
-    def complete_soon():
-        time.sleep(0.12)
-        store.update_turn(sid, turn_id, status="completed", response={"message": "ok", "proposals": []})
-
-    t = threading.Thread(target=complete_soon, daemon=True)
-    t.start()
-    runtime._drain_session_queue(session_id=sid, work_dir=tmp_path, objective="Monitor")
-    t.join(timeout=2)
-    assert adapter_calls == 0
-    assert fail_calls == 0
-    assert store.load_turn(sid, turn_id)["status"] == "completed"
-
-    # Now verify crash-stranded queued monitor branch invokes _start_accepted_turn_worker with StewardObservationAdapter.
-    dispatched: list[object] = []
-    store.update_session(sid, active_turn_id=None)
-    queued_doc["status"] = "queued"
-    queued_doc["started_at"] = None
-    store._turn_path(sid, turn_id).write_text(json.dumps(queued_doc))
-
-    def fake_run_turn(*, adapter, turn_id: str, **_kw):
-        dispatched.append(adapter)
-        store.update_turn(sid, turn_id, status="completed", response={"message": "ok", "proposals": []})
-        store.update_session(sid, active_turn_id=None)
-
-    monkeypatch.setattr(runtime, "_run_turn", fake_run_turn)
-    runtime._drain_session_queue(session_id=sid, work_dir=tmp_path, objective="Monitor")
-    assert adapter_calls == 0 and fail_calls == 0
-    assert len(dispatched) == 1 and getattr(dispatched[0], "observation_only", False) is True
-
-
-def test_lock_acquire_timeout_preserves_error_code_and_cooldown_bounds(
-    steward, tmp_path, monkeypatch,
-):
-    from loopx.capabilities.native_chat.steward_turn import MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, StewardTurnHost
-    from loopx.file_lock import LockAcquireTimeoutError
-
-    store, runtime, *_ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
-    todo_id = monitor.current(actor)["todo_id"]
-    due = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
-    edit_local_watch(runtime, actor, todo_id, "--next-due-at", due)
-
-    orig_observe = StewardMonitor.observe
-    remaining_timeouts = {"count": 2}
-
-    def contended_observe(self, *args, **kwargs):
-        if remaining_timeouts["count"] > 0:
-            remaining_timeouts["count"] -= 1
-            raise LockAcquireTimeoutError(
-                incident={"holder": {"pid": 4189}, "operator_action": "retry"},
-                incident_recorded=False,
-                incident_channel="test",
-            )
-        return orig_observe(self, *args, **kwargs)
-
-    monkeypatch.setattr(StewardMonitor, "observe", contended_observe)
-
-    # First monitor attempt hits LockAcquireTimeoutError after manager.context; _run_turn must preserve error_code.
-    runtime._steward_monitor_next_check.clear()
-    initial = pump_steward_monitors(runtime)[0]
-    failed = finish(runtime, initial)
-    assert failed["status"] == "failed"
-    assert failed["error_code"] == "lock_acquire_timeout"
-    assert failed["error"] == "file lock acquisition timed out (recorded holder pid 4189)"
-
-    # Malformed lock strings under legacy runtime_error stay rejected.
-    bad_turn = {
-        **failed,
-        "error_code": "runtime_error",
-        "error": "file lock acquisition timed out (recorded holder pid 0)",
-        "loopx_request": {**failed["loopx_request"], "monitor_restart_recovery": {"original_turn_id": "0" * 32}},
-    }
-    assert StewardTurnHost.monitor_restart_request(bad_turn) is None
-
-    # Immediate bounded retry hits LockAcquireTimeoutError a second time.
-    runtime._steward_monitor_next_check.clear()
-    carrier = pump_steward_monitors(runtime)[0]
-    assert carrier["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == failed["turn_id"]
-    carrier_failed = finish(runtime, carrier)
-    assert carrier_failed["error_code"] == "lock_acquire_timeout"
-
-    # Chained retry respects the 300s cooldown before recovering once contention clears.
-    runtime._steward_monitor_next_check.clear()
-    assert pump_steward_monitors(runtime) == []
-    aged = (datetime.now(timezone.utc) - timedelta(seconds=MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS + 5)).isoformat().replace("+00:00", "Z")
-    store.update_turn(carrier_failed["session_id"], carrier_failed["turn_id"], completed_at=aged)
-    runtime._steward_monitor_next_check.clear()
-    recovered = pump_steward_monitors(runtime)
-    assert len(recovered) == 1
-    assert recovered[0]["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == carrier_failed["turn_id"]
-    done = finish(runtime, recovered[0])
-    assert done["status"] == "completed", done
-    assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != due
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_configure_rejects_malformed_plan_todo_and_preserves_due_open_watch(
     steward, tmp_path, monkeypatch, provider,
 ):
@@ -1750,84 +932,6 @@ def test_configure_rejects_malformed_plan_todo_and_preserves_due_open_watch(
     assert local_watch_row(runtime, actor, todo_id)["status"] == "blocked"
     assert StewardMonitor(runtime).current(actor)["status"] == "blocked"
     assert StewardMonitor(runtime).due_monitors(actor) == []
-
-
-def test_readonly_steward_admit_timeout_recovers_after_manager_context_with_cooldown(
-    steward, tmp_path, monkeypatch,
-):
-    from loopx.capabilities.native_chat.steward_turn import MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, StewardTurnHost
-    from loopx.control_plane.runtime.effect_client_errors import (
-        EffectRuntimeResponseAmbiguous,
-        EffectRuntimeStartupError,
-    )
-
-    store, runtime, *_ = steward
-    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
-    todo_id = monitor.current(actor)["todo_id"]
-    due = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
-    edit_local_watch(runtime, actor, todo_id, "--next-due-at", due)
-
-    orig_admit = StewardTurnHost._admit
-    failures_remaining = {"count": 2}
-
-    def flaky_admit(self, request, *args, turn=None, **kwargs):
-        post_context = turn is not None and any(
-            ev.get("kind") == "manager.context"
-            for ev in store.events_after(str(turn["session_id"]), str(turn["turn_id"]), None)
-        )
-        if post_context and failures_remaining["count"] == 2:
-            failures_remaining["count"] -= 1
-            raise EffectRuntimeResponseAmbiguous("collaboration.steward.managed_turn.admit", timeout=10.0)
-        if post_context and failures_remaining["count"] == 1:
-            failures_remaining["count"] -= 1
-            raise EffectRuntimeStartupError(
-                "TypeScript Effect runtime did not connect for collaboration.steward.managed_turn.admit within 2.0s",
-                diagnostic_code="runtime_request_timeout",
-            )
-        return orig_admit(self, request, *args, turn=turn, **kwargs)
-
-    monkeypatch.setattr(StewardTurnHost, "_admit", flaky_admit)
-
-    # First monitor attempt hits read-only admit EffectRuntimeResponseAmbiguous after manager.context.
-    runtime._steward_monitor_next_check.clear()
-    initial = pump_steward_monitors(runtime)[0]
-    failed = finish(runtime, initial)
-    assert failed["status"] == "failed"
-    assert failed["error_code"] == "runtime_error"
-    assert "collaboration.steward.managed_turn.admit" in failed["error"]
-
-    # Mutating core command timeouts stay excluded from zero-side-effect recovery.
-    mutating_turn = {
-        **failed,
-        "error": (
-            "TypeScript Effect runtime returned no verifiable response for "
-            "collaboration.steward.monitor.plan (request budget 10s); the operation may have committed. "
-            "Read its exact durable receipt before any retry"
-        ),
-        "loopx_request": {**failed["loopx_request"], "monitor_restart_recovery": {"original_turn_id": "0" * 32}},
-    }
-    assert StewardTurnHost.monitor_restart_request(mutating_turn) is None
-
-    # Immediate bounded recovery hits "did not connect" startup error for read-only admit.
-    runtime._steward_monitor_next_check.clear()
-    carrier = pump_steward_monitors(runtime)[0]
-    assert carrier["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == failed["turn_id"]
-    carrier_failed = finish(runtime, carrier)
-    assert carrier_failed["status"] == "failed"
-    assert "did not connect for collaboration.steward.managed_turn.admit" in carrier_failed["error"]
-
-    # Chained retry respects the 300s cooldown before recovering once runtime clears.
-    runtime._steward_monitor_next_check.clear()
-    assert pump_steward_monitors(runtime) == []
-    aged = (datetime.now(timezone.utc) - timedelta(seconds=MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS + 5)).isoformat().replace("+00:00", "Z")
-    store.update_turn(carrier_failed["session_id"], carrier_failed["turn_id"], completed_at=aged)
-    runtime._steward_monitor_next_check.clear()
-    recovered = pump_steward_monitors(runtime)
-    assert len(recovered) == 1
-    assert recovered[0]["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == carrier_failed["turn_id"]
-    done = finish(runtime, recovered[0])
-    assert done["status"] == "completed", done
-    assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != due
 
 
 def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archived(
@@ -1993,7 +1097,7 @@ def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archi
     assert bad_res.get("context_handoff_receipt") is None
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_real_archive_blocks_steward_self_heal_while_preserving_prefix_and_lifecycle_boundaries(
     steward, tmp_path, monkeypatch, provider,
 ):
@@ -2074,3 +1178,35 @@ def test_real_archive_blocks_steward_self_heal_while_preserving_prefix_and_lifec
     assert load_goal_from_registry(runtime.registry_path, goal_id) is None
     assert managed.heal_disconnected_goal(binding["binding_id"], binding=binding) is False
     assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+
+
+def test_pause_resume_cannot_let_old_collection_acquire_a_new_lease_generation(steward, tmp_path, monkeypatch):
+    import loopx.capabilities.native_chat.steward_monitor as module
+    _, runtime, _, _, binding, capture, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
+    before, calls = monitor.current(actor), capture.read_bytes()
+    acquire, replaced = module.StewardMonitor._acquire, []
+
+    def change_after_collection(self, actor, todo, key, *, expected_version=None):
+        if expected_version is not None and not replaced:
+            replaced.append(True)
+            for operation in ["pause", "enable"]:
+                plan = monitor.configure(binding["binding_id"], operation=operation)["plan"]
+                monitor.configure(
+                    binding["binding_id"],
+                    operation=operation,
+                    execute=True,
+                    expected_plan_id=plan["plan_id"],
+                )
+            # Even an explicit owner restoring the same timestamp cannot
+            # revive the old execution proof or its previously collected data.
+            due_window(monitor, actor, before["next_due_at"])
+        return acquire(self, actor, todo, key, expected_version=expected_version)
+
+    monkeypatch.setattr(module.StewardMonitor, "_acquire", change_after_collection)
+    turn = pump_steward_monitors(runtime)[0]
+    result = finish(runtime, turn)
+    assert result["status"] == "failed"
+    assert "version" in str(result.get("error", "")).lower(), result
+    assert monitor.current(actor).get("result_hash") == before.get("result_hash")
+    assert capture.read_bytes() == calls

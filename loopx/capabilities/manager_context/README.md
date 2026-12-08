@@ -49,8 +49,10 @@ verified delivered partial answer for its current revision stays on the compact
 agenda, with its remaining work and the unfiltered read command. Requests
 without that proof, including queued or unreadable returns, still supply the
 full brief before work. Read a request's full current brief with `--request-id`
-before resuming it or returning an answer. Peer returns, native child results
-and operation handoffs use their usual readers.
+before resuming it or returning an answer. The unfinished-delegation agenda is
+on the opening attention page. Incoming page cursors read the next requests
+and their current receipts. Restart without a cursor for a fresh agenda.
+Peer returns, native child results and operation handoffs use their usual readers.
 
 The rule calls for a useful outcome first, explained terms and comparisons with
 units and direction. Full evidence, negative results, unknown costs and remaining
@@ -260,6 +262,21 @@ work-context sources, while the full result text remains behind the existing
 `manager-inbox read` command. This preserves asynchronous pull semantics and
 does not interrupt an active Turn or treat visibility as consumption.
 
+A Turn-bound `manager-inbox read --attention-only` can show a summary for a
+current incoming request that has a verified read and receiver decision. Each
+summary retains its request identity, recorded decision and any pending
+return or remaining work. Follow its exact `manager-inbox read --request-id`
+before relying on the request to assess, change work or report a result.
+A new or changed revision still supplies its complete source for assessment.
+A decision or conclusion delivery that needs reconciliation keeps the complete
+request in the bound attention view. Its `return_replies` show the most recent
+outstanding receipts and direct the worker to `manager-inbox status` for the
+original return. This also applies to a recorded final conclusion with no
+remaining work. The receiver's conclusion stays settled during delivery
+reconciliation. Normally queued or delivered final conclusions stay out of
+the bound work list. The summary preserves the recorded read, decision and
+delivery receipts.
+
 Ordinary peer results may wait for the next work Turn. Cancellation, blocking
 and priority-control paths keep their immediate handling. Use the invocation-bound
 `read_peer_returns` tool when only the peer results need review. It binds each
@@ -386,7 +403,9 @@ output budget, the command returns a private, digest-checked reader for that
 exact Inbox result. Compare each page's digest with the opening and use its
 direct recovery command if the reference is unavailable. Read the captured
 bytes to EOF, then use the Inbox `--cursor` or `--operation-cursor` for the next
-Inbox page. A transport
+Inbox page. An attention read offers peer results on its opening page. Follow
+`peer_returns.next_cursor` in the same bound Turn for later results, and start
+a fresh attention read to discover new arrivals. A transport
 failure is not an empty Inbox. Reading the saved result does not record a
 second Inbox read, consume a return, or qualify context retention. Plain or JSON
 CLI reads retain the per-item fields, including the required read when context
@@ -399,7 +418,8 @@ delivery is explicitly off.
 12,000 字节工具输出预算时，命令给出绑定原 Inbox 结果摘要的私有 reader。逐页与开场
 摘要核对，引用不可用时使用直接恢复命令。先按字节偏移
 读到 EOF，再按 Inbox 的 `--cursor` 或 `--operation-cursor` 读后续请求；这两类分页
-不能混用。交付失败不表示 Inbox 为空。读回保存结果不会再次记 Inbox 读取回执、消费
+不能混用。注意力读在首个请求页提供同伴结果。同一绑定 Turn 中沿 `peer_returns.next_cursor`
+读取后续结果，重新发起注意力读可发现新到达的结果。交付失败不表示 Inbox 为空。读回保存结果不会再次记 Inbox 读取回执、消费
 返回结果或证明模型保留了上下文。普通或 JSON CLI 读保留逐条字段；显式关闭上下文
 交付时，必读命令仍使用 JSON 视图。
 
@@ -751,6 +771,10 @@ Use the same registry, runtime root, Goal and Agent for every page. The scoped
 MCP equivalent is `read_context(cursor=<next_cursor>)`; a call without arguments
 still reads the first page. A cursor survives process restart and removal or
 completion of its anchor request. It is a navigation position, not a grant.
+When resuming from a known request identity, use `read_context(request_id=<id>)`
+or the CLI's `read --request-id <id>`. The same receiver scope checks apply.
+This returns the selected request and its current receipts. Use the request ID
+by itself to select an entry.
 When the MCP runs inside a managed work Turn, the host-bound Turn identity is
 used for result delivery and is never accepted from model tool arguments.
 Each call checks current registration and records reads only for returned requests.
@@ -762,10 +786,14 @@ and are not paginated by this cursor. `status --offset/--limit` remains separate
 Large Markdown Inbox responses open with a reference to a private capture.
 The generated native context configuration declares
 `LOOPX_CONTEXT_PAGE_OUTPUT_BYTES=64000` for tools that can retain that size.
-The Inbox uses that profile for both capture reader commands. The Markdown
-response and capture opening stay within 5,000 serialized bytes. Without the
-declaration, both reader commands use the same 5,000-byte limit. Follow the
-capture's byte cursors and verify coverage before
+The initial Markdown response defaults to 5,000 serialized bytes. Set
+`--max-inline-output-bytes 64000` only when the current tool call can deliver
+that much output intact. A native shell declaration bounds that request and
+sets the budgets for capture readers. Without it, the initial response and
+both reader commands use the 5,000-byte limit. In Codex code-mode, use a
+22,000-token nested shell result and a 24,000-token outer result for the
+64,000-byte profile. Both tool layers can truncate independently. Follow
+the capture's byte cursors and verify coverage before
 using the Inbox cursor. If a reader output is truncated, reduce both page
 limits and recover the affected range of the same capture.
 
@@ -1282,9 +1310,11 @@ read later results even when earlier ones are deferred. Omit the cursor to
 restart the live scan and discover results added before the previous page
 boundary. The full `read_context` response also carries a CLI acknowledgement
 command for each exact delivery. In a managed Codex App work Turn, the standard
-`manager-inbox read` command uses the guard's native context location to verify
-the current admission in the prepared workspace and return the same
-acknowledgement command. If the bound inbox reports `peer_returns.next_cursor`,
+`manager-inbox read` command carries the guard's Turn ID and uses the prepared
+workspace and native context location to verify that admission. A verified read
+returns the same acknowledgement command. A command from an earlier Turn
+can still preview pending peer results. If the bound inbox reports
+`peer_returns.next_cursor`,
 pass that value as `--cursor` on the same inbox read to fetch the next peer
 result page. The top-level `next_cursor` continues the request list. When the result carries
 a `read_token`, that command includes the corresponding `--read-token`:

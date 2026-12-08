@@ -106,6 +106,10 @@ def receiver_work_observations(root, registry_path, items):
             "kind": item["inbox_state"], "recorded_decision": item["recorded_decision"],
             "linked_todos": work["linked_todos"], "evidence_refs": work["evidence_refs"],
             "evidence_unavailable": work["evidence_unavailable"],
+            "peer_input_unavailable": item.get("source_kind") == "peer" and any(
+                observed["status"] in {"changed", "unavailable", "outside_workspace"}
+                for observed in item.get("input_readiness", [])
+            ),
         })
         if work["warnings"]:
             item.setdefault("warnings", []).extend(work["warnings"])

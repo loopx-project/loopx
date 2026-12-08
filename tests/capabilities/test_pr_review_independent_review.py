@@ -413,7 +413,8 @@ def test_cross_model_coverage_ignores_thread_reply_only_commented_review():
     assert "independent_review" not in row
 
 
-def test_old_head_reply_wrapper_preserves_current_head_formal_opinion_across_queues():
+@pytest.mark.parametrize("qualified", [False, True], ids=["incomplete-body", "qualified-approval"])
+def test_old_head_reply_wrapper_preserves_current_head_formal_opinion_across_queues(qualified):
     from loopx.capabilities.pr_review_queue.github_source import scan_github_pull_request_targets
 
     formal_body = (
@@ -421,6 +422,15 @@ def test_old_head_reply_wrapper_preserves_current_head_formal_opinion_across_que
         "Looks solid overall.\n\n"
         "Verdict: APPROVE"
     )
+    if qualified:
+        details = "This review exercises the retained source and checks the no-op path. " * 4
+        formal_body = (
+            formal_body.split("\n\n", 1)[0] + f"\n\nReviewed head: {HEAD}.\n\n"
+            + "\n\n".join(f"## {heading}\n{details}" for heading in (
+                "动机", "改动思路", "具体改动", "对主干的风险", "我的整体评价",
+            ))
+            + "\n\nEnglish verdict: APPROVE"
+        )
     head_formal = rest_review(
         review(10, login="peer", state="APPROVED", head=HEAD, association="MEMBER")
         | {"body": formal_body, "submittedAt": "2026-10-01T10:00:00Z"}
@@ -461,11 +471,14 @@ def test_old_head_reply_wrapper_preserves_current_head_formal_opinion_across_que
                 **kwargs,
             )
             row = packet_data["pull_requests"][0]
-            assert row["review_action_kind"] is None
+            action = (
+                "qualify_pull_request_merge_readiness" if qualified
+                else "rereview_pull_request_exact_head" if family else None
+            )
+            assert row["review_action_kind"] == action
             assert row["independent_review"]["review_id"] == 10
             assert row["independent_review"]["state"] == "APPROVED"
             assert row["independent_review"]["source_complete"] is True
-            assert row.get("cross_model_review_needed") is not True
 
 
 def test_old_head_inline_root_dismissed_and_unknown_still_retire_current_head_coverage():

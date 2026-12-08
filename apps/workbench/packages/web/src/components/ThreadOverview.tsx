@@ -159,7 +159,7 @@ export function ThreadOverview(props: OverviewProps) {
     const viewport = window.visualViewport;
     const bottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight);
     const trigger = document.querySelector('.topbar-overview');
-    const top = panel.classList.contains('anchored-pop') && trigger ? trigger.getBoundingClientRect().bottom + 8 : panel.getBoundingClientRect().top;
+    const top = panel.classList.contains('anchored-pop') && trigger ? trigger.getBoundingClientRect().bottom + 8 : el.getBoundingClientRect().top;
     const hard = Math.max(0, bottom - top - 12);
     const composer = document.querySelector('.composer-slot, .composer');
     const preferred = composer ? composer.getBoundingClientRect().top - top - 12 : hard;

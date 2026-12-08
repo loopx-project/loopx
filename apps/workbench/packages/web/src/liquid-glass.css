@@ -327,10 +327,6 @@
   box-shadow: var(--lg-warn-rim);
 }
 
-.app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip.topbar-lead-link {
-  color: var(--text);
-}
-
 /* Mobile: keep title pill compact, offset pills clear of iOS 26/27's system status-bar progressive
    blur pocket (which feathers down to ~99pt on notched/Dynamic-Island devices when safe-area-inset-top
    is non-zero), and float any active status chip cleanly below the bar. */
@@ -491,7 +487,7 @@
 
 /* Quiet glass starter pills, floating attention orb chip, and frosted tray on Steward */
 .steward-ask,
-.steward-ask-orb {
+.steward-ask-orb:not(.main-dock-capsule) {
   border: 0;
   background: var(--lg-sheen), var(--lg-fill);
   box-shadow: var(--lg-rim);
@@ -504,10 +500,12 @@
   color: var(--muted);
 }
 
-.steward-ask:hover,
-.steward-ask-orb:hover {
-  background: var(--lg-sheen), color-mix(in srgb, var(--surface) 88%, transparent);
-  color: var(--text);
+@media (hover: hover) {
+  .steward-ask:hover,
+  .steward-ask-orb:not(.main-dock-capsule):not(.active):hover {
+    background: var(--lg-sheen), color-mix(in srgb, var(--surface) 88%, transparent);
+    color: var(--text);
+  }
 }
 
 .steward-ask:active,
@@ -631,7 +629,6 @@ button.pet-summon:hover,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .menu-btn,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-lead .icon-btn,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-actions .icon-btn,
-.app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip.topbar-lead-link,
 .settings-topbar > .icon-btn {
   transition: transform 0.16s cubic-bezier(0.22, 1.12, 0.36, 1), background 0.14s ease, color 0.14s ease;
 }
@@ -639,7 +636,6 @@ button.pet-summon:hover,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .menu-btn:active,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-lead .icon-btn:active,
 .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-actions .icon-btn:active,
-.app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip.topbar-lead-link:active,
 .round-btn:active,
 .jump-btn:active,
 .pet-summon:active,
@@ -723,7 +719,7 @@ button.pet-summon:hover,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar:has(.topbar-actions) .topbar-title-pill,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip,
   .main:has(> .composer-slot) > .composer-slot .composer-box,
-  .steward-composer .composer-box, .steward-ask, .steward-ask-orb, .steward-tray,
+  .steward-composer .composer-box, .steward-ask, .steward-ask-orb:not(.main-dock-capsule):not(.active), .steward-tray,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn,
   .round-btn, .jump-btn, .pet-summon, .chat-entry, .chat-ask-orb, .quick-switch-handle,
@@ -748,7 +744,7 @@ button.pet-summon:hover,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar:has(.topbar-actions) .topbar-title-pill,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip,
   .main:has(> .composer-slot) > .composer-slot .composer-box,
-  .steward-composer .composer-box, .steward-ask, .steward-ask-orb, .steward-tray,
+  .steward-composer .composer-box, .steward-ask, .steward-ask-orb:not(.main-dock-capsule):not(.active), .steward-tray,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn,
   .round-btn, .jump-btn, .pet-summon, .chat-entry, .chat-ask-orb, .quick-switch-handle,
@@ -778,8 +774,7 @@ button.pet-summon:hover,
   .settings-topbar > .icon-btn,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .menu-btn,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-lead .icon-btn,
-  .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-actions .icon-btn,
-  .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip.topbar-lead-link {
+  .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-actions .icon-btn {
     transition: none;
   }
   .dialog:not(.desk-spread),
