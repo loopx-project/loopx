@@ -17,6 +17,18 @@ NODE_PROJECTS = {
     "site": "apps/presentation/site",
     "desktop": "apps/desktop/loopx-control-plane",
 }
+_LEGACY_DASHBOARD_CANDIDATES = (
+    "deprecated/dashboard",
+    "apps/presentation/dashboard",
+)
+
+
+def _resolve_project_relpath(root: Path, scope: str) -> str:
+    if scope == "dashboard":
+        for candidate in _LEGACY_DASHBOARD_CANDIDATES:
+            if (root / candidate / "package.json").is_file():
+                return candidate
+    return NODE_PROJECTS[scope]
 
 
 def _read(path: Path) -> dict:
@@ -103,7 +115,7 @@ def _consistent_pure_js_tree(project: Path, target: Path, npm: str) -> bool:
 
 def inspect_node_dependencies(root: Path, scope: str) -> dict:
     root = root.resolve()
-    project = root / NODE_PROJECTS[scope]
+    project = root / _resolve_project_relpath(root, scope)
     target = project / "node_modules"
     result = {"scope": scope, "status": "needs_manual_check"}
     if not project.resolve().is_relative_to(root) or any(

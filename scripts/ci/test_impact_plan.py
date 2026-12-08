@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -387,6 +388,79 @@ class ImpactTests(unittest.TestCase):
                             text=True,
                         )
                         self.assertNotEqual(bad.returncode, 0, blocked)
+
+    def test_deprecated_dashboard_paths_preserve_presentation_and_full_impact_classification(self) -> None:
+        from scripts.ci.impact_plan import Change, candidate, is_frontend_path, is_full_risk_path
+        from scripts.development_dependencies import _resolve_project_relpath
+
+        pres_kind, _ = candidate([Change("M", "deprecated/dashboard/src/views/dashboard-page.tsx")])
+        self.assertEqual(pres_kind, "presentation")
+        self.assertTrue(is_frontend_path("deprecated/dashboard/src/views/dashboard-page.tsx"))
+
+        full_kind, _ = candidate([Change("M", "deprecated/dashboard/package.json")])
+        self.assertEqual(full_kind, "full")
+        self.assertTrue(is_full_risk_path("deprecated/dashboard/package.json"))
+        self.assertTrue(is_full_risk_path("deprecated/dashboard/repo-root-anchor.mjs"))
+        self.assertTrue(is_full_risk_path("apps/presentation/dashboard/repo-root-anchor.mjs"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "apps/presentation/dashboard").mkdir(parents=True)
+            (root / "apps/presentation/dashboard/package.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(_resolve_project_relpath(root, "dashboard"), "apps/presentation/dashboard")
+            (root / "deprecated/dashboard").mkdir(parents=True)
+            (root / "deprecated/dashboard/package.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(_resolve_project_relpath(root, "dashboard"), "deprecated/dashboard")
+
+    def test_dashboard_dev_script_resolves_original_and_relocated_layouts(self) -> None:
+        if os.name == "nt" or shutil.which("bash") is None or shutil.which("node") is None or shutil.which("npm") is None:
+            self.skipTest("POSIX bash, node, and npm required")
+        repo_root = Path(__file__).resolve().parents[2]
+        dev_script_src = repo_root / "scripts/dashboard-dev.sh"
+        node_ver_src = repo_root / "loopx/control_plane/runtime/node_version.ts"
+
+        for layout in ("apps/presentation/dashboard", "deprecated/dashboard"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                checkout = Path(tmp) / "checkout"
+                (checkout / "scripts").mkdir(parents=True)
+                (checkout / "loopx/control_plane/runtime").mkdir(parents=True)
+                shutil.copyfile(dev_script_src, checkout / "scripts/dashboard-dev.sh")
+                shutil.copyfile(node_ver_src, checkout / "loopx/control_plane/runtime/node_version.ts")
+                # Force the UI-only fallback branch so the smoke exercises real
+                # node version validation + DASHBOARD_DIR selection + npm run dev:web
+                # without binding live backend ports.
+                stub_py = checkout / "scripts/loopx-python.sh"
+                stub_py.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+                stub_py.chmod(0o755)
+
+                dashboard_dir = checkout / layout
+                (dashboard_dir / "node_modules/.bin").mkdir(parents=True)
+                vite_stub = dashboard_dir / "node_modules/.bin/vite"
+                vite_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                vite_stub.chmod(0o755)
+                (dashboard_dir / "package.json").write_text(
+                    json.dumps(
+                        {
+                            "name": "@loopx/dashboard-fixture",
+                            "private": True,
+                            "scripts": {
+                                "dev:web": "node -e \"console.log('DEV_WEB_CWD:' + process.cwd())\"",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                proc = subprocess.run(
+                    ["bash", str(checkout / "scripts/dashboard-dev.sh")],
+                    cwd=dashboard_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"DEV_WEB_CWD:{dashboard_dir.resolve()}", proc.stdout)
 
 
 if __name__ == "__main__":
