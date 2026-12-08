@@ -1201,6 +1201,17 @@ export function PersonalWorkspacePage({
   const reportFeedback = agentWorkActive && composerPrefill?.workAgentId && composerPrefill.workAgentId === selectedWorkAgentId
     && composerPrefill.goalId === selectedGoalId && composerPrefill.statusUrl === (statusSourceControl?.activeSource.statusUrl ?? "/status.json")
     ? composerPrefill : null;
+  const [stewardFeedbackDraft, setStewardFeedbackDraft] = useState<{ bindingId: string; sessionId: string; source: string; text: string } | null>(null);
+  const feedbackStatusSource = statusSourceControl?.activeSource.statusUrl ?? "/status.json";
+  useEffect(() => {
+    if (!stewardFeedbackDraft) return;
+    if (stewardFeedbackDraft.source !== feedbackStatusSource) { setStewardFeedbackDraft(null); return; }
+    if (selectedGoalId || originalConversation?.target.bindingId !== stewardFeedbackDraft.bindingId
+        || originalConversation.target.sessionId !== stewardFeedbackDraft.sessionId
+        || conversationSessionId !== stewardFeedbackDraft.sessionId || !originalConversation.session?.resumable) return;
+    setStewardFeedbackDraft(null);
+    suggestReply(stewardFeedbackDraft.text);
+  }, [stewardFeedbackDraft, feedbackStatusSource, selectedGoalId, originalConversation, conversationSessionId]);
   const previousReportFeedback = useRef(reportFeedback);
   useEffect(() => {
     const leftFeedbackDirectory = previousReportFeedback.current && previousReportFeedback.current === composerPrefill && !reportFeedback;
@@ -1220,20 +1231,34 @@ export function PersonalWorkspacePage({
     const task = attention.details?.requestText ?? attention.text;
     const key = intent === "reply" ? "drawer.attentionReplyPrefill"
       : attention.details?.interaction === "decision" ? "drawer.decisionExplainPrefill" : "drawer.attentionExplainPrefill";
-    const reportAgent = attention.details?.reportReview ? attention.details.createdBy ?? attention.details.boundAgent : null;
+    const reportAgent = attention.details?.reportReview ? attention.details.boundAgent ?? attention.details.createdBy : null;
+    const route = attention.details?.reportFeedbackRoute;
+    const edition = attention.details?.reportBundleSha256;
+    const reference = edition && reportAgent
+      ? `\n\nGoal: ${attention.goalId}\nAgent: ${reportAgent}\nTodo: ${attention.todoId}\nMaterial SHA-256: ${edition}`
+      : attention.details?.todoIdentified ? `\n\nTodo: ${attention.todoId}` : "";
+    const text = t(key, { task }) + reference;
+    if (route?.kind === "bound") {
+      if (!workspaceConversations?.onOpenOriginal || !edition || !reportAgent) return;
+      const target = {bindingId: route.binding_id, sessionId: route.session_id};
+      setSelection(null);
+      setStewardFeedbackDraft({...target, source: feedbackStatusSource, text});
+      workspaceConversations.onOpenOriginal(target);
+      return;
+    }
+    if (route === null) return;
+    const reportSessionId = route?.session_id ?? attention.details?.reportSessionId;
     if (attention.goalId !== selectedGoalId) selectGoal(attention.goalId, "chat");
     if (reportAgent && callbacks.onSelectWorkAgent) {
       setLocalView("chat"); setActiveSessionRun(null);
-      callbacks.onSelectWorkAgent(reportAgent,
-        attention.details?.reportSessionId ? `managed:${attention.details.reportSessionId}` : undefined);
+      callbacks.onSelectWorkAgent(reportAgent, reportSessionId ? `managed:${reportSessionId}` : undefined);
     } else openGoalConversation();
     setSelection(null);
-    const reference = attention.details?.todoIdentified ? `\n\nTodo: ${attention.todoId}` : "";
-    setComposerPrefill({ goalId: attention.goalId, text: t(key, { task }) + reference,
+    setComposerPrefill({ goalId: attention.goalId, text,
       ...(reportAgent && callbacks.onSelectWorkAgent ? {
         workAgentId: reportAgent,
-        workSessionId: attention.details?.reportSessionId ? `managed:${attention.details.reportSessionId}` : undefined,
-        statusUrl: statusSourceControl?.activeSource.statusUrl ?? "/status.json",
+        workSessionId: reportSessionId ? `managed:${reportSessionId}` : undefined,
+        statusUrl: feedbackStatusSource,
       } : {}) });
   }
   // The steward prompt set is owned by the client model; the quick-prompt row

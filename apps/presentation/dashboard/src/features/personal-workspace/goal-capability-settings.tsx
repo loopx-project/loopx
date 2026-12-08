@@ -468,7 +468,8 @@ function CapabilityCatalog({ callbacks, catalog, goalId, registeredAgentIds, loa
             </p> : null}
             {selected.capability_id === "periodic_report" && draft.profile_preset === "weekly-progress"
               ? <PeriodicReportSessionField goalId={goalId} route={String(draft.route_ref ?? "")}
-                zh={locale === "zh-CN"} disabled={editorBusy} revision={JSON.stringify(selected.current)}
+                reviewRequired={draft.review_required === true} zh={locale === "zh-CN"}
+                disabled={editorBusy} revision={JSON.stringify(selected.current)}
                 onChange={value => changeDraft("route_ref", value)} /> : null}
             <CapabilityConfigurationFields
               disabled={editorBusy}

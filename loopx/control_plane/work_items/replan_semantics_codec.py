@@ -24,7 +24,8 @@ def receipt_bound_successor_review(
         return None
     kind = review.get("kind")
     if kind != "vision_acceptance_gap" and not (
-        kind == "unlinked_incoming_delegation" and review.get("frontier_revision")
+        kind == "unlinked_incoming_delegation"
+        and (review.get("frontier_revision") or review.get("trigger_checkpoints"))
     ):
         return None
     return project_replan_semantics({
