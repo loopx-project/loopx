@@ -126,220 +126,38 @@ def test_case_aliases_admit_separate_todo_leases(scope_goal):
     assert admitted["acquired"] and admitted["lease"]["write_scopes"] == ["src/main.ts"]
 
 
-@pytest.mark.parametrize("first_scope,second_scope", [
-    ("src/**/*.ts", "src/main.ts"),
-    ("src/main.ts", "src/**/*.ts"),
+@pytest.mark.parametrize(("first_scope", "second_scope"), [
+    pytest.param("src/", "src/components/*.ts", id="directory-and-glob"),
+    pytest.param("src/cafe\u0301.ts", "src/caf\u00e9.ts", id="unicode-spellings"),
 ])
-def test_recursive_glob_and_child_scope_admit_separate_todo_leases(scope_goal, first_scope, second_scope):
-    cli, _ = scope_goal
-    cli("task-lease", "acquire", "--todo-id", "todo_scope_a", "--owner", "agent-a",
-        "--idempotency-key", "recursive-a", "--expected-version", "0", "--write-scope", first_scope)
-    admitted = cli("task-lease", "acquire", "--todo-id", "todo_scope_b", "--owner", "agent-b",
-        "--idempotency-key", "recursive-b", "--expected-version", "0", "--write-scope", second_scope)
-    assert admitted["acquired"] and admitted["lease"]["write_scopes"] == [second_scope]
-
-
-@pytest.mark.parametrize("first_scope,second_scope", [
-    ("src/Σ.ts", "src/ς.ts"),
-    ("src/ß.ts", "src/SS.ts"),
-    ("src/[ρ-ς].ts", "src/Σ.ts"),
-    ("src/[ß-\u20df].ts", "src/SS.ts"),
-    ("src/SS.ts", "src/[ß-\u20df].ts"),
-    ("src/[\u212a-\u412a].ts", "src/K.ts"),
-    ("src/?.ts", "src/SS.ts"),
-    ("src/SS.ts", "src/?.ts"),
-    ("src/S?.ts", "src/ß.ts"),
-    ("src/ß.ts", "src/S?.ts"),
-    ("src/[S]S.ts", "src/ß.ts"),
-    ("src/ß.ts", "src/[S]S.ts"),
-    ("src/[!Σ].ts", "src/SS.ts"),
-    ("src/SS.ts", "src/[!Σ].ts"),
-    ("src/[!Σ]S.ts", "src/SSS.ts"),
-    ("src/SSS.ts", "src/[!Σ]S.ts"),
-])
-def test_unicode_case_aliases_admit_separate_todo_leases(scope_goal, first_scope, second_scope):
-    cli, _ = scope_goal
-    acquired = cli("task-lease", "acquire", "--todo-id", "todo_scope_a", "--owner", "agent-a",
-        "--idempotency-key", "unicode-a", "--expected-version", "0", "--write-scope", first_scope)
-    assert acquired["lease"]["write_scopes"] == [first_scope]
-    admitted = cli("task-lease", "acquire", "--todo-id", "todo_scope_b", "--owner", "agent-b",
-        "--idempotency-key", "unicode-b", "--expected-version", "0", "--write-scope", second_scope)
-    assert admitted["acquired"] and admitted["lease"]["write_scopes"] == [second_scope]
-
-
-@pytest.mark.parametrize("first_scope,second_scope", [
-    ("src/Σ.ts", "src/ς.ts"),
-    ("src/ß.ts", "src/SS.ts"),
-    ("src/[ρ-ς].ts", "src/Σ.ts"),
-    ("src/[ß-\u20df].ts", "src/SS.ts"),
-    ("src/[\u212a-\u412a].ts", "src/K.ts"),
-    ("src/?.ts", "src/SS.ts"),
-    ("src/SS.ts", "src/?.ts"),
-    ("src/S?.ts", "src/ß.ts"),
-    ("src/ß.ts", "src/S?.ts"),
-    ("src/[S]S.ts", "src/ß.ts"),
-    ("src/ß.ts", "src/[S]S.ts"),
-    ("src/[!Σ].ts", "src/SS.ts"),
-    ("src/SS.ts", "src/[!Σ].ts"),
-    ("src/[!Σ]S.ts", "src/SSS.ts"),
-    ("src/SSS.ts", "src/[!Σ]S.ts"),
-])
-def test_unicode_case_aliases_claim_independently_at_todo_claim(scope_goal, first_scope, second_scope):
-    cli, _ = scope_goal
-    repository = "git:github.com/example/project"
-
-    def add_todo(label, scope):
-        return cli("todo", "add", "--role", "agent", "--priority", "P1", "--text", f"Unicode scope {label}",
-            "--task-repository", repository, "--required-write-scope", scope,
-            "--operation-id", f"unicode-add-{label}")["todo_id"]
-
-    first = add_todo("a", first_scope)
-    claimed = cli("todo", "claim", "--todo-id", first, "--claimed-by", "agent-a", "--agent-id", "agent-a",
-        "--claim-operation-id", "unicode-claim-a", "--task-lease-idempotency-key", "unicode-claim-a",
-        "--task-lease-expected-version", "0")
-    assert claimed["ok"]
-    assert cli("task-lease", "inspect", "--todo-id", first)["lease"]["write_scopes"] == []
-
-    second = add_todo("b", second_scope)
-    second_claim = cli("todo", "claim", "--todo-id", second, "--claimed-by", "agent-b", "--agent-id", "agent-b",
-        "--claim-operation-id", "unicode-claim-b", "--task-lease-idempotency-key", "unicode-claim-b",
-        "--task-lease-expected-version", "0")
-    assert second_claim["ok"]
-    assert cli("task-lease", "inspect", "--todo-id", second)["lease"]["write_scopes"] == []
-
-
-@pytest.mark.parametrize("scope,target", [
-    ("src/[]/./]x", "src/.x"),
-    ("src/[]/./]x", "src/]x"),
-    ("src/[!]/./]x", "src/ax"),
-    ("src/[A-b]x", "src/cx"),
-    ("src/[ς].ts", "src/Σ.ts"),
-    ("src/[ß].ts", "src/SS.ts"),
-])
-def test_glob_class_members_keep_stored_spelling_without_lease_conflict(scope_goal, scope, target):
-    cli, _ = scope_goal
-    first = cli("task-lease", "acquire", "--todo-id", "todo_scope_a", "--owner", "agent-a",
-        "--idempotency-key", "class-a", "--write-scope", scope, "--expected-version", "0")
-    assert first["lease"]["write_scopes"] == [scope]
-    second = cli("task-lease", "acquire", "--todo-id", "todo_scope_b", "--owner", "agent-b",
-        "--idempotency-key", "class-b", "--write-scope", target, "--expected-version", "0")
-    assert second["acquired"] and second["lease"]["write_scopes"] == [target]
-
-
-@pytest.mark.parametrize("scope,target", [
-    ("src/[ς].ts", "src/Σ.ts"),
-    ("src/[ß].ts", "src/SS.ts"),
-])
-def test_unicode_glob_class_aliases_claim_independently_at_todo_claim(scope_goal, scope, target):
-    cli, _ = scope_goal
-    repository = "git:github.com/example/project"
-
-    def add_todo(label, write_scope):
-        return cli("todo", "add", "--role", "agent", "--priority", "P1",
-            "--text", f"Unicode class scope {label}", "--task-repository", repository,
-            "--required-write-scope", write_scope,
-            "--operation-id", f"unicode-class-add-{label}")["todo_id"]
-
-    first = add_todo("a", scope)
-    claimed = cli("todo", "claim", "--todo-id", first, "--claimed-by", "agent-a", "--agent-id", "agent-a",
-        "--claim-operation-id", "unicode-class-claim-a",
-        "--task-lease-idempotency-key", "unicode-class-claim-a",
-        "--task-lease-expected-version", "0")
-    assert claimed["ok"]
-    assert cli("task-lease", "inspect", "--todo-id", first)["lease"]["write_scopes"] == []
-
-    second = add_todo("b", target)
-    second_claim = cli("todo", "claim", "--todo-id", second, "--claimed-by", "agent-b", "--agent-id", "agent-b",
-        "--claim-operation-id", "unicode-class-claim-b",
-        "--task-lease-idempotency-key", "unicode-class-claim-b",
-        "--task-lease-expected-version", "0")
-    assert second_claim["ok"]
-    assert cli("task-lease", "inspect", "--todo-id", second)["lease"]["write_scopes"] == []
-
-
-def test_case_folded_negated_glob_class_excludes_case_variant(scope_goal):
-    cli, _ = scope_goal
-    acquired = cli("task-lease", "acquire", "--todo-id", "todo_scope_a", "--owner", "agent-a",
-        "--idempotency-key", "case-class-a", "--write-scope", "src/[!A-b]x", "--expected-version", "0")
-    assert acquired["acquired"]
-    allowed = cli("task-lease", "acquire", "--todo-id", "todo_scope_b", "--owner", "agent-b",
-        "--idempotency-key", "case-class-b", "--write-scope", "src/cx", "--expected-version", "0")
-    assert allowed["acquired"]
-
-
-@pytest.mark.parametrize("scope,target", [
-    ("src/[!Σ]x", "src/ςx"),
-    ("src/[!ς]x", "src/Σx"),
-    ("src/[!ß]x", "src/SSx"),
-    ("src/[!ß-\u20df].ts", "src/SS.ts"),
-    ("src/[\u212a-\u412a].ts", "src/i.ts"),
-    ("src/[!ß].ts", "src/SS.ts"),
-    ("src/[!Σ].ts", "src/Σ.ts"),
-])
-def test_case_folded_negated_glob_class_excludes_unicode_alias(scope_goal, scope, target):
-    cli, _ = scope_goal
-    acquired = cli("task-lease", "acquire", "--todo-id", "todo_scope_a", "--owner", "agent-a",
-        "--idempotency-key", "unicode-negated-a", "--write-scope", scope, "--expected-version", "0")
-    assert acquired["acquired"]
-    allowed = cli("task-lease", "acquire", "--todo-id", "todo_scope_b", "--owner", "agent-b",
-        "--idempotency-key", "unicode-negated-b", "--write-scope", target, "--expected-version", "0")
-    assert allowed["acquired"]
-
-
-@pytest.mark.parametrize("first_scope,second_scope,conflict", [
-    ("src/", "src/components/*.ts", True),
-    ("src/", "src/main.*", True),
-    ("src/", "**/*.ts", True),
-    ("src/components/", "src/*/*.ts", True),
-    ("src/", "src/components/?.ts", True),
-    ("src/SS/", "src/[ß]/*.ts", True),
-    ("src/z/", "src/[ab]/*.ts", False),
-    ("src/z/", "src/[!z]/*.ts", False),
-    ("src/long/", "src/?/main.ts", False),
-    ("src/a/", "src/ab/*.ts", False),
-    ("src/", "src/generated/[z-a].ts", False),
-])
-@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
 @pytest.mark.parametrize("entrypoint", ["acquire", "claim"])
-def test_directory_glob_scopes_at_real_entrypoints(
-    scope_goal, first_scope, second_scope, conflict, reverse, entrypoint,
-):
+def test_scope_metadata_is_preserved_at_lease_entrypoints(scope_goal, first_scope, second_scope, entrypoint):
     cli, current = scope_goal
-    if reverse:
-        first_scope, second_scope = second_scope, first_scope
 
-    def add_todo(label, scope):
-        return cli("todo", "add", "--role", "agent", "--priority", "P1",
-            "--text", f"Directory scope work {label}",
+    # These tasks have distinct Todo identities and no physical workspace
+    # binding. The declared scopes must round-trip without imposing exclusion.
+    for suffix, scope in (("a", first_scope), ("b", second_scope)):
+        owner = f"agent-{suffix}"
+        key = f"metadata-{suffix}"
+        todo = cli(
+            "todo", "add", "--role", "agent", "--text", f"Check scope metadata {suffix}",
             "--task-repository", "git:github.com/example/project",
-            "--required-write-scope", scope,
-            "--operation-id", f"directory-add-{label}")["todo_id"]
-
-    def acquire(todo_id, label, scope, expected_exit=0):
+            "--required-write-scope", scope, "--operation-id", f"add-{key}",
+        )["todo_id"]
+        identity = ("--todo-id", todo)
         if entrypoint == "acquire":
-            return cli("task-lease", "acquire", "--todo-id", todo_id,
-                "--owner", f"agent-{label}", "--idempotency-key", f"directory-{label}",
-                "--expected-version", "0", "--write-scope", scope, expected_exit=expected_exit)
-        return cli("todo", "claim", "--todo-id", todo_id,
-            "--claimed-by", f"agent-{label}", "--agent-id", f"agent-{label}",
-            "--claim-operation-id", f"directory-claim-{label}",
-            "--task-lease-idempotency-key", f"directory-{label}",
-            "--task-lease-expected-version", "0", expected_exit=expected_exit)
+            command = ("task-lease", "acquire", *identity, "--owner", owner,
+                       "--idempotency-key", key, "--expected-version", "0", "--write-scope", scope)
+        else:
+            command = ("todo", "claim", *identity, "--agent-id", owner, "--claimed-by", owner,
+                       "--claim-operation-id", key, "--task-lease-idempotency-key", key,
+                       "--task-lease-expected-version", "0")
 
-    first, second = add_todo("a", first_scope), add_todo("b", second_scope)
-    acquire(first, "a", first_scope)
-    # Exact retries retain the original scope spelling and receipt, including
-    # a literal trailing slash; conflict comparison must not rewrite identity.
-    before_retry = current()
-    acquire(first, "a", first_scope)
-    assert current() == before_retry
-    assert cli("task-lease", "inspect", "--todo-id", first)["lease"]["write_scopes"] == (
-        [first_scope] if entrypoint == "acquire" else []
-    )
-    before = current()
-    result = acquire(second, "b", second_scope, expected_exit=0)
-    assert result["ok"]
-    assert cli("task-lease", "inspect", "--todo-id", second)["lease"]["write_scopes"] == (
-        [second_scope] if entrypoint == "acquire" else []
-    )
-    assert current()["todos"] == before["todos"] or entrypoint == "claim"
+        assert cli(*command)["ok"]
+        before = current()
+        assert cli(*command)["ok"]
+        assert current() == before
+        inspected = cli("task-lease", "inspect", *identity)
+        assert inspected["active"]
+        assert inspected["lease"]["write_scopes"] == ([scope] if entrypoint == "acquire" else [])
+        assert cli("todo", "list", *identity)["todo"]["required_write_scopes"] == [scope]

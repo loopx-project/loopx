@@ -467,16 +467,21 @@ impl Maintenance {
                     let code = crate::services::activation_error_code(&error)
                         .unwrap_or("service_start_failed");
                     let mut details = json!({"code":code});
-                    if crate::services::runtime_alignment_error(code) {
-                        let failed_at = now();
-                        let mut retry = self.service_retry.lock().unwrap();
-                        retry.failed(failed_at);
-                        details["retry_after_ms"] =
-                            json!(retry.remaining(failed_at).as_millis() as u64);
-                    } else {
+                    if crate::services::terminal_service_error(code) {
                         *self.service_retry.lock().unwrap() = ServiceRetry::default();
+                        self.publish("error", details);
+                    } else {
+                        if crate::services::runtime_alignment_error(code) {
+                            let failed_at = now();
+                            let mut retry = self.service_retry.lock().unwrap();
+                            retry.failed(failed_at);
+                            details["retry_after_ms"] =
+                                json!(retry.remaining(failed_at).as_millis() as u64);
+                        } else {
+                            *self.service_retry.lock().unwrap() = ServiceRetry::default();
+                        }
+                        self.publish("service_error", details);
                     }
-                    self.publish("service_error", details);
                 }
                 Err(error)
             }
@@ -1212,7 +1217,7 @@ fn resume_runtime(
     use crate::runtime_ancestry::compare_official_commits;
     use crate::runtime_selection::{
         is_private_runtime, prefer_current_bundle, prefer_discovered_runtime,
-        same_release_installation, Selection,
+        same_release_installation, should_adopt_default_cli, Selection,
     };
     let mut selection = crate::runtime_selection::selected(app)?;
     let mut installed = crate::services::runtime_identity_for_executable(&selection.executable);
@@ -1266,6 +1271,7 @@ fn resume_runtime(
     if !selection.environment_override {
         let mut candidates = crate::services::discovered_loopx_executables();
         let default_executable = candidates.first().cloned();
+        let cli_upgrade_in_progress = state.upgrade_request.get().is_some_and(Option::is_some);
         candidates.push(private_executable.to_string_lossy().into_owned());
         for executable in candidates {
             if executable == selection.executable {
@@ -1273,6 +1279,8 @@ fn resume_runtime(
             }
             if let Some(identity) = crate::services::runtime_identity_for_executable(&executable) {
                 let replace = installed.as_ref().is_none_or(|current| {
+                    let current_is_private =
+                        is_private_runtime(&selection.executable, &private_executable);
                     if is_private_runtime(&executable, &private_executable)
                         && identity["source_revision"] == bundled["source_revision"]
                     {
@@ -1280,21 +1288,38 @@ fn resume_runtime(
                             app.package_info(),
                             current,
                             &identity,
-                            is_private_runtime(&selection.executable, &private_executable),
+                            current_is_private,
                             compare_official_commits,
                         )
                     } else {
+                        let is_default = default_executable.as_ref() == Some(&executable);
+                        let same_install = is_default
+                            && same_release_installation(
+                                &selection.executable,
+                                current,
+                                &executable,
+                                &identity,
+                            );
+                        let default_serves_managed = is_default
+                            && current_is_private
+                            && !endpoints.isolated
+                            && crate::services::runtime_ready(
+                                &crate::services::SelectedRuntime {
+                                    executable: executable.clone(),
+                                    identity: Some(identity.clone()),
+                                },
+                                endpoints,
+                            );
                         prefer_discovered_runtime(
                             app.package_info(),
                             current,
                             &identity,
-                            default_executable.as_ref() == Some(&executable)
-                                && same_release_installation(
-                                    &selection.executable,
-                                    current,
-                                    &executable,
-                                    &identity,
-                                ),
+                            should_adopt_default_cli(
+                                current_is_private,
+                                same_install,
+                                default_serves_managed,
+                                is_default && cli_upgrade_in_progress,
+                            ),
                             compare_official_commits,
                         )
                     }
@@ -1641,12 +1666,45 @@ pub fn start_services(
                 return Err(error);
             }
         };
-        crate::services::ServiceSet::start(&runtime, endpoints, |pending| {
+        let connect_progress = |pending: &[crate::services::ServiceKind]| {
             let service = crate::services::ServiceKind::pending_label(pending);
             app.state::<Maintenance>()
                 .publish("connecting", json!({"service":service}));
-        })
-        .map_err(|e| e.to_string())
+        };
+        match crate::services::ServiceSet::start(&runtime, endpoints, connect_progress) {
+            Ok(services) => Ok(services),
+            Err(error)
+                if crate::services::terminal_service_error(&error.to_string())
+                    && endpoints.surface
+                        == crate::service_endpoints::WorkspaceSurface::Workbench =>
+            {
+                let prepared = if let Some(existing) = bundled_runtime::prepared_workbench_dir(app)
+                {
+                    Some(existing)
+                } else if bundled_runtime::repair_resources_available(app) {
+                    app.state::<Maintenance>()
+                        .publish("installing_runtime", json!({"component":"workbench"}));
+                    match bundled_runtime::prepare_bundled_workbench(app, &runtime.executable) {
+                        Ok(dir) => Some(dir),
+                        Err(prepare_error) => return Err(prepare_error),
+                    }
+                } else {
+                    None
+                };
+                if let Some(workbench_dir) = prepared {
+                    crate::services::ServiceSet::start_with_workbench(
+                        &runtime,
+                        endpoints,
+                        Some(&workbench_dir),
+                        connect_progress,
+                    )
+                    .map_err(|e| e.to_string())
+                } else {
+                    Err(error.to_string())
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
     });
     if let Ok(Some(services)) = &result {
         // Discovery is not adoption. Failed starts must preserve the previous

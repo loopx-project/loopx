@@ -242,6 +242,7 @@ def build_receipt_bound_cli_settlement_plan(
     return build_turn_scoped_cli_settlement_plan(
         goal_id=identity.goal_id, agent_id=identity.agent_id, todo_id=identity.todo_id,
         replan_obligation_id=identity.replan_obligation_id, request_subject=identity.request_subject,
+        work_lane_obligation_id=identity.work_lane_obligation_id,
         turn_instance_id=identity.turn_instance_id,
         command_prefix=command_prefix, goal_ref=goal_ref,
         scoped_cli_args="".join(

@@ -272,6 +272,7 @@ def _build_state_refresh_output_projections(
         "turn_instance_id",
         "todo_id",
         "replan_obligation_id",
+        "work_lane_obligation_id",
     ):
         if field in record:
             index_record[field] = record[field]

@@ -5,11 +5,60 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireJsonObject, type JsonObject} from "../runtime_decode.ts";
 import {isExploreEvidenceRef} from "./explore_evidence_ref.ts";
 import {normalizeExploreExecutionObservation} from "./explore_execution_observation.ts";
+import {
+  matchesExactScopeTuple,
+  requireBoundedSingleLine,
+  requireExactFields,
+  requireOpaqueMethodologyRef,
+} from "./stage_methodology_operator.ts";
 
-export interface ExploreMeasurement {
-  metric: string; value: number | null; unit: string; higher_is_better: boolean;
-  comparison_scope: string; input_revision: string; evaluation_ref: string;
-  candidate_ref: string; evidence_ref: string;
+export const EXPLORE_METRIC_PROFILE_KEYS = [
+  "metric",
+  "unit",
+  "higher_is_better",
+  "comparison_scope",
+  "input_revision",
+  "evaluation_ref",
+] as const;
+
+export interface ExploreMetricProfile {
+  metric: string;
+  unit: string;
+  higher_is_better: boolean;
+  comparison_scope: string;
+  input_revision: string;
+  evaluation_ref: string;
+}
+
+export interface ExploreMeasurement extends ExploreMetricProfile {
+  value: number | null;
+  candidate_ref: string;
+  evidence_ref: string;
+}
+
+export function normalizeExploreMetricProfile(
+  value: unknown,
+  label = "yardstick profile",
+): ExploreMetricProfile {
+  const row = requireExactFields(value, EXPLORE_METRIC_PROFILE_KEYS, EXPLORE_METRIC_PROFILE_KEYS, label);
+  if (typeof row.higher_is_better !== "boolean") {
+    throw new EffectRuntimeRequestError(`${label} requires explicit metric direction`);
+  }
+  return {
+    metric: requireBoundedSingleLine(row.metric, `${label} metric`, 80),
+    unit: requireBoundedSingleLine(row.unit, `${label} unit`, 40),
+    higher_is_better: row.higher_is_better,
+    comparison_scope: requireOpaqueMethodologyRef(row.comparison_scope, `${label} comparison_scope`),
+    input_revision: requireBoundedSingleLine(row.input_revision, `${label} input_revision`, 160),
+    evaluation_ref: requireOpaqueMethodologyRef(row.evaluation_ref, `${label} evaluation_ref`),
+  };
+}
+
+export function matchesExploreMetricProfile(
+  candidate: object,
+  profile: ExploreMetricProfile,
+): boolean {
+  return matchesExactScopeTuple(candidate, profile, EXPLORE_METRIC_PROFILE_KEYS);
 }
 export interface ExploreMeasurementPoint {
   finding_id: string; candidate_ref: string; evidence_ref: string; value: number;
@@ -87,7 +136,7 @@ export function normalizeExploreMeasurements(value: unknown, context?: unknown, 
   return measurements;
 }
 
-function executionMeasurementError(measurements: readonly ExploreMeasurement[], observation: unknown): string | null {
+export function executionMeasurementError(measurements: readonly ExploreMeasurement[], observation: unknown): string | null {
   if (observation == null) return null;
   const execution = normalizeExploreExecutionObservation({observation});
   if (measurements.some(item => item.input_revision !== execution.input_revision))
@@ -97,9 +146,65 @@ function executionMeasurementError(measurements: readonly ExploreMeasurement[], 
   return null;
 }
 
-function comparisonKey(node: string, metric: ExploreMeasurement): string {
+function comparisonKey(node: string, metric: ExploreMetricProfile): string {
   return JSON.stringify([node, metric.metric, metric.unit, metric.higher_is_better,
     metric.comparison_scope, metric.input_revision, metric.evaluation_ref]);
+}
+
+/** Shared canonical finding ordering: append order via `recorded_order` when
+ * present, or reverse of newest-first projections for direct callers. */
+export function orderCanonicalExploreFindings(
+  findings: readonly JsonObject[],
+  options: {strictRecordedOrder?: boolean} = {},
+): JsonObject[] {
+  const ordered = [...findings];
+  if (ordered.some(finding => finding.recorded_order !== undefined)) {
+    if (options.strictRecordedOrder) {
+      if (
+        ordered.some(finding => !Number.isSafeInteger(finding.recorded_order) || Number(finding.recorded_order) < 0)
+        || new Set(ordered.map(finding => finding.recorded_order)).size !== ordered.length
+      ) {
+        throw new EffectRuntimeRequestError("measurement source order must be complete and unambiguous");
+      }
+    }
+    ordered.sort((a, b) => Number(a.recorded_order ?? 0) - Number(b.recorded_order ?? 0));
+  } else {
+    ordered.reverse();
+  }
+  return ordered;
+}
+
+/** Extracts confirmed, execution-consistent measurements and optional method id
+ * from a canonical Explore finding record; skips malformed or contradicted rows. */
+export function extractVerifiedFindingMeasurements(
+  finding: JsonObject,
+): {measurements: ExploreMeasurement[]; methodId: string | null} {
+  if (finding.measurements === undefined) return {measurements: [], methodId: null};
+  const status = finding.status === undefined ? "confirmed" : String(finding.status);
+  if (status !== "confirmed") return {measurements: [], methodId: null};
+  let measurements: ExploreMeasurement[];
+  try {
+    measurements = normalizeExploreMeasurements(finding.measurements);
+    if (executionMeasurementError(measurements, finding.execution_observation) !== null) {
+      return {measurements: [], methodId: null};
+    }
+  } catch {
+    return {measurements: [], methodId: null};
+  }
+  let methodId: string | null = null;
+  if (finding.execution_observation != null) {
+    try {
+      const exec = normalizeExploreExecutionObservation({observation: finding.execution_observation});
+      methodId = typeof exec.executed_method_id === "string"
+        ? exec.executed_method_id
+        : typeof exec.planned_method_id === "string"
+          ? exec.planned_method_id
+          : null;
+    } catch {
+      return {measurements: [], methodId: null};
+    }
+  }
+  return {measurements, methodId};
 }
 
 /** Read only measurements attributable to the executed candidate and its recorded result. */

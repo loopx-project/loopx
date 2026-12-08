@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -26,7 +27,7 @@ from ..kunluncode_goal_mode.guards import native_controller_cli_write_block
 from ..paths import resolve_runtime_root
 from ..registry import find_registry_goal
 from .turn import handle_turn_command
-from .turn_host_request import prepare_turn_host_arguments
+from .turn_host_request import prepare_turn_host_arguments, resolve_codex_role_workspace
 from .turn_registration import register_turn_commands
 from .turn_rendering import render_loopx_turn_execution_markdown
 
@@ -46,6 +47,17 @@ def _first_turn_args(
     if args.write_dir is not None and host != "codex-cli":
         raise ValueError("--write-dir requires --host codex-cli.")
     host_args = []
+    role_directory = args.codex_controller_worker_preview
+    deadline = args.timeout_seconds
+    if role_directory is not None:
+        if host != "codex-cli" or deadline is None or not math.isfinite(deadline) or deadline <= 0:
+            raise ValueError("The two-role first task requires --host codex-cli and a positive --timeout-seconds.")
+        host_args.extend([
+            "--codex-controller-worker-preview", str(role_directory), "--codex-sandbox", "workspace-write",
+            "--context-strategy-mode", "off", "--timeout-seconds", str(deadline),
+        ])
+    elif deadline is not None:
+        raise ValueError("--timeout-seconds for start-goal requires --codex-controller-worker-preview.")
     if host == "generic-cli":
         if not args.host_adapter_command_json:
             raise ValueError("Select --host codex-cli or supply --host-adapter-command-json for a generic adapter.")
@@ -173,20 +185,29 @@ def execute_managed_start(
         else {"host": turn_args.host, "binary": turn_args.codex_bin, "sandbox": turn_args.codex_sandbox}
     )
     write_scope: list[str] = []
-    if args.write_dir is not None:
-        from ..control_plane.turn_driver.codex_cli import codex_project_write_scope
-
-        raw = Path(args.write_dir)
+    role_directory = turn_args.codex_controller_worker_preview
+    raw_write_directory = role_directory if role_directory is not None else args.write_dir
+    if raw_write_directory is not None:
+        raw = Path(raw_write_directory)
         if raw.is_absolute():
-            raise ValueError("--write-dir requires a project-relative directory.")
-        directory, scope = codex_project_write_scope(project, raw, runtime_root)
-        checker = _first_task_executable(validator_argv[0], project)
-        if checker is not None and (project / checker).resolve().is_relative_to(directory):
-            raise ValueError("Keep the independent checker outside --write-dir.")
-        turn_args.codex_write_dir = directory
-        turn_args.codex_sandbox = "workspace-write"
+            flag = "--codex-controller-worker-preview" if role_directory is not None else "--write-dir"
+            raise ValueError(f"{flag} requires a project-relative directory.")
+        if role_directory is not None:
+            home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+            directory, scope = resolve_codex_role_workspace(project, raw, runtime_root, registry_path, home)
+            launch_identity.update(codex_controller_worker_preview=str(directory),
+                                   timeout_seconds=turn_args.timeout_seconds)
+        else:
+            from ..control_plane.turn_driver.codex_cli import codex_project_write_scope
+
+            directory, scope = codex_project_write_scope(project, raw, runtime_root)
+            checker = _first_task_executable(validator_argv[0], project)
+            if checker is not None and (project / checker).resolve().is_relative_to(directory):
+                raise ValueError("Keep the independent checker outside --write-dir.")
+            turn_args.codex_write_dir = directory
+            turn_args.codex_sandbox = "workspace-write"
+            launch_identity["write_dir"] = str(directory)
         write_scope = [scope]
-        launch_identity["write_dir"] = str(directory)
     digest = canonical_digest({
         "project": str(project), "runtime_root": str(runtime_root),
         "goal_id": goal_id, "agent_id": agent_id, "goal": objective, "title": display_name,

@@ -8,6 +8,7 @@ import copy
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import re
 import runpy
@@ -53,16 +54,38 @@ def load_identity(project_root: Path) -> ReleaseIdentity:
         raise ReleaseArtifactError(str(exc)) from exc
 
 
-def _distribution_pair(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path, Path]:
+_WHEEL_TAG = r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*"
+_WHEEL_TAGS = re.compile(rf"(?:[0-9][A-Za-z0-9_.]*-)?({_WHEEL_TAG})-({_WHEEL_TAG})-({_WHEEL_TAG})")
+
+
+def _check_distinct_wheel_tags(wheels: list[Path], prefix: str) -> None:
+    seen: set[tuple[str, str, str]] = set()
+    for wheel in wheels:
+        tags = _WHEEL_TAGS.fullmatch(wheel.stem.removeprefix(f"{prefix}-"))
+        if tags is None:
+            raise ReleaseArtifactError(f"invalid wheel tags: {wheel.name}")
+        # A compressed tag can describe several Python, ABI and platform triples.
+        wheel_tags = set(itertools.product(*(tag.lower().split(".") for tag in tags.groups())))
+        if seen & wheel_tags:
+            raise ReleaseArtifactError(f"overlapping wheel tags: {wheel.name}")
+        seen.update(wheel_tags)
+
+
+def _distribution_artifacts(
+    dist_dir: Path, identity: ReleaseIdentity, *, allow_wheel_variants: bool = False,
+) -> tuple[Path, ...]:
     prefix = f"{identity.distribution_prefix}-{identity.version}"
-    wheels = list(dist_dir.glob(f"{prefix}-*.whl"))
+    wheels = sorted(dist_dir.glob(f"{prefix}-*.whl"))
     sdists = list(dist_dir.glob(f"{prefix}.tar.gz"))
-    if len(wheels) != 1 or len(sdists) != 1:
+    if not wheels or len(sdists) != 1 or (len(wheels) > 1 and not allow_wheel_variants):
+        wheel_count = "at least one wheel" if allow_wheel_variants else "exactly one wheel"
         raise ReleaseArtifactError(
-            "expected exactly one wheel and one sdist for "
+            f"expected {wheel_count} and one sdist for "
             f"{identity.name} {identity.version}; found wheels={len(wheels)}, sdists={len(sdists)}"
         )
-    return wheels[0], sdists[0]
+    if len(wheels) > 1:
+        _check_distinct_wheel_tags(wheels, prefix)
+    return (*wheels, sdists[0])
 
 
 def _canonical_distribution_name(name: str) -> str:
@@ -175,7 +198,7 @@ def distribution_files(
     if split and identity.name != "loopx":
         raise ReleaseArtifactError("split candidates require the loopx release identity")
 
-    wheel, sdist = _distribution_pair(dist_dir, identity)
+    wheel, sdist = _distribution_artifacts(dist_dir, identity)
     expected = [wheel, sdist]
     if split:
         names = _split_dependency_names(wheel, identity)
@@ -184,7 +207,7 @@ def distribution_files(
         release_names = names | {identity.name}
         for name in sorted(names):
             dependency = ReleaseIdentity(name, identity.version)
-            for artifact in _distribution_pair(dist_dir, dependency):
+            for artifact in _distribution_artifacts(dist_dir, dependency, allow_wheel_variants=True):
                 _check_split_artifact_dependencies(artifact, dependency, release_names)
                 expected.append(artifact)
     unexpected = sorted(

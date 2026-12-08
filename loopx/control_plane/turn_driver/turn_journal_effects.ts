@@ -287,14 +287,14 @@ function requireNativeRoleCallTransition(
   const after = asObject(nextObservation.native_calls);
   for (const role of ["controller", "worker"]) {
     const prior = asObject(before[role]), incoming = asObject(after[role]);
-    if (prior.sequence === incoming.sequence && prior.input_sha256 === incoming.input_sha256
-        && prior.returned === incoming.returned) continue;
+    const sameDispatch = prior.sequence === incoming.sequence && prior.input_sha256 === incoming.input_sha256
+      && prior.receipt_correction === incoming.receipt_correction;
+    if (sameDispatch && prior.returned === incoming.returned) continue;
     if (previous.status !== "in_progress" || next.status !== "in_progress"
         || previous.completedPhases.length !== 0 || next.completedPhases.length !== 0) {
       conflict("Native role calls can only advance before the original Host result");
     }
-    const recordedReturn = incoming.sequence === prior.sequence && incoming.input_sha256 === prior.input_sha256
-      && prior.returned === false && incoming.returned === true;
+    const recordedReturn = sameDispatch && prior.returned === false && incoming.returned === true;
     const newCall = incoming.returned === false && (prior.sequence === undefined
       ? incoming.sequence === 1
       : typeof prior.sequence === "number" && prior.returned === true && incoming.sequence === prior.sequence + 1);

@@ -1,6 +1,7 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type ProxyOptions } from "vite";
+import { createRepoRootVitePlugin } from "./repo-root-anchor.mjs";
 
 const statusTarget = "http://127.0.0.1:8766";
 const statusProxy: ProxyOptions = {
@@ -23,7 +24,10 @@ const chatProxy: ProxyOptions = {
 };
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [createRepoRootVitePlugin(import.meta.dirname), react(), tailwindcss()],
+  worker: {
+    plugins: () => [createRepoRootVitePlugin(import.meta.dirname)],
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,
