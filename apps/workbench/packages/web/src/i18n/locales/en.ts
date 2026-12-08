@@ -3764,6 +3764,7 @@ export const en: Messages = {
   'loopx.original.lastMessage': 'Last message',
   'loopx.original.title': 'External runs',
   'loopx.original.memberUnavailable': 'The selected member is no longer available in this goal.',
+  'loopx.original.openInMain': 'View employee conversations',
   'loopx.original.noAgents': 'No registered agents',
   'loopx.original.empty': 'No external runs',
   'loopx.original.noMessages': 'No text messages',

@@ -12,7 +12,7 @@ import { DockPanel } from './DockPanel';
 import type { GoalConversationActions } from './GoalConversationsList';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
-import { IconBack, IconClose, IconCrab } from './icons';
+import { IconAgents, IconBack, IconClose, IconCrab } from './icons';
 
 export const GOAL_PANEL_WIDTH_KEY = 'calli.goalPanel.width';
 export const GOAL_PANEL_DEFAULT_WIDTH = 448;
@@ -42,7 +42,9 @@ export interface GoalDetailPanelProps extends GoalConversationActions, GoalDispa
   onClose: () => void;
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
-  onOpenManagedSession?: () => void;
+  onOpenConversation?: () => void;
+  /** Opens the main-screen managed employee conversations view when the Goal has registered employees. */
+  onOpenManagedConversations?: () => void;
   onChanged: () => void;
 }
 
@@ -80,7 +82,7 @@ export function GoalDetailPanel({
   onBack,
   onBrowseFiles,
   onOpenConversation,
-  onOpenManagedSession,
+  onOpenManagedConversations,
   onChanged,
 }: GoalDetailPanelProps) {
   const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
@@ -171,16 +173,18 @@ export function GoalDetailPanel({
             <div className="goal-reader-tools" ref={setGoalTools} />
             {onOpenConversation && <button type="button" className="ghost goals-action-btn"
               onClick={onOpenConversation}>{t('loopx.goalsPage.openMainChat')}</button>}
-            {onOpenManagedSession && goal?.registeredAgents?.length ? (
+            {!missing && onOpenManagedConversations && (
               <button
                 type="button"
-                className="ghost goal-sidebar-managed"
-                data-testid="goal-sidebar-open-managed"
-                onClick={onOpenManagedSession}
+                className="icon-btn goal-sidebar-conversations"
+                data-testid="goal-sidebar-open-conversations"
+                aria-label={t('loopx.original.openInMain')}
+                title={t('loopx.original.openInMain')}
+                onClick={onOpenManagedConversations}
               >
-                {t('loopx.original.openManaged')}
+                <IconAgents size={15} />
               </button>
-            ) : null}
+            )}
             {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
               <GoalLifecycle token={token} goal={goal} onChanged={handleChanged} placement="below" />
             )}
