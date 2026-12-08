@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from datetime import datetime as datetime, timezone as timezone
-from typing import Any, cast
+from typing import Any
 
 from ...chat.attachments import normalize_chat_image_attachments
 
@@ -1239,25 +1239,16 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
     def execute_turn(controller: Any, adapter: Any, session: dict[str, Any], turn: dict[str, Any],
                      message: str, event_sink: Callable) -> dict[str, Any]:
         """Narrow a reserved format review; preserve ordinary adapter dispatch."""
-        from .codex_adapter import CodexAppServerAdapter, start_bound_project_turn
+        from .codex_adapter import CodexAppServerAdapter, start_bound_project_turn, start_external_turn
 
         if session.get("project_context") and controller.project_contexts.conversation_bindings is not None:
             response = start_bound_project_turn(ChatExternalConversations(controller), adapter, session, turn,
                                                 message, event_sink)
             if response is not None:
                 return response
-        def start_ordinary() -> dict[str, Any]:
-            if isinstance(adapter, CodexAppServerAdapter) and turn.get("origin") == "lark":
-                from ...extensions.lark.private_ingress import native_reply_context
-
-                context = native_reply_context(controller.store, session, turn, message)
-                if context is not None:
-                    return adapter.start_turn(message, event_sink, reply_context=context)
-            return cast(dict[str, Any], adapter.start_turn(message, event_sink))
-
         if (session.get("agent_id") not in {"antigravity", "codex"} or session.get("steward_context") is None
                 or controller.project_contexts.conversation_bindings is None):
-            return start_ordinary()
+            return start_external_turn(controller.store, adapter, session, turn, message, event_sink)
         external = ChatExternalConversations(controller)
         answer_review = external._checked_answer_review(session, turn, observe_native=True)
         if answer_review is not None:
@@ -1303,7 +1294,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             return response
         review_input = external.prepare_metadata_review_input(session, turn)
         if review_input is None:
-            return start_ordinary()
+            return start_external_turn(controller.store, adapter, session, turn, message, event_sink)
         from .antigravity_adapter import AntigravityAdapter
         continuation = external._checked_metadata_review(session, turn)
         codex_format = continuation.get("metadata_executor") == "codex"
