@@ -22,8 +22,13 @@ from collections.abc import Mapping
 from benchmark.runtime.codex import (
     Execution,
     LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
+    LOOPX_BENCHMARK_FOLD_MODE_ENV,
+    LOOPX_BENCHMARK_RESEARCH_MODE_ENV,
+    LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     claim_ttl_seconds_from_env,
+    normalize_fold_mode,
+    normalize_research_mode_json,
     normalize_semantic_unit_fold_json,
     reject_retired_turn_display,
     prepare_codex_home,
@@ -430,9 +435,29 @@ def pending_turn(
 
     validator = execution.validation_receipt()
     fold_json, fold_sha256 = _resolved_semantic_unit_fold(execution, env)
+    fold_mode = normalize_fold_mode(
+        execution.fold_mode
+        if execution.fold_mode is not None
+        else (env.get(LOOPX_BENCHMARK_FOLD_MODE_ENV) if env is not None else None)
+    )
+    raw_rm = (
+        execution.research_mode
+        if execution.research_mode is not None
+        else (
+            (env[LOOPX_BENCHMARK_RESEARCH_MODE_ENV].strip() == "1")
+            if (env is not None and LOOPX_BENCHMARK_RESEARCH_MODE_ENV in env and env[LOOPX_BENCHMARK_RESEARCH_MODE_ENV].strip() != "")
+            else None
+        )
+    )
+    rm_json = normalize_research_mode_json(
+        execution.research_mode_json
+        if execution.research_mode_json is not None
+        else (env.get(LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV) or None if env is not None else None)
+    )
+    rm_sha256 = hashlib.sha256(rm_json.encode("utf-8")).hexdigest() if rm_json is not None else None
     expected_mode = execution.context_strategy_mode if execution.context_strategy_mode != "off" else None
     preview = execution.codex_controller_worker_preview
-    if preview is not None and fold_json is not None:
+    if preview is not None and (fold_json is not None or fold_mode is not None or raw_rm is not None or rm_json is not None):
         raise ValueError("Controller/Worker preview cannot combine with semantic-unit fold")
     if not path.exists():
         pending = {
@@ -440,6 +465,9 @@ def pending_turn(
             **validator,
             "semantic_unit_fold_sha256": fold_sha256,
             **({"semantic_unit_fold_json": fold_json} if fold_json is not None else {}),
+            **({"fold_mode": fold_mode} if fold_mode is not None else {}),
+            **({"research_mode": raw_rm} if raw_rm is not None else {}),
+            **({"research_mode_sha256": rm_sha256} if rm_sha256 is not None else {}),
             **({"context_strategy_mode": expected_mode} if expected_mode is not None else {}),
         }
         if preview is not None:
@@ -455,6 +483,10 @@ def pending_turn(
     # Historical pending records without semantic_unit_fold_sha256 default to omitted (None).
     if pending.get("semantic_unit_fold_sha256") != fold_sha256:
         raise ValueError("Pending Turn requires its original semantic_unit_fold configuration")
+    if pending.get("fold_mode") != fold_mode:
+        raise ValueError("Pending Turn requires its original fold_mode")
+    if pending.get("research_mode") != raw_rm or pending.get("research_mode_sha256") != rm_sha256:
+        raise ValueError("Pending Turn requires its original research_mode configuration")
     if pending.get("context_strategy_mode") != expected_mode:
         raise ValueError("Pending Turn requires its original context_strategy_mode")
     if pending.get("codex_controller_worker_preview") != preview:
@@ -480,6 +512,25 @@ def turn_command(
     elif recover_instance:
         address = ["--resume-turn-instance-id", turn_id, "--retry-failed-turn"]
     fold_json, _ = _resolved_semantic_unit_fold(execution, env)
+    fold_mode = normalize_fold_mode(
+        execution.fold_mode
+        if execution.fold_mode is not None
+        else (env.get(LOOPX_BENCHMARK_FOLD_MODE_ENV) if env is not None else None)
+    )
+    raw_rm = (
+        execution.research_mode
+        if execution.research_mode is not None
+        else (
+            (env[LOOPX_BENCHMARK_RESEARCH_MODE_ENV].strip() == "1")
+            if (env is not None and LOOPX_BENCHMARK_RESEARCH_MODE_ENV in env and env[LOOPX_BENCHMARK_RESEARCH_MODE_ENV].strip() != "")
+            else None
+        )
+    )
+    rm_json = normalize_research_mode_json(
+        execution.research_mode_json
+        if execution.research_mode_json is not None
+        else (env.get(LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV) or None if env is not None else None)
+    )
     preview = execution.codex_controller_worker_preview
     return loopx_command(env) + [
         "turn",
@@ -516,6 +567,13 @@ def turn_command(
         json.dumps(execution.validation_command),
         *(["--validation-command-scope", "selected_todo"] if execution.validation_command else []),
         *(["--semantic-unit-fold-json", fold_json] if fold_json is not None else []),
+        *(["--fold-mode", fold_mode] if fold_mode is not None else []),
+        *(
+            ["--research-mode"]
+            if raw_rm is True
+            else (["--no-research-mode"] if raw_rm is False else [])
+        ),
+        *(["--research-mode-json", rm_json] if rm_json is not None else []),
         "--context-strategy-mode",
         execution.context_strategy_mode,
         "--available-capability",
@@ -748,6 +806,23 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
         official_stop_hook=stop_hook == "1",
         official_stop_hook_mode=stop_hook_mode,
         semantic_unit_fold_json=(env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None),
+        fold_mode=(env.get(LOOPX_BENCHMARK_FOLD_MODE_ENV) or None),
+        research_mode=(
+            None
+            if env.get(LOOPX_BENCHMARK_RESEARCH_MODE_ENV) in (None, "")
+            else (
+                True
+                if env[LOOPX_BENCHMARK_RESEARCH_MODE_ENV].strip() == "1"
+                else (
+                    False
+                    if env[LOOPX_BENCHMARK_RESEARCH_MODE_ENV].strip() == "0"
+                    else (_ for _ in ()).throw(
+                        ValueError("LOOPX_BENCHMARK_RESEARCH_MODE must be '0' or '1'")
+                    )
+                )
+            )
+        ),
+        research_mode_json=(env.get(LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV) or None),
         context_strategy_mode=(
             "off"
             if env.get(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV) is None
@@ -780,6 +855,9 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
         home,
         base=env,
         semantic_unit_fold_json=execution.semantic_unit_fold_json,
+        fold_mode=execution.fold_mode,
+        research_mode=execution.research_mode,
+        research_mode_json=execution.research_mode_json,
         context_strategy_mode=execution.context_strategy_mode,
     )
     if env.get("LOOPX_RUNTIME_ROOT"):
@@ -807,6 +885,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
         "mode": execution.mode,
         **execution.validation_receipt(),
         **execution.semantic_unit_fold_receipt(),
+        **execution.turn_execution_receipt(),
         "context": execution.context,
         "task_entry": execution.task_entry,
         **({"execution_observation": observation_producer}

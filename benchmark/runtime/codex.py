@@ -17,9 +17,40 @@ from typing import Any
 DEFAULT_REPLAN_AFTER_TURNS = 6
 LOOPX_BENCHMARK_CLAIM_TTL_ENV = "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS"
 LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV = "LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_JSON"
+LOOPX_BENCHMARK_FOLD_MODE_ENV = "LOOPX_BENCHMARK_FOLD_MODE"
+LOOPX_BENCHMARK_RESEARCH_MODE_ENV = "LOOPX_BENCHMARK_RESEARCH_MODE"
+LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV = "LOOPX_BENCHMARK_RESEARCH_MODE_JSON"
 LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV = "LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE"
 CONTEXT_STRATEGY_MODES = ("off", "auto")
+FOLD_MODES = ("off", "high_watermark")
 _MAX_CLAIM_TTL_SECONDS = 86400
+
+
+def normalize_fold_mode(value: str | None) -> str | None:
+    """Validate optional opt-in Todo semantic-unit fold mode."""
+    if value is None:
+        return None
+    if type(value) is not str or value not in FOLD_MODES:
+        raise ValueError(f"fold_mode supports only {FOLD_MODES}")
+    return value
+
+
+def normalize_research_mode_json(value: str | None) -> str | None:
+    """Validate optional opt-in H2 research-mode JSON object string."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("research_mode_json must be a JSON object string")
+    text = value.strip()
+    if not text:
+        raise ValueError("research_mode_json must be a JSON object string")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("research_mode_json must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("research_mode_json must be a JSON object")
+    return text
 
 
 def normalize_semantic_unit_fold_json(value: str | None) -> str | None:
@@ -699,6 +730,9 @@ class Execution:
     official_stop_hook: bool = False
     official_stop_hook_mode: str | None = None
     semantic_unit_fold_json: str | None = None
+    fold_mode: str | None = None
+    research_mode: bool | None = None
+    research_mode_json: str | None = None
     context_strategy_mode: str = "off"
     codex_controller_worker_preview: str | None = None
 
@@ -762,10 +796,24 @@ class Execution:
         object.__setattr__(self, "semantic_unit_fold_json", normalized_fold)
         if normalized_fold is not None and self.mode != "turn":
             raise ValueError("semantic_unit_fold_json requires mode=turn")
+        normalized_fold_mode = normalize_fold_mode(self.fold_mode)
+        object.__setattr__(self, "fold_mode", normalized_fold_mode)
+        if normalized_fold_mode is not None and self.mode != "turn":
+            raise ValueError("fold_mode requires mode=turn")
+        if self.research_mode is not None and type(self.research_mode) is not bool:
+            raise ValueError("research_mode must be a boolean or None")
+        if self.research_mode is not None and self.mode != "turn":
+            raise ValueError("research_mode requires mode=turn")
+        normalized_research_json = normalize_research_mode_json(self.research_mode_json)
+        object.__setattr__(self, "research_mode_json", normalized_research_json)
+        if normalized_research_json is not None and self.mode != "turn":
+            raise ValueError("research_mode_json requires mode=turn")
         if self.codex_controller_worker_preview is not None and (
             not self.codex_controller_worker_preview
             or self.mode != "turn" or self.context != "fresh" or self.sandbox != "workspace-write"
-            or normalized_fold is not None or self.context_strategy_mode != "off"
+            or normalized_fold is not None or normalized_fold_mode is not None
+            or self.research_mode is not None or normalized_research_json is not None
+            or self.context_strategy_mode != "off"
         ):
             raise ValueError("Controller/Worker preview requires turn mode, fresh context and workspace-write, with context strategies disabled")
 
@@ -788,6 +836,18 @@ class Execution:
         if self.context_strategy_mode == "off":
             return {}
         return {"context_strategy_mode": self.context_strategy_mode}
+
+    def turn_execution_receipt(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.fold_mode is not None:
+            out["fold_mode"] = self.fold_mode
+        if self.research_mode is not None:
+            out["research_mode"] = self.research_mode
+        if self.research_mode_json is not None:
+            out["research_mode_sha256"] = hashlib.sha256(
+                self.research_mode_json.encode("utf-8")
+            ).hexdigest()
+        return out
 
     @property
     def uses_loopx(self) -> bool:
@@ -909,6 +969,11 @@ def codex_settings(
             "[features]",
             f"goals = {str(execution.native_goal).lower()}",
             "unified_exec = true",
+            *(
+                ["multi_agent = false", "multi_agent_v2 = false"]
+                if base_url and execution.native_child_limit is None
+                else []
+            ),
             *(["hooks = true"] if execution.official_stop_hook else []),
             *(["[agents]", f"max_concurrent_threads_per_session = {execution.native_child_limit}"]
               if execution.native_child_limit is not None else []),
@@ -925,6 +990,7 @@ def codex_settings(
                 f"base_url = {json.dumps(base_url)}",
                 f"wire_api = {json.dumps(wire_api)}",
                 'env_key = "OPENAI_API_KEY"',
+                "supports_websockets = false",
                 "request_max_retries = 8",
                 "stream_max_retries = 8",
                 "stream_idle_timeout_ms = 300000",
@@ -1038,6 +1104,9 @@ def process_environment(
     *,
     base: Mapping[str, str] | None = None,
     semantic_unit_fold_json: str | None = None,
+    fold_mode: str | None = None,
+    research_mode: bool | None = None,
+    research_mode_json: str | None = None,
     context_strategy_mode: str | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
@@ -1047,6 +1116,22 @@ def process_environment(
         env[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV] = normalized_fold
     else:
         env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
+    normalized_fold_mode = normalize_fold_mode(fold_mode)
+    if normalized_fold_mode is not None:
+        env[LOOPX_BENCHMARK_FOLD_MODE_ENV] = normalized_fold_mode
+    else:
+        env.pop(LOOPX_BENCHMARK_FOLD_MODE_ENV, None)
+    if research_mode is not None:
+        if type(research_mode) is not bool:
+            raise ValueError("research_mode must be a boolean or None")
+        env[LOOPX_BENCHMARK_RESEARCH_MODE_ENV] = "1" if research_mode else "0"
+    else:
+        env.pop(LOOPX_BENCHMARK_RESEARCH_MODE_ENV, None)
+    normalized_research_json = normalize_research_mode_json(research_mode_json)
+    if normalized_research_json is not None:
+        env[LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV] = normalized_research_json
+    else:
+        env.pop(LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV, None)
     if context_strategy_mode is not None:
         if type(context_strategy_mode) is not str or context_strategy_mode not in CONTEXT_STRATEGY_MODES:
             raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")

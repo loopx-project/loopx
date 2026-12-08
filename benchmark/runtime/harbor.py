@@ -25,6 +25,9 @@ from .codex import (
     DEFAULT_REPLAN_AFTER_TURNS,
     Execution,
     LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
+    LOOPX_BENCHMARK_FOLD_MODE_ENV,
+    LOOPX_BENCHMARK_RESEARCH_MODE_ENV,
+    LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     aggregate_control_telemetry,
     normalize_claim_ttl_seconds,
@@ -96,6 +99,9 @@ class BenchmarkCodex(CodexOffline):
         official_stop_hook_mode=None,
         claim_ttl_seconds=None,
         semantic_unit_fold_json=None,
+        fold_mode=None,
+        research_mode=None,
+        research_mode_json=None,
         context_strategy_mode="off",
         **kwargs,
     ):
@@ -126,6 +132,9 @@ class BenchmarkCodex(CodexOffline):
             official_stop_hook=official_stop_hook,
             official_stop_hook_mode=official_stop_hook_mode,
             semantic_unit_fold_json=semantic_unit_fold_json,
+            fold_mode=fold_mode,
+            research_mode=research_mode,
+            research_mode_json=research_mode_json,
             context_strategy_mode=context_strategy_mode,
         )
         if type(provider_request_admission) is not bool:
@@ -710,6 +719,12 @@ class BenchmarkCodex(CodexOffline):
             env["PATH"] = self._task_path
         if self.execution.semantic_unit_fold_json is None:
             env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
+        if self.execution.fold_mode is None:
+            env.pop(LOOPX_BENCHMARK_FOLD_MODE_ENV, None)
+        if self.execution.research_mode is None:
+            env.pop(LOOPX_BENCHMARK_RESEARCH_MODE_ENV, None)
+        if self.execution.research_mode_json is None:
+            env.pop(LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV, None)
         env.update(
             {
                 "PYTHONPATH": _SRC,
@@ -750,6 +765,12 @@ class BenchmarkCodex(CodexOffline):
                    if self.claim_ttl_seconds is not None else {}),
                 **({LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: self.execution.semantic_unit_fold_json}
                    if self.execution.semantic_unit_fold_json is not None else {}),
+                **({LOOPX_BENCHMARK_FOLD_MODE_ENV: self.execution.fold_mode}
+                   if self.execution.fold_mode is not None else {}),
+                **({LOOPX_BENCHMARK_RESEARCH_MODE_ENV: ("1" if self.execution.research_mode else "0")}
+                   if self.execution.research_mode is not None else {}),
+                **({LOOPX_BENCHMARK_RESEARCH_MODE_JSON_ENV: self.execution.research_mode_json}
+                   if self.execution.research_mode_json is not None else {}),
                 # Always set "off"|"auto" explicitly so container-inherited "auto" cannot leak into an off trial.
                 LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: self.execution.context_strategy_mode,
                 "CODEX_BIN": "/usr/local/bin/codex",

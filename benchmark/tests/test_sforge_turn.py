@@ -311,3 +311,84 @@ def test_turn_arm_retires_frozen_writeback_failed_pending_turn(tmp_path, monkeyp
     assert third["turn_id"] != first["turn_id"]
     assert workspace_marker.read_text() == fixture["_marker_value"](2)
     assert not pending.exists()
+
+
+def test_sforge_turn_command_forwards_fold_mode_and_research_mode_and_fences_pending(tmp_path: Path) -> None:
+    from benchmark.runtime.codex import Execution
+    from benchmark.runtime.worker import pending_turn, turn_command
+
+    rm_cfg = json.dumps(
+        {
+            "authoritative": {"metric": "score", "direction": "maximize", "unit": "ratio"},
+            "eval_cmd": ["/bin/true"],
+        },
+        separators=(",", ":"),
+    )
+    exec_cfg = Execution(
+        mode="turn",
+        validation_command=("/bin/true",),
+        fold_mode="high_watermark",
+        research_mode=True,
+        research_mode_json=rm_cfg,
+        context_strategy_mode="auto",
+    )
+    env = {
+        "LOOPX_CLI": "/usr/local/bin/loopx",
+        "LOOPX_REGISTRY": "/tmp/reg.json",
+        "LOOPX_RUNTIME_ROOT": "/tmp/rt",
+        "LOOPX_PROJECT": "/workspace",
+        "LOOPX_GOAL_ID": "g1",
+        "LOOPX_AGENT_ID": "a1",
+        "REASONING_EFFORT": "xhigh",
+        "CODEX_BIN": "/usr/local/bin/codex",
+        "MODEL_NAME": "gpt-6.2-sol",
+    }
+    argv = turn_command(env, exec_cfg, "turn-1")
+    assert "--fold-mode" in argv and argv[argv.index("--fold-mode") + 1] == "high_watermark"
+    assert "--research-mode" in argv
+    assert "--research-mode-json" in argv and argv[argv.index("--research-mode-json") + 1] == rm_cfg
+    assert "--context-strategy-mode" in argv and argv[argv.index("--context-strategy-mode") + 1] == "auto"
+
+    pending_file = tmp_path / "pending.json"
+    recorded = pending_turn(pending_file, "turn-1", exec_cfg, env)
+    assert recorded["fold_mode"] == "high_watermark"
+    assert recorded["research_mode"] is True
+    assert len(recorded["research_mode_sha256"]) == 64
+
+    drifted = Execution(
+        mode="turn",
+        validation_command=("/bin/true",),
+        fold_mode="off",
+        research_mode=True,
+        research_mode_json=rm_cfg,
+        context_strategy_mode="auto",
+    )
+    with pytest.raises(ValueError, match="original fold_mode"):
+        pending_turn(pending_file, "turn-1", drifted, env)
+
+
+def test_codex_settings_custom_provider_disables_multi_agent_namespace_and_websockets(tmp_path: Path) -> None:
+    from benchmark.runtime.codex import Execution, codex_settings
+
+    rendered = codex_settings(
+        execution=Execution(mode="turn", validation_command=("/bin/true",)),
+        workspace=tmp_path,
+        model="deepseek-v4-1-flash-260910",
+        effort="high",
+        base_url="http://127.0.0.1:18080/v1",
+        wire_api="responses",
+    )
+    assert "multi_agent = false" in rendered
+    assert "multi_agent_v2 = false" in rendered
+    assert "supports_websockets = false" in rendered
+
+    with_children = codex_settings(
+        execution=Execution(mode="turn", validation_command=("/bin/true",), native_child_limit=2),
+        workspace=tmp_path,
+        model="gpt-6.2-sol",
+        effort="xhigh",
+        base_url="http://127.0.0.1:18080/v1",
+        wire_api="responses",
+    )
+    assert "multi_agent = false" not in with_children
+    assert "supports_websockets = false" in with_children

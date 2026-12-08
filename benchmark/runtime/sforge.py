@@ -56,6 +56,9 @@ def profile_execution(profile, *, task_entry=None, context_delivery=None,
                       turn_envelope=False, complete_turn=False,
                       validation_command=None, native_child_limit=None,
                       semantic_unit_fold_json=None,
+                      fold_mode=None,
+                      research_mode=None,
+                      research_mode_json=None,
                       context_strategy_mode=None):
     """Resolve the native experiment arm through the shared runtime contract."""
     if profile not in PROFILE_MODES:
@@ -65,6 +68,9 @@ def profile_execution(profile, *, task_entry=None, context_delivery=None,
         turn_envelope=turn_envelope, complete_turn=complete_turn, native_child_limit=native_child_limit,
         validation_command=() if validation_command is None else validation_command,
         semantic_unit_fold_json=semantic_unit_fold_json,
+        fold_mode=fold_mode,
+        research_mode=research_mode,
+        research_mode_json=research_mode_json,
         context_strategy_mode="off" if context_strategy_mode is None else context_strategy_mode,
     )
 
@@ -154,6 +160,9 @@ class SForgeWorker(CodexAgent):
                  native_result_scope: dict | None = None, complete_turn: bool = False,
                  claim_ttl_seconds: int | None = None,
                  semantic_unit_fold_json: str | None = None,
+                 fold_mode: str | None = None,
+                 research_mode: bool | None = None,
+                 research_mode_json: str | None = None,
                  context_strategy_mode: str | None = None):
         super().__init__(config)
         self.claim_ttl_seconds = normalize_claim_ttl_seconds(claim_ttl_seconds)
@@ -163,6 +172,9 @@ class SForgeWorker(CodexAgent):
             complete_turn=complete_turn, validation_command=validation_command,
             native_child_limit=native_child_limit,
             semantic_unit_fold_json=semantic_unit_fold_json,
+            fold_mode=fold_mode,
+            research_mode=research_mode,
+            research_mode_json=research_mode_json,
             context_strategy_mode=context_strategy_mode,
         )
         self.context_delivery = self.execution.context_delivery
@@ -462,6 +474,12 @@ class SForgeWorker(CodexAgent):
                    if self.claim_ttl_seconds is not None else {}),
                 **({"semantic_unit_fold_json": self.execution.semantic_unit_fold_json}
                    if self.execution.semantic_unit_fold_json is not None else {}),
+                **({"fold_mode": self.execution.fold_mode}
+                   if self.execution.fold_mode is not None else {}),
+                **({"research_mode": self.execution.research_mode}
+                   if self.execution.research_mode is not None else {}),
+                **({"research_mode_json": self.execution.research_mode_json}
+                   if self.execution.research_mode_json is not None else {}),
                 context_strategy_mode=self.execution.context_strategy_mode,
             )
             asyncio.run(self.runtime.install(self.environment))
@@ -546,6 +564,7 @@ class SForgeWorker(CodexAgent):
             "profile": self.profile, "model": self._config.agent_model,
             **self.execution.validation_receipt(),
             **self.execution.semantic_unit_fold_receipt(),
+            **self.execution.turn_execution_receipt(),
             **self.execution.context_strategy_receipt(),
             "task_entry": self.task_entry,
             "reasoning_effort": effort, "timeout_seconds": self.timeout_seconds,

@@ -356,9 +356,14 @@ def _handle_turn_command_scoped(
             )
         decision: dict[str, Any] | None = None
         recorded_execution_context = None
+        turn_execution_config: Mapping[str, Any] | None = None
         # A resumed Turn already chose its transaction. New work and context
         # belong to the next Turn, not to recovery of this journal.
         if args.turn_command == "run-once" and args.resume_turn_key:
+            from ..capabilities.explore.turn_research_hooks import (
+                resolve_turn_execution_config_for_goal,
+            )
+
             resume_requested, _session_binding = resolve_turn_resume_session_binding(args)
             if args.turn_instance_id:
                 raise ValueError(
@@ -368,6 +373,14 @@ def _handle_turn_command_scoped(
                 raise ValueError(
                     "--resume-turn-key cannot be combined with host session identity flags"
                 )
+            turn_execution_config = resolve_turn_execution_config_for_goal(
+                cli_fold_mode=getattr(args, "fold_mode", None),
+                cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
+                cli_research_mode=getattr(args, "research_mode", None),
+                cli_research_mode_json=getattr(args, "research_mode_json", None),
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+            )
             payload, recorded_execution_context = load_loopx_turn_resume_source(
                 runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
                 agent_id=args.agent_id, prepare_execution=bool(args.execute),
