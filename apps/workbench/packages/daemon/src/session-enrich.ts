@@ -1,3 +1,5 @@
+import { lstat, open } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
 import { goalClues, lastGoal, readSessionEnds } from './session-classify.js';
 
@@ -16,6 +18,47 @@ export interface SessionLoopx {
   goals?: string[];
 }
 
+const LOOPX_CLEARED = Symbol('sessionLoopxCleared');
+
+/** Whether a scan positively established that `session` carries no LoopX Goal clue (full transcript read or manager workspace). */
+export function isSessionLoopxCleared(session: object): boolean {
+  return Boolean((session as Record<symbol, unknown>)[LOOPX_CLEARED]);
+}
+
+function setSessionLoopxCleared(session: object, cleared: boolean): void {
+  if (cleared) {
+    Object.defineProperty(session, LOOPX_CLEARED, { value: true, configurable: true, enumerable: false });
+  } else {
+    delete (session as Record<symbol, unknown>)[LOOPX_CLEARED];
+  }
+}
+
+/** Match the workspace created by Core's manager_workspace, including its generated ownership marker. */
+async function managedManagerWorkspace(cwd: string): Promise<boolean> {
+  if (!isAbsolute(cwd)) return false;
+  const workspace = normalize(cwd).replace(/[\\/]$/, '');
+  const parent = dirname(workspace);
+  if (basename(parent) !== 'manager-workspaces' || basename(dirname(parent)) !== 'chat' ||
+      !/^[0-9a-f]{24}$/.test(basename(workspace))) return false;
+  const header = '# LoopX managed manager instructions';
+  try {
+    const instructions = join(workspace, 'AGENTS.md');
+    const skill = join(workspace, '.agents', 'skills', 'loopx-manager', 'SKILL.md');
+    if (!(await lstat(workspace)).isDirectory() || !(await lstat(instructions)).isFile() || !(await lstat(skill)).isFile()) return false;
+    const handle = await open(instructions, 'r');
+    try {
+      const bytes = Buffer.alloc(header.length + 2);
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+      const first = bytes.subarray(0, bytesRead).toString('utf8');
+      return first.startsWith(header + '\n') || first.startsWith(header + '\r\n');
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 /** The two things this needs from the LoopX adapter, so the scan never depends on how it asks the core. */
 export interface LoopxLookup {
   /** The core's bindings by host session id. Throws when the core cannot be asked. */
@@ -28,6 +71,7 @@ interface Read {
   updatedAt: string | null;
   origin: 'app' | 'cli' | null;
   clue: { goalId: string; kind: 'bootstrap' | 'activation'; all: string[] } | null;
+  cleared: boolean;
 }
 
 /**
@@ -59,11 +103,16 @@ export class SessionEnricher {
     for (const session of sessions) {
       const read = this.reads.get(`${agent}/${session.sessionId}`);
       session.origin = read?.origin ?? null;
+      delete session.loopx;
+      setSessionLoopxCleared(session, false);
       if (!this.loopx) continue;
       const bound = core?.get(session.sessionId);
       const clue = read?.clue ?? null;
       const goalId = bound?.goalId ?? clue?.goalId;
-      if (!goalId) continue;
+      if (!goalId) {
+        if (read?.cleared) setSessionLoopxCleared(session, true);
+        continue;
+      }
       const found = await goal(goalId);
       // A core that cannot be asked proves nothing about the Goal, so the session is left plain until it can.
       if (found === null && !bound) continue;
@@ -83,13 +132,18 @@ export class SessionEnricher {
   }
 
   private async read(adapter: AgentAdapter, session: { sessionId: string; cwd: string; updatedAt: string | null }): Promise<Read> {
-    const none: Read = { updatedAt: session.updatedAt, origin: null, clue: null };
+    const managerWorkspace = await managedManagerWorkspace(session.cwd);
+    const none: Read = { updatedAt: session.updatedAt, origin: null, clue: null, cleared: managerWorkspace };
     try {
       const { sessionPath } = (await adapter.sessionLocation?.(session.sessionId, session.cwd)) ?? { sessionPath: null };
       if (!sessionPath) return none;
       const ends = await readSessionEnds(sessionPath);
       if (!ends) return none;
-      return { updatedAt: session.updatedAt, origin: adapter.sessionOrigin?.(ends.firstLine) ?? null, clue: lastGoal(goalClues(ends.text)) };
+      const origin = adapter.sessionOrigin?.(ends.firstLine) ?? null;
+      if (managerWorkspace) return { ...none, origin };
+      const { clues, understood } = goalClues(ends.text);
+      const clue = lastGoal(clues);
+      return { ...none, origin, clue, cleared: ends.complete && understood && clue === null };
     } catch {
       return none;
     }
