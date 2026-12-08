@@ -6,7 +6,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -873,7 +873,18 @@ def _truncate_create_time(dt: datetime, precision: _CreateTimePrecision) -> date
     return dt.replace(microsecond=(dt.microsecond // 1000) * 1000)
 
 
-def equivalent_create_time(saved_value: object, event_value: object) -> bool:
+_MIN_UTC_OFFSET_SECONDS = -12 * 3600
+_MAX_UTC_OFFSET_SECONDS = 14 * 3600
+_MAX_UTC_OFFSET_SPAN_SECONDS = _MAX_UTC_OFFSET_SECONDS - _MIN_UTC_OFFSET_SECONDS
+_TZ_OFFSET_STEP_SECONDS = 15 * 60
+
+
+def equivalent_create_time(
+    saved_value: object,
+    event_value: object,
+    *,
+    allow_cross_tz_naive: bool = False,
+) -> bool:
     """Compare timestamps at their shared precision while rejecting genuine mismatches."""
     if saved_value == event_value:
         return True
@@ -883,36 +894,86 @@ def equivalent_create_time(saved_value: object, event_value: object) -> bool:
         return False
     dt_saved, prec_saved = parsed_saved
     dt_event, prec_event = parsed_event
+    shared_precision = min(prec_saved, prec_event, key=_TIME_PRECISION_RANK.__getitem__)
     # The offset-free formatter exposes a local clock reading. Project an
     # explicit instant into that clock so both occurrences of a repeated minute
     # can match it, while two explicit instants still compare in UTC.
+    cmp_saved, cmp_event = dt_saved, dt_event
     if (dt_saved.tzinfo is None) != (dt_event.tzinfo is None):
         if dt_saved.tzinfo is not None:
-            dt_saved = dt_saved.astimezone().replace(tzinfo=None)
+            cmp_saved = dt_saved.astimezone().replace(tzinfo=None)
         else:
-            dt_event = dt_event.astimezone().replace(tzinfo=None)
-    shared_precision = min(prec_saved, prec_event, key=_TIME_PRECISION_RANK.__getitem__)
-    return _truncate_create_time(dt_saved, shared_precision) == _truncate_create_time(dt_event, shared_precision)
+            cmp_event = dt_event.astimezone().replace(tzinfo=None)
+    if _truncate_create_time(cmp_saved, shared_precision) == _truncate_create_time(cmp_event, shared_precision):
+        return True
+    if not allow_cross_tz_naive:
+        return False
+    # Retained history captures formatted by `lark-cli` without an offset
+    # (`YYYY-MM-DD HH:MM`) reflect the capturing host's local timezone and may
+    # later be reconciled on a host in another timezone (e.g. +08:00 vs UTC).
+    if dt_saved.tzinfo is None and dt_event.tzinfo is None:
+        if prec_saved != "minute" or prec_event != "minute":
+            return False
+        delta = int(
+            (
+                _truncate_create_time(dt_event, "minute")
+                - _truncate_create_time(dt_saved, "minute")
+            ).total_seconds()
+        )
+        return (
+            -_MAX_UTC_OFFSET_SPAN_SECONDS <= delta <= _MAX_UTC_OFFSET_SPAN_SECONDS
+            and delta % _TZ_OFFSET_STEP_SECONDS == 0
+        )
+    if (dt_saved.tzinfo is None) != (dt_event.tzinfo is None):
+        naive_dt, naive_prec, utc_dt = (
+            (dt_saved, prec_saved, dt_event)
+            if dt_saved.tzinfo is None
+            else (dt_event, prec_event, dt_saved)
+        )
+        if naive_prec != "minute":
+            return False
+        delta = int(
+            (
+                _truncate_create_time(naive_dt, "minute")
+                - _truncate_create_time(utc_dt.replace(tzinfo=None), "minute")
+            ).total_seconds()
+        )
+        return (
+            _MIN_UTC_OFFSET_SECONDS <= delta <= _MAX_UTC_OFFSET_SECONDS
+            and delta % _TZ_OFFSET_STEP_SECONDS == 0
+        )
+    return False
 
 
 _equivalent_create_time = equivalent_create_time
 
 
-def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
+def _recover_history_parent(
+    path: Path,
+    event: Mapping[str, Any],
+    *,
+    allow_content_drift: bool = False,
+    allow_cross_tz_naive: bool = False,
+) -> bool:
     """Fill a missing parent only on a matching route-bound historical capture."""
     if not path.is_file():
         return False
     saved = json.loads(path.read_bytes())
+    exact_keys = ("message_id", "route_key") if allow_content_drift else ("message_id", "route_key", "content")
     # The direct parent belongs to this message. A sender's Open ID is
     # app-scoped and the first capture's attribution stays exactly as stored.
     if (not isinstance(saved, dict) or "parent_id" in saved or saved.get("reply_to_bot")
             or not event.get("route_key")
             or saved.get("schema_version") != EVENT_SCHEMA_VERSION
-            or any(saved.get(key) != event.get(key) for key in ("message_id", "route_key", "content"))
+            or any(saved.get(key) != event.get(key) for key in exact_keys)
             or any(saved.get(key) and event.get(key) and saved[key] != event[key]
                    for key in ("root_id", "thread_id", "sender_type"))
             or (saved.get("create_time") and event.get("create_time")
-                and not _equivalent_create_time(saved["create_time"], event["create_time"]))):
+                and not _equivalent_create_time(
+                    saved["create_time"],
+                    event["create_time"],
+                    allow_cross_tz_naive=allow_cross_tz_naive,
+                ))):
         return False
     write_private_json_atomic(path, {**saved, "parent_id": event["parent_id"]})
     return True
@@ -940,10 +1001,15 @@ def _create_time_evidence_rank(parsed: tuple[datetime, _CreateTimePrecision]) ->
 
 
 def _reconcile_same_batch_event(
-    existing: Mapping[str, Any], candidate: Mapping[str, Any]
+    existing: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    *,
+    allow_content_drift: bool = False,
+    allow_cross_tz_naive: bool = False,
 ) -> dict[str, Any] | None:
     """Merge compatible duplicate observations from one page; return None on conflict."""
-    if any(existing.get(key) != candidate.get(key) for key in ("message_id", "route_key", "content")):
+    exact_keys = ("message_id", "route_key") if allow_content_drift else ("message_id", "route_key", "content")
+    if any(existing.get(key) != candidate.get(key) for key in exact_keys):
         return None
     if any(
         existing.get(key) and candidate.get(key) and existing[key] != candidate[key]
@@ -953,7 +1019,11 @@ def _reconcile_same_batch_event(
     if (
         existing.get("create_time")
         and candidate.get("create_time")
-        and not equivalent_create_time(existing["create_time"], candidate["create_time"])
+        and not equivalent_create_time(
+            existing["create_time"],
+            candidate["create_time"],
+            allow_cross_tz_naive=allow_cross_tz_naive,
+        )
     ):
         return None
     merged = dict(existing)
@@ -993,7 +1063,9 @@ def _reconcile_disk_view_with_prior(
     }
     if len(seeded_candidate) <= (3 if "route_key" in disk_view else 2):
         return disk_view
-    return _reconcile_same_batch_event(disk_view, seeded_candidate)
+    return _reconcile_same_batch_event(
+        disk_view, seeded_candidate, allow_cross_tz_naive=True
+    )
 
 
 def ingest_lark_event_inbox(
@@ -1006,6 +1078,7 @@ def ingest_lark_event_inbox(
     recover_history_parent: bool = False,
     verified_create_times: Mapping[str, str] | None = None,
     verified_identities: Mapping[str, Mapping[str, str]] | None = None,
+    provider_mutable_content_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
 
@@ -1029,6 +1102,8 @@ def ingest_lark_event_inbox(
     seen_in_batch: dict[str, dict[str, Any]] = {}
     prior_verified = verified_create_times or {}
     prior_identities = verified_identities or {}
+    mutable_content_ids = frozenset(provider_mutable_content_ids or ())
+    batch_observations: dict[str, dict[str, Any]] = {}
 
     if not recover_history_parent:
         # Ordinary ingest only needs existing message IDs in memory so large
@@ -1140,11 +1215,50 @@ def ingest_lark_event_inbox(
             if message_id in conflicting_message_ids:
                 invalid_count += 1
                 continue
-            prior = seen_in_batch.get(message_id)
-            if prior is None:
-                prior = existing_events.get(message_id)
-            if prior is not None:
-                merged = _reconcile_same_batch_event(prior, event)
+            existing_on_disk = existing_events.get(message_id)
+            prev_in_batch = batch_observations.get(message_id)
+            if prev_in_batch is not None:
+                # Observations within the same provider page must agree strictly.
+                batch_merged = _reconcile_same_batch_event(prev_in_batch, event)
+                if batch_merged is None:
+                    conflicting_message_ids.add(message_id)
+                    accepted.pop(message_id, None)
+                    parent_candidates.pop(message_id, None)
+                    invalid_count += 1
+                    continue
+                batch_observations[message_id] = batch_merged
+                if existing_on_disk is not None:
+                    merged = _reconcile_same_batch_event(
+                        existing_on_disk,
+                        batch_merged,
+                        allow_content_drift=message_id in mutable_content_ids,
+                        allow_cross_tz_naive=True,
+                    )
+                    if merged is None:
+                        conflicting_message_ids.add(message_id)
+                        accepted.pop(message_id, None)
+                        parent_candidates.pop(message_id, None)
+                        invalid_count += 1
+                        continue
+                else:
+                    merged = batch_merged
+                seen_in_batch[message_id] = merged
+                if message_id in accepted:
+                    accepted[message_id] = merged
+                if merged.get("parent_id") and (
+                    existing_on_disk is None or "parent_id" not in existing_on_disk
+                ):
+                    parent_candidates[message_id] = merged
+                duplicate_count += 1
+                continue
+            batch_observations[message_id] = event
+            if existing_on_disk is not None:
+                merged = _reconcile_same_batch_event(
+                    existing_on_disk,
+                    event,
+                    allow_content_drift=message_id in mutable_content_ids,
+                    allow_cross_tz_naive=True,
+                )
                 if merged is None:
                     conflicting_message_ids.add(message_id)
                     accepted.pop(message_id, None)
@@ -1152,12 +1266,7 @@ def ingest_lark_event_inbox(
                     invalid_count += 1
                     continue
                 seen_in_batch[message_id] = merged
-                if message_id in accepted:
-                    accepted[message_id] = merged
-                existing_on_disk = existing_events.get(message_id)
-                if merged.get("parent_id") and (
-                    existing_on_disk is None or "parent_id" not in existing_on_disk
-                ):
+                if merged.get("parent_id") and "parent_id" not in existing_on_disk:
                     parent_candidates[message_id] = merged
                 duplicate_count += 1
                 continue
@@ -1200,8 +1309,12 @@ def ingest_lark_event_inbox(
                     disk_view = _compact_reconcile_view(on_disk)
                     raw_disk_events[message_id] = disk_view
                     seeded = _reconcile_disk_view_with_prior(disk_view, prior_verified, prior_identities)
+                    allow_drift = message_id in mutable_content_ids
                     merged = None if seeded is None else _reconcile_same_batch_event(
-                        seeded, seen_in_batch[message_id],
+                        seeded,
+                        batch_observations[message_id],
+                        allow_content_drift=allow_drift,
+                        allow_cross_tz_naive=True,
                     )
                     if merged is None:
                         conflicting_message_ids.add(message_id)
@@ -1209,7 +1322,12 @@ def ingest_lark_event_inbox(
                         continue
                     seen_in_batch[message_id] = merged
                     if merged.get("parent_id") and "parent_id" not in disk_view:
-                        recovered |= _recover_history_parent(path, merged)
+                        recovered |= _recover_history_parent(
+                            path,
+                            merged,
+                            allow_content_drift=allow_drift,
+                            allow_cross_tz_naive=True,
+                        )
 
     if recover_history_parent:
         for mid, item in seen_in_batch.items():

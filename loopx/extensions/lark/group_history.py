@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -470,6 +470,14 @@ class _InboxContentConflict(ValueError):
     """The retained message and route match, but their captured text differs."""
 
 
+def _is_provider_content_mutable(message: Mapping[str, Any]) -> bool:
+    """Return True when the provider marks a message's rendered body as mutable across reads."""
+    if message.get("updated") is True:
+        return True
+    msg_type = str(message.get("msg_type") or message.get("message_type") or "").strip().lower()
+    return msg_type == "merge_forward"
+
+
 def _verify_inbox_events(
     route: Mapping[str, Any],
     events: Sequence[Mapping[str, Any]],
@@ -477,11 +485,15 @@ def _verify_inbox_events(
     verified_create_times: Mapping[str, str] | None = None,
     verified_identities: Mapping[str, Mapping[str, str]] | None = None,
     retained_topic_replies: Mapping[str, bytes] | None = None,
+    retained_message_ids: Collection[str] | None = None,
+    provider_mutable_content_ids: Collection[str] | None = None,
 ) -> int:
     inbox = route["inbox"]["inbox_path"]
     verified_ids: set[str] = set()
     prior_times = verified_create_times or {}
     prior_identities = verified_identities or {}
+    retained_ids = frozenset(retained_message_ids or ())
+    mutable_ids = frozenset(provider_mutable_content_ids or ())
     for event in events:
         message_id = str(event["message_id"])
         path = inbox / f"{message_id}.json"
@@ -513,7 +525,8 @@ def _verify_inbox_events(
                 # The original capture remains the inbox observation.
                 verified_ids.add(mid)
                 continue
-        if payload["content"] != expected_content:
+        is_retained = mid in retained_ids
+        if payload["content"] != expected_content and not (is_retained and mid in mutable_ids):
             raise _InboxContentConflict(external_event_ref(mid))
         if (
             (event.get("parent_id") and payload.get("parent_id") != event["parent_id"])
@@ -529,13 +542,19 @@ def _verify_inbox_events(
                 payload.get("create_time")
                 and event.get("create_time")
                 and not equivalent_create_time(
-                    payload["create_time"], event["create_time"]
+                    payload["create_time"],
+                    event["create_time"],
+                    allow_cross_tz_naive=is_retained,
                 )
             )
             or (
                 prior_time
                 and event.get("create_time")
-                and not equivalent_create_time(prior_time, event["create_time"])
+                and not equivalent_create_time(
+                    prior_time,
+                    event["create_time"],
+                    allow_cross_tz_naive=is_retained,
+                )
             )
         ):
             raise ValueError("Lark group-history inbox readback mismatch")
@@ -734,14 +753,25 @@ def catch_up_lark_group_history(
         events,
         route_key=route_key,
     )
+    provider_mutable_content_ids = {
+        str(message.get("message_id") or "").strip()
+        for message in messages
+        if _is_provider_content_mutable(message)
+        and MESSAGE_ID_PATTERN.fullmatch(str(message.get("message_id") or "").strip())
+    }
+    inbox_dir = route["inbox"]["inbox_path"]
+    retained_before_ingest: set[str] = {
+        str(event["message_id"])
+        for event in events
+        if (inbox_dir / f"{event['message_id']}.json").is_file()
+    }
     retained_topic_replies: dict[str, bytes] | None = None
     if execute and root_message_id is not None:
         retained_topic_replies = {}
-        inbox = route["inbox"]["inbox_path"]
         for event in events:
             message_id = str(event["message_id"])
             with suppress(FileNotFoundError):
-                retained_topic_replies[message_id] = (inbox / f"{message_id}.json").read_bytes()
+                retained_topic_replies[message_id] = (inbox_dir / f"{message_id}.json").read_bytes()
     prior_verified_times = dict(state.get("verified_create_times") or {})
     prior_verified_identities = {
         str(k): dict(v)
@@ -756,6 +786,7 @@ def catch_up_lark_group_history(
         recover_history_parent=root_message_id is None,
         verified_create_times=prior_verified_times,
         verified_identities=prior_verified_identities,
+        provider_mutable_content_ids=provider_mutable_content_ids,
     )
     if not execute and ingest["invalid_count"]:
         return _failed_receipt(
@@ -799,6 +830,8 @@ def catch_up_lark_group_history(
             route,
             events,
             retained_topic_replies=retained_topic_replies,
+            retained_message_ids=retained_before_ingest,
+            provider_mutable_content_ids=provider_mutable_content_ids,
             verified_create_times=prior_verified_times,
             verified_identities=prior_verified_identities,
         )

@@ -2405,3 +2405,288 @@ def test_history_same_id_expanded_duplicate_rejects_explicit_root_conflict(
     assert receipt["ok"] is False
     assert receipt["status"] == "group_history_provider_payload_invalid"
     assert receipt["inbox_state_mutated"] is False
+
+
+def test_history_catch_up_tolerates_provider_edited_retained_capture_and_recovers_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    monkeypatch.setenv("TZ", "UTC")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        project, config = _project(tmp_path)
+        ingest = ingest_routed_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "om_edited_live",
+                    "message_id": "om_edited_live",
+                    "chat_id": "oc_fixture_a",
+                    "create_time": "1796657218297",
+                    "content": "Initial captured body before user edit.",
+                    "root_id": "om_root_live",
+                    "sender_type": "user",
+                    "sender_id": "ou_sender_live",
+                },
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "om_fwd_retained",
+                    "message_id": "om_fwd_retained",
+                    "chat_id": "oc_fixture_a",
+                    "create_time": "2026-12-07 23:25",
+                    "content": "<forwarded_messages>[2026-12-07 23:20] A: old render</forwarded_messages>",
+                    "sender_type": "user",
+                },
+            ],
+            execute=True,
+        )
+        assert ingest["accepted_count"] == 2
+        edited_archive = project / ".loopx/inbox/requirements-a/om_edited_live.json"
+        fwd_archive = project / ".loopx/inbox/requirements-a/om_fwd_retained.json"
+        before_edited = json.loads(edited_archive.read_bytes())
+        before_fwd = fwd_archive.read_bytes()
+
+        page = {
+            "messages": [
+                {
+                    "message_id": "om_edited_live",
+                    "chat_id": "oc_fixture_a",
+                    "msg_type": "text",
+                    "updated": True,
+                    "create_time": "2026-12-07 15:26",
+                    "content": "<p>Edited rich-text body after capture.</p>",
+                    "reply_to": "om_parent_recovered",
+                    "sender": {"sender_type": "user", "id": "ou_sender_history"},
+                },
+                {
+                    "message_id": "om_fwd_retained",
+                    "chat_id": "oc_fixture_a",
+                    "msg_type": "merge_forward",
+                    "updated": False,
+                    "create_time": "2026-12-07 15:25",
+                    "content": "<forwarded_messages>[2026-12-07 15:20] A: new render</forwarded_messages>",
+                    "sender": {"sender_type": "user", "id": "ou_sender_history"},
+                },
+                {
+                    **_message("om_missed_new", "Missed message on same page", create_time="2026-12-07 15:27"),
+                    "chat_id": "oc_fixture_a",
+                },
+            ],
+            "has_more": False,
+        }
+
+        preview = _catch_up(project, config, PageRunner([page]), execute=False)
+        assert preview["ok"] is True
+        assert preview["status"] == "preview_ready"
+        assert preview["accepted_count"] == 1
+        assert preview["duplicate_count"] == 2
+
+        committed = _catch_up(project, config, PageRunner([page]), execute=True)
+        assert committed["ok"] is True
+        assert committed["status"] == "history_complete"
+        assert committed["accepted_count"] == 1
+        assert committed["duplicate_count"] == 2
+        assert committed["cursor_state_mutated"] is True
+        # Original captured body and timestamp stay immutable; missing parent_id is recovered.
+        after_edited = json.loads(edited_archive.read_bytes())
+        assert after_edited == {**before_edited, "parent_id": "om_parent_recovered"}
+        assert fwd_archive.read_bytes() == before_fwd
+        assert (project / ".loopx/inbox/requirements-a/om_missed_new.json").is_file()
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+def test_history_catch_up_updated_flag_still_rejects_identity_and_same_page_conflicts(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "om_tamper_root",
+                "message_id": "om_tamper_root",
+                "chat_id": "oc_fixture_a",
+                "create_time": "2026-08-20T01:00:00Z",
+                "content": "Original text",
+                "root_id": "om_root_expected",
+            }
+        ],
+        execute=True,
+    )
+    # 1. Identity conflict (root_id changed) must fail closed even when updated=True.
+    identity_conflict = _catch_up(
+        project,
+        config,
+        PageRunner(
+            [
+                {
+                    "messages": [
+                        {
+                            **_message("om_tamper_root", "<p>Edited text</p>"),
+                            "chat_id": "oc_fixture_a",
+                            "updated": True,
+                            "root_id": "om_root_wrong",
+                        }
+                    ],
+                    "has_more": False,
+                }
+            ]
+        ),
+        execute=True,
+    )
+    assert identity_conflict["ok"] is False
+    assert identity_conflict["status"] == "group_history_inbox_readback_failed"
+    assert identity_conflict["cursor_state_mutated"] is False
+
+    # 2. Same-page conflicting edits for the same message_id must fail closed even when updated=True.
+    same_page_conflict = _catch_up(
+        project,
+        config,
+        PageRunner(
+            [
+                {
+                    "messages": [
+                        {
+                            **_message("om_tamper_root", "<p>Edit A</p>"),
+                            "chat_id": "oc_fixture_a",
+                            "updated": True,
+                            "root_id": "om_root_expected",
+                        },
+                        {
+                            **_message("om_tamper_root", "<p>Edit B</p>"),
+                            "chat_id": "oc_fixture_a",
+                            "updated": True,
+                            "root_id": "om_root_expected",
+                        },
+                    ],
+                    "has_more": False,
+                }
+            ]
+        ),
+        execute=True,
+    )
+    assert same_page_conflict["ok"] is False
+    assert same_page_conflict["status"] == "group_history_inbox_readback_failed"
+    assert same_page_conflict["cursor_state_mutated"] is False
+
+
+@pytest.mark.parametrize(
+    ("saved_time", "history_time", "expected_ok"),
+    [
+        # Valid cross-timezone naive minute offsets (e.g. +08:00 captured vs UTC catch-up, and epoch vs +08:00 naive).
+        ("2026-12-07 23:25", "2026-12-07 15:25", True),
+        ("1796657218297", "2026-12-07 23:26", True),
+        # Genuine timestamp mismatches (1-minute drift, 48-hour drift) must still fail closed.
+        ("2026-12-07 23:25", "2026-12-07 23:26", False),
+        ("2026-12-07 23:25", "2026-12-09 23:25", False),
+    ],
+)
+def test_history_catch_up_cross_tz_naive_timestamp_reconciliation_and_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    saved_time: str,
+    history_time: str,
+    expected_ok: bool,
+) -> None:
+    import time
+
+    monkeypatch.setenv("TZ", "UTC")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        project, config = _project(tmp_path)
+        ingest_routed_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "om_tz_check",
+                    "message_id": "om_tz_check",
+                    "chat_id": "oc_fixture_a",
+                    "create_time": saved_time,
+                    "content": "Cross-TZ naive check",
+                }
+            ],
+            execute=True,
+        )
+        receipt = _catch_up(
+            project,
+            config,
+            PageRunner(
+                [
+                    {
+                        "messages": [
+                            {
+                                **_message("om_tz_check", "Cross-TZ naive check", create_time=history_time),
+                                "chat_id": "oc_fixture_a",
+                            }
+                        ],
+                        "has_more": False,
+                    }
+                ]
+            ),
+            execute=True,
+        )
+        assert receipt["ok"] is expected_ok
+        if expected_ok:
+            assert receipt["status"] == "history_complete"
+            assert receipt["cursor_state_mutated"] is True
+        else:
+            assert receipt["status"] == "group_history_inbox_readback_failed"
+            assert receipt["cursor_state_mutated"] is False
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+def test_history_same_page_cross_tz_naive_shift_still_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two rows for the same message on one page cannot differ by 8 hours (same host/run)."""
+    import time
+
+    monkeypatch.setenv("TZ", "UTC")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        project, config = _project(tmp_path)
+        receipt = _catch_up(
+            project,
+            config,
+            PageRunner(
+                [
+                    {
+                        "messages": [
+                            {
+                                **_message("om_same_page_tz", "Same page shift", create_time="2026-12-07 23:25"),
+                                "chat_id": "oc_fixture_a",
+                            },
+                            {
+                                **_message("om_same_page_tz", "Same page shift", create_time="2026-12-07 15:25"),
+                                "chat_id": "oc_fixture_a",
+                            },
+                        ],
+                        "has_more": False,
+                    }
+                ]
+            ),
+            execute=True,
+        )
+        assert receipt["ok"] is False
+        assert receipt["status"] == "group_history_inbox_readback_failed"
+        assert receipt["cursor_state_mutated"] is False
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()

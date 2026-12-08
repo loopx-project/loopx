@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -543,6 +543,7 @@ def ingest_routed_lark_event_inbox(
     recover_history_parent: bool = False,
     verified_create_times: Mapping[str, str] | None = None,
     verified_identities: Mapping[str, Mapping[str, str]] | None = None,
+    provider_mutable_content_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Backfill collector events by configured chat without cross-route fallback."""
 
@@ -556,6 +557,7 @@ def ingest_routed_lark_event_inbox(
             recover_history_parent=recover_history_parent,
             verified_create_times=verified_create_times,
             verified_identities=verified_identities,
+            provider_mutable_content_ids=provider_mutable_content_ids,
         )
     _, routes = _collector_routes(project=project, config_path=config_path)
     by_chat = {str(route["chat_id"]): route for route in routes}
@@ -583,6 +585,7 @@ def ingest_routed_lark_event_inbox(
             recover_history_parent=recover_history_parent,
             verified_create_times=verified_create_times,
             verified_identities=verified_identities,
+            provider_mutable_content_ids=provider_mutable_content_ids,
         )
         for route_config, values in grouped.items()
     ]
