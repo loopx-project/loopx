@@ -60,7 +60,7 @@ from .quiet_turn_store import (
     resolve_quiet_wait_or_replay_before_admission,
     resolve_turn_request_or_quiet_wait,
 )
-from .execution_readback import deferred_progress_payload, execution_payload
+from .execution_readback import deferred_progress_payload, execution_payload, preview_execution_payload
 from .host_process_transport import (
     HOST_RESULT_MAX_BYTES,
     HostRequestFinalizer,
@@ -74,6 +74,7 @@ from .host_candidate import (
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
+    validate_turn_preview_request,
 )
 from .host_binding import (
     HostResultWithSessionCandidate,
@@ -88,7 +89,6 @@ from .host_failure import (
 )
 from .journal_store import (
     LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
-    TURN_KEY_RE,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
     record_host_attempt_runtime,
@@ -1609,48 +1609,6 @@ def _read_retained_turn_result(
     return payload
 
 
-def _role_preview_without_work(
-    plan: Mapping[str, Any], runner: HostRunner | None, transaction: Mapping[str, Any],
-) -> bool:
-    route = plan.get("route")
-    boundary = plan.get("boundary")
-    turn_key = transaction.get("turn_key")
-    return (
-        isinstance(runner, JournaledRoleHostRunner)
-        and plan.get("ok") is True
-        and isinstance(boundary, Mapping) and boundary.get("inspection_only") is not True
-        and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key) is not None
-        and isinstance(route, Mapping) and route.get("kind") in ("blocked", "wait")
-        and route.get("would_invoke_host") is False and route.get("selected_todo") is None
-    )
-
-
-def _preview_turn_execution(
-    plan: Mapping[str, Any], transaction: Mapping[str, Any], *,
-    host_runner: HostRunner | None, resume_existing_turn: bool,
-    host_projection: Mapping[str, Any], effects: Mapping[str, bool],
-) -> dict[str, Any]:
-    if resume_existing_turn or not _role_preview_without_work(plan, host_runner, transaction):
-        request = TurnHostReplayRequest(explicit_replay=False).initial(plan)
-        route = plan.get("route")
-        if (
-            isinstance(host_runner, JournaledRoleHostRunner)
-            and isinstance(route, Mapping) and route.get("would_invoke_host") is True
-        ):
-            from ..quota.turn_envelope import complete_turn_host_source
-
-            complete_turn_host_source(request, required_write_scope=_native_role_write_scope(request, host_runner))
-    preview = {
-        "schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
-        "status": "preview",
-        "host": host_projection,
-        "result_kind": None,
-        "receipt": None,
-        "scheduler": {"disposition": "not_evaluated"},
-    }
-    return execution_payload(plan, preview, execute=False, replayed=False, effects=effects)
-
-
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1711,10 +1669,14 @@ def run_loopx_turn_once(
         "scheduler_acknowledged": False,
     }
     if not execute:
-        return _preview_turn_execution(
-            plan, transaction_plan, host_runner=host_runner, resume_existing_turn=resume_existing_turn,
-            host_projection=host_projection, effects=empty_effects,
+        role_write_scope = (
+            lambda request: _native_role_write_scope(request, host_runner)
+        ) if isinstance(host_runner, JournaledRoleHostRunner) else None
+        validate_turn_preview_request(
+            plan, transaction_plan, resume_existing_turn=resume_existing_turn,
+            role_write_scope=role_write_scope,
         )
+        return preview_execution_payload(plan, host_projection, empty_effects)
     request_builder = TurnHostReplayRequest(explicit_replay=execute and explicit_replay)
     request, turn_key = resolve_turn_request_or_quiet_wait(
         plan=plan, transaction_plan=transaction_plan, execute=execute,

@@ -8,6 +8,7 @@ from . import subagent_execution_topology as subagent
 from .epoch_prefetch import project_epoch_prefetch_receipt
 from .host_binding import managed_executor_payload_entry, managed_executor_remediation_projection
 from .host_failure import project_host_failure
+from .journal_store import LOOPX_TURN_JOURNAL_SCHEMA_VERSION
 from .lane_fence import turn_lane_in_flight_projection
 from .transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION, TRANSACTION_PHASES
 from .turn_contract_generated import LoopXTurnResultKind
@@ -60,6 +61,20 @@ def deferred_progress_payload(
     # The delegation owner completes the bound Todo under the original
     # Stop and source fences before resuming this validated journal.
     return execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
+
+
+def preview_execution_payload(
+    plan: Mapping[str, Any], host_projection: Mapping[str, Any], effects: Mapping[str, bool],
+) -> dict[str, Any]:
+    preview = {
+        "schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+        "status": "preview",
+        "host": host_projection,
+        "result_kind": None,
+        "receipt": None,
+        "scheduler": {"disposition": "not_evaluated"},
+    }
+    return execution_payload(plan, preview, execute=False, replayed=False, effects=effects)
 
 
 def execution_payload(
