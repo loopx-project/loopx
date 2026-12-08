@@ -5,7 +5,10 @@ from typing import Any
 from ..effect_runtime import effect_runtime_result
 from ..todos.contract import normalize_todo_id
 from ..todos.resume_planning import build_referenced_todo_resume_planning_request
-from .goal_vision_read_model import VISION_ACCEPTANCE_GAP_TRIGGER
+from .goal_vision_read_model import (
+    COEXISTING_GOAL_ACCEPTANCE_TRIGGERS,
+    VISION_ACCEPTANCE_GAP_TRIGGER,
+)
 
 GOAL_VISION_WAIT_STATE_SCHEMA_VERSION = "goal_vision_wait_state_v0"
 
@@ -87,6 +90,13 @@ def _vision_wait_source_facts(
     }
 
 
+def _is_coexisting_goal_acceptance_gap(gap: dict[str, Any]) -> bool:
+    return (
+        gap.get("source") == "goal_acceptance_contract"
+        and gap.get("kind") in COEXISTING_GOAL_ACCEPTANCE_TRIGGERS
+    )
+
+
 def build_goal_vision_wait_state(
     *,
     agent_todo_summary: dict[str, Any] | None,
@@ -113,8 +123,12 @@ def build_goal_vision_wait_state(
     # The typed projector validates this header before reading any Todo facts.
     if (
         selectable_advancement_count == 0
-        and gap_rows
-        and all(gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER for gap in gap_rows)
+        and any(gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER for gap in gap_rows)
+        and all(
+            gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER
+            or _is_coexisting_goal_acceptance_gap(gap)
+            for gap in gap_rows
+        )
     ):
         request.update(_vision_wait_source_facts(
             summary=agent_todo_summary if isinstance(agent_todo_summary, dict) else {},
