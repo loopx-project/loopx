@@ -245,7 +245,7 @@ def test_step_vocabulary_is_closed():
 def test_dashboard_reader_mirrors_the_step_vocabulary():
     from tests.legacy_dashboard_paths import legacy_dashboard_dir
 
-    source = (legacy_dashboard_dir(Path(__file__).resolve().parents[1]) / "src/data/turn-steps.ts").read_text()
+    source = (legacy_dashboard_dir(Path(__file__).resolve().parents[1]) / "src/data/turn-step-contract.ts").read_text()
 
     def mirrored(name: str) -> tuple[str, ...]:
         match = re.search(rf"export const {name} = \[([^\]]*)\] as const;", source)
