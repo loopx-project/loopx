@@ -274,17 +274,32 @@ def record_steering_delivery(
     )
 
 
+def _steering_client_message_id(session_id: str, client_ingress_id: str) -> str:
+    return "loopx-steer-" + hashlib.sha256(
+        json.dumps([session_id, client_ingress_id]).encode()
+    ).hexdigest()
+
+
 def send_native_steering(controller, adapter, *, session_id: str, active_turn_id: str,
                          upstream_turn_id: str, client_ingress_id: str, message: str,
                          queued_turn_id: str | None, origin: str | None) -> dict[str, Any]:
     """Persist native identity before IO and settle its original receipt afterward."""
+    from ...chat.oar_chat_adapter import OarChatAdapter
+
     native: dict[str, Any] = {
         "local_turn_id": active_turn_id, "thread_id": adapter.upstream_thread_id,
-        "turn_id": upstream_turn_id, "client_message_id": "loopx-steer-" + hashlib.sha256(
-            json.dumps([session_id, client_ingress_id]).encode()
-        ).hexdigest(),
+        "turn_id": upstream_turn_id,
+        "client_message_id": _steering_client_message_id(session_id, client_ingress_id),
         "queued_turn_id": queued_turn_id, "origin": origin,
     }
+    if isinstance(adapter, OarChatAdapter):
+        native.update(
+            {
+                "adapter_kind": "oar_runtime",
+                "session_id": session_id,
+                "client_ingress_id": client_ingress_id,
+            }
+        )
     controller.store.update_ingress_receipt(session_id, client_ingress_id, native_steering=native)
     try:
         delivery = adapter.steer_turn(message, upstream_turn_id, native["client_message_id"])
@@ -296,9 +311,9 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
     delivery_mode: str | None = None
     if isinstance(delivery, dict) and delivery.get("landed") in {"steered", "queued"}:
         landed = str(delivery["landed"])
-        delivery_mode = str(
-            delivery.get("delivery_mode") or ("mid_turn_steer" if landed == "steered" else "queued_next_turn")
-        )
+        expected_mode = "mid_turn_steer" if landed == "steered" else "queued_next_turn"
+        raw_mode = delivery.get("delivery_mode")
+        delivery_mode = expected_mode if raw_mode in (None, expected_mode) else str(raw_mode)
         controller.store.update_ingress_receipt(
             session_id,
             client_ingress_id,
@@ -316,6 +331,7 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
 def reconcile_steering_delivery(controller, session, receipt) -> dict[str, Any] | None:
     """Read native evidence for the saved operation without sending its input."""
     from .codex_adapter import CodexAppServerAdapter
+    from ...chat.oar_chat_adapter import OarChatAdapter
     from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
     capture = receipt.get("native_steering")
@@ -324,46 +340,94 @@ def reconcile_steering_delivery(controller, session, receipt) -> dict[str, Any] 
     session_id = session["session_id"]
     turn = controller.store.load_turn(session_id, capture["local_turn_id"])
     adapter = controller.adapters.get(session_id)
-    live = isinstance(adapter, CodexAppServerAdapter) and adapter.healthcheck()
+    live_codex = isinstance(adapter, CodexAppServerAdapter) and adapter.healthcheck()
+    live_oar = isinstance(adapter, OarChatAdapter) and adapter.healthcheck()
     session_thread_id = session.get("upstream_thread_id")
-    facts = {"receipt": receipt, "session_thread_id": session_thread_id,
-             "adapter_thread_id": adapter.upstream_thread_id if live else session_thread_id, "turn": turn or {}}
+    ingress_id = str(receipt.get("client_ingress_id") or "")
+    facts = {
+        "receipt": receipt,
+        "session_id": session_id,
+        "session_adapter_kind": session.get("adapter_kind"),
+        "expected_client_message_id": (
+            _steering_client_message_id(session_id, ingress_id) if ingress_id else ""
+        ),
+        "session_thread_id": session_thread_id,
+        "adapter_thread_id": (
+            adapter.upstream_thread_id if (live_codex or live_oar) else session_thread_id
+        ),
+        "turn": turn or {},
+    }
+    landed: str | None = None
+    delivery_mode: str | None = None
     try:
         with effect_runtime_request_scope():
             decision = effect_runtime_result("chat.queue.steering_readback", facts)
-            if decision["action"] != "read":
-                return None
-            if live:
-                facts["items"] = adapter.steering_delivery_readback(decision["turn_id"])
-            else:
-                # The original managed host store remains authoritative after restart.
-                if (session.get("session_mode") != CHAT_SESSION_MODE_MANAGED or session.get("agent_id") != "codex"
-                        or session.get("project_context") is not None or not session.get("codex_home")):
-                    return None
-                from .codex_context import checked_session_home
-
-                home = checked_session_home(controller.codex_home, session)
-                if str(home) != session["codex_home"]:
-                    return None
-                facts["items"] = CodexAppServerAdapter.persisted_steering_delivery_readback(
-                    codex_bin=controller.codex_bin, codex_home=home,
-                    thread_id=session_thread_id, turn_id=decision["turn_id"],
-                )
+            if decision["action"] == "confirmed":
                 fresh = controller.store.load_session(session_id)
-                if (fresh is None or fresh.get("status") == "closed"
-                        or any(fresh.get(key) != session.get(key) for key in (
-                            "session_mode", "agent_id", "codex_home", "upstream_thread_id",
-                            "channel_id", "goal_id", "steward_context", "project_context", "manager_authorization_scope_id",
-                        ))):
+                if (
+                    fresh is None
+                    or fresh.get("status") == "closed"
+                    or any(
+                        fresh.get(key) != session.get(key)
+                        for key in (
+                            "session_mode",
+                            "agent_id",
+                            "adapter_kind",
+                            "upstream_thread_id",
+                            "channel_id",
+                            "goal_id",
+                            "steward_context",
+                            "project_context",
+                            "manager_authorization_scope_id",
+                        )
+                    )
+                ):
                     return None
-            facts["inventory_complete"] = True
-            if effect_runtime_result("chat.queue.steering_readback", facts)["action"] != "confirmed":
+                landed = (
+                    str(decision["landed"])
+                    if isinstance(decision.get("landed"), str)
+                    else None
+                )
+                delivery_mode = (
+                    str(decision["delivery_mode"])
+                    if isinstance(decision.get("delivery_mode"), str)
+                    else None
+                )
+            elif decision["action"] == "read":
+                if live_codex:
+                    facts["items"] = adapter.steering_delivery_readback(decision["turn_id"])
+                else:
+                    # The original managed host store remains authoritative after restart.
+                    if (session.get("session_mode") != CHAT_SESSION_MODE_MANAGED or session.get("agent_id") != "codex"
+                            or session.get("project_context") is not None or not session.get("codex_home")):
+                        return None
+                    from .codex_context import checked_session_home
+
+                    home = checked_session_home(controller.codex_home, session)
+                    if str(home) != session["codex_home"]:
+                        return None
+                    facts["items"] = CodexAppServerAdapter.persisted_steering_delivery_readback(
+                        codex_bin=controller.codex_bin, codex_home=home,
+                        thread_id=session_thread_id, turn_id=decision["turn_id"],
+                    )
+                    fresh = controller.store.load_session(session_id)
+                    if (fresh is None or fresh.get("status") == "closed"
+                            or any(fresh.get(key) != session.get(key) for key in (
+                                "session_mode", "agent_id", "codex_home", "upstream_thread_id",
+                                "channel_id", "goal_id", "steward_context", "project_context", "manager_authorization_scope_id",
+                            ))):
+                        return None
+                facts["inventory_complete"] = True
+                if effect_runtime_result("chat.queue.steering_readback", facts)["action"] != "confirmed":
+                    return None
+            else:
                 return None
     except (OSError, RuntimeError, ValueError, KeyError):
         return None
     record_steering_delivery(controller.store, session_id=session["session_id"],
         turn_id=turn["turn_id"], ingress_id=receipt["client_ingress_id"], message=receipt["message"],
-        queued_turn_id=capture.get("queued_turn_id"), origin=capture.get("origin"))
+        queued_turn_id=capture.get("queued_turn_id"), origin=capture.get("origin"),
+        landed=landed, delivery_mode=delivery_mode)
     return turn
 
 

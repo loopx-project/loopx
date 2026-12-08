@@ -550,3 +550,286 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
     )
     assert replay_created is False
     assert len(fake_client.prompts) == prompt_count_before + 1
+
+
+@pytest.mark.parametrize(
+    ("steer_landed", "expected_mode"),
+    [("steered", "mid_turn_steer"), ("queued", "queued_next_turn")],
+)
+def test_oar_steering_retry_recovers_interrupted_local_write_without_resend(
+    steward,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steer_landed: str,
+    expected_mode: str,
+) -> None:
+    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    sid, managed = original(steward)
+    binding = steward[4]
+    plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
+    actor = managed.prepare(
+        binding["binding_id"], session_id=sid, expected_plan_id=plan["plan_id"], execute=True,
+    )["actor"]
+    store, runtime, *_ = steward
+    goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
+    workspace = Path(goal["repo"])
+
+    prompt_started = threading.Event()
+    release_prompt = threading.Event()
+    fake_client = _FakeOarClient(
+        responses=["Completed after steering."],
+        steer_landed=steer_landed,
+        prompt_started=prompt_started,
+        block_prompt_until=release_prompt,
+    )
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
+
+    session, _ = runtime.open_session(
+        goal_id=actor["goal_id"],
+        agent_id="agy-cli",
+        work_dir=workspace,
+        objective="Execute Goal work via OAR Antigravity",
+        channel_id=f"goal.{actor['goal_id']}",
+        mode="new",
+        managed_agent_id=actor["agent_id"],
+    )
+    active_turn, _ = runtime.submit_turn(
+        session_id=session["session_id"],
+        client_turn_id=f"running-turn-{steer_landed}",
+        message="Start long task.",
+        work_dir=workspace,
+        objective="Execute Goal work via OAR Antigravity",
+    )
+    try:
+        assert prompt_started.wait(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            loaded_turn = store.load_turn(session["session_id"], active_turn["turn_id"])
+            if loaded_turn and loaded_turn.get("upstream_turn_id"):
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("timed out waiting for active OAR turn upstream_turn_id")
+
+        real_append_message = store.append_message
+        interrupted = {"raised": False}
+
+        def fail_once_on_steer_message(*args: Any, **kwargs: Any) -> Any:
+            if (
+                not interrupted["raised"]
+                and isinstance(kwargs.get("message_id"), str)
+                and kwargs["message_id"].startswith("steer-")
+            ):
+                interrupted["raised"] = True
+                raise OSError("simulated local message write interruption")
+            return real_append_message(*args, **kwargs)
+
+        monkeypatch.setattr(store, "append_message", fail_once_on_steer_message)
+        ingress_id = f"ingress-oar-{steer_landed}"
+
+        # First attempt delivers upstream once, persists OAR landing, then hits
+        # a transient local write interruption before completing the local message.
+        with pytest.raises(OSError, match="simulated local message write interruption"):
+            runtime.steer_active_turn(
+                session_id=session["session_id"],
+                client_ingress_id=ingress_id,
+                message="Please prioritize test coverage.",
+                expected_turn_id=active_turn["turn_id"],
+                origin="lark",
+            )
+        assert len(fake_client.steers) == 1
+        pending = store.steering_receipt(session["session_id"], ingress_id)
+        assert pending is not None
+        assert pending["status"] == "pending"
+        assert pending["native_steering"]["adapter_kind"] == "oar_runtime"
+        assert pending["native_steering"]["landed"] == steer_landed
+        assert pending["native_steering"]["delivery_mode"] == expected_mode
+
+        # Retrying with the exact same ingress_id recovers local message,
+        # turn.steered event (preserving landed/delivery_mode), and delivered
+        # receipt WITHOUT issuing a second upstream OAR send.
+        recovered_turn, created = runtime.steer_active_turn(
+            session_id=session["session_id"],
+            client_ingress_id=ingress_id,
+            message="Please prioritize test coverage.",
+            expected_turn_id=active_turn["turn_id"],
+            origin="lark",
+        )
+        assert created is False
+        assert recovered_turn["turn_id"] == active_turn["turn_id"]
+        assert len(fake_client.steers) == 1
+
+        settled = store.steering_receipt(session["session_id"], ingress_id)
+        assert settled is not None
+        assert settled["status"] == "delivered"
+        assert settled["active_turn_id"] == active_turn["turn_id"]
+        assert settled["error_code"] is None
+
+        steered_messages = [
+            msg
+            for msg in store.messages(session["session_id"])
+            if str(msg.get("message_id") or "").startswith("steer-")
+        ]
+        assert len(steered_messages) == 1
+        assert steered_messages[0]["text"] == "Please prioritize test coverage."
+
+        steered_events = [
+            event
+            for event in store.events_after(session["session_id"], active_turn["turn_id"], None)
+            if event.get("kind") == "turn.steered"
+        ]
+        assert len(steered_events) == 1
+        assert steered_events[0]["payload"]["client_ingress_id"] == ingress_id
+        assert steered_events[0]["payload"]["origin"] == "lark"
+        assert steered_events[0]["payload"]["landed"] == steer_landed
+        assert steered_events[0]["payload"]["delivery_mode"] == expected_mode
+
+        # A subsequent replay remains idempotent with no duplicate writes or sends.
+        replayed_turn, replayed_created = runtime.steer_active_turn(
+            session_id=session["session_id"],
+            client_ingress_id=ingress_id,
+            message="Please prioritize test coverage.",
+            expected_turn_id=active_turn["turn_id"],
+            origin="lark",
+        )
+        assert replayed_created is False
+        assert replayed_turn["turn_id"] == active_turn["turn_id"]
+        assert len(fake_client.steers) == 1
+        assert len(
+            [
+                event
+                for event in store.events_after(session["session_id"], active_turn["turn_id"], None)
+                if event.get("kind") == "turn.steered"
+            ]
+        ) == 1
+    finally:
+        release_prompt.set()
+        finish(runtime, active_turn)
+
+
+def test_oar_steering_retry_refuses_missing_or_mismatched_receipt_without_resend(
+    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities.native_chat.queued_admission import _steering_client_message_id
+
+    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    sid, managed = original(steward)
+    binding = steward[4]
+    plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
+    actor = managed.prepare(
+        binding["binding_id"], session_id=sid, expected_plan_id=plan["plan_id"], execute=True,
+    )["actor"]
+    store, runtime, *_ = steward
+    goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
+    workspace = Path(goal["repo"])
+
+    prompt_started = threading.Event()
+    release_prompt = threading.Event()
+    fake_client = _FakeOarClient(
+        responses=["Done."],
+        prompt_started=prompt_started,
+        block_prompt_until=release_prompt,
+    )
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
+
+    session, _ = runtime.open_session(
+        goal_id=actor["goal_id"],
+        agent_id="agy-cli",
+        work_dir=workspace,
+        objective="Execute Goal work via OAR Antigravity",
+        channel_id=f"goal.{actor['goal_id']}",
+        mode="new",
+        managed_agent_id=actor["agent_id"],
+    )
+    active_turn, _ = runtime.submit_turn(
+        session_id=session["session_id"],
+        client_turn_id="running-turn-neg",
+        message="Start task.",
+        work_dir=workspace,
+        objective="Execute Goal work via OAR Antigravity",
+    )
+    try:
+        assert prompt_started.wait(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            loaded_turn = store.load_turn(session["session_id"], active_turn["turn_id"])
+            if loaded_turn and loaded_turn.get("upstream_turn_id"):
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("timed out waiting for active OAR turn upstream_turn_id")
+        upstream_turn_id = str(loaded_turn["upstream_turn_id"])
+        thread_id = str(store.load_session(session["session_id"])["upstream_thread_id"])
+
+        # Case 1: Pending receipt saved before upstream OAR acknowledgement (no landed/delivery_mode).
+        unconfirmed_id = "ingress-oar-unconfirmed"
+        store.create_ingress_receipt(
+            session["session_id"],
+            client_ingress_id=unconfirmed_id,
+            mode="live_steering",
+            message="Unconfirmed steer.",
+            expected_turn_id=active_turn["turn_id"],
+        )
+        store.update_ingress_receipt(
+            session["session_id"],
+            unconfirmed_id,
+            native_steering={
+                "adapter_kind": "oar_runtime",
+                "session_id": session["session_id"],
+                "client_ingress_id": unconfirmed_id,
+                "local_turn_id": active_turn["turn_id"],
+                "thread_id": thread_id,
+                "turn_id": upstream_turn_id,
+                "client_message_id": _steering_client_message_id(session["session_id"], unconfirmed_id),
+                "queued_turn_id": None,
+                "origin": "lark",
+            },
+        )
+        with pytest.raises(RuntimeError, match="live_steering_delivery_unresolved"):
+            runtime.steer_active_turn(
+                session_id=session["session_id"],
+                client_ingress_id=unconfirmed_id,
+                message="Unconfirmed steer.",
+                expected_turn_id=active_turn["turn_id"],
+                origin="lark",
+            )
+        assert len(fake_client.steers) == 0
+
+        # Case 2: Persisted confirmation bound to a different session/ingress fails closed.
+        mismatched_id = "ingress-oar-mismatched"
+        store.create_ingress_receipt(
+            session["session_id"],
+            client_ingress_id=mismatched_id,
+            mode="live_steering",
+            message="Mismatched steer.",
+            expected_turn_id=active_turn["turn_id"],
+        )
+        store.update_ingress_receipt(
+            session["session_id"],
+            mismatched_id,
+            native_steering={
+                "adapter_kind": "oar_runtime",
+                "session_id": "other-session-id",
+                "client_ingress_id": mismatched_id,
+                "local_turn_id": active_turn["turn_id"],
+                "thread_id": thread_id,
+                "turn_id": upstream_turn_id,
+                "client_message_id": _steering_client_message_id(session["session_id"], mismatched_id),
+                "queued_turn_id": None,
+                "origin": "lark",
+                "landed": "steered",
+                "delivery_mode": "mid_turn_steer",
+            },
+        )
+        with pytest.raises(RuntimeError, match="live_steering_delivery_unresolved"):
+            runtime.steer_active_turn(
+                session_id=session["session_id"],
+                client_ingress_id=mismatched_id,
+                message="Mismatched steer.",
+                expected_turn_id=active_turn["turn_id"],
+                origin="lark",
+            )
+        assert len(fake_client.steers) == 0
+    finally:
+        release_prompt.set()
+        finish(runtime, active_turn)
