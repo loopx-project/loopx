@@ -220,7 +220,62 @@ export interface StewardReviewFinding {
   detail: string;
 }
 
+export type StewardEscalationReason = 'cwd_outside_goal_workspace' | 'permission_escalation';
+
+export type StewardEscalationStatus = 'pending' | 'approved' | 'consumed' | 'rejected' | 'expired' | 'failed';
+
+export interface StewardEscalationProposal {
+  id: string;
+  goalId: string;
+  parentThreadId: string;
+  reason: StewardEscalationReason;
+  title: string;
+  goalWorkspace: string;
+  requestedCwd: string;
+  requestedPermissionMode: string | null;
+  impactSummary: string | null;
+  objective: string;
+  agent: string | null;
+  model: string | null;
+  effort?: string | null;
+  clientRequestId?: string | null;
+  status: StewardEscalationStatus;
+  decisionNote?: string | null;
+  decidedAt?: string | null;
+  dispatchedTaskId?: string | null;
+  dispatchedThreadId?: string | null;
+  errorMessage?: string | null;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface StewardEscalationDecisionResult {
+  ok: true;
+  proposal: StewardEscalationProposal;
+  task?: { id: string; threadId?: string | null };
+  threadId?: string | null;
+}
+
 export type StewardInlineCard =
+  | {
+      kind: 'escalation_approval';
+      id: string;
+      proposalId: string;
+      goalId: string;
+      parentThreadId: string;
+      reason: StewardEscalationReason;
+      title: string;
+      goalWorkspace: string;
+      requestedCwd: string;
+      requestedPermissionMode: string | null;
+      impactSummary: string | null;
+      objective: string;
+      agent: string | null;
+      model: string | null;
+      expiresAt: string;
+      createdAt: string;
+    }
   | {
       id: string;
       kind: 'plan_approval';
@@ -2079,6 +2134,17 @@ export class Api {
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
+  }
+  stewardDecideEscalation(
+    proposalId: string,
+    decision: 'approve' | 'reject',
+    note?: string,
+  ): Promise<StewardEscalationDecisionResult> {
+    return this.request(
+      'POST',
+      `/api/steward/escalations/${encodeURIComponent(proposalId)}/decide`,
+      note ? { decision, note } : { decision },
+    );
   }
   stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
     return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});

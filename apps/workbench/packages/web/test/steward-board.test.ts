@@ -849,3 +849,131 @@ test('EntityDetailDrawer renders structured verification evidence, supports acce
     await act(async () => renderer?.unmount());
   }
 });
+
+test('buildStewardBoardModel counts escalation_approval in needsYouCount at top priority and StewardBoard approves in-place with retained session jump', async () => {
+  const nowIso = '2026-12-08T12:00:00Z';
+  const escCard: StewardInlineCard = {
+    kind: 'escalation_approval',
+    id: 'esc:board-1',
+    proposalId: 'board-1',
+    goalId: 'g-ops',
+    parentThreadId: 'th-main',
+    reason: 'cwd_outside_goal_workspace',
+    title: '跨目录部署预览服务',
+    goalWorkspace: '/workspaces/goal-alpha',
+    requestedCwd: '/workspaces/demo-deploy',
+    requestedPermissionMode: 'full_access',
+    impactSummary: '将重启 :18980 并暂断活跃会话',
+    objective: '在 /workspaces/demo-deploy 执行部署脚本并校验健康接口',
+    agent: 'codex',
+    model: 'gpt-5',
+    expiresAt: '2026-12-08T12:30:00Z',
+    createdAt: nowIso,
+  };
+  const surface: StewardSurfaceSnapshot = {
+    generatedAt: nowIso,
+    counts: { needsYou: 2, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
+    inlineCards: [
+      {
+        id: 'ftq-board-1',
+        kind: 'free_text_question',
+        threadId: 'th-q1',
+        threadTitle: '普通提问',
+        turnId: 'turn-1',
+        question: '确认是否继续？',
+        options: ['继续'],
+        verbatimVerified: true,
+        detectedAt: nowIso,
+      },
+      escCard,
+    ],
+    inProgress: [],
+    stewardReviewing: [],
+    concerns: [],
+    followups: [],
+  };
+
+  const model = buildStewardBoardModel({ surface });
+  assert.equal(model.counts.needsYouCount, 2);
+  assert.deepEqual(model.topbarBadge, { lane: 'needs_you', count: 2, tone: 'attention' });
+  assert.deepEqual(
+    model.quietPills.map((p) => [p.lane, p.count]),
+    [['needs_you', 2]],
+  );
+  // Priority 0 floats escalation_approval above free_text_question (priority 1)
+  assert.deepEqual(
+    model.needsYou.map((entry) => (entry.kind === 'inline_card' ? entry.card.kind : entry.kind)),
+    ['escalation_approval', 'free_text_question'],
+  );
+
+  const decisions: Array<{ proposalId: string; decision: string }> = [];
+  const peeked: string[] = [];
+  let changed = 0;
+  const fakeApi = {
+    async stewardDecideEscalation(proposalId: string, decision: 'approve' | 'reject') {
+      decisions.push({ proposalId, decision });
+      return {
+        ok: true as const,
+        proposal: { ...escCard, id: proposalId, status: 'consumed' as const },
+        threadId: 'th-board-dispatched',
+      };
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    const props = (nextModel: typeof model) => ({
+      mode: 'dock' as const,
+      model: nextModel,
+      api: fakeApi,
+      token: 'tok',
+      goals: [],
+      attention: [],
+      failure: null,
+      loading: false,
+      threads: [],
+      defaultAgent: 'codex',
+      onClose: () => undefined,
+      onRefresh: () => undefined,
+      onChanged: () => {
+        changed += 1;
+      },
+      onOpenThread: (tid: string) => peeked.push(tid),
+    });
+
+    await act(async () => {
+      renderer = create(createElement(StewardBoard, props(model)));
+      await tick();
+    });
+
+    const boardCard = renderer!.root.findByProps({ 'data-card-kind': 'escalation_approval' });
+    assert.match(textOf(boardCard), /单次跨目录授权/);
+    assert.match(textOf(boardCard), /将重启 :18980 并暂断活跃会话/);
+
+    await act(async () => {
+      boardCard.findByProps({ 'data-escalation-action': 'approve' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(decisions, [{ proposalId: 'board-1', decision: 'approve' }]);
+    assert.equal(changed, 1);
+
+    // Simulate surface reload removing the consumed escalation card -> retained receipt remains with session jump
+    const afterModel = buildStewardBoardModel({
+      surface: { ...surface, counts: { ...surface.counts, needsYou: 1 }, inlineCards: [surface.inlineCards[0]!] },
+    });
+    assert.equal(afterModel.counts.needsYouCount, 1);
+    await act(async () => {
+      renderer!.update(createElement(StewardBoard, props(afterModel)));
+      await tick();
+    });
+
+    const retained = renderer!.root.findByProps({ 'data-testid': 'escalation-approved-receipt' });
+    assert.match(textOf(retained), /已批准本次并派发执行/);
+    await act(async () => {
+      retained.findByProps({ 'data-escalation-open-thread': 'th-board-dispatched' }).props.onClick();
+    });
+    assert.deepEqual(peeked, ['th-board-dispatched']);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
