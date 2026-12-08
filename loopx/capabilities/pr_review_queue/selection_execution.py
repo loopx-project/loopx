@@ -87,9 +87,12 @@ def materialize_review_execution(
     repository: str | None = None,
     review_threads: Mapping[str, Any] | None = None,
     cross_model_review_needed: bool = False,
+    review_history_incomplete: bool = False,
     private_verify_tree_mount: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    action_kind = review_action_kind(item, cross_model_review_needed=cross_model_review_needed)
+    action_kind = None if review_history_incomplete else review_action_kind(
+        item, cross_model_review_needed=cross_model_review_needed
+    )
     key = exact_head_key(item)
     item_repository = str(item.get("repository") or "").strip() or None
     effective_repository = item_repository or repository
@@ -114,7 +117,7 @@ def materialize_review_execution(
             }
             if matched:
                 action_kind = None
-    fresh_audit_requested = key in fresh_audit_exact_heads
+    fresh_audit_requested = not review_history_incomplete and key in fresh_audit_exact_heads
     conclusion = item.get("review_conclusion")
     conclusion = conclusion if isinstance(conclusion, Mapping) else {}
     if fresh_audit_requested:
@@ -132,9 +135,10 @@ def materialize_review_execution(
         "merge_readiness_observation": readiness_observation,
     }
     if not action_kind:
-                # Keep its explanation beside selection so every presentation uses the
-        # same lifecycle/conclusion facts without granting another action.
-        if item.get("is_draft") is True:
+        # Keep the explanation beside selection without granting another action.
+        if review_history_incomplete:
+            instruction = "Exact-head review history is incomplete; retry this head"
+        elif item.get("is_draft") is True:
             instruction = "Draft PR: read back submission state and any recorded conclusion."
         elif str(item.get("state") or "").upper() == "CLOSED":
             instruction = "This PR is closed: read back lifecycle state and any recorded conclusion."
