@@ -1772,7 +1772,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const validation = requireJsonObject(params.validation, "current Task validation plan");
   const identity = requireJsonObject(authority._work_identity, "checked original work identity");
   const preparation = requireJsonObject(authority.execution_preparation, "original Task execution preparation");
-  const observationOnly = validation.state === "unbound" && validation.reason === "no_declaration"
+  const undeclaredTask = validation.state === "unbound" && validation.reason === "no_declaration"
     && validation.source === null && validation.canonical_done === false
     && Array.isArray(validation.effects) && validation.effects.length === 0;
   const hostSupported = params.host === "codex-app-server" || params.host === "oar";
@@ -1782,13 +1782,18 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     && identity.todo_id === validation.todo_id && preparation.todo_id === validation.todo_id
     && preparation.agent_id === actor.agent_id && preparation.state === "ready"
     && preparation.delivery_allowed === true && authority.should_run === true
-    && authority.normal_delivery_allowed === true && (validation.state === "ready" || observationOnly))) {
+    && authority.normal_delivery_allowed === true && (validation.state === "ready" || undeclaredTask))) {
     throw new EffectRuntimeRequestError("native host policy requires the original admitted Task, validation and execution lease");
   }
-  const approval = jsonObject(projectTurnBoundary(authority).checkpointed_boundary_authority);
+  const boundary = projectTurnBoundary(authority);
+  const approval = jsonObject(boundary.checkpointed_boundary_authority);
   if (params.host === "oar") {
     // OAR Antigravity cannot enforce Codex readOnly/workspaceWrite sandboxes;
     // require the exact active execution lease and disclose unrestricted_explicit honestly.
+    // Because the owner already opened the OAR Antigravity session explicitly with
+    // unrestricted_explicit and authority.normal_delivery_allowed === true, grant
+    // workspace_write unless the Goal boundary explicitly sets write_scope: [] read-only
+    // or the active lease restricts write_scopes to a narrower non-wildcard scope.
     if (params.oar_runtime_id !== "antigravity") {
       throw new EffectRuntimeRequestError("native OAR host policy requires antigravity unrestricted_explicit runtime");
     }
@@ -1804,10 +1809,8 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
       throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
     }
     const workspace = paths.resolve(actor.workspace_path);
-    const hasWorkspaceWriteGrant = !observationOnly
-      && approval?.schema_version === "checkpointed_boundary_authority_v0"
-      && Array.isArray(approval.active_write_scope)
-      && approval.active_write_scope.includes("**")
+    const explicitReadOnlyBoundary = Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0;
+    const hasWorkspaceWriteGrant = !explicitReadOnlyBoundary
       && (lease.write_scopes.length === 0 || lease.write_scopes.includes("**"));
     return {
       type: "unrestricted_explicit",
@@ -1820,7 +1823,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     };
   }
   const readonly = {type: "readOnly", networkAccess: false};
-  if (!observationOnly && (approval?.schema_version !== "checkpointed_boundary_authority_v0"
+  if (!undeclaredTask && (approval?.schema_version !== "checkpointed_boundary_authority_v0"
       || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0)) return readonly;
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");
   if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -1829,7 +1832,8 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
       || !Array.isArray(lease.write_scopes)) {
     throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
   }
-  if (observationOnly) return readonly;
+  if (approval?.schema_version !== "checkpointed_boundary_authority_v0"
+      || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0) return readonly;
   const paths = actor.workspace_path.startsWith("/") ? posix : win32;
   if (!paths.isAbsolute(actor.workspace_path)) {
     throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
@@ -1837,7 +1841,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const workspace = paths.resolve(actor.workspace_path);
   // Empty legacy inventories retain their already explicit Goal-wide grant.
   // Fresh writable creations declare the reviewed scope on their original Task.
-  if (!Array.isArray(approval?.active_write_scope) || !approval.active_write_scope.includes("**")
+  if (!approval.active_write_scope.includes("**")
       || lease.write_scopes.length > 0 && !lease.write_scopes.includes("**")) return readonly;
   return {type: "workspaceWrite", writableRoots: [workspace], networkAccess: false,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true};
