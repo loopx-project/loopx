@@ -4072,6 +4072,7 @@ export const ja: Messages = {
   'loopx.stewardBoard.title': '案件ボード',
   'loopx.stewardBoard.entryLabel': '案件',
   'loopx.stewardBoard.entryAria': (n: number) => (n > 0 ? `案件ボード、対応待ち ${n} 件` : '案件ボード'),
+  'loopx.stewardBoard.entryAriaWithInProgress': (needs: number, running: number) => `案件ボード、対応待ち ${needs} 件、進行中 ${running} 件`,
   'loopx.stewardBoard.back': '戻る',
   'loopx.stewardBoard.backToBoard': '案件ボードに戻る',
   'loopx.stewardBoard.tabLanes': '対応レーン',

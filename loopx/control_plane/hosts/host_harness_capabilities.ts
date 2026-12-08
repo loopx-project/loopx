@@ -526,6 +526,20 @@ export const DSH_HOST_CAPABILITIES: HostHarnessCapabilities =
       "DeepSeek Harness in-tree Turn adapter with native workspace file reads, lineage-bound local sessions, typed failure mapping, and a per-request max_tokens output limit.",
   });
 
+export const OAR_HOST_CAPABILITIES: HostHarnessCapabilities =
+  defineHostHarnessCapabilities({
+    host_id: "oar",
+    integration_tier: "boundary_cli",
+    adapter_module: "loopx.control_plane.turn_driver.oar_turn_host",
+    supported_capabilities: ["session_identity_binding"],
+    hook_events: [],
+    requires_utf8_stdio: true,
+    native_goal_primitive: false,
+    native_scheduler_primitive: false,
+    description:
+      "Open Agent Runtime boundary CLI Turn host with lineage-bound local sessions and LoopX-owned Goal admission.",
+  });
+
 export const TRAE_APP_HOST_CAPABILITIES: HostHarnessCapabilities =
   defineHostHarnessCapabilities({
     host_id: "trae-app",
@@ -549,6 +563,7 @@ export const CANONICAL_HOST_HARNESS_CAPABILITIES: readonly HostHarnessCapabiliti
     CODEX_CLI_HOST_CAPABILITIES,
     CODEX_CLI_HOOKS_HOST_CAPABILITIES,
     DSH_HOST_CAPABILITIES,
+    OAR_HOST_CAPABILITIES,
     TRAE_APP_HOST_CAPABILITIES,
   ]);
 

@@ -231,6 +231,7 @@ def build_turn_scoped_cli_settlement_plan(
     todo_id: str | None = None,
     replan_obligation_id: str | None = None,
     request_subject: Mapping[str, Any] | None = None,
+    work_lane_obligation_id: str | None = None,
     scoped_cli_args: str,
     lifecycle_actor_args: str,
     turn_instance_id: str,
@@ -245,10 +246,10 @@ def build_turn_scoped_cli_settlement_plan(
     auxiliary_monitor_poll_committed: bool = False,
     todo_task_class: str | None = None,
 ) -> SettlementPlan:
-    if sum(bool(value) for value in (todo_id, replan_obligation_id, request_subject)) != 1:
+    if sum(bool(value) for value in (todo_id, replan_obligation_id, request_subject, work_lane_obligation_id)) != 1:
         raise ValueError(
-            "turn-scoped CLI settlement requires exactly one Todo or autonomous "
-            "replan obligation binding"
+            "turn-scoped CLI settlement requires exactly one Todo, autonomous "
+            "replan, request or work lane obligation binding"
         )
     if quota_spend_source not in {"heartbeat", "visible-goal"}:
         raise ValueError(
@@ -262,6 +263,7 @@ def build_turn_scoped_cli_settlement_plan(
         turn_instance_id=turn_instance_id,
         replan_obligation_id=replan_obligation_id,
         request_subject=request_subject,
+        work_lane_obligation_id=work_lane_obligation_id,
     )
     scoped_cli_args = _settlement_actor_args(scoped_cli_args, identity.agent_id)
     lifecycle_actor_args = _settlement_actor_args(lifecycle_actor_args, identity.agent_id)

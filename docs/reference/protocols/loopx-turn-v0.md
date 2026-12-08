@@ -22,6 +22,38 @@ The protocol is host-neutral. A Codex CLI adapter is the first target, but the
 driver lifecycle must not depend on Codex-specific session files, transcript
 formats, or benchmark task schemas.
 
+### Inbox and active Turn delivery
+
+At Turn start, the native driver observes the original Goal and agent's local
+Inbox hook (`manager.context_inbox` and `lark.turn_start_inbox_sync`). Even when
+`turn_start_sync` is disabled because a realtime collector already wrote events
+to local disk, the Lark Turn-start hook observes pending local messages read-only
+and surfaces the `lark-inbox drain` command in `required_reads`, so ordinary
+non-`@` group messages flow through native `loopx turn` without preempting Goal
+work into a separate custom read lane.
+
+For an enrolled Workbench employee (`continue_goal=true`), Goal advancement runs
+through managed native `loopx turn` on the original session, with inbox urgency
+scoped strictly to the enrolled `reply_route` (foreign collector routes never
+preempt Goal Todos). The Lark layer stays thin and only converts authorized-route
+`@` mentions into native steering input:
+- While a managed Turn is running, live `@` mentions on `reply_route` call
+  `steer_active_turn` with the ingress ID and captured Turn ID. A retry uses the
+  delivery receipt; if the captured Turn has ended, the receiver reports the
+  mismatch without sending to its successor.
+- When the enrolled session is idle and `reply_route` has a pending `@` mention
+  or verified reply-to-bot, the same `@ -> steering` message is enqueued natively
+  on the original session (`upstream_thread_id`) with at-most-once ingress
+  deduplication. The Inbox provider owns the group reply and acknowledgement.
+Stopping execution remains a distinct operation, `interrupt_turn(session_id, turn_id)`.
+
+原生 Turn 在启动时通过 inbox hook 观察原 Goal 和员工的本地收件（含实时采集落盘的
+普通未 `@` 群消息），通过 `required_reads` 注入原生 Turn，不抢占目标推进。对已开启
+长程推进（`continue_goal=true`）的受管员工，未绑定的其他群消息不会抢占原 Goal 任务；
+业务层仅将绑定路由上的 `@` 消息转化为原生 steering 输入——运行中走 `steer_active_turn`
+绑定具体回合，空闲时在原会话内按同一消息格式入队执行并去重；明确要求停止时使用
+`interrupt_turn`。
+
 The [controller/executor RFC](../../architecture/rfcs/controller-executor-unified-contract-v0.md)
 proposes reusing this governed lifecycle across managed, attached heartbeat and
 external-worker paths. A Turn remains the admitted work/settlement unit, not one

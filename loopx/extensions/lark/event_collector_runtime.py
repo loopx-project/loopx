@@ -1086,6 +1086,7 @@ def run_lark_event_collector(
         message_lines = () if process is None else process.stdout
         assert message_lines is not None
         for line in message_lines:
+            received_at_ms = time.time_ns() // 1_000_000
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError:
@@ -1164,6 +1165,7 @@ def run_lark_event_collector(
                         "route_key": route["route_key"],
                     }
                 ],
+                live_received_at_ms=received_at_ms,
                 execute=True,
             )
             if int(result.get("accepted_count") or 0) == 0:

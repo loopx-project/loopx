@@ -1843,6 +1843,55 @@
   scroll-padding-bottom: 24px;
 }
 
+/* Unify Steward page chrome with regular chat: solid in-flow topbar, flat topbar buttons, zero outer scroller padding. */
+.app:not(.in-titlebar) .main:has(.steward-page) > .topbar {
+  position: relative;
+  pointer-events: auto;
+}
+
+.app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions {
+  gap: 6px;
+}
+
+.app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn,
+.app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn {
+  width: 36px;
+  height: 36px;
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: var(--muted);
+}
+
+.app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn:hover,
+.app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn.on,
+.app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+@media (max-width: 899.98px) {
+  .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn,
+  .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn {
+    width: 42px;
+    height: 42px;
+  }
+}
+
+.main:has(.steward-page) > .scroller {
+  margin-top: 0;
+  margin-bottom: 0;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.steward-board-entry {
+  border-color: var(--wb-border-card);
+}
+
 .composer-slot {
   position: relative;
   z-index: 12;
@@ -2760,9 +2809,31 @@
 }
 
 .composer-box.collapsed .composer-add,
-.composer-box.collapsed .composer-send {
+.composer-box.collapsed .composer-send,
+.composer-box.collapsed .send-btn,
+.composer-box.collapsed .steward-mention-btn {
   align-self: center;
   flex: none;
+}
+
+.composer-box.collapsed .steward-mention-btn {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+}
+
+.composer-box.collapsed .steward-mention-at {
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.steward-composer .composer-box:not(.collapsed) .steward-mention-btn {
+  min-height: 36px;
+  height: 36px;
+  padding: 0 11px;
 }
 
 .composer-box.collapsed textarea {
