@@ -33,6 +33,7 @@ class _TurnAdapterProtocol(Protocol):
         self,
         message: str,
         event_sink: Callable[[str, dict[str, object]], None] | None = None,
+        *, on_usage_observed: Callable[[Mapping[str, object]], None] | None = None,
     ) -> dict[str, object]: ...
 
     def start_native_task_turn(
@@ -40,6 +41,7 @@ class _TurnAdapterProtocol(Protocol):
         message: str,
         event_sink: Callable[[str, dict[str, object]], None] | None,
         policy: dict[str, object],
+        *, on_usage_observed: Callable[[Mapping[str, object]], None] | None = None,
     ) -> dict[str, object]: ...
 
 
@@ -238,6 +240,17 @@ def execute_steward_turn(
     stop_answers: dict[tuple[object, object], str] = {}
     managed_lease: dict[str, object] | None = None
     managed_lease_request: dict[str, object] | None = None
+    host_usage: Mapping[str, object] | None = None
+
+    def record_host_usage(usage: Mapping[str, object]) -> None:
+        nonlocal host_usage
+        host_usage = usage
+
+    def read_host_usage() -> Mapping[str, object] | None:
+        return host_usage
+
+    usage_callback = {"on_usage_observed": record_host_usage} if isinstance(adapter, CodexAppServerAdapter) else {}
+    usage_readback = read_host_usage if usage_callback else None
     preparation_status: str | None = None
     report_lease: dict[str, object] | None = None
     steward_actions_state: dict[str, object] = {
@@ -309,7 +322,8 @@ def execute_steward_turn(
         return todo_id
 
     def run(native_request: Mapping[str, object], launch_scope: Callable[[], AbstractContextManager[None]]) -> dict[str, object]:
-        nonlocal managed_lease, managed_lease_request, managed_answer
+        nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
+        host_usage = None
         current(None)
         authority = as_mapping(extract_turn_authority(native_request))
         # The checked envelope can select governance even on an ordinary managed
@@ -456,7 +470,7 @@ def execute_steward_turn(
                         },
                     )
                 )
-                response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy))
+                response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy, **usage_callback))
             else:
                 if (report_work or steward_advancement or dispatch_governance) and isinstance(adapter, AntigravityAdapter):
                     response = as_mapping(
@@ -473,7 +487,7 @@ def execute_steward_turn(
                         )
                     )
                 else:
-                    response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink))
+                    response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
         finally:
             guard_owner._launch_guard = previous_guard
         current(None)
@@ -577,6 +591,7 @@ def execute_steward_turn(
                     print_payload=lambda value, *_a: observed_gov.update(as_mapping(value)),
                     native_host_runner=run,
                     native_session_binding_resolver=session_binding,
+                    native_host_usage_readback=usage_readback,
                 )
                 return observed_gov
 
@@ -672,6 +687,7 @@ def execute_steward_turn(
                 print_payload=lambda value, *_a: result.update(as_mapping(value)),
                 native_host_runner=run,
                 native_session_binding_resolver=session_binding,
+                native_host_usage_readback=usage_readback,
                 native_execution_preparer=prepare_native_task if not report_work else None,
                 native_completion_lease_resolver=completion_lease_resolver,
                 native_task_validator=task_validator,
@@ -699,6 +715,7 @@ def execute_steward_turn(
                     print_payload=lambda value, *_a: adv_governance.update(as_mapping(value)),
                     native_host_runner=run,
                     native_session_binding_resolver=session_binding,
+                    native_host_usage_readback=usage_readback,
                     native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
                 )
             finally:

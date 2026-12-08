@@ -888,26 +888,36 @@ only the saved identities. A retry records its own runtime release.
 重试记录自己的运行版本。
 
 `host_attempt_usage` reports the numbered Host attempts with observed token
-counts. The Codex CLI path requires an explicit model and one complete Turn with
-valid counters. Input includes cached input. A fresh session uses its completion
-event and the configured model label.
-For a resumed CLI session, LoopX resolves the indexed rollout from its selected
-native home and checks the newly appended records for exactly one completed
-native Turn and the original prompt. Its unique native requests must reconcile
-with the recorded Turn counters and the completion event's cumulative thread
-total. Attempts lacking this evidence remain `unobserved_attempts`. The journal
-stores compact counts with the existing attempt identity. A saved attempt can
-precede launch. Older journals may omit this section. The inspection records
-neither USD nor an extra Goal ledger entry. Replaying a saved result leaves the
-original observations intact.
+counts. The native Codex CLI records valid usage from terminal OAR results for
+the bound native session, including a failed Turn that reports usage. OAR needs
+the pre-Turn counter baseline for a resumed session. Missing counters, an
+unknown baseline or a non-terminal interruption leaves the attempt unobserved.
+Input includes cached input. If the caller leaves the model unset, OAR must
+identify the model on the bound session before usage can be recorded.
 
-`host_attempt_usage` 按实际记录的 Host 尝试编号回读 token 用量。原生 Codex CLI
-在显式配置模型且返回一轮完整、计数有效的结束事件时可归因。
-输入 token 包含缓存命中部分。恢复会话时，从已绑定的原生索引定位文件，核对本次追加
-记录中唯一完成的宿主回合与实际输入，并以逐请求用量复核该回合计数和结束事件里的会话
-累计值。来源无法核验时计入 `unobserved_attempts`。日志沿用原有尝试标识来记录计数。预留尝试可能还未启动，
-旧日志可能没有此字段。检查回执只读，不估算美元费用、不追加 Goal 用量账本，
-回放保留原有观测。
+The continued Controller or Worker binds its usage to the configured model and
+original input in the indexed native append. The legacy Codex App Server
+route also checks the acknowledged Turn ID, reconciles ordinary requests with
+native `token_count` checkpoints and compaction requests with their paired
+compaction evidence, and verifies the final native total. For a newly started
+thread whose rollout is created during its first Turn, the indexed file must
+match the path declared at thread start and contain one confirmed Turn with a
+zero opening counter baseline. Verified usage
+remains readable if independent validation rejects the work. A failed
+observation stays unobserved. Older journals may omit this section. Review and
+replay leave the original usage and Goal quota unchanged.
+
+`host_attempt_usage` 按 Host 尝试编号回读 token 用量。原生 Codex CLI 从已绑定会话的
+OAR 结束回执记录有效用量，包括报告用量的失败回合。恢复会话时，OAR 需要本回合开始前
+的计数基准。缺少计数、基准未知或回合中断时，尝试记为未观测。输入包含缓存命中部分。
+未指定模型时，OAR 须确认绑定会话的模型才能记录用量。
+
+Controller 或 Worker 续接时，从索引绑定的原生追加记录核对所选模型和原指令。旧 Codex
+App Server 路径还核对已确认的回合 ID，将普通请求与原生 `token_count` 快照配对，将压缩
+请求与对应压缩证据配对，并核验原生最终累计值。新线程的记录文件若在首轮才创建，索引
+文件须匹配线程创建时声明的路径，且只包含一个已确认回合，开始前的计数基准须为零。
+独立验收拒绝工作时，已验证用量仍可
+回读。无法核验时保留未观测。旧日志可能没有此字段。检查和回放保留原用量和 Goal 配额。
 
 The inspector and journal writer share the original TS prepared-intent contract:
 one supported step, object shape, `prepared` status, exact settlement effect ref,

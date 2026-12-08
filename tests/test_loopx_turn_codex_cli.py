@@ -581,6 +581,28 @@ def test_codex_cli_prompt_isolates_subagent_instructions_to_enabled_request() ->
     assert "opaque evidence_refs such as artifact:child-result" in prompt
 
 
+def test_codex_cli_observes_failed_usage_with_the_native_default_model(tmp_path, monkeypatch):
+    executable, _ = _fake_codex(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+        "type": "turn.completed",
+        "usage": {"input_tokens": 91, "cached_input_tokens": 44, "output_tokens": 7},
+    }]))
+    measurements = []
+
+    with pytest.raises(BuiltInHostError):
+        run_codex_cli_host(
+            _request(), runtime_root=tmp_path / "runtime", project=project,
+            codex_bin=str(executable), on_usage_observed=measurements.append,
+        )
+
+    assert measurements == [{
+        "input_tokens": 91, "cache_tokens": 44, "output_tokens": 7, "model": "fixture-model",
+    }]
+
+
 @pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
 def test_codex_cli_host_starts_then_resumes_opaque_session(
     tmp_path: Path,

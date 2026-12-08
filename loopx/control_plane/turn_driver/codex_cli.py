@@ -1151,15 +1151,16 @@ def build_oar_codex_session_params(
     return params
 
 
-def _oar_codex_usage_observation(
+def _observe_oar_codex_usage(
     prompt_result: Mapping[str, Any],
     *,
     model: str | None,
-) -> dict[str, Any] | None:
-    """Convert OAR ``TokenTotals`` or Codex usage dict into LoopX usage counters."""
+    observe: Callable[[Mapping[str, Any]], None],
+) -> None:
+    """Emit only attributable native counters from an OAR Turn result."""
     raw = prompt_result.get("usage")
     if not isinstance(raw, Mapping):
-        return None
+        return
     if isinstance(raw.get("tokens"), Mapping):
         raw = raw["tokens"]
     elif isinstance(raw.get("total"), Mapping):
@@ -1170,7 +1171,7 @@ def _oar_codex_usage_observation(
         else str(prompt_result.get("model") or "").strip()
     )
     if not resolved_model:
-        return None
+        return
     normalized: dict[str, Any] = {}
     if "input_tokens" in raw and "output_tokens" in raw:
         normalized["input_tokens"] = raw["input_tokens"]
@@ -1183,8 +1184,10 @@ def _oar_codex_usage_observation(
         if "cacheRead" in raw:
             normalized["cached_input_tokens"] = raw["cacheRead"]
     else:
-        return None
-    return _codex_exec_usage(normalized, resolved_model)
+        return
+    measurement = _codex_exec_usage(normalized, resolved_model)
+    if measurement is not None:
+        observe(measurement)
 
 
 def _close_oar_session_quietly(
@@ -1397,6 +1400,10 @@ def _run_codex_via_oar(
         raise BuiltInHostError("codex_cli_turn_not_completed", failure_kind="contract_rejected")
     loopx_failure = _mapping(prompt_result.get("loopx_failure"))
     if outcome.get("kind") == "failed":
+        if on_usage_observed is not None:
+            _observe_oar_codex_usage(
+                prompt_result, model=model or opened.get("model"), observe=on_usage_observed,
+            )
         raw_kind = str(loopx_failure.get("failure_kind") or "unknown")
         failure_kind = raw_kind if raw_kind in HOST_FAILURE_KINDS else "unknown"
         session_invalidated = bool(loopx_failure.get("session_invalidated"))
@@ -1413,9 +1420,9 @@ def _run_codex_via_oar(
         )
     stored_id = store_session(native_id)
     if on_usage_observed is not None:
-        observed_usage = _oar_codex_usage_observation(prompt_result, model=model)
-        if observed_usage is not None:
-            on_usage_observed(observed_usage)
+        _observe_oar_codex_usage(
+            prompt_result, model=model or opened.get("model"), observe=on_usage_observed,
+        )
 
     raw_text = str(prompt_result.get("text") or "").strip()
     try:
