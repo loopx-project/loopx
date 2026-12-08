@@ -1490,3 +1490,188 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
     assert proc["created_count"] == 1
     assert proc["deleted_count"] == 1
     assert set(lark_inbox_reaction_receipts(inbox=inbox, message_id="om_ws_topic_reply")) == {"processing"}
+
+
+def test_turn_start_sync_bounds_ws_backlog_per_turn_and_resumes_with_get_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, config = _project(tmp_path, material_review=True, received_reaction=True)
+    collector_payload = json.loads(config.read_text(encoding="utf-8"))
+    collector_payload["turn_start_sync"]["page_size"] = 5
+    config.write_text(json.dumps(collector_payload), encoding="utf-8")
+
+    inbox = project / ".loopx/inbox/requirements"
+    inbox.mkdir(parents=True)
+    for index in range(12):
+        mid = f"om_ws_{index:02d}"
+        (inbox / f"{mid}.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": mid,
+                    "message_id": mid,
+                    "route_key": "requirements",
+                    "create_time": f"2026-08-26T09:{40 + index:02d}:00Z",
+                    "content": f"WS backlog message {index}",
+                    "sender_type": "user",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    decode_calls = 0
+    ledger_writes = 0
+    real_sync_decode = turn_start_sync_module._event_from_file
+    real_rx_decode = inbox_reactions_module._event_from_file
+    real_rx_write = inbox_reactions_module.write_private_json_atomic
+
+    def count_sync_decode(path: Path):
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_sync_decode(path)
+
+    def count_rx_decode(path: Path):
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_rx_decode(path)
+
+    def count_ledger_write(path: Path, payload: object) -> None:
+        nonlocal ledger_writes
+        if path.name == "turn-start-reads.json":
+            ledger_writes += 1
+        real_rx_write(path, payload)
+
+    monkeypatch.setattr(turn_start_sync_module, "_event_from_file", count_sync_decode)
+    monkeypatch.setattr(inbox_reactions_module, "_event_from_file", count_rx_decode)
+    monkeypatch.setattr(inbox_reactions_module, "write_private_json_atomic", count_ledger_write)
+
+    # Turns 1..3 drain 12 WS messages in bounded page_size=5 batches (5, 5, 2)
+    # with 1 batched ledger write and O(batch) decodes per turn.
+    expected_batches = [5, 5, 2]
+    for turn_index, expected_count in enumerate(expected_batches):
+        decode_calls = 0
+        ledger_writes = 0
+        result = sync_lark_turn_start_inbox(
+            project=project,
+            config_path=config,
+            runner=ReactionPageRunner([_page()]),
+            now=datetime(2026, 8, 26, 10, turn_index, tzinfo=UTC),
+            emit_received_reactions=False,
+        )
+        assert result["status"] == "observed"
+        assert result["observation_count"] == expected_count
+        assert result["agent_read_required"] is True
+        assert ledger_writes == 1
+        assert decode_calls <= expected_count * 2
+
+    # Turn 4: all 12 WS messages are already recorded -> zero decodes, zero ledger writes.
+    decode_calls = 0
+    ledger_writes = 0
+    drained = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=ReactionPageRunner([_page()]),
+        now=datetime(2026, 8, 26, 10, 5, tzinfo=UTC),
+        emit_received_reactions=False,
+    )
+    assert drained["status"] == "empty"
+    assert drained["observation_count"] == 0
+    assert drained["agent_read_required"] is False
+    assert decode_calls == 0
+    assert ledger_writes == 0
+
+    # Turns 5 & 6: Get reaction recovery proceeds cleanly under the shared reaction budget
+    # without duplicate creates or re-triggering observation_count.
+    turn5_runner = ReactionPageRunner([_page()])
+    turn5 = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=turn5_runner,
+        now=datetime(2026, 8, 26, 10, 6, tzinfo=UTC),
+        emit_received_reactions=True,
+    )
+    assert turn5["observation_count"] == 0
+    assert turn5["received_reaction_count"] == turn_start_sync_module.TURN_START_REACTION_ATTEMPT_LIMIT
+    turn5_reacted = [
+        call[call.index("--message-id") + 1]
+        for call in turn5_runner.calls
+        if "reactions" in call
+    ]
+    assert turn5_reacted == ["om_ws_00", "om_ws_01", "om_ws_02"]
+
+    turn6_runner = ReactionPageRunner([_page()])
+    turn6 = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=turn6_runner,
+        now=datetime(2026, 8, 26, 10, 7, tzinfo=UTC),
+        emit_received_reactions=True,
+    )
+    assert turn6["observation_count"] == 0
+    assert turn6["received_reaction_count"] == turn_start_sync_module.TURN_START_REACTION_ATTEMPT_LIMIT
+    turn6_reacted = [
+        call[call.index("--message-id") + 1]
+        for call in turn6_runner.calls
+        if "reactions" in call
+    ]
+    assert turn6_reacted == ["om_ws_03", "om_ws_04", "om_ws_05"]
+
+
+def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, config = _project(tmp_path, material_review=True, received_reaction=False)
+    collector_payload = json.loads(config.read_text(encoding="utf-8"))
+    collector_payload["turn_start_sync"]["page_size"] = 10
+    config.write_text(json.dumps(collector_payload), encoding="utf-8")
+
+    inbox = project / ".loopx/inbox/requirements"
+    inbox.mkdir(parents=True)
+    for index in range(120):
+        mid = f"om_large_{index:03d}"
+        (inbox / f"{mid}.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": mid,
+                    "message_id": mid,
+                    "route_key": "requirements",
+                    "create_time": "2026-08-26T09:50:00Z",
+                    "content": f"Backlog item {index}",
+                    "sender_type": "user",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    decode_calls = 0
+    real_sync_decode = turn_start_sync_module._event_from_file
+    real_rx_decode = inbox_reactions_module._event_from_file
+
+    def count_sync_decode(path: Path):
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_sync_decode(path)
+
+    def count_rx_decode(path: Path):
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_rx_decode(path)
+
+    monkeypatch.setattr(turn_start_sync_module, "_event_from_file", count_sync_decode)
+    monkeypatch.setattr(inbox_reactions_module, "_event_from_file", count_rx_decode)
+
+    result = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=PageRunner([_page()]),
+        now=FIRST_NOW,
+        emit_received_reactions=False,
+    )
+    assert result["status"] == "observed"
+    assert result["observation_count"] == 10
+    assert result["agent_read_required"] is True
+    # Must stay strictly O(page_size) (<= 20 decodes), never scanning all 120 files.
+    assert decode_calls <= 20

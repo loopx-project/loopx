@@ -143,7 +143,8 @@ small overlap. Inbox `message_id` deduplication makes the overlap replay-safe.
 When a page reports `has_more`, later turns resume the same private page token
 before opening a new window. The initial lookback is bounded to seven days,
 the overlap to five minutes, and each route reads at most one 50-message page
-per turn. Cursor and single-flight lock identity combine the public-safe route
+per turn (reconciling any pending WebSocket-captured inbox backlog within the
+same `page_size` work budget per turn via a private route backlog cursor). Cursor and single-flight lock identity combine the public-safe route
 key with a digest of the configured profile, chat, inbox config, inbox path,
 and capture scope. Two Agent-scoped collectors may therefore reuse a semantic
 route key without sharing progress or permanently rejecting each other's
