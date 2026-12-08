@@ -134,7 +134,7 @@ function PrivateConnectionRow({
             <>
               <span>{stewardMonitorStatusText(scheduledSteward)}</span>
               {/* Only a running monitor has a next wakeup. */}
-              {scheduledSteward.schedulingEnabled && monitor?.nextDueAt && (
+              {scheduledSteward.presets === null && scheduledSteward.schedulingEnabled && monitor?.nextDueAt && (
                 <span>{t('loopx.bridge.nextWakeup', formatTimestamp(monitor.nextDueAt))}</span>
               )}
               {report && <span>{stewardReportStatusText(report)}</span>}

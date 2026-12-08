@@ -747,15 +747,16 @@ test('StewardStatusDock surfaces Steward monitors pill and runs preview->apply R
   }
 });
 
-test('StewardOverview renders expanded Steward monitors group directly at top with one-click Run now', async () => {
+test('StewardOverview separates standard and custom monitors and runs the selected custom monitor', async () => {
   const { StewardOverview } = await import('../src/components/StewardOverview.js');
   const saved = globalThis.fetch;
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   let renderer: ReactTestRenderer | undefined;
   const requests: string[] = [];
+  const previewParameters: unknown[] = [];
 
   try {
-    globalThis.fetch = async (input) => {
+    globalThis.fetch = async (input, init) => {
       const url = String(input);
       requests.push(url);
       if (url.includes('/api/loopx/status.json?goal_id=steward-agent-live')) {
@@ -774,19 +775,31 @@ test('StewardOverview renders expanded Steward monitors group directly at top wi
                   status: 'open',
                   done: false,
                   task_class: 'continuous_monitor',
+                  target_key: 'steward-portfolio-watch-custom',
                   claimed_by: 'steward',
                   cadence: '6h',
                   next_due_at: '2099-01-01T00:00:00Z',
+                }, {
+                  todo_id: 'todo_portfolio',
+                  text: '项目总览巡检',
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  target_key: 'steward-portfolio-watch',
+                  claimed_by: 'steward',
+                  cadence: '2h',
+                  next_due_at: '2099-01-01T02:00:00Z',
                 }],
-                open_count: 1,
+                open_count: 2,
                 done_count: 0,
-                total_count: 1,
+                total_count: 2,
               },
             }],
           },
         });
       }
       if (url.endsWith('/api/loopx/api/actions/preview')) {
+        previewParameters.push(JSON.parse(String(init?.body)).normalized_parameters);
         return Response.json({
           proposal: { proposal_id: 'prop-ov-mon-1', action_kind: 'monitor.update', status: 'previewed' },
         }, { status: 201 });
@@ -827,13 +840,22 @@ test('StewardOverview renders expanded Steward monitors group directly at top wi
     });
 
     const group = renderer!.root.find(node => node.props['data-steward-monitors-goal'] === 'steward-agent-live');
-    assert.ok(textOf(group).includes('可合并 PR 巡检'));
-    const runBtn = group.find(node => node.props['data-monitor-run-now'] === 'todo_mergeable_pr');
+    const [standard, custom] = group.findAllByType('h4');
+    assert.equal(textOf(standard), t('loopx.stewardMonitors.standard'));
+    assert.equal(textOf(custom), t('loopx.stewardMonitors.custom'));
+    assert.deepEqual(
+      standard.parent!.findAll(n => n.props['data-steward-monitor-row']).map(n => n.props['data-steward-monitor-row']),
+      ['todo_portfolio'],
+    );
+    const runBtn = custom.parent!.find(node => node.props['data-monitor-run-now'] === 'todo_mergeable_pr');
     await act(async () => {
       runBtn.props.onClick();
       await tick();
       await tick();
     });
+    assert.deepEqual(previewParameters, [{
+      goal_id: 'steward-agent-live', todo_id: 'todo_mergeable_pr', agent_id: 'steward', operation: 'run_now',
+    }]);
     assert.ok(requests.some(u => u.endsWith('/api/loopx/api/actions/prop-ov-mon-1/apply')));
     assert.ok(textOf(renderer!.root.find(node => node.props['data-steward-monitors-goal'] === 'steward-agent-live')).includes(t('loopx.stewardMonitors.triggered')));
   } finally {

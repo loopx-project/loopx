@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread, Todo } from '../api';
 import { formatDateTime, t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
-import { fetchLarkBridgeSnapshot, isBridgeListenerLive, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
+import { fetchLarkBridgeSnapshot, isBridgeListenerLive, isStandardStewardMonitor, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
 import { selectGoalSummary } from '../loopx/goal-summary';
 import { needsYouGoalIds, countHostTurnStates, resolveStewardMonitorGoal, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
@@ -751,7 +751,47 @@ function StewardMonitorGroup({
     }
   };
 
+  const renderMonitorRow = (task: Task) => {
+    const nextText = task.nextDueAt && Number.isFinite(Date.parse(task.nextDueAt))
+      ? (Date.parse(task.nextDueAt) <= Date.now()
+          ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(task.nextDueAt)}`
+          : formatDateTime(task.nextDueAt))
+      : t('loopx.monitors.unscheduled');
+    return (
+      <div key={task.id} className="overview-goal" data-steward-monitor-row={task.id}>
+        <div className="overview-goal-heading">
+          <span className="overview-goal-title" title={task.text}>{task.text}</span>
+        </div>
+        <div className="overview-goal-vitals">
+          {task.cadence && <span>{task.cadence}</span>}
+          <span>{nextText}</span>
+          {triggered[task.id] && <span>{t('loopx.stewardMonitors.triggered')}</span>}
+        </div>
+        <div className="overview-goal-actions">
+          <button
+            type="button"
+            className="overview-more"
+            data-monitor-run-now={task.id}
+            disabled={busyId === task.id}
+            aria-busy={busyId === task.id}
+            onClick={() => void runNow(task)}
+          >
+            {t('loopx.monitors.runNow')}
+          </button>
+          <button type="button" className="overview-more" onClick={onExpandGoal}>
+            {t('loopx.stewardMonitors.openGoal')}
+          </button>
+        </div>
+        {rowError[task.id] && <p className="overview-empty overview-attention" role="alert">{rowError[task.id]}</p>}
+      </div>
+    );
+  };
+
   if (monitors !== null && monitors.length === 0 && !error) return null;
+  const groups = monitors && ([
+    { title: 'loopx.stewardMonitors.standard', tasks: monitors.filter(task => isStandardStewardMonitor(task.targetKey)) },
+    { title: 'loopx.stewardMonitors.custom', tasks: monitors.filter(task => !isStandardStewardMonitor(task.targetKey)) },
+  ] as const);
 
   return (
     <GoalGroup
@@ -762,44 +802,15 @@ function StewardMonitorGroup({
     >
       <div className="steward-monitor-group" data-steward-monitors-goal={goal.goalId}>
         {error && <p className="overview-empty overview-attention" role="alert">{error}</p>}
-        {monitors === null ? (
+        {groups === null ? (
           <p className="overview-empty" role="status">{t('common.loading')}</p>
         ) : (
-          monitors.map((task) => {
-            const nextText = task.nextDueAt && Number.isFinite(Date.parse(task.nextDueAt))
-              ? (Date.parse(task.nextDueAt) <= Date.now()
-                  ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(task.nextDueAt)}`
-                  : formatDateTime(task.nextDueAt))
-              : t('loopx.monitors.unscheduled');
-            return (
-              <div key={task.id} className="overview-goal" data-steward-monitor-row={task.id}>
-                <div className="overview-goal-heading">
-                  <span className="overview-goal-title" title={task.text}>{task.text}</span>
-                </div>
-                <div className="overview-goal-vitals">
-                  {task.cadence && <span>{task.cadence}</span>}
-                  <span>{nextText}</span>
-                  {triggered[task.id] && <span>{t('loopx.stewardMonitors.triggered')}</span>}
-                </div>
-                <div className="overview-goal-actions">
-                  <button
-                    type="button"
-                    className="overview-more"
-                    data-monitor-run-now={task.id}
-                    disabled={busyId === task.id}
-                    aria-busy={busyId === task.id}
-                    onClick={() => void runNow(task)}
-                  >
-                    {t('loopx.monitors.runNow')}
-                  </button>
-                  <button type="button" className="overview-more" onClick={onExpandGoal}>
-                    {t('loopx.stewardMonitors.openGoal')}
-                  </button>
-                </div>
-                {rowError[task.id] && <p className="overview-empty overview-attention" role="alert">{rowError[task.id]}</p>}
-              </div>
-            );
-          })
+          groups.filter(group => group.tasks.length > 0).map(group => (
+            <div key={group.title}>
+              <h4 className="steward-monitor-group-heading">{t(group.title)}</h4>
+              {group.tasks.map(renderMonitorRow)}
+            </div>
+          ))
         )}
       </div>
     </GoalGroup>

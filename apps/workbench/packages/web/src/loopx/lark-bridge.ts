@@ -60,6 +60,42 @@ export interface LarkStewardReportHealth {
   errorCode: string | null;
 }
 
+const STEWARD_PRESET_DEFAULTS = {
+  'steward-portfolio-watch': 120,
+  'steward-delegation-followthrough': 720,
+  'steward-stalled-pr-followthrough': 1440,
+} as const;
+
+export type LarkStewardPresetId = keyof typeof STEWARD_PRESET_DEFAULTS;
+
+export interface LarkStewardPreset {
+  id: LarkStewardPresetId;
+  targetKey: string | null;
+  defaultEnabled: boolean | null;
+  defaultCadenceMinutes: number;
+  cadenceMinutes: number | null;
+  enabled: boolean | null;
+  available: boolean | null;
+  skippedReason: string | null;
+  todoId: string | null;
+  status: string | null;
+  nextDueAt: string | null;
+}
+
+export interface LarkStewardPresetSetting {
+  id: LarkStewardPresetId;
+  enabled: boolean;
+  cadenceMinutes?: number;
+}
+
+export function isStandardStewardMonitor(targetKey: string | null | undefined): targetKey is LarkStewardPresetId {
+  return !!targetKey && Object.hasOwn(STEWARD_PRESET_DEFAULTS, targetKey);
+}
+
+export function isStewardMonitorCadence(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 30 && value <= 10080;
+}
+
 export interface LarkManagedStewardHealth {
   available: boolean;
   prepared: boolean;
@@ -71,6 +107,7 @@ export interface LarkManagedStewardHealth {
   agentId: string | null;
   sessionId: string | null;
   errorCode: string | null;
+  presets: LarkStewardPreset[] | null;
   monitor: {
     todoId: string;
     status: string;
@@ -400,6 +437,34 @@ export function parseOwnerAttention(raw: unknown): LarkOwnerAttentionHealth | nu
   };
 }
 
+function parseStewardPresets(value: unknown): LarkStewardPreset[] | null {
+  if (!Array.isArray(value)) return null;
+  const presets = new Map<LarkStewardPresetId, LarkStewardPreset>();
+  const duplicated = new Set<LarkStewardPresetId>();
+  const reportedBoolean = (value: unknown): boolean | null => typeof value === 'boolean' ? value : null;
+  for (const item of value) {
+    const row = rec(item);
+    const presetId = str(row.preset_id);
+    if (!isStandardStewardMonitor(presetId)) continue;
+    if (presets.has(presetId)) duplicated.add(presetId);
+    presets.set(presetId, {
+      id: presetId,
+      targetKey: str(row.target_key),
+      defaultEnabled: reportedBoolean(row.default_enabled),
+      defaultCadenceMinutes: isStewardMonitorCadence(row.default_cadence_minutes)
+        ? row.default_cadence_minutes : STEWARD_PRESET_DEFAULTS[presetId],
+      cadenceMinutes: isStewardMonitorCadence(row.cadence_minutes) ? row.cadence_minutes : null,
+      enabled: reportedBoolean(row.enabled),
+      available: reportedBoolean(row.available),
+      skippedReason: str(row.skipped_reason),
+      todoId: str(row.todo_id),
+      status: str(row.status),
+      nextDueAt: str(row.next_due_at),
+    });
+  }
+  return [...presets.values()].filter(preset => !duplicated.has(preset.id));
+}
+
 function parseManagedSteward(raw: unknown): LarkManagedStewardHealth | null {
   if (!isRec(raw)) return null;
   const monRaw = rec(raw.monitor);
@@ -442,6 +507,7 @@ function parseManagedSteward(raw: unknown): LarkManagedStewardHealth | null {
     goalId: str(raw.goal_id),
     agentId: str(raw.agent_id),
     sessionId: str(raw.session_id),
+    presets: parseStewardPresets(raw.presets),
     errorCode: str(raw.error_code),
     monitor,
     report,
@@ -614,6 +680,69 @@ async function fetchGoalTopicResult(
       goalConnections: [],
       goalConnectionsError: { code, message },
     };
+  }
+}
+
+/** Apply only the explicitly edited presets to their original Steward binding. */
+export async function configureLarkStewardPresets(
+  token: string | undefined,
+  input: { bindingId: string; goalId: string; settings: LarkStewardPresetSetting[] },
+): Promise<LarkBridgeSnapshot> {
+  const { bindingId, goalId, settings } = input;
+  const selectedIds = new Set(settings.map(setting => setting.id));
+  const path = `${PRIVATE_CONVERSATIONS_PATH}/managed-steward/monitor`;
+  const body = {
+    binding_id: bindingId,
+    operation: 'enable',
+    presets: settings.map(setting => ({
+      preset_id: setting.id,
+      enabled: setting.enabled,
+      ...(setting.enabled ? { cadence_minutes: setting.cadenceMinutes } : {}),
+    })),
+  };
+  if (!settings.length || selectedIds.size !== settings.length ||
+      settings.some(setting => !isStandardStewardMonitor(setting.id)
+        || (setting.enabled && !isStewardMonitorCadence(setting.cadenceMinutes)))) {
+    throw new LarkBridgeError(400, 'steward_preset_invalid_selection', 'Select valid monitor settings.');
+  }
+
+  const preview = await callBridge<Raw>(token, path, { method: 'POST', body: JSON.stringify(body) });
+  const plan = rec(preview.plan);
+  const planId = str(plan.plan_id);
+  const planned = Array.isArray(plan.presets) ? plan.presets.map(rec) : [];
+  const preservesOtherPresets = planned.every(row => {
+    const id = str(row.preset_id);
+    return row.planned_action === 'keep' || (isStandardStewardMonitor(id) && selectedIds.has(id));
+  });
+  const matches = settings.every(setting => {
+    const rows = planned.filter(row => row.preset_id === setting.id);
+    if (rows.length !== 1) return false;
+    const row = rows[0]!;
+    return setting.enabled
+      ? row.planned_action === 'enable' && row.cadence_minutes === setting.cadenceMinutes
+      : row.planned_action === 'pause' || row.planned_action === 'skip';
+  });
+  if (preview.ok !== true || preview.applied !== false || !planId
+      || rec(plan.actor).goal_id !== goalId || !matches || !preservesOtherPresets) {
+    throw new LarkBridgeError(409, 'steward_preset_preview_unconfirmed', 'Refresh the original Steward settings before saving.');
+  }
+
+  try {
+    const result = await callBridge<Raw>(token, path, {
+      method: 'POST', body: JSON.stringify({ ...body, plan_id: planId, execute: true }),
+    });
+    if (result.ok !== true || result.applied !== true) throw new Error('Core did not confirm the configuration.');
+    const snapshot = await fetchLarkBridgeSnapshot(token);
+    const steward = snapshot.connections.find(row => row.bindingId === bindingId)?.managedSteward;
+    const confirmed = steward?.goalId === goalId && settings.every(setting => {
+      const row = steward.presets?.find(preset => preset.id === setting.id);
+      return row?.enabled === setting.enabled && (!setting.enabled || row.cadenceMinutes === setting.cadenceMinutes);
+    });
+    if (!confirmed) throw new Error('Core did not confirm the saved settings on readback.');
+    return snapshot;
+  } catch (error) {
+    throw new LarkBridgeError(409, 'steward_preset_readback_unconfirmed',
+      error instanceof Error ? error.message : String(error), true);
   }
 }
 
