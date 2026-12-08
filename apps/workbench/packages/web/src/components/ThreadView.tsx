@@ -396,7 +396,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                 key={item.key}
                 turnId={item.turnId}
                 report={item.childTaskReport}
-                onOpenChildThread={loopOverlays?.onOpenChildThread}
+                onOpenChildThread={loopOverlays?.onOpenChildThread ?? onOpenThread}
               />
             );
           }
@@ -1334,9 +1334,9 @@ function childReportLeadStatus(items: readonly ChildTaskReportEntry[]): ChildTas
 }
 
 /**
- * A background child-task report waking the Main Conversation: never styled as a right-aligned user
- * bubble. Renders a quiet, left-aligned single-line system strip (expandable when multiple tasks
- * are batched together) right above the assistant's concise report.
+ * A background child-task report in Main Conversation history: never styled as a right-aligned
+ * user bubble. Uniformly renders a quiet, left-aligned single-line collapsible system event strip
+ * (collapsed by default; expanding reveals full task titles, statuses, and child-thread links).
  */
 const ChildTaskReportNote = memo(function ChildTaskReportNote({
   turnId,
@@ -1350,7 +1350,7 @@ const ChildTaskReportNote = memo(function ChildTaskReportNote({
   const [open, setOpen] = useState(false);
   const { items, count } = report;
   const single = items.length === 1 ? items[0]! : null;
-  const expandable = items.length > 1;
+  const expandable = items.length > 0;
   const leadStatus = childReportLeadStatus(items);
   const tagText = items.length > 1 || count > 1
     ? t('view.childTaskReportMulti', Math.max(count, items.length))
@@ -1360,26 +1360,14 @@ const ChildTaskReportNote = memo(function ChildTaskReportNote({
     : items.length > 0
       ? `${items.slice(0, 2).map((entry) => entry.title).join(t('view.childTaskReportSep'))}${items.length > 2 ? ` ${t('view.childTaskReportMore', items.length - 2)}` : ''}`
       : '';
+  const singleStatusWord = single ? childTaskReportStatusLabel(single.status) : null;
   const ariaLabel = childTaskReportSummary(report);
 
   if (!expandable) {
-    const statusWord = single ? childTaskReportStatusLabel(single.status) : null;
     return (
       <div className="row child-report-note" data-turn={turnId} role="note" aria-label={ariaLabel}>
         <span className={`child-report-dot ${leadStatus}`} aria-hidden="true" />
         <span className="child-report-tag">{tagText}</span>
-        {titleSummary && <span className="child-report-sep" aria-hidden="true">·</span>}
-        {titleSummary && <span className="child-report-title" title={titleSummary}>{titleSummary}</span>}
-        {statusWord && <span className={`child-report-status ${leadStatus}`}>{statusWord}</span>}
-        {single?.threadId && onOpenChildThread && (
-          <button
-            type="button"
-            className="child-report-open"
-            onClick={() => onOpenChildThread(single.threadId!)}
-          >
-            {t('view.childTaskReportOpen')}
-          </button>
-        )}
       </div>
     );
   }
@@ -1396,8 +1384,9 @@ const ChildTaskReportNote = memo(function ChildTaskReportNote({
         <span className="child-report-tag">{tagText}</span>
         {titleSummary && <span className="child-report-sep" aria-hidden="true">·</span>}
         {titleSummary && <span className="child-report-title" title={titleSummary}>{titleSummary}</span>}
-        <span className={`child-report-toggle${open ? ' open' : ''}`} aria-hidden="true">
-          <IconChevron size={12} open />
+        {singleStatusWord && <span className={`child-report-status ${leadStatus}`}>{singleStatusWord}</span>}
+        <span className="child-report-toggle" aria-hidden="true">
+          <IconChevron size={12} open={open} />
         </span>
       </button>
       {open && (

@@ -206,6 +206,8 @@ export interface StewardLedgerDeps {
   loopx?: LoopxService;
   coreUrl?: URL | null;
   dataDir: string;
+  /** Opt-in flag for automatic child-task -> Main Conversation wake turns (defaults to `false`). */
+  wakeEnabled?: boolean;
   wakeDebounceMs?: number;
   wakeNow?: () => number;
   wakeStartedAtMs?: number;
@@ -451,6 +453,7 @@ export class StewardLedgerService {
       manager: deps.manager,
       adapters: deps.adapters,
       loopx: deps.loopx,
+      wakeEnabled: deps.wakeEnabled,
       wakeDebounceMs: deps.wakeDebounceMs,
       wakeNow: deps.wakeNow,
       wakeStartedAtMs: deps.wakeStartedAtMs,
