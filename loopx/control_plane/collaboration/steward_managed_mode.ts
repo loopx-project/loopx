@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
 import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
-import { floorEpochSecondsMicros, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
+import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
@@ -17,7 +17,10 @@ import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts"
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
-import {isCommentedRequestChangesObjection} from "../capabilities/pr_review_approval_closeout.ts";
+import {
+  isCommentedRequestChangesObjection,
+  parseHeadCommitTime,
+} from "../capabilities/pr_review_approval_closeout.ts";
 
 /** A stopped observation may get a new Chat carrier for the same native
  * identity. After a recovery starts, only another proven process restart or a
@@ -1151,8 +1154,15 @@ function isIndependentRepositoryReview(review: JsonObject): boolean {
   );
 }
 
+function parseItemHeadCommitTime(item?: JsonObject): number {
+  if (!item) return Number.NEGATIVE_INFINITY;
+  const headOid = typeof item.headRefOid === "string" ? item.headRefOid.trim().toLowerCase() : undefined;
+  return parseHeadCommitTime(item.head_committed_at, item, headOid);
+}
+
 function actionableExactHeadReviewVerdict(
   review: JsonObject,
+  headCommitTime: number = Number.NEGATIVE_INFINITY,
 ): "DISMISSED" | "CONFLICT" | "APPROVE" | "REQUEST_CHANGES" | null {
   const state = String(review.state ?? "").trim().toUpperCase();
   if (state === "DISMISSED") return "DISMISSED";
@@ -1173,12 +1183,23 @@ function actionableExactHeadReviewVerdict(
   }
   if (formal !== null && verdict !== null && formal !== verdict) return "CONFLICT";
   if (formal !== null) return formal;
+  let coversHeadCommit: boolean | undefined;
+  if (typeof review.covers_head_commit === "boolean") {
+    coversHeadCommit = review.covers_head_commit;
+  } else if (Number.isFinite(headCommitTime)) {
+    const submittedMs = typeof review.submitted_at === "string"
+      ? parseIsoTimestamp(review.submitted_at)?.getTime() ?? null
+      : null;
+    coversHeadCommit = submittedMs !== null && submittedMs >= headCommitTime;
+  }
   if (
     isCommentedRequestChangesObjection({
       state,
       verdict,
       isPrAuthor: review.author_is_pr_author === true,
       reviewerDeclaration: review.reviewer_declaration,
+      coversHeadCommit,
+      explicitlyBindsHead: review.explicitly_binds_head === true,
     })
   ) {
     return "REQUEST_CHANGES";
@@ -1215,6 +1236,7 @@ function classifyApprovalSources(review: JsonObject): string[] {
 
 function activeExactHeadReviewMap(
   reviewSummary: JsonObject,
+  headCommitTime: number = Number.NEGATIVE_INFINITY,
 ): { latestByActor: Map<string, { verdict: string; declaration: string; review: JsonObject }>; hasConflict: boolean } {
   const exactReviews = Array.isArray(reviewSummary.exact_head_reviews) ? reviewSummary.exact_head_reviews : [];
   const latestByActor = new Map<string, { verdict: string; declaration: string; review: JsonObject }>();
@@ -1223,7 +1245,7 @@ function activeExactHeadReviewMap(
   for (const entry of exactReviews) {
     const review = jsonObject(entry);
     if (!review) continue;
-    const actionable = actionableExactHeadReviewVerdict(review);
+    const actionable = actionableExactHeadReviewVerdict(review, headCommitTime);
     if (actionable === null) continue;
     const loginKey = String(review.author_login ?? "").trim().toLowerCase();
     const actorKey = `${loginKey}\0${String(review.reviewer_declaration ?? "").trim().toLowerCase()}`;
@@ -1277,7 +1299,7 @@ function hasMatchingApprovedReviewerDeclaration(item: JsonObject, requiredTokens
   if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
     return false;
   }
-  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
+  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary, parseItemHeadCommitTime(item));
   if (hasConflict || hasActiveRequestChanges(latestByActor)) return false;
   return Array.from(latestByActor.values()).some(
     (entry) => entry.verdict === "APPROVE" && requiredTokens.some((tok) => entry.declaration.includes(tok)),
@@ -1289,7 +1311,7 @@ function collectApprovalSources(item: JsonObject): string[] {
   if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
     return [];
   }
-  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
+  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary, parseItemHeadCommitTime(item));
   if (hasConflict || hasActiveRequestChanges(latestByActor)) return [];
   const sources = new Set<string>();
   for (const entry of latestByActor.values()) {
@@ -1460,7 +1482,9 @@ function filterScopedRepositoryItems(
     if (hasIncompleteReviewCoverage(item, reviewSummary)) {
       return { items: [], observationIncomplete: true };
     }
-    const exactReviewState = reviewSummary !== null ? activeExactHeadReviewMap(reviewSummary) : null;
+    const exactReviewState = reviewSummary !== null
+      ? activeExactHeadReviewMap(reviewSummary, parseItemHeadCommitTime(item))
+      : null;
     const activeExactRequestChanges = exactReviewState !== null
       && (exactReviewState.hasConflict || hasActiveRequestChanges(exactReviewState.latestByActor));
     if (

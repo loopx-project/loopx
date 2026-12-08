@@ -14,6 +14,7 @@ type Opinion = {
   state: ReviewState;
   head: string;
   time: number;
+  submittedTimeMs?: number | null;
   reviewerDeclaration?: string;
 };
 type Review = Opinion & {submittedAt: string | null; url: string};
@@ -32,9 +33,64 @@ function normalizedReviewerDeclaration(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
+export function parseHeadCommitTime(
+  value: unknown,
+  pullRequest?: JsonObject,
+  head?: string,
+): number {
+  if (typeof value === "string") {
+    const parsed = parseIsoTimestamp(value);
+    if (parsed !== null) return parsed.getTime();
+  }
+  if (pullRequest) {
+    if (typeof pullRequest.headCommitCommittedAt === "string") {
+      const parsed = parseIsoTimestamp(pullRequest.headCommitCommittedAt);
+      if (parsed !== null) return parsed.getTime();
+    }
+    if (Array.isArray(pullRequest.commits) && head) {
+      for (const entry of pullRequest.commits) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const commit = entry as JsonObject;
+        const commitOid = typeof commit.oid === "string" ? commit.oid.trim().toLowerCase() : "";
+        if (commitOid === head && typeof commit.committedDate === "string") {
+          const parsed = parseIsoTimestamp(commit.committedDate);
+          if (parsed !== null) return parsed.getTime();
+        }
+      }
+    }
+  }
+  return Number.NEGATIVE_INFINITY;
+}
+
+function coversHeadCommit(
+  rowHead: string,
+  submittedTimeMs: number | null,
+  head: string,
+  headCommitTime: number,
+): boolean {
+  if (rowHead !== head) return false;
+  if (!Number.isFinite(headCommitTime)) return true;
+  return submittedTimeMs !== null && submittedTimeMs >= headCommitTime;
+}
+
+function conclusionExplicitlyBindsHead(conclusion: JsonObject): boolean {
+  if (conclusion.valid === true || conclusion.exact_head_mentioned === true) return true;
+  if (!Array.isArray(conclusion.invalid_reasons)) return false;
+  const reasons = conclusion.invalid_reasons.filter((item): item is string => typeof item === "string");
+  const bodyChecked = reasons.some(
+    (reason) => reason === "review_body_missing_standalone_bilingual_format" || reason.startsWith("review_body:"),
+  );
+  return bodyChecked
+    && !reasons.includes("review_not_bound_to_current_head")
+    && !reasons.includes("review_body:missing_exact_head");
+}
+
 /** Explicit COMMENTED REQUEST_CHANGES objection from a non-author reviewer
  * or a reviewer carrying a non-empty reviewer declaration (e.g. shared-account
  * peer), even when the body omits full bilingual review formatting.
+ * When commit-time / head-binding qualification is known, a short objection
+ * submitted before headCommitTime without explicitly binding the current head
+ * retains historical attribution rather than blocking the current head.
  * Never weakens APPROVE qualification and ignores ordinary comments without
  * an explicit REQUEST_CHANGES verdict. */
 export function isCommentedRequestChangesObjection(params: {
@@ -42,17 +98,29 @@ export function isCommentedRequestChangesObjection(params: {
   verdict: unknown;
   isPrAuthor: boolean;
   reviewerDeclaration?: unknown;
+  coversHeadCommit?: boolean;
+  explicitlyBindsHead?: boolean;
 }): boolean {
   const hasReviewerDeclaration = normalizedReviewerDeclaration(params.reviewerDeclaration) !== "";
-  return params.state.trim().toUpperCase() === "COMMENTED"
-    && params.verdict === "REQUEST_CHANGES"
-    && (!params.isPrAuthor || hasReviewerDeclaration);
+  if (
+    params.state.trim().toUpperCase() !== "COMMENTED"
+    || params.verdict !== "REQUEST_CHANGES"
+    || (params.isPrAuthor && !hasReviewerDeclaration)
+  ) {
+    return false;
+  }
+  if (params.coversHeadCommit === false && params.explicitlyBindsHead !== true) {
+    return false;
+  }
+  return true;
 }
 
 function isEffectiveCommentedOpinion(
   row: Opinion,
   author: string | null,
   conclusion: JsonObject,
+  head: string,
+  headCommitTime: number,
 ): {effective: boolean; isRequestChangesObjection: boolean} {
   if (row.state !== "COMMENTED") {
     return {effective: false, isRequestChangesObjection: false};
@@ -67,6 +135,8 @@ function isEffectiveCommentedOpinion(
     verdict: conclusion.verdict,
     isPrAuthor,
     reviewerDeclaration: row.reviewerDeclaration || conclusion.reviewer_declaration,
+    coversHeadCommit: coversHeadCommit(row.head, row.submittedTimeMs ?? null, head, headCommitTime),
+    explicitlyBindsHead: conclusionExplicitlyBindsHead(conclusion),
   });
   return {
     effective: authorFallback || commentedObjection,
@@ -76,10 +146,10 @@ function isEffectiveCommentedOpinion(
 
 /** A submitted formal opinion retires only that reviewer's prior formal opinion
  * and matching actor opinion. Ordinary comments and pending reviews cannot
- * retire an earned conclusion, while explicit COMMENTED REQUEST_CHANGES
- * objections remain active per (login, declaration) actor. */
+ * retire an earned conclusion, while qualified current-head COMMENTED
+ * REQUEST_CHANGES objections remain active per (login, declaration) actor. */
 function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: string | null,
-  conclusions: ReadonlyMap<number, JsonObject>): T[] {
+  conclusions: ReadonlyMap<number, JsonObject>, head: string, headCommitTime: number): T[] {
   const latest = new Map<string, T>();
   for (const row of [...reviews].sort((a, b) => a.time - b.time || a.id - b.id)) {
     if (row.state === "PENDING") continue;
@@ -90,7 +160,7 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
     );
     const actorKey = `${login}\0${declaration}`;
     if (row.state === "COMMENTED") {
-      const {effective} = isEffectiveCommentedOpinion(row, author, conclusion);
+      const {effective} = isEffectiveCommentedOpinion(row, author, conclusion, head, headCommitTime);
       if (!effective) continue;
       // Preserve an active formal CHANGES_REQUESTED review by the same actor
       // so a later COMMENTED review cannot silently hide a dismissible GitHub blocker.
@@ -255,20 +325,24 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
     const reviewerDeclaration = normalizedReviewerDeclaration(
       row.reviewer_declaration ?? conclusion.reviewer_declaration,
     );
+    const rawSubmittedAt = typeof row.submitted_at === "string"
+      ? row.submitted_at
+      : typeof conclusion.submitted_at === "string"
+        ? conclusion.submitted_at
+        : null;
+    const submittedTimeMs = rawSubmittedAt !== null ? parseIsoTimestamp(rawSubmittedAt)?.getTime() ?? null : null;
     return {id, login: row.login.toLowerCase(), state, head: row.head.toLowerCase(), time: row.time,
-      reviewerDeclaration, source: row, conclusion};
+      submittedTimeMs, reviewerDeclaration, source: row, conclusion};
   });
   const author = typeof request.author === "string" ? request.author.toLowerCase() : null;
   const head = requireNonEmptyString(request.head, "current head").toLowerCase();
-  const headCommitTime = typeof request.head_committed_at === "string"
-    ? parseIsoTimestamp(request.head_committed_at)?.getTime() ?? Number.NEGATIVE_INFINITY
-    : Number.NEGATIVE_INFINITY;
-  const effective = effectiveOpinions(reviews, author, conclusions)
+  const headCommitTime = parseHeadCommitTime(request.head_committed_at);
+  const effective = effectiveOpinions(reviews, author, conclusions, head, headCommitTime)
     .sort((a, b) => b.time - a.time || b.id - a.id);
   // Unformatted dissent remains dissent. A different reviewer's later approval
   // cannot erase it; complete closeout still reconciles blockers on older heads.
   const selected = effective.find(row => row.head === head && (row.state === "CHANGES_REQUESTED"
-    || isEffectiveCommentedOpinion(row, author, conclusions.get(row.id)!).isRequestChangesObjection
+    || isEffectiveCommentedOpinion(row, author, conclusions.get(row.id)!, head, headCommitTime).isRequestChangesObjection
     || (conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "REQUEST_CHANGES")))
     ?? effective.find(row => row.head === head && conclusions.get(row.id)!.valid === true)
     ?? effective[0] ?? reviews[0];
@@ -313,6 +387,7 @@ export function planPrReviewApprovalCloseout(value: unknown): JsonObject {
     if (parsed === null) return fail("submitted_at must be an ISO timestamp");
     const time = parsed.getTime();
     return {id, login, state, head: oid(row.commit_id), time,
+      submittedTimeMs: state === "PENDING" ? null : time,
       reviewerDeclaration: normalizedReviewerDeclaration(row.reviewer_declaration),
       submittedAt: state === "PENDING" ? null : String(row.submitted_at),
       url: requireNonEmptyString(row.html_url, "review URL")};
@@ -335,7 +410,8 @@ export function planPrReviewApprovalCloseout(value: unknown): JsonObject {
   if (conclusions.size !== reviews.length) return fail("review conclusions are incomplete");
   const author = typeof pr.author === "object" && pr.author !== null
     ? requireNonEmptyString(requireJsonObject(pr.author, "PR author").login, "PR author login").toLowerCase() : null;
-  const effective = effectiveOpinions(reviews, author, conclusions);
+  const headCommitTime = parseHeadCommitTime(request.head_committed_at, pr, match[2]);
+  const effective = effectiveOpinions(reviews, author, conclusions, match[2], headCommitTime);
   const approvalReview = effective.filter(row => row.head === match[2]
     && conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "APPROVE"
     && (row.state === "APPROVED" || (row.state === "COMMENTED" && row.login.toLowerCase() === author)))
@@ -343,7 +419,8 @@ export function planPrReviewApprovalCloseout(value: unknown): JsonObject {
   if (!approvalReview) holds.push("exact_head_approval_missing");
   const isBlocker = (row: Review) => row.state === "CHANGES_REQUESTED"
     || (row.head === match[2]
-      && isEffectiveCommentedOpinion(row, author, conclusions.get(row.id)!).isRequestChangesObjection);
+      && isEffectiveCommentedOpinion(row, author, conclusions.get(row.id)!, match[2], headCommitTime)
+        .isRequestChangesObjection);
   const blockers = effective.filter(isBlocker)
     .sort((a, b) => a.id - b.id).map(row => ({review_id: row.id, reviewer: row.login,
       review_head: row.head, review_url: row.url, on_approved_head: row.head === match[2]}));

@@ -700,6 +700,26 @@ test("same-head COMMENTED REQUEST_CHANGES parity across Steward, selectPrReviewC
     true,
   );
   assert.equal(
+    isCommentedRequestChangesObjection({
+      state: "COMMENTED",
+      verdict: "REQUEST_CHANGES",
+      isPrAuthor: false,
+      coversHeadCommit: false,
+      explicitlyBindsHead: false,
+    }),
+    false,
+  );
+  assert.equal(
+    isCommentedRequestChangesObjection({
+      state: "COMMENTED",
+      verdict: "REQUEST_CHANGES",
+      isPrAuthor: false,
+      coversHeadCommit: false,
+      explicitlyBindsHead: true,
+    }),
+    true,
+  );
+  assert.equal(
     isCommentedRequestChangesObjection({state: "COMMENTED", verdict: "APPROVE", isPrAuthor: false}),
     false,
   );
@@ -715,5 +735,379 @@ test("same-head COMMENTED REQUEST_CHANGES parity across Steward, selectPrReviewC
       reviewerDeclaration: "model_agent · gpt-6.2-sol · OpenAI",
     }),
     true,
+  );
+});
+
+test("reattributed pre-head short COMMENTED objection retains historical attribution while genuine current short objection and formal CHANGES_REQUESTED still block", () => {
+  const HEAD_COMMITTED_AT = "2026-12-08T10:00:00Z";
+  const PRE_HEAD_AT = "2026-12-08T09:00:00Z";
+  const POST_HEAD_RC_AT = "2026-12-08T10:15:00Z";
+  const POST_HEAD_APPROVE_AT = "2026-12-08T10:30:00Z";
+
+  const rcScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    repositories: ["example/repo-a"],
+    pr_filter: {exclude_drafts: true, exclude_conflicting: false, effective_verdicts: ["REQUEST_CHANGES"]},
+  };
+  const approveScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    repositories: ["example/repo-a"],
+    pr_filter: {exclude_drafts: true, exclude_conflicting: false, effective_verdicts: ["APPROVE"]},
+  };
+
+  type TimedReview = {
+    id: number;
+    login: string;
+    state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+    head: string;
+    submittedAt: string;
+    valid: boolean;
+    verdict: "APPROVE" | "REQUEST_CHANGES" | null;
+    invalidReasons?: string[];
+    reviewerDeclaration?: string;
+    explicitlyBindsHead?: boolean;
+  };
+
+  function runScenario(
+    prAuthor: string,
+    reviews: readonly TimedReview[],
+    reviewDecision: string | null,
+  ) {
+    const newestFirst = [...reviews].sort(
+      (a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt) || b.id - a.id,
+    );
+    const selected = selectPrReviewConclusion({
+      author: prAuthor,
+      head: HEAD,
+      head_committed_at: HEAD_COMMITTED_AT,
+      reviews_complete: true,
+      reviews: newestFirst.map((row) => ({
+        state: row.state,
+        login: row.login,
+        head: row.head,
+        time: Math.floor(Date.parse(row.submittedAt) / 1000),
+        review_id: row.id,
+        url: `https://github.com/example/repo-a/pull/10611#pullrequestreview-${row.id}`,
+        association: "MEMBER",
+        is_bot: false,
+        submitted_at: row.submittedAt,
+        ...(row.reviewerDeclaration ? {reviewer_declaration: row.reviewerDeclaration} : {}),
+        conclusion: {
+          valid: row.valid,
+          verdict: row.verdict,
+          reviewer: row.login,
+          state: row.state,
+          submitted_at: row.submittedAt,
+          ...(row.invalidReasons ? {invalid_reasons: row.invalidReasons} : {}),
+        },
+      })),
+    });
+    const selectedReview = newestFirst[selected.index as number];
+
+    const closeout = planPrReviewApprovalCloseout({
+      repository: "example/repo-a",
+      expected_exact_head: `10611@${HEAD}`,
+      head_committed_at: HEAD_COMMITTED_AT,
+      pull_request: {
+        number: 10611,
+        headRefOid: HEAD,
+        state: "OPEN",
+        author: {login: prAuthor},
+        reviewDecision,
+      },
+      readback_head: HEAD,
+      reviews_complete: true,
+      reviews: reviews.map((row) => ({
+        id: row.id,
+        state: row.state,
+        user: {login: row.login},
+        commit_id: row.head,
+        submitted_at: row.submittedAt,
+        html_url: `https://github.com/example/repo-a/pull/10611#pullrequestreview-${row.id}`,
+        ...(row.reviewerDeclaration ? {reviewer_declaration: row.reviewerDeclaration} : {}),
+      })),
+      review_conclusions: reviews.map((row) => ({
+        review_id: row.id,
+        valid: row.valid,
+        verdict: row.verdict,
+        reviewer: row.login,
+        state: row.state,
+        submitted_at: row.submittedAt,
+        ...(row.invalidReasons ? {invalid_reasons: row.invalidReasons} : {}),
+        ...(row.reviewerDeclaration ? {reviewer_declaration: row.reviewerDeclaration} : {}),
+      })),
+    });
+
+    const chronologicalHeadReviews = [...reviews]
+      .filter((row) => row.head === HEAD)
+      .sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt) || a.id - b.id);
+    const snapshot = {
+      status: "ok",
+      truncated: false,
+      repositories: ["example/repo-a"],
+      items: [
+        {
+          repository: "example/repo-a",
+          number: 10611,
+          title: "Reattributed review test",
+          headRefOid: HEAD,
+          headCommitCommittedAt: HEAD_COMMITTED_AT,
+          isDraft: false,
+          mergeable: "MERGEABLE",
+          author: {login: prAuthor},
+          review_summary: {
+            effective_verdict: "APPROVE",
+            has_review_conflict: false,
+            exact_head_reviews: chronologicalHeadReviews.map((row) => ({
+              id: `rev-${row.id}`,
+              state: row.state,
+              verdict: row.verdict,
+              formal_github_verdict: row.login.toLowerCase() === prAuthor.toLowerCase()
+                ? null
+                : row.state === "APPROVED"
+                  ? "APPROVE"
+                  : row.state === "CHANGES_REQUESTED"
+                    ? "REQUEST_CHANGES"
+                    : null,
+              valid_verdict_review: row.valid,
+              explicitly_binds_head: row.explicitlyBindsHead === true || row.valid,
+              reviewer_declaration: row.reviewerDeclaration ?? null,
+              author_login: row.login,
+              author_association: "MEMBER",
+              author_is_pr_author: row.login.toLowerCase() === prAuthor.toLowerCase(),
+              submitted_at: row.submittedAt,
+            })),
+          },
+        },
+      ],
+    };
+    const stewardRc = observeStewardSignalMonitor({
+      signal_scope: rcScope,
+      previous_hash: null,
+      repository_snapshot: snapshot,
+    });
+    const stewardApprove = observeStewardSignalMonitor({
+      signal_scope: approveScope,
+      previous_hash: null,
+      repository_snapshot: snapshot,
+    });
+    return {
+      selectedReview,
+      closeout,
+      stewardRcCount: (stewardRc.scoped_repository_items as unknown[]).length,
+      stewardApproveCount: (stewardApprove.scoped_repository_items as unknown[]).length,
+    };
+  }
+
+  // (1) Reattributed pre-head short COMMENTED objection (no current SHA in body, submitted before HEAD)
+  // alongside a valid current-head APPROVED: must NOT block HEAD anywhere.
+  const reattributed = runScenario(
+    "pr-author",
+    [
+      {
+        id: 701,
+        login: "peer-reviewer",
+        state: "COMMENTED",
+        head: HEAD, // GitHub reattributed reported commit to current HEAD
+        submittedAt: PRE_HEAD_AT,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        invalidReasons: [
+          "review_body_missing_standalone_bilingual_format",
+          "review_body:missing_exact_head",
+        ],
+      },
+      {
+        id: 702,
+        login: "approver",
+        state: "APPROVED",
+        head: HEAD,
+        submittedAt: POST_HEAD_APPROVE_AT,
+        valid: true,
+        verdict: "APPROVE",
+      },
+    ],
+    "APPROVED",
+  );
+  assert.equal(reattributed.selectedReview.id, 702);
+  assert.equal(reattributed.closeout.status, "clear");
+  assert.deepEqual(reattributed.closeout.blocking_reviews, []);
+  assert.equal(reattributed.stewardRcCount, 0);
+  assert.equal(reattributed.stewardApproveCount, 1);
+
+  // (2) Genuine current-head short COMMENTED objection (submitted AFTER HEAD, even without full SHA)
+  // MUST block HEAD across all consumers.
+  const currentShort = runScenario(
+    "pr-author",
+    [
+      {
+        id: 711,
+        login: "peer-reviewer",
+        state: "COMMENTED",
+        head: HEAD,
+        submittedAt: POST_HEAD_RC_AT,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        invalidReasons: [
+          "review_body_missing_standalone_bilingual_format",
+          "review_body:missing_exact_head",
+        ],
+      },
+      {
+        id: 712,
+        login: "approver",
+        state: "APPROVED",
+        head: HEAD,
+        submittedAt: POST_HEAD_APPROVE_AT,
+        valid: true,
+        verdict: "APPROVE",
+      },
+    ],
+    "APPROVED",
+  );
+  assert.equal(currentShort.selectedReview.id, 711);
+  assert.equal(currentShort.closeout.status, "verification_required");
+  assert.deepEqual(
+    (currentShort.closeout.blocking_reviews as Array<{review_id: number; on_approved_head: boolean}>).map(
+      (row) => ({review_id: row.review_id, on_approved_head: row.on_approved_head}),
+    ),
+    [{review_id: 711, on_approved_head: true}],
+  );
+  assert.equal(currentShort.stewardRcCount, 1);
+  assert.equal(currentShort.stewardApproveCount, 0);
+
+  // (3) Pre-head timestamp with explicit current-head SHA binding (clock skew) still blocks HEAD.
+  const explicitHeadBound = runScenario(
+    "pr-author",
+    [
+      {
+        id: 721,
+        login: "peer-reviewer",
+        state: "COMMENTED",
+        head: HEAD,
+        submittedAt: PRE_HEAD_AT,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        invalidReasons: [
+          "review_body_missing_standalone_bilingual_format",
+          "review_body:missing_section:动机",
+        ],
+        explicitlyBindsHead: true,
+      },
+      {
+        id: 722,
+        login: "approver",
+        state: "APPROVED",
+        head: HEAD,
+        submittedAt: POST_HEAD_APPROVE_AT,
+        valid: true,
+        verdict: "APPROVE",
+      },
+    ],
+    "APPROVED",
+  );
+  assert.equal(explicitHeadBound.selectedReview.id, 721);
+  assert.equal(explicitHeadBound.closeout.status, "verification_required");
+  assert.equal(explicitHeadBound.stewardRcCount, 1);
+
+  // (4) Existing formal CHANGES_REQUESTED on OLD head is NOT overwritten by either a reattributed
+  // pre-head short COMMENTED review or a genuine current-head short COMMENTED review by the same reviewer.
+  const formalPlusReattributed = runScenario(
+    "pr-author",
+    [
+      {
+        id: 731,
+        login: "peer-reviewer",
+        state: "CHANGES_REQUESTED",
+        head: OLD,
+        submittedAt: "2026-12-08T08:00:00Z",
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+      },
+      {
+        id: 732,
+        login: "peer-reviewer",
+        state: "COMMENTED",
+        head: HEAD, // reattributed pre-head short comment
+        submittedAt: PRE_HEAD_AT,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        invalidReasons: [
+          "review_body_missing_standalone_bilingual_format",
+          "review_body:missing_exact_head",
+        ],
+      },
+      {
+        id: 733,
+        login: "approver",
+        state: "APPROVED",
+        head: HEAD,
+        submittedAt: POST_HEAD_APPROVE_AT,
+        valid: true,
+        verdict: "APPROVE",
+      },
+    ],
+    "CHANGES_REQUESTED",
+  );
+  assert.equal(formalPlusReattributed.selectedReview.id, 733);
+  assert.equal(formalPlusReattributed.closeout.status, "verification_required");
+  assert.deepEqual(
+    (formalPlusReattributed.closeout.blocking_reviews as Array<{review_id: number; on_approved_head: boolean}>).map(
+      (row) => ({review_id: row.review_id, on_approved_head: row.on_approved_head}),
+    ),
+    [{review_id: 731, on_approved_head: false}],
+  );
+
+  const formalPlusCurrentShort = runScenario(
+    "pr-author",
+    [
+      {
+        id: 741,
+        login: "peer-reviewer",
+        state: "CHANGES_REQUESTED",
+        head: OLD,
+        submittedAt: "2026-12-08T08:00:00Z",
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+      },
+      {
+        id: 742,
+        login: "peer-reviewer",
+        state: "COMMENTED",
+        head: HEAD,
+        submittedAt: POST_HEAD_RC_AT,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        invalidReasons: [
+          "review_body_missing_standalone_bilingual_format",
+          "review_body:missing_exact_head",
+        ],
+      },
+      {
+        id: 743,
+        login: "approver",
+        state: "APPROVED",
+        head: HEAD,
+        submittedAt: POST_HEAD_APPROVE_AT,
+        valid: true,
+        verdict: "APPROVE",
+      },
+    ],
+    "CHANGES_REQUESTED",
+  );
+  assert.equal(formalPlusCurrentShort.selectedReview.id, 742);
+  assert.equal(formalPlusCurrentShort.closeout.status, "verification_required");
+  assert.deepEqual(
+    (formalPlusCurrentShort.closeout.blocking_reviews as Array<{review_id: number; on_approved_head: boolean}>).map(
+      (row) => ({review_id: row.review_id, on_approved_head: row.on_approved_head}),
+    ),
+    [
+      {review_id: 741, on_approved_head: false},
+      {review_id: 742, on_approved_head: true},
+    ],
   );
 });

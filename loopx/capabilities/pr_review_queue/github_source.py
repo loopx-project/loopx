@@ -511,11 +511,11 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
             commit["oid"] for commit in commits
             if isinstance(commit, dict) and isinstance(commit.get("oid"), str)
         }
-        # gh can truncate the commit inventory before the PR head. A reassociated
-        # independent review still needs the exact head's committed timestamp.
+        # gh can truncate the commit inventory before the PR head. Any review
+        # reported on the current head (including reattributed short objections)
+        # still needs the exact head's committed timestamp.
         if listed_oids and head_oid not in listed_oids and any(
             review["commit"]["oid"] == head_oid
-            and review["author"]["login"].casefold() != author.casefold()
             for review in normalized
         ):
             if not isinstance(head_oid, str) or not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", head_oid):

@@ -69,7 +69,7 @@ def read_github_approval_closeout(*, repository: str, exact_head: str) -> dict[s
     login = resolve_current_github_login()
     if not login:
         raise ValueError("approval closeout requires authenticated reviewer identity")
-    fields = "number,headRefOid,baseRefOid,state,reviewDecision,author,files,changedFiles"
+    fields = "number,headRefOid,baseRefOid,state,reviewDecision,author,files,changedFiles,commits"
     args = ["pr", "view", str(number), "--repo", repository, "--json", fields]
     pr = run_gh_json(args)
     if not isinstance(pr, dict):
@@ -107,6 +107,35 @@ def read_github_approval_closeout(*, repository: str, exact_head: str) -> dict[s
             | {"review_id": row.get("id")}
             | ({"reviewer_declaration": decls[0]} if decls else {})
         )
+    head_oid = str(pr.get("headRefOid") or "").strip()
+    commits = pr.get("commits")
+    head_committed_at = next(
+        (
+            commit["committedDate"]
+            for commit in (commits if isinstance(commits, list) else [])
+            if isinstance(commit, dict)
+            and str(commit.get("oid") or "").casefold() == head_oid.casefold()
+            and isinstance(commit.get("committedDate"), str)
+        ),
+        None,
+    )
+    if (
+        isinstance(commits, list)
+        and commits
+        and head_committed_at is None
+        and head_oid
+        and any(
+            str(row.get("commit_id") or "").casefold() == head_oid.casefold()
+            and str(row.get("state") or "").strip().upper() == "COMMENTED"
+            for row in reviews
+        )
+    ):
+        head_commit = run_gh_json(["api", f"repos/{repository}/git/commits/{head_oid}"])
+        if isinstance(head_commit, dict) and str(head_commit.get("sha") or "").casefold() == head_oid.casefold():
+            committer = head_commit.get("committer")
+            committed_at = committer.get("date") if isinstance(committer, dict) else None
+            if isinstance(committed_at, str) and committed_at.strip():
+                head_committed_at = committed_at
     after = run_gh_json(args)
     if not isinstance(after, dict) or after.get("number") != number or after.get("state") != pr.get("state"):
         raise ValueError("pull-request identity or lifecycle changed during readback")
@@ -116,4 +145,5 @@ def read_github_approval_closeout(*, repository: str, exact_head: str) -> dict[s
         raise ValueError("pull-request comparison changed during readback; retry closeout")
     return plan_approval_closeout({"repository": repository, "expected_exact_head": exact_head,
         "pull_request": pr, "readback_head": after.get("headRefOid"), "reviews": reviews,
-        "reviews_complete": True, "review_conclusions": conclusions})
+        "reviews_complete": True, "review_conclusions": conclusions,
+        **({"head_committed_at": head_committed_at} if head_committed_at else {})})
