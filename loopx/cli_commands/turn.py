@@ -59,6 +59,7 @@ def handle_turn_command(
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> int | None:
     if args.command != "turn":
         return None
@@ -74,6 +75,7 @@ def handle_turn_command(
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
             native_task_validator=native_task_validator,
+            native_operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
         )
 
 
@@ -89,6 +91,7 @@ def _handle_turn_command_scoped(
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> int | None:
     if args.turn_command == "submit-controller-input":
         from .turn_controller_input import handle_controller_input
@@ -386,8 +389,12 @@ def _handle_turn_command_scoped(
             )
             from .lark_inbox import build_lark_operator_inbox_urgency_projector
 
-            operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-                runtime_root_arg=runtime_root,
+            operator_inbox_urgency_projector = (
+                native_operator_inbox_urgency_projector
+                if native_operator_inbox_urgency_projector is not None
+                else build_lark_operator_inbox_urgency_projector(
+                    runtime_root_arg=runtime_root,
+                )
             )
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
         else:
@@ -468,6 +475,7 @@ def _handle_turn_command_scoped(
                     ),
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
+                    operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
                 )
 
             decision_owner = read_decision_owner()
@@ -725,7 +733,7 @@ def _handle_turn_command_scoped(
                 # signed, provider-neutral intent untouched. This only projects
                 # argv; the Turn driver never executes a projected shell string.
                 intent = capability_action["intent"]
-                command = intent["command_argv"] if intent.get("schema_version") == "operator_inbox_turn_read_v0" else shlex.split(intent["command"])
+                command = shlex.split(intent["command"])
                 capability_action["command_argv"] = [command[0], "--registry", str(registry_path),
                     "--runtime-root", str(runtime_root), *command[1:]]
                 capability_action["command"] = shlex.join(capability_action["command_argv"])

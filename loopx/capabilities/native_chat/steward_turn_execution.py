@@ -277,11 +277,6 @@ def execute_steward_turn(
         }
 
     def prepare_native_task(decision: Mapping[str, object]) -> str | None:
-        if request.get("inbox_read"):
-            from ...extensions.lark.managed_session_inbox import require_inbox_lane
-
-            require_inbox_lane(decision)
-            return None
         nonlocal managed_lease, managed_lease_request, preparation_status
         from ...control_plane.turn_driver.codex_execution_preparation import compact_execution_preparation_request
 
@@ -316,8 +311,6 @@ def execute_steward_turn(
     def run(native_request: Mapping[str, object], launch_scope: Callable[[], AbstractContextManager[None]]) -> dict[str, object]:
         nonlocal managed_lease, managed_lease_request, managed_answer
         current(None)
-        if request.get("inbox_read"):
-            raise ValueError("the original Inbox source cannot execute another lane")
         authority = as_mapping(extract_turn_authority(native_request))
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
@@ -654,6 +647,21 @@ def execute_steward_turn(
             task_validator = steward_validator
             completion_lease_resolver = managed_completion_lease_proof
 
+        managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
+        if managed_native:
+            session_row = host.store.load_session(session_id) or {}
+            if session_row.get("continue_goal") is True:
+                from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+                # An already-admitted managed Goal Turn must not be preempted by
+                # foreign routes or ordinary non-@ messages: live @ mentions steer
+                # it natively and ordinary group messages flow via turn_start hooks.
+                managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
+                    runtime_root_arg=runtime_root,
+                    allowed_reply_routes=(),
+                    defer_material_review_preemption=True,
+                )
+
         def run_primary_turn() -> None:
             result.clear()
             handle_turn_command(
@@ -667,13 +675,10 @@ def execute_steward_turn(
                 native_execution_preparer=prepare_native_task if not report_work else None,
                 native_completion_lease_resolver=completion_lease_resolver,
                 native_task_validator=task_validator,
+                native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
             )
 
         run_primary_turn()
-        if request.get("inbox_read"):
-            from ...extensions.lark.managed_session_inbox import run_inbox_read
-
-            return run_inbox_read(managed_turn, request, result, adapter, event_sink, turn_id)
         if (
             (steward_advancement or managed_native)
             and request.get("todo_id")
@@ -694,6 +699,7 @@ def execute_steward_turn(
                     print_payload=lambda value, *_a: adv_governance.update(as_mapping(value)),
                     native_host_runner=run,
                     native_session_binding_resolver=session_binding,
+                    native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
                 )
             finally:
                 governance_work = False

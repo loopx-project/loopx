@@ -468,7 +468,6 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const reportWork = request.work_kind === "report";
   const scheduledWork = request.work_kind === "scheduled_task";
   const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
-    ...(request.inbox_read === undefined ? [] : ["inbox_read"]),
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
@@ -479,17 +478,6 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       || typeof request.turn_instance_id !== "string" || !/^[A-Za-z0-9._:-]{1,160}$/.test(request.turn_instance_id)
       || request.todo_id !== null && (typeof request.todo_id !== "string" || !/^todo_[A-Za-z0-9_-]{1,100}$/.test(request.todo_id))) {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
-  }
-  if (request.inbox_read !== undefined) {
-    const read = requireJsonObject(request.inbox_read, "original Inbox read");
-    if (request.work_kind !== "native_turn" || request.todo_id !== null || request.creation_request !== undefined ||
-        session.continue_goal !== true || session.managed_agent_id !== actor.agent_id ||
-        Object.keys(read).length !== 2 || typeof read.route !== "string" ||
-        read.route !== (session.continuation_reply_route ?? "") || typeof read.operation_id !== "string" ||
-        !/^inbox\.[0-9a-f]{64}$/.test(read.operation_id) ||
-        request.turn_instance_id !== "managed-session." + read.operation_id) {
-      throw new EffectRuntimeRequestError("managed Inbox read no longer matches the original employee and source");
-    }
   }
   if (request.creation_request !== undefined) {
     const original = projectGoalCreationExecutionRequest({proposal: params.creation_proposal,

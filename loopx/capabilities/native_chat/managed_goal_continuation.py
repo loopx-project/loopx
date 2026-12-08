@@ -2,29 +2,95 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from .steward_commands import native_command
+from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from .steward_commands import native_command, native_goal_source
 from .steward_monitor_turns import resolve_advancement_turn_id
+
+
+def _scoped_inbox_projector(
+    controller: Any,
+    goal_id: str,
+    *,
+    allowed_reply_routes: Sequence[str],
+) -> Callable[..., dict[str, Any]]:
+    runtime_root_arg: Any = None
+    if getattr(controller, "registry_path", None) is not None:
+        try:
+            _, runtime_root_arg = native_goal_source(controller, goal_id)
+        except (OSError, ValueError):
+            runtime_root_arg = getattr(controller, "coordination_runtime_root", None)
+    return build_lark_operator_inbox_urgency_projector(
+        runtime_root_arg=runtime_root_arg,
+        allowed_reply_routes=allowed_reply_routes,
+        defer_material_review_preemption=True,
+    )
+
+
+def _should_run_guard(
+    controller: Any,
+    *,
+    goal_id: str,
+    agent_id: str,
+    allowed_reply_routes: Sequence[str],
+) -> dict[str, Any]:
+    return native_command(
+        controller,
+        [
+            "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
+            "--dry-run", "--context-delivery", "off",
+        ],
+        operator_inbox_urgency_projector=_scoped_inbox_projector(
+            controller,
+            goal_id,
+            allowed_reply_routes=allowed_reply_routes,
+        ),
+    )
 
 
 def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
     agent = actor["agent_id"]
     session = actor["session_id"]
-    guard = native_command(service.controller, [
-        "quota", "should-run", "--goal-id", actor["goal_id"], "--agent-id", agent,
-        "--dry-run", "--context-delivery", "off",
-    ])
+    row = service.store.load_session(session) or {}
+    raw_route = row.get("continuation_reply_route") if isinstance(row, dict) else None
+    reply_route = raw_route if isinstance(raw_route, str) and raw_route else None
+    guard = _should_run_guard(
+        service.controller,
+        goal_id=actor["goal_id"],
+        agent_id=agent,
+        allowed_reply_routes=(reply_route,) if reply_route else (),
+    )
     if guard.get("should_run") is not True:
         return None
     cadence = guard.get("automation_cadence_readback") or {}
     if (cadence.get("eligibility") or {}).get("eligible_now") is False:
         return None
     action = guard.get("effective_action")
-    if action in {"lark_inbox_reply_due", "operator_inbox_material_review_due"}:
-        from ...extensions.lark.managed_session_inbox import handle_managed_inbox
+    if action == "lark_inbox_reply_due":
+        if reply_route:
+            from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
 
-        return handle_managed_inbox(service, actor, guard)
+            delivered = deliver_idle_mention(service, actor, reply_route)
+            if delivered is not None:
+                return delivered
+        # All pending enrolled-route mentions were already delivered once (via live
+        # steering or idle enqueue). Re-evaluate without reply preemption so Goal
+        # advancement is never deadlocked while the native Turn inbox hook still
+        # surfaces any remaining unacknowledged inbox items.
+        guard = _should_run_guard(
+            service.controller,
+            goal_id=actor["goal_id"],
+            agent_id=agent,
+            allowed_reply_routes=(),
+        )
+        if guard.get("should_run") is not True:
+            return None
+        cadence = guard.get("automation_cadence_readback") or {}
+        if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+            return None
+        action = guard.get("effective_action")
     if action == "autonomous_replan_required":
         obligation = (guard.get("replan_action_packet") or {}).get("obligation_id")
         if not isinstance(obligation, str) or not obligation:

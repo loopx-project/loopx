@@ -4,7 +4,7 @@ import argparse
 import json
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,8 +49,10 @@ _LAZY_HOST_EXPORTS = {
     "acknowledge_lark_event_inbox": "loopx.extensions.lark.event_inbox",
     "inspect_lark_event_inbox": "loopx.extensions.lark.event_inbox",
     "lark_event_inbox_contains_text": "loopx.extensions.lark.event_inbox",
+    "load_lark_event_inbox_config": "loopx.extensions.lark.event_inbox",
     "acknowledge_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "ingest_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
+    "lark_inbox_config_kind": "loopx.extensions.lark.routed_inbox",
     "read_routed_material_review": "loopx.extensions.lark.routed_inbox",
     "inspect_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "project_routed_lark_event_inbox_urgency": "loopx.extensions.lark.routed_inbox",
@@ -363,9 +365,18 @@ def _resolve_lark_activation(
 
 
 def build_lark_operator_inbox_urgency_projector(
-    *, runtime_root_arg: str | Path | None
+    *,
+    runtime_root_arg: str | Path | None,
+    allowed_reply_routes: Sequence[str] | None = None,
+    defer_material_review_preemption: bool = False,
 ) -> Callable[..., dict[str, object]]:
     """Compose activation proof with the extension-owned private config read."""
+
+    scoped_kwargs: dict[str, object] = {}
+    if allowed_reply_routes is not None:
+        scoped_kwargs["allowed_reply_routes"] = tuple(allowed_reply_routes)
+    if defer_material_review_preemption:
+        scoped_kwargs["defer_material_review_preemption"] = True
 
     def project(*, project: str | Path, config_path: str | Path) -> dict[str, object]:
         _resolve_lark_activation(
@@ -377,6 +388,7 @@ def build_lark_operator_inbox_urgency_projector(
         return _host_export("project_routed_lark_event_inbox_urgency")(
             project=project,
             config_path=config_path,
+            **scoped_kwargs,
         )
 
     return project
@@ -389,21 +401,50 @@ def build_lark_turn_start_inbox_hook(
     runtime_root_arg: str | Path | None,
     required_read_command: str,
 ) -> TurnStartHookRegistration:
-    """Compose the opt-in provider sync behind the shared turn-start phase."""
+    """Compose the opt-in provider sync and local pending observation behind turn_start."""
 
     def produce() -> dict[str, object]:
-        _resolve_lark_activation(
-            "history-catch-up",
-            runtime_root_arg=(
-                str(runtime_root_arg) if runtime_root_arg is not None else None
-            ),
-        )
-        result = _host_export("sync_lark_turn_start_inbox")(
-            project=project,
-            config_path=config_path,
-        )
+        runtime_arg = str(runtime_root_arg) if runtime_root_arg is not None else None
+        skip_remote_sync = False
+        try:
+            if (
+                _host_export("lark_inbox_config_kind")(
+                    project=project,
+                    config_path=config_path,
+                )
+                == "inbox"
+            ):
+                inbox_config = _host_export("load_lark_event_inbox_config")(
+                    project=project,
+                    config_path=config_path,
+                )
+                if not inbox_config.get("topic_root_message_id"):
+                    skip_remote_sync = True
+        except (OSError, ValueError):
+            skip_remote_sync = False
+        if skip_remote_sync:
+            result: dict[str, object] = {
+                "status": "not_applicable",
+                "observation_count": 0,
+                "agent_read_required": False,
+                "external_reads_performed": False,
+                "external_writes_performed": False,
+                "local_private_state_mutated": False,
+                "error_code": None,
+            }
+        else:
+            _resolve_lark_activation(
+                "history-catch-up",
+                runtime_root_arg=runtime_arg,
+            )
+            result = _host_export("sync_lark_turn_start_inbox")(
+                project=project,
+                config_path=config_path,
+            )
         status = str(result.get("status") or "failed")
         error_code = result.get("error_code")
+        observation_count = int(result.get("observation_count") or 0)
+        agent_read_required = result.get("agent_read_required") is True
         if error_code in {
             "provider_contract_error",
             "inbox_readback_failed",
@@ -420,16 +461,37 @@ def build_lark_turn_start_inbox_hook(
         }:
             status = "failed"
             error_code = "provider_result_unmapped"
+        # When provider turn-start sync is disabled, observed no newly fetched
+        # rows, or was unavailable while local pending messages already exist
+        # on disk (e.g. from a realtime collector or local ingest), observe
+        # local pending inbox counts read-only so native Turns still receive
+        # the Inbox drain read hook without hiding any sync error_code.
+        if status in {"not_applicable", "empty", "unavailable"} and observation_count == 0:
+            try:
+                _resolve_lark_activation("drain", runtime_root_arg=runtime_arg)
+                urgency = _host_export("project_routed_lark_event_inbox_urgency")(
+                    project=project,
+                    config_path=config_path,
+                )
+            except (OSError, ValueError):
+                urgency = None
+            if (
+                isinstance(urgency, dict)
+                and urgency.get("enabled") is True
+                and int(urgency.get("pending_count") or 0) > 0
+            ):
+                status = "partial" if status == "unavailable" else "observed"
+                observation_count = int(urgency["pending_count"])
+                agent_read_required = True
         return {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,
             "hook_id": "lark.turn_start_inbox_sync",
             "capability_id": "lark-event-inbox",
             "phase": "turn_start",
             "status": status,
-            "observation_count": int(result.get("observation_count") or 0),
+            "observation_count": observation_count,
             "agent_read_required": bool(
-                result.get("agent_read_required") is True
-                and status in {"observed", "partial"}
+                agent_read_required and status in {"observed", "partial"}
             ),
             "external_reads_performed": (
                 result.get("external_reads_performed") is True

@@ -385,34 +385,13 @@ function contractCapsule(payload: JsonObject): JsonObject {
   return capsule;
 }
 
-// A due source is read through its registered provider. Reading it never
-// grants a host a Todo lease or authorizes a reply on the sending channel.
-function inboxReadIntent(work: JsonObject): JsonObject | null {
-  const lane = object(work.work_lane_contract ?? object(work.contract_capsule).work_lane_contract);
-  const agent = work.agent_id ?? object(work.agent_identity).agent_id;
-  const reply = work.effective_action === EffectiveAction.LARK_INBOX_REPLY_DUE;
-  if ((!reply && work.effective_action !== EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE) ||
-      lane.schema_version !== "work_lane_contract_v1" || lane.must_attempt_work !== true ||
-      lane.lane !== (reply ? "lark_event_inbox" : "operator_inbox_material_review") ||
-      lane.obligation !== (reply ? "drain_lark_inbox_reply_due" : "drain_operator_inbox_material_review_due") ||
-      typeof lane.drain_command !== "string" || !lane.drain_command ||
-      typeof work.goal_id !== "string" || !work.goal_id || typeof agent !== "string" || !agent) return null;
-  const argv = ["loopx", "lark-inbox", "drain", "--goal-id", work.goal_id, "--agent-id", agent];
-  if (typeof lane.drain_limit === "number" && Number.isInteger(lane.drain_limit) && lane.drain_limit > 0 && lane.drain_limit <= 100)
-    argv.push("--limit", String(lane.drain_limit));
-  if (!reply && typeof lane.material_review_page_ref === "string" && lane.material_review_page_ref)
-    argv.push("--expect-material-page", lane.material_review_page_ref);
-  return {schema_version: "operator_inbox_turn_read_v0", capability_id: "lark-event-inbox",
-    goal_id: work.goal_id, agent_id: agent, obligation: lane.obligation, command: argv.map(shellQuote).join(" "), command_argv: argv};
-}
-
 function turnPrimaryAction(payload: JsonObject, reads: JsonObject | null) {
   const interaction = object(payload.interaction_contract);
   const agentChannel = object(interaction.agent_channel);
   const cliChannel = object(interaction.cli_channel);
   const turnBindingRequired = cliChannel.turn_binding_required === true;
   const capabilityIntent = payload.effective_action === EffectiveAction.GOVERNED_CAPABILITY_INTENT
-    ? projectPendingCapabilityIntent(payload.pending_capability_intent) : inboxReadIntent(payload);
+    ? projectPendingCapabilityIntent(payload.pending_capability_intent) : null;
   // A governed capability action has already won the live decision. Stale
   // replan/host-reentry projections must not replace its exact command.
   const replanPacket = capabilityIntent || turnBindingRequired ? null : replanActionPacket(payload, reads);
@@ -1581,11 +1560,6 @@ function admittedTurnRoute(
       return "replan_required";
     }
     if (action.delivery_allowed !== true) return "blocked";
-    if (object(action.capability_intent).schema_version === "operator_inbox_turn_read_v0") {
-      const expected = inboxReadIntent(work);
-      return expected && canonicalHash(expected) === canonicalHash(action.capability_intent)
-        ? "capability_action_required" : "contract_error";
-    }
     if (route === "capability_action_required") {
       const intent = object(action.capability_intent), command = intent.command;
       // Preserve empty-container falsiness from historical Python inputs.
