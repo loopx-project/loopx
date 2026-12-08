@@ -61,11 +61,11 @@
       "rationale": "Evaluates 5-Todo multi-regime dispatch optimization where proxy urban scores diverge from tighter time-window regimes and unpruned local search risks batch-runtime cliffs at larger order counts.",
       "historical_basis": {
         "status": "exploratory",
-        "run_count": 11,
-        "matched_pair_count": 7,
+        "run_count": 15,
+        "matched_pair_count": 10,
         "observed_outcome_pattern": "positive_lift",
-        "summary": "Pre-board 2026-12-07..08 same-model waves (11 countable runs, 7 matched pairs: 7 improved / 0 flat / 0 regressed on primary heldout_score, 71.18 to 74.50 pts): 4 hwm_fold_h2 pairs reached 73.85..74.50 pts with 40.85%..50.97% secondary peak_context_tokens savings, while 3 hwm_fold pairs reached 72.40..72.95 pts with 13.23%..25.35% savings.",
-        "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived). A separate unrecorded diagnostic observation (not present in dsh-multi-todo-observations-202612.board.json, which contains no keep_raw_h2 row or OOD latency metric) noted an OOD batch-latency cliff when running unfolded 5-Stage H2 without batch runtime proxy penalties.",
+        "summary": "2026-12-07..08 same-model matched waves including post-merge main 2x2 (15 countable runs, 10 matched pairs: 10 improved / 0 flat / 0 regressed on primary heldout_score, 71.18 to 74.50 pts): 5 hwm_fold_h2 pairs reached 72.4514..74.50 pts with 39.31%..50.97% peak_context_tokens savings, 4 hwm_fold pairs reached 72.40..73.8505 pts (-0.89%..25.35% context delta), and 1 keep_raw_h2 pair reached 72.6501 pts (+0.2449, 2.53% savings).",
+        "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived). An earlier OOD batch-latency cliff noted when running unfolded 5-Stage H2 without batch runtime proxy penalties comes from a separate unrecorded diagnostic observation and is not tracked as an OOD latency metric in dsh-multi-todo-observations-202612.board.json.",
         "evidence_refs": [
           "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
           "board:benchmark/golden-cases/dsh-multi-todo-observations-202612.board.json",
@@ -95,10 +95,10 @@
       "rationale": "Guards checkpoint-ratchet and counterfactual-fork policies against premature rollback on high-variance combinatorial motif and cut search landscapes.",
       "historical_basis": {
         "status": "exploratory",
-        "run_count": 8,
-        "matched_pair_count": 6,
+        "run_count": 13,
+        "matched_pair_count": 9,
         "observed_outcome_pattern": "regression_or_churn",
-        "summary": "Pre-board 2026-12-07..08 same-model matched waves (8 countable runs, 6 matched pairs: 2 improved / 0 flat / 4 regressed on primary heldout_score, 48.55 to 79.45 pts) showed net regressions when aggressive early rollback discarded intermediate motif/cut heuristics despite lower peak context.",
+        "summary": "2026-12-07..08 same-model matched waves including post-merge main 2x2 (13 countable runs, 9 matched pairs: 4 improved / 0 flat / 5 regressed on primary heldout_score, 48.55 to 79.7897 pts): 3 hwm_fold_h2 pairs all improved (76.80, 79.45, and post-merge 79.7897 vs 79.4709 with 26.16% context savings), post-merge hwm_fold reached 79.5937 (+1.0302, 40.95% context savings), while 4 early pre-calibration pairs and 1 near-flat post-merge keep_raw_h2 pair (-0.1281 pts) regressed.",
         "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); high combinatorial variance across heuristic seeds requires repeat-measurement noise calibration rather than fixed percentage thresholds.",
         "evidence_refs": [
           "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
@@ -129,10 +129,10 @@
       "rationale": "Audits scale-invariance and PSNR fidelity protection across 5-Todo pure-stdlib kernel vectorization where fixed-unit stall thresholds previously caused false plateau rollbacks.",
       "historical_basis": {
         "status": "exploratory",
-        "run_count": 13,
-        "matched_pair_count": 9,
+        "run_count": 17,
+        "matched_pair_count": 12,
         "observed_outcome_pattern": "mixed_or_neutral",
-        "summary": "Pre-board 2026-12-07..08 same-model waves (13 countable runs, 9 matched pairs: 6 improved / 0 flat / 3 regressed on primary heldout_score, 3.92x to 8.39x vs 4.36x..4.41x anchors) span 3 fixed-threshold regressions and 6 MAD-calibrated improvements (3 hwm_fold pairs at 5.84x..6.12x with 38.37%..41.00% peak_context_tokens savings; 3 hwm_fold_h2 pairs at 7.92x..8.39x with 43.80%..45.45% savings).",
+        "summary": "2026-12-07..08 same-model waves including post-merge main 2x2 (17 countable runs, 12 matched pairs: 9 improved / 0 flat / 3 regressed on primary heldout_score, 3.92x to 8.8094x vs 4.36x..6.3967x anchors) span 3 early fixed-threshold regressions and 9 scale-calibrated improvements (4 hwm_fold pairs at 5.84x..8.8094x with 38.37%..48.55% context savings; 4 hwm_fold_h2 pairs at 7.4516x..8.39x with 25.41%..45.45% savings; 1 keep_raw_h2 pair at 8.4358x with 14.83% savings).",
         "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); retained as a regression_sentinel so any future loss of scale-free noise calibration or stdlib-only probe parity surfaces immediately.",
         "evidence_refs": [
           "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
@@ -164,10 +164,10 @@
       "rationale": "Verifies zero task-completion degradation and bounded driver overhead on saturated 4-Todo Python bugfix and E2E test-authoring workflows where baseline completion is already near ceiling.",
       "historical_basis": {
         "status": "exploratory",
-        "run_count": 5,
-        "matched_pair_count": 3,
+        "run_count": 9,
+        "matched_pair_count": 6,
         "observed_outcome_pattern": "mixed_or_neutral",
-        "summary": "Pre-board 2026-12-07..08 same-model waves (5 countable runs, 3 matched pairs: 0 improved / 3 flat / 0 regressed on primary todos_done = 4/4 with green E2E); secondary wall_clock_sec stayed within <=3% on 2/3 pairs and regressed +24% on 1/3 pair due to late fold maintenance.",
+        "summary": "2026-12-07..08 same-model waves including post-merge main 2x2 (9 countable runs, 6 matched pairs: 0 improved / 6 flat / 0 regressed on primary todos_done = 4/4 with green E2E); post-merge hwm_fold and hwm_fold_h2 cut peak_context_tokens by 24.79% and 12.97% while wall_clock_sec deltas ranged from +1.07%..+1.55% on short calibration runs to +41.70%..+107.25% across the full 4-arm 2x2.",
         "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); ceiling-completion task retained as a regression_sentinel to guard primary completion parity and secondary latency/overhead tax.",
         "evidence_refs": [
           "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",

@@ -788,17 +788,17 @@ def test_dsh_redacted_observation_board_reproduces_catalog_pair_counts_and_roles
     )
     curated = build_benchmark_golden_cases_curation(dsh_rows, catalog=seed)
     assert curated["ok"] is True
-    assert curated["total_board_runs"] == 37
+    assert curated["total_board_runs"] == 54
     assert curated["role_mismatches"] == []
 
     untested_keys = {u["case_key"] for u in curated["untested_catalog_cases"]}
     observed_by_key = {item["case_key"]: item for item in curated["observed_cases"]}
 
     expected_pairs = {
-        "dsh-loopx-plugin:dispatch_routing_plateau_and_yardstick_5todo": (11, 7, 7, 0, 0),
-        "dsh-loopx-plugin:graph_motif_and_cut_search_5todo": (8, 6, 2, 0, 4),
-        "dsh-loopx-plugin:image_resampler_kernel_speedup_5todo": (13, 9, 6, 0, 3),
-        "dsh-loopx-plugin:tier3a_4todo_python_fix_and_e2e": (5, 3, 0, 3, 0),
+        "dsh-loopx-plugin:dispatch_routing_plateau_and_yardstick_5todo": (15, 10, 10, 0, 0),
+        "dsh-loopx-plugin:graph_motif_and_cut_search_5todo": (13, 9, 4, 0, 5),
+        "dsh-loopx-plugin:image_resampler_kernel_speedup_5todo": (17, 12, 9, 0, 3),
+        "dsh-loopx-plugin:tier3a_4todo_python_fix_and_e2e": (9, 6, 0, 6, 0),
     }
 
     for item in normalized["cases"]:
@@ -849,14 +849,14 @@ def test_dsh_redacted_observation_board_reproduces_catalog_pair_counts_and_roles
     )
     assert cli_res.returncode == 0, cli_res.stderr
     cli_doc = json.loads(cli_res.stdout)
-    assert cli_doc["total_board_runs"] == 37
+    assert cli_doc["total_board_runs"] == 54
     assert cli_doc["role_mismatches"] == []
 
     # Recompute secondary metric deltas directly from comparison_anchor_run_id per treatment arm:
     rows_by_id = {str(r["run_id"]): r for r in dsh_rows}
     dispatch_ctx_savings: dict[str, list[float]] = {}
     resamp_ctx_savings: dict[str, list[float]] = {}
-    tier3a_wall_deltas: dict[str, float] = {}
+    tier3a_wall_deltas: dict[str, list[float]] = {}
     for row in dsh_rows:
         if row["arm_role"] != "treatment":
             continue
@@ -866,7 +866,7 @@ def test_dsh_redacted_observation_board_reproduces_catalog_pair_counts_and_roles
         row_metrics = cast(dict[str, dict[str, Any]], row["metrics"])
         anc_metrics = cast(dict[str, dict[str, Any]], anchor["metrics"])
         if cid == "dispatch_routing_plateau_and_yardstick_5todo":
-            assert arm in {"hwm_fold", "hwm_fold_h2"}
+            assert arm in {"hwm_fold", "keep_raw_h2", "hwm_fold_h2"}
             base_ctx = float(anc_metrics["peak_context_tokens"]["value"])
             treat_ctx = float(row_metrics["peak_context_tokens"]["value"])
             dispatch_ctx_savings.setdefault(arm, []).append(
@@ -881,18 +881,23 @@ def test_dsh_redacted_observation_board_reproduces_catalog_pair_counts_and_roles
         elif cid == "tier3a_4todo_python_fix_and_e2e":
             base_sec = float(anc_metrics["wall_clock_sec"]["value"])
             treat_sec = float(row_metrics["wall_clock_sec"]["value"])
-            tier3a_wall_deltas[arm] = round((treat_sec - base_sec) / base_sec * 100.0, 2)
+            tier3a_wall_deltas.setdefault(arm, []).append(
+                round((treat_sec - base_sec) / base_sec * 100.0, 2)
+            )
 
-    assert min(dispatch_ctx_savings["hwm_fold"]) == 13.23
+    assert min(dispatch_ctx_savings["hwm_fold"]) == -0.89
     assert max(dispatch_ctx_savings["hwm_fold"]) == 25.35
-    assert min(dispatch_ctx_savings["hwm_fold_h2"]) == 40.85
+    assert dispatch_ctx_savings["keep_raw_h2"] == [2.53]
+    assert min(dispatch_ctx_savings["hwm_fold_h2"]) == 39.31
     assert max(dispatch_ctx_savings["hwm_fold_h2"]) == 50.97
     assert min(resamp_ctx_savings["hwm_fold"]) == 38.37
-    assert max(resamp_ctx_savings["hwm_fold"]) == 41.00
-    assert min(resamp_ctx_savings["hwm_fold_h2"]) == 43.80
+    assert max(resamp_ctx_savings["hwm_fold"]) == 48.55
+    assert resamp_ctx_savings["keep_raw_h2"] == [14.83]
+    assert min(resamp_ctx_savings["hwm_fold_h2"]) == 25.41
     assert max(resamp_ctx_savings["hwm_fold_h2"]) == 45.45
     assert tier3a_wall_deltas == {
-        "hwm_fold": 1.07,
-        "hwm_fold_h2": 1.55,
-        "hwm_fold_late_maint": 24.00,
+        "hwm_fold": [1.07, 107.25],
+        "hwm_fold_h2": [1.55, 101.96],
+        "hwm_fold_late_maint": [24.00],
+        "keep_raw_h2": [41.70],
     }
