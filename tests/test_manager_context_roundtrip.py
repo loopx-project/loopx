@@ -7,6 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -480,7 +481,7 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
                 assert json.loads(admitted)["status"] == "admitted"
                 with monkeypatch.context() as invalid_readback:
                     invalid_readback.setattr(reopened, "read_history_message",
-                        lambda *_: {**committed, "turn_id": "different-turn"})
+                        lambda *_, **_options: {**committed, "turn_id": "different-turn"})
                     assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
                 assert state.read_bytes() == admitted
 
@@ -738,6 +739,269 @@ def test_single_request_returns_to_original_transcript_without_second_model_turn
         ) == len(before_turns)
         assert reply_status(root, receipt)[0]["status"] == "delivered"
         assert not list(_root(root).glob("policy*"))
+
+
+@pytest.mark.parametrize(
+    "condition", ["committed", "incomplete", "ambiguous", "ambiguous_legacy", "receipt_mismatch",
+                  "legacy_committed", "legacy_untruncated", "legacy_copied_turn", "legacy_corrupt_journal"],
+)
+def test_original_return_uses_only_unique_committed_archived_turn(flow, condition):
+    root, registry, store, create = flow
+    session, turn, request = create(external=True, native=True)
+    session_id = session["session_id"]
+    acknowledge(root, "research", "worker", request["request_id"], "adopt", "Accepted.")
+    report(root, "research", "worker", request["request_id"], "conclusion", "Verified result.")
+    archive = store.archive_session_history(session_id, retain_messages=0, retain_turns=0)
+    assert archive["archived_turn_count"] == 1
+    assert store.turn_for_client(session_id, turn["client_turn_id"]) is None
+    archives = store._session_dir(session_id) / "archives"
+    published = archives / archive["archive_id"]
+    if condition.startswith("legacy_"):
+        route_path = _root(root) / "roundtrips" / f"{request['request_id']}.json"
+        route = json.loads(route_path.read_bytes())
+        del route["turn_id"], route["source_message_id"]
+        _write(route_path, route)
+        manifest_path = published / "manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        del manifest["commit_phase"], manifest["archived_turn_ids"]
+        _write(manifest_path, manifest)
+        journal = published / "messages.archived.jsonl"
+        live_dir = store._session_dir(session_id)
+        if condition == "legacy_untruncated":
+            (live_dir / "messages.jsonl").write_bytes(journal.read_bytes())
+        if condition == "legacy_copied_turn":
+            name = f"{turn['turn_id']}.json"
+            shutil.copyfile(published / "turns" / name, live_dir / "turns" / name)
+        if condition == "legacy_corrupt_journal":
+            journal.write_bytes(journal.read_bytes() + b"corrupt\n")
+    if condition == "incomplete":
+        manifest = published / "manifest.json"
+        _write(manifest, json.loads(manifest.read_bytes()) | {"commit_phase": "messages_truncated"})
+    if condition in {"ambiguous", "ambiguous_legacy"}:
+        if condition == "ambiguous_legacy":
+            route_path = _root(root) / "roundtrips" / f"{request['request_id']}.json"
+            route = json.loads(route_path.read_bytes())
+            del route["turn_id"], route["source_message_id"]
+            _write(route_path, route)
+        second = archives / "duplicate-archive"
+        shutil.copytree(published, second)
+        manifest = second / "manifest.json"
+        _write(manifest, json.loads(manifest.read_bytes()) | {"archive_id": second.name})
+    if condition == "receipt_mismatch":
+        path = published / "turns" / f"{turn['turn_id']}.json"
+        invalid = json.loads(path.read_bytes())
+        invalid["response"]["context_handoff_receipt"]["request_id"] = "0" * 64
+        _write(path, invalid)
+
+    sent = []
+
+    def sender(route, original_session, original_turn, text):
+        sent.append((route["session_id"], original_session["session_id"], original_turn["turn_id"], text))
+        return {"ok": True, "reply_verified": True}
+
+    drain(root, registry, ChatSessionStore(root), sender)
+    drain(root, registry, ChatSessionStore(root), sender)
+    returned = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
+    if condition in {"committed", "legacy_committed"}:
+        assert len(sent) == len(returned) == 1
+        assert sent[0][:3] == (session_id, session_id, turn["turn_id"])
+        assert "Verified result." in sent[0][3]
+        assert reply_status(root, request)[0]["status"] == "delivered"
+    else:
+        assert not sent and not returned
+        status = reply_status(root, request)[0]
+        if condition == "receipt_mismatch":
+            assert status["status"] == "retry_pending"
+            assert status["error"] == "initial_delivery_receipt_unavailable"
+        else:
+            assert status["status"] == "queued"
+    if condition != "legacy_copied_turn":
+        assert store.turn_for_client(session_id, turn["client_turn_id"]) is None
+
+
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
+@pytest.mark.parametrize(("old_route", "damage_original"), [
+    (False, False), (True, False), (True, True),
+], ids=["pinned", "unpinned", "unpinned-damaged-original"])
+@pytest.mark.parametrize("archive_collision", [False, True], ids=["online-replay", "archived-replay"])
+@pytest.mark.parametrize("replayed_receipt", [True, False], ids=["unique-initial", "two-initial"])
+def test_original_return_disambiguates_client_turn_reuse(
+    flow, exact, old_route, damage_original, archive_collision, replayed_receipt,
+):
+    root, registry, store, create = flow
+    if exact:
+        config = json.loads(registry.read_bytes())
+        config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        config["goals"][0].update(status="active", goal_instance_id="ginst_" + "a" * 32)
+        registry.write_text(json.dumps(config))
+    session, original, request = create()
+    session_id, request_id = session["session_id"], request["request_id"]
+    route_path = _root(root) / "roundtrips" / f"{request_id}.json"
+    route = json.loads(route_path.read_bytes())
+    assert route["turn_id"] == original["turn_id"]
+    if old_route:
+        del route["turn_id"], route["source_message_id"]
+        _write(route_path, route)
+    original_archive = store.archive_session_history(session_id, retain_messages=0, retain_turns=0)
+    collision, created = store.create_turn(session_id, client_turn_id=original["client_turn_id"], message="Another question")
+    assert created and collision["turn_id"] != original["turn_id"]
+    store.update_turn(session_id, collision["turn_id"], status="completing", response={
+        "message": "Unrelated turn", "context_handoff_receipt": {**request, "replayed": replayed_receipt},
+    })
+    store.finalize_managed_turn_completion(session_id, collision["turn_id"])
+    if archive_collision:
+        archive = store.archive_session_history(session_id, retain_messages=0, retain_turns=0)
+        assert archive["archived_turn_count"] == 1
+        assert store.turn_for_client(session_id, original["client_turn_id"]) is None
+    if damage_original:
+        directory = store._session_dir(session_id) / "archives" / original_archive["archive_id"]
+        (directory / "manifest.json").write_bytes(b"damaged\n")
+
+    acknowledge(root, "research", "worker", request_id, "adopt", "Accepted.", registry=registry)
+    report(root, "research", "worker", request_id, "conclusion", "Original result.", registry=registry)
+
+    def unexpected(*_):
+        pytest.fail("Owner-only result must use the original local transcript")
+
+    drain(root, registry, ChatSessionStore(root), unexpected)
+    drain(root, registry, ChatSessionStore(root), unexpected)
+    status = reply_status(root, request)[0]["status"]
+    returned = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
+    if damage_original:
+        assert status in {"queued", "retry_pending"}
+        assert returned == []
+    elif old_route and not replayed_receipt:
+        assert status == ("queued" if exact else "retry_pending")
+        assert returned == []
+    else:
+        assert status == "delivered"
+        assert [row["turn_id"] for row in returned] == [original["turn_id"]]
+
+
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
+@pytest.mark.parametrize("damage", ["journal", "manifest", "manifest_shape", "incomplete"])
+@pytest.mark.parametrize(("legacy_route", "source_message_live"), [
+    (False, True), (True, True), (True, False),
+], ids=["pinned", "unpinned", "unpinned-archived-source"])
+def test_fresh_live_return_isolated_from_older_archive_damage(
+    flow, exact, damage, legacy_route, source_message_live,
+):
+    root, registry, store, create = flow
+    if exact:
+        config = json.loads(registry.read_bytes())
+        config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        config["goals"][0].update(status="active", goal_instance_id="ginst_" + "a" * 32)
+        registry.write_text(json.dumps(config))
+    session, _, _ = create()
+    session_id = session["session_id"]
+    archive = store.archive_session_history(session_id, retain_messages=0, retain_turns=0)
+    archive_dir = store._session_dir(session_id) / "archives" / archive["archive_id"]
+    filename = "messages.archived.jsonl" if damage == "journal" else "manifest.json"
+    if damage == "incomplete":
+        manifest = archive_dir / filename
+        _write(manifest, json.loads(manifest.read_bytes()) | {"commit_phase": "messages_truncated"})
+    elif damage == "manifest_shape":
+        _write(archive_dir / filename, {})
+    else:
+        (archive_dir / filename).write_bytes(b"damaged\n")
+    turn, created = store.create_turn(session_id, client_turn_id="fresh-question", message="Fresh question")
+    assert created
+    request = deliver(root, registry, session=store.load_session(session_id), turn=turn,
+                      request={"goal_id": "research", "agent_id": "worker"})
+    store.update_turn(session_id, turn["turn_id"], status="completing",
+                      response={"message": "Delegated.", "context_handoff_receipt": request})
+    store.finalize_managed_turn_completion(session_id, turn["turn_id"])
+    if legacy_route:
+        route_path = _root(root) / "roundtrips" / f"{request['request_id']}.json"
+        route = json.loads(route_path.read_bytes())
+        del route["turn_id"], route["source_message_id"]
+        _write(route_path, route)
+    if not source_message_live:
+        store.archive_session_history(session_id, retain_messages=0, retain_turns=1)
+        assert store.load_turn(session_id, turn["turn_id"]) is not None
+
+    acknowledge(root, "research", "worker", request["request_id"], "adopt", "Accepted.", registry=registry)
+    report(root, "research", "worker", request["request_id"], "conclusion", "Fresh result.", registry=registry)
+
+    def unexpected(*_):
+        pytest.fail("Owner-only result must use the original local transcript")
+
+    drain(root, registry, ChatSessionStore(root), unexpected)
+    drain(root, registry, ChatSessionStore(root), unexpected)
+    returned = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
+    status = reply_status(root, request)[0]["status"]
+    if source_message_live:
+        assert [row["turn_id"] for row in returned] == [turn["turn_id"]]
+        assert status == "delivered"
+    else:
+        assert returned == []
+        assert status in {"queued", "retry_pending"}
+
+
+def test_manager_return_replay_does_not_reappend_archived_message(flow):
+    root, _, store, create = flow
+    session, turn, request = create()
+    session_id = session["session_id"]
+    route = json.loads((_root(root) / "roundtrips" / f"{request['request_id']}.json").read_bytes())
+    fields = dict(role="agent", text="Original result.", origin="manager_followup",
+                  turn_id=turn["turn_id"], message_id="handoff.retained",
+                  return_source_message_id=route["source_message_id"])
+    saved = store.append_message(session_id, **fields, return_dispatch_provider="original-provider")
+    archive = store.archive_session_history(session_id, retain_messages=0, retain_turns=1)
+    later_user_message = store.append_message(session_id, role="user", text="A later user message.",
+                                               turn_id=turn["turn_id"])
+    assert store.read_history_message(session_id, fields["message_id"], include_archived=True) == saved
+    assert store.append_message(session_id, **fields) == saved
+    assert store.messages(session_id) == [later_user_message]
+    with pytest.raises(ValueError, match="conflicts with existing message payload"):
+        store.append_message(session_id, **(fields | {"text": "Changed result."}))
+
+    journal = store._session_dir(session_id) / "archives" / archive["archive_id"] / "messages.archived.jsonl"
+    journal.write_bytes(journal.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="journal does not match its manifest"):
+        store.append_message(session_id, **fields)
+    assert store.messages(session_id) == [later_user_message]
+
+
+@pytest.mark.parametrize("retain_turns", [0, 1], ids=["archived-turn", "retained-turn"])
+def test_manager_return_recovers_an_archived_committed_append(flow, monkeypatch, retain_turns):
+    root, registry, store, create = flow
+    config = json.loads(registry.read_bytes())
+    config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+    config["goals"][0].update(status="active", goal_instance_id="ginst_" + "a" * 32)
+    registry.write_text(json.dumps(config))
+    session, turn, request = create()
+    session_id = session["session_id"]
+    acknowledge(root, "research", "worker", request["request_id"], "adopt", "Accepted.", registry=registry)
+    report(root, "research", "worker", request["request_id"], "conclusion", "Verified result.", registry=registry)
+    append = store.append_message
+
+    class InterruptedAfterAppend(BaseException):
+        pass
+
+    def append_then_interrupt(*args, **kwargs):
+        append(*args, **kwargs)
+        raise InterruptedAfterAppend()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A retained private result needs no new append or provider effect")
+
+    started = datetime.now(timezone.utc)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store, "append_message", append_then_interrupt)
+        with pytest.raises(InterruptedAfterAppend):
+            drain(root, registry, store, unexpected, now=started)
+    saved, = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
+    store.archive_session_history(session_id, retain_messages=0, retain_turns=retain_turns)
+    assert not store.messages(session_id)
+    assert (store.turn_for_client(session_id, turn["client_turn_id"]) is not None) == bool(retain_turns)
+    reopened = ChatSessionStore(root)
+    monkeypatch.setattr(reopened, "append_message", unexpected)
+    assert drain(root, registry, reopened, unexpected, now=started + timedelta(seconds=3)) == 1
+    assert drain(root, registry, reopened, unexpected, now=started + timedelta(seconds=4)) == 0
+    assert reply_status(root, request)[0]["status"] == "delivered"
+    assert reopened.read_history_message(session_id, saved["message_id"], include_archived=True) == saved
+    assert not reopened.messages(session_id)
 
 
 def test_cli_legacy_explicit_original_revision_returns_once(flow, capsys):
@@ -1514,7 +1778,11 @@ def returned_file_history(flow, request):
 
     sender = Sender()
     delivery_root = root
-    if getattr(request, "param", False):
+    storage = getattr(request, "param", None)
+    if storage == "archived-source":
+        store.archive_session_history(session["session_id"], retain_messages=0, retain_turns=0)
+        assert store.load_turn(session["session_id"], turn["turn_id"]) is None
+    if storage == "runtime-alias":
         delivery_root = root.with_name(f"{root.name}-alias")
         delivery_root.symlink_to(root.resolve(), target_is_directory=True)
     assert drain(delivery_root, registry, store, sender) == 1
@@ -1524,7 +1792,7 @@ def returned_file_history(flow, request):
     return root, registry, store, session, turn, receipt, message, sources, sender
 
 
-@pytest.mark.parametrize("returned_file_history", [True], indirect=True, ids=["runtime-alias"])
+@pytest.mark.parametrize("returned_file_history", ["direct", "runtime-alias", "archived-source"], indirect=True)
 def test_existing_return_files_project_without_resending_or_rewriting(returned_file_history):
     from loopx.capabilities.manager_context.roundtrip import read_chat_return_file
     from loopx.chat.attachments import normalize_chat_attachments
@@ -1578,6 +1846,7 @@ def returned_file_http(returned_file_history):
         thread.join(timeout=2)
 
 
+@pytest.mark.parametrize("returned_file_history", ["direct", "archived-source"], indirect=True)
 def test_returned_file_http_preserves_bytes_and_rechecks_source_and_snapshot(returned_file_history, returned_file_http):
     from urllib.parse import unquote
 
