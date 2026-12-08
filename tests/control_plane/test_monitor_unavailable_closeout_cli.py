@@ -25,7 +25,8 @@ OBSERVATION_FIELDS = (
 
 @pytest.mark.parametrize("provider", ["markdown", "file", "sqlite"])
 @pytest.mark.parametrize("scenario", [
-    "unavailable", "capability_restore", "observed", "peer_git", "late_nonmaterial", "late_material",
+    "unavailable", "direct", "direct_stale", "capability_restore", "observed", "peer_git",
+    "late_nonmaterial", "late_material",
 ])
 def test_unavailable_monitor_closes_original_turn_without_observation_or_debit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -51,9 +52,17 @@ def test_unavailable_monitor_closes_original_turn_without_observation_or_debit(
         registry.write_text(json.dumps(registered))
         subprocess.run(["git", "init", str(project)], capture_output=True, check=True)
 
+    context_root = tmp_path / "context"
+    if scenario == "direct":
+        context_root.mkdir(mode=0o700)
+
     def cli(*args: str) -> tuple[int, dict]:
         if args[:2] == ("quota", "should-run"):
-            args = (*args, "--context-delivery", "off")
+            if scenario == "direct":
+                args = (*args, "--context-delivery", "on", "--codex-context-dir", str(context_root),
+                        "--decision-output-root", str(context_root))
+            else:
+                args = (*args, "--context-delivery", "off")
         with monkeypatch.context() as context:
             context.chdir(project)
             rc = cli_main(["--registry", str(registry), "--runtime-root", str(runtime),
@@ -85,7 +94,9 @@ def test_unavailable_monitor_closes_original_turn_without_observation_or_debit(
         assert _classification_count(runtime, "monitor_observation_unavailable") == 0
         assert _spend_run_count(runtime) == 0
     rc, guard = cli("quota", "should-run", "--goal-id", GOAL_ID, "--codex-app", *binding, *capabilities)
-    assert rc == 0 and guard["should_run"] is True, guard
+    assert rc == 0 and guard["should_run"] is True, {
+        key: guard.get(key) for key in ("error", "error_code", "reason", "effective_action")
+    }
     assert guard["work_lane_contract"]["obligation"] == "attempt_due_monitor"
     assert guard["heartbeat_receipt"]["settlement_identity"]["todo_id"] == MONITOR_ID
     lease_args: tuple[str, ...] = ()
@@ -105,10 +116,27 @@ def test_unavailable_monitor_closes_original_turn_without_observation_or_debit(
     assert rc == 0, before
     fields = {k: before["todo"].get(k) for k in OBSERVATION_FIELDS}
 
-    # The next real Turn must recover the original identity; it cannot use
-    # metadata as a result hash or silently move the unfinished receipt to P1.
     recovery_turn = f"unavailable-recovery-{provider}"
-    if scenario != "observed":
+    if scenario in {"direct", "direct_stale"}:
+        # Execute the command supplied by normal admission, without adding a lease
+        # or opening a recovery Turn for the original observation failure.
+        projected = shlex.split(writeback_step["semantic_closeout_command_template"])
+        projected = projected[projected.index("refresh-state"):]
+        vision_index = projected.index("--agent-vision-json")
+        del projected[vision_index:vision_index + 2]
+        projected += ["--progress-result-class", "blocked", "--progress-blocker-id", "<verified-blocker-id>",
+                      "--progress-evidence-id", "<verified-evidence-ref>",
+                      "--vision-unchanged-reason", "<verified-unchanged-vision-reason>"]
+        assert "--task-lease-idempotency-key=" + lease["lease"]["idempotency_key"] in projected
+        version_index = projected.index("--task-lease-expected-version") + 1
+        assert projected[version_index] == str(lease["lease"]["version"])
+        assert "--settle-turn" not in projected
+        assert bound["interaction_contract"]["cli_channel"]["spend_after_validation"] is False
+        assert any(" quota monitor-poll " in action
+                   for action in bound["interaction_contract"]["cli_channel"]["next_cli_actions"])
+    elif scenario != "observed":
+        # The next real Turn must recover the original identity without treating
+        # metadata as a result hash or rebinding the unfinished receipt to P1.
         rc, recovery = cli("quota", "should-run", "--goal-id", GOAL_ID, "--codex-app",
                            "--agent-id", AGENT_ID, "--turn-instance-id", recovery_turn, *capabilities)
         assert rc == 0 and recovery["effective_action"] == "unsettled_host_turn_recovery", recovery
@@ -149,12 +177,37 @@ def test_unavailable_monitor_closes_original_turn_without_observation_or_debit(
         assert rc == 0 and cold["interaction_contract"]["mode"] == "heartbeat_settled_skip", cold
         return
     replacements = {
+        "<validated_progress>": "monitor_observation_unavailable",
+        "<scale>": "single_surface",
+        "<outcome>": "outcome_gap",
         "<verified-blocker-id>": "blocker:source-control",
         "<verified-evidence-ref>": "evidence:control-ownership-readback",
         "<verified-unchanged-vision-reason>": "Source unavailable; monitor acceptance and clocks retained.",
     }
     refresh = (*[replacements.get(arg, arg) for arg in projected],
                "--no-global-sync", "--suppress-external-sinks")
+    if scenario in {"direct", "direct_stale"}:
+        stale = list(refresh)
+        if scenario == "direct":
+            stale[version_index] = str(lease["lease"]["version"] + 1)
+        else:
+            rc, released = cli("task-lease", "release", "--goal-id", GOAL_ID, "--todo-id", MONITOR_ID,
+                               "--owner", AGENT_ID, "--idempotency-key", lease["lease"]["idempotency_key"],
+                               "--expected-version", str(lease["lease"]["version"]))
+            assert rc == 0, released
+            rc, replacement = cli("task-lease", "acquire", "--goal-id", GOAL_ID, "--todo-id", MONITOR_ID,
+                                  "--owner", AGENT_ID, "--idempotency-key", f"replacement-{provider}")
+            assert rc == 0 and replacement["acquired"] is True, replacement
+            assert replacement["lease"]["lease_epoch"] > lease["lease"]["lease_epoch"]
+        rc, refused = cli(*stale)
+        assert rc != 0 and refused["appended"] is False, refused
+        assert _classification_count(runtime, "monitor_observation_unavailable") == 0
+        assert _classification_count(runtime, "quota_monitor_poll") == 0
+        assert _spend_run_count(runtime) == 0
+        rc, after_refusal = cli("todo", "list", "--goal-id", GOAL_ID, "--todo-id", MONITOR_ID)
+        assert rc == 0 and {k: after_refusal["todo"].get(k) for k in OBSERVATION_FIELDS} == fields
+        if scenario == "direct_stale":
+            return
     without_evidence = list(refresh)
     evidence_index = without_evidence.index("--progress-evidence-id")
     del without_evidence[evidence_index:evidence_index + 2]
