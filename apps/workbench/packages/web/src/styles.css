@@ -4236,12 +4236,20 @@ input.picker-search {
   font-weight: 550;
 }
 
-.connect-field {
-  margin-bottom: 8px;
+.connect-recovery p {
+  margin: 0;
 }
 
-.connect-dialog .field-hint {
-  margin-bottom: 18px;
+.connect-recovery p + p {
+  margin-top: 5px;
+}
+
+.connect-field {
+  margin-top: 6px;
+}
+
+.connect-dialog .field-hint.bad {
+  margin: -10px 0 18px;
 }
 
 .connect-spinner {

@@ -704,6 +704,38 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     });
     assert.equal(renderer.root.findByProps({ className: 'group-empty top' }).children.join(''), t('sidebar.emptyLoopPhone'));
 
+    // A Core-managed employee can have original history before a Workbench thread exists.
+    const opened: string[] = [];
+    const coreDirectory = {
+      goals: [{ goalId: 'g-managed', title: 'Release checks', activationState: 'active', registeredAgents: ['release-reviewer'] }],
+      pending: false, failure: null, retry() {}, open(id: string) { opened.push(id); },
+    };
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory })); });
+    const employee = renderer.root.findByProps({ 'data-core-goal': 'g-managed' });
+    assert.equal(employee.findByType('small').children.join(''), 'g-managed');
+    assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
+    await act(async () => { employee.props.onClick(); });
+    assert.deepEqual(opened, ['g-managed']);
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
+    await act(async () => { renderer.update(createElement(Sidebar, {
+      ...baseProps, selectedId: null, threads: [], coreDirectory: { ...coreDirectory, selectedGoalId: 'g-managed' },
+    })); });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
+    assert.equal(renderer.root.findByProps({ 'data-core-goal': 'g-managed' }).props['aria-current'], 'page');
+    const bound = { ...loopThread, loopxInfo: { ...loopThread.loopxInfo!, goalId: 'g-managed' } };
+    const external: ExternalSession[] = [{ agent: 'codex', sessionId: 'prior-run', title: 'Prior chat',
+      cwd: '/workspace/project', updatedAt: null, loopx: { goalId: 'g-managed', goalTitle: 'Release checks', basis: 'core', source: 'binding' } }];
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], external, coreDirectory })); });
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 1);
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [bound], coreDirectory })); });
+    // A thread for the same Goal has its own history and never substitutes for the employee reader.
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 1);
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory, hostId: 'other' })); });
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory: { ...coreDirectory, goals: [], failure: 'Offline' } })); });
+    assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
+
     await act(async () => { renderer.unmount(); });
   } finally {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');

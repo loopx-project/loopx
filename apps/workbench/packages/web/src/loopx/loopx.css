@@ -235,6 +235,10 @@
 .goal-files { display: grid; gap: 28px; }
 .goal-files-list { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 8px; }
 .goal-files-row { display: grid; gap: 2px; width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: transparent; color: var(--fg); text-align: left; }
+.managed-goal-page { max-width: 56rem; margin-inline: auto; padding: 12px clamp(12px, 3vw, 40px) 32px; }
+.managed-goal-agent { overflow-wrap: anywhere; color: var(--muted); }
+.sidebar-core-goal[aria-current="page"] { background: var(--surface-2); border-color: var(--muted); }
+.sidebar-core-goal { min-width: 0; overflow-wrap: anywhere; margin-bottom: 4px; }
 .goal-files-row:hover { background: var(--surface-2); }
 .goal-files-row small, .goal-files-meta { color: var(--muted); font-size: 12px; }
 .goal-files-reader { margin-top: 8px; }
@@ -1087,9 +1091,10 @@
 .original-selection { display: flex; align-items: center; gap: 8px; }
 .original-selection small { color: var(--muted); overflow-wrap: anywhere; }
 .original-messages { list-style: none; padding: 0; margin: 0; }
-.original-messages li { border-block-end: 1px solid var(--border); padding-block: 8px; }
-.original-messages strong { font-size: 12px; color: var(--muted); }
-.original-messages p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.original-messages > li { border-block-end: 1px solid var(--border); padding-block: 8px; }
+.original-message-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: .65rem; color: var(--muted); font-size: 12px; }
+.original-message-meta strong { font-size: 12px; color: var(--muted); }
+.original-prompt { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .original-composer { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin-top: .75rem; }
 .original-composer textarea, .original-task select {
@@ -3666,3 +3671,10 @@
 @media (prefers-reduced-motion: reduce) {
   .steward-board-disclosure-chevron { transition: none; }
 }
+
+.original-answer { min-width: 0; overflow-wrap: anywhere; }
+.original-answer blockquote { margin: 0 0 .9em; padding-inline-start: 1em; border-inline-start: 2px solid var(--border); }
+.original-answer pre { max-width: 100%; overflow-x: auto; }
+.managed-goal-sections { display: flex; flex-wrap: wrap; gap: 2px 6px; padding-block: 6px; margin-block-end: 12px; border-bottom: 1px solid var(--border); }
+.managed-goal-sections button { background: transparent; color: var(--muted); border: 0; border-radius: 6px; padding: 6px 9px; font: inherit; cursor: pointer; }
+.managed-goal-sections button[aria-current] { background: var(--hover); color: inherit; font-weight: 600; }

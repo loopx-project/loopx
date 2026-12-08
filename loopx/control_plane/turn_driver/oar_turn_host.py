@@ -58,6 +58,12 @@ _OAR_RUNTIME_ALIASES: dict[str, str] = {
     "cursor-cli": "cursor",
 }
 
+_OAR_SANDBOX_PERMISSION_MODES: dict[str, str] = {
+    "read-only": "read_only",
+    "workspace-write": "workspace_write",
+    "danger-full-access": "unrestricted_explicit",
+}
+
 _RUNNING_GOAL_CHECK_SECONDS = 1.0
 
 
@@ -334,7 +340,9 @@ def build_oar_turn_host_runner(
     raw_runtime = getattr(args, "oar_runtime", None) or ""
     runtime_id = normalize_oar_turn_runtime_id(raw_runtime)
     sandbox = str(getattr(args, "oar_sandbox", None) or "workspace-write")
-    permission_mode = "read_only" if sandbox == "read-only" else "workspace_write"
+    permission_mode = _OAR_SANDBOX_PERMISSION_MODES.get(sandbox)
+    if permission_mode is None:
+        raise ValueError(f"Unsupported --oar-sandbox value: {sandbox}")
     model = getattr(args, "oar_model", None)
     reasoning_effort = getattr(args, "oar_reasoning_effort", None)
     executable_path = getattr(args, "oar_executable", None)
