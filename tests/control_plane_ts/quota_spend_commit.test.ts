@@ -1563,3 +1563,104 @@ test("spend receipt replay does not adopt a relocated hard link to an outside al
   assert.deepEqual(await readFile(originalJson), originalBytes);
   await assertSharedHardLink(copiedJson, outside);
 });
+
+test("streaming index scan preserves exact SHA-256 across 256KiB chunk boundaries, UTF-8, CRLF, and missing trailing newline", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const runsDir = spendRunsDir(runtimeRoot);
+  await mkdir(runsDir, { recursive: true });
+  const indexPath = join(runsDir, "index.jsonl");
+  // Craft rows exceeding the 256 KiB streaming chunk size with multi-byte UTF-8 and CRLF
+  // straddling the 256 KiB boundary, plus omit the trailing newline on the final row.
+  const rows: string[] = [];
+  const utf8Pad = "边界测试🚀".repeat(250);
+  for (let i = 0; i < 95; i += 1) {
+    rows.push(JSON.stringify({
+      generated_at: "2026-12-08T00:00:00Z",
+      goal_id: "quota-spend-test",
+      classification: "refresh_state",
+      agent_id: "codex-main-control",
+      note: `${i}:${utf8Pad}`,
+    }));
+  }
+  const initialContent = `${rows.slice(0, -1).join("\r\n")}\r\n${rows[rows.length - 1]}`;
+  assert.ok(Buffer.byteLength(initialContent, "utf8") > 256 * 1024);
+  await writeFile(indexPath, initialContent, "utf8");
+  const expectedDigest = `sha256:${createHash("sha256").update(Buffer.from(initialContent, "utf8")).digest("hex")}`;
+  assert.equal(await quotaSpendIndexDigest(indexPath), expectedDigest);
+
+  const params = request(runtimeRoot, {
+    effect_id: "quota-spend-stream-boundary",
+    expected_index_digest: expectedDigest,
+  });
+  const written = await evaluateQuotaSpendCommit(params);
+  assert.equal(written.status, "written");
+  const actualAfterBytes = await readFile(indexPath);
+  const actualAfterDigest = `sha256:${createHash("sha256").update(actualAfterBytes).digest("hex")}`;
+  assert.equal(written.index_digest, actualAfterDigest);
+  assert.equal(await quotaSpendIndexDigest(indexPath), actualAfterDigest);
+
+  const verified = await evaluateQuotaSpendCommit({
+    ...params,
+    operation: "verify_committed",
+  });
+  assert.equal(verified.status, "replayed");
+  assert.equal(verified.index_digest, actualAfterDigest);
+  assert.equal(verified.payload.ok, true);
+  assert.equal(verified.payload.appended, false);
+  assert.equal(verified.payload.idempotent_replay, true);
+});
+
+test("verify_committed fails closed on absent, prepared-only, incomplete, or conflicting receipts", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const params = request(runtimeRoot, { effect_id: "quota-spend-verify-committed-cases" });
+
+  // 1) Absent receipt returns preview/not-found without creating files.
+  const absent = await evaluateQuotaSpendCommit({ ...params, operation: "verify_committed" });
+  assert.equal(absent.status, "preview");
+  assert.equal(absent.payload.replay_found, false);
+
+  // 2) Committed receipt verifies cleanly without appending a second row.
+  const written = await evaluateQuotaSpendCommit(params);
+  assert.equal(written.status, "written");
+  const indexPath = String(written.payload.index_path);
+  const beforeLines = (await readFile(indexPath, "utf8")).trim().split("\n");
+  const okVerify = await evaluateQuotaSpendCommit({ ...params, operation: "verify_committed" });
+  assert.equal(okVerify.status, "replayed");
+  assert.equal(okVerify.payload.ok, true);
+  assert.equal(okVerify.payload.appended, false);
+  assert.deepEqual((await readFile(indexPath, "utf8")).trim().split("\n"), beforeLines);
+
+  // 3) Conflicting request digest for the same effect_id returns conflict.
+  const conflicting = await evaluateQuotaSpendCommit({
+    ...request(runtimeRoot, {
+      effect_id: "quota-spend-verify-committed-cases",
+      preview: { ...params.preview, slots: 2 },
+      after: { ...params.after, spent_slots: 2 },
+    }),
+    operation: "verify_committed",
+  });
+  assert.equal(conflicting.status, "conflict");
+  assert.equal(conflicting.reason_code, "effect_id_conflict");
+
+  // 4) Missing artifact fails closed as not-found (never claims committed).
+  const mdPath = String(written.payload.markdown_path);
+  const savedMd = await readFile(mdPath, "utf8");
+  await unlink(mdPath);
+  const missingArtifact = await evaluateQuotaSpendCommit({ ...params, operation: "verify_committed" });
+  assert.equal(missingArtifact.status, "preview");
+  assert.equal(missingArtifact.payload.replay_found, false);
+  await writeFile(mdPath, savedMd, "utf8");
+
+  // 5) Prepared-only (uncommitted) receipt fails closed as not-found.
+  const receiptDigest = createHash("sha256")
+    .update("quota-spend-verify-committed-cases", "utf8")
+    .digest("hex")
+    .slice(0, 24);
+  const receiptPath = join(spendRunsDir(runtimeRoot), ".transactions", "quota-spend", `${receiptDigest}.json`);
+  const receiptObj = JSON.parse(await readFile(receiptPath, "utf8"));
+  receiptObj.status = "prepared";
+  await writeFile(receiptPath, JSON.stringify(receiptObj), "utf8");
+  const preparedOnly = await evaluateQuotaSpendCommit({ ...params, operation: "verify_committed" });
+  assert.equal(preparedOnly.status, "preview");
+  assert.equal(preparedOnly.payload.replay_found, false);
+});

@@ -1369,8 +1369,33 @@ def spend_quota_slot(
             ),
             **({"effect_ref": normalized_effect_ref} if normalized_effect_ref else {}),
         )
-    return record_quota_slot_spend_from_preview(
-        preview, status_payload, goal_id=safe_goal_id, execute=execute,
-        source=source, registry_path=registry_path, goal_ref=goal_ref,
-        settlement_identity=identity,
+    from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from .control_plane.quota.spend_commit import (
+        verify_committed_quota_spend_from_preview,
     )
+
+    try:
+        return record_quota_slot_spend_from_preview(
+            preview, status_payload, goal_id=safe_goal_id, execute=execute,
+            source=source, registry_path=registry_path, goal_ref=goal_ref,
+            settlement_identity=identity,
+        )
+    except EffectRuntimeResponseAmbiguous as ambiguous:
+        if not execute:
+            raise
+        try:
+            recovered = verify_committed_quota_spend_from_preview(
+                preview,
+                status_payload,
+                goal_id=safe_goal_id,
+                source=source,
+                registry_path=registry_path,
+                goal_ref=goal_ref,
+            )
+        except ValueError:
+            raise
+        except Exception:
+            raise ambiguous from None
+        if recovered is not None:
+            return recovered
+        raise
