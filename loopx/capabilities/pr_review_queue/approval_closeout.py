@@ -56,6 +56,7 @@ def select_review_history(request: dict[str, Any]) -> dict[str, Any]:
 
 def read_github_approval_closeout(*, repository: str, exact_head: str) -> dict[str, Any]:
     from .github_source import _fetch_complete_pr_files, fetch_complete_pr_reviews, run_gh_json
+    from .review_body import reviewer_declaration_lines
     from ...pr_review import (
         BEHAVIORAL_POLICY_AREAS, CODE_AREAS, _files, _review_conclusion,
         resolve_current_github_login,
@@ -100,7 +101,12 @@ def read_github_approval_closeout(*, repository: str, exact_head: str) -> dict[s
         reviewer = row.get("user", {}).get("login") if isinstance(row.get("user"), dict) else None
         conclusion = _review_conclusion(pr | {"reviews": [review]},
             reviewer_login=reviewer, behavior_bearing=behavior_bearing)
-        conclusions.append(conclusion | {"review_id": row.get("id")})
+        decls = reviewer_declaration_lines(str(row.get("body") or ""))
+        conclusions.append(
+            conclusion
+            | {"review_id": row.get("id")}
+            | ({"reviewer_declaration": decls[0]} if decls else {})
+        )
     after = run_gh_json(args)
     if not isinstance(after, dict) or after.get("number") != number or after.get("state") != pr.get("state"):
         raise ValueError("pull-request identity or lifecycle changed during readback")

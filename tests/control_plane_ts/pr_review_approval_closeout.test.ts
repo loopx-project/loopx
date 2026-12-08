@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {selectPrReviewConclusion} from "../../loopx/control_plane/capabilities/pr_review_approval_closeout.ts";
+import {
+  isCommentedRequestChangesObjection,
+  planPrReviewApprovalCloseout,
+  selectPrReviewConclusion,
+} from "../../loopx/control_plane/capabilities/pr_review_approval_closeout.ts";
+import {observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
 
 const HEAD = "a".repeat(40);
 const OLD = "b".repeat(40);
@@ -283,4 +288,432 @@ test("later OLD-head reply_only wrapper retains current-head formal opinion whil
     assert.equal((result.independent_review as {source_complete: boolean}).source_complete, true);
     assert.deepEqual(result.independent_coverage_review_ids, [10]);
   }
+});
+
+test("same-head COMMENTED REQUEST_CHANGES parity across Steward, selectPrReviewConclusion, and planPrReviewApprovalCloseout", () => {
+  const rcScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    repositories: ["example/repo-a"],
+    pr_filter: {exclude_drafts: true, exclude_conflicting: false, effective_verdicts: ["REQUEST_CHANGES"]},
+  };
+  const approveScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    repositories: ["example/repo-a"],
+    pr_filter: {exclude_drafts: true, exclude_conflicting: false, effective_verdicts: ["APPROVE"]},
+  };
+
+  type SyntheticReview = {
+    id: number;
+    login: string;
+    association: string;
+    state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED";
+    head: string;
+    time: number;
+    valid: boolean;
+    verdict: "APPROVE" | "REQUEST_CHANGES" | null;
+    reviewerDeclaration: string | null;
+  };
+
+  function evaluateAllTsEntrypoints(
+    prAuthor: string,
+    reviews: readonly SyntheticReview[],
+    reviewDecision: string | null = "APPROVED",
+    initialEffectiveVerdict: "APPROVE" | "NONE" = "APPROVE",
+  ) {
+    const newestFirst = [...reviews].sort((a, b) => b.time - a.time || b.id - a.id);
+    const conclusionSelection = selectPrReviewConclusion({
+      author: prAuthor,
+      head: HEAD,
+      reviews_complete: true,
+      reviews: newestFirst.map((row) => ({
+        state: row.state,
+        login: row.login,
+        head: row.head,
+        time: row.time,
+        review_id: row.id,
+        url: `https://github.com/example/repo-a/pull/10611#pullrequestreview-${row.id}`,
+        association: row.association,
+        is_bot: false,
+        submitted_at: `2026-12-08T06:00:${String(row.time).padStart(2, "0")}Z`,
+        ...(row.reviewerDeclaration ? {reviewer_declaration: row.reviewerDeclaration} : {}),
+        conclusion: {
+          valid: row.valid,
+          verdict: row.verdict,
+          reviewer: row.login,
+          state: row.state,
+        },
+      })),
+    });
+    const selectedReview = newestFirst[conclusionSelection.index as number];
+
+    const closeout = planPrReviewApprovalCloseout({
+      repository: "example/repo-a",
+      expected_exact_head: `10611@${HEAD}`,
+      pull_request: {
+        number: 10611,
+        headRefOid: HEAD,
+        state: "OPEN",
+        author: {login: prAuthor},
+        reviewDecision,
+      },
+      readback_head: HEAD,
+      reviews_complete: true,
+      reviews: reviews.map((row) => ({
+        id: row.id,
+        state: row.state,
+        user: {login: row.login},
+        commit_id: row.head,
+        submitted_at: `2026-12-08T06:00:${String(row.time).padStart(2, "0")}Z`,
+        html_url: `https://github.com/example/repo-a/pull/10611#pullrequestreview-${row.id}`,
+      })),
+      review_conclusions: reviews.map((row) => ({
+        review_id: row.id,
+        valid: row.valid,
+        verdict: row.verdict,
+        reviewer: row.login,
+        state: row.state,
+        ...(row.reviewerDeclaration ? {reviewer_declaration: row.reviewerDeclaration} : {}),
+      })),
+    });
+
+    const chronologicalHeadReviews = [...reviews]
+      .filter((row) => row.head === HEAD)
+      .sort((a, b) => a.time - b.time || a.id - b.id);
+    const snapshot = {
+      status: "ok",
+      truncated: false,
+      repositories: ["example/repo-a"],
+      items: [
+        {
+          repository: "example/repo-a",
+          number: 10611,
+          title: "Parity test PR",
+          headRefOid: HEAD,
+          isDraft: false,
+          mergeable: "MERGEABLE",
+          author: {login: prAuthor},
+          review_summary: {
+            effective_verdict: initialEffectiveVerdict,
+            has_review_conflict: false,
+            exact_head_reviews: chronologicalHeadReviews.map((row) => ({
+              id: `rev-${row.id}`,
+              state: row.state,
+              verdict: row.verdict,
+              formal_github_verdict: row.login.toLowerCase() === prAuthor.toLowerCase()
+                ? null
+                : row.state === "APPROVED"
+                  ? "APPROVE"
+                  : row.state === "CHANGES_REQUESTED"
+                    ? "REQUEST_CHANGES"
+                    : null,
+              valid_verdict_review: row.valid,
+              reviewer_declaration: row.reviewerDeclaration,
+              author_login: row.login,
+              author_association: row.association,
+              author_is_pr_author: row.login.toLowerCase() === prAuthor.toLowerCase(),
+            })),
+          },
+        },
+      ],
+    };
+    const stewardRc = observeStewardSignalMonitor({
+      signal_scope: rcScope,
+      previous_hash: null,
+      repository_snapshot: snapshot,
+    });
+    const stewardApprove = observeStewardSignalMonitor({
+      signal_scope: approveScope,
+      previous_hash: null,
+      repository_snapshot: snapshot,
+    });
+    return {
+      selectedReview,
+      closeout,
+      stewardRcCount: (stewardRc.scoped_repository_items as unknown[]).length,
+      stewardApproveCount: (stewardApprove.scoped_repository_items as unknown[]).length,
+    };
+  }
+
+  // (1) Non-author unformatted COMMENTED REQUEST_CHANGES alongside valid APPROVED (both orders).
+  for (const [approveTime, rcTime] of [[10, 20], [20, 10]] as const) {
+    const out = evaluateAllTsEntrypoints("pr-author", [
+      {
+        id: 101,
+        login: "approver",
+        association: "MEMBER",
+        state: "APPROVED",
+        head: HEAD,
+        time: approveTime,
+        valid: true,
+        verdict: "APPROVE",
+        reviewerDeclaration: "model_agent · gemini-3.1-pro · Google",
+      },
+      {
+        id: 102,
+        login: "peer-reviewer",
+        association: "MEMBER",
+        state: "COMMENTED",
+        head: HEAD,
+        time: rcTime,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        reviewerDeclaration: null,
+      },
+    ]);
+    assert.equal(out.stewardRcCount, 1);
+    assert.equal(out.stewardApproveCount, 0);
+    assert.equal(out.selectedReview.id, 102);
+    assert.equal(out.closeout.status, "verification_required");
+    assert.deepEqual(
+      (out.closeout.blocking_reviews as Array<{review_id: number; on_approved_head: boolean}>).map(
+        (r) => ({review_id: r.review_id, on_approved_head: r.on_approved_head}),
+      ),
+      [{review_id: 102, on_approved_head: true}],
+    );
+  }
+
+  // (2) Shared-account PR author with two declared reviewers: valid COMMENTED APPROVE + unformatted COMMENTED REQUEST_CHANGES (both orders).
+  for (const [approveTime, rcTime] of [[10, 20], [20, 10]] as const) {
+    const out = evaluateAllTsEntrypoints(
+      "shared-agent",
+      [
+        {
+          id: 201,
+          login: "shared-agent",
+          association: "MEMBER",
+          state: "COMMENTED",
+          head: HEAD,
+          time: approveTime,
+          valid: true,
+          verdict: "APPROVE",
+          reviewerDeclaration: "model_agent · gemini-3.1-pro · Google · runtime_reported",
+        },
+        {
+          id: 202,
+          login: "shared-agent",
+          association: "MEMBER",
+          state: "COMMENTED",
+          head: HEAD,
+          time: rcTime,
+          valid: false,
+          verdict: "REQUEST_CHANGES",
+          reviewerDeclaration: "model_agent · gpt-6.2-sol · OpenAI · runtime_reported · xhigh",
+        },
+      ],
+      "REVIEW_REQUIRED",
+    );
+    assert.equal(out.stewardRcCount, 1);
+    assert.equal(out.stewardApproveCount, 0);
+    assert.equal(out.selectedReview.id, 202);
+    assert.equal(out.closeout.status, "verification_required");
+    assert.deepEqual(
+      (out.closeout.blocking_reviews as Array<{review_id: number; on_approved_head: boolean}>).map(
+        (r) => ({review_id: r.review_id, on_approved_head: r.on_approved_head}),
+      ),
+      [{review_id: 202, on_approved_head: true}],
+    );
+  }
+
+  // (3) Negative: unformatted COMMENTED APPROVE still cannot approve anywhere.
+  const invalidApprove = evaluateAllTsEntrypoints(
+    "pr-author",
+    [
+      {
+        id: 301,
+        login: "peer-reviewer",
+        association: "MEMBER",
+        state: "COMMENTED",
+        head: HEAD,
+        time: 10,
+        valid: false,
+        verdict: "APPROVE",
+        reviewerDeclaration: "model_agent · gpt-6.2-sol · OpenAI",
+      },
+    ],
+    "REVIEW_REQUIRED",
+    "NONE",
+  );
+  assert.equal(invalidApprove.stewardRcCount, 0);
+  assert.equal(invalidApprove.stewardApproveCount, 0);
+  assert.equal(invalidApprove.selectedReview.valid, false);
+  assert.equal(invalidApprove.closeout.status, "hold");
+  assert.ok((invalidApprove.closeout.hold_reasons as string[]).includes("exact_head_approval_missing"));
+
+  // (4) Negative: ordinary non-verdict follow-up comment does not override an existing APPROVED or CHANGES_REQUESTED verdict.
+  const ordinaryFollowUp = evaluateAllTsEntrypoints("pr-author", [
+    {
+      id: 401,
+      login: "approver",
+      association: "MEMBER",
+      state: "APPROVED",
+      head: HEAD,
+      time: 10,
+      valid: true,
+      verdict: "APPROVE",
+      reviewerDeclaration: null,
+    },
+    {
+      id: 402,
+      login: "peer-reviewer",
+      association: "MEMBER",
+      state: "COMMENTED",
+      head: HEAD,
+      time: 20,
+      valid: false,
+      verdict: null,
+      reviewerDeclaration: null,
+    },
+  ]);
+  assert.equal(ordinaryFollowUp.stewardRcCount, 0);
+  assert.equal(ordinaryFollowUp.stewardApproveCount, 1);
+  assert.equal(ordinaryFollowUp.selectedReview.id, 401);
+  assert.equal(ordinaryFollowUp.closeout.status, "clear");
+  assert.deepEqual(ordinaryFollowUp.closeout.blocking_reviews, []);
+
+  const ordinaryFollowUpAfterRc = evaluateAllTsEntrypoints(
+    "pr-author",
+    [
+      {
+        id: 411,
+        login: "peer-reviewer",
+        association: "MEMBER",
+        state: "CHANGES_REQUESTED",
+        head: HEAD,
+        time: 10,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        reviewerDeclaration: null,
+      },
+      {
+        id: 412,
+        login: "peer-reviewer",
+        association: "MEMBER",
+        state: "COMMENTED",
+        head: HEAD,
+        time: 20,
+        valid: false,
+        verdict: null,
+        reviewerDeclaration: null,
+      },
+    ],
+    "CHANGES_REQUESTED",
+  );
+  assert.equal(ordinaryFollowUpAfterRc.stewardRcCount, 1);
+  assert.equal(ordinaryFollowUpAfterRc.stewardApproveCount, 0);
+  assert.equal(ordinaryFollowUpAfterRc.selectedReview.id, 411);
+  assert.equal(ordinaryFollowUpAfterRc.closeout.status, "hold");
+  assert.deepEqual(
+    (ordinaryFollowUpAfterRc.closeout.blocking_reviews as Array<{review_id: number}>).map((r) => r.review_id),
+    [411],
+  );
+
+  // (5) Negative: PR author's own undeclared COMMENTED REQUEST_CHANGES without valid formatting is ignored.
+  const undeclaredAuthorRc = evaluateAllTsEntrypoints("pr-author", [
+    {
+      id: 501,
+      login: "approver",
+      association: "MEMBER",
+      state: "APPROVED",
+      head: HEAD,
+      time: 10,
+      valid: true,
+      verdict: "APPROVE",
+      reviewerDeclaration: null,
+    },
+    {
+      id: 502,
+      login: "pr-author",
+      association: "OWNER",
+      state: "COMMENTED",
+      head: HEAD,
+      time: 20,
+      valid: false,
+      verdict: "REQUEST_CHANGES",
+      reviewerDeclaration: null,
+    },
+  ]);
+  assert.equal(undeclaredAuthorRc.stewardRcCount, 0);
+  assert.equal(undeclaredAuthorRc.stewardApproveCount, 1);
+  assert.equal(undeclaredAuthorRc.selectedReview.id, 501);
+  assert.equal(undeclaredAuthorRc.closeout.status, "clear");
+  assert.deepEqual(undeclaredAuthorRc.closeout.blocking_reviews, []);
+
+  // (6) Formal CHANGES_REQUESTED on OLD head is preserved alongside a later COMMENTED REQUEST_CHANGES on HEAD
+  // by the same reviewer, and a subsequent formal APPROVED by that same actor retires both.
+  const preservedFormal = evaluateAllTsEntrypoints(
+    "pr-author",
+    [
+      {
+        id: 601,
+        login: "peer-reviewer",
+        association: "MEMBER",
+        state: "CHANGES_REQUESTED",
+        head: OLD,
+        time: 10,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        reviewerDeclaration: null,
+      },
+      {
+        id: 602,
+        login: "peer-reviewer",
+        association: "MEMBER",
+        state: "COMMENTED",
+        head: HEAD,
+        time: 20,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        reviewerDeclaration: null,
+      },
+      {
+        id: 603,
+        login: "approver",
+        association: "MEMBER",
+        state: "APPROVED",
+        head: HEAD,
+        time: 30,
+        valid: true,
+        verdict: "APPROVE",
+        reviewerDeclaration: null,
+      },
+    ],
+    "CHANGES_REQUESTED",
+  );
+  assert.equal(preservedFormal.selectedReview.id, 602);
+  assert.deepEqual(
+    (preservedFormal.closeout.blocking_reviews as Array<{review_id: number; on_approved_head: boolean}>).map(
+      (r) => ({review_id: r.review_id, on_approved_head: r.on_approved_head}),
+    ),
+    [
+      {review_id: 601, on_approved_head: false},
+      {review_id: 602, on_approved_head: true},
+    ],
+  );
+
+  // Direct helper sanity check.
+  assert.equal(
+    isCommentedRequestChangesObjection({state: "COMMENTED", verdict: "REQUEST_CHANGES", isPrAuthor: false}),
+    true,
+  );
+  assert.equal(
+    isCommentedRequestChangesObjection({state: "COMMENTED", verdict: "APPROVE", isPrAuthor: false}),
+    false,
+  );
+  assert.equal(
+    isCommentedRequestChangesObjection({state: "COMMENTED", verdict: "REQUEST_CHANGES", isPrAuthor: true}),
+    false,
+  );
+  assert.equal(
+    isCommentedRequestChangesObjection({
+      state: "COMMENTED",
+      verdict: "REQUEST_CHANGES",
+      isPrAuthor: true,
+      reviewerDeclaration: "model_agent · gpt-6.2-sol · OpenAI",
+    }),
+    true,
+  );
 });

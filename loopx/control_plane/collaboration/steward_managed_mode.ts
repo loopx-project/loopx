@@ -17,6 +17,7 @@ import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts"
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
+import {isCommentedRequestChangesObjection} from "../capabilities/pr_review_approval_closeout.ts";
 
 /** A stopped observation may get a new Chat carrier for the same native
  * identity. After a recovery starts, only another proven process restart or a
@@ -1172,12 +1173,13 @@ function actionableExactHeadReviewVerdict(
   }
   if (formal !== null && verdict !== null && formal !== verdict) return "CONFLICT";
   if (formal !== null) return formal;
-  const hasReviewerDeclaration = typeof review.reviewer_declaration === "string"
-    && review.reviewer_declaration.trim() !== "";
   if (
-    state === "COMMENTED"
-    && verdict === "REQUEST_CHANGES"
-    && (review.author_is_pr_author !== true || hasReviewerDeclaration)
+    isCommentedRequestChangesObjection({
+      state,
+      verdict,
+      isPrAuthor: review.author_is_pr_author === true,
+      reviewerDeclaration: review.reviewer_declaration,
+    })
   ) {
     return "REQUEST_CHANGES";
   }
