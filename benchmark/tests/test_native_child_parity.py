@@ -142,3 +142,38 @@ def test_cli_rejects_invalid_collaboration_before_creating_a_trial(tmp_path, lim
               "--native-child-limit", limit])
     assert rejected.value.code == 2
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("mode", ["plain", "heartbeat", "turn"])
+def test_custom_provider_disables_multi_agent_namespace_tools_and_websockets_unless_delegation_configured(
+    tmp_path: Path, mode: str,
+) -> None:
+    validation = ("/bin/true",) if mode == "turn" else ()
+    single_agent = tomllib.loads(
+        codex_settings(
+            execution=Execution(mode=mode, validation_command=validation, native_child_limit=None),
+            workspace=tmp_path,
+            model="deepseek-v4-1-flash-260910",
+            effort="high",
+            base_url="http://127.0.0.1:18080/v1",
+            wire_api="responses",
+        )
+    )
+    assert single_agent["features"]["multi_agent"] is False
+    assert single_agent["features"]["multi_agent_v2"] is False
+    assert single_agent["model_providers"]["harbor"]["supports_websockets"] is False
+
+    delegated = tomllib.loads(
+        codex_settings(
+            execution=Execution(mode=mode, validation_command=validation, native_child_limit=2),
+            workspace=tmp_path,
+            model="fixture",
+            effort="high",
+            base_url="http://127.0.0.1:18080/v1",
+            wire_api="responses",
+        )
+    )
+    assert "multi_agent" not in delegated["features"]
+    assert "multi_agent_v2" not in delegated["features"]
+    assert delegated["agents"] == {"max_concurrent_threads_per_session": 2}
+    assert delegated["model_providers"]["harbor"]["supports_websockets"] is False
