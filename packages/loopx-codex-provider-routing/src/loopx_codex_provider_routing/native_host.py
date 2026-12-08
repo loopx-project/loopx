@@ -983,19 +983,24 @@ def quota_fields(value: dict, *, plan_type: object = None) -> dict:
         return result
 
     result = {k: limits(value[k]) for k in ("rateLimits", "rate_limit") if k in value}
-    if isinstance(value.get("rateLimitsByLimitId"), dict):
-        result["rateLimitsByLimitId"] = {"codex": limits(value["rateLimitsByLimitId"].get("codex"))}
+    envelope_plans = (value.get("plan_type"), value.get("planType"))
+    buckets = value.get("rateLimitsByLimitId")
+    if isinstance(buckets, dict):
+        codex = buckets.get("codex")
+        result["rateLimitsByLimitId"] = {"codex": limits(codex)}
+        # Keep entitlement tied to the same bucket as the selected quota windows.
+        codex_plan = codex.get("planType") if isinstance(codex, dict) else None
+        plan_sources = (codex_plan, *envelope_plans, plan_type)
+    else:
+        legacy = value.get("rateLimits")
+        legacy_plan = legacy.get("planType") if isinstance(legacy, dict) else None
+        plan_sources = (*envelope_plans, legacy_plan, plan_type)
     if isinstance(value.get("credits"), dict):
         result["credits"] = limits({"credits": value["credits"]})["credits"]
-    resolved_plan = _safe_plan_type(
-        value.get("plan_type")
-        or value.get("planType")
-        or (value.get("rateLimits") or {}).get("planType")
-        or ((value.get("rateLimitsByLimitId") or {}).get("codex") or {}).get("planType")
-        or plan_type
-    )
-    if resolved_plan is not None:
-        result["plan_type"] = resolved_plan
+    for source in plan_sources:
+        if (resolved_plan := _safe_plan_type(source)) is not None:
+            result["plan_type"] = resolved_plan
+            break
     return result
 
 

@@ -1,13 +1,13 @@
+import type { ExploreExecutionObservation } from "../capabilities/explore_execution_observation.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import type { ExploreHistoryEvent } from "./explore_history.ts";
 import type { ExploreFindingSections } from "./explore_timeline.ts";
 
 /** Optional current-language display projection used only to broaden search matching. */
 export type ResearchRecordDisplay = {
-  events?: ReadonlyMap<string, Pick<
-    ExploreHistoryEvent,
-    "title" | "summary" | "blocked_reason" | "execution_observation"
-  >>;
+  events?: ReadonlyMap<string, Pick<ExploreHistoryEvent, "title" | "summary" | "blocked_reason"> & {
+    execution_observation?: Partial<Pick<ExploreExecutionObservation, "change_reason">>;
+  }>;
   sections?: ReadonlyMap<string, ExploreFindingSections | null>;
 };
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -137,6 +138,7 @@ class QuotaActionSelectionConflictError(RuntimeError):
         unsettled_repair: str | None = None,
         admission_must_attempt: bool | None = None,
         admission_delivery_allowed: bool | None = None,
+        execution_preparation: Mapping[str, str] | None = None,
         receipt_replan_obligation_id: str | None = None,
     ) -> None:
         self.kind = kind
@@ -147,6 +149,7 @@ class QuotaActionSelectionConflictError(RuntimeError):
         self.unsettled_repair = unsettled_repair
         self.admission_must_attempt = admission_must_attempt
         self.admission_delivery_allowed = admission_delivery_allowed
+        self.execution_preparation = execution_preparation
         self.receipt_replan_obligation_id = receipt_replan_obligation_id
         self.retained_selection = bool(
             kind is QuotaActionSelectionConflictKind.CONFLICT
@@ -180,6 +183,8 @@ class QuotaActionSelectionConflictError(RuntimeError):
                     f"{admission_must_attempt}, delivery_allowed="
                     f"{admission_delivery_allowed}"
                 )
+            if execution_preparation is not None:
+                reason += f"; {execution_preparation['reason']}"
             if unsettled_prior_turn_instance_id:
                 reason += (
                     f"; the prior Turn {unsettled_prior_turn_instance_id} is still "
@@ -219,7 +224,12 @@ class QuotaActionSelectionConflictError(RuntimeError):
                 f"({selected_todo_id or 'none'}) nor deferred or rejected by it "
                 f"(qualification state: {qualification_state or 'absent'})"
             )
-        if kind is QuotaActionSelectionConflictKind.NOT_ADMITTED:
+        if execution_preparation is not None and not unsettled_prior_turn_instance_id:
+            self.recommended_action = (
+                f"{execution_preparation['reason']} Rerun quota should-run "
+                "with the same --turn-instance-id after resolving the preparation block."
+            )
+        elif kind is QuotaActionSelectionConflictKind.NOT_ADMITTED:
             self.recommended_action = (
                 "read the payload's admission facts and delivery boundary; when "
                 "the prior Turn named in the reason is the blocker, settle that "
