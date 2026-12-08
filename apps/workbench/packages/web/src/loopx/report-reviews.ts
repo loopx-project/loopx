@@ -42,6 +42,7 @@ export interface ReportReviewDetail {
   row: ReportReviewRow;
   note: string | null;
   sourceSessionId: string | null;
+  feedbackRouteAvailable: boolean;
   stewardFeedback: { bindingId: string; sessionId: string } | null;
   generationId: string | null;
   documentTitle: string | null;
@@ -175,9 +176,16 @@ export async function readReportReview(
   }
   const todoRaw = rec(raw.todo);
   const docRaw = rec(raw.document);
+  const sourceSessionId = str(raw.source_session_id);
   const route = rec(raw.feedback_route);
   const sessionId = str(route.session_id);
+  const validSession = sessionId !== null && /^[a-f0-9]{32}$/.test(sessionId);
   const bindingId = str(route.binding_id);
+  const stewardFeedback = route.kind === 'bound' && validSession && bindingId &&
+    /^[a-f0-9]{24}$/.test(bindingId) ? { sessionId, bindingId } : null;
+  const feedbackRouteAvailable = raw.feedback_route === undefined
+    ? sourceSessionId !== null
+    : stewardFeedback !== null || (route.kind === 'managed' && validSession);
   const artifacts = parseArtifacts(raw.artifacts);
   const htmlArtifact = artifacts.find(a => a.rendererKind === 'html' || a.rendererId === 'html_artifact_v0') ?? null;
   const markdownArtifact = artifacts.find(a => a.rendererKind === 'markdown' || a.rendererId === 'markdown_v0') ?? null;
@@ -185,9 +193,9 @@ export async function readReportReview(
     goalId,
     row: parsedReview,
     note: str(todoRaw.note),
-    sourceSessionId: str(raw.source_session_id),
-    stewardFeedback: route.kind === 'bound' && sessionId && bindingId &&
-      /^[a-f0-9]{32}$/.test(sessionId) && /^[a-f0-9]{24}$/.test(bindingId) ? { sessionId, bindingId } : null,
+    sourceSessionId,
+    feedbackRouteAvailable,
+    stewardFeedback,
     generationId: str(raw.generation_id),
     documentTitle: str(docRaw.title),
     htmlArtifact,

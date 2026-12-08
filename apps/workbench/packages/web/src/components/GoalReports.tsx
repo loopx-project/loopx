@@ -392,7 +392,7 @@ export function GoalReports({
           ) : readOnly && !canSendFeedback ? (
             <p className="goal-acceptance-note" role="status">{t('loopx.reports.readOnlyNotice')}</p>
           ) : null}
-          {!detail.sourceSessionId && !detail.stewardFeedback ? (
+          {!detail.feedbackRouteAvailable ? (
             <p className="goal-acceptance-note" role="status">{t('loopx.reports.feedbackRouteUnavailable')}</p>
           ) : null}
           {canReview || canSendFeedback ? (
